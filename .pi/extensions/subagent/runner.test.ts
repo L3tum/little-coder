@@ -1,7 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import {
   isTransientRemoteFailure,
   mapConcurrent,
@@ -38,6 +40,59 @@ vi.mock("node:fs", async (importOriginal) => {
     },
   };
 });
+
+// Global concurrency gate seam: runAgent acquires/releases one machine-wide
+// slot per run; the tests drive the outcome (slot / aborted / degraded) via
+// the mock implementation and assert the acquire/release call order.
+vi.mock("../_shared/concurrency.mjs", () => ({
+  acquireSlot: vi.fn(),
+  releaseSlot: vi.fn(),
+}));
+
+// Spawn seam for the runAgent gate tests: replace the real `pi` child with a
+// fake child that closes 0 immediately, so the tests exercise the
+// acquire→spawn→release ordering without launching a full pi process.
+const startedSubprocesses: Array<{
+  command: string;
+  args: string[];
+  child: import("node:events").EventEmitter & Record<string, unknown>;
+}> = [];
+vi.mock("../_shared/subprocess.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../_shared/subprocess.js")>();
+  return {
+    ...actual,
+    startSubprocess: (
+      command: string,
+      args: readonly string[] = [],
+      options: Record<string, unknown> = {},
+    ) => {
+      const child: import("node:events").EventEmitter & Record<string, unknown> =
+        new EventEmitter() as never;
+      child.pid = process.pid;
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = vi.fn(() => true);
+      startedSubprocesses.push({ command, args: [...args], child });
+      // Complete immediately: exit 0, no output.
+      queueMicrotask(() => child.emit("close", 0, null));
+      return {
+        id: startedSubprocesses.length,
+        name: (options.name as string) ?? command,
+        command,
+        args: [...args],
+        startedAt: Date.now(),
+        status: "exited",
+        child,
+      } as never;
+    },
+  };
+});
+
+import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
+const acquireSlotMock = vi.mocked(acquireSlot);
+const releaseSlotMock = vi.mocked(releaseSlot);
 
 // ---------------------------------------------------------------------------
 // resolveTaskArg — the inline vs @file routing decision
@@ -232,6 +287,131 @@ describe("mapConcurrent rejection handling", () => {
 // ---------------------------------------------------------------------------
 // runAgent failure paths (no spawn: unknown agent / prep-sequence write fail)
 // ---------------------------------------------------------------------------
+
+describe("runAgent global concurrency gate", () => {
+  const baseOpts = {
+    cwd: process.cwd(),
+    delegationMode: "spawn" as const,
+    parentDepth: 0,
+    parentAgentStack: [] as string[],
+    maxDepth: 3,
+    preventCycles: true,
+    makeDetails: (results: SingleResult[]) => ({
+      mode: "single" as const,
+      delegationMode: "spawn" as const,
+      projectAgentsDir: null,
+      results,
+    }),
+  };
+  const testAgent = {
+    name: "GATE-AGENT",
+    description: "test",
+    systemPrompt: "",
+    source: "user" as const,
+    filePath: "/tmp/gate-agent.md",
+  };
+
+  beforeEach(() => {
+    acquireSlotMock.mockReset();
+    acquireSlotMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
+    releaseSlotMock.mockReset();
+    releaseSlotMock.mockResolvedValue(undefined);
+    startedSubprocesses.length = 0;
+  });
+
+  it("acquires a slot before spawn and releases it in the outer finally", async () => {
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(0);
+    expect(acquireSlotMock).toHaveBeenCalledTimes(1);
+    expect(acquireSlotMock.mock.calls[0][0]).toEqual(
+      expect.objectContaining({ signal: undefined }),
+    );
+    expect(startedSubprocesses).toHaveLength(1);
+    expect(releaseSlotMock).toHaveBeenCalledTimes(1);
+    expect(releaseSlotMock).toHaveBeenCalledWith("gate-slot");
+  });
+
+  it("emits the queued line through onUpdate while the pool is full", async () => {
+    acquireSlotMock.mockImplementation(async (opts) => {
+      opts?.onWait?.(4, 4);
+      opts?.onWait?.(4, 4);
+      return { ok: true, slotId: "gate-slot" };
+    });
+    const updates: string[] = [];
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "short task",
+      onUpdate: (partial) => {
+        const part = partial.content?.find((c) => c.type === "text");
+        if (part) updates.push(part.text);
+      },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(
+      updates.some((t) =>
+        t.includes(
+          "Queued — waiting for a free instance slot (4/4 running)…",
+        ),
+      ),
+    ).toBe(true);
+    expect(releaseSlotMock).toHaveBeenCalledWith("gate-slot");
+  });
+
+  it("aborted while waiting: failure result, no spawn, no slot held", async () => {
+    acquireSlotMock.mockResolvedValue({
+      ok: true,
+      slotId: null,
+      aborted: true,
+    });
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "short task",
+    });
+    expect(result.stopReason).toBe("error");
+    expect(result.errorMessage).toContain("Aborted while waiting");
+    expect(startedSubprocesses).toHaveLength(0);
+    expect(releaseSlotMock).not.toHaveBeenCalled();
+  });
+
+  it("degraded acquire: still runs and returns a SingleResult (no throw)", async () => {
+    acquireSlotMock.mockResolvedValue({
+      ok: true,
+      slotId: null,
+      degraded: true,
+    });
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(0);
+    expect(startedSubprocesses).toHaveLength(1);
+    // nothing was acquired → release is a no-op call with null
+    expect(releaseSlotMock).toHaveBeenCalledWith(null);
+  });
+
+  it("early-return failure paths (unknown agent) never touch the slot pool", async () => {
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "NOPE",
+      task: "short task",
+    });
+    expect(result.stopReason).toBe("error");
+    expect(acquireSlotMock).not.toHaveBeenCalled();
+    expect(releaseSlotMock).not.toHaveBeenCalled();
+  });
+});
 
 describe("runAgent failure paths", () => {
   const baseOpts = {

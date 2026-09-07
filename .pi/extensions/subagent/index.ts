@@ -37,6 +37,9 @@ import {
   __resetSettingsCache,
   getSubagentLevel,
   setSubagentLevel,
+  getMaxConcurrency,
+  setMaxConcurrency,
+  settingsPath,
   getSubagentModels,
   subagentModel,
   setSubagentModel,
@@ -469,6 +472,50 @@ export default function (pi: ExtensionAPI) {
         ctx,
         await setSubagentThinking("all", thinking as SubagentLevel),
         `Subagent thinking level for all agents set to ${thinking}.`,
+      );
+    },
+  });
+
+  // Registered OUTSIDE the canUseSubagentTool gate below: the knob caps
+  // sessions too (not just subagents), so it must exist at level "off".
+  pi.registerCommand("max-concurrency", {
+    description:
+      "Show or set the global max concurrency: /max-concurrency [n]",
+    handler: async (args, ctx) => {
+      const raw = String(args ?? "").trim();
+      if (!raw) {
+        ctx.ui?.notify?.(
+          `Max concurrency is ${getMaxConcurrency()}.`,
+          "info",
+        );
+        return;
+      }
+      const n = Number.parseInt(raw, 10);
+      if (
+        !Number.isInteger(n) ||
+        n <= 0 ||
+        String(n) !== raw
+      ) {
+        ctx.ui?.notify?.("Usage: /max-concurrency <n>", "warning");
+        return;
+      }
+      if (n < 2) {
+        ctx.ui?.notify?.(
+          "Max concurrency must be ≥ 2 — 1 self-deadlocks a session that delegates.",
+          "warning",
+        );
+        return;
+      }
+      if (n > 100) {
+        ctx.ui?.notify?.(
+          `Note: ${n} is a large cap — it may not effectively bound a very busy machine.`,
+          "warning",
+        );
+      }
+      notifySettingsResult(
+        ctx,
+        await setMaxConcurrency(n),
+        `Max concurrency set to ${n} (saved to ${settingsPath()}, active for new requests now).`,
       );
     },
   });

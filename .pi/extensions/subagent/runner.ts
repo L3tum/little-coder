@@ -6,6 +6,7 @@
 
 import { spawn } from "node:child_process";
 import { startSubprocess } from "../_shared/subprocess.js";
+import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -602,6 +603,50 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     );
   }
 
+  // Global concurrency gate: one machine-wide slot per in-flight runAgent,
+  // held for the WHOLE run (including transient retries) and released in
+  // the outer finally below. The slot owner pid is THIS parent pi process
+  // (the child is spawned via startSubprocess directly, not the launcher);
+  // a subagent process's own before_agent_start does not re-acquire (the
+  // concurrency extension skips LITTLE_CODER_SUBAGENT / PI_SUBAGENT_DEPTH
+  // processes), so there is no double count.
+  //
+  // Fail-safe: a degraded acquire (malformed state / lock exhaustion) holds
+  // NO slot and runs anyway — a concurrency failure must never kill a
+  // subagent; releaseSlot(null) is a no-op. Aborting while queued returns a
+  // failure result (nothing held).
+  let slotId: string | null = null;
+  const slot = await acquireSlot({
+    signal,
+    onWait: (count, max) => {
+      if (!onUpdate) return;
+      onUpdate({
+        content: [
+          {
+            type: "text",
+            text: `Queued — waiting for a free instance slot (${count}/${max} running)…`,
+          },
+        ],
+        details: makeDetails([]),
+      });
+    },
+  });
+  if (slot.slotId === null && "aborted" in slot) {
+    // Clean up the temp dirs created above — this early return never reaches
+    // the outer try/finally that owns cleanup (mirrors the prep-failure path).
+    cleanupTempDir(promptTmpDir);
+    if (!forkSessionShared) cleanupTempDir(forkSessionTmpDir);
+    cleanupTempDir(taskTmpDir);
+    return makeFailureResult(
+      agent.name,
+      agent.source,
+      task,
+      "Aborted while waiting for a global concurrency slot.",
+      agent.model,
+    );
+  }
+  slotId = slot.slotId;
+
   // One spawn attempt: fresh result object, its own event collection, and
   // its own live-update closure. Retried by withTransientRetry below.
   const runSingleAttempt = async (): Promise<SingleResult> => {
@@ -808,6 +853,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     }
     return result;
   } finally {
+    await releaseSlot(slotId);
     cleanupTempDir(promptTmpDir);
     if (!forkSessionShared) cleanupTempDir(forkSessionTmpDir);
     cleanupTempDir(taskTmpDir);

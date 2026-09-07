@@ -9,6 +9,26 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { __issueAgentTest } from "./index.ts";
+// Mock the global concurrency gate so runSubAgentDirect (the
+// ISSUE_AGENT_LITTLE_CODER_BIN branch) never touches the developer's real
+// ~/.pi/agent/little-coder-concurrency.json — it would otherwise create/lock
+// that file and count as a live slot against real running instances.
+vi.mock("../_shared/concurrency.mjs", () => ({
+  acquireSlot: vi.fn(),
+  releaseSlot: vi.fn(),
+}));
+
+import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
+
+const acquireMock = vi.mocked(acquireSlot);
+const releaseMock = vi.mocked(releaseSlot);
+
+beforeEach(() => {
+  acquireMock.mockReset();
+  acquireMock.mockResolvedValue({ ok: true, slotId: "mock-slot" } as never);
+  releaseMock.mockReset();
+  releaseMock.mockResolvedValue(undefined);
+});
 
 function script(dir: string, body: string): string {
   const file = join(dir, "fake-sub-agent.mjs");
@@ -514,9 +534,10 @@ describe("issue-agent runSubAgent", () => {
   });
 
   it("reports stderr on non-zero exit", async () => {
+    const line = assistantLine("partial");
     process.env.ISSUE_AGENT_LITTLE_CODER_BIN = script(
       tmp,
-      `console.error('boom'); process.exit(1);`,
+      `console.log(${JSON.stringify(line)}); console.error('boom'); process.exit(1);`,
     );
     const emitted: string[] = [];
     await expect(
@@ -532,6 +553,9 @@ describe("issue-agent runSubAgent", () => {
     expect(emitted.some((x) => x.includes("sub-agent stderr: boom"))).toBe(
       true,
     );
+    // the acquired slot is released even on the code !== 0 failure path
+    expect(acquireMock).toHaveBeenCalledTimes(1);
+    expect(releaseMock).toHaveBeenCalledWith("mock-slot");
   });
 
   it("passes sub-agent env and removes issueAgentDone marker", async () => {

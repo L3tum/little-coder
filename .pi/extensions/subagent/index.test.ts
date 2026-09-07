@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import {
   mkdtempSync,
   rmSync,
@@ -20,6 +20,9 @@ import {
 } from "./index.ts";
 import { discoverAgents, discoverAgentsWithStarter } from "./agents.ts";
 import { emptyUsage, type SingleResult } from "./types.ts";
+import subagentExtension from "./index.ts";
+import { settingsPath, getMaxConcurrency } from "./settings.ts";
+import { createMockPi } from "../_shared/test-mock.ts";
 
 function result(agent: string, exitCode: number, stderr = ""): SingleResult {
   return {
@@ -491,5 +494,142 @@ describe("settings read/write", () => {
 
     const settings = __subagentTest.readSettings();
     expect(settings.little_coder?.subagent_level).toBe("medium");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /max-concurrency command — driven through the real extension entry with a
+// mock pi (createMockPi + the register* capture surface).
+// ---------------------------------------------------------------------------
+describe("/max-concurrency command", () => {
+  const origAgentDir = process.env.PI_CODING_AGENT_DIR;
+  let testHome: string;
+
+  beforeEach(() => {
+    testHome = mkdtempSync(join(tmpdir(), "lc-max-concurrency-"));
+    process.env.PI_CODING_AGENT_DIR = join(testHome, "user-config");
+    __subagentTest.__resetSettingsCache();
+  });
+
+  afterEach(() => {
+    if (origAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = origAgentDir;
+    rmSync(testHome, { recursive: true, force: true });
+    __subagentTest.__resetSettingsCache();
+  });
+
+  /** Register the extension on a mock pi and return the command defs. */
+  function register(): Record<string, { description: string; handler: (args: unknown, ctx: unknown) => Promise<void> }> {
+    const { pi } = createMockPi();
+    const commands: Record<string, { description: string; handler: (args: unknown, ctx: unknown) => Promise<void> }> = {};
+    (pi as unknown as Record<string, unknown>).registerFlag = vi.fn();
+    (pi as unknown as Record<string, unknown>).registerCommand = vi.fn(
+      (name: string, def: { description: string; handler: (args: unknown, ctx: unknown) => Promise<void> }) => {
+        commands[name] = def;
+      },
+    );
+    (pi as unknown as Record<string, unknown>).registerTool = vi.fn();
+    (pi as unknown as Record<string, unknown>).getFlag = vi.fn(() => undefined);
+    subagentExtension(pi as never);
+    return commands;
+  }
+
+  it("is registered even at subagent level off", async () => {
+    const commands = register();
+    expect(commands["max-concurrency"]).toBeTruthy();
+  });
+
+  it("reports the current value with no arg (default 8 when unset)", async () => {
+    const cmd = register()["max-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler(undefined, { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith("Max concurrency is 8.", "info");
+  });
+
+  it("reports a saved value", async () => {
+    const sp = settingsPath();
+    mkdirSync(join(sp, ".."), { recursive: true });
+    writeFileSync(
+      sp,
+      JSON.stringify({ little_coder: { max_concurrency: 5 } }),
+    );
+    const cmd = register()["max-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler("", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith("Max concurrency is 5.", "info");
+  });
+
+  it("sets a positive int and notifies with the saved path", async () => {
+    const cmd = register()["max-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler("8", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      `Max concurrency set to 8 (saved to ${settingsPath()}, active for new requests now).`,
+      "info",
+    );
+    expect(getMaxConcurrency()).toBe(8);
+  });
+
+  it("rejects non-positive / non-integer args with the usage warning (no write)", async () => {
+    const cmd = register()["max-concurrency"];
+    for (const arg of ["0", "-3", "abc", "2.5", "1.5", "+4"]) {
+      const notify = vi.fn();
+      await cmd.handler(arg, { ui: { notify } });
+      expect(notify, `arg=${arg}`).toHaveBeenCalledWith(
+        "Usage: /max-concurrency <n>",
+        "warning",
+      );
+    }
+    expect(existsSync(settingsPath())).toBe(false);
+  });
+
+  it("rejects 1 (the documented self-deadlock floor) without writing", async () => {
+    const cmd = register()["max-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler("1", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      "Max concurrency must be ≥ 2 — 1 self-deadlocks a session that delegates.",
+      "warning",
+    );
+    expect(existsSync(settingsPath())).toBe(false);
+  });
+
+  it("accepts the floor value 2", async () => {
+    const cmd = register()["max-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler("2", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      `Max concurrency set to 2 (saved to ${settingsPath()}, active for new requests now).`,
+      "info",
+    );
+    expect(getMaxConcurrency()).toBe(2);
+  });
+
+  it("accepts 100 with no cap warning", async () => {
+    const cmd = register()["max-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler("100", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      `Max concurrency set to 100 (saved to ${settingsPath()}, active for new requests now).`,
+      "info",
+    );
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(getMaxConcurrency()).toBe(100);
+  });
+
+  it("warns (but still sets) when n > 100", async () => {
+    const cmd = register()["max-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler("101", { ui: { notify } });
+    // the large-value warning is emitted, then the success line
+    expect(notify).toHaveBeenCalledWith(
+      "Note: 101 is a large cap — it may not effectively bound a very busy machine.",
+      "warning",
+    );
+    expect(notify).toHaveBeenCalledWith(
+      `Max concurrency set to 101 (saved to ${settingsPath()}, active for new requests now).`,
+      "info",
+    );
+    expect(getMaxConcurrency()).toBe(101);
   });
 });

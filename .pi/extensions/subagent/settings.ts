@@ -76,8 +76,13 @@ export interface LittleCoderSettings {
   subagent_thinking?: Record<string, SubagentLevel>;
   subagent_models?: Record<string, string>;
   subagent_level?: SubagentLevel;
+  /** Global machine-wide cap on concurrent pi instances (default 8). */
+  max_concurrency?: number;
   [key: string]: unknown;
 }
+
+/** Default global max concurrency (matches _shared/concurrency.mjs). */
+export const DEFAULT_MAX_CONCURRENCY = 8;
 
 export interface PiSettings {
   little_coder?: LittleCoderSettings;
@@ -164,6 +169,29 @@ export function littleCoderSettings(): PiSettingsWithLC {
 export function getSubagentLevel(): SubagentLevel {
   const raw = readSettings().little_coder?.subagent_level;
   return raw && LEVELS.includes(raw) ? raw : "medium";
+}
+
+/**
+ * Read `little_coder.max_concurrency` (global machine-wide cap on
+ * concurrent pi instances). Cross-reference: _shared/concurrency.mjs
+ * readMaxConcurrency() reads the SAME settingsPath() file + key — keep the
+ * two readers in sync. Invalid / non-positive → default 8; a fractional
+ * value ≥ 1 is floored to an integer.
+ */
+export function getMaxConcurrency(): number {
+  const raw = readSettings().little_coder?.max_concurrency;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
+    return Math.floor(raw);
+  }
+  return DEFAULT_MAX_CONCURRENCY;
+}
+
+export async function setMaxConcurrency(
+  value: number,
+): Promise<SettingsWriteResult> {
+  return mutateLittleCoderSettings((lc) => {
+    lc.max_concurrency = value;
+  });
 }
 
 export async function setSubagentLevel(

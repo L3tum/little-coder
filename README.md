@@ -137,6 +137,16 @@ Then verify with `little-coder --list-models` — you should see your overridden
 
 ---
 
+## Max concurrency
+
+little-coder caps how many `pi` agent instances (top-level session requests + delegated subagents) may run at the same time across the whole machine — each is a full process using a few hundred MB of RAM. The cap is `little_coder.max_concurrency` in the global `~/.pi/agent/settings.json` (default **8**); when the pool is full, a new request or subagent is queued with a one-line notice instead of starting.
+
+Set and view it with `/max-concurrency [n]` (the command enforces a floor of 2; values above 100 set but warn). Practical guidance: keep `max` ≥ 2 — a single session holds one slot of its own, so `max: 1` would deadlock a session that delegates to subagents. For sessions doing parallel fan-out, ≥ 5 (the default 8) is comfortable.
+
+Queueing is bounded: if a request or subagent can't get a slot, it waits up to 10 minutes and then degrades to run-anyway (no slot held) rather than hanging forever. This means even a pathological nested-delegation deadlock (a slot-holder waiting on its nested child's slot) resolves on its own after the timeout — at the cost of a brief over-admission, never a stall.
+
+---
+
 ## Permissions
 
 little-coder gates `Bash` tool calls against a built-in safe-prefix whitelist (`ls`, `cat`, `head`, `tail`, `git log/status/diff`, `find`, `grep`, `cp`, `mv`, `mkdir`, `touch`, etc.) before pi's own confirmation flow ever sees them. `rm` and `sudo` are intentionally not on the list — add them via `LITTLE_CODER_BASH_ALLOW` per deployment if you really need them.

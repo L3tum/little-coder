@@ -18,6 +18,7 @@ import type { AgentConfig } from "../subagent/agents.js";
 import { runAgent as runSubagentProcess } from "../subagent/runner.js";
 import { getFinalOutput } from "../subagent/types.js";
 import { startSubprocess } from "../_shared/subprocess.js";
+import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
 
 const STATES = [
   "PLANNING",
@@ -944,19 +945,35 @@ function handleSubAgentJsonLine(
   return text || undefined;
 }
 
-async function runSubAgent(
+/**
+ * ISSUE_AGENT_LITTLE_CODER_BIN branch of runSubAgent: spawns the sub-agent
+ * DIRECTLY via startSubprocess (bypassing runAgent), so it acquires its own
+ * global concurrency slot here. The finally releases on every exit path
+ * (including the code !== 0 throw); releaseSlot(null) is a no-op for a
+ * degraded acquire (run anyway). queueController aborts the queue wait as soon
+ * as the spawned child exits/stops, so a stopped run doesn't keep polling for
+ * a slot.
+ */
+async function runSubAgentDirect(
   prompt: string,
   dir: string,
-  workdir: string,
   model: string | undefined,
   thinkingLevel: ThinkingLevel | undefined,
   emit: (line: string, type?: "info" | "warning" | "error") => void,
+  marker: string,
 ): Promise<string> {
-  const markerDir = join(workdir, ".issue-agent-markers");
-  mkdirSync(markerDir, { recursive: true });
-  const marker = join(markerDir, `${process.pid}-${Date.now()}.json`);
-  rmSync(marker, { force: true });
-  if (process.env.ISSUE_AGENT_LITTLE_CODER_BIN) {
+  let slotId: string | null = null;
+  const queueController = new AbortController();
+  try {
+    const slot = await acquireSlot({
+      signal: queueController.signal,
+      onWait: (count, max) =>
+        emit(
+          `Queued — waiting for a free instance slot (${count}/${max} running)…`,
+          "info",
+        ),
+    });
+    slotId = slot.slotId;
     const subAgent = subAgentCommand();
     const args = [
       ...subAgent.prefix,
@@ -1013,9 +1030,13 @@ async function runSubAgent(
     const code = await new Promise<number | null>((resolve) => {
       child.on("error", (err) => {
         stderr += err.message;
+        queueController.abort();
         resolve(-1);
       });
-      child.on("close", (closeCode) => resolve(closeCode));
+      child.on("close", (closeCode) => {
+        queueController.abort();
+        resolve(closeCode);
+      });
     });
     activeSubAgent = undefined;
     if (stdoutBuffer.trim())
@@ -1043,6 +1064,25 @@ async function runSubAgent(
       throw new Error(`sub-agent exited with code ${code}\n${detail}`);
     }
     return output.trim();
+  } finally {
+    await releaseSlot(slotId);
+  }
+}
+
+async function runSubAgent(
+  prompt: string,
+  dir: string,
+  workdir: string,
+  model: string | undefined,
+  thinkingLevel: ThinkingLevel | undefined,
+  emit: (line: string, type?: "info" | "warning" | "error") => void,
+): Promise<string> {
+  const markerDir = join(workdir, ".issue-agent-markers");
+  mkdirSync(markerDir, { recursive: true });
+  const marker = join(markerDir, `${process.pid}-${Date.now()}.json`);
+  rmSync(marker, { force: true });
+  if (process.env.ISSUE_AGENT_LITTLE_CODER_BIN) {
+    return runSubAgentDirect(prompt, dir, model, thinkingLevel, emit, marker);
   }
   const controller = new AbortController();
   activeSubAgent = { kill: () => controller.abort() };
