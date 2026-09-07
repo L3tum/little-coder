@@ -551,7 +551,7 @@ const hasCurrentModelIdentity = (message: unknown, model: any): boolean => {`,
       "before-compact.ts",
     ],
     alreadyAppliedText: [
-      "stale (session replaced/reloaded between scheduling and this callback)",
+      "swallow and move on instead of crashing with an uncaught error",
     ],
     oldText: `      // Defer continue with setImmediate to avoid nested _runAgentPrompt.
       // The session_compact handler runs synchronously inside the compaction
@@ -627,6 +627,45 @@ const hasCurrentModelIdentity = (message: unknown, model: any): boolean => {`,
           // swallow and move on instead of crashing with an uncaught error.
         }
       });`,
+  },
+  {
+    name: "pi-vcc: skip invisible continue for auto-compaction (pi-core owns the resume)",
+    path: [
+      "node_modules",
+      "@monotykamary",
+      "pi-vcc",
+      "src",
+      "hooks",
+      "before-compact.ts",
+    ],
+    alreadyAppliedText: [
+      "pi-core owns the resume for overflow recovery",
+    ],
+    oldText: `          // Safety: session may have ended during the defer window
+          if (ctx.isIdle() && !completion.willRetry) return;
+
+          // Budget check: ensure context is small enough for the model to produce output`,
+    newText: `          // Safety: session may have ended during the defer window
+          if (ctx.isIdle() && !completion.willRetry) return;
+
+          // little-coder: pi-core owns the resume for overflow recovery.
+          // When willRetry=true, _checkCompaction() has already stripped the
+          // error message and _runAutoCompaction("overflow", true) returns
+          // true, so the run loop calls agent.continue() itself and the
+          // model resumes from the compacted context. Queueing an invisible
+          // continue on top of that leaves a stale follow-up in pi-core's
+          // queue, delivered one-at-a-time at the next clean stop — i.e. after
+          // the model has already finished the task — producing phantom turns
+          // in which it restates its own final message. Threshold compaction
+          // keeps the invisible continue: _runAutoCompaction("threshold",
+          // false) only returns true when messages are already queued, so the
+          // queued continue is what lets the run loop resume a
+          // length-stopped or interrupted turn.
+          if (completion.willRetry) {
+            return;
+          }
+
+          // Budget check: ensure context is small enough for the model to produce output`,
   },
   {
     name: "pi-vcc: resume on generic context-overflow errors after compaction",
