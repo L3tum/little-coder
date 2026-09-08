@@ -10,8 +10,20 @@ import { createWriteStream, type WriteStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { Type } from "@sinclair/typebox";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { fileFreshnessKey } from "../_shared/freshness.mjs";
+import {
+  getAgentDir,
+  pkgSettingsRoot,
+  resolveKey,
+  resolveLittleCoderSettings,
+  updateGlobalSettings,
+} from "../_shared/little-coder-settings.mjs";
+import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 
-const BASH_MAX_BYTES = 1024;
+const BASH_MAX_BYTES_DEFAULT = 4096;
+const BASH_MAX_BYTES_MIN = 256;
+const BASH_MAX_BYTES_MAX = 1048576;
+const BASH_MAX_BYTES_KEY = "bash_max_output_bytes";
 const BASH_UPDATE_THROTTLE_MS = 100;
 
 function defaultTempFilePath(prefix: string): string {
@@ -185,6 +197,62 @@ class OutputAccumulator {
   }
 }
 
+// ── configurable output limit ──────────────────────────────────────────────
+// `little_coder.bash_max_output_bytes` — max bytes of inline (tool-result)
+// bash output; beyond it the full output is persisted to a /tmp file. The
+// /bash-limit command persists it into the GLOBAL settings file
+// (<agentDir>/settings.json) via the shared locked writer. Precedence and
+// trust gating match the repo convention (token-limit-guard /
+// benchmark-profiles): project scope only when the repo is trusted, then
+// global, then the package-shipped file; a freshness-keyed memo makes the
+// per-bash-call hot path cost lstat-only until a settings/trust file
+// changes. Any read/parse failure (or non-positive-integer value) falls
+// open to the default — a settings hiccup must never break bash.
+let bashLimitMemo: { key: string; value: number } = {
+  key: "",
+  value: BASH_MAX_BYTES_DEFAULT,
+};
+
+export function resetBashLimitMemo(): void {
+  bashLimitMemo = { key: "", value: BASH_MAX_BYTES_DEFAULT };
+}
+
+function bashLimitKey(cwd: string): string {
+  let k = `bash-max-bytes|${cwd}|`;
+  k += `${fileFreshnessKey(join(cwd, ".pi", "settings.json"))}|`;
+  k += `${fileFreshnessKey(join(getAgentDir(), "settings.json"))}|`;
+  k += `${fileFreshnessKey(join(pkgSettingsRoot(), ".pi", "settings.json"))}|`;
+  k += `${fileFreshnessKey(join(getAgentDir(), "trust.json"))}`;
+  return k;
+}
+
+function normalizeBashMaxBytes(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const n = Math.floor(value);
+  if (n < 1) return undefined;
+  return Math.min(BASH_MAX_BYTES_MAX, Math.max(BASH_MAX_BYTES_MIN, n));
+}
+
+export function resolveBashMaxBytes(cwd: string): number {
+  const key = bashLimitKey(cwd);
+  if (bashLimitMemo.key === key) return bashLimitMemo.value;
+  let value = BASH_MAX_BYTES_DEFAULT;
+  try {
+    const r = resolveLittleCoderSettings(cwd);
+    const trusted = isProjectTrustedFailClosed(cwd, r.defaultProjectTrust);
+    const v = resolveKey(r, BASH_MAX_BYTES_KEY, trusted);
+    value = normalizeBashMaxBytes(v) ?? BASH_MAX_BYTES_DEFAULT;
+  } catch (err) {
+    console.debug(
+      `[bash-cwd] Failed to read bash_max_output_bytes settings: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+  bashLimitMemo = { key, value };
+  return value;
+}
+
 export function isWithinDirectory(root: string, target: string): boolean {
   const rel = relative(resolve(root), resolve(target));
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
@@ -216,7 +284,7 @@ export default function (pi: any) {
     label: "bash",
     description:
       "Execute a bash command in the current working directory. Returns stdout and stderr. " +
-      "Output is truncated to last 2000 lines or 1KB (whichever is hit first). If truncated, full output is saved to a temp file. " +
+      "Output is truncated to last 2000 lines or the configured byte limit (default 4096 bytes; change with /bash-limit) (whichever is hit first). If truncated, full output is saved to a temp file. " +
       "Optionally provide a timeout in seconds. Optionally provide cwd to run from the current working directory or one of its subdirectories.",
     parameters: Type.Object({
       command: Type.String({ description: "Bash command to execute" }),
@@ -264,9 +332,10 @@ export default function (pi: any) {
         };
       }
 
+      const maxBytes = resolveBashMaxBytes(resolved.path);
       const output = new OutputAccumulator({
         maxLines: DEFAULT_MAX_LINES,
-        maxBytes: BASH_MAX_BYTES,
+        maxBytes,
         tempFilePrefix: "pi-bash",
       });
       let updateTimer: ReturnType<typeof setTimeout> | undefined;
@@ -340,7 +409,7 @@ export default function (pi: any) {
           } else if (truncation.truncatedBy === "lines") {
             text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. Full output: ${snapshot.fullOutputPath}]`;
           } else {
-            text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(BASH_MAX_BYTES)} limit). Full output: ${snapshot.fullOutputPath}]`;
+            text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(truncation.maxBytes)} limit). Full output: ${snapshot.fullOutputPath}]`;
           }
         }
         return { text, details };
@@ -386,6 +455,102 @@ export default function (pi: any) {
         return { content: [{ type: "text", text: outputText }], details };
       } finally {
         clearUpdateTimer();
+      }
+    },
+  });
+
+  pi.registerCommand("bash-limit", {
+    description:
+      "Show or set the bash tool's inline output limit in bytes (default " +
+      `${BASH_MAX_BYTES_DEFAULT}; range ${BASH_MAX_BYTES_MIN}..${BASH_MAX_BYTES_MAX}). ` +
+      "Output beyond the limit is saved to a /tmp file. Usage: /bash-limit [bytes|reset]. " +
+      "Persists to the global settings file (<agentDir>/settings.json).",
+    handler: async (args: any, ctx: any) => {
+      const notify = (text: string, level: "info" | "warning" | "error") => {
+        if (ctx?.hasUI) ctx.ui.notify(text, level);
+      };
+      const arg = String(args ?? "").trim();
+      const cwd =
+        typeof ctx?.cwd === "string" ? ctx.cwd : process.cwd();
+
+      if (arg === "") {
+        const effective = resolveBashMaxBytes(cwd);
+        const r = resolveLittleCoderSettings(cwd);
+        const trusted = isProjectTrustedFailClosed(cwd, r.defaultProjectTrust);
+        const configured = normalizeBashMaxBytes(
+          resolveKey(r, BASH_MAX_BYTES_KEY, trusted),
+        );
+        const source =
+          configured === undefined
+            ? "default"
+            : trusted &&
+                r.project &&
+                typeof r.project[BASH_MAX_BYTES_KEY] === "number"
+              ? `${cwd}/.pi/settings.json`
+              : `${getAgentDir()}/settings.json`;
+        notify(
+          `bash inline output limit: ${effective} bytes (${formatSize(effective)}) [${source}]. ` +
+            `Set with /bash-limit <bytes>, revert with /bash-limit reset.`,
+          "info",
+        );
+        return;
+      }
+
+      if (arg === "reset" || arg === "default") {
+        const result = await updateGlobalSettings((doc) => {
+          const ns = doc.little_coder;
+          if (ns && typeof ns === "object" && !Array.isArray(ns)) {
+            delete (ns as Record<string, unknown>)[BASH_MAX_BYTES_KEY];
+          }
+        });
+        if (result.ok) {
+          resetBashLimitMemo();
+          notify(
+            `bash inline output limit reset to default ${BASH_MAX_BYTES_DEFAULT} bytes`,
+            "info",
+          );
+        } else {
+          notify(
+            `bash-limit: failed to write ${result.path}: ${result.error}`,
+            "error",
+          );
+        }
+        return;
+      }
+
+      const n = Number(arg);
+      if (
+        !/^[0-9]+$/.test(arg) ||
+        !Number.isInteger(n) ||
+        n < BASH_MAX_BYTES_MIN ||
+        n > BASH_MAX_BYTES_MAX
+      ) {
+        notify(
+          `bash-limit: expected an integer between ${BASH_MAX_BYTES_MIN} and ${BASH_MAX_BYTES_MAX} bytes`,
+          "warning",
+        );
+        return;
+      }
+
+      const result = await updateGlobalSettings((doc) => {
+        let ns = doc.little_coder;
+        if (!ns || typeof ns !== "object" || Array.isArray(ns)) {
+          ns = {};
+          doc.little_coder = ns;
+        }
+        (ns as Record<string, unknown>)[BASH_MAX_BYTES_KEY] = n;
+      });
+      if (result.ok) {
+        resetBashLimitMemo();
+        notify(
+          `bash inline output limit set to ${n} bytes (${formatSize(n)}) — saved to ${result.path}`,
+          "info",
+        );
+      } else {
+        notify(
+          `bash-limit: failed to write ${result.path}: ${result.error}`,
+          "error",
+        );
       }
     },
   });
