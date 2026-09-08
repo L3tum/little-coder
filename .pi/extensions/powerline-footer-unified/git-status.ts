@@ -13,7 +13,7 @@ interface CachedBranch {
   timestamp: number;
 }
 
-const CACHE_TTL_MS = 1000; // 1 second for file status
+const CACHE_TTL_MS = 3000; // 3 seconds for file status (invalidate* still refreshes immediately on write/edit/branch events)
 const BRANCH_TTL_MS = 500; // Shorter TTL so branch updates quickly after invalidation
 let cachedStatus: CachedGitStatus | null = null;
 let cachedBranch: CachedBranch | null = null;

@@ -10,6 +10,24 @@ import { Type } from "@sinclair/typebox";
 
 const CHUNK_SIZE = 2048;
 
+// BrowserHistory displays only the last HISTORY_LIMIT urls, so the session's
+// history array is capped at that same window (one shared constant so cap and
+// display can't drift).
+export const HISTORY_LIMIT = 20;
+
+// Cap on the readable page text kept in extractCache per session: the stored
+// string is truncated at set time, and the extract footer's total/has_more/
+// past-end are all derived from the stored string, so they stay consistent.
+export const EXTRACT_CACHE_MAX = 256 * 1024;
+
+/** Push a url onto a session history, keeping only the last HISTORY_LIMIT. */
+export function pushHistory(history: string[], url: string): void {
+  history.push(url);
+  if (history.length > HISTORY_LIMIT) {
+    history.splice(0, history.length - HISTORY_LIMIT);
+  }
+}
+
 // Inlined "Readability-lite": remove heavy structural nodes and collapse
 // whitespace. Passed to page.evaluate as a real function (not a string) —
 // Playwright silently returns undefined when given a string function literal
@@ -140,7 +158,7 @@ function registerBrowserTools(pi: ExtensionAPI): void {
       if (sess.error) return errorResult(`Error: ${sess.error}`);
       try {
         const resp = await sess.page.goto(u, { waitUntil: "domcontentloaded" });
-        sess.history.push(sess.page.url());
+        pushHistory(sess.history, sess.page.url());
         sess.extractCache.clear();
         const status = resp ? resp.status() : "?";
         const title = await sess.page.title();
@@ -188,7 +206,7 @@ function registerBrowserTools(pi: ExtensionAPI): void {
         await sess.page.waitForLoadState("domcontentloaded", {
           timeout: 10_000,
         });
-        sess.history.push(sess.page.url());
+        pushHistory(sess.history, sess.page.url());
         sess.extractCache.clear();
         return textResult(`clicked. url=${sess.page.url()}`);
       } catch (e: any) {
@@ -222,7 +240,7 @@ function registerBrowserTools(pi: ExtensionAPI): void {
           await sess.page.waitForLoadState("domcontentloaded", {
             timeout: 10_000,
           });
-          sess.history.push(sess.page.url());
+          pushHistory(sess.history, sess.page.url());
           sess.extractCache.clear();
         }
         return textResult(
@@ -278,7 +296,7 @@ function registerBrowserTools(pi: ExtensionAPI): void {
         if (!sess.extractCache.has("full")) {
           let text: string = await sess.page.evaluate(readablePageText);
           if (!text) text = await sess.page.evaluate(fallbackPageText);
-          sess.extractCache.set("full", text ?? "");
+          sess.extractCache.set("full", (text ?? "").slice(0, EXTRACT_CACHE_MAX));
         }
         const full = sess.extractCache.get("full") ?? "";
         const startRaw = parseInt((cursor ?? "0") as string, 10);
@@ -332,7 +350,7 @@ function registerBrowserTools(pi: ExtensionAPI): void {
       if (sess.error) return errorResult(`Error: ${sess.error}`);
       if (sess.history.length === 0)
         return textResult("(no pages visited yet)");
-      const lines = sess.history.slice(-20).map((u, i) => `${i + 1}. ${u}`);
+      const lines = sess.history.slice(-HISTORY_LIMIT).map((u, i) => `${i + 1}. ${u}`);
       return textResult(lines.join("\n"));
     },
   });

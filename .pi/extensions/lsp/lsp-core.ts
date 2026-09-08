@@ -698,6 +698,21 @@ export async function shutdownManager(): Promise<void> {
   await manager.shutdown();
 }
 
+/**
+ * Drop the per-file records (open-file state + cached diagnostics) for a
+ * closed path. Exported pure helper over a structural client shape so it can
+ * be unit-tested without a live LSP client. `closeFile` routes every
+ * openFiles-removal path (idle timeout, LRU eviction) through it, so the
+ * diagnostics map can no longer outlive the openFiles entry.
+ */
+export function forgetClosedFile(
+  client: Pick<LSPClient, "openFiles" | "diagnostics">,
+  absPath: string,
+): void {
+  client.openFiles.delete(absPath);
+  client.diagnostics.delete(absPath);
+}
+
 // LSP Manager
 export class LSPManager {
   private clients = new Map<string, LSPClient>();
@@ -727,7 +742,7 @@ export class LSPManager {
 
   private closeFile(client: LSPClient, absPath: string) {
     if (!client.openFiles.has(absPath)) return;
-    client.openFiles.delete(absPath);
+    forgetClosedFile(client, absPath);
     if (client.closed) return;
     try {
       void client.connection
