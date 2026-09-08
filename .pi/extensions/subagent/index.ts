@@ -50,6 +50,8 @@ import {
   type SettingsWriteResult,
   type SubagentLevel,
 } from "./settings.js";
+import { effectiveMaxConcurrency } from "../_shared/concurrency.mjs";
+import { createTrailingThrottle } from "../_shared/throttle.mjs";
 import { type RenderTheme, renderCall, renderResult } from "./render.js";
 import { getResultSummaryText } from "./runner-events.js";
 import {
@@ -479,23 +481,27 @@ export default function (pi: ExtensionAPI) {
   // Registered OUTSIDE the canUseSubagentTool gate below: the knob caps
   // sessions too (not just subagents), so it must exist at level "off".
   pi.registerCommand("max-concurrency", {
-    description:
-      "Show or set the global max concurrency: /max-concurrency [n]",
+    description: "Show or set the global max concurrency: /max-concurrency [n]",
     handler: async (args, ctx) => {
       const raw = String(args ?? "").trim();
       if (!raw) {
-        ctx.ui?.notify?.(
-          `Max concurrency is ${getMaxConcurrency()}.`,
-          "info",
-        );
+        const configured = getMaxConcurrency();
+        // The slot pool applies a RAM-aware effective cap (free-memory
+        // budget per slot) that can only lower the configured value —
+        // surface it when it binds so the user sees the real cap.
+        const effective = effectiveMaxConcurrency(configured);
+        if (effective < configured) {
+          ctx.ui?.notify?.(
+            `Max concurrency is ${configured} (effective ${effective} — limited by free RAM).`,
+            "info",
+          );
+        } else {
+          ctx.ui?.notify?.(`Max concurrency is ${configured}.`, "info");
+        }
         return;
       }
       const n = Number.parseInt(raw, 10);
-      if (
-        !Number.isInteger(n) ||
-        n <= 0 ||
-        String(n) !== raw
-      ) {
+      if (!Number.isInteger(n) || n <= 0 || String(n) !== raw) {
         ctx.ui?.notify?.("Usage: /max-concurrency <n>", "warning");
         return;
       }
@@ -924,6 +930,13 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
       });
     };
 
+    // Coalesce the per-child-event progress updates to ≤ 4 Hz (trailing
+    // edge; the emit re-reads allResults so the latest state always wins).
+    // The 1 s heartbeat and each child's FINAL emitProgress() stay
+    // immediate; the trailing timer is cleared in the finally so no stale
+    // progress update fires after the tool result is returned.
+    const progressThrottle = createTrailingThrottle(emitProgress);
+
     let heartbeat: NodeJS.Timeout | undefined;
     if (onUpdate) {
       emitProgress();
@@ -976,7 +989,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
             onUpdate: (partial) => {
               if (partial.details?.results[0]) {
                 allResults[index] = partial.details.results[0];
-                emitProgress();
+                progressThrottle.update();
               }
             },
             makeDetails: makeDetails("parallel"),
@@ -988,6 +1001,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
       );
     } finally {
       if (heartbeat) clearInterval(heartbeat);
+      progressThrottle.clear();
       if (sharedForkFile) {
         try {
           fs.rmSync(sharedForkFile.dir, { recursive: true, force: true });

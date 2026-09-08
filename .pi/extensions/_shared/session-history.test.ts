@@ -1,15 +1,33 @@
-import { describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   discoverSessions,
+  discoverSessionsAsync,
   lexicalSessionScore,
   parseSessionFile,
   searchSessions,
   searchSessionsWithMode,
+  clearSessionOutlineCache,
   type SessionOutline,
 } from "./session-history.ts";
+
+// The cache is transparent — verify it via the real parse seam: count
+// readFileSync calls the way the (destructured) import in session-history.ts
+// sees them. A module mock with a runtime counter is the only seam (node:fs
+// exports are not spy-able in-place).
+const fsMockState = { readFileSyncCalls: 0 };
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    readFileSync: (...args: Parameters<typeof actual.readFileSync>) => {
+      fsMockState.readFileSyncCalls += 1;
+      return actual.readFileSync(...args);
+    },
+  };
+});
 
 describe("session-history", () => {
   it("parses mixed session jsonl safely", () => {
@@ -119,5 +137,98 @@ describe("session-history", () => {
     ).toBeGreaterThan(
       lexicalSessionScore("auth grep src/auth/login.ts", weak, "/repo/current"),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Session-outline freshness cache (mtime-keyed, bounded, test-clearable)
+// ---------------------------------------------------------------------------
+// OUTLINE_CACHE_MAX lives in session-history.ts (unexported); the bound is
+// ~2000 per the plan — the overflow test below sizes its fixture to exactly
+// that value + 1.
+const OUTLINE_CACHE_MAX = 2000;
+
+describe("session-outline freshness cache", () => {
+  let root: string;
+  const sessionsDir = () => join(root, "sessions");
+
+  function writeSession(name: string, text: string): string {
+    const p = join(sessionsDir(), name);
+    writeFileSync(p, JSON.stringify({ role: "user", content: text }) + "\n");
+    return p;
+  }
+
+  beforeEach(() => {
+    clearSessionOutlineCache();
+    root = mkdtempSync(join(tmpdir(), "lc-outline-cache-"));
+    mkdirSync(sessionsDir(), { recursive: true });
+    fsMockState.readFileSyncCalls = 0;
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    clearSessionOutlineCache();
+  });
+
+  it("skips re-parse on the second discoverSessions() call", () => {
+    writeSession("a.jsonl", "alpha");
+    const first = discoverSessions(root);
+    expect(first).toHaveLength(1);
+    const afterFirst = fsMockState.readFileSyncCalls;
+    expect(afterFirst).toBeGreaterThanOrEqual(1);
+
+    const second = discoverSessions(root);
+    // No additional file reads on hit, and the SAME outline object is
+    // reused (all in-repo consumers treat outlines as read-only).
+    expect(fsMockState.readFileSyncCalls).toBe(afterFirst);
+    expect(second[0]).toBe(first[0]);
+  });
+
+  it("invalidates when the file changes (freshness key: mtime/size)", () => {
+    const a = writeSession("a.jsonl", "alpha");
+    const first = discoverSessions(root);
+    expect(first[0].turns[0].text).toBe("alpha");
+    const afterFirst = fsMockState.readFileSyncCalls;
+
+    // New content changes both size and mtime -> fresh key -> re-parse.
+    writeFileSync(a, JSON.stringify({ role: "user", content: "beta" }) + "\n");
+    const second = discoverSessions(root);
+    expect(fsMockState.readFileSyncCalls).toBeGreaterThan(afterFirst);
+    expect(second[0].turns[0].text).toBe("beta");
+  });
+
+  it("shares the cache across the sync and async discovery paths", async () => {
+    writeSession("a.jsonl", "alpha");
+    const sync = discoverSessions(root);
+    const afterSync = fsMockState.readFileSyncCalls;
+
+    const asy = await discoverSessionsAsync(root);
+    expect(fsMockState.readFileSyncCalls).toBe(afterSync);
+    expect(asy[0]).toBe(sync[0]);
+  });
+
+  it("bounds the cache: overflowing clears and re-parses on the next call", () => {
+    for (let i = 0; i < OUTLINE_CACHE_MAX + 1; i++) {
+      writeSession(`s${String(i).padStart(4, "0")}.jsonl`, `c${i}`);
+    }
+    const first = discoverSessions(root);
+    expect(first).toHaveLength(OUTLINE_CACHE_MAX + 1);
+    const afterFirst = fsMockState.readFileSyncCalls;
+
+    // The (MAX+1)-th insertion cleared the cache (full-clear overflow), so
+    // the next call must re-read at least one file instead of all hits.
+    const second = discoverSessions(root);
+    expect(second).toHaveLength(OUTLINE_CACHE_MAX + 1);
+    expect(fsMockState.readFileSyncCalls).toBeGreaterThan(afterFirst);
+  });
+
+  it("clearSessionOutlineCache() forces a re-parse", () => {
+    writeSession("a.jsonl", "alpha");
+    discoverSessions(root);
+    const afterFirst = fsMockState.readFileSyncCalls;
+
+    clearSessionOutlineCache();
+    discoverSessions(root);
+    expect(fsMockState.readFileSyncCalls).toBeGreaterThan(afterFirst);
   });
 });

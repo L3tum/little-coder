@@ -12,9 +12,28 @@ interface ToolCallEvent {
 // Port of checkpoint/hooks.py. Snapshots a file's contents before a Write
 // or Edit tool modifies it. First-write-wins per session (don't re-backup
 // a file already tracked this session). Backups land in
-// ~/.little-coder/checkpoints/<session>/.
+// ~/.little-coder/checkpoints/<session>/. The tracked map is BOUNDED: a
+// long-lived process accumulates one entry per session forever, so at most
+// MAX_TRACKED_SESSIONS sessions are kept (Map insertion order) — the
+// oldest-inserted is evicted first, never the current session.
+const MAX_TRACKED_SESSIONS = 10;
+let currentSessionId = "default";
 
 const tracked = new Map<string, Set<string>>(); // sessionId -> absolute paths
+
+/**
+ * Test hook: reset the bounded tracked map, and invoke the backup path
+ * directly with an arbitrary session id — the handler flow can only insert
+ * the CURRENT session (and the current session is always the newest entry,
+ * so the "never evict the current session" guard is unreachable through
+ * the handlers and needs a direct call to exercise).
+ */
+export const __checkpointTest = {
+  resetTracked: (): void => {
+    tracked.clear();
+  },
+  backupIfNeeded,
+};
 
 function checkpointDir(sessionId: string): string {
   const dir = join(homedir(), ".little-coder", "checkpoints", sessionId);
@@ -32,6 +51,14 @@ function backupIfNeeded(sessionId: string, filePath: string): void {
   if (!session) {
     session = new Set();
     tracked.set(sessionId, session);
+    // Bound the map: evict the oldest-inserted session (never the current
+    // one — it must keep first-write-wins for the life of the session).
+    while (tracked.size > MAX_TRACKED_SESSIONS) {
+      const oldest = tracked.keys().next().value;
+      if (oldest === undefined) break;
+      if (oldest === currentSessionId) break; // current session pins the cap
+      tracked.delete(oldest);
+    }
   }
   if (session.has(filePath)) return;
   session.add(filePath);
@@ -55,8 +82,6 @@ function backupIfNeeded(sessionId: string, filePath: string): void {
 }
 
 export default function (pi: ExtensionAPI) {
-  let currentSessionId = "default";
-
   pi.on("session_start", async (_event, ctx) => {
     currentSessionId =
       ctx.sessionManager.getSessionFile()?.split("/").pop() ?? "default";

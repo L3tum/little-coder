@@ -2,6 +2,8 @@
  * Helpers for parsing Pi JSON mode events and summarizing subagent results.
  */
 
+import { createHash } from "node:crypto";
+
 // Cap for error text surfaced in tool results: a chatty child (stack-dump
 // loop, huge stderr) must not bloat the model's context with a multi-MB
 // tool-result string. The tail is dropped with an explicit marker; this is
@@ -57,7 +59,10 @@ function stableStringify(value) {
 }
 
 function getMessageSignature(message) {
-  return stableStringify(message);
+  return createHash("sha256")
+    .update(stableStringify(message))
+    .digest("hex")
+    .slice(0, 16);
 }
 
 function updateAssistantMetadata(result, message) {

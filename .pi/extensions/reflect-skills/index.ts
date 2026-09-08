@@ -8,7 +8,10 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { outlineText, discoverSessions } from "../_shared/session-history.ts";
+import {
+  outlineText,
+  discoverSessionsAsync,
+} from "../_shared/session-history.ts";
 import { listSkillCatalog } from "../_shared/skill-catalog.ts";
 
 export interface Proposal {
@@ -99,10 +102,9 @@ function missedInjectionSuggestions(context: string): string {
   );
 }
 
-function proposalFromRecent(guidance = ""): Proposal {
-  const recent =
-    discoverSessions().find((s) => s.cwd === process.cwd()) ??
-    discoverSessions()[0];
+async function proposalFromRecent(guidance = ""): Promise<Proposal> {
+  const sessions = await discoverSessionsAsync();
+  const recent = sessions.find((s) => s.cwd === process.cwd()) ?? sessions[0];
   const name = slug(
     `session-reflection-${new Date().toISOString().slice(0, 10)}`,
   );
@@ -162,7 +164,7 @@ function denyProposal(idx: number): string {
   return "Reflection proposal discarded.";
 }
 
-function editProposal(args: string): string {
+function editProposal(args: string): Promise<string> {
   const parts = args.trim().split(/\s+/);
   const maybeIndex = Number(parts[1]);
   const idx =
@@ -172,11 +174,14 @@ function editProposal(args: string): string {
     .join(" ")
     .trim();
   const current = queue[idx];
-  if (!current) return "No such reflection proposal.";
-  if (!guidance) return "Usage: /reflect-review edit [n] <guidance>";
-  queue[idx] = proposalFromRecent(guidance);
-  recordHistory("edit", { name: queue[idx].name, guidance });
-  return `Regenerated reflection proposal ${idx + 1} with edit guidance.`;
+  if (!current) return Promise.resolve("No such reflection proposal.");
+  if (!guidance)
+    return Promise.resolve("Usage: /reflect-review edit [n] <guidance>");
+  return (async () => {
+    queue[idx] = await proposalFromRecent(guidance);
+    recordHistory("edit", { name: queue[idx].name, guidance });
+    return `Regenerated reflection proposal ${idx + 1} with edit guidance.`;
+  })();
 }
 
 export default function (pi: ExtensionAPI) {
@@ -184,7 +189,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "Draft a user-level skill proposal from bounded recent session breadcrumbs",
     handler: async (_args, ctx) => {
-      const p = proposalFromRecent();
+      const p = await proposalFromRecent();
       queue.push(p);
       recordHistory("propose", { name: p.name });
       const idx = queue.length;
@@ -227,7 +232,7 @@ export default function (pi: ExtensionAPI) {
         if (action === "deny")
           return ctx.ui?.notify?.(denyProposal(proposalIndex(text)), "info");
         if (action === "edit")
-          return ctx.ui?.notify?.(editProposal(text), "info");
+          return ctx.ui?.notify?.(await editProposal(text), "info");
         return ctx.ui?.notify?.(renderQueue(), "info");
       } catch (e) {
         return ctx.ui?.notify?.(

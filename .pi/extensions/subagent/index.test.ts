@@ -10,6 +10,7 @@ import {
   utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { freemem } from "node:os";
 import { join } from "node:path";
 import {
   agentsForPrompt,
@@ -18,11 +19,61 @@ import {
   getTrustedProjectAgentDirs,
   __subagentTest,
 } from "./index.ts";
-import { discoverAgents, discoverAgentsWithStarter } from "./agents.ts";
+import {
+  discoverAgents,
+  discoverAgentsWithStarter,
+  __resetAgentDiscoveryCache,
+} from "./agents.ts";
 import { emptyUsage, type SingleResult } from "./types.ts";
 import subagentExtension from "./index.ts";
 import { settingsPath, getMaxConcurrency } from "./settings.ts";
+import { BYTES_PER_SLOT } from "../_shared/concurrency.mjs";
 import { createMockPi } from "../_shared/test-mock.ts";
+
+// Counting node:fs seam for the discovery freshness-cache tests: the
+// node:fs namespace is not spy-able in-place, so the two reads discovery
+// performs (readdirSync / readFileSync) are wrapped in a transparent
+// counter. All other tests are unaffected (pure pass-through).
+const mockFsCounts = { readdirSync: 0, readFileSync: 0 };
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    readdirSync: (...args: Parameters<typeof actual.readdirSync>) => {
+      mockFsCounts.readdirSync += 1;
+      return actual.readdirSync(...args);
+    },
+    readFileSync: (...args: Parameters<typeof actual.readFileSync>) => {
+      mockFsCounts.readFileSync += 1;
+      return actual.readFileSync(...args);
+    },
+  };
+});
+
+// freemem seam for the /max-concurrency RAM-cap reporting tests (the
+// node:os namespace is not spy-able in-place). Default: the REAL
+// implementation; tests pin a specific free-memory value via
+// mockImplementationOnce.
+vi.mock("node:os", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:os")>();
+  return { ...actual, freemem: vi.fn(actual.freemem) };
+});
+
+// runAgent seam for the parallel progress-throttle test: default to the
+// REAL runner, tests replace the child run per task via the behavior hook.
+const mockRunAgentState: {
+  behavior?: (opts: any) => Promise<SingleResult>;
+} = {};
+vi.mock("./runner.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./runner.js")>();
+  return {
+    ...actual,
+    runAgent: (opts: any) =>
+      mockRunAgentState.behavior
+        ? mockRunAgentState.behavior(opts)
+        : actual.runAgent(opts),
+  };
+});
 
 function result(agent: string, exitCode: number, stderr = ""): SingleResult {
   return {
@@ -110,6 +161,75 @@ describe("subagent agent discovery", () => {
     expect(output).toContain("PLAN");
     expect(output).toContain("RESEARCH");
     expect(output).toContain("COMPOSE");
+  });
+});
+
+describe("subagent agent-discovery freshness cache", () => {
+  let tmp: string;
+  let oldConfigDir: string | undefined;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "lc-subagent-discovery-cache-"));
+    oldConfigDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = join(tmp, "user-config");
+    __resetAgentDiscoveryCache();
+  });
+
+  afterEach(() => {
+    if (oldConfigDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldConfigDir;
+    rmSync(tmp, { recursive: true, force: true });
+    __resetAgentDiscoveryCache();
+  });
+
+  it("hits the 'both'-scope cache across calls and invalidates when the agents dir changes", () => {
+    const userAgents = join(tmp, "user-config", "agents");
+    const project = join(tmp, "repo", "pkg");
+    mkdirSync(userAgents, { recursive: true });
+    mkdirSync(join(tmp, "repo", ".pi", "agents"), { recursive: true });
+    writeFileSync(
+      join(userAgents, "helper.md"),
+      "---\nname: helper\ndescription: user helper\n---\nUser prompt\n",
+    );
+
+    const before = mockFsCounts.readdirSync;
+    const first = discoverAgents(project, "both");
+    expect(mockFsCounts.readdirSync).toBeGreaterThan(before);
+    const afterFirst = mockFsCounts.readdirSync;
+
+    // Cache hit: no additional directory scans, same cached result object.
+    const second = discoverAgents(project, "both");
+    expect(mockFsCounts.readdirSync).toBe(afterFirst);
+    expect(second).toBe(first);
+
+    // A new file in the user dir changes its freshness key → miss → re-read
+    // (utimesSync forces a DISTINCT mtime, like the settings tests do, so
+    // coarse-granularity filesystems cannot produce a false hit).
+    writeFileSync(
+      join(userAgents, "helper2.md"),
+      "---\nname: helper2\ndescription: user helper 2\n---\nPrompt 2\n",
+    );
+    const t = new Date(Date.now() + 60_000);
+    utimesSync(userAgents, t, t);
+    const third = discoverAgents(project, "both");
+    expect(mockFsCounts.readdirSync).toBeGreaterThan(afterFirst);
+    expect(third.agents.some((a) => a.name === "helper2")).toBe(true);
+  });
+
+  it("leaves non-'both' scopes uncached (always fresh)", () => {
+    const userAgents = join(tmp, "user-config", "agents");
+    mkdirSync(userAgents, { recursive: true });
+    writeFileSync(
+      join(userAgents, "helper.md"),
+      "---\nname: helper\ndescription: user helper\n---\nUser prompt\n",
+    );
+
+    const before = mockFsCounts.readdirSync;
+    discoverAgents(tmp, "user");
+    const afterFirst = mockFsCounts.readdirSync;
+    expect(afterFirst).toBeGreaterThan(before);
+    discoverAgents(tmp, "user");
+    expect(mockFsCounts.readdirSync).toBeGreaterThan(afterFirst);
   });
 });
 
@@ -509,9 +629,14 @@ describe("/max-concurrency command", () => {
     testHome = mkdtempSync(join(tmpdir(), "lc-max-concurrency-"));
     process.env.PI_CODING_AGENT_DIR = join(testHome, "user-config");
     __subagentTest.__resetSettingsCache();
+    // Pin free memory HIGH so the RAM-aware effective cap (which can only
+    // LOWER the configured value) never binds in the baseline reporting
+    // tests; the dedicated RAM-binds test overrides a single call.
+    vi.mocked(freemem).mockImplementation(() => BYTES_PER_SLOT * 1024);
   });
 
   afterEach(() => {
+    vi.mocked(freemem).mockReset();
     if (origAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = origAgentDir;
     rmSync(testHome, { recursive: true, force: true });
@@ -519,12 +644,30 @@ describe("/max-concurrency command", () => {
   });
 
   /** Register the extension on a mock pi and return the command defs. */
-  function register(): Record<string, { description: string; handler: (args: unknown, ctx: unknown) => Promise<void> }> {
+  function register(): Record<
+    string,
+    {
+      description: string;
+      handler: (args: unknown, ctx: unknown) => Promise<void>;
+    }
+  > {
     const { pi } = createMockPi();
-    const commands: Record<string, { description: string; handler: (args: unknown, ctx: unknown) => Promise<void> }> = {};
+    const commands: Record<
+      string,
+      {
+        description: string;
+        handler: (args: unknown, ctx: unknown) => Promise<void>;
+      }
+    > = {};
     (pi as unknown as Record<string, unknown>).registerFlag = vi.fn();
     (pi as unknown as Record<string, unknown>).registerCommand = vi.fn(
-      (name: string, def: { description: string; handler: (args: unknown, ctx: unknown) => Promise<void> }) => {
+      (
+        name: string,
+        def: {
+          description: string;
+          handler: (args: unknown, ctx: unknown) => Promise<void>;
+        },
+      ) => {
         commands[name] = def;
       },
     );
@@ -549,14 +692,23 @@ describe("/max-concurrency command", () => {
   it("reports a saved value", async () => {
     const sp = settingsPath();
     mkdirSync(join(sp, ".."), { recursive: true });
-    writeFileSync(
-      sp,
-      JSON.stringify({ little_coder: { max_concurrency: 5 } }),
-    );
+    writeFileSync(sp, JSON.stringify({ little_coder: { max_concurrency: 5 } }));
     const cmd = register()["max-concurrency"];
     const notify = vi.fn();
     await cmd.handler("", { ui: { notify } });
     expect(notify).toHaveBeenCalledWith("Max concurrency is 5.", "info");
+  });
+
+  it("surfaces the RAM-limited effective cap when free memory binds", async () => {
+    const cmd = register()["max-concurrency"];
+    // Only 2 x 512 MB free: effective cap binds below the configured 8.
+    vi.mocked(freemem).mockImplementationOnce(() => BYTES_PER_SLOT * 2);
+    const notify = vi.fn();
+    await cmd.handler(undefined, { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      "Max concurrency is 8 (effective 2 — limited by free RAM).",
+      "info",
+    );
   });
 
   it("sets a positive int and notifies with the saved path", async () => {
@@ -631,5 +783,97 @@ describe("/max-concurrency command", () => {
       "info",
     );
     expect(getMaxConcurrency()).toBe(101);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Parallel progress throttling — the per-child-event emitProgress calls are
+// coalesced to ≤ 4 Hz (shared trailing throttle); the initial and each
+// child's FINAL emitProgress stay immediate, and the trailing timer is
+// cleared in the finally so nothing leaks after the tool result returns.
+// ---------------------------------------------------------------------------
+describe("subagent parallel progress throttling", () => {
+  let tmp: string;
+  let oldConfigDir: string | undefined;
+
+  function registerTools(): Array<{ name: string; execute: Function }> {
+    const tools: Array<{ name: string; execute: Function }> = [];
+    const { pi } = createMockPi();
+    const p: any = pi;
+    p.registerFlag = vi.fn();
+    p.registerCommand = vi.fn();
+    p.getFlag = vi.fn(() => undefined);
+    p.registerTool = (def: { name: string; execute: Function }) =>
+      tools.push(def);
+    subagentExtension(p as never);
+    return tools;
+  }
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "lc-subagent-parallel-"));
+    oldConfigDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = join(tmp, "user-config");
+    __resetAgentDiscoveryCache();
+    mockRunAgentState.behavior = undefined;
+  });
+
+  afterEach(() => {
+    if (oldConfigDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldConfigDir;
+    rmSync(tmp, { recursive: true, force: true });
+    __resetAgentDiscoveryCache();
+    mockRunAgentState.behavior = undefined;
+  });
+
+  it("coalesces per-child streaming updates; final per-child updates stay immediate", async () => {
+    const tools = registerTools();
+    const tool = tools.find((t) => t.name === "subagent");
+    expect(tool).toBeTruthy();
+
+    const updates: string[] = [];
+    let burstEvents = 0;
+    mockRunAgentState.behavior = async (opts) => {
+      // A burst of child streaming events — each one used to re-render the
+      // parent TUI before the throttle landed.
+      for (let i = 0; i < 8; i++) {
+        burstEvents += 1;
+        opts.onUpdate?.({
+          content: [{ type: "text", text: `streaming ${i}` }],
+          details: { results: [result(opts.agentName, -1)] },
+        });
+      }
+      return result(opts.agentName, 0);
+    };
+
+    const out = await tool.execute(
+      "call-1",
+      {
+        tasks: [
+          { agent: "A", task: "t1" },
+          { agent: "B", task: "t2" },
+        ],
+      },
+      undefined, // signal
+      (u: any) => {
+        const part = u.content?.find((c: any) => c.type === "text");
+        if (part) updates.push(part.text);
+      },
+      { cwd: tmp, hasUI: false },
+    );
+
+    expect(burstEvents).toBe(16); // both children bursted 8 events
+    // 16 child events + 2 finalizations collapsed into: 1 initial + one
+    // immediate final emit per child (the un-throttled path would have
+    // emitted ≥ 18).
+    expect(updates.length).toBeGreaterThanOrEqual(3);
+    expect(updates.length).toBeLessThanOrEqual(4);
+    expect(updates[updates.length - 1]).toContain("Parallel: 2/2 done");
+    expect(out.details.results).toHaveLength(2);
+
+    // The trailing emit is cleared in the finally — no stale progress
+    // update fires after the tool result is returned.
+    const countAtReturn = updates.length;
+    await new Promise((r) => setTimeout(r, 350));
+    expect(updates.length).toBe(countAtReturn);
   });
 });

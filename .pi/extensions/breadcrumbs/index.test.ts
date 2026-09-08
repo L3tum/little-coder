@@ -23,6 +23,8 @@ describe("breadcrumbs extension", () => {
   });
 
   it("read tool exposes bounded defaults and caps", async () => {
+    const root = mkdtempSync(join(tmpdir(), "lc-breadcrumbs-"));
+    process.env.PI_CODING_AGENT_DIR = root;
     let readTool: any;
     const pi: any = {
       registerCommand: () => {},

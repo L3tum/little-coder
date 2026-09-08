@@ -22,6 +22,17 @@ export const DEFAULT_SLOT_WAIT_MS: number;
 export const DEFAULT_MAX_WAIT_MS: number;
 /** Default onWait re-notify throttle (ms) while the pool stays full. */
 export const NOTIFY_THROTTLE_MS: number;
+/**
+ * RAM budget per concurrently running agent slot (v1 constant; an optional
+ * user setting is a named follow-up). A slot is a FULL pi process
+ * (~300–500 MB RSS).
+ */
+export const BYTES_PER_SLOT: number;
+/**
+ * Floor for the RAM-limited effective cap (matches the /max-concurrency ≥2
+ * self-deadlock floor).
+ */
+export const MIN_EFFECTIVE_CONCURRENCY: number;
 
 /**
  * Path of the shared slot state file:
@@ -38,6 +49,16 @@ export function concurrencyStatePath(): string;
  * file + key — keep the two readers in sync.
  */
 export function readMaxConcurrency(): number;
+
+/**
+ * RAM-aware effective concurrency cap:
+ * `max(2, min(configuredMax, floor(os.freemem() / BYTES_PER_SLOT)))`. Free
+ * memory only LOWERS the configured cap; the floor guards low-memory
+ * machines from starving to 0/1. A configured max below the floor is
+ * returned as-is. Any os.freemem() failure falls back to the configured
+ * max (fail-safe). NEVER throws.
+ */
+export function effectiveMaxConcurrency(configuredMax?: number): number;
 
 /**
  * Whether a pid refers to a live process (kill(pid, 0): ESRCH → false,
@@ -84,17 +105,18 @@ export type AcquireSlotResult =
 
 /**
  * Acquire one global slot, waiting (poll + retry under the shared settings
- * lock) while the pool is full. `max` is re-read on every attempt. The queue
- * wait is bounded (default DEFAULT_MAX_WAIT_MS): on timeout it degrades to
+ * lock) while the pool is full. `max` is re-read on every attempt as the
+ * RAM-aware effective cap (effectiveMaxConcurrency). The queue wait is
+ * bounded (default DEFAULT_MAX_WAIT_MS): on timeout it degrades to
  * `{ ok: true, slotId: null, degraded: true }` (run anyway). NEVER rejects —
  * every failure degrades to run-anyway.
  */
-export function acquireSlot(opts?: AcquireSlotOptions): Promise<AcquireSlotResult>;
+export function acquireSlot(
+  opts?: AcquireSlotOptions,
+): Promise<AcquireSlotResult>;
 
 /**
  * Release a previously acquired slot. `null`/`undefined` is a no-op.
  * NEVER throws; the dead-pid reaper is the backstop for unreleased slots.
  */
-export function releaseSlot(
-  slotId: string | null | undefined,
-): Promise<void>;
+export function releaseSlot(slotId: string | null | undefined): Promise<void>;

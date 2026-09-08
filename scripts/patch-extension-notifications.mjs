@@ -638,9 +638,7 @@ const hasCurrentModelIdentity = (message: unknown, model: any): boolean => {`,
       "hooks",
       "before-compact.ts",
     ],
-    alreadyAppliedText: [
-      "pi-core owns the resume for overflow recovery",
-    ],
+    alreadyAppliedText: ["pi-core owns the resume for overflow recovery"],
     oldText: `          // Safety: session may have ended during the defer window
           if (ctx.isIdle() && !completion.willRetry) return;
 

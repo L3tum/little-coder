@@ -177,6 +177,11 @@ export function getSubagentLevel(): SubagentLevel {
  * readMaxConcurrency() reads the SAME settingsPath() file + key — keep the
  * two readers in sync. Invalid / non-positive → default 8; a fractional
  * value ≥ 1 is floored to an integer.
+ *
+ * Note: the slot pool (concurrency.mjs) applies a RAM-aware EFFECTIVE cap
+ * (effectiveMaxConcurrency: free-memory budget per slot, floor 2) that can
+ * only lower this value; the /max-concurrency command reports the effective
+ * cap when it binds.
  */
 export function getMaxConcurrency(): number {
   const raw = readSettings().little_coder?.max_concurrency;

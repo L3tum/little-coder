@@ -1,6 +1,8 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
+import { fileFreshnessKey } from "./freshness.mjs";
 
 export interface SessionTurn {
   role: string;
@@ -48,13 +50,70 @@ function eventText(obj: any): string {
   return "";
 }
 
-export function parseSessionFile(path: string): SessionOutline | undefined {
+// ---------------------------------------------------------------------------
+// Session-outline freshness cache
+// ---------------------------------------------------------------------------
+// discoverSessions()/discoverSessionsAsync() used to fully re-parse every
+// line of every session JSONL on each call (summarizeCosts, /breadcrumbs,
+// reflect-skills, searchSessionsWithMode all pay it). The cache keys each
+// file by its lstat freshness (one syscall, no open/read): on hit the parse
+// is skipped entirely. Bounded at OUTLINE_CACHE_MAX entries with a full
+// clear when exceeded — outlines are small relative to the full JSONL they
+// replace, and the overflow check is one lstat per miss. Cache-hit entries
+// return the SAME outline object; all in-repo consumers treat outlines as
+// read-only (searchSessions spreads them, summarizeCosts only reads).
+const outlineCache = new Map<
+  string,
+  { key: string; outline: SessionOutline }
+>();
+const OUTLINE_CACHE_MAX = 2000;
+
+/** Test helper: drop the session-outline freshness cache. */
+export function clearSessionOutlineCache(): void {
+  outlineCache.clear();
+}
+
+function cachePut(
+  path: string,
+  key: string | null,
+  outline: SessionOutline,
+): void {
+  if (outlineCache.size >= OUTLINE_CACHE_MAX && !outlineCache.has(path)) {
+    outlineCache.clear();
+  }
+  outlineCache.set(path, { key: key ?? "missing", outline });
+}
+
+function cachedParseSessionFile(path: string): SessionOutline | undefined {
+  const key = fileFreshnessKey(path);
+  const hit = outlineCache.get(path);
+  if (hit && hit.key === key) return hit.outline;
+  const outline = parseSessionFile(path);
+  if (outline) cachePut(path, key, outline);
+  return outline;
+}
+
+async function cachedParseSessionFileAsync(
+  path: string,
+): Promise<SessionOutline | undefined> {
+  const key = fileFreshnessKey(path);
+  const hit = outlineCache.get(path);
+  if (hit && hit.key === key) return hit.outline;
+  const outline = await parseSessionFileAsync(path);
+  if (outline) cachePut(path, key, outline);
+  return outline;
+}
+
+function parseSessionContent(
+  content: string,
+  path: string,
+): SessionOutline | undefined {
   try {
     const turns: SessionTurn[] = [];
     let cwd: string | undefined;
     let project: string | undefined;
     let date: string | undefined;
-    for (const line of readFileSync(path, "utf-8").split("\n")) {
+    for (const line of content.split("\n")) {
       if (!line.trim()) continue;
       let obj: any;
       try {
@@ -95,10 +154,42 @@ export function parseSessionFile(path: string): SessionOutline | undefined {
   }
 }
 
+export function parseSessionFile(path: string): SessionOutline | undefined {
+  try {
+    return parseSessionContent(readFileSync(path, "utf-8"), path);
+  } catch {
+    return undefined;
+  }
+}
+
+export async function parseSessionFileAsync(
+  path: string,
+): Promise<SessionOutline | undefined> {
+  try {
+    const content = await readFile(path, "utf-8");
+    return parseSessionContent(content, path);
+  } catch {
+    return undefined;
+  }
+}
+
 export function discoverSessions(base = agentDir()): SessionOutline[] {
   const dir = join(base, "sessions");
   return walkJsonl(dir)
-    .map(parseSessionFile)
+    .map(cachedParseSessionFile)
+    .filter((x): x is SessionOutline => !!x)
+    .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+}
+
+export async function discoverSessionsAsync(
+  base = agentDir(),
+): Promise<SessionOutline[]> {
+  const dir = join(base, "sessions");
+  const paths = walkJsonl(dir);
+  const results = await Promise.all(
+    paths.map((p) => cachedParseSessionFileAsync(p)),
+  );
+  return results
     .filter((x): x is SessionOutline => !!x)
     .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
 }
@@ -135,22 +226,25 @@ export function lexicalSessionScore(
   let score = session.cwd === cwd ? 3 : 0;
   const project = (session.project ?? "").toLowerCase();
   const sessionCwd = (session.cwd ?? "").toLowerCase();
+  // Precompute lowered text and path boost once per turn
+  const loweredTurns = session.turns.map((t) => ({
+    lower: t.text.toLowerCase(),
+    pathBoost: /(?:^|[\s"'`])(?:\.?\.?\/)?[\w.-]+(?:\/[\w.-]+)+/.test(t.text)
+      ? 1.5
+      : 1,
+    role: t.role,
+    toolName: t.toolName,
+  }));
   for (const term of terms) {
     if (project.includes(term)) score += 3;
     if (sessionCwd.includes(term)) score += term.includes("/") ? 4 : 2;
-    for (const turn of session.turns) {
-      const text = turn.text.toLowerCase();
-      const hits = Math.min(termFrequency(text, term), 5);
+    for (const turn of loweredTurns) {
+      const hits = Math.min(termFrequency(turn.lower, term), 5);
       if (hits === 0) continue;
       const roleBoost =
         turn.role === "user" ? 3 : turn.role === "tool" ? 1.5 : 1;
-      const pathBoost = /(?:^|[\s"'`])(?:\.?\.?\/)?[\w.-]+(?:\/[\w.-]+)+/.test(
-        turn.text,
-      )
-        ? 1.5
-        : 1;
       const toolBoost = turn.toolName?.toLowerCase().includes(term) ? 2 : 1;
-      score += hits * roleBoost * pathBoost * toolBoost;
+      score += hits * roleBoost * turn.pathBoost * toolBoost;
     }
   }
   return score;
@@ -177,7 +271,7 @@ export function searchSessions(
 export async function searchSessionsWithMode(
   query: string,
   mode = "lexical",
-  sessions = discoverSessions(),
+  sessions?: SessionOutline[],
   cwd = process.cwd(),
   limit = 5,
 ): Promise<{
@@ -187,6 +281,7 @@ export async function searchSessionsWithMode(
   mode: string;
   note?: string;
 }> {
+  if (sessions === undefined) sessions = await discoverSessionsAsync();
   if (mode !== "semantic")
     return {
       rows: searchSessions(query, sessions, cwd, limit),

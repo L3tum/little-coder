@@ -1,13 +1,22 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import {
-  discoverSessions,
+  discoverSessionsAsync,
   parseSessionFile,
   searchSessions,
 } from "../_shared/session-history.ts";
 
-function renderSearch(query: string, limit: number, mode = "lexical"): string {
-  const rows = searchSessions(query, discoverSessions(), process.cwd(), limit);
+async function renderSearch(
+  query: string,
+  limit: number,
+  mode = "lexical",
+): Promise<string> {
+  const rows = searchSessions(
+    query,
+    await discoverSessionsAsync(),
+    process.cwd(),
+    limit,
+  );
   const modeNote =
     mode === "semantic"
       ? "Semantic session search is not initialized; using lexical fallback.\n\n"
@@ -32,7 +41,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("breadcrumbs", {
     description: "Search prior session outlines: /breadcrumbs <query>",
     handler: async (args, ctx) =>
-      ctx.ui?.notify?.(renderSearch(String(args ?? ""), 5), "info"),
+      ctx.ui?.notify?.(await renderSearch(String(args ?? ""), 5), "info"),
   });
 
   pi.registerTool({
@@ -57,7 +66,7 @@ export default function (pi: ExtensionAPI) {
         content: [
           {
             type: "text",
-            text: renderSearch(query, Math.min(limit ?? 5, 20), mode),
+            text: await renderSearch(query, Math.min(limit ?? 5, 20), mode),
           },
         ],
         details: { mode: mode === "semantic" ? "lexical-fallback" : "lexical" },
@@ -95,7 +104,7 @@ export default function (pi: ExtensionAPI) {
       _id,
       { session, cursor, maxTurns, maxCharacters, includeToolOutput },
     ): Promise<any> {
-      const sessions = discoverSessions();
+      const sessions = await discoverSessionsAsync();
       const found = sessions.find(
         (s) => s.id === session || s.path === session || s.id.endsWith(session),
       );

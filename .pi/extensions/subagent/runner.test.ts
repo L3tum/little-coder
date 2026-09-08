@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, vi } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -57,6 +57,9 @@ const startedSubprocesses: Array<{
   args: string[];
   child: import("node:events").EventEmitter & Record<string, unknown>;
 }> = [];
+// Per-test child behavior hook (streaming coalescing tests): when set, the
+// mock defers completion to the hook instead of closing immediately.
+const spawnMockState: { behavior?: (child: any) => void } = {};
 vi.mock("../_shared/subprocess.js", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("../_shared/subprocess.js")>();
@@ -67,16 +70,20 @@ vi.mock("../_shared/subprocess.js", async (importOriginal) => {
       args: readonly string[] = [],
       options: Record<string, unknown> = {},
     ) => {
-      const child: import("node:events").EventEmitter & Record<string, unknown> =
-        new EventEmitter() as never;
+      const child: import("node:events").EventEmitter &
+        Record<string, unknown> = new EventEmitter() as never;
       child.pid = process.pid;
       child.stdin = new PassThrough();
       child.stdout = new PassThrough();
       child.stderr = new PassThrough();
       child.kill = vi.fn(() => true);
       startedSubprocesses.push({ command, args: [...args], child });
-      // Complete immediately: exit 0, no output.
-      queueMicrotask(() => child.emit("close", 0, null));
+      if (spawnMockState.behavior) {
+        spawnMockState.behavior(child);
+      } else {
+        // Complete immediately: exit 0, no output.
+        queueMicrotask(() => child.emit("close", 0, null));
+      }
       return {
         id: startedSubprocesses.length,
         name: (options.name as string) ?? command,
@@ -356,9 +363,7 @@ describe("runAgent global concurrency gate", () => {
     expect(result.exitCode).toBe(0);
     expect(
       updates.some((t) =>
-        t.includes(
-          "Queued — waiting for a free instance slot (4/4 running)…",
-        ),
+        t.includes("Queued — waiting for a free instance slot (4/4 running)…"),
       ),
     ).toBe(true);
     expect(releaseSlotMock).toHaveBeenCalledWith("gate-slot");
@@ -754,5 +759,129 @@ describe("withTransientRetry", () => {
     );
     // Attempt numbering is clamped: never a zero/negative delay.
     expect(computeRetryBackoffMs(0, () => 0)).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runAgent streaming update coalescing (the shared trailing-edge throttle)
+// ---------------------------------------------------------------------------
+// A burst of significant child stdout lines previously fired one parent TUI
+// re-render per line; the throttle coalesces to ≤ 4 Hz (trailing edge) and
+// the FINAL update flushes immediately at finalization. On failure/abort the
+// throttle is cleared so no stale "(running...)"-shaped update leaks out.
+
+describe("runAgent streaming update coalescing", () => {
+  const baseOpts = {
+    cwd: process.cwd(),
+    delegationMode: "spawn" as const,
+    parentDepth: 0,
+    parentAgentStack: [] as string[],
+    maxDepth: 3,
+    preventCycles: true,
+    makeDetails: (results: SingleResult[]) => ({
+      mode: "single" as const,
+      delegationMode: "spawn" as const,
+      projectAgentsDir: null,
+      results,
+    }),
+  };
+  const testAgent = {
+    name: "COALESCE-AGENT",
+    description: "test",
+    systemPrompt: "",
+    source: "user" as const,
+    filePath: "/tmp/coalesce-agent.md",
+  };
+
+  /** One significant (message_end) child JSON line with unique content. */
+  const line = (n: number) =>
+    JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        model: "coalesce-test",
+        content: [{ type: "text", text: `step ${n}` }],
+      },
+    });
+
+  function makeUpdates() {
+    const updates: string[] = [];
+    return {
+      updates,
+      onUpdate: (partial: any) => {
+        const part = partial.content?.find((c: any) => c.type === "text");
+        if (part) updates.push(part.text);
+      },
+    };
+  }
+
+  beforeEach(() => {
+    acquireSlotMock.mockReset();
+    acquireSlotMock.mockResolvedValue({ ok: true, slotId: "coalesce-slot" });
+    releaseSlotMock.mockReset();
+    releaseSlotMock.mockResolvedValue(undefined);
+    startedSubprocesses.length = 0;
+    spawnMockState.behavior = undefined;
+  });
+
+  afterEach(() => {
+    spawnMockState.behavior = undefined;
+  });
+
+  it("coalesces a burst of streaming lines into a single content-complete update", async () => {
+    // Emit + close are deferred to a microtask: startSubprocess returns
+    // before the runner attaches its stdout/close listeners, so synchronous
+    // events inside the hook would be lost (same reason the default mock
+    // path defers close).
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        for (let i = 0; i < 8; i++) {
+          child.stdout.emit("data", Buffer.from(`${line(i)}\n`));
+        }
+        child.emit("close", 0, null);
+      });
+    };
+    const { updates, onUpdate } = makeUpdates();
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+      onUpdate,
+    });
+    expect(result.exitCode).toBe(0);
+    // 8 significant lines collapsed into the single immediate finalization
+    // flush (the un-throttled path emitted 8), and the final state is
+    // content-complete (latest step, not "(running...)").
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toContain("step 7");
+    // The flush consumed the pending trailing emit — nothing leaks after
+    // the result is returned.
+    await new Promise((r) => setTimeout(r, 350));
+    expect(updates).toHaveLength(1);
+  });
+
+  it("clears the throttle on failure: no trailing update leaks after a failed child", async () => {
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        for (let i = 0; i < 3; i++) {
+          child.stdout.emit("data", Buffer.from(`${line(i)}\n`));
+        }
+        child.emit("close", 1, null);
+      });
+    };
+    const { updates, onUpdate } = makeUpdates();
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+      onUpdate,
+    });
+    expect(result.exitCode).toBe(1);
+    expect(updates).toHaveLength(0);
+    // The pending trailing emit was cleared at finalization.
+    await new Promise((r) => setTimeout(r, 350));
+    expect(updates).toHaveLength(0);
   });
 });

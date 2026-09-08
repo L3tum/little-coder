@@ -25,7 +25,22 @@ import {
   pidAlive,
   DEFAULT_MAX_CONCURRENCY,
   CONCURRENCY_STATE_FILE,
+  BYTES_PER_SLOT,
+  MIN_EFFECTIVE_CONCURRENCY,
+  effectiveMaxConcurrency,
 } from "./concurrency.mjs";
+import { freemem } from "node:os";
+
+// The concurrency module reads os.freemem() to compute the RAM-aware
+// effective cap. Mock it with the REAL implementation as the default so the
+// rest of the suite behaves exactly as on the host machine; individual tests
+// override a single call with mockImplementationOnce (effectiveMaxConcurrency
+// reads freemem exactly once per call). This must stay a module mock because
+// the node:os namespace is not spy-able in-place.
+vi.mock("node:os", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:os")>();
+  return { ...actual, freemem: vi.fn(actual.freemem) };
+});
 
 const tmpRoots: string[] = [];
 const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -47,11 +62,9 @@ function readState(): { slots: unknown[] } {
 /** Find a pid that is (almost certainly) dead: spawn a node child and wait. */
 function getDeadPid(): Promise<number> {
   return new Promise((resolve) => {
-    const child = spawn(
-      process.execPath,
-      ["-e", "setTimeout(() => {}, 50)"],
-      { stdio: "ignore" },
-    );
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 50)"], {
+      stdio: "ignore",
+    });
     child.on("exit", () => resolve(child.pid as number));
   });
 }
@@ -79,14 +92,18 @@ describe("concurrencyStatePath", () => {
 });
 
 describe("readMaxConcurrency", () => {
-  const settingsPath = () => join(process.env.PI_CODING_AGENT_DIR!, "settings.json");
+  const settingsPath = () =>
+    join(process.env.PI_CODING_AGENT_DIR!, "settings.json");
 
   it("defaults to 8 when the settings file is missing", () => {
     expect(readMaxConcurrency()).toBe(DEFAULT_MAX_CONCURRENCY);
   });
 
   it("returns a valid positive integer", () => {
-    writeRaw(settingsPath(), JSON.stringify({ little_coder: { max_concurrency: 3 } }));
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({ little_coder: { max_concurrency: 3 } }),
+    );
     expect(readMaxConcurrency()).toBe(3);
   });
 
@@ -110,8 +127,53 @@ describe("readMaxConcurrency", () => {
   });
 
   it("floors a fractional value >= 1", () => {
-    writeRaw(settingsPath(), JSON.stringify({ little_coder: { max_concurrency: 7.9 } }));
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({ little_coder: { max_concurrency: 7.9 } }),
+    );
     expect(readMaxConcurrency()).toBe(7);
+  });
+});
+
+describe("effectiveMaxConcurrency (RAM-aware cap)", () => {
+  it("applies the free-memory budget when it is below the configured max", () => {
+    vi.mocked(freemem).mockImplementationOnce(() => BYTES_PER_SLOT * 3);
+    expect(effectiveMaxConcurrency(8)).toBe(3);
+    // Sub-one-slot free memory floors to the minimum, not 0.
+    vi.mocked(freemem).mockImplementationOnce(() => BYTES_PER_SLOT - 1);
+    expect(effectiveMaxConcurrency(8)).toBe(MIN_EFFECTIVE_CONCURRENCY);
+  });
+
+  it("keeps the configured max when free memory is plentiful", () => {
+    vi.mocked(freemem).mockImplementationOnce(() => BYTES_PER_SLOT * 1024);
+    expect(effectiveMaxConcurrency(8)).toBe(8);
+    expect(effectiveMaxConcurrency(2)).toBe(2);
+  });
+
+  it("honors the floor of 2 when free memory is ~0", () => {
+    vi.mocked(freemem).mockImplementationOnce(() => 0);
+    expect(effectiveMaxConcurrency(8)).toBe(MIN_EFFECTIVE_CONCURRENCY);
+  });
+
+  it("fails safe to the configured max when freemem throws", () => {
+    vi.mocked(freemem).mockImplementationOnce(() => {
+      throw new Error("synthetic freemem failure");
+    });
+    expect(effectiveMaxConcurrency(6)).toBe(6);
+  });
+
+  it("returns a configured max below the floor as-is (explicit settings win)", () => {
+    vi.mocked(freemem).mockImplementationOnce(() => 0);
+    expect(effectiveMaxConcurrency(1)).toBe(1);
+  });
+
+  it("defaults to readMaxConcurrency() when no argument is given", () => {
+    writeRaw(
+      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+      JSON.stringify({ little_coder: { max_concurrency: 4 } }),
+    );
+    vi.mocked(freemem).mockImplementationOnce(() => BYTES_PER_SLOT * 100);
+    expect(effectiveMaxConcurrency()).toBe(4);
   });
 });
 

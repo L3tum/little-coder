@@ -5,9 +5,7 @@ vi.mock("../_shared/concurrency.mjs", () => ({
   releaseSlot: vi.fn(),
 }));
 
-import extension, {
-  __resetConcurrencyExtensionTestState,
-} from "./index.ts";
+import extension, { __resetConcurrencyExtensionTestState } from "./index.ts";
 import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
 import { createMockPi } from "../_shared/test-mock.ts";
 
@@ -147,4 +145,3 @@ describe("concurrency extension: session slot gate", () => {
     expect(releaseMock).toHaveBeenCalledTimes(1);
   });
 });
-

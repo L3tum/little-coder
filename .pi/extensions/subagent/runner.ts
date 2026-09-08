@@ -7,6 +7,7 @@
 import { spawn } from "node:child_process";
 import { startSubprocess } from "../_shared/subprocess.js";
 import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
+import { createTrailingThrottle } from "../_shared/throttle.mjs";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -674,6 +675,14 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       });
     };
 
+    // Coalesce the per-line streaming updates to ≤ 4 Hz (trailing edge, the
+    // emit re-reads attemptResult so the latest state always wins). A burst
+    // of child stdout lines previously fired one parent TUI re-render each;
+    // the FINAL update flushes immediately at finalization below, and the
+    // throttle is cleared on failure/abort so no stale trailing emit leaks
+    // out after the child is gone.
+    const updateThrottle = createTrailingThrottle(emitUpdate);
+
     const piArgs = buildPiArgs(
       agent,
       promptTmpPath,
@@ -756,7 +765,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       };
 
       const flushLine = (line: string) => {
-        if (processPiJsonLine(line, attemptResult)) emitUpdate();
+        if (processPiJsonLine(line, attemptResult)) updateThrottle.update();
         maybeFinishFromAgentEnd();
       };
 
@@ -830,7 +839,17 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     });
 
     attemptResult.exitCode = exitCode;
-    return normalizeCompletedResult(attemptResult, wasAborted);
+    const normalized = normalizeCompletedResult(attemptResult, wasAborted);
+    if (isResultError(normalized)) {
+      // Failure/abort: the parent reports the failure result — no trailing
+      // "(running...)"-shaped update may leak out after the child is gone.
+      updateThrottle.clear();
+    } else {
+      // Finalization: deliver the final state immediately (never dropped by
+      // the trailing coalesce), so the last update is content-complete.
+      updateThrottle.flush();
+    }
+    return normalized;
   };
 
   try {

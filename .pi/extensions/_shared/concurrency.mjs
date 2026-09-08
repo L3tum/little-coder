@@ -41,6 +41,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { freemem } from "node:os";
 import { getAgentDir } from "./little-coder-settings.mjs";
 import { updateSettingsFile } from "./settings-write.mjs";
 
@@ -64,6 +65,18 @@ export const DEFAULT_MAX_WAIT_MS = 10 * 60 * 1000;
  * same count — avoids spamming the notice on every 500 ms poll.
  */
 export const NOTIFY_THROTTLE_MS = 5000;
+/**
+ * RAM budget per concurrently running agent slot (v1 constant; an optional
+ * user setting is a named follow-up). A slot is a FULL pi process
+ * (~300–500 MB RSS); 512 MB leaves headroom for working-set growth.
+ */
+export const BYTES_PER_SLOT = 512 * 1024 * 1024;
+/**
+ * Floor for the RAM-limited effective cap. The /max-concurrency command
+ * enforces the same floor (1 self-deadlocks a delegating session), so the
+ * RAM computation must never drive the effective cap below it.
+ */
+export const MIN_EFFECTIVE_CONCURRENCY = 2;
 
 /**
  * Path of the shared slot state file:
@@ -102,17 +115,47 @@ export function readMaxConcurrency() {
       ns && typeof ns === "object" && !Array.isArray(ns)
         ? ns.max_concurrency
         : undefined;
-    if (
-      typeof value === "number" &&
-      Number.isFinite(value) &&
-      value >= 1
-    ) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
       return Math.floor(value);
     }
   } catch {
     // missing file / malformed JSON / unreadable → default
   }
   return DEFAULT_MAX_CONCURRENCY;
+}
+
+/**
+ * RAM-aware effective concurrency cap for the slot pool:
+ * `max(2, min(configuredMax, floor(os.freemem() / BYTES_PER_SLOT)))`.
+ * Free memory can only LOWER the configured cap, never raise it, and the
+ * MIN_EFFECTIVE_CONCURRENCY floor (same as the /max-concurrency
+ * self-deadlock floor) guards low-memory machines from starving to 0/1.
+ *
+ * A configured max below the floor is returned as-is: it is an explicit
+ * (mis)configuration written directly to settings.json, and silently
+ * raising it would change admission behavior for values this module has
+ * always honored.
+ *
+ * os.freemem() is read once per call (one cheap syscall); any failure in
+ * the memory path falls back to the configured max (fail-safe — a
+ * concurrency failure must never block a session/subagent). Never throws.
+ * @param {number} [configuredMax] defaults to readMaxConcurrency()
+ * @returns {number}
+ */
+export function effectiveMaxConcurrency(configuredMax) {
+  const configured =
+    typeof configuredMax === "number" &&
+    Number.isInteger(configuredMax) &&
+    configuredMax >= 1
+      ? configuredMax
+      : readMaxConcurrency();
+  if (configured < MIN_EFFECTIVE_CONCURRENCY) return configured;
+  try {
+    const freeSlots = Math.floor(freemem() / BYTES_PER_SLOT);
+    return Math.max(MIN_EFFECTIVE_CONCURRENCY, Math.min(configured, freeSlots));
+  } catch {
+    return configured;
+  }
 }
 
 /**
@@ -130,9 +173,7 @@ export function pidAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return (
-      err !== null && typeof err === "object" && err.code === "EPERM"
-    );
+    return err !== null && typeof err === "object" && err.code === "EPERM";
   }
 }
 
@@ -183,8 +224,9 @@ export function __resetOwnedSlotIds() {
 
 /**
  * Acquire one global slot, waiting (poll + retry under the lock) while the
- * pool is full. `max` is re-read on EVERY attempt, so a live
- * /max-concurrency bump unblocks waiters.
+ * pool is full. `max` is re-read on EVERY attempt as the RAM-aware
+ * effective cap (effectiveMaxConcurrency over readMaxConcurrency), so a
+ * live /max-concurrency bump — or more free RAM — unblocks waiters.
  *
  * Never rejects — every failure degrades to "run anyway" (no slot held):
  *   { ok: true, slotId }                  — slot acquired (call releaseSlot)
@@ -246,12 +288,16 @@ export async function acquireSlot(opts = {}) {
       // is full → no write, mtime untouched.
       res = await updateSettingsFile(concurrencyStatePath(), (doc) => {
         const slots = reapDeadSlots(doc.slots);
-        max = readMaxConcurrency();
+        max = effectiveMaxConcurrency(readMaxConcurrency());
         if (slots.length >= max) {
           count = slots.length;
           return false;
         }
-        slots.push({ slotId, pid: process.pid, startedAt: new Date().toISOString() });
+        slots.push({
+          slotId,
+          pid: process.pid,
+          startedAt: new Date().toISOString(),
+        });
         doc.slots = slots;
       });
     } catch {

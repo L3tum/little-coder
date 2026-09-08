@@ -75,6 +75,15 @@ const MODE_LABELS: Record<HookMode, string> = {
   disabled: "Disabled",
 };
 
+// Test seam (lsp/index.test.ts): observe the idle-shutdown timer's armed
+// state without touching lsp-core or starting a real language server.
+// Reassigned on every extension registration, so the most recent
+// instance's closure wins.
+export const __lspTest: {
+  isIdleShutdownArmed?: () => boolean;
+  idleShutdownMs?: number;
+} = {};
+
 function normalizeHookMode(value: unknown): HookMode | undefined {
   if (value === "edit_write" || value === "agent_end" || value === "disabled")
     return value;
@@ -133,6 +142,9 @@ export default function (pi: ExtensionAPI) {
   let diagnosticsAbort: AbortController | null = null;
   let shuttingDown = false;
   let idleShutdownTimer: NodeJS.Timeout | null = null;
+
+  __lspTest.isIdleShutdownArmed = () => idleShutdownTimer !== null;
+  __lspTest.idleShutdownMs = LSP_IDLE_SHUTDOWN_MS;
 
   const touchedFiles: Map<string, boolean> = new Map();
   const globalSettingsPath = path.join(
@@ -612,7 +624,12 @@ export default function (pi: ExtensionAPI) {
         : {};
 
     if (event.toolName === "lsp") {
-      clearIdleShutdownTimer();
+      // Re-arm (not just clear) the 2-min idle shutdown: read-only `lsp`
+      // calls never go through the write/edit diagnostics flow (the only
+      // other re-arm site), so without this the servers would live until
+      // session_shutdown in query-only sessions. scheduleIdleShutdown()
+      // clears the existing timer first, so this is idempotent.
+      scheduleIdleShutdown();
       const files = extractLspFiles(input);
       for (const file of files) {
         ensureActiveClientForFile(file, ctx.cwd);
@@ -627,7 +644,15 @@ export default function (pi: ExtensionAPI) {
     )
       return;
 
-    clearIdleShutdownTimer();
+    // `read` re-arms the idle shutdown too: read-only sessions (reads +
+    // lsp queries, no edits) must not keep language servers alive until
+    // session_shutdown. write/edit still clear here — their diagnostics
+    // flow re-arms the timer on completion.
+    if (event.toolName === "read") {
+      scheduleIdleShutdown();
+    } else {
+      clearIdleShutdownTimer();
+    }
     const filePath = typeof input.path === "string" ? input.path : undefined;
     if (!filePath) return;
 

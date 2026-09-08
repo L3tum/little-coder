@@ -14,6 +14,7 @@ import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileFreshnessKey } from "../_shared/freshness.mjs";
 import {
   modePrompt,
   themedReviewPrompts,
@@ -720,6 +721,48 @@ function writeStarterAgentFile(filePath: string): void {
 }
 
 // ---------------------------------------------------------------------------
+// Freshness cache for "both"-scope discovery
+// ---------------------------------------------------------------------------
+// discoverAgents(cwd, "both") runs on every session_start and every subagent
+// tool call, doing synchronous readdir/read/frontmatter-parse of every agent
+// file each time. The cache keys on the lstat freshness of the user agents
+// dir AND the cwd-resolved project agents dir (path + freshness): creating,
+// renaming, or deleting an .md file changes its dir's mtime, and the one
+// write side effect (discoverAgentsWithStarter's starter file) changes the
+// user dir mtime — so every real change invalidates. The accepted blind
+// spot is an IN-PLACE content edit of an existing agent file (dir mtime
+// untouched): it stays stale until the next dir-level change or the next
+// process; blast radius is one delegation round, self-heals next session.
+// Per-entry lstat keys are the follow-up if that staleness is ever reported.
+// Only the "both" scope is cached (the scope every hot call site uses);
+// "user"/"project" lookups stay uncached and always fresh.
+let bothDiscoveryCache: {
+  key: string;
+  result: AgentDiscoveryResult;
+} | null = null;
+
+function bothDiscoveryCacheKey(
+  userAgentsDir: string,
+  projectAgentsDir: string | null,
+): string {
+  const user = `${userAgentsDir}\u0000${
+    fileFreshnessKey(userAgentsDir) ?? "missing"
+  }`;
+  const project =
+    projectAgentsDir === null
+      ? "none"
+      : `${projectAgentsDir}\u0000${
+          fileFreshnessKey(projectAgentsDir) ?? "missing"
+        }`;
+  return `${user}\u0000${project}`;
+}
+
+/** Test helper: drop the "both"-scope discovery cache. */
+export function __resetAgentDiscoveryCache(): void {
+  bothDiscoveryCache = null;
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
@@ -735,6 +778,16 @@ export function discoverAgents(
   const userAgentsDir = getUserAgentsDir();
   const projectAgentsDir = findNearestProjectAgentsDir(cwd);
 
+  if (scope === "both") {
+    const key = bothDiscoveryCacheKey(userAgentsDir, projectAgentsDir);
+    if (bothDiscoveryCache && bothDiscoveryCache.key === key) {
+      return bothDiscoveryCache.result;
+    }
+    const result = computeBothScopeDiscovery(userAgentsDir, projectAgentsDir);
+    bothDiscoveryCache = { key, result };
+    return result;
+  }
+
   const userAgents =
     scope === "project" ? [] : loadAgentsFromDir(userAgentsDir, "user");
   const projectAgents =
@@ -746,11 +799,22 @@ export function discoverAgents(
   if (scope === "user") {
     return { agents: mergeAgents(builtIns, userAgents), projectAgentsDir };
   }
-  if (scope === "project") {
-    return { agents: mergeAgents(builtIns, projectAgents), projectAgentsDir };
-  }
   return {
-    agents: mergeAgents(builtIns, userAgents, projectAgents),
+    agents: mergeAgents(builtIns, projectAgents),
+    projectAgentsDir,
+  };
+}
+
+function computeBothScopeDiscovery(
+  userAgentsDir: string,
+  projectAgentsDir: string | null,
+): AgentDiscoveryResult {
+  const userAgents = loadAgentsFromDir(userAgentsDir, "user");
+  const projectAgents = projectAgentsDir
+    ? loadAgentsFromDir(projectAgentsDir, "project")
+    : [];
+  return {
+    agents: mergeAgents(builtInLittleCoderAgents(), userAgents, projectAgents),
     projectAgentsDir,
   };
 }
