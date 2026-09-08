@@ -392,16 +392,27 @@ export function modePrompt(
 }
 
 /** Prompt for the overall project-wide review synthesizer that combines themed findings. */
-export function overallProjectReviewPrompt(themedFindings: string): string {
+export function overallProjectReviewPrompt(
+  themedFindings: string,
+  focus?: string,
+): string {
+  const focusLine = focus
+    ? `\nThis review was requested with a focus on: "${focus}". Weigh that focus in the verdict and recommendation.`
+    : "";
+  const focusJob = focus
+    ? `3. Pay special attention to findings related to: "${focus}".
+4. Prioritize: identify what must be fixed vs. what is acceptable as-is.
+5. Render a unified verdict: approve, comment, or request_changes.`
+    : `3. Prioritize: identify what must be fixed vs. what is acceptable as-is.
+4. Render a unified verdict: approve, comment, or request_changes.`;
   return `## Overall Project-Wide Code Review — Synthesis
 
-You are the lead reviewer synthesizing findings from multiple focused project-wide reviews. Below are the results from themed sub-agent reviews (Security, Architecture, Tests, Bugs, Performance, Linting, Ponytail) examining the entire codebase.
+You are the lead reviewer synthesizing findings from multiple focused project-wide reviews. Below are the results from themed sub-agent reviews (Security, Architecture, Tests, Bugs, Performance, Linting, Ponytail) examining the entire codebase.${focusLine}
 
 ### Your job
 1. Read all themed findings below.
 2. Consolidate findings: deduplicate overlapping issues, cross-reference related findings.
-3. Prioritize: identify what must be fixed vs. what is acceptable as-is.
-4. Render a unified verdict: approve, comment, or request_changes.
+${focusJob}
 
 ### Output format — render as raw Markdown, NOT inside a code block
 
@@ -432,16 +443,27 @@ ${themedFindings}`;
 }
 
 /** Prompt for the overall review synthesizer that combines themed review findings. */
-export function overallReviewPrompt(themedFindings: string): string {
+export function overallReviewPrompt(
+  themedFindings: string,
+  focus?: string,
+): string {
+  const focusLine = focus
+    ? `\nThis review was requested with a focus on: "${focus}". Weigh that focus in the verdict and recommendation.`
+    : "";
+  const focusJob = focus
+    ? `3. Pay special attention to findings related to: "${focus}".
+4. Prioritize: identify what must be fixed before merge vs. what can wait.
+5. Render a unified verdict: approve, comment, or request_changes.`
+    : `3. Prioritize: identify what must be fixed before merge vs. what can wait.
+4. Render a unified verdict: approve, comment, or request_changes.`;
   return `## Overall Code Review — Synthesis
 
-You are the lead reviewer synthesizing findings from multiple focused reviews. Below are the results from themed sub-agent reviews (Security, Architecture, Tests, Bugs, Performance, Linting, Ponytail).
+You are the lead reviewer synthesizing findings from multiple focused reviews. Below are the results from themed sub-agent reviews (Security, Architecture, Tests, Bugs, Performance, Linting, Ponytail).${focusLine}
 
 ### Your job
 1. Read all themed findings below.
 2. Consolidate findings: deduplicate overlapping issues, cross-reference related findings.
-3. Prioritize: identify what must be fixed before merge vs. what can wait.
-4. Render a unified verdict: approve, comment, or request_changes.
+${focusJob}
 
 ### Output format — render as raw Markdown, NOT inside a code block
 
@@ -497,9 +519,12 @@ export const STATIC_REVIEW_PROJECT_PROMPT = staticReviewPrompt("project");
 // Short STATIC mode prompt for /review-focused. Like the themed-review
 // prompts it only points at the follow-up user message (which carries the
 // finished report); the focus is embedded so the mode records what was
-// reviewed. Same deep-plan contract: must NOT contain "Deep Plan Pipeline".
+// reviewed. /review-focused runs the SAME themed pipeline as /review (7
+// themed reviewers + one synthesis), just with every phase given special
+// attention to the focus. Same deep-plan contract: must NOT contain
+// "Deep Plan Pipeline".
 export function staticFocusedReviewPrompt(focusText: string): string {
   return `## Focused Code Review
 
-The focused code review pipeline ran programmatically in a subagent (a single change-scoped reviewer focused on: "${focusText}"). The follow-up user message is the finished review report — present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the review; do not implement fixes unless asked.`;
+The focused code review pipeline ran programmatically in subagents (the same 7 themed reviewers as /review, all given special attention to: "${focusText}", then one synthesis). The follow-up user message is the finished synthesis report — present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
 }

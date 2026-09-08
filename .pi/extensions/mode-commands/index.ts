@@ -8,7 +8,6 @@ import {
 } from "./mode-prompts.js";
 import {
   runDeepPlanPipeline,
-  runFocusedReviewPipeline,
   runThemedReviewPipeline,
 } from "./pipeline.js";
 
@@ -207,7 +206,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("review-focused", {
     description:
-      "Run a focused code review on a specific concern (e.g., memory leaks, error handling, auth)",
+      "Run the same themed code review pipeline as /review (7 themed subagents + synthesis), with every reviewer given special attention to a specific concern (e.g., memory leaks, error handling, auth)",
     handler: async (args, ctx) => {
       if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
         ctx.ui?.notify?.(
@@ -226,8 +225,14 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      await runFocusedReviewPipeline(pi, ctx, focusText, (prompt) =>
-        switchSystemPrompt(ctx, prompt),
+      // The SAME themed pipeline as /review (change-scoped mode "review"),
+      // with the focus threaded into every themed reviewer and the synthesis.
+      await runThemedReviewPipeline(
+        pi,
+        ctx,
+        "review",
+        (prompt) => switchSystemPrompt(ctx, prompt),
+        focusText,
       );
     },
   });

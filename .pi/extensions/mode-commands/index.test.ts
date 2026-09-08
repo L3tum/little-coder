@@ -856,19 +856,41 @@ describe("/review programmatic pipeline", () => {
 });
 
 describe("/review-focused programmatic pipeline", () => {
-  it("runs ONE change-scoped REVIEW subagent with the focus in its task; message is the review report", async () => {
-    runnerState.output["REVIEW"] = "FOCUSED-REPORT";
+  const FOCUSED_THEMES: Record<string, string> = {
+    "REVIEW-SECURITY": "SEC-OUT",
+    "REVIEW-ARCHITECTURE": "ARCH-OUT",
+    "REVIEW-TESTS": "TESTS-OUT",
+    "REVIEW-BUGS": "BUGS-OUT",
+    "REVIEW-PERFORMANCE": "PERF-OUT",
+    "REVIEW-LINTING": "LINT-OUT",
+    "REVIEW-PONYTAIL": "PON-OUT",
+  };
+
+  it("runs the SAME 7 themed reviewers + synthesis as /review, with the focus threaded into every task", async () => {
+    Object.assign(runnerState.output, FOCUSED_THEMES);
+    runnerState.output["REVIEW-SYNTHESIS"] = "SYNTH-REPORT";
     const { handlers, beforeAgentStart, userMessages, messageOpts } =
       await makePi();
     const { ctx } = makeCtx();
     await handlers["review-focused"]("memory leaks in cache handling", ctx);
 
-    // Exactly one run, and it is the change-scoped REVIEW agent.
-    expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW"]);
-    const review = runnerState.calls[0];
-    // The focus area is threaded into the reviewer's task.
-    expect(review.task).toContain("memory leaks in cache handling");
-    expect(review.task).toContain("Review Verdict");
+    const agents = runnerState.calls.map((c) => c.agent);
+    expect(agents).toHaveLength(8); // 7 themes + 1 synthesis — same fan-out as /review
+    for (const name of Object.keys(FOCUSED_THEMES))
+      expect(agents).toContain(name);
+    expect(agents.filter((a) => a === "REVIEW-SYNTHESIS")).toHaveLength(1);
+
+    // The focus is threaded into EVERY themed reviewer task AND the synthesis.
+    for (const c of runnerState.calls)
+      expect(c.task).toContain("memory leaks in cache handling");
+
+    const synth = runnerState.calls.find(
+      (c) => c.agent === "REVIEW-SYNTHESIS",
+    )!;
+    for (const out of Object.values(FOCUSED_THEMES))
+      expect(synth.task).toContain(out);
+    // The findings are wrapped in the untrusted-data fence (nonce-terminated).
+    expect(synth.task).toMatch(/<review-findings nonce="[0-9a-f]+">/);
 
     // Success-gated mode switch into the focused review mode prompt (which
     // records the focus), and the report is delivered as a data-fenced
@@ -879,23 +901,38 @@ describe("/review-focused programmatic pipeline", () => {
     expect(modeResult.systemPrompt).not.toContain("Deep Plan Pipeline");
 
     expect(userMessages).toHaveLength(1);
-    expect(userMessages[0]).toContain("FOCUSED-REPORT");
+    expect(userMessages[0]).toContain("SYNTH-REPORT");
     expect(userMessages[0]).toContain("data to present");
     expect(messageOpts[0]).toEqual({ deliverAs: "followUp" });
   });
 
-  it("reviewer failure -> error notify, no user message, mode not switched", async () => {
-    runnerState.fail.add("REVIEW");
+  it("synthesis failure -> error notify, no user message, mode not switched", async () => {
+    Object.assign(runnerState.output, FOCUSED_THEMES);
+    runnerState.fail.add("REVIEW-SYNTHESIS");
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["review-focused"]("auth", ctx);
+    // Themes succeeded but synthesis failed: no report is delivered and the
+    // focused-review mode prompt is NOT switched.
     expect(userMessages).toHaveLength(0);
     expect(
       notifications.some(
-        (n) => /review failed/.test(n.text) && n.level === "error",
+        (n) => /synthesis failed/.test(n.text) && n.level === "error",
       ),
     ).toBe(true);
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
+  });
+
+  it("all themes failed -> error notify, no synthesis, no user message", async () => {
+    for (const name of Object.keys(FOCUSED_THEMES)) runnerState.fail.add(name);
+    const { handlers, userMessages } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["review-focused"]("auth", ctx);
+    expect(userMessages).toHaveLength(0);
+    expect(runnerState.calls.some((c) => c.agent === "REVIEW-SYNTHESIS")).toBe(
+      false,
+    );
+    expect(notifications.some((n) => n.level === "error")).toBe(true);
   });
 
   it("warns with usage and runs nothing without a focus argument", async () => {

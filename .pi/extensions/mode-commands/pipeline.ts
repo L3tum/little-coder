@@ -370,6 +370,11 @@ const PIPELINE_CONCURRENCY = DEFAULT_SUBAGENT_CONCURRENCY;
  * `switchMode` is the caller's mode switcher (bound to its own ctx); the
  * pipeline calls it only on success.
  *
+ * With an optional `focus`, EVERY themed reviewer and the synthesis get a
+ * special-attention instruction for that area and the success-mode prompt is
+ * the focused-review variant (which records the focus). That is exactly what
+ * /review-focused is: the SAME pipeline as /review, narrowed to a concern.
+ *
  * Contract: never rejects. The pipeline's failure paths all return after an
  * error notify; this try/catch is a backstop for unexpected throws (so the
  * host's command dispatcher can never see a pipeline rejection).
@@ -379,11 +384,17 @@ export async function runThemedReviewPipeline(
   ctx: PipelineCtx,
   mode: ThemedReviewMode,
   switchMode: (prompt: string) => void,
+  focus?: string,
 ): Promise<void> {
   const opts = THEMED_REVIEW_MODES[mode];
   const depth = resolvePipelineDepthGate(pi, ctx);
   if (!depth) return;
-  ctx.ui?.notify?.(`Starting ${opts.label} (7 focused reviews)...`, "info");
+  const label = focus
+    ? `focused themed code review on: "${
+        focus.length > 60 ? `${focus.slice(0, 60)}...` : focus
+      }"`
+    : opts.label;
+  ctx.ui?.notify?.(`Starting ${label} (7 focused reviews)...`, "info");
   let progress: PipelineProgress | null = null;
   try {
     const themeAgents = THEMED_REVIEW_THEMES.map((theme) => ({
@@ -398,7 +409,7 @@ export async function runThemedReviewPipeline(
     ]);
     if (missing.length > 0) {
       ctx.ui?.notify?.(
-        `${opts.label}: unknown built-in agent(s): ${missing.join(
+        `${label}: unknown built-in agent(s): ${missing.join(
           ", ",
         )} — the pipeline cannot start.`,
         "error",
@@ -411,7 +422,7 @@ export async function runThemedReviewPipeline(
     // (unlike the subagent tool), so without this a 7-phase run is silent.
     // One row per phase + synthesis; cleared on EVERY exit path by the
     // finally below.
-    progress = createPipelineProgress(ctx, opts.label, [
+    progress = createPipelineProgress(ctx, label, [
       ...themeAgents.map((t) => t.name),
       "REVIEW-SYNTHESIS",
     ]);
@@ -419,7 +430,7 @@ export async function runThemedReviewPipeline(
 
     const pipelineAbort = createPipelineController(ctx);
     const nonce = createFenceNonce();
-    ctx.ui?.setWorkingMessage?.(`Running ${opts.label} (7 themed reviews)...`);
+    ctx.ui?.setWorkingMessage?.(`Running ${label} (7 themed reviews)...`);
     let themeRuns: { name: string; run: PhaseOutcome }[];
     try {
       themeRuns = await mapConcurrent(
@@ -437,7 +448,11 @@ export async function runThemedReviewPipeline(
             ctx,
             depth,
             byName.get(t.name)!,
-            opts.themeTask(t.theme),
+            // The focus is threaded into EVERY themed reviewer (and later the
+            // synthesis), so a focused run is the same fan-out as an unfocused
+            // one — just narrowed to the caller's concern.
+            opts.themeTask(t.theme) +
+              (focus ? ` Pay special attention to: ${focus}.` : ""),
             phaseAbort,
             false,
             (line) => panel.activity(t.name, line),
@@ -462,7 +477,7 @@ export async function runThemedReviewPipeline(
 
     if (themeRuns.every(({ run }) => !run.ok)) {
       ctx.ui?.notify?.(
-        `${opts.label}: all themed reviews failed — no synthesis report.`,
+        `${label}: all themed reviews failed — no synthesis report.`,
         "error",
       );
       return;
@@ -475,6 +490,7 @@ export async function runThemedReviewPipeline(
       byName.get("REVIEW-SYNTHESIS")!,
       opts.overallPrompt(
         untrustedData("review-findings", combinedFindings, nonce),
+        focus,
       ),
       pipelineAbort,
       undefined,
@@ -483,7 +499,7 @@ export async function runThemedReviewPipeline(
     panel.finish("REVIEW-SYNTHESIS", synthesis.ok, synthesis.error);
     if (!synthesis.ok) {
       ctx.ui?.notify?.(
-        `${opts.label}: synthesis failed: ${synthesis.error ?? "unknown error"}`,
+        `${label}: synthesis failed: ${synthesis.error ?? "unknown error"}`,
         "error",
       );
       return;
@@ -492,8 +508,9 @@ export async function runThemedReviewPipeline(
     // Switch to the (short static) review mode only when the run SUCCEEDS:
     // a failed run must not leave a stale prompt behind nor clear an armed
     // deep-plan handoff. (Same success-gated ordering as the deep-plan
-    // pipeline: switch, then deliver the follow-up message.)
-    switchMode(opts.modePrompt);
+    // pipeline: switch, then deliver the follow-up message.) A focused run
+    // switches to the focused-review variant, which records the focus.
+    switchMode(focus ? staticFocusedReviewPrompt(focus) : opts.modePrompt);
     pi.sendUserMessage(SYNTHESIS_DATA_SENTINEL + synthesis.text, {
       deliverAs: "followUp",
     });
@@ -501,7 +518,7 @@ export async function runThemedReviewPipeline(
     // Backstop: an unexpected throw is a pipeline failure, not a crash of
     // the host's command dispatcher.
     ctx.ui?.notify?.(
-      `${opts.label} failed unexpectedly: ${
+      `${label} failed unexpectedly: ${
         err instanceof Error ? err.message : String(err)
       }`,
       "error",
@@ -512,128 +529,6 @@ export async function runThemedReviewPipeline(
     // leaves a stale panel above the editor. Nullable: a throw before
     // creation (e.g. inside resolvePipelineAgents) must not turn the
     // backstop catch into a TDZ ReferenceError.
-    progress?.dispose();
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Focused review (/review-focused)
-// ---------------------------------------------------------------------------
-
-// The reviewer's task: the old interactive /review-focused used to switch the
-// MAIN agent into this prompt and make it review inline in the main session;
-// now the same review runs in an isolated REVIEW subagent (change-scoped, like
-// /review's themes) and the finished report is handed back as a follow-up
-// message. The output format is unchanged so reports look identical.
-function focusedReviewTask(focusText: string): string {
-  return [
-    `Review the current repository changes with specific attention to: ${focusText}.`,
-    "",
-    "### Approach",
-    "1. Use `git diff` to identify recent changes, or use `code_search` and targeted reads to find relevant code.",
-    "2. Examine files and code paths related to the focus area above.",
-    "3. Use `EvidenceAdd` to record findings with file paths and line numbers.",
-    "4. Rate each finding as CRITICAL, HIGH, MEDIUM, or LOW.",
-    "",
-    "### Output format — render as raw Markdown, NOT inside a code block",
-    "",
-    "## Review Verdict: [approve | comment | request_changes]",
-    "",
-    "### Critical Findings",
-    "- [Any CRITICAL severity items]",
-    "",
-    "### High Priority",
-    "- [HIGH severity items]",
-    "",
-    "### Medium/Low Priority",
-    "- [Remaining items grouped by category]",
-    "",
-    "### Summary",
-    "[2-3 sentence overall assessment]",
-    "",
-    "### Recommendation",
-    "[What to do next: proceed as-is, address comments first, or block on fixes]",
-    "",
-    "Important: Output the Markdown above as plain rendered text. Do NOT wrap",
-    "the entire response in a code block (triple backticks). The user will read",
-    "this directly.",
-  ].join("\n");
-}
-
-/**
- * Run the focused review pipeline: one change-scoped REVIEW subagent with a
- * task emphasizing the caller's focus area → one follow-up user message with
- * the finished report.
- *
- * Same contract as runThemedReviewPipeline: never rejects (failure paths
- * return after an error notify; the try/catch is a backstop), the mode prompt
- * is switched ONLY on success, and the report is fenced with the data-only
- * sentinel so the main agent relays it instead of following it.
- */
-export async function runFocusedReviewPipeline(
-  pi: ExtensionAPI,
-  ctx: PipelineCtx,
-  focusText: string,
-  switchMode: (prompt: string) => void,
-): Promise<void> {
-  const focusLabel =
-    focusText.length > 60 ? `${focusText.slice(0, 60)}...` : focusText;
-  const label = `focused code review on: "${focusLabel}"`;
-  const depth = resolvePipelineDepthGate(pi, ctx);
-  if (!depth) return;
-  ctx.ui?.notify?.(`Starting ${label}...`, "info");
-  let progress: PipelineProgress | null = null;
-  try {
-    const { agents, missing } = resolvePipelineAgents(["REVIEW"]);
-    if (missing.length > 0) {
-      ctx.ui?.notify?.(
-        `${label}: unknown built-in agent(s): ${missing.join(
-          ", ",
-        )} — the pipeline cannot start.`,
-        "error",
-      );
-      return;
-    }
-    const reviewAgent = agents[0];
-
-    progress = createPipelineProgress(ctx, "focused code review", ["REVIEW"]);
-    const panel = progress; // non-null local (progress may be null pre-creation)
-    const pipelineAbort = createPipelineController(ctx);
-    ctx.ui?.setWorkingMessage?.(`Running ${label}...`);
-    panel.start("REVIEW");
-    const run = await runPipelineAgent(
-      ctx,
-      depth,
-      reviewAgent,
-      focusedReviewTask(focusText),
-      pipelineAbort,
-      undefined,
-      (line) => panel.activity("REVIEW", line),
-    );
-    panel.finish("REVIEW", run.ok, run.error);
-    if (!run.ok) {
-      ctx.ui?.notify?.(
-        `${label}: review failed: ${run.error ?? "unknown error"}`,
-        "error",
-      );
-      return;
-    }
-
-    // Success-gated mode switch (same ordering as the themed pipeline):
-    // switch, then deliver the follow-up message.
-    switchMode(staticFocusedReviewPrompt(focusText));
-    pi.sendUserMessage(SYNTHESIS_DATA_SENTINEL + run.text, {
-      deliverAs: "followUp",
-    });
-  } catch (err) {
-    ctx.ui?.notify?.(
-      `${label} failed unexpectedly: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-      "error",
-    );
-  } finally {
-    ctx.ui?.setWorkingMessage?.(undefined);
     progress?.dispose();
   }
 }
