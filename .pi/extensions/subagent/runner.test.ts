@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import {
+  buildPiArgs,
   isTransientRemoteFailure,
   mapConcurrent,
   resolveTaskArg,
@@ -14,6 +15,7 @@ import {
   SUBAGENT_RETRY_BASE_BACKOFF_MS,
   SUBAGENT_RETRY_JITTER,
   TASK_INLINE_MAX_BYTES,
+  transcriptRetryPath,
   withTransientRetry,
   writeTaskToTempFile,
   computeRetryBackoffMs,
@@ -883,5 +885,258 @@ describe("runAgent streaming update coalescing", () => {
     // The pending trailing emit was cleared at finalization.
     await new Promise((r) => setTimeout(r, 350));
     expect(updates).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// buildPiArgs — the --session / --no-session matrix (transcript sidecar)
+// ---------------------------------------------------------------------------
+describe("buildPiArgs", () => {
+  const agent = {
+    name: "ARG-AGENT",
+    description: "test",
+    systemPrompt: "",
+    source: "user" as const,
+    filePath: "/tmp/arg-agent.md",
+  };
+
+  it("spawn mode without a transcript sidecar -> --no-session (throwaway child)", () => {
+    const args = buildPiArgs(agent, null, "Task: t", "spawn", null, null);
+    expect(args).toContain("--no-session");
+    expect(args).not.toContain("--session");
+  });
+
+  it("spawn mode with a transcript sidecar -> --session <path> (fresh sidecar session, no --no-session)", () => {
+    const sidecar = "/h/.little-coder/delegations/s1/ARG-AGENT-123.jsonl";
+    const args = buildPiArgs(agent, null, "Task: t", "spawn", null, sidecar);
+    expect(args).not.toContain("--no-session");
+    const i = args.indexOf("--session");
+    expect(i).toBeGreaterThan(-1);
+    expect(args[i + 1]).toBe(sidecar);
+  });
+
+  it("fork mode is unchanged -> --session <forkSessionPath>", () => {
+    const args = buildPiArgs(
+      agent,
+      null,
+      "Task: t",
+      "fork",
+      "/tmp/fork-session.jsonl",
+      null,
+    );
+    expect(args).not.toContain("--no-session");
+    const i = args.indexOf("--session");
+    expect(args[i + 1]).toBe("/tmp/fork-session.jsonl");
+  });
+
+  it("a transcriptPath is ignored in fork mode (the fork snapshot wins)", () => {
+    const args = buildPiArgs(
+      agent,
+      null,
+      "Task: t",
+      "fork",
+      "/tmp/fork-session.jsonl",
+      "/tmp/transcript.jsonl",
+    );
+    const i = args.indexOf("--session");
+    expect(args[i + 1]).toBe("/tmp/fork-session.jsonl");
+    expect(args).not.toContain("/tmp/transcript.jsonl");
+  });
+});
+
+describe("transcriptRetryPath", () => {
+  it("replaces the .jsonl extension with -r<N>.jsonl", () => {
+    expect(transcriptRetryPath("/d/x.jsonl", 2)).toBe("/d/x-r2.jsonl");
+    expect(transcriptRetryPath("/d/x.jsonl", 11)).toBe("/d/x-r11.jsonl");
+  });
+
+  it("appends the suffix when the base has no .jsonl extension", () => {
+    expect(transcriptRetryPath("/d/x", 2)).toBe("/d/x-r2.jsonl");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runAgent transcript sidecar (spawn mode): the caller-owned file must
+// survive the runner's finally-cleanup while the *TmpDir locals are still
+// removed, and the LAST attempt's actual path lands on the result.
+// ---------------------------------------------------------------------------
+describe("runAgent transcript sidecar (spawn mode)", () => {
+  const baseOpts = {
+    cwd: process.cwd(),
+    delegationMode: "spawn" as const,
+    parentDepth: 0,
+    parentAgentStack: [] as string[],
+    maxDepth: 3,
+    preventCycles: true,
+    makeDetails: (results: SingleResult[]) => ({
+      mode: "single" as const,
+      delegationMode: "spawn" as const,
+      projectAgentsDir: null,
+      results,
+    }),
+  };
+  const testAgent = {
+    name: "SIDECAR-AGENT",
+    description: "test",
+    systemPrompt: "",
+    source: "user" as const,
+    filePath: "/tmp/sidecar-agent.md",
+  };
+
+  beforeEach(() => {
+    acquireSlotMock.mockReset();
+    acquireSlotMock.mockResolvedValue({ ok: true, slotId: "sidecar-slot" });
+    releaseSlotMock.mockReset();
+    releaseSlotMock.mockResolvedValue(undefined);
+    startedSubprocesses.length = 0;
+  });
+
+  it("spawns the child with --session <transcriptPath> and returns the sidecar path on the result", async () => {
+    const sidecar = "/h/.little-coder/delegations/s1/SIDECAR-AGENT-run.jsonl";
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "SIDECAR-AGENT",
+      task: "short task",
+      transcriptPath: sidecar,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.transcriptPath).toBe(sidecar);
+    const args = startedSubprocesses[0].args;
+    expect(args).not.toContain("--no-session");
+    const i = args.indexOf("--session");
+    expect(args[i + 1]).toBe(sidecar);
+  });
+
+  it("transient-retry respawn spawns a FRESH sidecar (<base>-r2.jsonl) and returns the LAST attempt's path", async () => {
+    // End-to-end 2-attempt retry through runAgent: attempt 1's child emits a
+    // transient 503 (the observed shape: exit 0, error only in the final
+    // assistant turn's stopReason/errorMessage), the runner backs off and
+    // respawns at <base>-r2.jsonl, and attempt 2 succeeds. Fake timers drive
+    // the (real) ~30 s backoff — the same seam the plannotator handshake
+    // tests use for long waits.
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-sidecar-"));
+    const sidecar = path.join(tmp, "sess", "SIDECAR-AGENT-run.jsonl");
+    fs.mkdirSync(path.dirname(sidecar), { recursive: true });
+    vi.useFakeTimers();
+    try {
+      let spawn = 0;
+      spawnMockState.behavior = (child) => {
+        spawn += 1;
+        const lines =
+          spawn === 1
+            ? [
+                JSON.stringify({
+                  type: "message_end",
+                  message: {
+                    role: "assistant",
+                    model: "sidecar-test",
+                    stopReason: "error",
+                    errorMessage: "503 service unavailable",
+                    content: [],
+                  },
+                }),
+                JSON.stringify({ type: "agent_end" }),
+              ]
+            : [
+                JSON.stringify({
+                  type: "message_end",
+                  message: {
+                    role: "assistant",
+                    model: "sidecar-test",
+                    content: [{ type: "text", text: "done" }],
+                  },
+                }),
+                JSON.stringify({ type: "agent_end" }),
+              ];
+        // Emit + close deferred to a microtask: startSubprocess returns
+        // before the runner attaches its stdout/close listeners.
+        queueMicrotask(() => {
+          for (const l of lines)
+            child.stdout.emit("data", Buffer.from(`${l}\n`));
+          child.emit("close", 0, null);
+        });
+      };
+      const pending = runAgent({
+        ...baseOpts,
+        agents: [testAgent],
+        agentName: "SIDECAR-AGENT",
+        task: "short task",
+        transcriptPath: sidecar,
+      });
+      // Cover the attempt-1 backoff (base 30 s ±25% jitter = at most 37.5 s),
+      // which flushes the attempt-2 close microtask on the way through.
+      await vi.advanceTimersByTimeAsync(40_000);
+      const result = await pending;
+      // The child spawned exactly twice, in order: attempt 1 at the base
+      // sidecar, the transient-retry respawn at the FRESH <base>-r2.jsonl.
+      expect(startedSubprocesses).toHaveLength(2);
+      const sessionArg = (args: string[]) => {
+        expect(args).not.toContain("--no-session");
+        const i = args.indexOf("--session");
+        expect(i).toBeGreaterThan(-1);
+        return args[i + 1];
+      };
+      expect(sessionArg(startedSubprocesses[0].args)).toBe(sidecar);
+      const retry = `${sidecar.slice(0, -".jsonl".length)}-r2.jsonl`;
+      expect(sessionArg(startedSubprocesses[1].args)).toBe(retry);
+      // The final result is the attempt-2 SUCCESS (no exhausted-retry
+      // annotation), carrying the LAST attempt's actual path.
+      expect(result.exitCode).toBe(0);
+      expect(result.stopReason).not.toBe("error");
+      expect(result.errorMessage).toBeUndefined();
+      expect(result.transcriptPath).toBe(retry);
+    } finally {
+      spawnMockState.behavior = undefined;
+      vi.useRealTimers();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("no transcriptPath -> --no-session and no result.transcriptPath (default spawn behavior)", async () => {
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "SIDECAR-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.transcriptPath).toBeUndefined();
+    expect(startedSubprocesses[0].args).toContain("--no-session");
+  });
+
+  it("finally-cleanup: the sidecar file survives while the task temp dir is still removed", async () => {
+    // The (mock) child writes nothing, so the sidecar file is pre-created to
+    // stand in for the child's partial transcript; the runner must NOT delete
+    // it (it is caller-owned, not a *TmpDir local), while the @file task temp
+    // dir (the oversized task guarantees one is created) must still be cleaned.
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-sidecar-"));
+    const sidecar = path.join(tmp, "sess", "SIDECAR-AGENT-run.jsonl");
+    fs.mkdirSync(path.dirname(sidecar), { recursive: true });
+    fs.writeFileSync(sidecar, '{"type":"header"}\n');
+    const before = new Set(
+      fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("pi-subagent-")),
+    );
+    try {
+      const result = await runAgent({
+        ...baseOpts,
+        agents: [testAgent],
+        agentName: "SIDECAR-AGENT",
+        task: "x".repeat(TASK_INLINE_MAX_BYTES + 1), // over budget -> @file temp dir
+        transcriptPath: sidecar,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.transcriptPath).toBe(sidecar);
+      // The caller-owned sidecar survived the finally cleanup.
+      expect(fs.existsSync(sidecar)).toBe(true);
+      // No leaked task temp dir: every pi-subagent-* dir present after was
+      // present before.
+      const after = fs
+        .readdirSync(os.tmpdir())
+        .filter((n) => n.startsWith("pi-subagent-"));
+      for (const d of after) expect(before.has(d)).toBe(true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

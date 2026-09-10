@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetSettingsCache } from "../subagent/settings.js";
+import { createRunLedger } from "./pipeline.js";
+import { readRunState } from "../_shared/delegation-log.js";
 
 const require = createRequire(import.meta.url);
 
@@ -43,6 +45,7 @@ const runnerState = vi.hoisted(() => ({
     model?: string;
     thinking?: string;
     hasOnUpdate: boolean;
+    transcriptPath?: string | null;
     runOpts: {
       delegationMode: string;
       parentDepth: number;
@@ -62,6 +65,10 @@ const runnerState = vi.hoisted(() => ({
   // can assert the pipeline's bounded fan-out (default/cap) instead of
   // "no crash" placeholders.
   lastConcurrency: undefined as number | undefined,
+  // The on-disk state.json marker (parsed) at the moment each runAgent call
+  // starts: the run ledger must show "running" for every phase in flight and
+  // only ever reach its terminal status after the last run returns.
+  stateSnapshots: [] as Array<Record<string, unknown> | undefined>,
   reset() {
     this.calls.length = 0;
     this.output = {};
@@ -70,8 +77,37 @@ const runnerState = vi.hoisted(() => ({
     this.hangFor.clear();
     this.streamFor = {};
     this.lastConcurrency = undefined;
+    this.stateSnapshots.length = 0;
   },
 }));
+
+// The first state.json marker under $HOME/.little-coder/delegations (the
+// pipeline run ledger's crash-recovery marker). The beforeEach HOME stub
+// keeps it inside a temp dir on POSIX; on win32 (homedir ignores HOME) there
+// is no root and this returns undefined. Used by the mocked runAgent to
+// snapshot the marker while a phase is in flight.
+function snapshotFirstRunState(): Record<string, unknown> | undefined {
+  try {
+    const home = process.env.HOME;
+    if (!home) return undefined;
+    const base = join(home, ".little-coder", "delegations");
+    if (!fs.existsSync(base)) return undefined;
+    for (const session of fs.readdirSync(base)) {
+      const sessionDir = join(base, session);
+      for (const run of fs.readdirSync(sessionDir)) {
+        const p = join(sessionDir, run, "state.json");
+        try {
+          return JSON.parse(fs.readFileSync(p, "utf-8"));
+        } catch {
+          /* not a run dir */
+        }
+      }
+    }
+  } catch {
+    /* no delegations root yet */
+  }
+  return undefined;
+}
 
 vi.mock("../subagent/runner.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../subagent/runner.js")>();
@@ -104,6 +140,7 @@ vi.mock("../subagent/runner.js", async (importOriginal) => {
         model: agent.model,
         thinking: agent.thinking,
         hasOnUpdate: Boolean(opts.onUpdate),
+        transcriptPath: opts.transcriptPath ?? null,
         runOpts: {
           delegationMode: opts.delegationMode,
           parentDepth: opts.parentDepth,
@@ -111,6 +148,10 @@ vi.mock("../subagent/runner.js", async (importOriginal) => {
           preventCycles: opts.preventCycles,
         },
       });
+      // Mid-flight snapshot of the pipeline run-state marker (if any exists
+      // under this test's $HOME): proves the marker is "running" while the
+      // phase is in flight. Best-effort — no delegations root means no run.
+      runnerState.stateSnapshots.push(snapshotFirstRunState());
       if (runnerState.throwFor.has(agentName)) {
         throw new Error(`${agentName} spawn failed (simulated)`);
       }
@@ -174,6 +215,10 @@ vi.mock("../subagent/runner.js", async (importOriginal) => {
       return {
         ...base,
         exitCode: 0,
+        // The real runner carries the LAST spawn attempt's actual sidecar
+        // path back on the result; the mock echoes the requested path so the
+        // run-ledger phase entries' transcriptPath wiring is testable.
+        ...(opts.transcriptPath ? { transcriptPath: opts.transcriptPath } : {}),
         messages: [{ role: "assistant", content: [{ type: "text", text }] }],
       };
     }),
@@ -243,6 +288,12 @@ async function makePi(
       userMessages.push(text);
       messageOpts.push(options);
     },
+    // Run-ledger surface (pipeline.ts): custom-entry persistence + the
+    // /resume session label. Mocked so the pipeline's ledger wiring is
+    // assertable (pattern: lsp/index.test.ts).
+    appendEntry: vi.fn(),
+    setSessionName: vi.fn(),
+    registerEntryRenderer: vi.fn(),
   };
   modeCommands(pi);
   return {
@@ -252,6 +303,8 @@ async function makePi(
     userMessages,
     messageOpts,
     planModeRequests,
+    appendEntry: pi.appendEntry,
+    setSessionName: pi.setSessionName,
   };
 }
 
@@ -264,7 +317,19 @@ function makeTempCwd(): string {
   return dir;
 }
 
-function makeCtx(opts: { cwd?: string; signal?: AbortSignal } = {}) {
+function makeCtx(
+  opts: {
+    cwd?: string;
+    signal?: AbortSignal;
+    sessionId?: string;
+    /**
+     * A pre-existing user-assigned session name: the command handlers read
+     * it via sessionManager.getSessionName() and the run ledger must NOT
+     * clobber it (setSessionName stays uncalled).
+     */
+    sessionName?: string;
+  } = {},
+) {
   const notifications: { text: string; level?: string }[] = [];
   const widgetCalls: { key: string; content: unknown }[] = [];
   const cwd = opts.cwd ?? makeTempCwd();
@@ -281,6 +346,17 @@ function makeCtx(opts: { cwd?: string; signal?: AbortSignal } = {}) {
     cwd,
   };
   if (opts.signal) ctx.signal = opts.signal;
+  // An on-disk session header: with this set, the command handlers compute a
+  // per-session delegation sidecar dir for the run ledger (state.json +
+  // phase transcripts) under $HOME/.little-coder/delegations/<id>/.
+  if (opts.sessionId || opts.sessionName) {
+    ctx.sessionManager = {
+      ...(opts.sessionId
+        ? { getHeader: () => ({ type: "header", id: opts.sessionId }) }
+        : {}),
+      ...(opts.sessionName ? { getSessionName: () => opts.sessionName } : {}),
+    };
+  }
   return { ctx, notifications, cwd, widgetCalls };
 }
 
@@ -1485,6 +1561,307 @@ describe("deep-plan failure paths", () => {
     );
     // Mode should not be armed
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
+  });
+});
+
+describe("pipeline run ledger (custom entries + state.json marker)", () => {
+  // The sidecar root resolves through delegationsRoot(), which honors
+  // LITTLE_CODER_DELEGATIONS_DIR. Pinning the tree under the temp $HOME keeps
+  // the state.json marker (written by the real pipeline) and the test's
+  // readState()/delegationsDir() in agreement on EVERY platform — on win32
+  // os.homedir() ignores $HOME, so a homedir-based root would write into the
+  // real user's home; the env override points it at the temp dir instead.
+  const SESSION_ID = "ledger-sess-123";
+  const THEMES = [
+    "REVIEW-SECURITY",
+    "REVIEW-ARCHITECTURE",
+    "REVIEW-TESTS",
+    "REVIEW-BUGS",
+    "REVIEW-PERFORMANCE",
+    "REVIEW-LINTING",
+    "REVIEW-PONYTAIL",
+  ];
+
+  beforeEach(() => {
+    // The global beforeEach already redirected $HOME to a fresh temp dir; pin
+    // the sidecar root under it so the marker + assertions agree on win32 too.
+    // vi.unstubAllEnvs() in the global afterEach restores it (same as $HOME).
+    vi.stubEnv(
+      "LITTLE_CODER_DELEGATIONS_DIR",
+      join(process.env.HOME as string, ".little-coder", "delegations"),
+    );
+  });
+
+  function delegationsDir(): string {
+    return join(process.env.LITTLE_CODER_DELEGATIONS_DIR as string, SESSION_ID);
+  }
+  function readState(): Record<string, unknown> {
+    // One run dir per test run (only the marker lives there — the (mock)
+    // child writes no transcript files).
+    const runs = fs.readdirSync(delegationsDir());
+    expect(runs).toHaveLength(1);
+    return JSON.parse(
+      fs.readFileSync(join(delegationsDir(), runs[0], "state.json"), "utf-8"),
+    );
+  }
+  function runStateEntries(appendEntry: ReturnType<typeof vi.fn>): any[] {
+    return (appendEntry.mock.calls as unknown[][])
+      .filter((c) => c[0] === "pipeline:run-state")
+      .map((c) => c[1]);
+  }
+
+  it("deep-plan: start + one entry per phase + end, in order; state.json running -> ok", async () => {
+    runnerState.output["COMPOSE"] = "FINAL-SPEC";
+    const { handlers, appendEntry, setSessionName } = await makePi();
+    const { ctx, cwd } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["deep-plan"]("some feature", ctx);
+
+    // Exact ledger shape: start, the five phases, terminal — in order.
+    const entries = runStateEntries(appendEntry);
+    expect(entries.map((e) => `${e.phase}:${e.status}`)).toEqual([
+      "start:running",
+      "RESEARCH:ok",
+      "COMPOSE (DRAFT):ok",
+      "REVIEW-PLAN:ok",
+      "REVIEW-PLAN-PONYTAIL:ok",
+      "COMPOSE (FINAL):ok",
+      "end:ok",
+    ]);
+    // Every entry shares the run id + command discriminator.
+    const runId = entries[0].runId;
+    for (const e of entries) {
+      expect(e.runId).toBe(runId);
+      expect(e.command).toBe("deep-plan");
+    }
+    // The terminal entry carries the spec file the run wrote.
+    const endEntry = entries[entries.length - 1];
+    expect(endEntry.specPath).toMatch(
+      /^\/.*plans\/deep-plan-\d+-[0-9a-z]+\.md$/,
+    );
+    expect(endEntry.specPath.startsWith(join(cwd, "plans"))).toBe(true);
+    expect(fs.existsSync(endEntry.specPath)).toBe(true);
+    // Each phase entry references its OWN child-transcript sidecar (fresh
+    // per phase), and the child was actually spawned with that path.
+    const phases = entries.slice(1, 6);
+    const sidecars = phases.map((e) => e.transcriptPath);
+    expect(new Set(sidecars).size).toBe(5);
+    for (const p of sidecars) expect(p).toContain(runId);
+    expect(runnerState.calls.slice(0, 5).map((c) => c.transcriptPath)).toEqual(
+      sidecars,
+    );
+    // The /resume label: "<command>: <prompt prefix>".
+    expect(setSessionName).toHaveBeenCalledWith("deep-plan: some feature");
+    // The on-disk marker was "running" at the start of EVERY in-flight
+    // phase... (five phase runs for deep-plan)
+    expect(runnerState.stateSnapshots.length).toBe(5);
+    for (const s of runnerState.stateSnapshots) {
+      expect(s).toMatchObject({ runId, status: "running" });
+    }
+    // ...and is terminal "ok" with the spec path once the run finished.
+    const st = readState();
+    expect(st).toMatchObject({
+      runId,
+      status: "ok",
+      specPath: endEntry.specPath,
+    });
+    expect(st.finishedAt).toBeTruthy();
+  });
+
+  it("deep-plan: RESEARCH failure finalizes the ledger at the failed phase (running -> failed)", async () => {
+    runnerState.fail.add("RESEARCH");
+    const { handlers, appendEntry } = await makePi();
+    const { ctx } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["deep-plan"]("some feature", ctx);
+
+    const entries = runStateEntries(appendEntry);
+    expect(entries.map((e) => `${e.phase}:${e.status}`)).toEqual([
+      "start:running",
+      "RESEARCH:failed",
+      "end:failed",
+    ]);
+    expect(entries[1].error).toBeTruthy();
+    expect(entries[2].error).toBeTruthy();
+    const st = readState();
+    expect(st).toMatchObject({
+      status: "failed",
+      phase: "RESEARCH phase",
+    });
+    expect(st.finishedAt).toBeTruthy();
+  });
+
+  it("themed review: start + 7 themes + synthesis + end; state.json ok", async () => {
+    for (const t of THEMES) runnerState.output[t] = `OUT-${t}`;
+    runnerState.output["REVIEW-SYNTHESIS"] = "SYNTH";
+    const { handlers, appendEntry, setSessionName } = await makePi();
+    const { ctx } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["review"](undefined, ctx);
+
+    const entries = runStateEntries(appendEntry);
+    expect(entries.map((e) => `${e.phase}:${e.status}`)).toEqual([
+      "start:running",
+      ...THEMES.map((t) => `${t}:ok`),
+      "REVIEW-SYNTHESIS:ok",
+      "end:ok",
+    ]);
+    expect(entries.every((e) => e.command === "review")).toBe(true);
+    expect(setSessionName).toHaveBeenCalledWith("review: themed code review");
+    expect(readState().status).toBe("ok");
+  });
+
+  it("themed review: an existing user-assigned session name is NOT clobbered", async () => {
+    for (const t of THEMES) runnerState.output[t] = `OUT-${t}`;
+    runnerState.output["REVIEW-SYNTHESIS"] = "SYNTH";
+    const { handlers, appendEntry, setSessionName } = await makePi();
+    const { ctx } = makeCtx({
+      sessionId: SESSION_ID,
+      sessionName: "my user name",
+    });
+    await handlers["review"](undefined, ctx);
+
+    // The user's existing name wins: no pipeline-derived label is written.
+    expect(setSessionName).not.toHaveBeenCalled();
+    // The guard only suppresses the /resume label — the run ledger itself
+    // still recorded the run (crash-recovery entries + marker).
+    const entries = runStateEntries(appendEntry);
+    expect(entries.map((e) => `${e.phase}:${e.status}`)).toEqual([
+      "start:running",
+      ...THEMES.map((t) => `${t}:ok`),
+      "REVIEW-SYNTHESIS:ok",
+      "end:ok",
+    ]);
+    expect(readState().status).toBe("ok");
+  });
+
+  it("themed review: all themes failed -> terminal 'failed' at REVIEW-SYNTHESIS", async () => {
+    for (const t of THEMES) runnerState.fail.add(t);
+    const { handlers, appendEntry } = await makePi();
+    const { ctx } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["review"](undefined, ctx);
+
+    const entries = runStateEntries(appendEntry);
+    expect(entries[0]).toMatchObject({ phase: "start", status: "running" });
+    for (const t of THEMES) {
+      expect(entries.some((e) => e.phase === t && e.status === "failed")).toBe(
+        true,
+      );
+    }
+    const end = entries[entries.length - 1];
+    expect(end).toMatchObject({ phase: "end", status: "failed" });
+    const st = readState();
+    expect(st).toMatchObject({ status: "failed", phase: "REVIEW-SYNTHESIS" });
+  });
+
+  it("themed review: a throw escaping per-phase handling reaches the backstop (marker finalized 'failed', not left 'running')", async () => {
+    // Backstop contract: a pipeline run "never rejects" — the outer try/catch
+    // finalizes the ledger at `failed` so the state.json marker never stays
+    // `running` forever. A stray throw that slips past the per-phase handling
+    // would otherwise leave a false-orphan (the crash signature this feature
+    // exists to catch, with no crash behind it).
+    //
+    // Seam: createPipelineProgress renders the panel synchronously on creation
+    // (renderNow -> ctx.ui.setWidget). That call sits in the OUTER try and is
+    // NOT wrapped by any inner per-phase try/catch, so a throwing setWidget
+    // propagates straight to the backstop catch. (The default mock ctx has no
+    // setWorkingMessage, so setWidget is the reachable outer-try UI seam here.)
+    const { handlers, appendEntry } = await makePi();
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
+    ctx.ui.setWidget = () => {
+      throw new Error("widget boom (simulated)");
+    };
+
+    // The handler must NOT reject (the never-rejects contract).
+    await expect(handlers["review"](undefined, ctx)).resolves.toBeUndefined();
+
+    // The marker was finalized `failed` (NOT left `running`), with a finishedAt
+    // and an error carrying the simulated throw.
+    const st = readState();
+    expect(st).toMatchObject({ status: "failed" });
+    expect(st.finishedAt).toBeTruthy();
+    expect(st.error).toContain("widget boom (simulated)");
+
+    // The run-state ledger ends with a terminal end:failed entry. No phase ran
+    // (the throw was before any fan-out), so the only entries are
+    // start:running + end:failed.
+    const entries = runStateEntries(appendEntry);
+    expect(entries.map((e) => `${e.phase}:${e.status}`)).toEqual([
+      "start:running",
+      "end:failed",
+    ]);
+    const end = entries[entries.length - 1];
+    expect(end).toMatchObject({ phase: "end", status: "failed" });
+    expect(end.error).toContain("widget boom (simulated)");
+
+    // The backstop error notify fired (not a per-phase failure notify).
+    expect(
+      notifications.some(
+        (n) => n.level === "error" && n.text.includes("failed unexpectedly"),
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("createRunLedger (direct unit)", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(join(os.tmpdir(), "lc-run-ledger-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function makeLedger() {
+    // A bare fake: the ledger only needs appendEntry + setSessionName from the
+    // ExtensionAPI surface and a delegationDir to write state.json under (a
+    // plain temp path — no env override needed).
+    const pi = { appendEntry: vi.fn(), setSessionName: vi.fn() } as any;
+    const ctx = { delegationDir: dir } as any;
+    const ledger = createRunLedger(pi, ctx, "deep-plan", "unit run");
+    return { ledger, pi };
+  }
+
+  it("finish() is idempotent — a second finish neither re-marks running nor appends a second end entry", () => {
+    const { ledger, pi } = makeLedger();
+    ledger.phase("P1", "ok");
+    ledger.finish("ok", { specPath: "/x/spec.md" });
+    ledger.finish("failed", { error: "late" });
+    // Exactly three entries: start:running, P1:ok, end:ok. The second finish
+    // must NOT append a second end entry or a failed entry, and must NOT
+    // re-write the marker as running.
+    expect(pi.appendEntry).toHaveBeenCalledTimes(3);
+    const entries = (pi.appendEntry.mock.calls as unknown[][])
+      .filter((c) => c[0] === "pipeline:run-state")
+      .map((c) => c[1] as any);
+    expect(entries.map((e) => `${e.phase}:${e.status}`)).toEqual([
+      "start:running",
+      "P1:ok",
+      "end:ok",
+    ]);
+    const st = readRunState(dir, ledger.runId);
+    expect(st).toBeDefined();
+    expect(st!.status).toBe("ok");
+    expect(st!.specPath).toBe("/x/spec.md");
+    expect(st!.finishedAt).toBeTruthy();
+  });
+
+  it("phase() after finish() is a no-op (marker cannot be re-marked running)", () => {
+    const { ledger, pi } = makeLedger();
+    ledger.finish("ok");
+    const callsAfterFinish = pi.appendEntry.mock.calls.length;
+    const before = readRunState(dir, ledger.runId);
+    expect(before).toBeDefined();
+    // A late phase() after the run finalized must be ignored: no new ledger
+    // entry and the marker keeps its terminal status/phase (not re-marked
+    // running, phase not overwritten).
+    ledger.phase("P2", "ok");
+    expect(pi.appendEntry.mock.calls.length).toBe(callsAfterFinish);
+    const after = readRunState(dir, ledger.runId);
+    expect(after).toBeDefined();
+    expect(after!.status).toBe("ok");
+    expect(after!.phase).toBe(before!.phase);
+    expect(after!.phase).not.toBe("P2");
+    expect(after!.phase).not.toBe("running");
   });
 });
 

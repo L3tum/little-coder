@@ -18,6 +18,14 @@ import { Type } from "typebox";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+  CUSTOM_TYPE_DELEGATION,
+  ensureDelegationDir,
+  makeRunId,
+  safeFilePart,
+  sessionDelegationDir,
+  type DelegationEntryData,
+} from "../_shared/delegation-log.js";
+import {
   type AgentConfig,
   discoverAgents,
   discoverAgentsWithStarter,
@@ -234,6 +242,79 @@ function buildForkSessionSnapshotJsonl(
   const lines = [JSON.stringify(header)];
   for (const entry of branchEntries) lines.push(JSON.stringify(entry));
   return `${lines.join("\n")}\n`;
+}
+
+// ---------------------------------------------------------------------------
+// Delegation ledger (subagent:delegation custom entries + sidecar paths)
+//
+// Every subagent tool run appends ONE compact `subagent:delegation` entry to
+// the PARENT session's JSONL (pi.appendEntry — state persistence, never sent
+// to the LLM). Spawn-mode runs additionally persist the child's FULL
+// transcript as a sidecar under ~/.little-coder/delegations/<sessionId>/ and
+// reference it by path (the entry stores paths, never transcript text).
+// Recording is best-effort: a failure here must never break the tool run.
+// ---------------------------------------------------------------------------
+
+// Best-effort single-slot memo of the session's ensured sidecar dir. The
+// parallel fan-out calls spawnTranscriptFor once per task, ALL for the same
+// session, so without this every task re-mkdirSync's the identical dir.
+// Keyed on the derived dir, which is a pure 1:1 function of the session
+// header id (sessionDelegationDir) — "same id" is "same dir". Only a
+// SUCCESSFUL ensure is cached: a failed mkdir is not memoized, so a later
+// call can retry (a transient FS error must not permanently disable
+// sidecars for the session).
+let lastEnsuredDir: { dir: string } | undefined;
+function ensureSessionDir(dir: string): string | undefined {
+  if (lastEnsuredDir?.dir === dir) return dir; // already ensured this run
+  const ensured = ensureDelegationDir(dir);
+  if (ensured) lastEnsuredDir = { dir };
+  return ensured;
+}
+
+/**
+ * Sidecar transcript path for one spawn-mode run: the child is spawned with
+ * `--session <path>` and pi persists its full transcript there (a fresh
+ * session at an explicit nonexistent path). Returns undefined — never
+ * throws — for in-memory sessions (no on-disk id) or an uncreatable dir.
+ */
+function spawnTranscriptFor(
+  sessionManager: SessionSnapshotSource | null | undefined,
+  agentName: string,
+): { runId: string; path: string } | undefined {
+  const dir = sessionDelegationDir(sessionManager);
+  const ensured = dir ? ensureSessionDir(dir) : undefined;
+  if (!ensured) return undefined;
+  const runId = makeRunId();
+  return {
+    runId,
+    path: path.join(ensured, `${safeFilePart(agentName)}-${runId}.jsonl`),
+  };
+}
+
+function recordDelegationEntry(
+  pi: ExtensionAPI,
+  data: DelegationEntryData,
+): void {
+  try {
+    pi.appendEntry(CUSTOM_TYPE_DELEGATION, data);
+  } catch {
+    /* best-effort recording */
+  }
+}
+
+// Compile-time pin: the runner's usage shape (UsageStats, i.e.
+// `SingleResult["usage"]`) must stay assignable to the ledger entry's `usage`
+// (a hand-maintained mirror in _shared). `recordDelegationEntry` persists
+// `result.usage` directly, so a drift in UsageStats would otherwise surface
+// only at runtime as a malformed `subagent:delegation` entry — this makes it
+// a build error instead. (The `_` prefix exempts the const from
+// no-unused-vars; it exists purely to be type-checked, not read.)
+const _usageShapePin: DelegationEntryData["usage"] =
+  null as unknown as SingleResult["usage"];
+
+function delegationErrorPreview(r: SingleResult): string | undefined {
+  const text = (r.errorMessage ?? r.stderr ?? "").trim();
+  return text ? text.slice(0, 200) : undefined;
 }
 
 function makeDetailsFactory(
@@ -767,6 +848,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
             forkSessionSnapshotJsonl,
             agents,
             ctx.cwd,
+            ctx.sessionManager,
             signal,
             onUpdate,
             makeDetails,
@@ -783,6 +865,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
             forkSessionSnapshotJsonl,
             agents,
             ctx.cwd,
+            ctx.sessionManager,
             signal,
             onUpdate,
             makeDetails,
@@ -838,10 +921,20 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
     forkSessionSnapshotJsonl: string | undefined,
     agents: AgentConfig[],
     defaultCwd: string,
+    sessionManager: SessionSnapshotSource,
     signal: AbortSignal | undefined,
     onUpdate: ((partial: any) => void) | undefined,
     makeDetails: ReturnType<typeof makeDetailsFactory>,
   ) {
+    // Spawn-mode sidecar transcript (undefined for fork / in-memory sessions);
+    // runAgent re-names it per transient-retry attempt (…-r<N>.jsonl) and
+    // returns the LAST attempt's actual path on the result.
+    const spawnTranscript =
+      delegationMode === "spawn"
+        ? spawnTranscriptFor(sessionManager, agentName)
+        : undefined;
+    const runId = spawnTranscript?.runId ?? makeRunId();
+    const startedAt = new Date().toISOString();
     const result = await runAgent({
       cwd: defaultCwd,
       agents,
@@ -850,6 +943,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
       taskCwd: taskCwd,
       delegationMode,
       forkSessionSnapshotJsonl,
+      transcriptPath: spawnTranscript?.path,
       parentDepth: currentDepth,
       parentAgentStack: ancestorAgentStack,
       maxDepth,
@@ -858,8 +952,24 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
       onUpdate,
       makeDetails: makeDetails("single"),
     });
+    // Classified once (the result object is immutable, so a second call would
+    // only repeat the same work): used for the ledger entry AND the tool result.
+    const isErr = isResultError(result);
+    recordDelegationEntry(pi, {
+      runId,
+      agent: agentName,
+      agentSource: result.agentSource,
+      mode: delegationMode,
+      taskPreview: task.slice(0, 200),
+      ok: !isErr,
+      error: isErr ? delegationErrorPreview(result) : undefined,
+      transcriptPath: result.transcriptPath,
+      usage: result.usage,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+    });
 
-    if (isResultError(result)) {
+    if (isErr) {
       return {
         content: [
           {
@@ -888,6 +998,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
     forkSessionSnapshotJsonl: string | undefined,
     agents: AgentConfig[],
     defaultCwd: string,
+    sessionManager: SessionSnapshotSource,
     signal: AbortSignal | undefined,
     onUpdate: ((partial: any) => void) | undefined,
     makeDetails: ReturnType<typeof makeDetailsFactory>,
@@ -952,6 +1063,14 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
     // the whole session on disk. runAgent leaves a shared file to the caller,
     // so we clean it up here in finally.
     let sharedForkFile: { dir: string; filePath: string } | undefined;
+    // One sidecar transcript per spawn-mode task (fork mode: none). Each task
+    // gets its OWN run id + file (same-agent parallel fan-out never collides).
+    const spawnTranscripts = tasks.map((t) =>
+      delegationMode === "spawn"
+        ? spawnTranscriptFor(sessionManager, t.agent)
+        : undefined,
+    );
+    const startedAt = new Date().toISOString();
     try {
       results = await mapConcurrent(
         tasks,
@@ -981,6 +1100,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
             delegationMode,
             forkSessionSnapshotJsonl,
             forkSessionSnapshotFile: sharedForkFile,
+            transcriptPath: spawnTranscripts[index]?.path,
             parentDepth: currentDepth,
             parentAgentStack: ancestorAgentStack,
             maxDepth,
@@ -1009,6 +1129,24 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
           /* ignore */
         }
       }
+    }
+
+    // One ledger entry per task (best-effort; never breaks the tool result).
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      recordDelegationEntry(pi, {
+        runId: spawnTranscripts[i]?.runId ?? makeRunId(),
+        agent: r.agent,
+        agentSource: r.agentSource,
+        mode: delegationMode,
+        taskPreview: tasks[i].task.slice(0, 200),
+        ok: !isResultError(r),
+        error: isResultError(r) ? delegationErrorPreview(r) : undefined,
+        transcriptPath: r.transcriptPath,
+        usage: r.usage,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+      });
     }
 
     return buildParallelToolResult(results, makeDetails);

@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { sessionDelegationDir } from "../_shared/delegation-log.js";
 import {
   autoresearchModePrompt,
   executionModePrompt,
@@ -9,7 +10,39 @@ import {
 import {
   runDeepPlanPipeline,
   runThemedReviewPipeline,
+  type PipelineCtx,
 } from "./pipeline.js";
+
+/**
+ * Per-session sidecar dir for pipeline run-state (the run ledger's
+ * state.json marker + phase transcripts). Delegates to the shared
+ * `sessionDelegationDir` (header.id → `delegationDir(id)`), the single
+ * derivation every producer/consumer must use; undefined for in-memory
+ * sessions (recording then degrades to ledger entries only). Kept as a named
+ * seam so pipeline.ts stays decoupled from the session manager.
+ */
+function ledgerDelegationDir(
+  sessionManager?: { getHeader?: () => unknown } | null,
+): string | undefined {
+  return sessionDelegationDir(sessionManager);
+}
+
+/** The pipeline ctx: the command ctx plus the run-ledger sidecar dir and
+ * the session's current name (so the ledger only names unnamed sessions —
+ * a pipeline run must never clobber a user-assigned name). */
+function pipelineCtx(
+  ctx: PipelineCtx,
+  sessionManager?: {
+    getHeader?: () => unknown;
+    getSessionName?: () => string | undefined;
+  } | null,
+): PipelineCtx {
+  return {
+    ...ctx,
+    delegationDir: ledgerDelegationDir(sessionManager),
+    currentSessionName: sessionManager?.getSessionName?.(),
+  };
+}
 
 function latestPlan(cwd: string): string | undefined {
   const dirs = [join(cwd, "plans"), cwd];
@@ -198,8 +231,11 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      await runThemedReviewPipeline(pi, ctx, "review", (prompt) =>
-        switchSystemPrompt(ctx, prompt),
+      await runThemedReviewPipeline(
+        pi,
+        pipelineCtx(ctx, ctx.sessionManager),
+        "review",
+        (prompt) => switchSystemPrompt(ctx, prompt),
       );
     },
   });
@@ -229,7 +265,7 @@ export default function (pi: ExtensionAPI) {
       // with the focus threaded into every themed reviewer and the synthesis.
       await runThemedReviewPipeline(
         pi,
-        ctx,
+        pipelineCtx(ctx, ctx.sessionManager),
         "review",
         (prompt) => switchSystemPrompt(ctx, prompt),
         focusText,
@@ -249,8 +285,11 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      await runThemedReviewPipeline(pi, ctx, "review-project", (prompt) =>
-        switchSystemPrompt(ctx, prompt),
+      await runThemedReviewPipeline(
+        pi,
+        pipelineCtx(ctx, ctx.sessionManager),
+        "review-project",
+        (prompt) => switchSystemPrompt(ctx, prompt),
       );
     },
   });
@@ -281,12 +320,17 @@ export default function (pi: ExtensionAPI) {
       // write, and the mode switch + follow-up handoff message all live in
       // runDeepPlanPipeline (./pipeline.js) — same programmatic, never-
       // rejecting contract as the themed review pipeline.
-      await runDeepPlanPipeline(pi, ctx, prompt, {
-        modePrompt: STATIC_DEEP_PLAN_PROMPT,
-        handoffRule: DEEP_PLAN_HANDOFF_RULE,
-        switchMode: (prompt, armDeepPlan) =>
-          switchSystemPrompt(ctx, prompt, armDeepPlan),
-      });
+      await runDeepPlanPipeline(
+        pi,
+        pipelineCtx(ctx, ctx.sessionManager),
+        prompt,
+        {
+          modePrompt: STATIC_DEEP_PLAN_PROMPT,
+          handoffRule: DEEP_PLAN_HANDOFF_RULE,
+          switchMode: (prompt, armDeepPlan) =>
+            switchSystemPrompt(ctx, prompt, armDeepPlan),
+        },
+      );
     },
   });
 

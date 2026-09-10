@@ -76,6 +76,8 @@ Use `/plan` to enter browser-reviewed planning mode before implementation.
 Use `/deep-plan` for a subagent-focused planning pipeline: RESEARCH, COMPOSE (draft), dual parallel review (REVIEW-PLAN fact-check + REVIEW-PLAN-PONYTAIL lazy-engineering), and COMPOSE (final). After approval a fresh EXECUTION subagent implements the plan instead of the main agent.
 Use `/review` (changes only), `/review-project` or `/review-focused` for a subagent focused reviewing pipeline including 7 different subagents.
 
+Every subagent run and every `/deep-plan`/`/review*` pipeline phase is recorded in the session itself as compact ledger entries (visible in `/resume`), and spawn-mode child transcripts are persisted as sidecars under `~/.little-coder/delegations/<session>/` so a run that crashes mid-flight is detected on the next launch (a one-line notice points at the preserved outputs — re-run the command to retry). The dir holds only your delegation artifacts, is not pruned automatically (like pi's own session files), and is safe to delete at any time.
+
 little-coder uses reflection-generated skills and breadcrumbs for reusable session learning. Use `/reflect`, `/reflect-review`, `/breadcrumbs`, `/skills`, and `/promote-user-skill` to draft, review, search, load, and promote reusable guidance. Reflection writes accepted drafts to user-level `~/.pi/skills/<skill>/SKILL.md`; `/promote-user-skill [skill]` copies stable user skills into repo `skills/user/<skill>/` after duplicate checks so they can be packaged.
 
 Use `/usage` for the inline usage dashboard and `/insights` for the vendored Pi Insights report.

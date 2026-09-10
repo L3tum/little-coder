@@ -35,6 +35,17 @@ export interface SingleResult {
   stopReason?: string;
   errorMessage?: string;
   sawAgentEnd?: boolean;
+  /**
+   * When the caller supplied a `transcriptPath` sidecar (spawn mode), the
+   * ACTUAL path the LAST spawn attempt was given: a transient-retry respawn
+   * uses `<base>-r<N>.jsonl` (attempt N ≥ 2) so a retried child never
+   * re-reads the dead attempt's partial transcript. Earlier attempt files
+   * are left in place (retained like pi's own session files; the
+   * delegations dir is safe for the user to delete manually). Absent when
+   * no sidecar was requested (fork mode, in-memory session, pipelines
+   * without a delegation dir).
+   */
+  transcriptPath?: string;
 }
 
 /** Metadata attached to every tool result for rendering. */

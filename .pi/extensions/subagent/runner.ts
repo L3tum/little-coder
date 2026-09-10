@@ -280,12 +280,28 @@ function cleanupTempDir(dir: string | null): void {
 
 const inheritedCliArgs = parseInheritedCliArgs(process.argv);
 
-function buildPiArgs(
+/**
+ * Fresh-transcript path for a transient-retry attempt N ≥ 2: a retried child
+ * must start a FRESH session, never continue the dead attempt's partial
+ * transcript (it would re-read the failed turn as context). `<base>-r<N>.jsonl`
+ * keeps the sidecar next to the original (same dir/name prefix). Like pi's
+ * own session files, the sidecars are retained — the delegations dir is
+ * safe for the user to delete manually.
+ */
+export function transcriptRetryPath(base: string, attempt: number): string {
+  const suffix = `-r${attempt}.jsonl`;
+  return base.endsWith(".jsonl")
+    ? base.slice(0, -".jsonl".length) + suffix
+    : base + suffix;
+}
+
+export function buildPiArgs(
   agent: AgentConfig,
   systemPromptPath: string | null,
   taskArg: string,
   delegationMode: DelegationMode,
   forkSessionPath: string | null,
+  transcriptPath: string | null = null,
 ): string[] {
   const args: string[] = [
     "--mode",
@@ -296,7 +312,16 @@ function buildPiArgs(
   ];
 
   if (delegationMode === "spawn") {
-    args.push("--no-session");
+    // Spawn children normally run --no-session (throwaway). When a caller
+    // supplies a transcriptPath sidecar, pi creates a NEW session at that
+    // explicit (nonexistent) path (SessionManager._setSessionFile else
+    // branch) and persists the full child transcript there — the
+    // crash-surviving record the parent's delegation entry references.
+    if (transcriptPath) {
+      args.push("--session", transcriptPath);
+    } else {
+      args.push("--no-session");
+    }
   } else if (forkSessionPath) {
     args.push("--session", forkSessionPath);
   }
@@ -350,6 +375,17 @@ export interface RunAgentOptions {
   forkSessionSnapshotFile?: { dir: string; filePath: string };
   /** Override the agent's system prompt for this run. */
   systemPromptOverride?: string;
+  /**
+   * Spawn-mode transcript sidecar: when set, the child is spawned with
+   * `--session <path>` (instead of `--no-session`) and persists its full
+   * transcript there. A transient-retry respawn (attempt N ≥ 2) uses
+   * `<path>-r<N>.jsonl` instead — the retried child must start a FRESH
+   * session, never continue the dead attempt's partial transcript (it
+   * would re-read the failed turn as context). The LAST attempt's actual
+   * path is returned in `SingleResult.transcriptPath`. runAgent never
+   * deletes this file (caller-owned sidecar, not a `*TmpDir` local).
+   */
+  transcriptPath?: string;
   /** Current delegation depth of the caller process. */
   parentDepth: number;
   /** Delegation stack from the caller process (ancestor agent names). */
@@ -515,6 +551,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     onUpdate,
     makeDetails,
     env,
+    transcriptPath,
   } = opts;
 
   const agent = agents.find((a) => a.name === agentName);
@@ -650,7 +687,21 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
 
   // One spawn attempt: fresh result object, its own event collection, and
   // its own live-update closure. Retried by withTransientRetry below.
+  // `attemptNo` counts spawn attempts so a transient-retry respawn (N ≥ 2)
+  // gets a FRESH transcript sidecar (transcriptRetryPath) — never the dead
+  // attempt's partial file. The LAST attempt's actual path lands in
+  // SingleResult.transcriptPath; earlier attempt files are left in place
+  // (retained like pi's own session files — the delegations dir is safe to
+  // delete manually).
+  let attemptNo = 0;
   const runSingleAttempt = async (): Promise<SingleResult> => {
+    attemptNo += 1;
+    const attemptTranscriptPath =
+      delegationMode === "spawn" && transcriptPath
+        ? attemptNo === 1
+          ? transcriptPath
+          : transcriptRetryPath(transcriptPath, attemptNo)
+        : undefined;
     const attemptResult: SingleResult = {
       agent: agentName,
       agentSource: agent.source,
@@ -689,6 +740,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       taskArg,
       delegationMode,
       forkSessionTmpPath,
+      attemptTranscriptPath ?? null,
     );
     let wasAborted = false;
 
@@ -840,6 +892,10 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
 
     attemptResult.exitCode = exitCode;
     const normalized = normalizeCompletedResult(attemptResult, wasAborted);
+    // Caller-owned sidecar: carry the attempt's ACTUAL path back (the runner
+    // never deletes it — the `finally` below only cleans the *TmpDir locals).
+    if (attemptTranscriptPath)
+      normalized.transcriptPath = attemptTranscriptPath;
     if (isResultError(normalized)) {
       // Failure/abort: the parent reports the failure result — no trailing
       // "(running...)"-shaped update may leak out after the child is gone.

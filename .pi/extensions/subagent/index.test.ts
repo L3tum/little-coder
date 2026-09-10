@@ -796,15 +796,23 @@ describe("subagent parallel progress throttling", () => {
   let tmp: string;
   let oldConfigDir: string | undefined;
 
-  function registerTools(): Array<{ name: string; execute: Function }> {
-    const tools: Array<{ name: string; execute: Function }> = [];
+  function registerTools(): Array<{
+    name: string;
+    execute: (...args: any[]) => Promise<unknown>;
+  }> {
+    const tools: Array<{
+      name: string;
+      execute: (...args: any[]) => Promise<unknown>;
+    }> = [];
     const { pi } = createMockPi();
     const p: any = pi;
     p.registerFlag = vi.fn();
     p.registerCommand = vi.fn();
     p.getFlag = vi.fn(() => undefined);
-    p.registerTool = (def: { name: string; execute: Function }) =>
-      tools.push(def);
+    p.registerTool = (def: {
+      name: string;
+      execute: (...args: any[]) => Promise<unknown>;
+    }) => tools.push(def);
     subagentExtension(p as never);
     return tools;
   }
@@ -875,5 +883,350 @@ describe("subagent parallel progress throttling", () => {
     const countAtReturn = updates.length;
     await new Promise((r) => setTimeout(r, 350));
     expect(updates.length).toBe(countAtReturn);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Delegation ledger entries — every subagent tool run appends ONE compact
+// `subagent:delegation` custom entry to the parent session (paths, never
+// transcript text), and spawn-mode runs additionally get a per-run sidecar
+// transcript path the entry references.
+// ---------------------------------------------------------------------------
+describe("subagent delegation ledger entries", () => {
+  // The sidecar dir resolves through delegationsRoot(), which honors
+  // LITTLE_CODER_DELEGATIONS_DIR. The $HOME stub alone is not enough (on
+  // win32 os.homedir() ignores it), so the tree is pinned to a temp dir via
+  // the env override on every platform. $HOME is still stubbed because other
+  // code paths read it.
+  let tmp: string;
+  let oldHome: string | undefined;
+  let oldConfigDir: string | undefined;
+  let oldDelRoot: string | undefined;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "lc-subagent-ledger-"));
+    oldHome = process.env.HOME;
+    process.env.HOME = tmp;
+    oldConfigDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = join(tmp, "user-config");
+    oldDelRoot = process.env.LITTLE_CODER_DELEGATIONS_DIR;
+    process.env.LITTLE_CODER_DELEGATIONS_DIR = join(tmp, "delegations");
+    __resetAgentDiscoveryCache();
+  });
+
+  afterEach(() => {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    if (oldConfigDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldConfigDir;
+    if (oldDelRoot === undefined)
+      delete process.env.LITTLE_CODER_DELEGATIONS_DIR;
+    else process.env.LITTLE_CODER_DELEGATIONS_DIR = oldDelRoot;
+    rmSync(tmp, { recursive: true, force: true });
+    __resetAgentDiscoveryCache();
+    mockRunAgentState.behavior = undefined;
+  });
+
+  function registerTools(): {
+    tools: Array<{
+      name: string;
+      execute: (...args: any[]) => Promise<unknown>;
+    }>;
+    pi: any;
+  } {
+    const tools: Array<{
+      name: string;
+      execute: (...args: any[]) => Promise<unknown>;
+    }> = [];
+    const { pi } = createMockPi();
+    const p: any = pi;
+    p.registerFlag = vi.fn();
+    p.registerCommand = vi.fn();
+    p.getFlag = vi.fn(() => undefined);
+    p.registerTool = (def: {
+      name: string;
+      execute: (...args: any[]) => Promise<unknown>;
+    }) => tools.push(def);
+    p.appendEntry = vi.fn();
+    subagentExtension(p as never);
+    return { tools, pi: p };
+  }
+
+  it("a spawn run appends a subagent:delegation entry with the sidecar transcript path", async () => {
+    const { tools, pi } = registerTools();
+    const tool = tools.find((t) => t.name === "subagent");
+    expect(tool).toBeTruthy();
+
+    const seen: Array<{ agent: string; transcriptPath?: string }> = [];
+    mockRunAgentState.behavior = async (opts: any) => {
+      seen.push({
+        agent: opts.agentName,
+        transcriptPath: opts.transcriptPath,
+      });
+      return {
+        ...result(opts.agentName, 0),
+        transcriptPath: opts.transcriptPath,
+      };
+    };
+
+    const ctx: any = {
+      cwd: tmp,
+      hasUI: false,
+      sessionManager: {
+        getHeader: () => ({ type: "header", id: "ledger-sess" }),
+        getBranch: () => [],
+      },
+    };
+    await tool.execute(
+      "c1",
+      { agent: "RESEARCH", task: "task one" },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(pi.appendEntry).toHaveBeenCalledTimes(1);
+    const [customType, data] = pi.appendEntry.mock.calls[0];
+    expect(customType).toBe("subagent:delegation");
+    expect(data).toMatchObject({
+      agent: "RESEARCH",
+      agentSource: "user",
+      mode: "spawn",
+      taskPreview: "task one",
+      ok: true,
+      usage: emptyUsage(),
+    });
+    expect(data.error).toBeUndefined();
+    expect(data.startedAt).toBeTruthy();
+    expect(data.finishedAt).toBeTruthy();
+    // The entry references the sidecar the child was spawned into.
+    expect(data.transcriptPath).toBe(seen[0].transcriptPath);
+    expect(seen[0].transcriptPath).toMatch(
+      /delegations\/ledger-sess\/RESEARCH-\d+-[0-9a-f]{6}\.jsonl$/,
+    );
+    // The sidecar dir was created for the (mocked) child to write into.
+    expect(existsSync(join(tmp, "delegations", "ledger-sess"))).toBe(true);
+  });
+
+  it("consecutive runs of the same agent get DISTINCT sidecar paths (no fan-out collision)", async () => {
+    const { tools, pi } = registerTools();
+    const tool = tools.find((t) => t.name === "subagent")!;
+
+    const seen: string[] = [];
+    mockRunAgentState.behavior = async (opts: any) => {
+      seen.push(opts.transcriptPath as string);
+      return {
+        ...result(opts.agentName, 0),
+        transcriptPath: opts.transcriptPath,
+      };
+    };
+
+    const ctx: any = {
+      cwd: tmp,
+      hasUI: false,
+      sessionManager: {
+        getHeader: () => ({ type: "header", id: "ledger-sess" }),
+        getBranch: () => [],
+      },
+    };
+    await tool.execute(
+      "c1",
+      { agent: "RESEARCH", task: "t1" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await tool.execute(
+      "c2",
+      { agent: "RESEARCH", task: "t2" },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).not.toBe(seen[0]);
+    const [, d1] = pi.appendEntry.mock.calls[0];
+    const [, d2] = pi.appendEntry.mock.calls[1];
+    expect(d2.runId).not.toBe(d1.runId);
+    expect(d2.transcriptPath).toBe(seen[1]);
+  });
+
+  it("a failed run records ok:false with a short error preview", async () => {
+    const { tools, pi } = registerTools();
+    const tool = tools.find((t) => t.name === "subagent")!;
+    mockRunAgentState.behavior = async (opts: any) =>
+      result(opts.agentName, 1, "boom stderr".repeat(10));
+
+    const ctx: any = {
+      cwd: tmp,
+      hasUI: false,
+      sessionManager: {
+        getHeader: () => ({ type: "header", id: "ledger-sess" }),
+        getBranch: () => [],
+      },
+    };
+    await tool.execute(
+      "c1",
+      { agent: "RESEARCH", task: "t1" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const [, data] = pi.appendEntry.mock.calls[0];
+    expect(data.ok).toBe(false);
+    expect(data.error).toBeTruthy();
+    expect((data.error as string).length).toBeLessThanOrEqual(200);
+  });
+
+  it("in-memory session (no header id) -> spawn run has NO transcriptPath (ledger entry still recorded)", async () => {
+    const { tools, pi } = registerTools();
+    const tool = tools.find((t) => t.name === "subagent")!;
+    const seen: Array<{ transcriptPath?: string }> = [];
+    mockRunAgentState.behavior = async (opts: any) => {
+      seen.push({ transcriptPath: opts.transcriptPath });
+      return result(opts.agentName, 0);
+    };
+
+    const ctx: any = {
+      cwd: tmp,
+      hasUI: false,
+      sessionManager: { getHeader: () => null, getBranch: () => [] },
+    };
+    await tool.execute(
+      "c1",
+      { agent: "RESEARCH", task: "t1" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(seen[0].transcriptPath).toBeUndefined();
+    const [, data] = pi.appendEntry.mock.calls[0];
+    expect(data).toMatchObject({ mode: "spawn", ok: true });
+    expect(data.transcriptPath).toBeUndefined();
+  });
+
+  it("a transient retry reports the LAST attempt's sidecar path on the ledger entry (not the base path passed to runAgent)", async () => {
+    const { tools, pi } = registerTools();
+    const tool = tools.find((t) => t.name === "subagent")!;
+
+    const seen: string[] = [];
+    mockRunAgentState.behavior = async (opts: any) => {
+      // Capture the base path executeSingle handed to runAgent.
+      seen.push(opts.transcriptPath as string);
+      return {
+        ...result(opts.agentName, 0),
+        // Simulate runAgent's per-attempt rename: the child actually wrote
+        // to the LAST transient-retry path, not the base path.
+        transcriptPath: (opts.transcriptPath as string).replace(
+          /\.jsonl$/,
+          "-r2.jsonl",
+        ),
+      };
+    };
+
+    const ctx: any = {
+      cwd: tmp,
+      hasUI: false,
+      sessionManager: {
+        getHeader: () => ({ type: "header", id: "ledger-sess" }),
+        getBranch: () => [],
+      },
+    };
+    await tool.execute(
+      "c1",
+      { agent: "RESEARCH", task: "t1" },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    // Exactly one ledger entry; the base path matches the sidecar pattern.
+    expect(pi.appendEntry).toHaveBeenCalledTimes(1);
+    const base = seen[0];
+    expect(base).toMatch(
+      /delegations\/ledger-sess\/RESEARCH-\d+-[0-9a-f]{6}\.jsonl$/,
+    );
+    const [, data] = pi.appendEntry.mock.calls[0];
+    // The entry references where the child actually wrote (the retried
+    // path) — proving index.ts wires result.transcriptPath through, not
+    // the base path.
+    expect(data.transcriptPath).toBe(base.replace(/\.jsonl$/, "-r2.jsonl"));
+    expect(data.transcriptPath).not.toBe(base);
+  });
+
+  it("parallel fan-out gives each task its OWN sidecar and per-task ledger entry (same agent, no collision)", async () => {
+    const { tools, pi } = registerTools();
+    const tool = tools.find((t) => t.name === "subagent")!;
+
+    const seen: Array<{
+      agent: string;
+      task: string;
+      transcriptPath: string;
+    }> = [];
+    mockRunAgentState.behavior = async (opts: any) => {
+      seen.push({
+        agent: opts.agentName,
+        task: opts.task,
+        transcriptPath: opts.transcriptPath,
+      });
+      return {
+        ...result(opts.agentName, 0),
+        transcriptPath: opts.transcriptPath,
+      };
+    };
+
+    const ctx: any = {
+      cwd: tmp,
+      hasUI: false,
+      sessionManager: {
+        getHeader: () => ({ type: "header", id: "ledger-sess" }),
+        getBranch: () => [],
+      },
+    };
+    await tool.execute(
+      "c1",
+      {
+        tasks: [
+          { agent: "RESEARCH", task: "first" },
+          { agent: "RESEARCH", task: "second" },
+        ],
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    // runAgent got TWO DISTINCT sidecar paths, both matching the per-task
+    // pattern under the session's delegation dir.
+    expect(seen).toHaveLength(2);
+    expect(new Set(seen.map((s) => s.transcriptPath)).size).toBe(2);
+    for (const s of seen) {
+      expect(s.transcriptPath).toMatch(
+        /delegations\/ledger-sess\/RESEARCH-\d+-[0-9a-f]{6}\.jsonl$/,
+      );
+    }
+
+    // Exactly two subagent:delegation entries with DISTINCT runIds.
+    expect(pi.appendEntry).toHaveBeenCalledTimes(2);
+    for (const [customType] of pi.appendEntry.mock.calls) {
+      expect(customType).toBe("subagent:delegation");
+    }
+    const [, e1] = pi.appendEntry.mock.calls[0];
+    const [, e2] = pi.appendEntry.mock.calls[1];
+    expect(e1.runId).not.toBe(e2.runId);
+
+    // Match by taskPreview (entries may complete in either order): for each
+    // recorded task there is an entry with the matching agent/mode whose
+    // transcriptPath is exactly that task's own sidecar path.
+    for (const s of seen) {
+      const call = pi.appendEntry.mock.calls.find(
+        (c: any[]) => c[1].taskPreview === s.task,
+      );
+      expect(call).toBeTruthy();
+      expect(call[1].agent).toBe(s.agent);
+      expect(call[1].mode).toBe("spawn");
+      expect(call[1].transcriptPath).toBe(s.transcriptPath);
+    }
   });
 });

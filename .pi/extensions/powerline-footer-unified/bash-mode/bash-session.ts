@@ -2,19 +2,13 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { stripAnsi } from "../../_shared/terminal.js";
 import type { BashTranscriptStore } from "./transcript.ts";
 import type { BashSessionState } from "./types.ts";
 
 const READY_SENTINEL = "__PI_READY__";
 const COMMAND_START_SENTINEL = "__PI_CMD_START__";
 const COMMAND_DONE_SENTINEL = "__PI_CMD_DONE__";
-
-function stripAnsi(value: string): string {
-  return value
-    .replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1B\][^\u0007]*(?:\u0007|\x1b\\)/g, "")
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
-}
 
 function quoteShellArg(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
