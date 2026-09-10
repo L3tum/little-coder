@@ -391,7 +391,7 @@ Produce a structured report:
     {
       name: "REVIEW-BUGS",
       description:
-        "Bug hunting: logic errors, edge cases, race conditions, null handling.",
+        "Adversarial bug hunting: assume the code is broken and prove it works — concrete failure modes (hostile input, logic errors, misuse, partial failures, races, environment issues).",
       tools: REVIEW_TOOLS,
       thinking: "medium",
       systemPrompt: themedReviewPrompts.bugs,
