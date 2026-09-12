@@ -42,11 +42,15 @@
     "CHANGELOG.md"
   ],
   "scripts": {
-    "pi": "pi",
     "postinstall": "node scripts/patch-extension-notifications.mjs",
+    "pi": "pi",
     "test": "vitest run",
     "test:py": "python3 -m pytest benchmarks/test_rpc_client.py -q",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "webui:e2e": "node scripts/webui-child-e2e.mjs",
+    "webui:failover": "node scripts/webui-failover.mjs",
+    "webui:browser": "node scripts/webui-browser-smoke.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "^0.83.0",
@@ -73,6 +77,7 @@
   },
   "devDependencies": {
     "eslint": "^10.8.0",
+    "jiti": "^2.7.0",
     "prettier": "^3.9.6",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.65.0",

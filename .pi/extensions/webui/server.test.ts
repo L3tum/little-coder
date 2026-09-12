@@ -1,0 +1,1669 @@
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { createServer, request as httpRequest } from "node:http";
+import {
+  buildFleetSnapshot,
+  createSseRegistry,
+  startWebUiServer,
+  DEFAULT_FLEET_POLL_MS,
+} from "./server.mjs";
+import { webUiStatePath } from "../_shared/webui-state.mjs";
+
+const tmpRoots: string[] = [];
+const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+
+function mkTmp(name: string): string {
+  const p = mkdtempSync(join(tmpdir(), `lc-webui-server-${name}-`));
+  tmpRoots.push(p);
+  return p;
+}
+
+function writeState(doc: Record<string, unknown>): void {
+  writeFileSync(webUiStatePath(), JSON.stringify(doc));
+}
+
+/**
+ * Spawn a long-lived dummy process and wait until it is alive. Its pid is a
+ * LIVE pid distinct from the test's own (owner) pid — used to stand in for a
+ * non-owner attached TUI member so `send` ops are accepted (FIX 2 rejects
+ * sends to the owner's own pid).
+ */
+const liveDummies: Array<() => void> = [];
+async function spawnLiveDummy(): Promise<number> {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+    stdio: "ignore",
+  });
+  await new Promise<void>((r) => child.once("spawn", () => r()));
+  liveDummies.push(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  });
+  return child.pid as number;
+}
+
+function sseRead(
+  req: { on: (ev: string, cb: (...a: unknown[]) => void) => void },
+  timeoutMs = 3000,
+): Promise<string> {
+  // Read until we have at least one complete SSE frame (double newline).
+  return new Promise((resolve, reject) => {
+    let data = "";
+    const timer = setTimeout(
+      () => reject(new Error(`SSE timeout; got: ${data.slice(0, 200)}`)),
+      timeoutMs,
+    );
+    req.on("data", (chunk: Buffer) => {
+      data += chunk;
+      if (data.includes("event: ") && data.includes("\n\n")) {
+        clearTimeout(timer);
+        resolve(data);
+      }
+    });
+    req.on("end", () => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+    req.on("error", (err: Error) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+function sseReadEvent(
+  req: { on: (ev: string, cb: (...a: unknown[]) => void) => void },
+  eventName: string,
+  timeoutMs = 3000,
+): Promise<string> {
+  // Read until a complete frame for `eventName` (event: <name> … \n\n).
+  return new Promise((resolve, reject) => {
+    let data = "";
+    const timer = setTimeout(
+      () =>
+        reject(
+          new Error(`SSE ${eventName} timeout; got: ${data.slice(0, 300)}`),
+        ),
+      timeoutMs,
+    );
+    req.on("data", (chunk: Buffer) => {
+      data += chunk;
+      const idx = data.indexOf(`event: ${eventName}`);
+      if (idx >= 0 && data.slice(idx).includes("\n\n")) {
+        clearTimeout(timer);
+        resolve(data.slice(idx));
+      }
+    });
+    req.on("end", () => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+    req.on("error", (err: Error) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+function sseReadTimeout(
+  req: { on: (ev: string, cb: (...a: unknown[]) => void) => void },
+  timeoutMs: number,
+): Promise<string> {
+  // Collect whatever arrives within timeoutMs (resolves on timeout too).
+  return new Promise((resolve) => {
+    let data = "";
+    const timer = setTimeout(() => {
+      clearTimeout(timer);
+      resolve(data);
+    }, timeoutMs);
+    req.on("data", (chunk: Buffer) => {
+      data += chunk;
+    });
+    req.on("end", () => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+    req.on("error", () => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+  });
+}
+
+function sseConnect(
+  port: number,
+  onConnected: (res: {
+    statusMessage?: string;
+    statusCode?: number;
+    on: (ev: string, cb: (...a: unknown[]) => void) => void;
+    destroy: () => void;
+  }) => void,
+): void {
+  const req = httpRequest(
+    {
+      host: "127.0.0.1",
+      port,
+      path: "/events",
+      headers: { Accept: "text/event-stream" },
+    },
+    (res) => {
+      onConnected(res);
+    },
+  );
+  req.on("error", () => {
+    /* test asserts via the connected cb */
+  });
+  req.end();
+}
+
+async function getJson(url: string) {
+  const res = await fetch(url);
+  return { status: res.status, body: await res.json() };
+}
+
+/**
+ * Raw-socket POST /api/ops so tests can control the exact headers (e.g.
+ * `Origin`) without going through fetch.
+ */
+function postOpsRaw(
+  port: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; body: unknown }> {
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/api/ops",
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(payload)),
+          ...headers,
+        },
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (c: Buffer) => {
+          data += c;
+        });
+        res.on("end", () => {
+          let parsed: unknown = null;
+          try {
+            parsed = JSON.parse(data);
+          } catch {
+            parsed = data;
+          }
+          resolve({ status: res.statusCode ?? 0, body: parsed });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(payload);
+  });
+}
+
+beforeEach(() => {
+  process.env.PI_CODING_AGENT_DIR = mkTmp("agent");
+});
+
+afterEach(() => {
+  if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  while (liveDummies.length > 0) {
+    liveDummies.pop()!();
+  }
+  while (tmpRoots.length > 0) {
+    const p = tmpRoots.pop()!;
+    rmSync(p, { recursive: true, force: true });
+  }
+});
+
+describe("startWebUiServer", () => {
+  it("serves the static dashboard files", async () => {
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const res = await fetch(`${base}/`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toMatch(/text\/html/);
+      const html = await res.text();
+      expect(html).toContain("little-coder fleet");
+      expect(html).toContain("/app.js");
+      // esc.js (module script) must load BEFORE app.js — app.js calls
+      // window.esc in render callbacks and would break without it.
+      expect(html.indexOf("/esc.js")).toBeGreaterThan(-1);
+      expect(html.indexOf("/esc.js")).toBeLessThan(html.indexOf("/app.js"));
+
+      const css = await fetch(`${base}/style.css`);
+      expect(css.status).toBe(200);
+      expect(css.headers.get("content-type")).toMatch(/text\/css/);
+
+      const js = await fetch(`${base}/app.js`);
+      expect(js.status).toBe(200);
+      expect(js.headers.get("content-type")).toMatch(/javascript/);
+      // Static assets carry the nosniff + referrer hardening headers.
+      expect(js.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(js.headers.get("referrer-policy")).toBe("no-referrer");
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("serves /health with the owner pid + ownership flag", async () => {
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: 4242,
+    });
+    const url = `http://127.0.0.1:${handle.port}/health`;
+    try {
+      // No state file → this process does not own the fleet.
+      let { status, body } = await getJson(url);
+      expect(status).toBe(200);
+      expect(body).toEqual({ ok: true, ownerPid: 4242, owner: false });
+      // The state file's live owner pid is THIS process → owner: true.
+      writeState({
+        owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+        members: [],
+      });
+      ({ status, body } = await getJson(url));
+      expect(status).toBe(200);
+      expect(body).toEqual({ ok: true, ownerPid: 4242, owner: true });
+      // A DIFFERENT live owner pid → owner: false.
+      const other = await spawnLiveDummy();
+      writeState({
+        owner: { pid: other, startedAt: 1, claimedAt: "t" },
+        members: [],
+      });
+      ({ status, body } = await getJson(url));
+      expect(status).toBe(200);
+      expect(body).toEqual({ ok: true, ownerPid: 4242, owner: false });
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("rejects static traversal and unknown paths", async () => {
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    try {
+      for (const p of [
+        "/../package.json",
+        "/nope.js",
+        "/..%2f..%2fetc",
+        "/favicon.ico",
+      ]) {
+        const res = await fetch(`http://127.0.0.1:${handle.port}${p}`);
+        expect(res.status, p).toBe(404);
+      }
+      const post = await fetch(`http://127.0.0.1:${handle.port}/nope`, {
+        method: "POST",
+      });
+      expect(post.status).toBe(404);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("SSE: immediate fleet.update on connect, then fan-out on change", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({ port: 0, pollMs: 50 });
+    try {
+      let res!: {
+        statusCode?: number;
+        on: (ev: string, cb: (...a: unknown[]) => void) => void;
+        destroy: () => void;
+      };
+      await new Promise<void>((resolve, reject) => {
+        sseConnect(handle.port, (r) => {
+          res = r;
+          if (r.statusCode !== 200)
+            reject(new Error(`bad status ${r.statusCode}`));
+          else resolve();
+        });
+        setTimeout(() => reject(new Error("connect timeout")), 2000);
+      });
+      const first = await sseRead(res);
+      expect(first).toContain("event: fleet.update");
+      expect(first).toContain('"members":[]');
+
+      // Change the state file → the poll loop must fan out a new frame.
+      writeState({
+        owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+        members: [
+          {
+            pid: process.pid,
+            startedAt: 1,
+            cwd: "/proj",
+            mode: "tui",
+            ops: [],
+          },
+        ],
+      });
+      const changed = await sseRead(res);
+      expect(changed).toContain(`"pid":${process.pid}`);
+      expect(changed).toContain("/proj");
+      res.destroy();
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("POST /api/ops: tail/untail/send with live-member checks", async () => {
+    const sessionFile = join(process.env.PI_CODING_AGENT_DIR!, "sess.jsonl");
+    // A live, non-owner attached TUI member (the owner is process.pid; FIX 2
+    // rejects `send` targeting the owner's own pid, so the send cases need a
+    // distinct live member).
+    const memberPid = await spawnLiveDummy();
+    writeState({
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+      members: [
+        {
+          pid: memberPid,
+          startedAt: 1,
+          cwd: "/proj",
+          mode: "tui",
+          ops: [],
+          sessionFile,
+        },
+      ],
+    });
+    writeFileSync(
+      sessionFile,
+      JSON.stringify({ type: "message", id: "s1" }) + "\n",
+    );
+    const enqueued: Array<Record<string, unknown>> = [];
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      enqueueOp: async (pid, op) => {
+        enqueued.push({ pid, ...op });
+        return { ok: true };
+      },
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const post = async (body: unknown) => {
+        const res = await fetch(`${base}/api/ops`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return { status: res.status, body: await res.json() };
+      };
+      // tail: live member with an existing session file → bounded history.
+      const t1 = await post({ op: "tail", pid: memberPid });
+      expect(t1.status).toBe(200);
+      expect(t1.body.ok).toBe(true);
+      expect(t1.body.ready).toBe(true);
+      expect(t1.body.history).toEqual([{ type: "message", id: "s1" }]);
+      expect(t1.body.historyLimit).toBe(200);
+      expect(t1.body.tailed).toEqual([memberPid]);
+      // re-POST tail is idempotent.
+      const t1b = await post({ op: "tail", pid: memberPid });
+      expect(t1b.body.tailed).toEqual([memberPid]);
+      // untail.
+      const u = await post({ op: "untail", pid: memberPid });
+      expect(u.body).toEqual({ ok: true, tailed: [] });
+      // tail on a non-live member → 400.
+      const tBad = await post({ op: "tail", pid: 999999 });
+      expect(tBad.status).toBe(400);
+      expect(tBad.body.ok).toBe(false);
+      const badPid = await post({ op: "tail", pid: "nope" });
+      expect(badPid.status).toBe(400);
+
+      // send: plain text enqueues for the member's ops poll.
+      const s1 = await post({ op: "send", pid: memberPid, text: "hello" });
+      expect(s1.status).toBe(200);
+      expect(s1.body).toEqual({ ok: true });
+      expect(enqueued).toEqual([{ pid: memberPid, op: "send", text: "hello" }]);
+      // FIX 2: send to the owner's OWN pid is refused (prompted in terminal).
+      const sSelf = await post({ op: "send", pid: process.pid, text: "hi" });
+      expect(sSelf.status).toBe(400);
+      expect(sSelf.body).toEqual({
+        ok: false,
+        error:
+          "the owner's own session is prompted in its terminal — use the owner controls",
+      });
+      expect(enqueued.length).toBe(1);
+      // deliverAs passthrough (validated), invalid values dropped.
+      await post({
+        op: "send",
+        pid: memberPid,
+        text: "steer me",
+        deliverAs: "steer",
+      });
+      expect(enqueued[1]).toEqual({
+        pid: memberPid,
+        op: "send",
+        text: "steer me",
+        deliverAs: "steer",
+      });
+      await post({
+        op: "send",
+        pid: memberPid,
+        text: "bogus",
+        deliverAs: "nope",
+      });
+      expect(enqueued[2]).toEqual({
+        pid: memberPid,
+        op: "send",
+        text: "bogus",
+      });
+      // Rule 6, defense-in-depth: slash text is refused unconditionally
+      // (the former client-supplied forceLiteral bypass is dead).
+      const slash = await post({
+        op: "send",
+        pid: memberPid,
+        text: "/model x",
+      });
+      expect(slash.status).toBe(400);
+      expect(slash.body.error).toMatch(/slash commands/);
+      expect(enqueued.length).toBe(3);
+      const literal = await post({
+        op: "send",
+        pid: memberPid,
+        text: "/x",
+        forceLiteral: true,
+      });
+      expect(literal.status).toBe(400);
+      expect(literal.body.error).toMatch(/slash commands/);
+      expect(enqueued.length).toBe(3);
+      // send to a non-live member → 400.
+      const sBad = await post({ op: "send", pid: 999999, text: "x" });
+      expect(sBad.status).toBe(400);
+      // bad text → 400.
+      const sEmpty = await post({ op: "send", pid: memberPid, text: "" });
+      expect(sEmpty.status).toBe(400);
+      // enqueue failure surfaces as 400.
+      const failHandle = await startWebUiServer({
+        port: 0,
+        pollMs: 60_000,
+        enqueueOp: async () => ({
+          ok: false,
+          error: "member not found or dead",
+        }),
+      });
+      try {
+        const sFail = await fetch(
+          `http://127.0.0.1:${failHandle.port}/api/ops`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ op: "send", pid: memberPid, text: "x" }),
+          },
+        );
+        expect(sFail.status).toBe(400);
+        const sFailBody = (await sFail.json()) as { error?: string };
+        expect(sFailBody.error).toBe("member not found or dead");
+      } finally {
+        failHandle.close();
+      }
+      // abort/compact: enqueued to the member's ops queue (applied by that
+      // member's index.ts on its own retained ctx).
+      const ab = await post({ op: "abort", pid: memberPid });
+      expect(ab.status).toBe(200);
+      expect(ab.body).toEqual({ ok: true });
+      expect(enqueued).toEqual(
+        expect.arrayContaining([{ pid: memberPid, op: "abort" }]),
+      );
+      const co = await post({ op: "compact", pid: memberPid });
+      expect(co.status).toBe(200);
+      expect(enqueued).toEqual(
+        expect.arrayContaining([{ pid: memberPid, op: "compact" }]),
+      );
+      const abDead = await post({ op: "abort", pid: 999999 });
+      expect(abDead.status).toBe(400);
+
+      // unknown ops still refused.
+      const bad = await post({ op: "bogus_op", pid: memberPid });
+      expect(bad.status).toBe(400);
+      expect(bad.body.ok).toBe(false);
+      const badJson = await fetch(`${base}/api/ops`, {
+        method: "POST",
+        body: "{nope",
+      });
+      expect(badJson.status).toBe(400);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("SSE: tail streams live session entries; untail stops them", async () => {
+    const sessionFile = join(process.env.PI_CODING_AGENT_DIR!, "live.jsonl");
+    writeState({
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+      members: [
+        {
+          pid: process.pid,
+          startedAt: 1,
+          cwd: "/proj",
+          mode: "tui",
+          ops: [],
+          sessionFile,
+        },
+      ],
+    });
+    writeFileSync(
+      sessionFile,
+      JSON.stringify({ type: "message", id: "a1" }) + "\n",
+    );
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 40,
+      tailPollMs: 40,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      let res!: {
+        statusCode?: number;
+        on: (ev: string, cb: (...a: unknown[]) => void) => void;
+        destroy: () => void;
+      };
+      await new Promise<void>((resolve, reject) => {
+        sseConnect(handle.port, (r) => {
+          res = r;
+          if (r.statusCode !== 200)
+            reject(new Error(`bad status ${r.statusCode}`));
+          else resolve();
+        });
+        setTimeout(() => reject(new Error("connect timeout")), 2000);
+      });
+      // Skip the initial fleet.update frame.
+      await sseRead(res);
+      const tailRes = await fetch(`${base}/api/ops`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ op: "tail", pid: process.pid }),
+      });
+      expect(tailRes.status).toBe(200);
+      expect(((await tailRes.json()) as { ready: boolean }).ready).toBe(true);
+
+      // Append a complete line → the SSE client must receive it as `entry`.
+      appendFileSync(
+        sessionFile,
+        JSON.stringify({ type: "message", id: "a2" }) + "\n",
+      );
+      const frame = await sseReadEvent(res, "entry", 3000);
+      expect(frame).toContain('"id":"a2"');
+      expect(frame).toContain(`\"pid\":${process.pid}`);
+
+      // untail → further appends are NOT streamed.
+      const un = await fetch(`${base}/api/ops`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ op: "untail", pid: process.pid }),
+      });
+      expect((await un.json()) as { tailed: number[] }).toEqual({
+        ok: true,
+        tailed: [],
+      });
+      appendFileSync(
+        sessionFile,
+        JSON.stringify({ type: "message", id: "a3" }) + "\n",
+      );
+      await new Promise((r) => setTimeout(r, 300)); // enough poll passes
+      // No new `entry` frame arrived: the next data must still be the a2
+      // frame's tail or silence — read with a short timeout to prove it.
+      const silence = await sseReadTimeout(res, 300);
+      expect(silence.includes('"id":"a3"')).toBe(false);
+      res.destroy();
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("rejects the start promise on EADDRINUSE (injectable createServer)", async () => {
+    // A "createServer" that emits EADDRINUSE right after listen starts —
+    // the caller (index.ts) must treat this as "not claiming".
+    const fake = (_handler: (req: unknown, res: unknown) => void) => {
+      const ee = new EventEmitter();
+      ee.listen = (_port: unknown, _host: unknown, _cb: unknown) => {
+        setImmediate(() => {
+          const err = Object.assign(new Error("listen EADDRINUSE"), {
+            code: "EADDRINUSE",
+          });
+          ee.emit("error", err);
+        });
+      };
+      ee.close = () => {};
+      return ee as unknown as ReturnType<typeof createServer>;
+    };
+    await expect(
+      startWebUiServer({
+        port: 15151,
+        pollMs: 60_000,
+        createServer: fake as unknown as typeof createServer,
+      }),
+    ).rejects.toMatchObject({ code: "EADDRINUSE" });
+  });
+
+  it("buildFleetSnapshot merges slotHeld from the concurrency file", async () => {
+    const concPath = join(
+      process.env.PI_CODING_AGENT_DIR!,
+      "little-coder-concurrency.json",
+    );
+    writeState({
+      owner: null,
+      members: [
+        {
+          pid: process.pid,
+          startedAt: 1,
+          cwd: "/a",
+          mode: "tui",
+          ops: [],
+        },
+      ],
+    });
+    let snap = buildFleetSnapshot();
+    expect(snap.members[0].slotHeld).toBe(false);
+    writeFileSync(
+      concPath,
+      JSON.stringify({
+        slots: [
+          {
+            pid: process.pid,
+            acquiredAt: Date.now(),
+            sessionId: "s",
+            model: "m",
+            bytes: 1,
+          },
+        ],
+      }),
+    );
+    snap = buildFleetSnapshot();
+    expect(snap.members[0].slotHeld).toBe(true);
+    // A dead slot pid never marks a member as running.
+    writeFileSync(
+      concPath,
+      JSON.stringify({ slots: [{ pid: 99999999, acquiredAt: 1 }] }),
+    );
+    snap = buildFleetSnapshot();
+    expect(snap.members[0].slotHeld).toBe(false);
+  });
+});
+
+describe("same-origin guard (CSRF) + hardening", () => {
+  function memberState(mode: "tui" | "web-rpc", memberPid = process.pid) {
+    return {
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+      members: [{ pid: memberPid, startedAt: 1, cwd: "/proj", mode, ops: [] }],
+    };
+  }
+
+  it("POST /api/ops: rejects foreign/null Origin before any op runs", async () => {
+    const memberPid = await spawnLiveDummy();
+    writeState(memberState("tui", memberPid));
+    const enqueued: Array<Record<string, unknown>> = [];
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      enqueueOp: async (pid, op) => {
+        enqueued.push({ pid, ...op });
+        return { ok: true };
+      },
+    });
+    try {
+      // (a) evil origin → 403 AND the op's side effect did not happen.
+      const evil = await postOpsRaw(
+        handle.port,
+        { op: "send", pid: memberPid, text: "hi" },
+        { Origin: "http://evil.example" },
+      );
+      expect(evil.status).toBe(403);
+      expect(evil.body).toEqual({
+        ok: false,
+        error: "cross-origin requests are rejected",
+      });
+      expect(enqueued.length).toBe(0);
+      // (d) Origin: null (e.g. sandboxed iframe / file page) → 403.
+      const nullOrigin = await postOpsRaw(
+        handle.port,
+        { op: "send", pid: memberPid, text: "hi" },
+        { Origin: "null" },
+      );
+      expect(nullOrigin.status).toBe(403);
+      expect(enqueued.length).toBe(0);
+      // (b) matching loopback origin → 200 as before.
+      const ok = await postOpsRaw(
+        handle.port,
+        { op: "send", pid: memberPid, text: "hi" },
+        { Origin: `http://127.0.0.1:${handle.port}` },
+      );
+      expect(ok.status).toBe(200);
+      expect(ok.body).toEqual({ ok: true });
+      expect(enqueued.length).toBe(1);
+      // (c) no Origin header (curl/tests) → 200 as before.
+      const noOrigin = await postOpsRaw(handle.port, {
+        op: "send",
+        pid: memberPid,
+        text: "bye",
+      });
+      expect(noOrigin.status).toBe(200);
+      expect(enqueued.length).toBe(2);
+      // A Referer from the matching origin (localhost form) is accepted.
+      const viaRef = await postOpsRaw(
+        handle.port,
+        { op: "send", pid: memberPid, text: "via ref" },
+        { Referer: `http://localhost:${handle.port}/` },
+      );
+      expect(viaRef.status).toBe(200);
+      expect(enqueued.length).toBe(3);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("GET /events: rejects foreign Origin, allows matching origin", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    try {
+      const evil = await fetch(`http://127.0.0.1:${handle.port}/events`, {
+        headers: { Origin: "http://evil.example" },
+      });
+      expect(evil.status).toBe(403);
+      expect(evil.headers.get("content-type")).toMatch(/application\/json/);
+      expect(await evil.json()).toEqual({
+        ok: false,
+        error: "cross-origin requests are rejected",
+      });
+
+      // Matching origin → 200 event-stream; read the first frame then abort.
+      const ctrl = new AbortController();
+      const res = await fetch(`http://127.0.0.1:${handle.port}/events`, {
+        headers: {
+          Accept: "text/event-stream",
+          Origin: `http://localhost:${handle.port}`,
+        },
+        signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(5000)]),
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toMatch(/text\/event-stream/);
+      let data = "";
+      const reader = res.body!.getReader();
+      while (!data.includes("event: fleet.update")) {
+        const chunk = await reader.read();
+        expect(chunk.done).toBe(false);
+        data += Buffer.from(chunk.value).toString("utf-8");
+      }
+      ctrl.abort();
+      await reader.cancel().catch(() => {});
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("rejects cross-origin reads of /api/*; non-browser clients unaffected", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    try {
+      // The API is POST /api/ops only — GETs 404 — but a hostile page
+      // must get 403 from the guard, not a chance to probe the API.
+      for (const path of [
+        "/api/fleet",
+        "/api/sessions",
+        "/api/children",
+        "/api/owner",
+        "/api/ops",
+      ]) {
+        const evil = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+          headers: { Origin: "http://evil.example" },
+        });
+        expect(evil.status).toBe(403);
+        expect(await evil.json()).toEqual({
+          ok: false,
+          error: "cross-origin requests are rejected",
+        });
+      }
+      // No Origin (curl/scripts) → normal handling (404 for GET /api/*).
+      const noOrigin = await fetch(`http://127.0.0.1:${handle.port}/api/fleet`);
+      expect(noOrigin.status).toBe(404);
+      // /health is polled by non-browser tooling and carries no secrets.
+      const health = await fetch(`http://127.0.0.1:${handle.port}/health`, {
+        headers: { Origin: "http://evil.example" },
+      });
+      expect(health.status).toBe(200);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("refuses send/abort/compact for web-rpc members; tui members still accepted", async () => {
+    const enqueued: Array<Record<string, unknown>> = [];
+    const enqueueOp = async (pid: number, op: Record<string, unknown>) => {
+      enqueued.push({ pid, ...op });
+      return { ok: true };
+    };
+    // A live, NON-owner web-rpc member: the owner-pid refusal (FIX 2) takes
+    // precedence over the mode check, so process.pid here would report the
+    // owner error, not the web-rpc one.
+    const rpcMemberPid = await spawnLiveDummy();
+    writeState(memberState("web-rpc", rpcMemberPid));
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      enqueueOp,
+    });
+    try {
+      for (const op of ["send", "abort", "compact"] as const) {
+        const r = await postOpsRaw(
+          handle.port,
+          op === "send"
+            ? { op, pid: rpcMemberPid, text: "x" }
+            : { op, pid: rpcMemberPid },
+        );
+        expect(r.status, op).toBe(400);
+        expect((r.body as { error?: string }).error, op).toBe(
+          "web-rpc members are driven via the child_* ops",
+        );
+      }
+      expect(enqueued.length).toBe(0);
+    } finally {
+      handle.close();
+    }
+    // The same ops for a tui member are still enqueued (a live, non-owner
+    // member — FIX 2 only rejects sends to the owner's own pid).
+    const tuiMemberPid = await spawnLiveDummy();
+    writeState(memberState("tui", tuiMemberPid));
+    const handle2 = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      enqueueOp,
+    });
+    try {
+      const s = await postOpsRaw(handle2.port, {
+        op: "send",
+        pid: tuiMemberPid,
+        text: "x",
+      });
+      expect(s.status).toBe(200);
+      const a = await postOpsRaw(handle2.port, {
+        op: "abort",
+        pid: tuiMemberPid,
+      });
+      expect(a.status).toBe(200);
+      const c = await postOpsRaw(handle2.port, {
+        op: "compact",
+        pid: tuiMemberPid,
+      });
+      expect(c.status).toBe(200);
+      expect(enqueued).toEqual([
+        { pid: tuiMemberPid, op: "send", text: "x" },
+        { pid: tuiMemberPid, op: "abort" },
+        { pid: tuiMemberPid, op: "compact" },
+      ]);
+    } finally {
+      handle2.close();
+    }
+  });
+
+  it("refuses a send targeting the owner's own pid (FIX 2)", async () => {
+    writeState(memberState("tui"));
+    const enqueued: Array<Record<string, unknown>> = [];
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      enqueueOp: async (pid, op) => {
+        enqueued.push({ pid, ...op });
+        return { ok: true };
+      },
+    });
+    try {
+      // The server runs in the owner process, so process.pid IS the owner
+      // pid. A send to it is refused (the owner is prompted in its terminal,
+      // driven via the owner_* controls instead).
+      const r = await postOpsRaw(handle.port, {
+        op: "send",
+        pid: process.pid,
+        text: "hello owner",
+      });
+      expect(r.status).toBe(400);
+      expect(r.body).toEqual({
+        ok: false,
+        error:
+          "the owner's own session is prompted in its terminal — use the owner controls",
+      });
+      // The send never reached the queue.
+      expect(enqueued.length).toBe(0);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("answers 413 on an oversize (>256 KB) /api/ops body", async () => {
+    writeState(memberState("tui"));
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    try {
+      const payload = JSON.stringify({
+        op: "send",
+        pid: process.pid,
+        text: "x".repeat(262_144),
+      });
+      const outcome = await new Promise<string>((resolve) => {
+        let settled = false;
+        const done = (v: string) => {
+          if (!settled) {
+            settled = true;
+            resolve(v);
+          }
+        };
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: handle.port,
+            path: "/api/ops",
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": String(Buffer.byteLength(payload)),
+            },
+          },
+          (res) => {
+            let data = "";
+            res.on("data", (c: Buffer) => {
+              data += c;
+            });
+            res.on("end", () => {
+              res.destroy();
+              done(`response:${res.statusCode}:${data.slice(0, 120)}`);
+            });
+          },
+        );
+        req.on("error", (err: NodeJS.ErrnoException) =>
+          done(`error:${err.code ?? err.message}`),
+        );
+        req.on("aborted", () => done("aborted"));
+        req.end(payload);
+        setTimeout(() => done("timeout"), 5000);
+      });
+      // The server now answers a proper 413 (JSON, ok:false) BEFORE tearing
+      // the connection down — never a silent drop, never a completed 200.
+      expect(outcome.startsWith("response:413")).toBe(true);
+      expect(outcome).toContain("payload too large");
+      expect(outcome).toContain('"ok":false');
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("answers 400 (bad request body) on invalid JSON — no crash", async () => {
+    writeState(memberState("tui"));
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    try {
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/ops`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{nope",
+      });
+      // A malformed body is answered, not dropped or turned into an
+      // unhandled rejection (which would crash the owner process).
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { ok: boolean; error: string };
+      expect(body.ok).toBe(false);
+      expect(body.error).toMatch(/JSON body|bad request body/);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("SSE: aborted clients are cleaned up; close() stays safe after fan-out", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({ port: 0, pollMs: 40 });
+    try {
+      const ctrl = new AbortController();
+      const res = await fetch(`http://127.0.0.1:${handle.port}/events`, {
+        headers: { Accept: "text/event-stream" },
+        signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(5000)]),
+      });
+      expect(res.status).toBe(200);
+      // Verify the initial fleet.update arrives, then abort the client.
+      let data = "";
+      const reader = res.body!.getReader();
+      while (!data.includes("event: fleet.update")) {
+        const chunk = await reader.read();
+        expect(chunk.done).toBe(false);
+        data += Buffer.from(chunk.value).toString("utf-8");
+      }
+      ctrl.abort();
+      await reader.cancel().catch(() => {});
+      // Snapshot change after the abort — the poll-loop fan-out must not
+      // throw on the dead client. close() runs in finally.
+      writeState({
+        owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+        members: [],
+      });
+      await new Promise((r) => setTimeout(r, 200));
+    } finally {
+      expect(() => handle.close()).not.toThrow();
+    }
+  });
+});
+
+describe("password auth (getPasswordHash)", () => {
+  const PASSWORD = "s3cret-9x";
+  const HASH = createHash("sha256").update(PASSWORD, "utf8").digest("hex");
+  const WRONG = createHash("sha256").update("wrong-pass").digest("hex");
+
+  it("no hash (omitted callback) → no auth required, ops work as today", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    try {
+      // Explicit "no hash → no auth required" assertion: even a bogus
+      // token is accepted when no password is set.
+      const r = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        {
+          "X-Web-UI-Token": WRONG,
+        },
+      );
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual({ ok: true, tailed: [] });
+      // /events needs no token either.
+      const evil = await fetch(`http://127.0.0.1:${handle.port}/events`);
+      expect(evil.status).toBe(200);
+      await evil.body?.cancel().catch(() => {});
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("no hash (callback returning null) → still no auth required", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => null,
+    });
+    try {
+      const r = await postOpsRaw(handle.port, { op: "untail", pid: 123 });
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual({ ok: true, tailed: [] });
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("hash set: 401 without/wrong token, 200 with the right one", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => HASH,
+    });
+    try {
+      // (a) no token → 401 {ok:false,error:"password required"}.
+      const none = await postOpsRaw(handle.port, { op: "untail", pid: 123 });
+      expect(none.status).toBe(401);
+      expect(none.body).toEqual({ ok: false, error: "password required" });
+      // (b) wrong token (valid hex, wrong password) → 401.
+      const wrong = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        {
+          "X-Web-UI-Token": WRONG,
+        },
+      );
+      expect(wrong.status).toBe(401);
+      expect(wrong.body).toEqual({ ok: false, error: "password required" });
+      // A malformed token (not 64 hex) → 401 as well.
+      const malformed = await postOpsRaw(
+        handle.port,
+        {
+          op: "untail",
+          pid: 123,
+        },
+        {
+          "X-Web-UI-Token": "nope",
+        },
+      );
+      expect(malformed.status).toBe(401);
+      // (c) correct token via HEADER → op runs (no Origin header =
+      // allowed by the same-origin rule, so a plain test-process fetch
+      // stands in for the dashboard tab).
+      const ok = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        {
+          "X-Web-UI-Token": HASH,
+        },
+      );
+      expect(ok.status).toBe(200);
+      expect(ok.body).toEqual({ ok: true, tailed: [] });
+      // (e) GET /events without token → 401 (JSON, not an SSE stream).
+      const ev = await fetch(`http://127.0.0.1:${handle.port}/events`);
+      expect(ev.status).toBe(401);
+      expect(await ev.json()).toEqual({
+        ok: false,
+        error: "password required",
+      });
+      // (d) correct token via QUERY → 200 event-stream; the first frame
+      // arrives (SSE read pattern from the backpressure smoke test).
+      const ctrl = new AbortController();
+      const es = await fetch(
+        `http://127.0.0.1:${handle.port}/events?token=${HASH}`,
+        {
+          headers: { Accept: "text/event-stream" },
+          signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(5000)]),
+        },
+      );
+      expect(es.status).toBe(200);
+      expect(es.headers.get("content-type")).toMatch(/text\/event-stream/);
+      let data = "";
+      const reader = es.body!.getReader();
+      while (!data.includes("event: fleet.update")) {
+        const chunk = await reader.read();
+        expect(chunk.done).toBe(false);
+        data += Buffer.from(chunk.value).toString("utf-8");
+      }
+      ctrl.abort();
+      await reader.cancel().catch(() => {});
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("hash changes apply lazily without a server restart", async () => {
+    writeState({ owner: null, members: [] });
+    let hash: string | null = null;
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => hash,
+    });
+    try {
+      const open = await postOpsRaw(handle.port, { op: "untail", pid: 1 });
+      expect(open.status).toBe(200);
+      hash = HASH;
+      const locked = await postOpsRaw(handle.port, { op: "untail", pid: 1 });
+      expect(locked.status).toBe(401);
+      hash = null; // "clear" — the NEXT request is open again
+      const reopened = await postOpsRaw(handle.port, { op: "untail", pid: 1 });
+      expect(reopened.status).toBe(200);
+    } finally {
+      handle.close();
+    }
+  });
+});
+
+describe("createSseRegistry", () => {
+  function makeFakeRes(writeReturn: boolean) {
+    const writes: string[] = [];
+    const handlers: Record<string, () => void> = {};
+    const end = vi.fn();
+    return {
+      writes,
+      handlers,
+      end,
+      write: (s: string) => {
+        writes.push(s);
+        return writeReturn;
+      },
+      on: (ev: string, cb: () => void) => {
+        handlers[ev] = cb;
+      },
+    };
+  }
+
+  it("stalled below threshold survives; drain resets pending → more writes still survive", () => {
+    const registry = createSseRegistry({ maxBufferedBytes: 100 });
+    const fake = makeFakeRes(false);
+    const conn = registry.add(fake as never);
+    expect(registry.size()).toBe(1);
+
+    // 60 bytes: below the 100-byte threshold.
+    registry.send(conn, "a".repeat(60));
+    expect(registry.size()).toBe(1);
+    expect(fake.end).not.toHaveBeenCalled();
+    expect(conn.pending).toBe(60);
+
+    // Fire drain → pending resets.
+    fake.handlers["drain"]();
+    expect(conn.pending).toBe(0);
+
+    // More writes still survive.
+    registry.send(conn, "b".repeat(60));
+    expect(registry.size()).toBe(1);
+    expect(fake.end).not.toHaveBeenCalled();
+  });
+
+  it("stalled over threshold: dropped (end called, size 0), later send is no-op", () => {
+    const registry = createSseRegistry({ maxBufferedBytes: 100 });
+    const fake = makeFakeRes(false);
+    const conn = registry.add(fake as never);
+
+    // 150 bytes: over the 100-byte threshold.
+    registry.send(conn, "a".repeat(150));
+    expect(registry.size()).toBe(0);
+    expect(fake.end).toHaveBeenCalled();
+    expect(conn.dropped).toBe(true);
+
+    // Later send is a no-op.
+    registry.send(conn, "b".repeat(10));
+    expect(fake.writes.length).toBe(1); // only the first write
+  });
+
+  it("write-true client: unlimited writes, pending never accumulates, size 1", () => {
+    const registry = createSseRegistry({ maxBufferedBytes: 100 });
+    const fake = makeFakeRes(true);
+    const conn = registry.add(fake as never);
+
+    for (let i = 0; i < 100; i++) {
+      registry.send(conn, "x".repeat(500)); // way over threshold per write
+    }
+    expect(registry.size()).toBe(1);
+    expect(fake.end).not.toHaveBeenCalled();
+    expect(conn.pending).toBe(0);
+    expect(fake.writes.length).toBe(100);
+  });
+
+  it("closeAll drops everyone", () => {
+    const registry = createSseRegistry({ maxBufferedBytes: 100 });
+    const fake1 = makeFakeRes(true);
+    const fake2 = makeFakeRes(true);
+    const conn1 = registry.add(fake1 as never);
+    const conn2 = registry.add(fake2 as never);
+    expect(registry.size()).toBe(2);
+
+    registry.closeAll();
+    expect(registry.size()).toBe(0);
+    expect(fake1.end).toHaveBeenCalled();
+    expect(fake2.end).toHaveBeenCalled();
+    expect(conn1.dropped).toBe(true);
+    expect(conn2.dropped).toBe(true);
+  });
+});
+
+describe("SSE backpressure (real server)", () => {
+  it("active reader is never dropped with sseMaxBufferedBytes: 1", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      sseMaxBufferedBytes: 1,
+    });
+    try {
+      const ctrl = new AbortController();
+      const res = await fetch(`http://127.0.0.1:${handle.port}/events`, {
+        headers: { Accept: "text/event-stream" },
+        signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(5000)]),
+      });
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const dec = new TextDecoder();
+      let data = "";
+      // Read until we get the ": ok" comment AND a fleet.update event.
+      while (!data.includes("event: fleet.update")) {
+        const { value, done } = await reader.read();
+        expect(done).toBe(false);
+        data += dec.decode(value, { stream: true });
+      }
+      expect(data).toContain(": ok");
+      expect(data).toContain("event: fleet.update");
+      ctrl.abort();
+      await reader.cancel().catch(() => {});
+    } finally {
+      handle.close();
+    }
+  });
+});
+
+describe("DEFAULT_FLEET_POLL_MS", () => {
+  it("is the ≤1 Hz fan-out cadence", () => {
+    expect(DEFAULT_FLEET_POLL_MS).toBe(1000);
+  });
+});
+
+describe("P3 owner controls + RPC child ops", () => {
+  function fakeOwnerControls() {
+    const calls: Array<unknown[]> = [];
+    return {
+      calls,
+      listModels: async () => ({
+        models: [{ provider: "p", id: "m" }],
+        current: { provider: "p", id: "m" },
+      }),
+      setModel: async (p: string, i: string) => {
+        calls.push(["setModel", p, i]);
+        return { provider: p, id: i, ok: true };
+      },
+      getThinking: () => ({
+        level: "medium",
+        levels: ["off", "low", "medium"],
+      }),
+      setThinking: (l: string) => {
+        calls.push(["setThinking", l]);
+        return { level: l };
+      },
+      getTools: () => ({ active: ["read"], all: ["read", "edit"] }),
+      setTools: (t: string[]) => {
+        calls.push(["setTools", t]);
+        return { active: t };
+      },
+      rename: (n: string) => {
+        calls.push(["rename", n]);
+        return { ok: true };
+      },
+      compact: () => {
+        calls.push(["compact"]);
+        return { ok: true };
+      },
+      stop: () => {
+        calls.push(["stop"]);
+        return { ok: true };
+      },
+      quit: () => {
+        calls.push(["quit"]);
+        return { ok: true };
+      },
+      usage: () => ({ tokens: 10, percent: 5 }),
+      isIdle: () => true,
+      commands: () => [{ name: "new", drivable: "terminal" }],
+    };
+  }
+  function fakeRpcMgr() {
+    const calls: Array<unknown[]> = [];
+    const rec: Array<Record<string, unknown>> = [];
+    let n = 0;
+    return {
+      calls,
+      listChildren: () =>
+        rec.map((r) => ({
+          id: r.id,
+          pid: r.pid,
+          cwd: r.cwd,
+          sessionFile: r.sessionFile,
+          status: r.status,
+          createdAt: 1,
+        })),
+      listAllowedDirs: () => ["/allowed"],
+      listSessions: (cwd: string) => {
+        calls.push(["listSessions", cwd]);
+        return [{ path: "/p/s.jsonl", mtimeMs: 1, name: "sess" }];
+      },
+      spawnChild: async (o: Record<string, unknown>) => {
+        calls.push(["spawnChild", o]);
+        const id = ++n;
+        rec.push({
+          id,
+          pid: 1000 + id,
+          cwd: o.cwd,
+          sessionFile: null,
+          status: "ready",
+        });
+        return { id, pid: 1000 + id, sessionFile: null };
+      },
+      resumeChild: async (o: Record<string, unknown>) => {
+        calls.push(["resumeChild", o]);
+        return { id: 999, pid: 9999, sessionFile: o.sessionFile };
+      },
+      prompt: async (id: number, msg: string) => {
+        calls.push(["prompt", id, msg]);
+        return {};
+      },
+      steer: async (id: number, msg: string) => {
+        calls.push(["steer", id, msg]);
+        return {};
+      },
+      followUp: async (id: number, msg: string) => {
+        calls.push(["followUp", id, msg]);
+        return {};
+      },
+      abort: async (id: number) => {
+        calls.push(["abort", id]);
+        return {};
+      },
+      abortBash: async (id: number) => {
+        calls.push(["abortBash", id]);
+        return {};
+      },
+      compact: async (id: number, ci?: string) => {
+        calls.push(["compact", id, ci]);
+        return {};
+      },
+      setModel: async (id: number, p: string, m: string) => {
+        calls.push(["setModel", id, p, m]);
+        return {};
+      },
+      cycleModel: async (id: number) => {
+        calls.push(["cycleModel", id]);
+        return {};
+      },
+      setThinkingLevel: async (id: number, l: string) => {
+        calls.push(["setThinkingLevel", id, l]);
+        return {};
+      },
+      newSession: async (id: number, ps?: string) => {
+        calls.push(["newSession", id, ps]);
+        return {};
+      },
+      switchSession: async (id: number, sp: string) => {
+        calls.push(["switchSession", id, sp]);
+        return {};
+      },
+      fork: async (id: number, e: string) => {
+        calls.push(["fork", id, e]);
+        return {};
+      },
+      clone: async (id: number) => {
+        calls.push(["clone", id]);
+        return {};
+      },
+      exportHtml: async (id: number, op?: string) => {
+        calls.push(["exportHtml", id, op]);
+        return {};
+      },
+      getEntries: async (id: number, s?: string) => {
+        calls.push(["getEntries", id, s]);
+        return [];
+      },
+      getTree: async (id: number) => {
+        calls.push(["getTree", id]);
+        return [];
+      },
+      getSessionStats: async (id: number) => {
+        calls.push(["getSessionStats", id]);
+        return {};
+      },
+      setSessionName: async (id: number, nm: string) => {
+        calls.push(["setSessionName", id, nm]);
+        return {};
+      },
+      getSessionId: async (id: number) => {
+        calls.push(["getSessionId", id]);
+        return "sess-x";
+      },
+      getCommands: async (id: number) => {
+        calls.push(["getCommands", id]);
+        return [{ name: "new", drivable: "terminal" }];
+      },
+      pendingExtRequests: (id: number) => {
+        calls.push(["pendingExtRequests", id]);
+        return [{ id: "ext-1", method: "select" }];
+      },
+      respondExtension: (
+        id: number,
+        reqId: string,
+        resp: Record<string, unknown>,
+      ) => {
+        calls.push(["respondExtension", id, reqId, resp]);
+        return true;
+      },
+      closeChild: (id: number) => {
+        calls.push(["closeChild", id]);
+        rec.length = 0;
+        return true;
+      },
+      close: () => {
+        calls.push(["close"]);
+      },
+    };
+  }
+
+  function ownerState(pid: number) {
+    return { owner: { pid, startedAt: 1, claimedAt: "t" }, members: [] };
+  }
+  function postOps(base: string, body: unknown) {
+    return fetch(`${base}/api/ops`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(async (res) => ({ status: res.status, body: await res.json() }));
+  }
+
+  it("gates owner ops on ownership (403 when another pid owns)", async () => {
+    writeState(ownerState(999999));
+    const oc = fakeOwnerControls();
+    const mgr = fakeRpcMgr();
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      ownerControls: oc as never,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const c = await postOps(base, { op: "owner_control", name: "stop" });
+      expect(c.status).toBe(403);
+      const ch = await postOps(base, { op: "children" });
+      expect(ch.status).toBe(403);
+      expect(oc.calls.length).toBe(0);
+      expect(mgr.calls.length).toBe(0);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("dispatches owner controls + reads when this pid owns", async () => {
+    writeState(ownerState(process.pid));
+    const oc = fakeOwnerControls();
+    const mgr = fakeRpcMgr();
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      ownerControls: oc as never,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const stop = await postOps(base, { op: "owner_control", name: "stop" });
+      expect(stop.status).toBe(200);
+      expect(oc.calls).toContainEqual(["stop"]);
+      const think = await postOps(base, {
+        op: "owner_control",
+        name: "set_thinking",
+        level: "low",
+      });
+      expect(think.status).toBe(200);
+      expect(oc.calls).toContainEqual(["setThinking", "low"]);
+      const model = await postOps(base, {
+        op: "owner_control",
+        name: "set_model",
+        provider: "p",
+        modelId: "m",
+      });
+      expect(model.status).toBe(200);
+      expect(oc.calls).toContainEqual(["setModel", "p", "m"]);
+      const bad = await postOps(base, { op: "owner_control", name: "bogus" });
+      expect(bad.status).toBe(400);
+      const models = await postOps(base, { op: "owner_models" });
+      expect(models.status).toBe(200);
+      expect(models.body.models).toHaveLength(1);
+      const usage = await postOps(base, { op: "owner_usage" });
+      expect(usage.body.isIdle).toBe(true);
+      const cmds = await postOps(base, { op: "owner_commands" });
+      expect(cmds.body.commands).toHaveLength(1);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("dispatches child lifecycle + dirs/sessions when this pid owns", async () => {
+    writeState(ownerState(process.pid));
+    const oc = fakeOwnerControls();
+    const mgr = fakeRpcMgr();
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      ownerControls: oc as never,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const dirs = await postOps(base, { op: "dirs" });
+      expect(dirs.body.dirs).toEqual(["/allowed"]);
+      const sess = await postOps(base, { op: "sessions", cwd: "/p" });
+      expect(mgr.calls).toContainEqual(["listSessions", "/p"]);
+      expect(sess.body.sessions).toHaveLength(1);
+      const spawn = await postOps(base, {
+        op: "child_spawn",
+        cwd: "/p",
+        initialPrompt: "hi",
+      });
+      expect(spawn.status).toBe(200);
+      expect(mgr.calls).toContainEqual([
+        "spawnChild",
+        { cwd: "/p", initialPrompt: "hi" },
+      ]);
+      const prompt = await postOps(base, {
+        op: "child_prompt",
+        id: 1,
+        message: "hello",
+      });
+      expect(prompt.status).toBe(200);
+      expect(mgr.calls).toContainEqual(["prompt", 1, "hello"]);
+      await postOps(base, { op: "child_set_thinking", id: 1, level: "low" });
+      expect(mgr.calls).toContainEqual(["setThinkingLevel", 1, "low"]);
+      const ext = await postOps(base, {
+        op: "child_ext_response",
+        id: 1,
+        reqId: "ext-1",
+        response: { value: "a" },
+      });
+      expect(ext.status).toBe(200);
+      expect(mgr.calls).toContainEqual([
+        "respondExtension",
+        1,
+        "ext-1",
+        { value: "a" },
+      ]);
+      const close = await postOps(base, { op: "child_close", id: 1 });
+      expect(close.body.closed).toBe(true);
+      expect(mgr.calls).toContainEqual(["closeChild", 1]);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("returns 400 when the control surface / manager is not wired", async () => {
+    writeState(ownerState(process.pid));
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const c = await postOps(base, { op: "owner_control", name: "stop" });
+      expect(c.status).toBe(400);
+      expect(c.body.error).toMatch(/owner controls unavailable/);
+      const ch = await postOps(base, { op: "children" });
+      expect(ch.status).toBe(400);
+      expect(ch.body.error).toMatch(/child manager unavailable/);
+    } finally {
+      handle.close();
+    }
+  });
+});

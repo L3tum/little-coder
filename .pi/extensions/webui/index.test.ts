@@ -1,0 +1,729 @@
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import { createHash } from "node:crypto";
+import {
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  symlinkSync,
+  realpathSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawn } from "node:child_process";
+
+// The server is mocked so no test ever binds a real port (15151 or any).
+vi.mock("./server.mjs", () => ({
+  startWebUiServer: vi.fn(),
+  buildFleetSnapshot: vi.fn(() => ({ owner: null, members: [] })),
+  DEFAULT_FLEET_POLL_MS: 1000,
+}));
+
+// The RPC child manager is mocked so the owner-tick join (noteRuntimePid)
+// can be observed without spawning real launcher children. index.ts only
+// ever calls two methods on it (close in stopAll, noteRuntimePid in the
+// owner tick); the server is separately mocked above and never drives it.
+const rpcMocks = vi.hoisted(() => ({
+  close: vi.fn(),
+  noteRuntimePid: vi.fn(),
+}));
+vi.mock("./rpc-children.ts", () => ({
+  createRpcChildManager: vi.fn(() => rpcMocks),
+}));
+
+import { startWebUiServer } from "./server.mjs";
+import {
+  queueOp,
+  registerMember,
+  webUiStatePath,
+} from "../_shared/webui-state.mjs";
+import extensionFactory from "./index";
+
+const startMock = vi.mocked(startWebUiServer);
+
+const tmpRoots: string[] = [];
+const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+const prevSubagent = process.env.LITTLE_CODER_SUBAGENT;
+const prevWebChild = process.env.LITTLE_CODER_WEB_CHILD;
+const prevOwnerPid = process.env.LITTLE_CODER_OWNER_PID;
+const prevDepth = process.env.PI_SUBAGENT_DEPTH;
+
+function mkTmp(name: string): string {
+  const p = mkdtempSync(join(tmpdir(), `lc-webui-idx-${name}-`));
+  tmpRoots.push(p);
+  return p;
+}
+
+function settingsPath(): string {
+  return join(process.env.PI_CODING_AGENT_DIR!, "settings.json");
+}
+
+function readState(): Record<string, unknown> | null {
+  try {
+    return JSON.parse(readFileSync(webUiStatePath(), "utf-8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeState(doc: Record<string, unknown>): void {
+  writeFileSync(webUiStatePath(), JSON.stringify(doc));
+}
+
+function enableWebUi(): void {
+  writeFileSync(
+    settingsPath(),
+    JSON.stringify({ little_coder: { web_ui: true } }),
+  );
+}
+
+/** Poll a predicate until true or timeout. */
+async function until(
+  pred: () => boolean,
+  timeoutMs = 3000,
+  what = "condition",
+): Promise<void> {
+  const start = Date.now();
+  while (!pred()) {
+    if (Date.now() - start > timeoutMs)
+      throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+interface TestCtx {
+  mode?: "tui" | "rpc" | "json";
+  cwd?: string;
+  sessionFile?: string;
+  sessionName?: string;
+  notify?: ReturnType<typeof vi.fn>;
+}
+
+function makeSessionCtx(opts: TestCtx = {}): Record<string, unknown> {
+  return {
+    mode: opts.mode ?? "tui",
+    cwd: opts.cwd ?? mkTmp("cwd"),
+    hasUI: true,
+    ui: { notify: opts.notify ?? vi.fn() },
+    sessionManager: {
+      getCwd: () => opts.cwd ?? "/tmp",
+      getSessionFile: () => opts.sessionFile ?? null,
+      getSessionName: () => opts.sessionName ?? null,
+      getLeafId: () => null,
+    },
+    abort: vi.fn(),
+    compact: vi.fn(),
+    shutdown: vi.fn(),
+    isIdle: () => true,
+  };
+}
+
+function makeMockPi() {
+  const handlers: Record<string, Array<(...a: unknown[]) => unknown>> = {};
+  const commands: Record<
+    string,
+    {
+      description?: string;
+      handler: (args: string, ctx: Record<string, unknown>) => Promise<void>;
+    }
+  > = {};
+  const pi = {
+    on: (event: string, handler: (...a: unknown[]) => unknown) => {
+      (handlers[event] ??= []).push(handler);
+    },
+    registerCommand: (
+      name: string,
+      def: {
+        description?: string;
+        handler: (args: string, ctx: Record<string, unknown>) => Promise<void>;
+      },
+    ) => {
+      commands[name] = def;
+    },
+    sendUserMessage: vi.fn(),
+  };
+  return { pi, handlers, commands, piAsFactoryArg: pi as never };
+}
+
+async function fireSessionStart(
+  handlers: Record<string, Array<(...a: unknown[]) => unknown>>,
+  ctx: Record<string, unknown>,
+): Promise<void> {
+  const h = handlers["session_start"]?.[0];
+  if (!h) throw new Error("session_start not registered");
+  await h({ type: "session_start", reason: "startup" }, ctx);
+}
+
+async function fireSessionShutdown(
+  handlers: Record<string, Array<(...a: unknown[]) => unknown>>,
+): Promise<void> {
+  const h = handlers["session_shutdown"]?.[0];
+  if (!h) throw new Error("session_shutdown not registered");
+  await h({ type: "session_shutdown" });
+}
+
+beforeEach(() => {
+  process.env.PI_CODING_AGENT_DIR = mkTmp("agent");
+  // Hermeticity: when `npm test` runs INSIDE a little-coder session,
+  // PI_SUBAGENT_DEPTH is set and the extension's isSubagent() guard would
+  // short-circuit every test. Force the extension to run as a top-level
+  // TUI (LITTLE_CODER_SUBAGENT is deleted for the same reason; tests that
+  // need subagent mode set it themselves).
+  delete process.env.PI_SUBAGENT_DEPTH;
+  delete process.env.LITTLE_CODER_SUBAGENT;
+  startMock.mockReset();
+  startMock.mockResolvedValue({ port: 0, close: vi.fn() });
+});
+
+afterEach(() => {
+  if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  if (prevSubagent === undefined) delete process.env.LITTLE_CODER_SUBAGENT;
+  else process.env.LITTLE_CODER_SUBAGENT = prevSubagent;
+  if (prevWebChild === undefined) delete process.env.LITTLE_CODER_WEB_CHILD;
+  else process.env.LITTLE_CODER_WEB_CHILD = prevWebChild;
+  if (prevOwnerPid === undefined) delete process.env.LITTLE_CODER_OWNER_PID;
+  else process.env.LITTLE_CODER_OWNER_PID = prevOwnerPid;
+  if (prevDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
+  else process.env.PI_SUBAGENT_DEPTH = prevDepth;
+  while (tmpRoots.length > 0) {
+    const p = tmpRoots.pop()!;
+    rmSync(p, { recursive: true, force: true });
+  }
+});
+
+describe("webui extension factory", () => {
+  it("is inert in subagent mode (no events, no commands)", () => {
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    const { pi, handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    expect(Object.keys(handlers)).toEqual([]);
+    expect(Object.keys(commands)).toEqual([]);
+    void pi;
+  });
+
+  it("registers members + claims ownership when enabled (TUI)", async () => {
+    enableWebUi();
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    expect(commands["web-ui"]).toBeDefined();
+    expect(commands["web-ui-dirs"]).toBeDefined();
+    expect(commands["web-ui-password"]).toBeDefined();
+
+    await fireSessionStart(
+      handlers,
+      makeSessionCtx({ sessionFile: "/s/1.jsonl" }),
+    );
+    await until(
+      () => {
+        const st = readState();
+        return (
+          !!st?.owner &&
+          (st.members as Array<{ pid: number }>).some(
+            (m) => m.pid === process.pid,
+          )
+        );
+      },
+      3000,
+      "owner + member",
+    );
+    const st = readState()!;
+    expect(st.owner).toMatchObject({ pid: process.pid });
+    const member = (st.members as Array<Record<string, unknown>>).find(
+      (m) => m.pid === process.pid,
+    );
+    expect(member?.mode).toBe("tui");
+    expect(member?.sessionFile).toBe("/s/1.jsonl");
+    expect(startMock).toHaveBeenCalledTimes(1);
+    // The owner server must be wired with the lazy password-hash callback
+    // (so /web-ui-password set/clear applies without a server restart).
+    const serverOpts = startMock.mock.calls[0][0] as {
+      getPasswordHash?: unknown;
+    };
+    expect(typeof serverOpts.getPasswordHash).toBe("function");
+
+    await fireSessionShutdown(handlers);
+    await until(() => {
+      const s = readState();
+      return (
+        !s ||
+        !(s.members as Array<{ pid: number }>).some(
+          (m) => m.pid === process.pid,
+        )
+      );
+    });
+  });
+
+  it("does nothing when the feature is disabled (no state file, no server)", async () => {
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    await new Promise((r) => setTimeout(r, 150));
+    expect(existsSync(webUiStatePath())).toBe(false);
+    expect(startMock).not.toHaveBeenCalled();
+    await fireSessionShutdown(handlers);
+  });
+
+  it("registers but does NOT claim when a live owner already exists", async () => {
+    enableWebUi();
+    // A live foreign owner (my own pid is the only live pid available, so
+    // record MY pid as the pre-existing owner — the extension must still
+    // keep it (assertOwner keeps its own entry; claimOwnerIfWinner refuses
+    // others).
+    writeState({
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+      members: [],
+    });
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    await until(
+      () =>
+        (readState()?.members as Array<{ pid: number }> | undefined)?.some(
+          (m) => m.pid === process.pid,
+        ),
+      3000,
+      "member registration",
+    );
+    const st = readState()!;
+    // Existing owner entry is preserved (startedAt=1, not re-stamped).
+    expect(st.owner).toMatchObject({ pid: process.pid, startedAt: 1 });
+    await fireSessionShutdown(handlers);
+  });
+
+  it("releases a fresh claim when the HTTP bind fails (EADDRINUSE)", async () => {
+    enableWebUi();
+    const err = Object.assign(new Error("listen EADDRINUSE"), {
+      code: "EADDRINUSE",
+    });
+    startMock.mockRejectedValueOnce(err);
+    const notify = vi.fn();
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx({ notify }));
+    await until(
+      () =>
+        (readState()?.members as Array<{ pid: number }> | undefined)?.some(
+          (m) => m.pid === process.pid,
+        ),
+      3000,
+      "member registration",
+    );
+    // The claim must have been released: no owner entry.
+    const st = readState()!;
+    expect(st.owner ?? null).toBeNull();
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining("busy"),
+      "warning",
+    );
+    await fireSessionShutdown(handlers);
+  });
+
+  it("/web-ui on enables the setting and starts the server on the next tick", async () => {
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    await commands["web-ui"].handler("on", makeSessionCtx() as never);
+    const doc = JSON.parse(readFileSync(settingsPath(), "utf-8"));
+    expect(doc.little_coder.web_ui).toBe(true);
+    await until(() => startMock.mock.calls.length >= 1, 3000, "server start");
+    await fireSessionShutdown(handlers);
+  });
+
+  it("/web-ui off disables the setting and stops serving", async () => {
+    enableWebUi();
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    await until(() => !!readState()?.owner, 3000, "ownership");
+    const firstHandle = (await vi.mocked(startMock).mock.results[0].value) as {
+      close: () => void;
+    };
+    const close = firstHandle.close;
+    await commands["web-ui"].handler("off", makeSessionCtx() as never);
+    const doc = JSON.parse(readFileSync(settingsPath(), "utf-8"));
+    expect(doc.little_coder.web_ui).toBe(false);
+    expect(readState()?.owner ?? null).toBeNull();
+    expect(close).toHaveBeenCalled();
+    await fireSessionShutdown(handlers);
+  });
+
+  it("/web-ui status reports enabled/owner/members", async () => {
+    enableWebUi();
+    const notify = vi.fn();
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx({ notify }));
+    await until(() => !!readState()?.owner, 3000, "ownership");
+    await commands["web-ui"].handler(
+      "status",
+      makeSessionCtx({ notify }) as never,
+    );
+    const call = notify.mock.calls.find((c) => String(c[0]).includes("web UI"));
+    expect(call).toBeDefined();
+    expect(String(call![0])).toContain("enabled");
+    expect(String(call![0])).toContain(String(process.pid));
+    expect(String(call![0])).toContain("15151");
+    await fireSessionShutdown(handlers);
+  });
+
+  it("/web-ui-dirs add / list / rm round-trip", async () => {
+    const dir = mkTmp("spawn");
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+
+    await commands["web-ui-dirs"].handler(
+      `add ${dir}`,
+      makeSessionCtx() as never,
+    );
+    let doc = JSON.parse(readFileSync(settingsPath(), "utf-8"));
+    expect(doc.little_coder.web_ui_allowed_dirs).toEqual([dir]);
+
+    const notify = vi.fn();
+    await commands["web-ui-dirs"].handler(
+      "list",
+      makeSessionCtx({ notify }) as never,
+    );
+    expect(String(notify.mock.calls[0][0])).toContain(dir);
+
+    // Adding a nonexistent path is refused.
+    const badNotify = vi.fn();
+    await commands["web-ui-dirs"].handler(
+      `add ${join(dir, "missing")}`,
+      makeSessionCtx({ notify: badNotify }) as never,
+    );
+    expect(String(badNotify.mock.calls[0][0])).toContain("does not exist");
+
+    // Adding through a symlink persists the RESOLVED target: the read side
+    // re-expands entries at spawn time against a (possibly different)
+    // owner's cwd, so the raw string would change meaning later.
+    const target = mkTmp("spawn-target");
+    const link = join(mkTmp("spawn-links"), "link");
+    symlinkSync(target, link);
+    await commands["web-ui-dirs"].handler(
+      `add ${link}`,
+      makeSessionCtx() as never,
+    );
+    doc = JSON.parse(readFileSync(settingsPath(), "utf-8"));
+    expect(doc.little_coder.web_ui_allowed_dirs).toContain(
+      realpathSync(target),
+    );
+    expect(doc.little_coder.web_ui_allowed_dirs).not.toContain(link);
+    // rm matches by resolved path, so the link's target leaves via `rm target`.
+    await commands["web-ui-dirs"].handler(
+      `rm ${target}`,
+      makeSessionCtx() as never,
+    );
+
+    await commands["web-ui-dirs"].handler(
+      `rm ${dir}`,
+      makeSessionCtx() as never,
+    );
+    doc = JSON.parse(readFileSync(settingsPath(), "utf-8"));
+    expect(doc.little_coder.web_ui_allowed_dirs).toEqual([]);
+    await fireSessionShutdown(handlers);
+  });
+
+  it("/web-ui-password set: stores ONLY the sha256 hash; refuses short; clear removes the key", async () => {
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+
+    // (a) no args → usage error, NO settings write.
+    const usageNotify = vi.fn();
+    await commands["web-ui-password"].handler(
+      "",
+      makeSessionCtx({ notify: usageNotify }) as never,
+    );
+    expect(String(usageNotify.mock.calls[0][0])).toContain(
+      "usage: /web-ui-password <password>",
+    );
+    expect(existsSync(settingsPath())).toBe(false);
+
+    // (c) short password → refused, no write.
+    const shortNotify = vi.fn();
+    await commands["web-ui-password"].handler(
+      "short",
+      makeSessionCtx({ notify: shortNotify }) as never,
+    );
+    expect(String(shortNotify.mock.calls[0][0])).toBe(
+      "password must be at least 8 characters",
+    );
+    expect(existsSync(settingsPath())).toBe(false);
+
+    // (b) valid ≥8-char password → settings contains the sha256 hex;
+    // the plaintext is NOWHERE in the file.
+    const password = "s3cret-9x";
+    const expectedHash = createHash("sha256")
+      .update(password, "utf8")
+      .digest("hex");
+    const setNotify = vi.fn();
+    await commands["web-ui-password"].handler(
+      password,
+      makeSessionCtx({ notify: setNotify }) as never,
+    );
+    const setMsg = String(setNotify.mock.calls[0][0]);
+    expect(setMsg).toContain("web UI password set");
+    expect(setMsg).not.toContain(password); // plaintext never echoed
+    const raw = readFileSync(settingsPath(), "utf-8");
+    const doc = JSON.parse(raw);
+    expect(doc.little_coder.web_ui_password_hash).toBe(expectedHash);
+    expect(raw).not.toContain(password);
+
+    // (d) clear → the key is gone from the raw JSON (not undefined,
+    // not empty string — actually removed).
+    const clearNotify = vi.fn();
+    await commands["web-ui-password"].handler(
+      "clear",
+      makeSessionCtx({ notify: clearNotify }) as never,
+    );
+    expect(String(clearNotify.mock.calls[0][0])).toBe(
+      "web UI password cleared",
+    );
+    const raw2 = readFileSync(settingsPath(), "utf-8");
+    expect(raw2).not.toContain("web_ui_password_hash");
+    await fireSessionShutdown(handlers);
+  });
+
+  it("web children (LITTLE_CODER_WEB_CHILD=1) register as web-rpc with parentPid and never claim", async () => {
+    enableWebUi();
+    process.env.LITTLE_CODER_WEB_CHILD = "1";
+    // A LIVE owner pid — a dead one would trip the orphan-cleanup path.
+    process.env.LITTLE_CODER_OWNER_PID = String(process.pid);
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx({ mode: "rpc" }));
+    await until(
+      () =>
+        (readState()?.members as Array<{ pid: number }> | undefined)?.some(
+          (m) => m.pid === process.pid,
+        ),
+      3000,
+      "child registration",
+    );
+    const st = readState()!;
+    const member = (st.members as Array<Record<string, unknown>>).find(
+      (m) => m.pid === process.pid,
+    );
+    expect(member?.mode).toBe("web-rpc");
+    expect(member?.parentPid).toBe(process.pid);
+    // A web child never owns the server, even with no owner present.
+    expect(st.owner ?? null).toBeNull();
+    expect(startMock).not.toHaveBeenCalled();
+    await fireSessionShutdown(handlers);
+  });
+
+  it("json/print modes get no member entry", async () => {
+    enableWebUi();
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx({ mode: "json" }));
+    await new Promise((r) => setTimeout(r, 150));
+    const st = readState();
+    expect(st?.members ?? []).toEqual([]);
+    await fireSessionShutdown(handlers);
+  });
+
+  it("web child with a dead owner pid is shut down (orphan cleanup)", async () => {
+    enableWebUi();
+    process.env.LITTLE_CODER_WEB_CHILD = "1";
+    // A pid that is (almost certainly) dead: spawn a node child and wait.
+    const deadPid = await new Promise<number>((resolve) => {
+      const child = spawn(
+        process.execPath,
+        ["-e", "setTimeout(() => {}, 50)"],
+        {
+          stdio: "ignore",
+        },
+      );
+      child.on("exit", () => resolve(child.pid as number));
+    });
+    process.env.LITTLE_CODER_OWNER_PID = String(deadPid);
+    const ctx = makeSessionCtx({ mode: "rpc" });
+    const shutdown = ctx.shutdown as ReturnType<typeof vi.fn>;
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, ctx);
+    // The orphaned child shuts itself down on the immediate first tick.
+    await until(() => shutdown.mock.calls.length > 0, 2000, "shutdown call");
+    expect(shutdown).toHaveBeenCalled();
+    // …and never registered a member entry.
+    const st = readState();
+    expect(st?.members ?? []).toEqual([]);
+    expect(startMock).not.toHaveBeenCalled();
+    await fireSessionShutdown(handlers);
+  });
+
+  it("owner tick joins web-rpc fleet members to launcher children (noteRuntimePid)", async () => {
+    enableWebUi();
+    rpcMocks.noteRuntimePid.mockClear();
+    rpcMocks.close.mockClear();
+    // The "grandchild": a live long-lived process standing in for the pi
+    // runtime a launcher would drive. It is NOT a tracked manager child — the
+    // manager only learns its pid via the owner tick's noteRuntimePid (H6).
+    const grand = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 60000)"],
+      { stdio: "ignore" },
+    );
+    await new Promise<void>((r) => grand.once("spawn", () => r()));
+    const grandCwd = mkTmp("grandchild");
+
+    // Capture the 5000 ms owner-tick interval for a deterministic kick
+    // (same pattern the ops-poll tests use for the 500 ms interval).
+    const tickSpy = vi.spyOn(globalThis, "setInterval");
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    await until(() => !!readState()?.owner, 3000, "ownership");
+    // Register the grandchild as a live web-rpc member (the fleet side).
+    await registerMember({
+      pid: grand.pid as number,
+      startedAt: Date.now(),
+      cwd: grandCwd,
+      mode: "web-rpc",
+      parentPid: process.pid,
+    });
+    let tickFn: (() => void) | undefined;
+    for (let i = tickSpy.mock.calls.length - 1; i >= 0; i--) {
+      const [fn, delay] = tickSpy.mock.calls[i];
+      if (delay === 5000) tickFn = fn as unknown as () => void;
+    }
+    tickSpy.mockRestore();
+    expect(tickFn).toBeDefined();
+    tickFn!(); // second tick → isOwner branch → readMembers + noteRuntimePid
+    await until(
+      () => rpcMocks.noteRuntimePid.mock.calls.length > 0,
+      2000,
+      "noteRuntimePid call",
+    );
+    expect(rpcMocks.noteRuntimePid).toHaveBeenCalledWith(
+      grandCwd,
+      grand.pid as number,
+    );
+    grand.kill("SIGKILL");
+    await fireSessionShutdown(handlers);
+  });
+});
+
+describe("ops poll dispatch (web → TUI send/abort/compact)", () => {
+  let intervalSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    // Capture the 500 ms ops-poll interval so we can trigger it
+    // deterministically instead of sleeping.
+    intervalSpy = vi.spyOn(globalThis, "setInterval");
+  });
+
+  afterEach(() => {
+    intervalSpy.mockRestore();
+  });
+
+  /** The most recently registered 500 ms interval callback (the ops poll). */
+  function opsPollCb(): (() => void) | undefined {
+    for (let i = intervalSpy.mock.calls.length - 1; i >= 0; i--) {
+      const [fn, delay] = intervalSpy.mock.calls[i];
+      if (delay === 500) return fn as unknown as () => void;
+    }
+    return undefined;
+  }
+
+  /** Deterministic kick — the test depends on the live interval only as a
+   *  fallback, which is flake-prone on slow CI, so a missing match is a
+   *  hard failure, not a silent skip. */
+  function kickOpsPoll(): void {
+    const cb = opsPollCb();
+    expect(cb).toBeDefined();
+    cb!();
+  }
+
+  it("dispatches a queued send op via pi.sendUserMessage", async () => {
+    enableWebUi();
+    const { pi, handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    await until(() => !!readState()?.owner, 3000, "ownership");
+    const q = await queueOp(process.pid, { op: "send", text: "hello" });
+    expect(q).toEqual({ ok: true });
+    kickOpsPoll(); // deterministic kick; the live interval would do it too
+    await until(
+      () => pi.sendUserMessage.mock.calls.length > 0,
+      2000,
+      "sendUserMessage call",
+    );
+    expect(pi.sendUserMessage).toHaveBeenCalledWith("hello", undefined);
+    await fireSessionShutdown(handlers);
+  });
+
+  it("refuses a queued slash send (defense-in-depth) but still delivers normal sends", async () => {
+    enableWebUi();
+    const { pi, handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    await until(() => !!readState()?.owner, 3000, "ownership");
+    // A slash op written DIRECTLY to the shared queue file (bypassing the
+    // server's enqueue refusal) must be skipped by the ops poll.
+    const slash = await queueOp(process.pid, { op: "send", text: "/model x" });
+    expect(slash).toEqual({ ok: true });
+    kickOpsPoll();
+    // The slash op is CONSUMED (popped) from the queue ...
+    await until(
+      () => {
+        const m = (
+          readState()?.members as
+            Array<{ pid: number; ops?: unknown[] }> | undefined
+        )?.find((mm) => mm.pid === process.pid);
+        return !m || !Array.isArray(m.ops) || m.ops.length === 0;
+      },
+      2000,
+      "slash op consumed",
+    );
+    // ...but NOT delivered to the session.
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    // A subsequent normal send still works (the slash op did not wedge the queue).
+    const q = await queueOp(process.pid, { op: "send", text: "hello" });
+    expect(q).toEqual({ ok: true });
+    kickOpsPoll();
+    await until(
+      () => pi.sendUserMessage.mock.calls.length > 0,
+      2000,
+      "sendUserMessage call",
+    );
+    expect(pi.sendUserMessage).toHaveBeenCalledWith("hello", undefined);
+    await fireSessionShutdown(handlers);
+  });
+
+  it("dispatches a queued abort op via ctx.abort()", async () => {
+    enableWebUi();
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    const ctx = makeSessionCtx();
+    const abort = ctx.abort as ReturnType<typeof vi.fn>;
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, ctx);
+    await until(() => !!readState()?.owner, 3000, "ownership");
+    const q = await queueOp(process.pid, { op: "abort" });
+    expect(q).toEqual({ ok: true });
+    kickOpsPoll();
+    await until(() => abort.mock.calls.length > 0, 2000, "abort call");
+    expect(abort).toHaveBeenCalled();
+    await fireSessionShutdown(handlers);
+  });
+
+  it("dispatches a queued compact op via ctx.compact()", async () => {
+    enableWebUi();
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    const ctx = makeSessionCtx();
+    const compact = ctx.compact as ReturnType<typeof vi.fn>;
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, ctx);
+    await until(() => !!readState()?.owner, 3000, "ownership");
+    const q = await queueOp(process.pid, { op: "compact" });
+    expect(q).toEqual({ ok: true });
+    kickOpsPoll();
+    await until(() => compact.mock.calls.length > 0, 2000, "compact call");
+    expect(compact).toHaveBeenCalled();
+    await fireSessionShutdown(handlers);
+  });
+});

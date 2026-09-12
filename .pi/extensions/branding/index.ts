@@ -13,6 +13,7 @@ import {
 import { readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { WEBUI_URL, readWebUiStatus } from "../_shared/webui-state.mjs";
 
 // Replace pi's built-in startup header + terminal title with little-coder
 // branding. The interactive TUI's "pi vX.Y.Z" logo, the "Pi can explain its
@@ -57,6 +58,47 @@ function readVersion(): string {
 }
 
 const VERSION = readVersion();
+
+// Fleet web-UI status line. Read in applyBranding (turn granularity —
+// session_start / turn_start / turn_end), never in the per-frame render;
+// a disabled web-UI renders no line. Two small file reads per refresh.
+let webUiStatus: { enabled: boolean; ownerPid: number | null } | null = null;
+
+function refreshWebUiStatusLine(): void {
+  try {
+    webUiStatus = readWebUiStatus();
+  } catch {
+    webUiStatus = null; // status read must never break the header
+  }
+}
+
+/**
+ * Pure builder for the fleet web-UI status line rendered in the header:
+ * the line prefix ("Web UI: ") is emitted EXACTLY ONCE, then the URL, then
+ * the owner suffix — styled like the other header status lines. Returns
+ * null when the web-UI is disabled (or the status is unknown) so no line
+ * renders. Extracted from buildHeader so the line format is unit-testable
+ * without a UI host (see index.test.ts).
+ * @param status readWebUiStatus() result, or null when the read failed
+ * @param theme pi interactive theme
+ */
+export function buildWebUiStatusLine(
+  status: { enabled: boolean; ownerPid: number | null } | null,
+  theme: Theme,
+): string | null {
+  if (!status?.enabled) return null;
+  return [
+    theme.fg("muted", "Web UI: "),
+    theme.fg("text", WEBUI_URL),
+    theme.fg(
+      "dim",
+      status.ownerPid === null
+        ? " (owner pending)"
+        : ` (owner pid ${status.ownerPid})`,
+    ),
+  ].join("");
+}
+
 function buildHeader(theme: Theme): string[] {
   // Brand-book "prompt lockup" (the variant the brand reserves for terminals
   // and dark surfaces): a honey prompt caret, the wordmark in the foreground,
@@ -158,6 +200,12 @@ function buildHeader(theme: Theme): string[] {
     theme.fg("text", "/subprocess"),
     theme.fg("muted", " to inspect background workers"),
   ].join("");
+  // "Web UI: http://127.0.0.1:15151 (owner pending)" — owner-pending only
+  // while a live owner does not exist; the line is omitted when disabled.
+  // buildWebUiStatusLine emits the line prefix exactly once.
+  const webUiLines: string[] = [];
+  const webUiStatusLine = buildWebUiStatusLine(webUiStatus, theme);
+  if (webUiStatusLine !== null) webUiLines.push(webUiStatusLine);
   const issueAgentSection = [
     theme.bold("Issue agent:"),
     [
@@ -234,6 +282,7 @@ function buildHeader(theme: Theme): string[] {
     skillLine,
     subagentLine,
     subprocessLine,
+    ...webUiLines,
     "",
     ...issueAgentSection,
     "",
@@ -242,14 +291,17 @@ function buildHeader(theme: Theme): string[] {
   ];
 }
 
-function applyBranding(ctx: {
+type BrandingCtx = {
   // eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
   ui: { setHeader: Function; setTitle: Function };
   cwd: string;
   model?: { name?: string; id?: string; provider?: string };
-}): void {
+};
+
+function applyBranding(ctx: BrandingCtx): void {
   const modelName = ctx.model?.name || ctx.model?.id || "No model";
   const providerName = ctx.model?.provider || "Unknown";
+  refreshWebUiStatusLine();
   const powerlineHeader = new WelcomeHeader(
     modelName,
     providerName,

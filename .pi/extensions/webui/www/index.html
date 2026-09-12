@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>little-coder fleet</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>little-coder <span class="muted">fleet</span></h1>
+      <span id="conn" class="badge">connecting…</span>
+    </header>
+    <main id="layout">
+      <section id="fleetPane">
+        <div class="fleetActions">
+          <button id="newSessionBtn">+ New session</button>
+        </div>
+        <h2 class="pane-h">Fleet members</h2>
+        <table id="fleet">
+          <thead>
+            <tr>
+              <th>member</th>
+              <th>cwd</th>
+              <th>state</th>
+              <th>mode</th>
+              <th>session</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr id="empty">
+              <td colspan="5" class="muted">waiting for fleet data…</td>
+            </tr>
+          </tbody>
+        </table>
+        <h2 class="pane-h">Web-UI children</h2>
+        <table id="children">
+          <thead>
+            <tr>
+              <th>child</th>
+              <th>cwd</th>
+              <th>state</th>
+              <th>session</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr id="childrenEmpty">
+              <td colspan="4" class="muted">no web-UI children yet</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+      <section id="detailPane" class="hidden">
+        <div id="detailHeader">
+          <a href="#" id="closeDetail" title="back to fleet">←</a>
+          <span id="detailTitle" class="detail-title"></span>
+          <span id="detailBadges"></span>
+        </div>
+        <div id="memberNotice" class="notice hidden"></div>
+        <div id="controls" class="controls hidden"></div>
+        <div id="slashPalette" class="slash hidden"></div>
+        <div id="waitingNote" class="muted small hidden"></div>
+        <div id="historyNote" class="muted small hidden"></div>
+        <div id="entries"></div>
+        <div id="composer" class="hidden">
+          <div id="composerMode" class="hidden">
+            <label
+              >send as
+              <select id="composerModeSelect">
+                <option value="prompt">prompt</option>
+                <option value="steer">steer</option>
+                <option value="followUp">follow-up</option>
+              </select>
+            </label>
+          </div>
+          <textarea
+            id="composerInput"
+            rows="2"
+            placeholder="Send a message…"
+          ></textarea>
+          <div class="composerRow">
+            <span id="composerError" class="error"></span>
+            <button id="sendBtn">Send</button>
+          </div>
+        </div>
+      </section>
+    </main>
+    <div id="spawnDialog" class="dialog-backdrop hidden">
+      <div class="dialog">
+        <h2>New session</h2>
+        <label
+          >Directory
+          <select id="spawnDir">
+            <option value="">—</option>
+          </select>
+        </label>
+        <label
+          >Model
+          <select id="spawnModel">
+            <option value="">default</option>
+          </select>
+        </label>
+        <label
+          >Thinking
+          <select id="spawnThinking">
+            <option value="">default</option>
+            <option>off</option>
+            <option>minimal</option>
+            <option>low</option>
+            <option>medium</option>
+            <option>high</option>
+          </select>
+        </label>
+        <label
+          >Initial prompt
+          <textarea id="spawnPrompt" rows="2" placeholder="optional"></textarea>
+        </label>
+        <div id="spawnResume" class="hidden">
+          <h3>…or resume an existing session in that directory</h3>
+          <select id="resumeSession">
+            <option value="">—</option>
+          </select>
+        </div>
+        <div id="spawnError" class="error"></div>
+        <div class="dialogRow">
+          <button id="spawnCancel">Cancel</button>
+          <button id="spawnBtn">Spawn</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/esc.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>

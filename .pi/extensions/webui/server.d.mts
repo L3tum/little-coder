@@ -1,0 +1,130 @@
+// Type declarations for server.mjs (the fleet web-UI HTTP server).
+// Sibling `.d.mts` next to the `.mjs` (bundler moduleResolution maps
+// `.mjs` → `.d.mts`).
+
+import type { createServer, ServerResponse } from "node:http";
+import type { OwnerControls } from "./owner-controls.ts";
+import type { RpcChildManager } from "./rpc-children.ts";
+
+/** Fleet snapshot polling interval (ms) — the ≤1 Hz fan-out cadence. */
+export const DEFAULT_FLEET_POLL_MS: number;
+
+/** Bounded entry history the `tail` op reply carries (plan §3.5). */
+export const TAIL_HISTORY_LIMIT: number;
+
+/** A member row in a `fleet.update` frame (dead pids filtered). */
+export interface FleetMember {
+  pid: number;
+  startedAt: number;
+  cwd: string;
+  sessionFile: string | null;
+  sessionName: string | null;
+  mode: "tui" | "web-rpc";
+  parentPid?: number;
+  /** True when the member currently holds a concurrency slot (running). */
+  slotHeld: boolean;
+}
+
+/** A `fleet.update` frame payload. */
+export interface FleetSnapshot {
+  owner: { pid: number; startedAt: number; claimedAt: string } | null;
+  members: FleetMember[];
+}
+
+/** Handle returned by startWebUiServer once the port is bound. */
+export interface WebUiServerHandle {
+  port: number;
+  close: () => void;
+}
+
+export interface WebUiServerOpts {
+  port?: number;
+  staticDir?: string;
+  pollMs?: number;
+  createServer?: typeof createServer;
+  ownerPid?: number;
+  /** Session-tailer fallback poll interval (ms, default 2000). */
+  tailPollMs?: number;
+  /**
+   * Max bytes a stalled SSE consumer may buffer before being dropped
+   * (default 1 MiB). Loopback-only; EventSource auto-reconnects and
+   * re-fetches state, so dropping is safe and self-healing.
+   */
+  sseMaxBufferedBytes?: number;
+  /**
+   * Enqueue an op for a member's 250 ms ops poll (default: queueOp from
+   * webui-state.mjs). Injectable for tests.
+   */
+  enqueueOp?: (
+    pid: number,
+    op: Record<string, unknown>,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  /**
+   * P3 owner control surface (owner process only). When absent, the owner
+   * control / model / tool / palette ops return 501.
+   */
+  ownerControls?: OwnerControls | null;
+  /** P3 RPC child manager (owner process only). */
+  rpcMgr?: RpcChildManager | null;
+  /** P3 spawn-whitelist add (writes global settings). */
+  addAllowedDir?: (dir: string) => Promise<{ ok: boolean; error?: string }>;
+  /** P3 spawn-whitelist remove (writes global settings). */
+  removeAllowedDir?: (dir: string) => Promise<{ ok: boolean; error?: string }>;
+  /**
+   * Lazy callback returning the stored web-UI password hash (64-char
+   * lowercase hex, the sha256 of the raw password) or null when unset.
+   * Called per request for /events + /api/* — a LAZY callback so
+   * /web-ui-password set/clear applies without a server restart. When it
+   * returns null, /events + /api/* are open exactly as without the option
+   * (the callback is only consulted when provided, and no settings read
+   * happens on the no-password path). With a non-null hash, requests must
+   * carry the hash as `X-Web-UI-Token` header or `?token=` query param
+   * (EventSource cannot set headers); otherwise 401 `password required`.
+   */
+  getPasswordHash?: () => string | null;
+}
+
+/**
+ * Build the current fleet snapshot for `fleet.update` (live owner + live
+ * members with `slotHeld` merged from the concurrency file). Never throws.
+ */
+export function buildFleetSnapshot(): FleetSnapshot;
+
+/** One SSE connection tracked by the backpressure registry. */
+export interface SseConn {
+  res: ServerResponse;
+  /** Bytes pending in the kernel buffer since the last drain. */
+  pending: number;
+  /** True once dropped for exceeding the buffer cap. */
+  dropped: boolean;
+}
+
+/** SSE backpressure registry (one per server). */
+export interface SseRegistry {
+  add(res: ServerResponse): SseConn;
+  send(conn: SseConn, text: string): void;
+  remove(conn: SseConn): void;
+  closeAll(): void;
+  size(): number;
+  /** The set of currently-tracked connections. */
+  conns: Set<SseConn>;
+}
+
+/**
+ * Create an SSE backpressure registry. Tracks per-connection pending bytes
+ * and drops consumers that buffer beyond `maxBufferedBytes` (default
+ * 1 MiB). Loopback-only dashboard; EventSource auto-reconnects and
+ * re-fetches state, so dropping is safe.
+ */
+export function createSseRegistry(opts?: {
+  maxBufferedBytes?: number;
+}): SseRegistry;
+
+/**
+ * Start the web-UI server. Resolves to the handle once the port is bound;
+ * REJECTS with the listen error (EADDRINUSE included) — the caller must
+ * treat a failed bind as "not claiming ownership".
+ */
+export function startWebUiServer(
+  opts?: WebUiServerOpts,
+): Promise<WebUiServerHandle>;

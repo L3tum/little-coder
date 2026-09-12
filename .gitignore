@@ -55,4 +55,6 @@ cache/
 # all match deep-plan-*) and the legacy themed-review synthesis output.
 plans/deep-plan-*.md
 plans/review-synthesis-*.md
+# auto-generated deep-plan/review pipeline output, moved out of plans/ root 2026-09-12; only user-authored plan docs belong in plans/
+plans/archive/
 PLAN.md

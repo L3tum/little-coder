@@ -19,6 +19,7 @@
 - Tuned for small models -- Failed tool call steering, Write Guards, CWD Guards, Looser Parameter Enforcement, Heuristical Improvements, etc.
 - Efficient Planning & Reviewing -- Two commands, `/deep-plan` and `/review` start subagent-focused pipelines that avoid many pitfalls
 - Efficient Context Compression (Experimental) -- Integration of pi-vcc for more efficient context compressions. Needs some tuning I think.
+- Fleet Web UI -- a loopback-only dashboard (`/web-ui on`) to watch and drive every little-coder session on the machine from your browser: live transcripts, owner controls (model/thinking/tools/compact/stop), message + stop + compact attached TUIs, and spawn/resume headless web-UI children with full control.
 - Bundled extensions -- [Ponytail](./skills/ponytail.md), [pi-powerline-footer](./), [pi-insights](./), [pi-inspect](./), [plannotator](./), [pi-better-openai](./), [pi-ask-user](./), [pi-vcc](./)
 
 Want to read more? The easiest way is to read the source code, but just open an issue with any questions you have. There's also still plenty of experimental features in this repo that aren't mentioned. Any suggestions are welcome :)
@@ -146,6 +147,60 @@ little-coder caps how many `pi` agent instances (top-level session requests + de
 Set and view it with `/max-concurrency [n]` (the command enforces a floor of 2; values above 100 set but warn). Practical guidance: keep `max` ≥ 2 — a single session holds one slot of its own, so `max: 1` would deadlock a session that delegates to subagents. For sessions doing parallel fan-out, ≥ 5 (the default 8) is comfortable.
 
 Queueing is bounded: if a request or subagent can't get a slot, it waits up to 10 minutes and then degrades to run-anyway (no slot held) rather than hanging forever. This means even a pathological nested-delegation deadlock (a slot-holder waiting on its nested child's slot) resolves on its own after the timeout — at the cost of a brief over-admission, never a stall.
+
+---
+
+## Web UI (fleet dashboard)
+
+little-coder ships a **loopback-only fleet dashboard** at **`http://127.0.0.1:15151`** — a single page to watch and drive every little-coder process on the machine from your browser. It binds to `127.0.0.1` only (never your LAN) and is opt-in.
+
+Enable it from the TUI:
+
+```bash
+/web-ui on                  # start the dashboard (claims ownership if no live owner)
+/web-ui status              # is it on? who owns it?
+/web-ui off                 # stop serving
+/web-ui-password <password> # protect the API with a shared-machine password
+/web-ui-password clear      # remove the password
+```
+
+You can also set `little_coder.web_ui: true` in the global `~/.pi/agent/settings.json` so it starts automatically.
+
+**Ownership & failover.** Exactly one process owns the server at a time (an atomic, tie-broken claim in the shared state file). The rest of the fleet still appear as members. If the owner dies, another member re-claims within ~15 s and the browser reconnects automatically (the dashboard streams updates over Server-Sent Events and re-attaches on (re)connect — no manual reload). A headless-chromium browser smoke test runs the dashboard against a port-0 server and covers load → tail pane → live entry delivery → the password flow; it is in CI and can be run locally with `npm run webui:browser`.
+
+**What you can do in the browser:**
+
+- **Fleet list** — every member with its cwd, running/idle (does it hold a concurrency slot?), mode, and session name; the owner is badged.
+- **Owner** (the process serving the dashboard) — first-class in-browser controls for _its_ session: **model picker**, **thinking level**, **tool toggles**, **context-usage**, plus **Compact / Stop / Rename / Quit**. A live transcript tail and a slash-command palette are shown too. Prompt the owner in its terminal (or spawn a child below).
+- **Attached TUI members** (sessions you're running in a terminal) — a live transcript tail, a **Send** composer, and **Stop / Compact**.
+- **Web-UI children** — sessions the web UI spawns as headless `--mode rpc` processes. These get **full control**: prompt / steer / follow-up, Stop, Stop-bash, Compact, set model / thinking, New session, Clone, Export HTML, Rename — plus a slash-command palette and any extension-UI prompts (select/confirm/input) surface in the browser. Spawn one with the **"+ New session"** button: pick a whitelisted directory, optionally a model / thinking level / initial prompt, **or resume an existing session** from that directory's history (newest first). Kill a child with **close**; it's reaped when it (or the owner) dies.
+
+**Spawn whitelist.** Web-UI children may only be spawned into directories you've explicitly allowed (a defense against path/symlink escape). Manage the list in the TUI or in the browser:
+
+```bash
+/web-ui-dirs add ~/projects
+/web-ui-dirs list
+/web-ui-dirs rm ~/projects
+```
+
+**Slash-command rule.** Slash commands (`/…`) are only ever delivered by the process _running_ them — the web UI can't push a `/` line into an attached TUI session. So a `/`-prefixed message to an **attached TUI member** is refused (you run it in that terminal), and the owner's terminal-only commands (e.g. `/new`) run in the owner's terminal. The web's **"New session" / "Resume"** buttons instead **spawn a child** — and web-UI children _can_ drive their own `/new` / session-switch from the browser (those are RPC commands for a child, not terminal-only).
+
+### Security / trust model
+
+- **Loopback ≠ private.** The server binds `127.0.0.1` only, but it is a **local control plane**: without a password, _any_ user or process on the machine can read session transcripts, prompt/steer/abort agents, and spawn children through the API. On a shared machine, set a password — `/web-ui on` prints this warning whenever no password is configured.
+- **`/web-ui-password <password>`** protects the whole API surface (`/api/*` + `/events`). The password is stored **only as its sha256 hash** in the global settings (`little_coder.web_ui_password_hash`); the browser sends the sha256 of the typed password (kept in `sessionStorage`, never transmitted in plaintext) and the server compares digests in constant time. Set/clear takes effect on the very next request — no server restart. Requests without the token get `401 password required`.
+- **Static assets stay unauthenticated** — they contain no secrets.
+- **The same-origin guard is not a local-process boundary.** It stops cross-origin _browser_ pages from driving the fleet (CSRF), but it is trivially bypassed by any local process (curl, other users). The password is that boundary.
+
+### v1 limitations (web UI)
+
+- **Loopback only** — no remote access. Local-process auth is the optional shared-machine password (`/web-ui-password`, see the Security / trust model above); without it the surface relies on the 127.0.0.1 bind + the same-origin CSRF guard below.
+- **Owner controls act on the owner's current session**; the owner's own `/new` is terminal-only. To start fresh work from the browser, spawn a web-UI child.
+- **Attached TUI members** can be sent text + stop + compact, but not driven at the command level (that's what the terminal is for).
+- The **spawn whitelist** is empty by default — add a directory before spawning.
+- **CSRF guard** — the dashboard enforces same-origin checks: requests carrying an `Origin`/`Referer` that is not `http://127.0.0.1:15151` / `http://localhost:15151` are rejected (browser must be opened at the dashboard URL; curl/scripts without Origin still work). This is why drive-by requests from other web pages can't drive the fleet. It is explicitly **not** a local-process boundary — the password feature is.
+- **Pid-based membership** — fleet membership and ops are keyed by pid (same accepted pid-reuse window as the concurrency slot file). A recycled pid within the ~5-10 s reap window is misread as live; there is no per-process token in v1.
+- **Orphaned web-UI children** — a child self-terminates when its owner process dies (parent-pid check on its 5 s tick), but a child spawned in the last moments of the owner's life can outlive the owner by up to one tick.
 
 ---
 

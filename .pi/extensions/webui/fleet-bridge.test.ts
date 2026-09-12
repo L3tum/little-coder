@@ -1,0 +1,463 @@
+import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createSessionTailers,
+  type SessionTailerHandle,
+} from "./fleet-bridge.mjs";
+
+const tmpRoots: string[] = [];
+let dir: string;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function entry(id: string, extra: Record<string, unknown> = {}) {
+  return { type: "message", id, ...extra };
+}
+
+function line(o: unknown): string {
+  return JSON.stringify(o) + "\n";
+}
+
+describe("createSessionTailers", () => {
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "lc-bridge-"));
+    tmpRoots.push(dir);
+  });
+
+  afterEach(() => {
+    while (tmpRoots.length > 0) {
+      const p = tmpRoots.pop()!;
+      rmSync(p, { recursive: true, force: true });
+    }
+  });
+
+  it("streams live appends exactly once; history from an existing file", async () => {
+    const f = join(dir, "a.jsonl");
+    writeFileSync(f, line(entry("e1")));
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      const { history, ready } = t.tail(11, f);
+      expect(ready).toBe(true);
+      expect(history).toEqual([entry("e1")]);
+      appendFileSync(f, line(entry("e2", { message: { role: "assistant" } })));
+      await sleep(120);
+      expect(got).toEqual([entry("e2", { message: { role: "assistant" } })]);
+      await sleep(120); // no duplicate on later poll passes
+      expect(got.length).toBe(1);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("buffers a partial line until its newline arrives", async () => {
+    const f = join(dir, "b.jsonl");
+    writeFileSync(f, "");
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      t.tail(12, f);
+      appendFileSync(f, '{"type":"message","id":"p1","message":{"role":"u');
+      await sleep(120);
+      expect(got).toEqual([]);
+      appendFileSync(f, 'ser","content":"hi"}}\n');
+      await sleep(120);
+      expect(got).toEqual([
+        entry("p1", { message: { role: "user", content: "hi" } }),
+      ]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("bounds history to the last 200 entries and goes live from EOF", async () => {
+    const f = join(dir, "c.jsonl");
+    let raw = "";
+    for (let i = 0; i < 250; i++) raw += line(entry(`h${i}`));
+    writeFileSync(f, raw);
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      const { history, ready } = t.tail(13, f);
+      expect(ready).toBe(true);
+      expect(history.length).toBe(200);
+      expect((history[0] as { id: string }).id).toBe("h50");
+      expect((history[199] as { id: string }).id).toBe("h249");
+      appendFileSync(f, line(entry("live1")));
+      await sleep(120);
+      expect(got).toEqual([entry("live1")]); // no re-emit of history
+    } finally {
+      t.close();
+    }
+  });
+
+  it("custom historyLimit is honored", async () => {
+    const f = join(dir, "c2.jsonl");
+    let raw = "";
+    for (let i = 0; i < 10; i++) raw += line(entry(`x${i}`));
+    writeFileSync(f, raw);
+    const t = createSessionTailers({ historyLimit: 3, pollMs: 25 });
+    try {
+      const { history, ready } = t.tail(13, f);
+      expect(ready).toBe(true);
+      expect(history.map((e) => (e as { id: string }).id)).toEqual([
+        "x7",
+        "x8",
+        "x9",
+      ]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("waits for a missing file, emits its first contents live, then re-POST tail is ready", async () => {
+    const f = join(dir, "d.jsonl"); // does not exist yet
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      const r = t.tail(14, f);
+      expect(r.ready).toBe(false);
+      expect(r.history).toEqual([]);
+      await sleep(80);
+      writeFileSync(f, line(entry("first")));
+      await sleep(150);
+      expect(got).toEqual([entry("first")]); // appearance is live
+      const r2 = t.tail(14, f);
+      expect(r2.ready).toBe(true);
+      expect(r2.history).toEqual([entry("first")]);
+      // subsequent appends keep streaming
+      appendFileSync(f, line(entry("second")));
+      await sleep(150);
+      expect(got).toEqual([entry("first"), entry("second")]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("re-key to an existing file is quiet; re-key to a missing file goes live on appearance", async () => {
+    const fa = join(dir, "e-a.jsonl");
+    const fb = join(dir, "e-b.jsonl");
+    const fb2 = join(dir, "e-b2.jsonl");
+    writeFileSync(fa, line(entry("a1")));
+    writeFileSync(fb, line(entry("b1")) + line(entry("b2")));
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      t.tail(15, fa);
+      await sleep(80);
+      t.sync([{ pid: 15, sessionFile: fb }]); // existing file → quiet
+      await sleep(150);
+      expect(got).toEqual([]); // no flood of b1/b2
+      t.sync([{ pid: 15, sessionFile: fb2 }]); // missing → pending
+      await sleep(80);
+      writeFileSync(fb2, line(entry("c1")));
+      await sleep(150);
+      expect(got).toEqual([entry("c1")]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("re-keys when the member reports a path it had none of", async () => {
+    const f = join(dir, "f.jsonl");
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      t.tail(16, null); // member has not reported a sessionFile yet
+      await sleep(80);
+      t.sync([{ pid: 16, sessionFile: f }]); // still missing → pending
+      await sleep(80);
+      writeFileSync(f, line(entry("m1")));
+      await sleep(150);
+      expect(got).toEqual([entry("m1")]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("drops the tailer when the member leaves the fleet", async () => {
+    const f = join(dir, "g.jsonl");
+    writeFileSync(f, "");
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      t.tail(17, f);
+      t.sync([{ pid: 17, sessionFile: f }]);
+      t.sync([]); // member gone
+      expect(t.tailedPids()).toEqual([]);
+      appendFileSync(f, line(entry("gone")));
+      await sleep(120);
+      expect(got).toEqual([]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("re-reads the bounded tail window when the file is truncated/rewritten in place", async () => {
+    const f = join(dir, "h.jsonl");
+    writeFileSync(f, line(entry("old1")) + line(entry("old2")));
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      t.tail(18, f);
+      await sleep(80);
+      writeFileSync(f, line(entry("new1"))); // shrink
+      await sleep(150);
+      expect(got).toEqual([entry("new1")]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("on shrink, re-reads only the bounded tail window (never the whole file)", async () => {
+    const f = join(dir, "large-shrink.jsonl");
+    // Fixed-width ids keep every line exactly L bytes so the window
+    // arithmetic below is deterministic.
+    const payload = "x".repeat(978);
+    const l = (id: string) => line(entry(id, { payload }));
+    const L = l("c0000").length;
+    expect(l("o6399").length).toBe(L); // id width is constant
+    const WINDOW = 512 * 1024; // default tailBytes
+    const M = Math.ceil(WINDOW / L) + 88; // shrunk file: > window, by 88 lines
+    const N = M + 40; // original file: larger still (tailer offsets to EOF)
+    let raw = "";
+    for (let i = 0; i < N; i++) raw += l(`o${String(i).padStart(4, "0")}`);
+    writeFileSync(f, raw);
+    expect(raw.length).toBe(N * L);
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      t.tail(26, f);
+      await sleep(80);
+      expect(got).toEqual([]); // init is history, not live
+      // Rewrite in place to a SHORTER file that is still LARGER than the
+      // 512 KB bounded-read window, with a fresh (compacted) entry set.
+      let shrunk = "";
+      for (let i = 0; i < M; i++) shrunk += l(`c${String(i).padStart(4, "0")}`);
+      writeFileSync(f, shrunk);
+      expect(shrunk.length).toBe(M * L);
+      expect(M * L).toBeGreaterThan(WINDOW);
+      await sleep(150);
+      // Exactly the bounded tail window is re-emitted: a strict suffix of
+      // the compacted entries, consecutive, ending at the last entry — the
+      // whole file was NOT read/re-emitted.
+      const expectedCount = Math.floor(WINDOW / L);
+      const firstIdx = M - expectedCount; // = 88: window misses the head
+      const ids = got.map((e) => (e as { id: string }).id);
+      expect(ids).toEqual(
+        Array.from(
+          { length: expectedCount },
+          (_, i) => `c${String(firstIdx + i).padStart(4, "0")}`,
+        ),
+      );
+      // History is refreshed to the bounded window's last historyLimit (200)
+      const r = t.tail(26, f);
+      expect(r.ready).toBe(true);
+      expect(r.history.map((e) => (e as { id: string }).id)).toEqual(
+        Array.from(
+          { length: 200 },
+          (_, i) => `c${String(M - 200 + i).padStart(4, "0")}`,
+        ),
+      );
+      // Live tailing resumes from EOF after the shrink: only the new entry
+      appendFileSync(f, l("new9999"));
+      await sleep(150);
+      expect(got.length).toBe(expectedCount + 1);
+      expect(got[expectedCount]).toEqual(entry("new9999", { payload }));
+    } finally {
+      t.close();
+    }
+  });
+
+  it("survives malformed lines and non-object entries", async () => {
+    const f = join(dir, "i.jsonl");
+    writeFileSync(f, "");
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      t.tail(19, f);
+      appendFileSync(f, "not json at all\n");
+      appendFileSync(f, '"just a string"\n');
+      appendFileSync(f, line(entry("ok1")));
+      await sleep(150);
+      expect(got).toEqual([entry("ok1")]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("close() stops all tailers", async () => {
+    const f = join(dir, "j.jsonl");
+    writeFileSync(f, "");
+    const got: unknown[] = [];
+    const t: SessionTailerHandle = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    t.tail(20, f);
+    t.close();
+    appendFileSync(f, line(entry("after-close")));
+    await sleep(120);
+    expect(got).toEqual([]);
+  });
+
+  it("untail(pid) stops a single tailer", async () => {
+    const fa = join(dir, "k-a.jsonl");
+    const fb = join(dir, "k-b.jsonl");
+    writeFileSync(fa, "");
+    writeFileSync(fb, "");
+    const got: Array<{ pid: number }> = [];
+    const t = createSessionTailers({
+      onEntry: (pid) => got.push({ pid }),
+      pollMs: 25,
+    });
+    try {
+      t.tail(21, fa);
+      t.tail(22, fb);
+      t.untail(21);
+      expect(t.tailedPids()).toEqual([22]);
+      appendFileSync(fa, line(entry("x")));
+      appendFileSync(fb, line(entry("y")));
+      await sleep(150);
+      expect(got).toEqual([{ pid: 22 }]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("bounds history to the last historyLimit entries of the tail window on a large file, and tails live after init", async () => {
+    const f = join(dir, "large-a.jsonl");
+    const N = 300;
+    let raw = "";
+    for (let i = 0; i < N; i++)
+      raw += line(entry(`e${i}`, { payload: "x".repeat(180) }));
+    writeFileSync(f, raw);
+    expect(raw.length).toBeGreaterThan(60 * 1024); // multi-window-sized file
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      historyLimit: 10,
+      tailBytes: 1024,
+      pollMs: 50,
+    });
+    try {
+      const { history, ready } = t.tail(23, f);
+      expect(ready).toBe(true);
+      expect(history.length).toBe(10);
+      // exactly the LAST 10 entries written
+      expect(history.map((e) => (e as { id: string }).id)).toEqual(
+        Array.from({ length: 10 }, (_, i) => `e${N - 10 + i}`),
+      );
+      // entries far outside the tail window are NOT in history
+      expect(history.map((e) => (e as { id: string }).id)).not.toContain("e0");
+      // live tailing after bounded init: only the new entry is emitted,
+      // no re-emission of the window entries
+      appendFileSync(f, line(entry("e300", { payload: "x".repeat(180) })));
+      await sleep(200);
+      expect(got).toEqual([entry("e300", { payload: "x".repeat(180) })]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("resolves pending against a pre-existing large file with only in-window entries", async () => {
+    const f = join(dir, "large-b.jsonl"); // does not exist yet
+    const N = 300;
+    const linesStr: string[] = [];
+    for (let i = 0; i < N; i++)
+      linesStr.push(line(entry(`p${i}`, { payload: "y".repeat(180) })));
+    const raw = linesStr.join("");
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      historyLimit: 10,
+      tailBytes: 2048,
+      pollMs: 50,
+    });
+    try {
+      const r = t.tail(24, f);
+      expect(r.ready).toBe(false);
+      writeFileSync(f, raw); // file appears ALREADY large (> tail window)
+      await sleep(200);
+      const ids = got.map((e) => (e as { id: string }).id);
+      expect(ids.length).toBeGreaterThan(0);
+      // the emitted entries are a strict suffix of the file's entries:
+      // consecutive, ending at the last entry, and NOT starting at entry #0
+      const firstIdx = Number.parseInt(ids[0]!.slice(1), 10);
+      expect(firstIdx).toBeGreaterThan(100); // window is far smaller than the file
+      expect(ids).toEqual(
+        Array.from({ length: N - firstIdx }, (_, i) => `p${firstIdx + i}`),
+      );
+      // history is the last historyLimit entries
+      const r2 = t.tail(24, f);
+      expect(r2.ready).toBe(true);
+      expect(r2.history.map((e) => (e as { id: string }).id)).toEqual(
+        Array.from({ length: 10 }, (_, i) => `p${N - 10 + i}`),
+      );
+    } finally {
+      t.close();
+    }
+  });
+
+  it("behaves identically to the old full read when the file fits within the tail window", async () => {
+    const f = join(dir, "small-a.jsonl");
+    const N = 100;
+    let raw = "";
+    for (let i = 0; i < N; i++) raw += line(entry(`s${i}`)); // small lines, fits in the window
+    writeFileSync(f, raw);
+    expect(raw.length).toBeLessThan(16 * 1024);
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      historyLimit: 10,
+      tailBytes: 1024,
+      pollMs: 50,
+    });
+    try {
+      const { history, ready } = t.tail(25, f);
+      expect(ready).toBe(true);
+      // whole file is visible, history up to historyLimit
+      expect(history.map((e) => (e as { id: string }).id)).toEqual(
+        Array.from({ length: 10 }, (_, i) => `s${N - 10 + i}`),
+      );
+      // live tailing continues from EOF
+      appendFileSync(f, line(entry("s100")));
+      await sleep(200);
+      expect(got).toEqual([entry("s100")]);
+    } finally {
+      t.close();
+    }
+  });
+});
