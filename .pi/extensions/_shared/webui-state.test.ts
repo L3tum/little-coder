@@ -290,19 +290,26 @@ describe("readWebUiPasswordHash", () => {
     expect(readWebUiPasswordHash()).toBeNull();
   });
 
-  it("rejects non-hex, short, uppercase, and non-string values", () => {
+  it("returns invalid stored values AS-IS (the server owns validation + fail-closed)", () => {
     for (const bad of [
       "", // empty string
       "abc", // too short
       "g".repeat(64), // not hex
       createHash("sha256").update("x").digest("hex").toUpperCase(), // wrong case
+      42, // non-string (present-but-garbage must NOT read as absent)
       1234, // non-string
-      null,
-      { hex: "abc" },
+      { hex: "abc" }, // wrong shape
     ]) {
       writePasswordSetting(bad);
-      expect(readWebUiPasswordHash(), JSON.stringify(bad)).toBeNull();
+      // A malformed stored value is NOT treated as "no password set": the
+      // reader passes it through raw and the server's readPasswordHash
+      // fails CLOSED. (round-6: normalizing invalid → null here made the
+      // fail-closed contract dead code in production.)
+      expect(readWebUiPasswordHash(), JSON.stringify(bad)).toStrictEqual(bad);
     }
+    // A key present with an explicit null value still reads as unset.
+    writePasswordSetting(null);
+    expect(readWebUiPasswordHash()).toBeNull();
   });
 
   it("returns the 64-hex value when it is a valid sha256 hex string", () => {

@@ -112,11 +112,12 @@ export function readWebUiSetting(): boolean;
 
 /**
  * Read the web-UI password hash (`little_coder.web_ui_password_hash`) from
- * the GLOBAL settings file only. Only a 64-char lowercase hex string
- * (sha256 of the raw password) is accepted; anything else is treated as
- * "no password set". The plaintext password is never stored. Never throws.
+ * the GLOBAL settings file only. A stored value is returned AS-IS (valid
+ * or not) — format validation and the fail-closed gate live in the
+ * server's readPasswordHash (server.mjs), so a present-but-malformed hash
+ * locks the dashboard instead of silently opening it. Never throws.
  */
-export function readWebUiPasswordHash(): string | null;
+export function readWebUiPasswordHash(): unknown;
 
 /**
  * Banner/`/web-ui status` read: enabled? live owner pid? Never throws.

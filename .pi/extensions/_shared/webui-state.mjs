@@ -229,18 +229,21 @@ export function readWebUiSetting() {
 /**
  * Read the web-UI password hash (`little_coder.web_ui_password_hash`) from
  * the GLOBAL settings file only — same scope rule as readWebUiSetting: a
- * project scope must never grant or gate web-UI access. Only a 64-char
- * lowercase hex string (sha256 of the raw password) is accepted; anything
- * else (missing file, corrupt JSON, wrong type, wrong shape/case) is
- * treated as "no password set". The PLAINTEXT password is never stored —
- * only its sha256 hex digest. The server compares request tokens against
- * this hash in constant time (webui/server.mjs). Never throws.
- * @returns {string | null} the sha256 hex hash, or null when unset/invalid
+ * project scope must never grant or gate web-UI access. A stored value is
+ * returned AS-IS (valid or not) — format validation and the FAIL-CLOSED
+ * gate live in the web-UI server's readPasswordHash (server.mjs), so a
+ * present-but-malformed hash locks the dashboard (fail-closed) instead of
+ * silently opening it (round-6 fix: the reader must never normalize
+ * invalid → null, that made the fail-closed contract dead code). The
+ * PLAINTEXT password is never stored — only its sha256 hex digest. Never
+ * throws.
+ * @returns {unknown} null when unset, else the raw stored value
  */
 export function readWebUiPasswordHash() {
   const scope = readLittleCoderScope(join(getAgentDir(), "settings.json"));
   const hash = scope?.namespace?.web_ui_password_hash;
-  return typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash) ? hash : null;
+  if (hash === null || hash === undefined) return null;
+  return hash;
 }
 
 /**

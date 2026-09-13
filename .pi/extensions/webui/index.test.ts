@@ -326,13 +326,17 @@ describe("webui extension factory", () => {
     const { handlers, piAsFactoryArg } = makeMockPi();
     extensionFactory(piAsFactoryArg);
     await fireSessionStart(handlers, makeSessionCtx({ notify }));
+    // Wait on the NOTIFY, not on member registration: registration lands
+    // in an EARLIER tick step (register → claim → bind-reject → release →
+    // notify), so asserting the release right after the member appeared
+    // raced the release+notify under load (observed full-suite flake).
     await until(
       () =>
-        (readState()?.members as Array<{ pid: number }> | undefined)?.some(
-          (m) => m.pid === process.pid,
+        notify.mock.calls.some(
+          (c) => typeof c[0] === "string" && c[0].includes("busy"),
         ),
-      3000,
-      "member registration",
+      5000,
+      "bind-failure notify",
     );
     // The claim must have been released: no owner entry.
     const st = readState()!;

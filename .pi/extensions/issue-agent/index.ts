@@ -950,9 +950,12 @@ function handleSubAgentJsonLine(
  * DIRECTLY via startSubprocess (bypassing runAgent), so it acquires its own
  * global concurrency slot here. The finally releases on every exit path
  * (including the code !== 0 throw); releaseSlot(null) is a no-op for a
- * degraded acquire (run anyway). queueController aborts the queue wait as soon
- * as the spawned child exits/stops, so a stopped run doesn't keep polling for
- * a slot.
+ * degraded acquire (run anyway). The activeSubAgent entry is registered
+ * BEFORE the slot wait (kill = queueController.abort), so a stop issued while
+ * queued actually cancels the wait: acquireSlot resolves degraded with the
+ * abort flag and runSubAgentDirect throws before spawning, so the run never
+ * starts. Once the child is running the entry is swapped for the child-kill
+ * and queueController is inert.
  */
 async function runSubAgentDirect(
   prompt: string,
@@ -964,6 +967,12 @@ async function runSubAgentDirect(
 ): Promise<string> {
   let slotId: string | null = null;
   const queueController = new AbortController();
+  // Two-phase stop: while queued, "kill" = abort the slot wait (acquireSlot
+  // resolves degraded with the abort flag, which we throw on below). On spawn
+  // the entry is swapped for the real child-kill. A stop during the queue
+  // therefore actually cancels the run instead of being a no-op.
+  const queueWaitEntry = { kill: () => queueController.abort() };
+  activeSubAgent = queueWaitEntry;
   try {
     const slot = await acquireSlot({
       signal: queueController.signal,
@@ -973,6 +982,13 @@ async function runSubAgentDirect(
           "info",
         ),
     });
+    if (slot.slotId === null && queueController.signal.aborted) {
+      // A stop arrived while we were queued: acquireSlot resolves degraded
+      // (it never rejects) with slotId null, and signal.aborted marks that it
+      // was aborted by a stop (not the maxWait timeout). Throw so the run
+      // never spawns instead of degrading to run-anyway.
+      throw new Error("sub-agent cancelled while waiting for a slot");
+    }
     slotId = slot.slotId;
     const subAgent = subAgentCommand();
     const args = [
@@ -1030,11 +1046,9 @@ async function runSubAgentDirect(
     const code = await new Promise<number | null>((resolve) => {
       child.on("error", (err) => {
         stderr += err.message;
-        queueController.abort();
         resolve(-1);
       });
       child.on("close", (closeCode) => {
-        queueController.abort();
         resolve(closeCode);
       });
     });
@@ -1065,6 +1079,14 @@ async function runSubAgentDirect(
     }
     return output.trim();
   } finally {
+    // If the slot was never acquired (slotId still null) and the entry is
+    // still THIS run's queue-wait entry, clear it: a stop arrived pre-spawn and
+    // the run threw, so a dangling queue-wait entry must not linger as
+    // activeSubAgent (a later /stop would call the dead controller). The
+    // identity check guards against a concurrent/next run having replaced it.
+    if (slotId === null && activeSubAgent === queueWaitEntry) {
+      activeSubAgent = undefined;
+    }
     await releaseSlot(slotId);
   }
 }
@@ -2165,6 +2187,8 @@ async function runLoop(
 
 export const __issueAgentTest = {
   runSubAgent,
+  stopActiveSubAgent,
+  getActiveSubAgent: () => activeSubAgent,
   handleSubAgentJsonLine,
   parseArgs,
   isTruthy,

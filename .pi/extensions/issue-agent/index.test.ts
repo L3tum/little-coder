@@ -579,3 +579,109 @@ describe("issue-agent runSubAgent", () => {
     expect(existsSync(join(tmp, ".issue-agent-markers"))).toBe(true);
   });
 });
+
+describe("issue-agent stop wiring (two-phase kill)", () => {
+  let tmp: string;
+  let oldBin: string | undefined;
+  let acquiredSignal: AbortSignal | undefined;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "lc-issue-agent-stop-"));
+    oldBin = process.env.ISSUE_AGENT_LITTLE_CODER_BIN;
+    acquiredSignal = undefined;
+  });
+
+  afterEach(() => {
+    if (oldBin !== undefined) process.env.ISSUE_AGENT_LITTLE_CODER_BIN = oldBin;
+    else delete process.env.ISSUE_AGENT_LITTLE_CODER_BIN;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("a stop during the queue wait aborts the wait, cancels the run, and never spawns", async () => {
+    // If the child were ever spawned it would create this sentinel — so its
+    // absence proves spawn never happened (module-independent spawn proof).
+    process.env.ISSUE_AGENT_LITTLE_CODER_BIN = script(
+      tmp,
+      `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(join(tmp, "spawned"))}, "1"); setTimeout(() => {}, 120000);`,
+    );
+    // acquireSlot stays PENDING until the passed signal aborts, then resolves
+    // degraded-with-abort exactly like the real module (it never rejects). The
+    // signal is captured so we can assert the registered kill() actually
+    // aborted the controller, not just that the code threw.
+    acquireMock.mockImplementation((opts: any) => {
+      acquiredSignal = opts.signal;
+      return new Promise((resolve) => {
+        opts.signal?.addEventListener("abort", () =>
+          resolve({ ok: true, slotId: null, aborted: true } as never),
+        );
+      }) as never;
+    });
+
+    const run = __issueAgentTest.runSubAgent(
+      "prompt",
+      tmp,
+      tmp,
+      undefined,
+      undefined,
+      () => undefined,
+    );
+
+    // Wait until the run has registered the queue-wait entry AND called
+    // acquireSlot — i.e. we are genuinely inside the (pending) slot wait.
+    await vi.waitFor(() => {
+      expect(acquiredSignal).toBeDefined();
+      expect(__issueAgentTest.getActiveSubAgent()).toBeDefined();
+    });
+
+    // A /stop during the wait invokes the registered kill().
+    __issueAgentTest.stopActiveSubAgent();
+
+    // (a) the registered kill() aborted the controller's signal
+    expect(acquiredSignal!.aborted).toBe(true);
+
+    // (b) the run cancels WITHOUT spawning
+    await expect(run).rejects.toThrow(/cancelled while waiting for a slot/);
+    expect(existsSync(join(tmp, "spawned"))).toBe(false);
+
+    // (c) the pre-spawn exit cleared the dangling queue-wait entry
+    expect(__issueAgentTest.getActiveSubAgent()).toBeUndefined();
+
+    // a second stop is a harmless no-op (no throw, entry stays undefined)
+    expect(() => __issueAgentTest.stopActiveSubAgent()).not.toThrow();
+    expect(__issueAgentTest.getActiveSubAgent()).toBeUndefined();
+  });
+
+  it("a stop while the child is running kills the child (post-spawn SIGTERM path unchanged)", async () => {
+    const sentinel = join(tmp, "spawned");
+    process.env.ISSUE_AGENT_LITTLE_CODER_BIN = script(
+      tmp,
+      `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(sentinel)}, "1"); setTimeout(() => {}, 120000);`,
+    );
+    // Normal slot acquire → the run proceeds to spawn the child.
+    acquireMock.mockResolvedValue({ ok: true, slotId: "mock-slot" } as never);
+
+    const run = __issueAgentTest.runSubAgent(
+      "prompt",
+      tmp,
+      tmp,
+      undefined,
+      undefined,
+      () => undefined,
+    );
+
+    // Wait until the child has actually spawned.
+    await vi.waitFor(() => expect(existsSync(sentinel)).toBe(true));
+    // While the child runs the entry is the child-kill (defined; the queue-wait
+    // entry was already swapped at spawn).
+    expect(__issueAgentTest.getActiveSubAgent()).toBeDefined();
+
+    __issueAgentTest.stopActiveSubAgent(); // SIGTERM the child
+
+    // The child dies from SIGTERM → non-zero close → run rejects (code !== 0).
+    // If the entry were the (inert) queue-wait controller the child would keep
+    // running and this would time out — so settlement proves the child-kill.
+    await expect(run).rejects.toThrow(/sub-agent exited with code/);
+    // The acquired slot is still released on the failure path.
+    expect(releaseMock).toHaveBeenCalledWith("mock-slot");
+  });
+});

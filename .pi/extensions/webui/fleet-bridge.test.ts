@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import {
   appendFileSync,
   mkdtempSync,
@@ -438,37 +438,62 @@ describe("createSessionTailers", () => {
     }
   });
 
-  it("caps the per-poll append read at 1 MB (S7)", async () => {
+  it("caps the per-poll append read at 1 MB (S7)", () => {
+    // Deterministic (fake timers, no sleeps): the poll interval is driven
+    // by advanceTimersByTime, so EXACTLY one pollOnce runs per advance —
+    // no watch-event races, no sleep margins. The real fs.watch may still
+    // queue an event, but this body is fully synchronous (no event-loop
+    // turn between the append and the advances), and by the time a
+    // watch-triggered poll could run the offset is at EOF (st.size ===
+    // t.offset → no-op) or the tailer is closed.
     const f = join(dir, "big-append.jsonl");
     // Start with a small file so the tailer establishes its offset.
-    writeFileSync(f, line({ type: "message", id: "init" }));
+    writeFileSync(f, line(entry("init")));
+    const CAP = 1024 * 1024; // MAX_APPEND_READ in fleet-bridge.mjs (1 MB)
+    // A JSONL line of EXACTLY `total` bytes (incl. trailing \n). Its \n
+    // sits at byte `total`, so the first capped read of exactly CAP bytes
+    // completes L1 and nothing more: "L1 and only L1 after tick 1" proves
+    // the read consumed >= CAP bytes and < 5 MB (the next \n).
+    const capLine = (id: string, total: number): string => {
+      const overhead = line(entry(id, { payload: "" })).length;
+      return line(entry(id, { payload: "a".repeat(total - overhead) }));
+    };
+    const l1 = capLine("L1", CAP); // first line ends exactly at byte CAP
+    const l2 = capLine("L2", 5_000_000 - CAP); // second line ends at 5 MB
+    const marker = line(entry("MARKER-X"));
     const got: unknown[] = [];
-    const t = createSessionTailers({
-      onEntry: (_pid, e) => got.push(e),
-      pollMs: 300,
-    });
+    vi.useFakeTimers();
+    let t: SessionTailerHandle;
     try {
+      t = createSessionTailers({
+        onEntry: (_pid, e) => got.push(e),
+        pollMs: 300,
+      });
       const { ready } = t.tail(27, f);
       expect(ready).toBe(true);
-      // Let the tailer establish its baseline.
-      await sleep(50);
-      // Append 5 MB of 'a'\n + a marker: needs ≥ 5 capped reads of 1 MB.
-      const big = "a".repeat(5_000_000) + "\n";
-      const marker = line({ type: "message", id: "MARKER-X" });
-      appendFileSync(f, big + marker);
-      // In 150 ms with 300 ms poll rate: only the watch-triggered poll fires
-      // (the timer's first tick is at 300 ms). At most 1–2 reads of 1 MB
-      // each = at most ~2 MB < 5 MB → MARKER-X is NOT yet delivered.
-      await sleep(150);
-      const ids1 = got.map((e) => (e as { id: string }).id);
-      expect(ids1).not.toContain("MARKER-X");
-      // Wait for enough 300 ms timer polls to drain 5 MB: 5+ polls needed.
-      await sleep(1500);
-      const ids2 = got.map((e) => (e as { id: string }).id);
-      expect(ids2).toContain("MARKER-X");
-      expect(got.length).toBe(1); // exactly one entry (the marker)
+      // 5 MB + marker beyond the established offset: draining it needs
+      // >= 5 capped reads of 1 MB.
+      appendFileSync(f, l1 + l2 + marker);
+      // Tick 1: the delivered line length is exactly the cap; the tail
+      // marker is NOT yet delivered.
+      vi.advanceTimersByTime(300);
+      expect(got.map((e) => (e as { id: string }).id)).toEqual(["L1"]);
+      // Ticks 2-4: total read 4*CAP = 4 MB < 5 MB — still only L1 (this
+      // fails if the cap were absent or > 1.25 MB, which would have
+      // drained the marker by tick 4).
+      vi.advanceTimersByTime(900);
+      expect(got.map((e) => (e as { id: string }).id)).toEqual(["L1"]);
+      // Tick 5: the remainder is delivered and the marker arrives intact.
+      vi.advanceTimersByTime(300);
+      expect(got.map((e) => (e as { id: string }).id)).toEqual([
+        "L1",
+        "L2",
+        "MARKER-X",
+      ]);
+      expect(got.length).toBe(3); // exactly one entry per line, once each
     } finally {
       t.close();
+      vi.useRealTimers();
     }
   });
 

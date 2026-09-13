@@ -64,17 +64,28 @@ export function registerWebUiCommands(
           // control plane — without a password, ANY user/process on the
           // machine can read transcripts and prompt/steer/abort agents.
           // Read LAZILY here: /web-ui-password set/clear applies to the very
-          // next `/web-ui on`, no restart involved.
-          const passwordSet = readWebUiPasswordHash() !== null;
+          // next `/web-ui on`, no restart involved. The reader returns the
+          // RAW stored value (null when unset); format validation happens
+          // HERE (and in the server's readPasswordHash), not in the reader —
+          // a present-but-malformed hash means the dashboard is FAIL-CLOSED
+          // LOCKED, not "protected".
+          const storedHash = readWebUiPasswordHash();
+          const passwordValid =
+            typeof storedHash === "string" && /^[0-9a-f]{64}$/.test(storedHash);
           say(
             `web UI enabled — ${WEBUI_URL} (starts on the next tick if this terminal owns it)${
-              passwordSet ? " (password protected)" : ""
+              passwordValid ? " (password protected)" : ""
             }`,
             "info",
           );
-          if (!passwordSet) {
+          if (storedHash === null) {
             say(
               "warning: the dashboard on 127.0.0.1 is a local control plane — ANY user or process on this machine can read session transcripts, prompt/steer/abort agents, and spawn children. On a shared machine set a password: /web-ui-password <password>",
+              "warning",
+            );
+          } else if (!passwordValid) {
+            say(
+              "warning: the stored web_ui_password_hash is malformed — the dashboard is LOCKED (fail-closed). Reset it with: /web-ui-password <password>",
               "warning",
             );
           }

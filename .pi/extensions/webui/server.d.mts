@@ -91,23 +91,30 @@ export interface WebUiServerOpts {
   /** P3 spawn-whitelist remove (writes global settings). */
   removeAllowedDir?: (dir: string) => Promise<{ ok: boolean; error?: string }>;
   /**
-   * Lazy callback returning the stored web-UI password hash (64-char
-   * lowercase hex, the sha256 of the raw password) or null when unset.
+   * Lazy callback returning the stored web-UI password hash.
    * Called per request for /events + /api/* — a LAZY callback so
    * /web-ui-password set/clear applies without a server restart. It is
    * consulted on EVERY request (including the no-password path — a cheap
-   * settings read, accepted; the malformed-hash fail-closed check rides
-   * that same read); when it returns null/undefined, /events + /api/* are
-   * open exactly as without the option. With a non-null hash: /api/* requests
-   * must carry the hash as the `X-Web-UI-Token` header (browser fetch — no
-   * query-param form, the durable digest never sits in a URL), and /events
-   * requires a `?ticket=` one-shot stream ticket minted via the
-   * `stream_ticket` op (EventSource cannot set headers); otherwise 401
-   * `password required`. A callback that THROWS is treated as "hash
-   * unknown" (settings unreadable) and FAILS CLOSED (401) — distinct from
-   * the legitimate no-password null.
+   * settings read, accepted). The server (readPasswordHash) enforces
+   * exactly three states:
+   *   - `null`/`undefined` return = no password set → /events + /api/*
+   *     are open exactly as without the option;
+   *   - a 64-char lowercase hex string (the sha256 of the raw password)
+   *     = protected: /api/* requests must carry the hash as the
+   *     `X-Web-UI-Token` header (browser fetch — no query-param form, the
+   *     durable digest never sits in a URL), and /events requires a
+   *     `?ticket=` one-shot stream ticket minted via the `stream_ticket`
+   *     op (EventSource cannot set headers); otherwise 401
+   *     `password required`;
+   *   - anything else (a malformed stored value — hand-edited/truncated/
+   *     wrong case/non-string) = FAIL CLOSED (401) with a one-time
+   *     console.warn, same as a callback that THROWS (treated as "hash
+   *     unknown" / settings unreadable) — distinct from the legitimate
+   *     no-password null. The reader (readWebUiPasswordHash) passes the
+   *     raw stored value through unmodified, so the `unknown` type is
+   *     intentional.
    */
-  getPasswordHash?: () => string | null;
+  getPasswordHash?: () => unknown;
 }
 
 /**

@@ -814,3 +814,56 @@ short-lived child processes; `PI_CODING_AGENT_DIR` tmp isolation in every test f
   `prettier --check .` green · lint 0 errors / 298 warnings (= CI budget) · child-e2e PASS
   (kill chain intact through the byte-buffer feedStdout) · browser smoke PASS · failover
   PASS (reclaim 4.8 s).
+- REVIEW-EXEC ROUND 6 (2026-09-13): themed review verdict `request_changes` (all 7 themes
+  reported this time; no failed reviews). Three pre-merge blockers fixed:
+  (1) **The round-5 fail-closed hash contract was dead code in production** —
+  `readWebUiPasswordHash` (webui-state.mjs) normalized ANY invalid stored value to `null`,
+  and the server treats `null` as "absent → OPEN"; the production callback could never
+  produce the malformed/undefined states that trigger fail-closed. Fixed at the seam: the
+  shared reader now returns the raw stored value AS-IS (null only when the key is
+  absent); format validation + the fail-closed gate live in server.mjs's readPasswordHash
+  (unchanged — it was correct, just unreachable). `getPasswordHash` typed `() => unknown`
+  in server.d.mts with the three-state contract documented; `/web-ui on` gained a third
+  branch: stored-but-malformed hash → "dashboard is LOCKED (fail-closed), reset with
+  /web-ui-password" (previously it would have announced "password protected").
+  (2) **Observed full-suite flake** `index.test.ts:318` ("releases a fresh claim when the
+  HTTP bind fails") — asserted owner-release right after MEMBER REGISTRATION, but release
+  + notify land two async steps later; now waits on the notify call itself (which is the
+  last tick step, so it strictly subsumes the old wait). (3) **Stop during a saturated
+  slot queue was a silent no-op** (issue-agent): `activeSubAgent` was only registered
+  AFTER `acquireSlot` resolved, so a `/stop` during the up-to-10-minute queue wait hit
+  `undefined` and the run still spawned. Now two-phase: a queue-wait entry
+  (`kill = () => queueController.abort()`) is registered BEFORE the wait, swapped for the
+  real child-kill on spawn, and cleared (identity-guarded) if the run exits pre-spawn.
+  NOTE: the pinned premise "acquireSlot rejects on signal" was WRONG — it resolves
+  degraded `{slotId: null, aborted: true}` — so the fix adds an explicit post-await
+  `signal.aborted` check that throws "cancelled while waiting for a slot" (the
+  maxWait-timeout run-anyway path is preserved: timeout does not abort the signal). The
+  two `queueController.abort()` calls in the child error/close handlers were dead no-ops
+  (the wait is done by then) — removed. Tests: stop-during-wait actually aborts + rejects
+  + never spawns (real `stopActiveSubAgent` seam, sentinel file proves no spawn);
+  post-spawn kill behavior pinned unchanged. Plus the scheduled-first item: the S7
+  1 MB append-cap test is now fully synchronous (fake timers driving the 300 ms poll;
+  cap pinned to [1 MB, 1.25 MB) via exact-byte line boundaries; no sleep margin).
+  **Non-goals / follow-ups recorded (per review, not this round):** fleet
+  coordination substrate = single shared JSON file is a LOCAL SINGLE-USER non-goal
+  (~500 ms op latency, write amplification linear in fleet size, no growth path — an
+  explicit non-goal, not a bug); the ~27 `child_*` ops are an UNVERSIONED passthrough
+  (a typed ops-registry is the follow-up that would make per-op review mechanical);
+  perf queue: `sessions`-op async migration (up to ~25 MB sync reads per resume-picker
+  open), mtime-keyed settings cache for /api/ops, `acquireSlot` poll backoff under
+  saturation (2K lock acquisitions/s); cleanup branch: `refreshMember` dead code + 7
+  `child_*` ops with no browser client (decide `child_close`) + `.prettierignore`
+  ~90%-duplicates `.gitignore` + ×4 duplicated settings-namespace guards/`requirePid`;
+  www/app.js has zero jsdom coverage (extract the pure logic for unit tests);
+  sanitizeErrorMessage still misses astral-plane chars + U+0080–U+00BF (pin in a test);
+  a `/` spawn-allowlist entry matches the entire filesystem (accepted; loud-warning
+  candidate); origin-less requests still admitted — now the SOLE same-origin layer after
+  the S10 consolidation (accepted risk, weight increased); god-module `tick()` (~200
+  lines) + 1,446-line app.js + pid-reuse windows spread across 4 sites (keep in one
+  table); converting server.mjs/fleet-bridge.mjs to .ts would delete the .d.mts
+  meta-layer; two `max_concurrency` readers with a "keep in sync" comment. **Verified**
+  (all local): 4 full-suite runs — 2 failures in the FIRST run (names lost to output
+  truncation; not reproduced in the 3 consecutive full-green runs after; the one
+  previously-flaky test now deterministically waits on its notify) · typecheck clean ·
+  `prettier --check .` green · lint 0 errors / 298 warnings (= CI budget).
