@@ -54,6 +54,11 @@ let seenIds = new Set();
 let childSince = null;
 let childIdlePolls = 0;
 let childSinceGuard = false;
+// Render key of the last built #extPrompt (see pollChildExt): the DOM is
+// rebuilt only when the rendered request actually changed, so a typed
+// free-text answer survives the 2.5 s poll. Reset whenever the pane is
+// torn down / re-opened (openPaneBase clears entriesEl).
+let extRenderedKey = "";
 let childPollMs = 2000;
 let childEntriesTimer = null;
 let childExtTimer = null;
@@ -226,6 +231,7 @@ function openPaneBase() {
   childIdlePolls = 0;
   childSinceGuard = false;
   childPollMs = 2000;
+  extRenderedKey = "";
   detailPane.classList.remove("hidden");
   layout.classList.add("split");
   entriesEl.innerHTML = "";
@@ -585,9 +591,11 @@ async function pollChildEntries(id) {
   if (!res.ok && childSince !== null) {
     // `since` id no longer exists — the child session was reset (/new,
     // resume, …). Clear the pane and re-fetch the full transcript once.
+    // (The ext prompt host dies with entriesEl — drop the render key too.)
     entriesEl.innerHTML = "";
     seenIds = new Set();
     childSince = null;
+    extRenderedKey = "";
     if (!isChildOpen(id)) return 0;
     res = await postOp({ op: "child_get_entries", id });
   }
@@ -598,8 +606,16 @@ async function pollChildEntries(id) {
     : data.entries || data.messages || [];
   let added = 0;
   if (Array.isArray(entries) && entries.length) {
+    if (childSinceGuard && entries.every((e) => typeof e.id !== "string")) {
+      // The FIRST id-less poll already appended this transcript and
+      // latched childSinceGuard; the cursor can never advance, so every
+      // later poll would just re-fetch the same window and duplicate each
+      // node (id-only dedupe can't catch id-less entries). Append nothing
+      // and report an honest 0 so the adaptive cadence can slow down.
+      return 0;
+    }
     for (const entry of entries)
-      if (appendEntry(entry, { fromHistory: true })) added++;
+      if (appendEntry(entry, { fromHistory: false })) added++;
     const last = entries[entries.length - 1];
     if (typeof last.id === "string") {
       childSince = last.id;
@@ -610,7 +626,8 @@ async function pollChildEntries(id) {
     ) {
       // No ids at all: the cursor can't advance, so a full fetch once
       // (childSince = null) beats re-polling the same window forever.
-      // The guard prevents chattering; it clears on a cursor advance.
+      // The guard stops the follow-up id-less polls from re-appending
+      // (early return above); it clears on a cursor advance.
       childSince = null;
       childSinceGuard = true;
     }
@@ -776,10 +793,22 @@ async function pollChildExt(id) {
     return;
   }
   const r = reqs[0];
+  // Render key: rebuild the host ONLY when the request actually changed
+  // (new request id, title, or options). Same request re-polled → identical
+  // key → the DOM (typed #extFree value + focus) is left untouched.
+  const key =
+    r.id +
+    "|" +
+    (r.title || "") +
+    "|" +
+    (Array.isArray(r.options) ? r.options.join("\u0000") : "");
+  if (host && key === extRenderedKey) return;
   if (!host) {
     const d = document.createElement("div");
     d.id = "extPrompt";
     d.className = "ext-prompt";
+    // Spared from the 300-entry trim (same marker as the trim note).
+    d.setAttribute("data-trim-note", "1");
     entriesEl.appendChild(d);
   }
   const h = document.getElementById("extPrompt");
@@ -814,6 +843,7 @@ async function pollChildExt(id) {
     });
   const cancel = document.getElementById("extCancel");
   if (cancel) cancel.addEventListener("click", () => h.remove());
+  extRenderedKey = key;
   scrollIfNearBottom(true);
 }
 

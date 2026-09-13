@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // scripts/webui-failover.mjs — the P1 gate for the fleet web-UI.
 //
-// manual gate (not in CI): exercises the owner-failover claim — run with
-// `npm run webui:failover` after a local owner crash drill
+// CI gate (`.github/workflows/test.yml` → "Web UI owner failover (real TUIs
+// in PTYs)", runs `--failover`) AND a manual gate — run
+// `npm run webui:failover` after a local owner crash drill (default mode
+// there is `--smoke`).
 //
 // Spawns REAL little-coder TUIs (inside PTYs via `script -qec`) against an
 // isolated PI_CODING_AGENT_DIR and verifies, end to end:

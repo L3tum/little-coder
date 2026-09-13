@@ -159,7 +159,7 @@ export function registerWebUiCommands(
             );
             return;
           }
-          say("web-ui-dirs: " + current.map((d) => d).join(", "), "info");
+          say("web-ui-dirs: " + current.join(", "), "info");
           return;
         }
         say("usage: /web-ui-dirs add <path> | rm <path> | list", "warning");

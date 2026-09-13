@@ -69,16 +69,27 @@ const MAX_OP_BODY_BYTES = 256 * 1024;
  * within a minute. Overridable per server via `streamTicketTtlMs` (tests).
  */
 const STREAM_TICKET_TTL_MS = 60_000;
+/**
+ * Bound on PENDING (unredeemed) SSE stream tickets per server instance.
+ * Each live SSE connection holds at most ONE pending ticket, so 1000
+ * bounds a mint-loop DoS far beyond real usage. Overridable per server
+ * via `streamTicketsMax` (tests).
+ */
+const STREAM_TICKETS_MAX = 1000;
 
 /**
  * Client-facing error sanitizer: absolute path-like tokens (unix `/a/b`
  * and windows `\a\b` runs) are replaced, whitespace collapsed, length
- * capped — local filesystem layout never leaks to the browser.
+ * capped — local filesystem layout never leaks to the browser. Path
+ * segments may contain `=`, `+`, `@` and non-ASCII characters (npm scoped
+ * `@scope/pkg+dep` deps, unicode dir names). Deliberate limit: paths with
+ * SPACES cannot appear unquoted in these one-token JSON error messages —
+ * that case is not handled.
  */
-function sanitizeErrorMessage(msg) {
+export function sanitizeErrorMessage(msg) {
   return msg
-    .replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, "<path>")
-    .replace(/(?:\\[A-Za-z0-9._-]+)+/g, "<path>")
+    .replace(/(?:\/[A-Za-z0-9._=@+\u00C0-\uFFFF-]+){2,}/g, "<path>")
+    .replace(/(?:\\[A-Za-z0-9._=@+\u00C0-\uFFFF-]+)+/g, "<path>")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 300);
@@ -147,7 +158,22 @@ const CHILD_OPS = {
   child_get_commands: async (b, m) => ({ commands: await m.getCommands(b.id) }),
   child_ext_pending: async (b, m) => ({ requests: m.pendingExtRequests(b.id) }),
   child_ext_response: async (b, m) => {
-    const ok = m.respondExtension(b.id, b.reqId, b.response ?? {});
+    // Type guard BEFORE touching the manager: a string/array `response`
+    // would spread garbage (string → index keys) into the child's stdin
+    // line even though `type`/`id` are pinned. Sibling handlers throw →
+    // safeOp wraps into a 400.
+    const resp = b.response ?? {};
+    if (
+      typeof b.reqId !== "string" ||
+      b.reqId.length === 0 ||
+      typeof resp !== "object" ||
+      resp === null ||
+      Array.isArray(resp)
+    )
+      throw new Error(
+        "child_ext_response requires a string reqId and an object response",
+      );
+    const ok = m.respondExtension(b.id, b.reqId, resp);
     if (!ok) throw new Error("no such web-UI child or request");
     return { ok: true };
   },
@@ -294,7 +320,7 @@ export function createSseRegistry({ maxBufferedBytes = 1_048_576 } = {}) {
  * REJECTS with the listen error (EADDRINUSE included) — the caller (index.ts)
  * must treat a failed bind as "not claiming ownership".
  *
- * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => string | null, streamTicketTtlMs?: number}} [opts]
+ * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => string | null, streamTicketTtlMs?: number, streamTicketsMax?: number}} [opts]
  * @returns {Promise<{port: number, close: () => void}>}
  */
 export function startWebUiServer(opts = {}) {
@@ -328,8 +354,11 @@ export function startWebUiServer(opts = {}) {
       ? opts.sseMaxBufferedBytes
       : 1_048_576;
   // Lazy password-hash callback (see WebUiServerOpts.getPasswordHash):
-  // called per request so a /web-ui-password set/clear applies WITHOUT a
-  // server restart. When no hash is set the callback is never consulted.
+  // consulted PER REQUEST so a /web-ui-password set/clear applies WITHOUT
+  // a server restart. index.ts always provides one, so even the no-
+  // password path performs a cheap settings read per request (accepted);
+  // the malformed-hash fail-closed check (see readPasswordHash) rides
+  // that same read.
   const getPasswordHash =
     typeof opts.getPasswordHash === "function" ? opts.getPasswordHash : null;
   // SSE stream tickets (B3): ticket → expiresAt. Server-INSTANCE scope (NOT
@@ -341,6 +370,26 @@ export function startWebUiServer(opts = {}) {
     typeof opts.streamTicketTtlMs === "number" && opts.streamTicketTtlMs > 0
       ? opts.streamTicketTtlMs
       : STREAM_TICKET_TTL_MS;
+  const streamTicketsMax =
+    typeof opts.streamTicketsMax === "number" && opts.streamTicketsMax > 0
+      ? opts.streamTicketsMax
+      : STREAM_TICKETS_MAX;
+  // One-time console.warn guard for a malformed stored hash (see
+  // readPasswordHash).
+  let warnedInvalidHash = false;
+
+  /**
+   * Drop expired stream tickets. Shared by BOTH auth gates and the
+   * `stream_ticket` mint op: with no password set the /events gate never
+   * reaches the ticket lookup, so minting must sweep too or unredeemed
+   * tickets accumulate forever (S1).
+   */
+  function sweepStreamTickets() {
+    const now = Date.now();
+    for (const [t, exp] of streamTickets) {
+      if (exp <= now) streamTickets.delete(t);
+    }
+  }
 
   /**
    * Is `ownerPid` the recorded live owner within `snap`? The per-request
@@ -428,20 +477,40 @@ export function startWebUiServer(opts = {}) {
 
   /**
    * The current password hash, read LAZILY (the callback runs per request —
-   * /web-ui-password set/clear applies without a restart). Returns `null`
-   * when legitimately unset (open) and `undefined` when the read THREW
-   * (unknown — settings unreadable), which the gates treat as FAIL CLOSED.
+   * /web-ui-password set/clear applies without a restart, and the
+   * malformed-hash check below rides that same read). Returns one of:
+   *   - `null` when legitimately UNSET (callback absent, or it returned
+   *     null/undefined for an absent key) — the gates stay OPEN;
+   *   - `undefined` when the read THREW (settings unreadable) or the
+   *     stored value is not exactly 64 lowercase hex (hand-edited
+   *     settings) — the gates FAIL CLOSED (a one-time console.warn fires
+   *     for the malformed case);
+   *   - the hash string otherwise.
    * @returns {string | null | undefined}
    */
   function readPasswordHash() {
     if (!getPasswordHash) return null;
+    let v;
     try {
-      return getPasswordHash();
+      v = getPasswordHash();
     } catch {
-      // B2: a throw means "hash unknown" — distinct from the legitimate
-      // no-password null. Deny is the safe direction for a control plane.
+      // B2 + S3: a throw means "hash unknown" — distinct from the
+      // legitimate no-password null. Throw and malformed both converge on
+      // undefined = fail closed; deny is the safe direction for a control
+      // plane.
       return undefined;
     }
+    if (v === null || v === undefined) return null; // absent key → open
+    if (typeof v !== "string" || !/^[0-9a-f]{64}$/.test(v)) {
+      if (!warnedInvalidHash) {
+        warnedInvalidHash = true;
+        console.warn(
+          "web-UI: stored web_ui_password_hash is malformed (expected 64 lowercase hex); authentication is disabled (fail-closed) until it is fixed",
+        );
+      }
+      return undefined; // malformed → fail closed, like an unreadable read
+    }
+    return v;
   }
 
   /**
@@ -484,10 +553,8 @@ export function startWebUiServer(opts = {}) {
     const hash = readPasswordHash();
     if (hash === null) return true; // no password → open, as before
     if (hash === undefined) return false; // unknown → fail closed
+    sweepStreamTickets(); // lazy expiry sweep (shared with the mint op)
     const now = Date.now();
-    for (const [t, exp] of streamTickets) {
-      if (exp <= now) streamTickets.delete(t); // lazy expiry sweep
-    }
     const ticket = url.searchParams.get("ticket");
     if (typeof ticket !== "string") return false;
     const exp = streamTickets.get(ticket);
@@ -536,16 +603,8 @@ export function startWebUiServer(opts = {}) {
   }
 
   function handleSse(req, res) {
-    if (!originAllowed(req)) {
-      res.writeHead(403, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          ok: false,
-          error: "cross-origin requests are rejected",
-        }),
-      );
-      return;
-    }
+    // Same-origin is enforced ONCE at the router gate (S10) before this
+    // handler is reached — no duplicate check here.
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
@@ -572,15 +631,9 @@ export function startWebUiServer(opts = {}) {
   }
 
   function handleOps(req, res) {
-    // Same-origin check BEFORE touching the body: a rejected cross-origin
-    // request must not drain the body or execute any op.
-    if (!originAllowed(req)) {
-      sendJson(res, 403, {
-        ok: false,
-        error: "cross-origin requests are rejected",
-      });
-      return;
-    }
+    // Same-origin is enforced ONCE at the router gate (S10) BEFORE this
+    // handler is reached — a rejected cross-origin request never drains
+    // the body or executes any op (the router answers before dispatch).
     let size = 0;
     const chunks = [];
     let rejected = false;
@@ -812,8 +865,20 @@ export function startWebUiServer(opts = {}) {
       //    cannot set headers; the durable digest must not sit in a URL).
       //    No owner/mgr gate: any authenticated API client may mint — the
       //    server only runs in the owner process anyway. The browser
-      //    re-mints on every (re)connect, so the ticket is consumed. ──
+      //    re-mints on every (re)connect, so the ticket is consumed.
+      //    S1: sweep expired tickets here (not only in the gates — with
+      //    no password set the gate never reaches the sweep) and cap the
+      //    pending count; each live SSE connection holds at most one
+      //    pending ticket, so a 429 only fires on a mint-loop DoS. ──
       case "stream_ticket": {
+        sweepStreamTickets();
+        if (streamTickets.size >= streamTicketsMax) {
+          sendJson(res, 429, {
+            ok: false,
+            error: "too many pending stream tickets",
+          });
+          return;
+        }
         const ticket = randomBytes(32).toString("hex");
         streamTickets.set(ticket, Date.now() + streamTicketTtlMs);
         sendJson(res, 200, { ok: true, ticket, ttlMs: streamTicketTtlMs });
@@ -951,7 +1016,10 @@ export function startWebUiServer(opts = {}) {
       // /events: a hostile page must not enumerate local sessions/children
       // via the read endpoints either. Static files + /health stay open
       // (no secrets; /health is polled by non-browser tooling). Absent
-      // Origin/Referer is allowed (curl, scripts).
+      // Origin/Referer is allowed (curl, scripts). S10: this router gate
+      // is the ONLY same-origin layer — it runs for every method on
+      // /events + all /api/* BEFORE any handler is reached, so
+      // handleSse/handleOps carry no duplicate check.
       if (
         (url.pathname === "/events" || url.pathname.startsWith("/api/")) &&
         !originAllowed(req)

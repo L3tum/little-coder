@@ -274,12 +274,28 @@ export interface OrphanedRun {
 export const ORPHAN_RUNNING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /**
+ * mtime slack for the scan's cheap pre-filter (see scanDelegations): a
+ * `state.json` not touched within ORPHAN_RUNNING_MAX_AGE_MS + this window
+ * is skipped WITHOUT a full read. A `running` marker is written once at
+ * run start, so mtime ≈ startedAt — the read is only skipped for markers
+ * whose crash notification is long past actionable (it fired once, and the
+ * notified.json dedupe marks every surfaced runId). 7 days keeps recent
+ * crashes (user away a few days) fully covered.
+ */
+export const ORPHAN_SCAN_MTIME_SLACK_MS = 7 * ORPHAN_RUNNING_MAX_AGE_MS;
+
+/**
  * One walk over the sidecar root producing the orphan list: per-run
  * `state.json` markers still `running` older than ORPHAN_RUNNING_MAX_AGE_MS
  * (the crash signature — covers the fresh-session window where the ledger
  * entries were never flushed).
  * `excludeRunIds` suppresses orphans already surfaced by the in-branch
  * ledger scan (the same run would otherwise notify twice).
+ * The walk is cheap even on an unpruned tree: a `state.json` whose mtime
+ * is older than ORPHAN_RUNNING_MAX_AGE_MS + ORPHAN_SCAN_MTIME_SLACK_MS is
+ * stat-only and never fully read (its notification window has long passed
+ * — the notified.json dedupe already marked any run that was ever
+ * surfaced). Everything inside the window is read exactly as before.
  * Never deletes anything — sidecars are retained (the dir is safe for the
  * user to delete). Never throws — a missing root or a permission error
  * yields an empty list.
@@ -321,6 +337,17 @@ export function scanDelegations(
       try {
         const runSt = lstatSync(runDir);
         if (!runSt.isDirectory()) continue;
+        const stateSt = statSync(statePath);
+        // mtime pre-filter: skip the full read for markers far outside the
+        // notification window (run start is written into startedAt, and a
+        // `running` marker's file was written at that same moment, so mtime
+        // ≈ startedAt — a fresh or in-window marker can never be skipped).
+        if (
+          now - stateSt.mtimeMs >
+          ORPHAN_RUNNING_MAX_AGE_MS + ORPHAN_SCAN_MTIME_SLACK_MS
+        ) {
+          continue;
+        }
         const parsed = JSON.parse(readFileSync(statePath, "utf-8"));
         if (
           parsed &&

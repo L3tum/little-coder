@@ -12,6 +12,14 @@ export const DEFAULT_FLEET_POLL_MS: number;
 /** Bounded entry history the `tail` op reply carries (plan §3.5). */
 export const TAIL_HISTORY_LIMIT: number;
 
+/**
+ * Client-facing error sanitizer: absolute path-like tokens (unix `/a/b`
+ * and windows `\a\b` runs) are replaced with `<path>`, whitespace
+ * collapsed, length capped — local filesystem layout never leaks to the
+ * browser. Path segments may contain `=`, `+`, `@` and non-ASCII chars.
+ */
+export function sanitizeErrorMessage(msg: string): string;
+
 /** A member row in a `fleet.update` frame (dead pids filtered). */
 export interface FleetMember {
   pid: number;
@@ -58,6 +66,12 @@ export interface WebUiServerOpts {
    */
   streamTicketTtlMs?: number;
   /**
+   * Bound on concurrently PENDING (unredeemed) SSE stream tickets (default
+   * STREAM_TICKETS_MAX = 1000). Each live SSE connection holds at most one
+   * pending ticket, so 1000 bounds a mint-loop DoS, far beyond real usage.
+   */
+  streamTicketsMax?: number;
+  /**
    * Enqueue an op for a member's 250 ms ops poll (default: queueOp from
    * webui-state.mjs). Injectable for tests.
    */
@@ -80,10 +94,11 @@ export interface WebUiServerOpts {
    * Lazy callback returning the stored web-UI password hash (64-char
    * lowercase hex, the sha256 of the raw password) or null when unset.
    * Called per request for /events + /api/* — a LAZY callback so
-   * /web-ui-password set/clear applies without a server restart. When it
-   * returns null, /events + /api/* are open exactly as without the option
-   * (the callback is only consulted when provided, and no settings read
-   * happens on the no-password path). With a non-null hash: /api/* requests
+   * /web-ui-password set/clear applies without a server restart. It is
+   * consulted on EVERY request (including the no-password path — a cheap
+   * settings read, accepted; the malformed-hash fail-closed check rides
+   * that same read); when it returns null/undefined, /events + /api/* are
+   * open exactly as without the option. With a non-null hash: /api/* requests
    * must carry the hash as the `X-Web-UI-Token` header (browser fetch — no
    * query-param form, the durable digest never sits in a URL), and /events
    * requires a `?ticket=` one-shot stream ticket minted via the

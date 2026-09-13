@@ -192,9 +192,10 @@ export function claimOwnerIfWinner(
 }>;
 
 /**
- * Owner self-heal re-assert: keep the entry when I already own it, claim
- * when no live owner exists, refuse when a different live pid owns it.
- * Never throws.
+ * Owner self-heal re-assert: bumps `renewedAt` and writes when I already
+ * own it (the 5 s owner tick keeps the staleness guard fresh), claims when
+ * no live owner exists, refuses when a different live pid owns it. Never
+ * throws.
  */
 export function assertOwner(
   myPid: number,

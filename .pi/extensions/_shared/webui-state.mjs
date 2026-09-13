@@ -107,10 +107,10 @@ export function updateWebUiState(mutate, opts) {
         doc &&
         typeof doc === "object" &&
         !Array.isArray(doc) &&
-        typeof doc.v === "number" &&
-        doc.v > 1
+        doc.v !== undefined &&
+        doc.v !== 1
       ) {
-        versionError = `state file version ${doc.v} is newer than this little-coder supports — refusing to write`;
+        versionError = `state file version ${JSON.stringify(doc.v)} is newer than this little-coder supports — refusing to write`;
         return false; // refuse: no mutate, no write
       }
       return mutate(doc);
@@ -243,11 +243,6 @@ export function readWebUiPasswordHash() {
   return typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash) ? hash : null;
 }
 
-/**
- * Banner/`/web-ui status` read: is the feature enabled, and is there a LIVE
- * owner? Never throws.
- * @returns {{enabled: boolean, ownerPid: number | null, url: string}}
- */
 /**
  * Max age of an owner entry's `renewedAt` stamp before it is treated as
  * dead (stale) and re-claimable, regardless of pid liveness. See
@@ -523,8 +518,12 @@ export async function claimOwnerIfWinner(myPid, myStartedAt, opts) {
 
 /**
  * Owner self-heal re-assert: under the lock, keep the entry when I already
- * own it (no write), claim when no LIVE owner exists (write), and refuse
- * when a DIFFERENT live pid owns it (no write). Never throws.
+ * own it (bumps `renewedAt` and writes on every call — the 5 s owner tick
+ * keeps the staleness guard fresh), claim when no LIVE owner exists (write),
+ * and refuse when a DIFFERENT live pid owns it (no write). The claim branch
+ * (owner null) deliberately does NOT apply the oldest-member tie-break —
+ * the current owner re-asserts even when an older TUI exists (self-heal by
+ * design). Never throws.
  * @param {number} myPid
  * @param {number} myStartedAt
  * @param {{staleMs?: number, maxRetries?: number, retryDelayMs?: number}} [opts]
@@ -757,7 +756,7 @@ export function isAllowedDir(candidate, allowedDirs) {
   for (const raw of allowedDirs) {
     const pre = realpathOrNull(expandHome(String(raw)));
     if (pre === null) continue;
-    if (abs === pre || abs.startsWith(pre + sep)) return true;
+    if (abs === pre || pre === "/" || abs.startsWith(pre + sep)) return true;
   }
   return false;
 }

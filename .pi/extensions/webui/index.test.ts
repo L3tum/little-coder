@@ -32,6 +32,23 @@ vi.mock("./rpc-children.ts", () => ({
   createRpcChildManager: vi.fn(() => rpcMocks),
 }));
 
+// readWebUiSetting is wrapped so the m4 off-race guard is exercisable: the
+// R4 test makes the top-of-tick read report "enabled" and the pre-claim
+// re-read report "disabled" (simulating the off command landing in the
+// tick's await gap). Every other test gets the real function passed
+// through untouched.
+const settingMock = vi.hoisted(() => ({
+  real: null as null | (() => boolean),
+  fn: null as null | ReturnType<typeof vi.fn>,
+}));
+vi.mock("../_shared/webui-state.mjs", async (importOriginal) => {
+  const actual =
+    (await importOriginal()) as typeof import("../_shared/webui-state.mjs");
+  settingMock.real = actual.readWebUiSetting;
+  settingMock.fn = vi.fn(actual.readWebUiSetting);
+  return { ...actual, readWebUiSetting: settingMock.fn };
+});
+
 import { startWebUiServer } from "./server.mjs";
 import {
   queueOp,
@@ -166,6 +183,12 @@ async function fireSessionShutdown(
 
 beforeEach(() => {
   process.env.PI_CODING_AGENT_DIR = mkTmp("agent");
+  // Reset the readWebUiSetting spy to the real function (the R4 test
+  // installs one-off fakes per tick read).
+  if (settingMock.fn && settingMock.real) {
+    settingMock.fn.mockReset();
+    settingMock.fn.mockImplementation(settingMock.real);
+  }
   // Hermeticity: when `npm test` runs INSIDE a little-coder session,
   // PI_SUBAGENT_DEPTH is set and the extension's isSubagent() guard would
   // short-circuit every test. Force the extension to run as a top-level
@@ -318,6 +341,71 @@ describe("webui extension factory", () => {
       expect.stringContaining("busy"),
       "warning",
     );
+    await fireSessionShutdown(handlers);
+  });
+
+  it("re-notifies on EVERY EADDRINUSE bind failure and names the squatter (M2)", async () => {
+    enableWebUi();
+    const err = Object.assign(new Error("listen EADDRINUSE"), {
+      code: "EADDRINUSE",
+    });
+    // PERSISTENT bind failure: a wedged owner squats the port forever.
+    startMock.mockRejectedValue(err);
+    // The squatter's /health answers → the notify must name its pid.
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, ownerPid: 4242 }),
+    } as never);
+    const notify = vi.fn();
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    const tickSpy = vi.spyOn(globalThis, "setInterval");
+    await fireSessionStart(handlers, makeSessionCtx({ notify }));
+    // First tick (session_start kick) claims → bind fails → names the
+    // squatter.
+    const busyCalls = () =>
+      notify.mock.calls.filter((c) => String(c[0]).includes("4242"));
+    await until(() => busyCalls().length >= 1, 3000, "first squatter notify");
+    expect(String(notify.mock.calls[0][0])).toContain("busy");
+    expect(String(notify.mock.calls[0][0])).toContain("4242");
+    // releaseOwner-on-bind-fail behavior unchanged: no owner entry.
+    expect(readState()?.owner ?? null).toBeNull();
+    // A SECOND failed tick must RE-NOTIFY — the old one-shot latch went
+    // silent after the first failure (permanent blind outage).
+    let tickFn: (() => void) | undefined;
+    for (let i = tickSpy.mock.calls.length - 1; i >= 0; i--) {
+      const [fn, delay] = tickSpy.mock.calls[i];
+      if (delay === 5000) tickFn = fn as unknown as () => void;
+    }
+    tickSpy.mockRestore();
+    expect(tickFn).toBeDefined();
+    await new Promise((r) => setTimeout(r, 50)); // let tick #1 fully settle
+    tickFn!();
+    await until(() => busyCalls().length >= 2, 3000, "second squatter notify");
+    expect(busyCalls().length).toBeGreaterThanOrEqual(2);
+    fetchSpy.mockRestore();
+    await fireSessionShutdown(handlers);
+  });
+
+  it("re-checks the setting right before claiming: a /web-ui off landing in the tick's await gap is honored (m4)", async () => {
+    enableWebUi();
+    // Simulate the off command (stopAll + release) landing in the await
+    // gaps of this tick: the top-of-tick read reports "enabled", the
+    // pre-claim re-read reports "disabled". Without the guard, this stale
+    // tick would claim + rebind AFTER the user disabled the feature.
+    settingMock.fn!.mockImplementationOnce(() => true); // top-of-tick read
+    settingMock.fn!.mockImplementationOnce(() => false); // pre-claim re-read
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    // Let the session_start kick run to completion (interval is 5 s away).
+    await new Promise((r) => setTimeout(r, 400));
+    // The guard re-read the setting (top + pre-claim — claimOwnerIfWinner
+    // does not read it) …
+    expect(settingMock.fn!.mock.calls.length).toBeGreaterThanOrEqual(2);
+    // … and the stale tick backed off: no claim, no bind, no owner.
+    expect(startMock).not.toHaveBeenCalled();
+    expect(readState()?.owner ?? null).toBeNull();
     await fireSessionShutdown(handlers);
   });
 
@@ -557,6 +645,121 @@ describe("webui extension factory", () => {
     await fireSessionShutdown(handlers);
   });
 
+  it("web child with a LIVE but REUSED owner pid: 5 mismatched ticks stay up, 6th shuts down (pid reuse)", async () => {
+    enableWebUi();
+    process.env.LITTLE_CODER_WEB_CHILD = "1";
+    // A LIVE pid standing in for the REUSED owner pid: pidAlive passes,
+    // but the state file records NO owner (the real owner was SIGKILLed
+    // and its pid reused by this unrelated process).
+    const reused = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 60000)"],
+      { stdio: "ignore" },
+    );
+    await new Promise<void>((r) => reused.once("spawn", () => r()));
+    process.env.LITTLE_CODER_OWNER_PID = String(reused.pid);
+    writeState({ owner: null, members: [] });
+    const ctx = makeSessionCtx({ mode: "rpc" });
+    const shutdown = ctx.shutdown as ReturnType<typeof vi.fn>;
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    const tickSpy = vi.spyOn(globalThis, "setInterval");
+    await fireSessionStart(handlers, ctx); // tick #1 (streak 1)
+    // Wait for tick #1 to FINISH: registerMember (the member entry) is the
+    // web child's last step — a kick before completion would be swallowed
+    // by the tickRunning guard and skew the grace counting.
+    await until(
+      () =>
+        (readState()?.members as Array<{ pid: number }> | undefined)?.some(
+          (m) => m.pid === process.pid,
+        ),
+      3000,
+      "child member registration (tick #1 done)",
+    );
+    let tickFn: (() => void) | undefined;
+    for (let i = tickSpy.mock.calls.length - 1; i >= 0; i--) {
+      const [fn, delay] = tickSpy.mock.calls[i];
+      if (delay === 5000) tickFn = fn as unknown as () => void;
+    }
+    tickSpy.mockRestore();
+    expect(tickFn).toBeDefined();
+    // Ticks #2-#5: within the grace window — still alive (a brief
+    // ownerless fleet is NOT an orphan).
+    for (let i = 0; i < 4; i++) {
+      tickFn!();
+      // Settle so the next kick isn't swallowed by the tickRunning guard.
+      await new Promise((r) => setTimeout(r, 150));
+      expect(shutdown).not.toHaveBeenCalled();
+    }
+    // Tick #6 (6 consecutive mismatches = one full staleness window) →
+    // notify + shutdown.
+    tickFn!();
+    await until(
+      () => shutdown.mock.calls.length > 0,
+      2000,
+      "shutdown (stale owner)",
+    );
+    expect(shutdown).toHaveBeenCalled();
+    reused.kill("SIGKILL");
+    await fireSessionShutdown(handlers);
+  });
+
+  it("web child whose owner pid ALIVE and still the recorded owner: never orphaned (7 ticks)", async () => {
+    enableWebUi();
+    process.env.LITTLE_CODER_WEB_CHILD = "1";
+    // The owner is live AND the state file still records it as owner
+    // (fresh renewedAt — the live owner renews every 5 s) → the identity
+    // check passes on every tick and the mismatch streak never builds.
+    const owner = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 60000)"],
+      { stdio: "ignore" },
+    );
+    await new Promise<void>((r) => owner.once("spawn", () => r()));
+    process.env.LITTLE_CODER_OWNER_PID = String(owner.pid);
+    writeState({
+      owner: {
+        pid: owner.pid as number,
+        startedAt: Date.now(),
+        claimedAt: "t",
+        renewedAt: Date.now(),
+      },
+      members: [],
+    });
+    const ctx = makeSessionCtx({ mode: "rpc" });
+    const shutdown = ctx.shutdown as ReturnType<typeof vi.fn>;
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    const tickSpy = vi.spyOn(globalThis, "setInterval");
+    await fireSessionStart(handlers, ctx); // tick #1
+    // Wait for tick #1 to FINISH (member registration is its last step) so
+    // the kicks below aren't swallowed by the tickRunning guard — 7 REAL
+    // ticks must elapse for this assertion to mean anything.
+    await until(
+      () =>
+        (readState()?.members as Array<{ pid: number }> | undefined)?.some(
+          (m) => m.pid === process.pid,
+        ),
+      3000,
+      "child member registration (tick #1 done)",
+    );
+    let tickFn: (() => void) | undefined;
+    for (let i = tickSpy.mock.calls.length - 1; i >= 0; i--) {
+      const [fn, delay] = tickSpy.mock.calls[i];
+      if (delay === 5000) tickFn = fn as unknown as () => void;
+    }
+    tickSpy.mockRestore();
+    expect(tickFn).toBeDefined();
+    for (let i = 0; i < 6; i++) {
+      tickFn!(); // ticks #2-#7
+      await new Promise((r) => setTimeout(r, 150)); // settle
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    expect(shutdown).not.toHaveBeenCalled();
+    owner.kill("SIGKILL");
+    await fireSessionShutdown(handlers);
+  });
+
   it("owner tick joins web-rpc fleet members to launcher children by UNIQUE child id (noteRuntimePid)", async () => {
     enableWebUi();
     rpcMocks.noteRuntimePid.mockClear();
@@ -580,6 +783,20 @@ describe("webui extension factory", () => {
     );
     await new Promise<void>((r) => plain.once("spawn", () => r()));
     const plainCwd = mkTmp("plainchild");
+    // A LINGERING old-owner member: its webChildId collides with the
+    // grandchild's (3) — manager ids restart at 1 per manager instance
+    // after an owner failover — but it reports a DIFFERENT parent pid
+    // (the old owner). The cross-manager child-id reuse guard must keep
+    // it out of the join (else first-registration-wins could attribute it
+    // to the new manager's child #3 and the H6 sweep could SIGTERM the
+    // wrong grandchild).
+    const stale = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 60000)"],
+      { stdio: "ignore" },
+    );
+    await new Promise<void>((r) => stale.once("spawn", () => r()));
+    const staleCwd = mkTmp("stalechild");
 
     // Capture the 5000 ms owner-tick interval for a deterministic kick
     // (same pattern the ops-poll tests use for the 500 ms interval).
@@ -605,6 +822,15 @@ describe("webui extension factory", () => {
       mode: "web-rpc",
       parentPid: process.pid,
     });
+    await registerMember({
+      pid: stale.pid as number,
+      startedAt: Date.now(),
+      cwd: staleCwd,
+      mode: "web-rpc",
+      // Colliding webChildId, but a foreign parent pid → NOT joined.
+      parentPid: stale.pid as number,
+      webChildId: 3,
+    });
     let tickFn: (() => void) | undefined;
     for (let i = tickSpy.mock.calls.length - 1; i >= 0; i--) {
       const [fn, delay] = tickSpy.mock.calls[i];
@@ -629,8 +855,16 @@ describe("webui extension factory", () => {
       null,
       plain.pid as number,
     );
+    // The LINGERING old-owner member (colliding webChildId 3, foreign
+    // parent pid) is NOT joined — only members whose parentPid is this
+    // owner are attributed to this manager's children.
+    expect(rpcMocks.noteRuntimePid).not.toHaveBeenCalledWith(
+      3,
+      stale.pid as number,
+    );
     grand.kill("SIGKILL");
     plain.kill("SIGKILL");
+    stale.kill("SIGKILL");
     await fireSessionShutdown(handlers);
   });
 
@@ -835,6 +1069,69 @@ describe("webui extension factory", () => {
     );
     foreign.kill("SIGKILL");
     await fireSessionShutdown(handlers);
+  });
+
+  it.each([
+    ["quit", true],
+    ["reload", false],
+    ["new", false],
+    ["resume", false],
+    ["fork", false],
+    [undefined, false],
+  ] as Array<
+    ["quit" | "reload" | "new" | "resume" | "fork" | undefined, boolean]
+  >)("session_shutdown reason %s: stopAll %s", async (reason, shouldStop) => {
+    enableWebUi();
+    rpcMocks.close.mockClear();
+    // Health probe healthy so the 3-strike restart path can't mask the
+    // shutdown-branch behavior under test (the server is mocked —
+    // nothing actually listens on 15151).
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, ownerPid: process.pid }),
+    } as never);
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    await until(() => !!readState()?.owner, 3000, "ownership");
+    const firstHandle = (await startMock.mock.results[0].value) as {
+      close: () => void;
+    };
+    if (reason === undefined) {
+      // Malformed event: NO reason field at all. The handler must treat
+      // this as NON-quit (early return) — a malformed event must NOT
+      // kill the fleet. (The code does: `event.reason !== "quit"` with
+      // undefined → true → early return. This test pins it.)
+      const h = handlers["session_shutdown"]?.[0] as (
+        e: unknown,
+      ) => Promise<void>;
+      await h({ type: "session_shutdown" });
+    } else {
+      await fireSessionShutdown(handlers, reason);
+    }
+    if (shouldStop) {
+      // quit: the only reason that latches + stops everything.
+      await until(
+        () => firstHandle.close.mock.calls.length > 0,
+        2000,
+        "server close (quit)",
+      );
+      expect(rpcMocks.close).toHaveBeenCalled();
+    } else {
+      // non-quit (in-process replacement OR malformed): no latch, no
+      // stopAll — the server stays up for the new session.
+      await new Promise((r) => setTimeout(r, 200)); // settle window
+      expect(firstHandle.close).not.toHaveBeenCalled();
+      expect(rpcMocks.close).not.toHaveBeenCalled();
+      // Tear down cleanly (fresh factory per case; quit latches).
+      await fireSessionShutdown(handlers, "quit");
+      await until(
+        () => firstHandle.close.mock.calls.length > 0,
+        2000,
+        "teardown server close",
+      );
+    }
+    fetchSpy.mockRestore();
   });
 });
 

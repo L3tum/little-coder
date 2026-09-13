@@ -41,6 +41,13 @@ const TAIL_BYTES_DEFAULT = 512 * 1024;
 const TAIL_BYTES_MIN = 16 * 1024;
 
 /**
+ * Cap on the per-poll append read (steady-state tailing path). MB-scale
+ * single appends — big tool outputs — drain across successive 2 s polls;
+ * `consume()` reassembles split lines, so correctness is preserved.
+ */
+const MAX_APPEND_READ = 1024 * 1024;
+
+/**
  * @param {{
  *   onEntry?: (pid: number, entry: Record<string, unknown>) => void,
  *   historyLimit?: number,
@@ -198,6 +205,8 @@ export function createSessionTailers(opts = {}) {
     }
     t.offset = st.size; // live tailing continues from EOF (unchanged)
     t.buffer = Buffer.alloc(0);
+    t.ino = st.ino;
+    t.mtimeMs = st.mtimeMs;
     startWatch(t);
     return true;
   }
@@ -249,6 +258,14 @@ export function createSessionTailers(opts = {}) {
     } catch {
       return; // missing — retry next poll
     }
+    // Identity tracking for same-size rewrite detection (S8): computed
+    // BEFORE overwriting tracked fields so the comparison uses the old values.
+    const inoChanged = t.ino !== undefined && st.ino !== t.ino;
+    const sameSizeMtimeChanged =
+      st.size === t.offset &&
+      t.mtimeMs !== undefined &&
+      st.mtimeMs !== undefined &&
+      st.mtimeMs !== t.mtimeMs;
     if (t.pending) {
       // The file exists now — resolve the wait: emit what accumulated (the
       // open pane was promised the first flush) and go live from EOF.
@@ -261,11 +278,13 @@ export function createSessionTailers(opts = {}) {
       t.history = entries.slice(-historyLimit);
       t.offset = st.size;
       t.buffer = Buffer.alloc(0);
+      t.ino = st.ino;
+      t.mtimeMs = st.mtimeMs;
       startWatch(t);
       for (const e of entries) emit(t, e);
       return;
     }
-    if (st.size < t.offset) {
+    if (st.size < t.offset || inoChanged || sameSizeMtimeChanged) {
       // truncated/rewritten in place — re-read ONLY the bounded tail window
       // (same helper + semantics as the initial-tail/pending paths; entries
       // older than the window are not re-emitted, and re-emitted in-window
@@ -276,25 +295,35 @@ export function createSessionTailers(opts = {}) {
       t.offset = st.size;
       t.buffer = Buffer.alloc(0);
       t.history = entries.slice(-historyLimit);
+      t.ino = st.ino;
+      t.mtimeMs = st.mtimeMs;
       for (const e of entries) emit(t, e);
       return;
     }
-    if (st.size === t.offset) return;
+    if (st.size === t.offset) {
+      t.ino = st.ino;
+      t.mtimeMs = st.mtimeMs;
+      return;
+    }
     let buf;
+    let bytesRead;
     try {
       const fd = openSync(t.path, "r");
       try {
-        const len = st.size - t.offset;
+        const len = Math.min(st.size - t.offset, MAX_APPEND_READ);
         buf = Buffer.alloc(len);
-        readSync(fd, buf, 0, len, t.offset);
+        bytesRead = readSync(fd, buf, 0, len, t.offset);
       } finally {
         closeSync(fd);
       }
     } catch {
       return; // raced a rewrite — next poll retries
     }
-    t.offset = st.size;
-    consume(t, buf);
+    if (bytesRead === 0) return; // raced a rewrite (shrink) — next poll retries
+    t.offset += bytesRead;
+    t.ino = st.ino;
+    t.mtimeMs = st.mtimeMs;
+    consume(t, buf.subarray(0, bytesRead));
   }
 
   function makeTailer(pid, path) {
@@ -309,6 +338,10 @@ export function createSessionTailers(opts = {}) {
       history: null,
       /** file did not exist at tail time — emit entries when it appears */
       pending: false,
+      /** inode for same-size rewrite detection (S8); undefined until first stat */
+      ino: undefined,
+      /** mtimeMs for same-size rewrite detection (S8); undefined until first stat */
+      mtimeMs: undefined,
     };
   }
 
@@ -387,6 +420,11 @@ export function createSessionTailers(opts = {}) {
         member.sessionFile && typeof member.sessionFile === "string"
           ? member.sessionFile
           : null;
+      // INVARIANT: re-key fires ONLY when `path` is non-null and different.
+      // A member reporting sessionFile: null keeps tailing the old file —
+      // safe only because registerMember preserves the existing sessionFile
+      // when the caller omits it (`?? existing.sessionFile`). A future
+      // change to that preservation would silently break this.
       if (path && path !== t.path) {
         rekey(t, path);
       } else if (!t.path && path) {

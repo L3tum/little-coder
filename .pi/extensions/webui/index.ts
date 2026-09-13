@@ -30,6 +30,7 @@ import {
   readMembers,
   readWebUiPasswordHash,
   readWebUiSetting,
+  readWebUiState,
   registerMember,
   releaseOwner,
   removeMember,
@@ -94,7 +95,13 @@ export default function (pi: ExtensionAPI) {
   let tickTimer: NodeJS.Timeout | null = null;
   let opsTimer: NodeJS.Timeout | null = null;
   let shuttingDown = false;
-  let portBusyNotified = false;
+  // R3 (pid-reuse): consecutive ticks where the owner pid is ALIVE but
+  // the state file no longer records it as owner (pid reused by an
+  // unrelated process). Grace = 6 consecutive ticks (30 s — one full
+  // owner-staleness window), riding out election gaps where owner is
+  // briefly null during failover.
+  let ownerMismatchStreak = 0;
+  const OWNER_MISMATCH_GRACE = 6;
   let activeRpcMgr: RpcChildManager | null = null;
   let activeOwnerControls: OwnerControls | null = null;
   let tickRunning = false;
@@ -102,6 +109,33 @@ export default function (pi: ExtensionAPI) {
   // Single shared whitelist instance: the command handlers AND the owner
   // server operate on the same object, so the allowlist never drifts.
   const whitelist = createDirWhitelist();
+
+  /** Bind failed: probe /health to identify the squatter and notify with
+   *  its pid; fetch failure (refused/wedged/timeout) → generic message +
+   *  lsof hint. Called on EVERY consecutive bind failure — the old
+   *  one-shot latch went silent after the first failure, leaving a wedged
+   *  owner squatting the port a permanent, un-surfaced outage. */
+  async function notifyPortBusy(): Promise<void> {
+    try {
+      const res = await fetch(`http://127.0.0.1:${WEBUI_PORT}/health`, {
+        signal: AbortSignal.timeout(750),
+      });
+      const body = (await res.json()) as { ownerPid?: number };
+      if (typeof body.ownerPid === "number") {
+        notify(
+          `web-UI: port ${WEBUI_PORT} busy — held by pid ${body.ownerPid} (the recorded owner is stale; kill it or use /web-ui force-release; lsof -i :${WEBUI_PORT})`,
+          "warning",
+        );
+        return;
+      }
+    } catch {
+      // no /health answer — generic message below
+    }
+    notify(
+      `web-UI: port ${WEBUI_PORT} is busy — not owning the server (lsof -i :${WEBUI_PORT} to find the holder)`,
+      "warning",
+    );
+  }
 
   const notify = (message: string, type?: "info" | "warning" | "error") => {
     if (!retainedCtx?.hasUI) return;
@@ -140,10 +174,14 @@ export default function (pi: ExtensionAPI) {
     if (shuttingDown || tickRunning) return;
     tickRunning = true;
     try {
-      // Orphan cleanup: a web-UI child whose owner was SIGKILLed lives
-      // forever otherwise. Checked BEFORE the setting gate so it runs even
-      // if the setting flips off in the meantime. shutdown() is terminal.
+      // Orphan cleanup: a web-UI child whose owner died lives forever
+      // otherwise. Checked BEFORE the setting gate so it runs even if the
+      // setting flips off in the meantime. shutdown() is terminal.
+      //
+      // Fast path: the owner pid is genuinely dead → shut down now
+      // (unchanged).
       if (webChild && childOwnerPid !== undefined && !pidAlive(childOwnerPid)) {
+        ownerMismatchStreak = 0; // the fast path takes over
         notify(
           "web-UI: owner process is gone — shutting down this web-UI child",
           "warning",
@@ -155,10 +193,41 @@ export default function (pi: ExtensionAPI) {
         }
         return;
       }
+      // Slow path: the owner pid is ALIVE but the state file no longer
+      // records it as owner. pidAlive alone can't tell "the real owner
+      // renewed late" from "the owner was SIGKILLed and its pid was
+      // REUSED by an unrelated process" — the reused pid keeps this child
+      // alive forever (the new owner's manager has no record of it, so
+      // the H6 grandchild sweep can't reach it either). The owner entry
+      // is renewed every 5 s by the live owner (MAX_OWNER_AGE_MS 30 s
+      // staleness), so a stale/mismatched entry means the recorded owner
+      // is no longer actively owning. NOTE: a brief ownerless fleet is
+      // NOT an orphan — the grace window (OWNER_MISMATCH_GRACE
+      // consecutive ticks, one full staleness window) rides out election
+      // gaps where owner is briefly null during failover. Only pid-reuse
+      // is the accepted-risk case this check closes.
+      if (webChild && childOwnerPid !== undefined) {
+        if (readWebUiState()?.owner?.pid === childOwnerPid) {
+          ownerMismatchStreak = 0;
+        } else {
+          ownerMismatchStreak += 1;
+          if (ownerMismatchStreak >= OWNER_MISMATCH_GRACE) {
+            notify(
+              "web-UI: recorded owner is stale (pid reuse suspected) — shutting down this web-UI child",
+              "warning",
+            );
+            try {
+              retainedCtx?.shutdown();
+            } catch {
+              // best-effort — the child is going away anyway
+            }
+            return;
+          }
+        }
+      }
       const enabled = readWebUiSetting();
       if (!enabled) {
         await stopAll(true);
-        portBusyNotified = false;
         return;
       }
 
@@ -186,7 +255,17 @@ export default function (pi: ExtensionAPI) {
           if (
             m.mode === "web-rpc" &&
             typeof m.pid === "number" &&
-            typeof m.cwd === "string"
+            typeof m.cwd === "string" &&
+            // Cross-manager child-id reuse guard: manager ids restart at 1
+            // per manager instance, so after an owner failover a LINGERING
+            // old-owner member (reaped within ~5-10 s) reporting
+            // webChildId 1 would be attributed to the NEW manager's child
+            // #1 (first-registration-wins, exact id match) and the H6
+            // sweep could SIGTERM the wrong grandchild. Old-owner
+            // children report the OLD owner's pid; our own children report
+            // this owner's pid. (The full fix — instance-unique join
+            // tokens — is a tracked follow-up.)
+            m.parentPid === process.pid
           ) {
             activeRpcMgr?.noteRuntimePid(
               typeof m.webChildId === "number" ? m.webChildId : null,
@@ -214,7 +293,6 @@ export default function (pi: ExtensionAPI) {
         if (!server) {
           try {
             server = await startServer();
-            portBusyNotified = false;
           } catch {
             server = null;
           }
@@ -238,15 +316,13 @@ export default function (pi: ExtensionAPI) {
         } else {
           // Bind failed (foreign squatter): never hold ownership without a
           // server — release so a successor can claim+bind next tick.
+          // Re-notify on EVERY consecutive failure (no one-shot latch):
+          // a wedged owner squatting the port is a permanent outage and
+          // must keep surfacing in the terminal, with the holder's pid
+          // when /health answers.
           await releaseOwner(process.pid);
           isOwner = false;
-          if (!portBusyNotified) {
-            notify(
-              `web-UI port ${WEBUI_PORT} is busy — not owning the server`,
-              "warning",
-            );
-            portBusyNotified = true;
-          }
+          await notifyPortBusy();
         }
         return;
       }
@@ -254,22 +330,27 @@ export default function (pi: ExtensionAPI) {
       // Not the owner: claim when I am the winner (no live owner + oldest
       // startedAt / lower pid). On a win, bind the server FIRST-class: a
       // failed bind releases the claim this tick (retried next tick).
+      //
+      // m4 (/web-ui off race): the off command's stopAll can land in the
+      // await gaps between the setting read at the top of this tick and
+      // this election — without the re-read, a stale tick would re-claim +
+      // rebind after the user disabled the feature. Re-read the setting
+      // synchronously (one cheap read) right before the claim: if it
+      // flipped off, the off command owns the shutdown and this tick
+      // backs off. Residual exposure (an off landing between a won
+      // election and the bind) is bounded by one 5 s tick — the off
+      // command's stopAll is the source of truth and the next tick's
+      // top-of-tick disabled path self-stops.
+      if (!readWebUiSetting()) return;
       const claim = await claimOwnerIfWinner(process.pid, STARTED_AT);
       if (!claim.ok) return;
       try {
         server = await startServer();
         isOwner = true;
-        portBusyNotified = false;
       } catch {
         await releaseOwner(process.pid);
         isOwner = false;
-        if (!portBusyNotified) {
-          notify(
-            `web-UI port ${WEBUI_PORT} is busy — not owning the server`,
-            "warning",
-          );
-          portBusyNotified = true;
-        }
+        await notifyPortBusy();
       }
     } finally {
       tickRunning = false;

@@ -9,6 +9,7 @@ import { createServer, request as httpRequest } from "node:http";
 import {
   buildFleetSnapshot,
   createSseRegistry,
+  sanitizeErrorMessage,
   startWebUiServer,
   DEFAULT_FLEET_POLL_MS,
 } from "./server.mjs";
@@ -1323,6 +1324,190 @@ describe("password auth (getPasswordHash)", () => {
     }
   });
 
+  it("stream tickets: repeated mints stay 200 by default (no cap at 3) (S1)", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    try {
+      // No password: the stream_ticket op is un-gated — three mints in a
+      // row must all succeed (the default cap is 1000, far above this).
+      for (let i = 0; i < 3; i++) {
+        const m = await postOpsRaw(handle.port, { op: "stream_ticket" });
+        expect(m.status).toBe(200);
+        expect((m.body as { ticket: string }).ticket).toBeTruthy();
+      }
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("stream tickets: expired tickets are swept at MINT, not only at redeem (S1)", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => HASH,
+      streamTicketTtlMs: 50, // test seam; production default is 60_000
+    });
+    try {
+      const m1 = await postOpsRaw(
+        handle.port,
+        { op: "stream_ticket" },
+        { "X-Web-UI-Token": HASH },
+      );
+      expect(m1.status).toBe(200);
+      const t1 = (m1.body as { ticket: string }).ticket;
+      await new Promise((r) => setTimeout(r, 100)); // outlive the 50 ms TTL
+      // The NEXT mint sweeps t1 first (the /events gate only sweeps when a
+      // password is set — this proves the mint-side sweep path).
+      const m2 = await postOpsRaw(
+        handle.port,
+        { op: "stream_ticket" },
+        { "X-Web-UI-Token": HASH },
+      );
+      expect(m2.status).toBe(200);
+      const t2 = (m2.body as { ticket: string }).ticket;
+      expect(t2).not.toBe(t1);
+      // t1 is gone (swept) → 401; t2 is fresh → redeemable.
+      const stale = await fetch(
+        `http://127.0.0.1:${handle.port}/events?ticket=${t1}`,
+      );
+      expect(stale.status).toBe(401);
+      expect(await stale.json()).toEqual({
+        ok: false,
+        error: "password required",
+      });
+      const fresh = await fetch(
+        `http://127.0.0.1:${handle.port}/events?ticket=${t2}`,
+      );
+      expect(fresh.status).toBe(200);
+      await fresh.body?.cancel().catch(() => {});
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("stream tickets: pending-ticket cap → 429 until one is redeemed (S1)", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => HASH,
+      streamTicketsMax: 3, // test seam; production default is 1000
+    });
+    try {
+      const tickets: string[] = [];
+      for (let i = 0; i < 3; i++) {
+        const m = await postOpsRaw(
+          handle.port,
+          { op: "stream_ticket" },
+          { "X-Web-UI-Token": HASH },
+        );
+        expect(m.status).toBe(200);
+        tickets.push((m.body as { ticket: string }).ticket);
+      }
+      // 4th mint with 3 unredeemed pending → 429, NO ticket in the body.
+      const over = await postOpsRaw(
+        handle.port,
+        { op: "stream_ticket" },
+        { "X-Web-UI-Token": HASH },
+      );
+      expect(over.status).toBe(429);
+      expect(over.body).toEqual({
+        ok: false,
+        error: "too many pending stream tickets",
+      });
+      expect("ticket" in (over.body as Record<string, unknown>)).toBe(false);
+      // Redeem one via /events → 200 (one-shot: the ticket is consumed).
+      const ctrl = new AbortController();
+      const es = await fetch(
+        `http://127.0.0.1:${handle.port}/events?ticket=${tickets[0]}`,
+        {
+          headers: { Accept: "text/event-stream" },
+          signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(5000)]),
+        },
+      );
+      expect(es.status).toBe(200);
+      ctrl.abort();
+      await es.body?.cancel().catch(() => {});
+      // Capacity freed → the next mint succeeds again.
+      const again = await postOpsRaw(
+        handle.port,
+        { op: "stream_ticket" },
+        { "X-Web-UI-Token": HASH },
+      );
+      expect(again.status).toBe(200);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("malformed stored hash (not 64 lowercase hex) → FAIL CLOSED + one-time warn (S3)", async () => {
+    writeState({ owner: null, members: [] });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const handle = await startWebUiServer({
+        port: 0,
+        pollMs: 60_000,
+        getPasswordHash: () => "abc", // hand-edited settings, wrong shape
+      });
+      try {
+        const r1 = await postOpsRaw(handle.port, { op: "untail", pid: 123 });
+        expect(r1.status).toBe(401);
+        expect(r1.body).toEqual({ ok: false, error: "password required" });
+        const ev1 = await fetch(`http://127.0.0.1:${handle.port}/events`);
+        expect(ev1.status).toBe(401);
+        expect(await ev1.json()).toEqual({
+          ok: false,
+          error: "password required",
+        });
+        // A second pair of requests: still 401, warn fired ONLY ONCE
+        // (server-instance guard, not per request).
+        const r2 = await postOpsRaw(handle.port, { op: "untail", pid: 123 });
+        expect(r2.status).toBe(401);
+        const ev2 = await fetch(`http://127.0.0.1:${handle.port}/events`);
+        expect(ev2.status).toBe(401);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy.mock.calls[0]?.[0]).toMatch(
+          /web_ui_password_hash is malformed/,
+        );
+      } finally {
+        handle.close();
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("UPPERCASE 64-hex hash is malformed (regex is lowercase-only) → 401 (S3)", async () => {
+    writeState({ owner: null, members: [] });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const handle = await startWebUiServer({
+        port: 0,
+        pollMs: 60_000,
+        getPasswordHash: () => HASH.toUpperCase(),
+      });
+      try {
+        // Even a header matching the stored (uppercase) value must NOT
+        // pass — the stored hash itself is rejected as malformed.
+        const r = await postOpsRaw(
+          handle.port,
+          { op: "untail", pid: 123 },
+          {
+            "X-Web-UI-Token": HASH.toUpperCase(),
+          },
+        );
+        expect(r.status).toBe(401);
+        expect(r.body).toEqual({ ok: false, error: "password required" });
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        handle.close();
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it("hash changes apply lazily without a server restart", async () => {
     writeState({ owner: null, members: [] });
     let hash: string | null = null;
@@ -1815,6 +2000,77 @@ describe("P3 owner controls + RPC child ops", () => {
     }
   });
 
+  it("child_ext_response: validates reqId/response BEFORE the manager (S2)", async () => {
+    writeState(ownerState(process.pid));
+    const oc = fakeOwnerControls();
+    const mgr = fakeRpcMgr();
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      ownerControls: oc as never,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    const BAD = {
+      ok: false,
+      error:
+        "child_ext_response requires a string reqId and an object response",
+    };
+    try {
+      // (a) string response → 400 (it would spread index keys into the
+      // child's stdin line) and the manager is never touched.
+      const str = await postOps(base, {
+        op: "child_ext_response",
+        id: 1,
+        reqId: "ext-1",
+        response: "nope",
+      });
+      expect(str.status).toBe(400);
+      expect(str.body).toEqual(BAD);
+      // (b) array response → 400.
+      const arr = await postOps(base, {
+        op: "child_ext_response",
+        id: 1,
+        reqId: "ext-1",
+        response: [1, 2],
+      });
+      expect(arr.status).toBe(400);
+      expect(arr.body).toEqual(BAD);
+      // (c) empty reqId → 400.
+      const empty = await postOps(base, {
+        op: "child_ext_response",
+        id: 1,
+        reqId: "",
+        response: { value: "a" },
+      });
+      expect(empty.status).toBe(400);
+      expect(empty.body).toEqual(BAD);
+      // The three invalid requests above must NOT have reached the
+      // manager at all (no respondExtension call).
+      expect(mgr.calls.filter((c) => c[0] === "respondExtension")).toHaveLength(
+        0,
+      );
+      // (d) valid shape → 200 {ok:true} + manager called with `resp`.
+      const ok = await postOps(base, {
+        op: "child_ext_response",
+        id: 1,
+        reqId: "ext-1",
+        response: { value: "a" },
+      });
+      expect(ok.status).toBe(200);
+      expect(ok.body).toEqual({ ok: true });
+      expect(mgr.calls).toContainEqual([
+        "respondExtension",
+        1,
+        "ext-1",
+        { value: "a" },
+      ]);
+    } finally {
+      handle.close();
+    }
+  });
+
   it("returns 400 when the control surface / manager is not wired", async () => {
     writeState(ownerState(process.pid));
     const handle = await startWebUiServer({
@@ -1833,5 +2089,36 @@ describe("P3 owner controls + RPC child ops", () => {
     } finally {
       handle.close();
     }
+  });
+});
+
+describe("sanitizeErrorMessage (S11)", () => {
+  it("masks path tokens whose segments contain =, +, @ or unicode chars", () => {
+    // `=` and `+` in segment chars (crafted paths no longer leak raw).
+    const a = sanitizeErrorMessage("failed to open /tmp/a=b/c+d/x");
+    expect(a).toContain("<path>");
+    expect(a).not.toContain("/tmp/a=b");
+    // npm scoped pkg + dependency dirs.
+    const b = sanitizeErrorMessage(
+      "no such dep /@scope/pkg+dep/node_modules/x",
+    );
+    expect(b).toContain("<path>");
+    expect(b).not.toContain("/@scope");
+    // unicode segment chars (é/ö) still masked, not leaked.
+    const c = sanitizeErrorMessage("cannot read /héllo/wörld/sub");
+    expect(c).toContain("<path>");
+    expect(c).not.toContain("/héllo");
+    // Windows backslash runs stay masked (regression guard).
+    expect(sanitizeErrorMessage("bad path C:\\Users\\tom\\docs")).toContain(
+      "<path>",
+    );
+  });
+
+  it("leaves path-free errors unchanged", () => {
+    // Negative case: no path-like token → byte-identical string
+    // (whitespace already single-spaced, under the 300-char cap).
+    expect(sanitizeErrorMessage("failed to write state.json")).toBe(
+      "failed to write state.json",
+    );
   });
 });

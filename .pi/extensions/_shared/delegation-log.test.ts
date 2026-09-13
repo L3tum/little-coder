@@ -12,6 +12,7 @@ import {
   CUSTOM_TYPE_DELEGATION,
   CUSTOM_TYPE_RUN_STATE,
   ORPHAN_RUNNING_MAX_AGE_MS,
+  ORPHAN_SCAN_MTIME_SLACK_MS,
   delegationDir,
   delegationsRoot,
   ensureDelegationDir,
@@ -310,6 +311,56 @@ describe("orphanedRunningRuns / scanDelegations", () => {
     expect(
       orphanedRunningRuns(root, NOW, new Set(["r-a"])).map((o) => o.runId),
     ).toEqual(["r-b"]);
+  });
+
+  // ── mtime pre-filter (stat-only skip for markers far past the window) ──
+  // writeMarker leaves state.json at its REAL mtime (≈ today, far NEWER than
+  // the synthetic NOW below, so `now - mtimeMs` is negative and nothing is
+  // skipped). These tests utimes the file to control mtime relative to NOW.
+  const ageFileTo = (statePath: string, ageMs: number) => {
+    const t = new Date(NOW - ageMs).getTime() / 1000;
+    fs.utimesSync(statePath, t, t);
+  };
+
+  it("a running marker whose mtime is inside the window is still read + flagged", () => {
+    const root = path.join(tmp, "root");
+    const p = writeMarker(
+      root,
+      "s1",
+      "r-fresh-mtime",
+      new Date(NOW - 25 * h).toISOString(),
+    );
+    ageFileTo(p, 25 * h); // mtime ≈ startedAt, inside MAX (+ slack)
+    const orphans = orphanedRunningRuns(root, NOW);
+    expect(orphans).toHaveLength(1);
+    expect(orphans[0].runId).toBe("r-fresh-mtime");
+    expect(orphans[0].ageMs).toBe(25 * h);
+  });
+
+  it("a running marker whose mtime is far outside the window is skipped (no read)", () => {
+    const root = path.join(tmp, "root");
+    // startedAt AND mtime are 10 days old — far outside MAX + slack; the
+    // old code would still flag it, the pre-filter skips the read.
+    const p = writeMarker(
+      root,
+      "s1",
+      "r-ancient",
+      new Date(NOW - 10 * 24 * h).toISOString(),
+    );
+    ageFileTo(p, 10 * 24 * h); // mtime far outside MAX + slack
+    expect(orphanedRunningRuns(root, NOW)).toEqual([]);
+  });
+
+  it("invariant: straddling the mtime window boundary, only the in-window marker is reported", () => {
+    const root = path.join(tmp, "root");
+    const boundary = ORPHAN_RUNNING_MAX_AGE_MS + ORPHAN_SCAN_MTIME_SLACK_MS;
+    const startedAt = new Date(NOW - 25 * h).toISOString();
+    const pIn = writeMarker(root, "s1", "r-in", startedAt);
+    ageFileTo(pIn, boundary - 1 * h); // just inside → read → flagged
+    const pOut = writeMarker(root, "s1", "r-out", startedAt);
+    ageFileTo(pOut, boundary + 1 * h); // just outside → stat-only skip
+    const orphans = scanDelegations(root, NOW);
+    expect(orphans.map((o) => o.runId)).toEqual(["r-in"]);
   });
 });
 

@@ -748,3 +748,69 @@ short-lived child processes; `PI_CODING_AGENT_DIR` tmp isolation in every test f
   lint 0 errors / 298 warnings (= budget) · child-e2e PASS (kill chain via child-id join) ·
   browser smoke PASS (live SSE over tickets + wrong→right password cycle) · failover PASS
   (reclaim 4.8 s after SIGKILL).
+- REVIEW-EXEC ROUND 5 (2026-09-13): themed review verdict `comment` (no criticals; the
+  Bugs-themed review had 400'd in that round → RE-RAN REVIEW-BUGS against the working tree:
+  0 critical · 4 major · 9 minor — all majors + the cheap minors fixed, tracked follow-ups
+  below). Fixed: **M1+m7** `feedStdout` now buffers RAW BYTES (`Buffer.concat`, split on 0x0a,
+  decode only at line boundaries) — a multibyte UTF-8 sequence straddling a chunk boundary no
+  longer U+FFFDs the assembled line (which silently dropped `response` lines → 60 s timeouts
+  and `extension_ui_request` lines → a child agent turn blocking FOREVER with no badge);
+  the 1 MB cap now measures real bytes (was UTF-16 units, off 2×). **M2** wedged owner
+  squatting the port: the bind-fail notify now fetches `/health` (750 ms) and NAMES the
+  squatter pid + lsof hint, and re-notifies on every consecutive bind failure (was one-time
+  silent). **M3** `pollChildExt` rebuilds the ext prompt only when id|title|options change
+  (`extRenderedKey`) — the 2.5 s poll no longer wipes a half-typed free-text answer or steals
+  focus. **M4/m12-class** `streamTickets` swept at MINT time (not just in the passworded
+  /events gate, where the no-password early-return skipped it) + `streamTicketsMax` cap
+  (default 1000) → 429 — the no-password mint-loop DoS is bounded. **m1** version guard now
+  refuses ANY non-1 `v` of any type (string `"2"` was a wipe back-door past the numeric-only
+  check; `v: undefined` stays legal — normalizeState parity). **m3** `isAllowedDir` root:
+  allowing `/` now allows subpaths (`pre === "/"` clause; the `pre + sep` idiom matched
+  nothing under root). **m4** `/web-ui off` race: pre-claim re-read of the setting closes
+  the in-flight-tick re-claim window (≤1 tick residual documented). **m5** web-child orphan
+  check: when `pidAlive` PASSES (the pid-REUSE case it can't see), the child now verifies
+  `readWebUiState().owner.pid === childOwnerPid` with a 6-strike (30 s) grace — a reused
+  owner pid no longer leaks a full TUI runtime. **m6** `respondExtension` returns false +
+  writes nothing for an unknown reqId (the server's documented 400 is live again). **m8**
+  cheap half: the A4 join requires `parentPid === process.pid` (a lingering old-owner member
+  can no longer attribute its grandchild to the new manager's child #1). **m9** fleet-bridge
+  append read capped at 1 MB/poll (`MAX_APPEND_READ`; drain across 2 s polls, `consume()`
+  reassembles split lines). **m10** sync() re-key invariant pinned in a comment (depends on
+  registerMember's `?? existing.sessionFile` preservation). **m11** same-size replace now
+  detected (ino + mtimeMs tracked in the tailer state; same-size+mtime-change or ino-change
+  routes into the windowed re-read). **m12** id-less child entries: after the first
+  append-once poll, `pollChildEntries` returns an honest 0 — no more unbounded DOM
+  duplication + permanent 2 s full-transcript fetch loop. **m13** child-pane live polls pass
+  `fromHistory: false` (no more force-scroll-to-bottom yank every 2–15 s; 80 px near-bottom
+  check preserved). **m14** `#extPrompt` host carries `data-trim-note` (the 300-node trim
+  can no longer evict the pending dialog mid-interaction). **Pre-merge batch:** malformed
+  `web_ui_password_hash` (not 64 lowercase hex) now FAILS CLOSED in all gates with a
+  one-time warn (was: silently treated as "no password" → control plane OPEN); `=`/`+`/`@`/
+  unicode paths now masked in `sanitizeErrorMessage` (segment class widened; space-containing
+  paths are a documented deliberate limit); `child_ext_response` op type-guarded (string
+  reqId + plain-object response, else 400 — a string response would have spread index keys
+  into child stdin); triple same-origin check → single router gate (byte-identical 403);
+  duplicate "Banner/status read" JSDoc + false `assertOwner` no-write claim + false
+  "no settings read on the no-password path" claim (both server.mjs and .d.mts) corrected;
+  `scanDelegations` mtime pre-filter (`ORPHAN_SCAN_MTIME_SLACK_MS` = MAX + 7 d; the scan
+  only cares about `running` markers inside ORPHAN_RUNNING_MAX_AGE_MS and markers are
+  written once at run start, so mtime is a sound lower bound; documented behavior diff: a
+  never-notified marker older than the window is no longer surfaced); identity map
+  `current.map((d) => d).join` → `current.join`; failover script header retconned (it IS a
+  CI gate since round 4); `typebox` (deprecated) → `@sinclair/typebox` import in
+  subagent/index.ts + BOTH `typebox` and the never-imported `scripts` deps removed from
+  package.json. **README:** the no-password default is now stated as an ACCEPTED RISK of
+  the single-user-loopback model (any local process reads transcripts, steers/aborts, and
+  via the allowlist add-dir op can target ANY existing dir; the stored unsalted sha256
+  digest IS the bearer credential; no lockout; settings-only start prints no warning);
+  allowlist checks framed as defense-in-depth against buggy clients, NOT a local-actor
+  boundary; new v1 limitation: owner step-down on lost ownership is immediate (grace
+  period = tracked follow-up). **Tracked follow-ups (not this round):** 2–3-strike grace
+  before destructive step-down; instance-unique child-join tokens (manager generation in
+  the env var — the parentPid guard covers the cross-owner case only); per-line allocation
+  cap for a single huge COMPLETE line (residual partial line is capped); SSE `/events`
+  concurrent-connection cap; `add_dir` off the browser surface (design decision).
+  **Verified (all local):** `npm test` 1364 passed / 3 skipped · typecheck clean ·
+  `prettier --check .` green · lint 0 errors / 298 warnings (= CI budget) · child-e2e PASS
+  (kill chain intact through the byte-buffer feedStdout) · browser smoke PASS · failover
+  PASS (reclaim 4.8 s).

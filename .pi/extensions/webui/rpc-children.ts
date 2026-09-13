@@ -150,7 +150,8 @@ interface Child {
     }
   >;
   extRequests: Map<string, ExtRequestEntry>;
-  outBuf: string;
+  /** Raw byte buffer (see ChildStdoutState.outBuf); length is bytes. */
+  outBuf: Buffer;
   closed: boolean;
   exitNotified: boolean;
   /** B8: ms until an unanswered extension_ui_request auto-cancels. */
@@ -191,6 +192,14 @@ export interface RpcChildManager {
   getSessionId(id: number): Promise<unknown>;
   getCommands(id: number): Promise<SlashPaletteEntry[]>;
   pendingExtRequests(id: number): PendingExtRequest[];
+  /**
+   * Forward a browser response to the child for the pending
+   * extension_ui_request with `reqId`. Returns false (→ the server's 400
+   * "no such web-UI child or request") when the child is unknown /
+   * closed / dead OR when `reqId` matches no pending request — the line
+   * is then NOT written (junk responses are pure noise on the child's
+   * stdin).
+   */
   respondExtension(
     id: number,
     reqId: string,
@@ -211,11 +220,16 @@ export interface RpcChildManager {
 }
 
 /**
- * Hard cap on a child's un-consumed stdout buffer (bytes). A well-behaved
+ * Hard cap on a child's un-consumed stdout buffer (BYTES — outBuf is a
+ * raw byte buffer, and `outBuf.length` is literally bytes). A well-behaved
  * RPC child emits newline-delimited JSONL, so outBuf only ever holds the
- * current partial line. A runaway / broken-protocol child spewing non-
- * newline bytes would otherwise grow the OWNER's memory without bound —
- * feedStdout kills the child once the buffer exceeds this cap.
+ * current partial line — the cap therefore bounds the RESIDUAL partial
+ * line, not complete lines (a complete line is bounded only by what a
+ * well-behaved child emits — a single huge complete line still allocates
+ * in full when decoded; known bound, accepted). A runaway / broken-
+ * protocol child spewing non-newline bytes would otherwise grow the
+ * OWNER's memory without bound — feedStdout kills the child once the
+ * buffer exceeds this cap.
  */
 export const STDOUT_BUF_MAX = 1_048_576;
 
@@ -225,7 +239,10 @@ export const STDOUT_BUF_MAX = 1_048_576;
  * directly unit-testable with a minimal fake record (no real child needed).
  */
 export interface ChildStdoutState {
-  outBuf: string;
+  /** Raw byte buffer — decode happens ONLY at line boundaries, so a
+   *  multibyte UTF-8 sequence straddling a chunk boundary is always
+   *  complete when decoded (no U+FFFD corruption). Length is bytes. */
+  outBuf: Buffer;
   pending: Map<
     string,
     {
@@ -332,10 +349,19 @@ function rejectAllPending(c: ChildStdoutState, err: Error) {
 }
 
 /**
- * Consume one stdout chunk: append it, dispatch any complete lines, then
- * enforce the buffer cap on the RESIDUAL partial line (kill the child on
- * overflow). Extracted from wireChild's data handler so the cap logic is
- * directly testable with a fake record — behavior-preserving.
+ * Consume one stdout chunk: append the RAW BYTES, dispatch any complete
+ * lines (split on the 0x0a byte, decoding each line to UTF-8 only at the
+ * boundary), then enforce the buffer cap on the RESIDUAL partial line in
+ * REAL BYTES (kill the child on overflow). Extracted from wireChild's
+ * data handler so the cap logic is directly testable with a fake record —
+ * behavior-preserving.
+ *
+ * Decoding happens ONLY at line boundaries, never per chunk: when a
+ * multibyte UTF-8 sequence straddles a chunk boundary, per-chunk
+ * replacement-mode decoding injected U+FFFD into the assembled line,
+ * breaking JSON.parse — a dropped `response` meant a 60 s command
+ * timeout, and a dropped `extension_ui_request` meant the child's agent
+ * turn blocked forever (the B8 timer is only armed on parse).
  *
  * The cap check runs AFTER line draining, not on the raw chunk: a well-
  * behaved child emits newline-delimited JSONL, so outBuf only ever holds
@@ -344,11 +370,15 @@ function rejectAllPending(c: ChildStdoutState, err: Error) {
  * bytes has no lines to drain, so its partial line grows without bound.
  */
 export function feedStdout(c: ChildStdoutState, chunk: Buffer | string): void {
-  c.outBuf += typeof chunk === "string" ? chunk : chunk.toString("utf-8");
+  c.outBuf = Buffer.concat([
+    c.outBuf,
+    typeof chunk === "string" ? Buffer.from(chunk, "utf-8") : chunk,
+  ]);
   let i: number;
-  while ((i = c.outBuf.indexOf("\n")) >= 0) {
-    const line = c.outBuf.slice(0, i).trim();
-    c.outBuf = c.outBuf.slice(i + 1);
+  while ((i = c.outBuf.indexOf(0x0a)) >= 0) {
+    const raw = c.outBuf.subarray(0, i);
+    const line = raw.toString("utf-8").trim();
+    c.outBuf = c.outBuf.subarray(i + 1);
     if (line) handleStdoutLine(c, line);
   }
   if (c.outBuf.length > STDOUT_BUF_MAX) {
@@ -636,7 +666,7 @@ export function createRpcChildManager(
       cmdSeq: 0,
       pending: new Map(),
       extRequests: new Map(),
-      outBuf: "",
+      outBuf: Buffer.alloc(0),
       closed: false,
       exitNotified: false,
       extRequestTimeoutMs,
@@ -893,6 +923,12 @@ export function createRpcChildManager(
     respondExtension(id, reqId, response) {
       const c = children.get(id);
       if (!c || c.closed || c.status === "dead") return false;
+      // Unknown reqId → client bug (no such pending request): do NOT write
+      // the line (it is pure noise on the child's stdin — the child
+      // ignores unmatched ids anyway) and return false so the server's
+      // documented 400 ("no such web-UI child or request") is reachable.
+      const entry = c.extRequests.get(reqId);
+      if (entry === undefined) return false;
       // B7: protocol fields are AUTHORITATIVE — the client-supplied response
       // is spread FIRST so it can never override `type` or `id` (the child's
       // pi runtime matches responses on `type` + `id`; a last spread would
@@ -908,11 +944,8 @@ export function createRpcChildManager(
         c.proc.stdin?.write(line + "\n");
         // B8: a normal answer cancels the auto-cancel timer — a fired-
         // after-answer timer must not double-respond.
-        const entry = c.extRequests.get(reqId);
-        if (entry) {
-          if (entry.timer) clearTimeout(entry.timer);
-          c.extRequests.delete(reqId);
-        }
+        if (entry.timer) clearTimeout(entry.timer);
+        c.extRequests.delete(reqId);
         return true;
       } catch {
         return false;

@@ -1,5 +1,12 @@
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  utimesSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -426,6 +433,82 @@ describe("createSessionTailers", () => {
       expect(r2.history.map((e) => (e as { id: string }).id)).toEqual(
         Array.from({ length: 10 }, (_, i) => `p${N - 10 + i}`),
       );
+    } finally {
+      t.close();
+    }
+  });
+
+  it("caps the per-poll append read at 1 MB (S7)", async () => {
+    const f = join(dir, "big-append.jsonl");
+    // Start with a small file so the tailer establishes its offset.
+    writeFileSync(f, line({ type: "message", id: "init" }));
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 300,
+    });
+    try {
+      const { ready } = t.tail(27, f);
+      expect(ready).toBe(true);
+      // Let the tailer establish its baseline.
+      await sleep(50);
+      // Append 5 MB of 'a'\n + a marker: needs ≥ 5 capped reads of 1 MB.
+      const big = "a".repeat(5_000_000) + "\n";
+      const marker = line({ type: "message", id: "MARKER-X" });
+      appendFileSync(f, big + marker);
+      // In 150 ms with 300 ms poll rate: only the watch-triggered poll fires
+      // (the timer's first tick is at 300 ms). At most 1–2 reads of 1 MB
+      // each = at most ~2 MB < 5 MB → MARKER-X is NOT yet delivered.
+      await sleep(150);
+      const ids1 = got.map((e) => (e as { id: string }).id);
+      expect(ids1).not.toContain("MARKER-X");
+      // Wait for enough 300 ms timer polls to drain 5 MB: 5+ polls needed.
+      await sleep(1500);
+      const ids2 = got.map((e) => (e as { id: string }).id);
+      expect(ids2).toContain("MARKER-X");
+      expect(got.length).toBe(1); // exactly one entry (the marker)
+    } finally {
+      t.close();
+    }
+  });
+
+  it("detects a same-size in-place rewrite via ino/mtime (S8)", async () => {
+    const f = join(dir, "same-size.jsonl");
+    // Build two lines of fixed, known byte length.
+    const make = (id: string, pad: string) =>
+      JSON.stringify({ type: "message", id, pad }) + "\n";
+    const origLine1 = make("old1", "a".repeat(50));
+    const origLine2 = make("old2", "b".repeat(50));
+    writeFileSync(f, origLine1 + origLine2);
+    const originalSize = statSync(f).size;
+    expect(origLine1.length).toBe(origLine2.length);
+
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      const { ready } = t.tail(28, f);
+      expect(ready).toBe(true);
+      // Let the tailer establish its baseline (ino + mtime + offset).
+      await sleep(80);
+      // Rewrite the SAME path at EXACTLY the same byte length: new content
+      // with a unique marker. Same total byte length → size check alone
+      // cannot detect the rewrite; ino/mtime must catch it.
+      const newLine1 = make("new1", "c".repeat(50));
+      const newLine2 = make("S8-MARKER", "d".repeat(45)); // 9-char id → 5 fewer pad chars → same line length
+      const replacement = newLine1 + newLine2;
+      expect(replacement.length).toBe(originalSize);
+      writeFileSync(f, replacement);
+      // Bump mtime to ensure sameSizeMtimeChanged fires (ino may or may not
+      // change depending on the fs; mtime bump guarantees detection).
+      const now = new Date(Date.now() + 1000);
+      utimesSync(f, now, now);
+      await sleep(150);
+      // The marker must be observed (windowed re-read happened).
+      const ids = got.map((e) => (e as { id: string }).id);
+      expect(ids).toContain("S8-MARKER");
     } finally {
       t.close();
     }

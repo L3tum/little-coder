@@ -690,6 +690,32 @@ describe("version-skew write refusal (A3)", () => {
     expect(st.owner.pid).toBe(process.pid);
     expect(st.members).toHaveLength(1);
   });
+
+  it('refuses a STRING version (v: "2") — file left byte-identical', async () => {
+    writeState({
+      v: "2",
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+      members: [
+        { pid: process.pid, startedAt: 1, cwd: "/a", mode: "tui", ops: [] },
+      ],
+    });
+    const before = readFileSync(webUiStatePath(), "utf-8");
+    const res = await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/x",
+      mode: "tui",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('version "2"');
+    expect(res.error).toContain("refusing to write");
+    // Byte-identical: the guard refuses before normalizeState can wipe it.
+    expect(readFileSync(webUiStatePath(), "utf-8")).toBe(before);
+    const st = JSON.parse(readFileSync(webUiStatePath(), "utf-8"));
+    expect(st.v).toBe("2");
+    expect(st.owner.pid).toBe(process.pid);
+    expect(st.members).toHaveLength(1);
+  });
 });
 
 describe("queueOp / popMyOps", () => {
@@ -835,6 +861,27 @@ describe("expandHome / isAllowedDir (spawn whitelist)", () => {
     expect(isAllowedDir(join(root, "nope"), [allowed])).toBe(false);
     expect(isAllowedDir(allowed, [])).toBe(false);
     expect(isAllowedDir("", [allowed])).toBe(false);
+  });
+
+  it("allows subpaths when the allowed dir is / (root)", () => {
+    // Allowing / must allow every real subpath, not just / itself.
+    expect(isAllowedDir("/home", ["/"])).toBe(true);
+    expect(isAllowedDir("/etc", ["/"])).toBe(true);
+  });
+
+  it("rejects a nonexistent path (fail closed)", () => {
+    expect(isAllowedDir("/nonexistent/little-coder-test-dir", ["/"])).toBe(
+      false,
+    );
+  });
+
+  it("rejects a path NOT under an allowed dir", () => {
+    const root = mkTmp("outside");
+    const allowed = join(root, "allowed");
+    mkdirSync(allowed);
+    const notUnder = join(root, "other");
+    mkdirSync(notUnder);
+    expect(isAllowedDir(notUnder, [allowed])).toBe(false);
   });
 
   it("expands ~ in both candidate and allowlist entries", () => {

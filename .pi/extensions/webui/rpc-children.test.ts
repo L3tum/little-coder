@@ -56,6 +56,16 @@ process.stdin.on("data", (d) => {
             title: "pick one", options: ["a", "b"] });
         }
         break;
+      case "get_entries":
+        // R7 (B8 re-emit): re-emit the SAME pending ext request so the
+        // manager's clear-and-re-arm path is exercisable via a real pipe.
+        if (process.env.FAKE_REEMIT_EXT) {
+          out({ type: "extension_ui_request", id: "ext-1", method: "select",
+            title: "pick one", options: ["a", "b"] });
+        }
+        out({ id: cmd.id, type: "response", command: "get_entries", success: true,
+          data: { entries: [] } });
+        break;
       case "prompt":
         out({ id: cmd.id, type: "response", command: "prompt", success: true });
         break;
@@ -674,6 +684,106 @@ describe("rpc child manager", () => {
     }
   });
 
+  it("respondExtension returns false and writes NOTHING for an unknown reqId (m6)", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const log = join(mkTmp("stdin"), "stdin.log");
+    const mgr = makeManager({
+      env: { FAKE_EMIT_EXT: "1", FAKE_STDIN_LOG: log },
+    });
+    try {
+      const { id } = await mgr.spawnChild({ cwd });
+      await until(
+        () => mgr.pendingExtRequests(id).length > 0,
+        5000,
+        "extension request",
+      );
+      // An unknown reqId is a client bug: nothing to respond to. The
+      // server's documented 400 ("no such web-UI child or request") must
+      // be reachable, and no junk line reaches the child's stdin.
+      const ok = mgr.respondExtension(id, "no-such-req", { value: "x" });
+      expect(ok).toBe(false);
+      // Give the fake a beat to flush whatever it received.
+      await new Promise((r) => setTimeout(r, 300));
+      const lines = existsSync(log)
+        ? readFileSync(log, "utf8")
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l))
+        : [];
+      // No response line of any kind was written …
+      expect(
+        lines.filter((l) => l.type === "extension_ui_response"),
+      ).toHaveLength(0);
+      // … and the REAL pending request was not consumed by the junk.
+      expect(mgr.pendingExtRequests(id)).toHaveLength(1);
+      // The known reqId still works (behavior preserved).
+      expect(mgr.respondExtension(id, "ext-1", { value: "a" })).toBe(true);
+      expect(mgr.pendingExtRequests(id)).toHaveLength(0);
+      await mgr.closeChild(id);
+      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("re-emitted ext request re-arms the auto-cancel timer — exactly one cancel per expiry (B8)", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const log = join(mkTmp("stdin"), "stdin.log");
+    const mgr = makeManager({
+      env: {
+        FAKE_EMIT_EXT: "1",
+        FAKE_REEMIT_EXT: "1",
+        FAKE_STDIN_LOG: log,
+      },
+      extRequestTimeoutMs: 50,
+    });
+    const cancelCount = (): number => {
+      if (!existsSync(log)) return 0;
+      return readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .filter(
+          (l) =>
+            l.type === "extension_ui_response" &&
+            l.id === "ext-1" &&
+            l.cancelled === true,
+        ).length;
+    };
+    try {
+      const { id } = await mgr.spawnChild({ cwd });
+      await until(
+        () => mgr.pendingExtRequests(id).length > 0,
+        5000,
+        "first extension request",
+      );
+      // First expiry → the auto-cancel writes cancelled line #1.
+      await until(() => cancelCount() === 1, 2000, "first auto-cancel");
+      expect(mgr.pendingExtRequests(id)).toHaveLength(0);
+      // The child RE-EMITS the same id (the fake does so on get_entries).
+      // The manager must clear the old (already-fired) entry and arm a
+      // NEW timer — the old cleared timer must not fire twice.
+      await mgr.getEntries(id);
+      await until(
+        () => mgr.pendingExtRequests(id).length > 0,
+        5000,
+        "re-emitted extension request",
+      );
+      // Second expiry → exactly ONE more cancelled line (total 2, not 3):
+      // a doubled/stale timer would push it to 3.
+      await until(() => cancelCount() === 2, 2000, "second auto-cancel");
+      await new Promise((r) => setTimeout(r, 150)); // settle window
+      expect(cancelCount()).toBe(2);
+      expect(mgr.pendingExtRequests(id)).toHaveLength(0);
+      await mgr.closeChild(id);
+      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+    } finally {
+      mgr.close();
+    }
+  });
+
   it("kills a child that floods stdout without newlines (outBuf cap, FIX 7)", () => {
     // Unit-level seam: feedStdout is called with a minimal fake child record
     // (no real process needed). A well-behaved child emits newline-delimited
@@ -685,7 +795,7 @@ describe("rpc child manager", () => {
     const timer = setTimeout(() => {}, 60_000);
     timer.unref?.();
     const c: import("./rpc-children.ts").ChildStdoutState = {
-      outBuf: "",
+      outBuf: Buffer.alloc(0),
       pending: new Map([
         [
           "1",
@@ -699,7 +809,8 @@ describe("rpc child manager", () => {
       extRequests: new Map(),
       proc: { kill: (sig) => kill(sig) },
     };
-    // One chunk just over the cap, no newlines → the child is misbehaving.
+    // One chunk just over the cap (in BYTES), no newlines → the child is
+    // misbehaving.
     feedStdout(c, "x".repeat(STDOUT_BUF_MAX + 1));
     // The child is SIGKILLed (the exit handler owns the rest of the
     // lifecycle: status flip + map cleanup).
@@ -716,7 +827,7 @@ describe("rpc child manager", () => {
     // stream never trips the cap.
     const kill = vi.fn(() => true);
     const c: import("./rpc-children.ts").ChildStdoutState = {
-      outBuf: "",
+      outBuf: Buffer.alloc(0),
       pending: new Map(),
       extRequests: new Map(),
       proc: { kill: (sig) => kill(sig) },
@@ -725,7 +836,82 @@ describe("rpc child manager", () => {
     feedStdout(c, line);
     expect(kill).not.toHaveBeenCalled();
     // outBuf holds at most the last partial line (empty here — all lines
-    // were complete).
+    // were complete). Length is BYTES (Buffer).
     expect(c.outBuf.length).toBeLessThanOrEqual(1000);
+  });
+
+  it("decodes a multibyte UTF-8 line split mid-sequence across chunks (M1)", () => {
+    // Per-chunk replacement-mode decoding used to inject U+FFFD when a
+    // multibyte sequence straddled a chunk boundary → JSON.parse failed →
+    // the line was silently dropped (a dropped extension_ui_request blocks
+    // the child's agent turn forever). Decode now happens ONLY at line
+    // boundaries, so the assembled line must parse intact.
+    const kill = vi.fn(() => true);
+    const c: import("./rpc-children.ts").ChildStdoutState = {
+      outBuf: Buffer.alloc(0),
+      pending: new Map(),
+      extRequests: new Map(),
+      proc: { kill: (sig) => kill(sig) },
+    };
+    // 3-byte char '€' (0xE2 0x82 0xAC) in the title, so a byte-level cut
+    // inside it produces two chunks neither of which decodes cleanly on
+    // its own.
+    const json = JSON.stringify({
+      type: "extension_ui_request",
+      id: "ext-u",
+      method: "select",
+      title: "choose €plan",
+      options: ["a", "b"],
+    });
+    const bytes = Buffer.from(json + "\n", "utf-8");
+    const start = bytes.indexOf(0xe2);
+    expect(start).toBeGreaterThan(0);
+    const cut = start + 1; // INSIDE the 3-byte sequence
+    feedStdout(c, bytes.subarray(0, cut));
+    // Mid-sequence: no complete line yet, nothing parsed, buffer holds
+    // the residual partial line.
+    expect(c.extRequests.size).toBe(0);
+    expect(c.outBuf.length).toBe(cut);
+    feedStdout(c, bytes.subarray(cut));
+    // The full line now decodes intact and is stored — no U+FFFD.
+    expect(c.extRequests.size).toBe(1);
+    const entry = c.extRequests.get("ext-u");
+    expect(entry).toBeDefined();
+    expect(entry!.req.method).toBe("select");
+    expect(entry!.req.title).toBe("choose €plan");
+    expect(String(entry!.req.title)).not.toContain("\uFFFD");
+    expect(c.outBuf.length).toBe(0);
+    expect(kill).not.toHaveBeenCalled();
+  });
+
+  it("outBuf cap measures BYTES, not UTF-16 units (m7)", () => {
+    // 'é' is 2 bytes in UTF-8 but 1 UTF-16 unit: 600_000 of them are
+    // 1.2 MB of bytes but only 600_000 UTF-16 units — under the old
+    // string-based length check (which would have let 524_288 such chars
+    // through), over the 1 MB byte cap. The SIGKILL path must trigger on
+    // REAL bytes.
+    const kill = vi.fn(() => true);
+    const reject = vi.fn();
+    const timer = setTimeout(() => {}, 60_000);
+    timer.unref?.();
+    const c: import("./rpc-children.ts").ChildStdoutState = {
+      outBuf: Buffer.alloc(0),
+      pending: new Map([
+        [
+          "1",
+          {
+            resolve: vi.fn(),
+            reject: (e: Error) => reject(e),
+            timer,
+          },
+        ],
+      ]),
+      extRequests: new Map(),
+      proc: { kill: (sig) => kill(sig) },
+    };
+    feedStdout(c, "é".repeat(600_000)); // 1_200_000 bytes > 1_048_576
+    expect(c.outBuf.length).toBe(1_200_000);
+    expect(kill).toHaveBeenCalledWith("SIGKILL");
+    expect(reject).toHaveBeenCalledTimes(1);
   });
 });
