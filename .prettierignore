@@ -1,0 +1,48 @@
+# Prettier gate ignore file.
+#
+# Prettier (3.x) already honors .gitignore when given a directory, so the
+# entries below that overlap .gitignore are listed here to make the format
+# gate self-contained and independent of prettier's .gitignore handling.
+
+# Build / dependency / VCS dirs.
+node_modules/
+dist/
+build/
+.git/
+
+# Python test sandbox + bytecode (not gitignored, would otherwise be scanned).
+.venv-test/
+.pytest_cache/
+__pycache__/
+*.pyc
+
+# Benchmark run artifacts (also gitignored).
+benchmarks/tb_runs/
+benchmarks/harbor_runs/
+benchmarks/full_polyglot_logs/
+benchmarks/gaia_logs/
+benchmarks/archived_contaminated_runs/
+benchmarks/repro_logs/
+
+# Auto-generated plan artifacts (also gitignored).
+plans/archive/
+plans/deep-plan-*.md
+plans/review-synthesis-*.md
+PLAN.md
+
+# Visual-asset workspace + local caches + scratch (also gitignored).
+.vhs-work/
+cache/
+brainstorm_outputs/
+tmp-*
+*.tmp
+*.log
+debug_payload.json
+
+# ── Intentionally unformatted working docs ──────────────────────────────────
+# The v2 web-UI implementation plan is a LIVING working doc (append-style
+# round logs, tables, code fences): prettier's 80-col prose reflow would
+# destroy its layout, so it is exempt from the format gate. Source files are
+# NOT exempt — the gate covers all of them (former drift ratchet removed
+# 2026-07-11 after a one-time reformat pass).
+plans/webui-implementation-plan-v2.md

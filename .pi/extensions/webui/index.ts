@@ -116,12 +116,17 @@ export default function (pi: ExtensionAPI) {
     const sm = retainedCtx?.sessionManager;
     const sessionFile = sm?.getSessionFile();
     const sessionName = sm?.getSessionName();
+    // A4: the launcher sets LITTLE_CODER_WEB_CHILD_ID on web-UI children;
+    // include it only when it parses to a positive integer (the owner uses
+    // it to correlate manager children ↔ grandchild pids unambiguously).
+    const wcid = Number(process.env.LITTLE_CODER_WEB_CHILD_ID ?? 0);
     return {
       pid: process.pid,
       startedAt: STARTED_AT,
       cwd: retainedCtx?.cwd ?? process.cwd(),
       mode: (webChild ? "web-rpc" : "tui") as "tui" | "web-rpc",
       ...(childOwnerPid ? { parentPid: childOwnerPid } : {}),
+      ...(Number.isInteger(wcid) && wcid > 0 ? { webChildId: wcid } : {}),
       ...(sessionFile ? { sessionFile } : {}),
       ...(sessionName ? { sessionName } : {}),
     };
@@ -167,20 +172,26 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (isOwner) {
-        // Join launcher pid (manager) ↔ grandchild pid (fleet): the manager
-        // tracks the launcher pid it spawned; the child's own extension
-        // registers the actual pi runtime as a web-rpc fleet member under the
-        // GRANDCHILD pid. Matching on cwd (identical on both paths — same
-        // manager) lets the manager reach the grandchild if the launcher
-        // crashes (H6). No-op when no live child matches the member's cwd.
-        // Cheap: one readMembers() + a small loop, once per 5 s tick.
+        // Join manager child ↔ grandchild pid by the child's UNIQUE id (A4):
+        // the manager matches a live child by `c.id === childId` (exact match,
+        // first registration wins — see rpc-children.ts). A member without
+        // webChildId (an OLD-version child) passes null → manager no-op, so
+        // the H6 orphan sweep simply can't reach that grandchild (documented,
+        // accepted).
+        // Replaces the old cwd match: two children in the SAME allowed dir
+        // (legal) cross-attributed, and the H6 sweep could SIGKILL the
+        // wrong live session. Cheap: one readMembers() + a small loop, once
+        // per 5 s tick.
         for (const m of readMembers()) {
           if (
             m.mode === "web-rpc" &&
             typeof m.pid === "number" &&
             typeof m.cwd === "string"
           ) {
-            activeRpcMgr?.noteRuntimePid(m.cwd, m.pid);
+            activeRpcMgr?.noteRuntimePid(
+              typeof m.webChildId === "number" ? m.webChildId : null,
+              m.pid,
+            );
           }
         }
         // Self-heal: health-probe, restart the server if needed, re-assert.
@@ -210,7 +221,20 @@ export default function (pi: ExtensionAPI) {
         }
         if (server) {
           const res = await assertOwner(process.pid, STARTED_AT);
-          isOwner = res.ok;
+          if (res.ok) {
+            // assertOwner renewed our entry in place (already-owner) or
+            // re-claimed it when the owner slot was null (e.g. after a
+            // force-release) — either way we own it.
+            isOwner = true;
+          } else if (res.reason === "owner-live") {
+            // WE LOST OWNERSHIP to a live claim: our renewedAt aged out
+            // (stale re-claim by another member) or a force-release let a
+            // new claim land. Step down: closing our server + SIGTERMing
+            // our children frees the port for the winning claimant (the
+            // children's owner-liveness tick would orphan-kill them anyway).
+            await stopAll(false);
+            isOwner = false;
+          }
         } else {
           // Bind failed (foreign squatter): never hold ownership without a
           // server — release so a successor can claim+bind next tick.
@@ -382,7 +406,23 @@ export default function (pi: ExtensionAPI) {
     void tick(); // immediate first pass (register + election ≤ 1 tick)
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (event) => {
+    if (event.reason !== "quit") {
+      // In-process session replacement (/new, /resume, /fork, /reload): pi
+      // keeps the SAME registered extension instances — the resource-loader
+      // caches extensionsResult and _buildRuntime rebinds them into the new
+      // session's ExtensionRunner — so our closure state (the shuttingDown
+      // latch, the server, the RPC child manager) SURVIVES. Latching +
+      // stopAll here would kill the whole fleet dashboard with no recovery
+      // (tick/opsPoll latched off, owner HTTP server closed, every web-UI
+      // child SIGTERM'd, ownership never released). Do NOTHING: the new
+      // session's session_start re-registers this member with the NEW
+      // sessionFile, and the fleet-bridge tailer re-keys on a changed
+      // sessionFile (see fleet-bridge.mjs header) so the open pane follows
+      // automatically. The old retained ctx becomes stale; opsPoll picks up
+      // the new one on the next session_start.
+      return;
+    }
     shuttingDown = true;
     if (tickTimer) {
       clearInterval(tickTimer);

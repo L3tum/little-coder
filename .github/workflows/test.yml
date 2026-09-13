@@ -45,18 +45,24 @@ jobs:
       - name: Run Vitest suite
         run: npm test
 
-      # Gate hard errors; pre-existing `any`/style warning debt (300) is
-      # allowed but new warnings past the budget fail the build. The budget
-      # is 320 — a buffer ABOVE the 300-warning baseline: ratchet it down as
-      # warnings are fixed, never up.
+      - name: Prettier (format check)
+        run: npm run format:check
+
+      # Gate hard errors; pre-existing `any`/style warning debt (298) is
+      # allowed, but any NEW warning past the budget fails the build. The
+      # budget equals the current baseline exactly (no drift room): ratchet it
+      # down as warnings are fixed, never up.
       - name: Lint
-        run: npm run lint -- --max-warnings 320
+        run: npm run lint -- --max-warnings 298
 
       - name: Run web-UI child E2E
         run: node scripts/webui-child-e2e.mjs
 
       - name: Web UI browser smoke (headless chromium)
         run: node scripts/webui-browser-smoke.mjs
+
+      - name: Web UI owner failover (real TUIs in PTYs)
+        run: node scripts/webui-failover.mjs --failover
 
       - name: Run Python tests
         run: npm run test:py

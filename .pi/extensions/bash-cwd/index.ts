@@ -5,6 +5,7 @@ import {
   formatSize,
   truncateTail,
 } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { randomBytes } from "node:crypto";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { tmpdir } from "node:os";
@@ -465,13 +466,12 @@ export default function (pi: any) {
       `${BASH_MAX_BYTES_DEFAULT}; range ${BASH_MAX_BYTES_MIN}..${BASH_MAX_BYTES_MAX}). ` +
       "Output beyond the limit is saved to a /tmp file. Usage: /bash-limit [bytes|reset]. " +
       "Persists to the global settings file (<agentDir>/settings.json).",
-    handler: async (args: any, ctx: any) => {
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
       const notify = (text: string, level: "info" | "warning" | "error") => {
         if (ctx?.hasUI) ctx.ui.notify(text, level);
       };
       const arg = String(args ?? "").trim();
-      const cwd =
-        typeof ctx?.cwd === "string" ? ctx.cwd : process.cwd();
+      const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : process.cwd();
 
       if (arg === "") {
         const effective = resolveBashMaxBytes(cwd);

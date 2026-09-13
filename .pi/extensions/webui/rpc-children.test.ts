@@ -47,7 +47,8 @@ process.stdin.on("data", (d) => {
       case "get_state":
         if (process.env.FAKE_ENV_FILE) writeFileSync(process.env.FAKE_ENV_FILE,
           JSON.stringify({ webChild: process.env.LITTLE_CODER_WEB_CHILD,
-            ownerPid: process.env.LITTLE_CODER_OWNER_PID }));
+            ownerPid: process.env.LITTLE_CODER_OWNER_PID,
+            childId: process.env.LITTLE_CODER_WEB_CHILD_ID }));
         out({ id: cmd.id, type: "response", command: "get_state", success: true,
           data: { sessionFile, sessionId: "sess-1", isStreaming: false } });
         if (process.env.FAKE_EMIT_EXT) {
@@ -113,14 +114,14 @@ async function deadPid(): Promise<number> {
 }
 
 function makeManager(
-  extra: { env?: Record<string, string | undefined> } = {},
+  extra: Partial<import("./rpc-children.ts").RpcChildManagerOpts> = {},
 ): RpcChildManager {
   return createRpcChildManager({
     listAllowedDirs: () => [allowedRoot],
     listSessionsForCwd: (cwd) => listSessionsForCwd(cwd),
     execPath: process.execPath,
     launcherPath: fakeLauncher,
-    env: extra.env,
+    ...extra,
   });
 }
 
@@ -301,6 +302,174 @@ describe("rpc child manager", () => {
     }
   });
 
+  it("respondExtension: the client's response cannot override protocol fields (B7)", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const log = join(mkTmp("stdin"), "stdin.log");
+    const mgr = makeManager({
+      env: { FAKE_EMIT_EXT: "1", FAKE_STDIN_LOG: log },
+    });
+    try {
+      const { id } = await mgr.spawnChild({ cwd });
+      await until(
+        () => mgr.pendingExtRequests(id).length > 0,
+        5000,
+        "extension request",
+      );
+      // A malicious/buggy client: tries to override `id` (steal another
+      // pending request's slot) and `type` (inject an arbitrary protocol
+      // line, e.g. a `prompt` command, into the child's stdin).
+      const ok = mgr.respondExtension(id, "ext-1", {
+        type: "prompt",
+        id: "HACKED",
+        message: "x",
+      });
+      expect(ok).toBe(true);
+      // The line actually written to the child's stdin (captured by the
+      // fake's FAKE_STDIN_LOG) keeps the AUTHORITATIVE protocol fields: the
+      // real pending id and the real type — the payload passes through.
+      await until(
+        () => {
+          if (!existsSync(log)) return false;
+          return readFileSync(log, "utf8").includes("extension_ui_response");
+        },
+        5000,
+        "response line",
+      );
+      const written = readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .find((l) => l.type === "extension_ui_response");
+      expect(written).toBeDefined();
+      expect(written.type).toBe("extension_ui_response");
+      expect(written.id).toBe("ext-1"); // not "HACKED"
+      expect(written.message).toBe("x"); // payload intact
+      // The pending request was consumed (no stale resurfacing).
+      expect(mgr.pendingExtRequests(id)).toHaveLength(0);
+      await mgr.closeChild(id);
+      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("unanswered extension_ui_request auto-cancels after the timeout (B8)", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const log = join(mkTmp("stdin"), "stdin.log");
+    const mgr = makeManager({
+      env: { FAKE_EMIT_EXT: "1", FAKE_STDIN_LOG: log },
+      extRequestTimeoutMs: 50,
+    });
+    try {
+      const { id } = await mgr.spawnChild({ cwd });
+      await until(
+        () => mgr.pendingExtRequests(id).length > 0,
+        5000,
+        "extension request",
+      );
+      // Visibility: the record surfaces the unanswered count (badge).
+      expect(mgr.listChildren().find((c) => c.id === id)!.pendingExt).toBe(1);
+      // No one answers (pane closed) → after the (50 ms) timeout the
+      // manager writes the auto-cancel line and drops the request.
+      await until(
+        () => {
+          if (!existsSync(log)) return false;
+          return readFileSync(log, "utf8").includes('"cancelled":true');
+        },
+        2000,
+        "auto-cancel line",
+      );
+      const cancelLine = readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .find((l) => l.type === "extension_ui_response");
+      expect(cancelLine.id).toBe("ext-1");
+      expect(cancelLine.cancelled).toBe(true);
+      expect(mgr.pendingExtRequests(id)).toHaveLength(0);
+      expect(mgr.listChildren().find((c) => c.id === id)!.pendingExt).toBe(0);
+      await mgr.closeChild(id);
+      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("respondExtension clears the timeout — no double response (B8)", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const log = join(mkTmp("stdin"), "stdin.log");
+    const mgr = makeManager({
+      env: { FAKE_EMIT_EXT: "1", FAKE_STDIN_LOG: log },
+      extRequestTimeoutMs: 150,
+    });
+    try {
+      const { id } = await mgr.spawnChild({ cwd });
+      await until(
+        () => mgr.pendingExtRequests(id).length > 0,
+        5000,
+        "extension request",
+      );
+      // A FAST normal answer — the auto-cancel timer must be cleared.
+      const ok = mgr.respondExtension(id, "ext-1", { value: "a" });
+      expect(ok).toBe(true);
+      // Wait past the (150 ms) timeout: the child must have received
+      // EXACTLY ONE extension_ui_response for ext-1 (the answer, not a
+      // follow-up auto-cancel).
+      await new Promise((r) => setTimeout(r, 400));
+      const responses = readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .filter((l) => l.type === "extension_ui_response" && l.id === "ext-1");
+      expect(responses).toHaveLength(1);
+      expect(responses[0].value).toBe("a");
+      expect(responses[0].cancelled).toBeUndefined();
+      expect(mgr.pendingExtRequests(id)).toHaveLength(0);
+      await mgr.closeChild(id);
+      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("closeChild with a pending request: no write after close (B8)", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const log = join(mkTmp("stdin"), "stdin.log");
+    const mgr = makeManager({
+      env: { FAKE_EMIT_EXT: "1", FAKE_STDIN_LOG: log },
+      extRequestTimeoutMs: 100,
+    });
+    try {
+      const { id } = await mgr.spawnChild({ cwd });
+      await until(
+        () => mgr.pendingExtRequests(id).length > 0,
+        5000,
+        "extension request",
+      );
+      // Closing clears the request's timer — the child must never receive
+      // an auto-cancel after it is being torn down.
+      expect(mgr.closeChild(id)).toBe(true);
+      await until(
+        () => !mgr.listChildren().some((c) => c.id === id),
+        5000,
+        "child exit",
+      );
+      // Wait well past the (100 ms) timeout before checking the stdin log.
+      await new Promise((r) => setTimeout(r, 300));
+      if (existsSync(log)) {
+        expect(readFileSync(log, "utf8")).not.toContain(
+          "extension_ui_response",
+        );
+      }
+    } finally {
+      mgr.close();
+    }
+  });
+
   it("spawns children with the web-child fleet-registration env", async () => {
     const cwd = join(allowedRoot, "proj");
     mkdirSync(cwd, { recursive: true });
@@ -313,6 +482,10 @@ describe("rpc child manager", () => {
       expect(env.webChild).toBe("1");
       expect(env.ownerPid).toBe(String(process.pid));
       const [rec] = mgr.listChildren();
+      // B6: the unique child id rides alongside the registration env —
+      // the child's webui extension registers it as the member's webChildId
+      // for the grandchild-pid join (replaces the cwd-based join).
+      expect(env.childId).toBe(String(rec.id));
       await mgr.closeChild(rec.id);
       await until(() => mgr.listChildren().length === 0, 5000, "child exit");
     } finally {
@@ -404,8 +577,8 @@ describe("rpc child manager", () => {
     });
     try {
       const { id, pid } = await mgr.spawnChild({ cwd });
-      // Join the launcher (pid) with its grandchild (the live dummy).
-      mgr.noteRuntimePid(cwd, grand.pid as number);
+      // Join the launcher (id) with its grandchild (the live dummy).
+      mgr.noteRuntimePid(id, grand.pid as number);
       const rec = mgr.listChildren().find((c) => c.id === id)!;
       expect(rec.runtimePid).toBe(grand.pid);
       // Simulate a launcher CRASH (not the graceful closeChild path): kill
@@ -426,16 +599,44 @@ describe("rpc child manager", () => {
     }
   });
 
-  it("noteRuntimePid for an unknown cwd is a safe no-op", async () => {
+  it("noteRuntimePid: matches by UNIQUE child id — no cross-attribution in the same cwd (B6)", async () => {
     const cwd = join(allowedRoot, "proj");
     mkdirSync(cwd, { recursive: true });
     const mgr = makeManager();
+    // A dead pid — safe even if the exit handler ever reaches it.
+    const p1 = await deadPid();
+    try {
+      // Two children in the SAME allowed cwd (legal — the old cwd join
+      // cross-attributed here and the H6 sweep could SIGKILL the wrong
+      // live session).
+      const a = await mgr.spawnChild({ cwd });
+      const b = await mgr.spawnChild({ cwd });
+      mgr.noteRuntimePid(a.id, p1);
+      const ra = mgr.listChildren().find((c) => c.id === a.id)!;
+      const rb = mgr.listChildren().find((c) => c.id === b.id)!;
+      expect(ra.runtimePid).toBe(p1);
+      // Child b is untouched — the exact child-id match found only a.
+      expect(rb.runtimePid).toBeNull();
+      await mgr.closeChild(a.id);
+      await mgr.closeChild(b.id);
+      await until(() => mgr.listChildren().length === 0, 5000, "children exit");
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("noteRuntimePid: null childId and unknown ids are safe no-ops (B6)", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const mgr = makeManager();
+    // A dead pid — safe even if the exit handler ever reaches it.
+    const p = await deadPid();
     try {
       const { id } = await mgr.spawnChild({ cwd });
-      // A cwd that matches no live child must be a no-op (child untouched).
-      expect(() =>
-        mgr.noteRuntimePid(join(cwd, "no-such-dir"), 999999),
-      ).not.toThrow();
+      // null = mixed-version child without a webChildId — documented no-op.
+      expect(() => mgr.noteRuntimePid(null, p)).not.toThrow();
+      // An unknown child id matches no live child — no-op.
+      expect(() => mgr.noteRuntimePid(id + 9999, p)).not.toThrow();
       const rec = mgr.listChildren().find((c) => c.id === id)!;
       expect(rec.runtimePid).toBeNull();
       await mgr.closeChild(id);
@@ -458,8 +659,8 @@ describe("rpc child manager", () => {
     const p2 = await deadPid();
     try {
       const { id } = await mgr.spawnChild({ cwd });
-      mgr.noteRuntimePid(cwd, p1);
-      mgr.noteRuntimePid(cwd, p2); // second registration — must NOT overwrite
+      mgr.noteRuntimePid(id, p1);
+      mgr.noteRuntimePid(id, p2); // second registration — must NOT overwrite
       const rec = mgr.listChildren().find((c) => c.id === id)!;
       expect(rec.runtimePid).toBe(p1);
       await mgr.closeChild(id);

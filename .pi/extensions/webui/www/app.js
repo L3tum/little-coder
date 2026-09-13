@@ -171,13 +171,17 @@ function renderChildren(children) {
         : c.status === "dead"
           ? '<span class="state-idle">dead</span>'
           : `<span class="muted">${esc(c.status)}</span>`;
+    const pendingExt =
+      c.pendingExt > 0
+        ? ` <span class="badge">⏸ ${c.pendingExt} UI pending</span>`
+        : "";
     const session = c.sessionFile
       ? esc(shortCwd(c.sessionFile))
       : '<span class="muted">—</span>';
     return `<tr class="${cls}" data-child="${c.id}">
       <td>${esc(String(c.id))} <span class="muted">pid ${esc(String(c.pid))}</span></td>
       <td>${esc(shortCwd(c.cwd))}</td>
-      <td>${state}</td>
+      <td>${state}${pendingExt}</td>
       <td>${session}</td>
     </tr>`;
   });
@@ -1252,6 +1256,9 @@ function showAuthPrompt(message) {
       return;
     }
     btn.disabled = true;
+    setTimeout(() => {
+      btn.disabled = false;
+    }, 1500);
     try {
       if (!window.crypto || !crypto.subtle) {
         fail(
@@ -1310,56 +1317,100 @@ function markConnected() {
   connBadge.classList.add("ok");
 }
 
-// EventSource cannot set headers, so the token rides the query string.
-const AUTH_TOKEN = getAuthToken();
-const es = new EventSource(
-  AUTH_TOKEN ? `/events?token=${encodeURIComponent(AUTH_TOKEN)}` : "/events",
-);
-es.addEventListener("open", () => {
-  markConnected();
-  void refreshChildren();
-  if (isMemberOpen()) void postTail(openPane.pid);
-});
-es.addEventListener("fleet.update", (e) => {
-  try {
-    lastSnapshot = JSON.parse(e.data);
-    renderFleet(lastSnapshot);
-    if (isMemberOpen()) {
-      const m = (lastSnapshot.members || []).find(
-        (x) => x.pid === openPane.pid,
+// Client-managed EventSource: the server issues one-shot short-lived tickets
+// (a NEW ticket is required for EVERY EventSource connection, including
+// reconnects), so EventSource's built-in auto-retry (which would reuse the
+// same, already-consumed ticket URL) must NOT be relied upon. openSse()
+// mints a fresh ticket via postOp (which already sends the stored
+// X-Web-UI-Token header and routes 401 → showAuthPrompt), creates the
+// EventSource, and stores it in the module-level `sse`. The generation
+// counter (sseGen) ensures a stale EventSource's handlers never act after a
+// newer connection supersedes it.
+let sse = null;
+let sseGen = 0;
+
+function openSse() {
+  const gen = ++sseGen;
+  postOp({ op: "stream_ticket" })
+    .then((res) => {
+      if (gen !== sseGen) return; // superseded by a newer openSse call
+      const ticket = res && res.ticket;
+      if (!res.ok || !ticket) {
+        // 401 → postOp already surfaced the auth prompt; don't spin — the
+        // password submit does location.reload(), which re-opens the SSE.
+        return;
+      }
+      if (sse && sse.readyState !== EventSource.CLOSED) sse.close();
+      const es = new EventSource(
+        "/events?ticket=" + encodeURIComponent(ticket),
       );
-      if (m) openPane.member = m;
-    }
-  } catch {
-    /* ignore malformed frames */
-  }
-  markConnected();
-});
-es.addEventListener("entry", (e) => {
-  let data;
-  try {
-    data = JSON.parse(e.data);
-  } catch {
-    return;
-  }
-  if (isMemberOpen(data && data.pid)) {
-    waitingNote.classList.add("hidden");
-    appendEntry(data.entry, { fromHistory: false });
-  }
-});
-es.onerror = (e) => {
-  if (e && e.data) {
-    try {
-      const d = JSON.parse(e.data);
-      if (d && d.message) composerError.textContent = d.message;
-    } catch {
-      /* malformed server error frame */
-    }
-  } else {
-    connBadge.textContent = "reconnecting…";
-    connBadge.classList.remove("ok");
-  }
-};
+      sse = es;
+      es.addEventListener("open", () => {
+        if (gen !== sseGen) return;
+        markConnected();
+        void refreshChildren();
+        if (isMemberOpen()) void postTail(openPane.pid);
+      });
+      es.addEventListener("fleet.update", (e) => {
+        if (gen !== sseGen) return;
+        try {
+          lastSnapshot = JSON.parse(e.data);
+          renderFleet(lastSnapshot);
+          if (isMemberOpen()) {
+            const m = (lastSnapshot.members || []).find(
+              (x) => x.pid === openPane.pid,
+            );
+            if (m) openPane.member = m;
+          }
+        } catch {
+          /* ignore malformed frames */
+        }
+        markConnected();
+      });
+      es.addEventListener("entry", (e) => {
+        if (gen !== sseGen) return;
+        let data;
+        try {
+          data = JSON.parse(e.data);
+        } catch {
+          return;
+        }
+        if (isMemberOpen(data && data.pid)) {
+          waitingNote.classList.add("hidden");
+          appendEntry(data.entry, { fromHistory: false });
+        }
+      });
+      es.onerror = (e) => {
+        if (gen !== sseGen) return; // superseded — do nothing
+        if (e && e.data) {
+          // Server-sent error frame (not a disconnect)
+          try {
+            const d = JSON.parse(e.data);
+            if (d && d.message) composerError.textContent = d.message;
+          } catch {
+            /* malformed server error frame */
+          }
+          return;
+        }
+        // Disconnect: stop EventSource's built-in retry (which would reuse
+        // the same, already-consumed ticket URL) and re-open with a fresh
+        // ticket. Closing first guarantees no second onerror can fire.
+        connBadge.textContent = "reconnecting…";
+        connBadge.classList.remove("ok");
+        es.close();
+        void openSse();
+      };
+    })
+    .catch(() => {
+      // Server unreachable (fetch rejects on refused sockets — e.g. the
+      // owner just died and no successor has bound the port yet). The badge
+      // already says "reconnecting…"; retry on the next beat so the stream
+      // comes back when the server does (the old built-in auto-retry used
+      // to provide this for free).
+      if (gen === sseGen) setTimeout(openSse, 2500);
+    });
+}
+void openSse();
 
 // initial children fetch
 void refreshChildren();

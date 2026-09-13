@@ -17,6 +17,7 @@ import {
   claimOwnerIfWinner,
   assertOwner,
   releaseOwner,
+  forceReleaseOwner,
   readMembers,
   readSessionName,
   readWebUiPasswordHash,
@@ -33,6 +34,8 @@ import {
   isAllowedDir,
   sessionDirForCwd,
   webUiStatePath,
+  MAX_OWNER_AGE_MS,
+  SESSIONS_LIST_MAX,
   WEBUI_PORT,
   WEBUI_STATE_FILE,
 } from "./webui-state.mjs";
@@ -401,6 +404,45 @@ describe("member upsert / refresh / remove / reap", () => {
     expect(badCwd.ok).toBe(false);
     expect(existsSync(webUiStatePath())).toBe(false);
   });
+
+  it("sanitizeMemberFields: webChildId kept only as a positive integer", async () => {
+    await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/a",
+      mode: "web-rpc",
+      webChildId: 3,
+    });
+    expect(readMembers().find((m) => m.pid === process.pid)?.webChildId).toBe(
+      3,
+    );
+
+    // string → dropped
+    process.env.PI_CODING_AGENT_DIR = mkTmp("agent-wcid-str");
+    await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/a",
+      mode: "web-rpc",
+      webChildId: "3" as never,
+    });
+    expect(
+      readMembers().find((m) => m.pid === process.pid)?.webChildId,
+    ).toBeUndefined();
+
+    // negative → dropped (missing is dropped by construction)
+    process.env.PI_CODING_AGENT_DIR = mkTmp("agent-wcid-neg");
+    await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/a",
+      mode: "web-rpc",
+      webChildId: -2,
+    });
+    expect(
+      readMembers().find((m) => m.pid === process.pid)?.webChildId,
+    ).toBeUndefined();
+  });
 });
 
 describe("claimOwnerIfWinner (atomic single-file election)", () => {
@@ -496,15 +538,26 @@ describe("claimOwnerIfWinner (atomic single-file election)", () => {
 });
 
 describe("assertOwner / releaseOwner", () => {
-  it("keeps the entry when I already own it (no-op)", async () => {
+  it("keeps ownership and renews (bumps renewedAt) when I already own it", async () => {
     writeState({
       owner: { pid: process.pid, startedAt: 5, claimedAt: "t" },
       members: [],
     });
-    const before = readFileSync(webUiStatePath(), "utf-8");
+    const before = Date.now();
     const res = await assertOwner(process.pid, 5);
     expect(res).toEqual({ ok: true });
-    expect(readFileSync(webUiStatePath(), "utf-8")).toBe(before);
+    const owner = readStateRaw().owner as {
+      pid: number;
+      startedAt: number;
+      renewedAt?: number;
+    };
+    // Ownership preserved (startedAt unchanged) and renewedAt bumped within
+    // the last few seconds (the 5 s owner tick keeps the entry fresh).
+    expect(owner.pid).toBe(process.pid);
+    expect(owner.startedAt).toBe(5);
+    expect(typeof owner.renewedAt).toBe("number");
+    expect(owner.renewedAt!).toBeGreaterThanOrEqual(before);
+    expect(owner.renewedAt! - before).toBeLessThan(5_000);
   });
 
   it("claims when no live owner exists", async () => {
@@ -535,6 +588,107 @@ describe("assertOwner / releaseOwner", () => {
     const mine = await releaseOwner(process.pid);
     expect(mine).toEqual({ ok: true, released: true });
     expect(readStateRaw().owner).toBeNull();
+  });
+});
+
+describe("owner staleness (renewedAt) + forceReleaseOwner", () => {
+  it("re-claims a STALE owner (live pid, renewedAt older than MAX_OWNER_AGE_MS)", async () => {
+    // A reused dead-owner pid: the pid is live but the entry was not
+    // renewed within 30 s — the fleet must not be dashboard-less forever.
+    expect(MAX_OWNER_AGE_MS).toBe(30_000);
+    const other = await startSleeper();
+    writeState({
+      owner: {
+        pid: other,
+        startedAt: 1,
+        claimedAt: "t",
+        renewedAt: Date.now() - 31_000,
+      },
+      members: [
+        { pid: process.pid, startedAt: 1, cwd: "/a", mode: "tui", ops: [] },
+      ],
+    });
+    const res = await claimOwnerIfWinner(process.pid, 1);
+    expect(res).toEqual({ ok: true });
+    expect((readStateRaw().owner as { pid: number }).pid).toBe(process.pid);
+  });
+
+  it("keeps a FRESH owner (renewedAt within the window) → owner-live", async () => {
+    const other = await startSleeper();
+    writeState({
+      owner: {
+        pid: other,
+        startedAt: 1,
+        claimedAt: "t",
+        renewedAt: Date.now() - 1_000,
+      },
+      members: [],
+    });
+    const res = await claimOwnerIfWinner(process.pid, 1);
+    expect(res).toEqual({ ok: false, reason: "owner-live" });
+  });
+
+  it("treats a MISSING renewedAt as fresh (back-compat) → owner-live", async () => {
+    const other = await startSleeper();
+    writeState({
+      owner: { pid: other, startedAt: 1, claimedAt: "t" },
+      members: [],
+    });
+    const res = await claimOwnerIfWinner(process.pid, 1);
+    expect(res).toEqual({ ok: false, reason: "owner-live" });
+  });
+
+  it("forceReleaseOwner releases a recorded owner and keeps members", async () => {
+    const other = await startSleeper();
+    writeState({
+      owner: { pid: other, startedAt: 1, claimedAt: "t" },
+      members: [
+        { pid: process.pid, startedAt: 1, cwd: "/a", mode: "tui", ops: [] },
+      ],
+    });
+    const res = await forceReleaseOwner();
+    expect(res).toEqual({ ok: true, released: true });
+    const st = readStateRaw();
+    expect(st.owner).toBeNull();
+    expect((st.members as Array<{ pid: number }>).map((m) => m.pid)).toEqual([
+      process.pid,
+    ]);
+  });
+
+  it("forceReleaseOwner without an owner → released false, no write", async () => {
+    writeState({ owner: null, members: [] });
+    const before = readFileSync(webUiStatePath(), "utf-8");
+    const res = await forceReleaseOwner();
+    expect(res).toEqual({ ok: true, released: false });
+    expect(readFileSync(webUiStatePath(), "utf-8")).toBe(before);
+  });
+});
+
+describe("version-skew write refusal (A3)", () => {
+  it("refuses to write a v:2 file — file left byte-identical, state intact", async () => {
+    writeState({
+      v: 2,
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+      members: [
+        { pid: process.pid, startedAt: 1, cwd: "/a", mode: "tui", ops: [] },
+      ],
+    });
+    const before = readFileSync(webUiStatePath(), "utf-8");
+    const res = await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/x",
+      mode: "tui",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("version 2");
+    expect(res.error).toContain("refusing to write");
+    // Byte-identical: owner + members intact, newer schema untouched.
+    expect(readFileSync(webUiStatePath(), "utf-8")).toBe(before);
+    const st = JSON.parse(readFileSync(webUiStatePath(), "utf-8"));
+    expect(st.v).toBe(2);
+    expect(st.owner.pid).toBe(process.pid);
+    expect(st.members).toHaveLength(1);
   });
 });
 
@@ -786,6 +940,33 @@ describe("sessionDirForCwd / listSessionsForCwd / readSessionName", () => {
         agentDir: process.env.PI_CODING_AGENT_DIR!,
       }),
     ).toEqual([]);
+  });
+
+  it("caps the list at the SESSIONS_LIST_MAX NEWEST session files", () => {
+    expect(SESSIONS_LIST_MAX).toBe(100);
+    const agentDir = process.env.PI_CODING_AGENT_DIR!;
+    const dir = sessionDirForCwd("/proj-capped", agentDir);
+    mkdirSync(dir, { recursive: true });
+    const total = SESSIONS_LIST_MAX + 5;
+    const paths: string[] = [];
+    for (let i = 0; i < total; i++) {
+      const p = join(dir, `s${String(i).padStart(3, "0")}.jsonl`);
+      writeFileSync(
+        p,
+        `${JSON.stringify({ type: "session_info", id: String(i), name: `n${i}` })}\n`,
+      );
+      // Staggered mtimes: index 0 oldest, index total-1 newest.
+      const t = new Date(1_700_000_000_000 + i * 1_000);
+      utimesSync(p, t, t);
+      paths.push(p);
+    }
+    const list = listSessionsForCwd("/proj-capped", { agentDir });
+    expect(list).toHaveLength(SESSIONS_LIST_MAX);
+    // The 100 NEWEST: first = newest, last = the oldest that still fits.
+    expect(list[0].path).toBe(paths[total - 1]);
+    expect(list[SESSIONS_LIST_MAX - 1].path).toBe(
+      paths[total - SESSIONS_LIST_MAX],
+    );
   });
 
   it("readSessionName: recovers the latest name; bounded for big files", () => {

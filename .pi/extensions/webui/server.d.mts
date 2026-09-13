@@ -52,6 +52,12 @@ export interface WebUiServerOpts {
    */
   sseMaxBufferedBytes?: number;
   /**
+   * Lifetime of an SSE stream ticket in ms (default 60_000). Tickets are
+   * short-lived ONE-SHOT credentials for /events (the browser re-mints via
+   * the `stream_ticket` op on every (re)connect); overridable for tests.
+   */
+  streamTicketTtlMs?: number;
+  /**
    * Enqueue an op for a member's 250 ms ops poll (default: queueOp from
    * webui-state.mjs). Injectable for tests.
    */
@@ -77,9 +83,14 @@ export interface WebUiServerOpts {
    * /web-ui-password set/clear applies without a server restart. When it
    * returns null, /events + /api/* are open exactly as without the option
    * (the callback is only consulted when provided, and no settings read
-   * happens on the no-password path). With a non-null hash, requests must
-   * carry the hash as `X-Web-UI-Token` header or `?token=` query param
-   * (EventSource cannot set headers); otherwise 401 `password required`.
+   * happens on the no-password path). With a non-null hash: /api/* requests
+   * must carry the hash as the `X-Web-UI-Token` header (browser fetch — no
+   * query-param form, the durable digest never sits in a URL), and /events
+   * requires a `?ticket=` one-shot stream ticket minted via the
+   * `stream_ticket` op (EventSource cannot set headers); otherwise 401
+   * `password required`. A callback that THROWS is treated as "hash
+   * unknown" (settings unreadable) and FAILS CLOSED (401) — distinct from
+   * the legitimate no-password null.
    */
   getPasswordHash?: () => string | null;
 }

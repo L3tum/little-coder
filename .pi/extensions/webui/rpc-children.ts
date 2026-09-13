@@ -52,14 +52,20 @@ export interface RpcChildRecord {
   pid: number;
   /**
    * The pi-runtime GRANDCHILD pid (the process the launcher drives), joined
-   * from the fleet via noteRuntimePid. Null until the child's own extension
-   * self-registers it. Only meaningful while the launcher is alive.
+   * from the fleet via noteRuntimePid (exact child-id match, B6). Null
+   * until the child's own extension self-registers it. Only meaningful
+   * while the launcher is alive.
    */
   runtimePid: number | null;
   cwd: string;
   sessionFile: string | null;
   status: ChildStatus;
   createdAt: number;
+  /**
+   * Count of unanswered extension_ui_requests (B8) — the browser shows a
+   * badge for children whose UI dialog has no pending answer.
+   */
+  pendingExt: number;
 }
 
 /** `get_state` response data (subset used here). */
@@ -87,6 +93,27 @@ export interface PendingExtRequest {
   [key: string]: unknown;
 }
 
+/**
+ * A pending extension_ui_request plus its B8 auto-cancel timer. A child
+ * whose dashboard pane is closed has no one to answer, so each request
+ * carries an UNREF'd timeout that auto-cancels it (the child's agent
+ * continues) instead of sitting in the map forever.
+ */
+export interface ExtRequestEntry {
+  req: PendingExtRequest;
+  /** Auto-cancel timer; null when no timeout is armed (unit fakes). */
+  timer: NodeJS.Timeout | null;
+}
+
+/**
+ * Default auto-cancel timeout for an unanswered extension_ui_request (ms).
+ * A child whose dashboard pane is closed has no one to answer its UI
+ * request; after 5 minutes it is auto-cancelled (a `cancelled: true`
+ * response line — exactly the shape pi's RPC dialogs treat as a user
+ * cancel) so the child's agent continues (B8).
+ */
+const EXT_REQUEST_TIMEOUT_MS = 300_000;
+
 export interface RpcChildManagerOpts {
   listAllowedDirs?: () => string[];
   listSessionsForCwd?: (cwd: string) => SessionFileMeta[];
@@ -95,6 +122,11 @@ export interface RpcChildManagerOpts {
   env?: Record<string, string | undefined>;
   /** Per-command response timeout (ms). Default 60_000. */
   commandTimeoutMs?: number;
+  /**
+   * B8: auto-cancel timeout for an unanswered extension_ui_request (ms).
+   * Default EXT_REQUEST_TIMEOUT_MS (5 min). Inject smaller values in tests.
+   */
+  extRequestTimeoutMs?: number;
   onChildExit?: (rec: RpcChildRecord) => void;
 }
 
@@ -117,10 +149,14 @@ interface Child {
       timer: NodeJS.Timeout;
     }
   >;
-  extRequests: Map<string, PendingExtRequest>;
+  extRequests: Map<string, ExtRequestEntry>;
   outBuf: string;
   closed: boolean;
   exitNotified: boolean;
+  /** B8: ms until an unanswered extension_ui_request auto-cancels. */
+  extRequestTimeoutMs: number;
+  /** B8: writes the auto-cancel line (closed/dead-aware, manager-provided). */
+  onExtRequestCancel: (reqId: string) => void;
 }
 
 export interface RpcChildManager {
@@ -161,7 +197,13 @@ export interface RpcChildManager {
     response: Record<string, unknown>,
   ): boolean;
   closeChild(id: number): boolean;
-  noteRuntimePid(cwd: string, runtimePid: number): void;
+  /**
+   * B6: register the pi-runtime GRANDCHILD pid for the manager child with
+   * the UNIQUE id `childId` (first registration wins; exact child-id
+   * match — no realpath, no cwd). `childId === null` is a documented
+   * no-op: mixed-version children without a webChildId are not joinable.
+   */
+  noteRuntimePid(childId: number | null, runtimePid: number): void;
   listChildren(): RpcChildRecord[];
   listAllowedDirs(): string[];
   listSessions(cwd: string): SessionFileMeta[];
@@ -192,8 +234,12 @@ export interface ChildStdoutState {
       timer: NodeJS.Timeout;
     }
   >;
-  extRequests: Map<string, PendingExtRequest>;
+  extRequests: Map<string, ExtRequestEntry>;
   proc: { kill: (signal?: NodeJS.Signals | number) => boolean };
+  /** B8: ms until an unanswered ext request auto-cancels (omit → no timer). */
+  extRequestTimeoutMs?: number;
+  /** B8: writes the auto-cancel line to the child's stdin (manager-provided). */
+  onExtRequestCancel?: (reqId: string) => void;
 }
 
 /** Parse one newline-delimited line of the child's JSONL protocol stream. */
@@ -224,12 +270,53 @@ function handleStdoutLine(c: ChildStdoutState, line: string) {
   }
   if (msg.type === "extension_ui_request") {
     if (typeof msg.id === "string") {
-      c.extRequests.set(msg.id, msg as PendingExtRequest);
+      const reqId = msg.id; // bind so the string narrowing survives calls
+      // Re-arm on re-emit: clear the previous request's timer first so a
+      // superseded entry can never auto-cancel twice.
+      const prev = c.extRequests.get(reqId);
+      if (prev) {
+        if (prev.timer) clearTimeout(prev.timer);
+        c.extRequests.delete(reqId);
+      }
+      // B8: an unanswered request (pane closed, tab gone) must not block
+      // the child forever — UNREF'd auto-cancel timer per request.
+      let timer: NodeJS.Timeout | null = null;
+      if (c.extRequestTimeoutMs && c.extRequestTimeoutMs > 0) {
+        const ms = c.extRequestTimeoutMs;
+        timer = setTimeout(() => expireExtRequest(c, reqId), ms);
+        timer.unref?.(); // must not hold the owner process open
+      }
+      c.extRequests.set(reqId, { req: msg as PendingExtRequest, timer });
     }
     return;
   }
   // Other events (agent_start, message, …) are not relayed here — the
   // session tailer renders the child's transcript from its sessionFile.
+}
+
+/**
+ * B8 auto-cancel fire path: write the cancel line ONLY when the request is
+ * still pending (a fired-after-answer timer must not double-respond); the
+ * writer itself (onExtRequestCancel) is closed/dead-aware and skips the
+ * write when the child is already gone.
+ */
+function expireExtRequest(c: ChildStdoutState, reqId: string): void {
+  const entry = c.extRequests.get(reqId);
+  if (!entry) return; // answered (or cleared) in the meantime — do nothing
+  c.extRequests.delete(reqId);
+  try {
+    c.onExtRequestCancel?.(reqId);
+  } catch {
+    // broken pipe — the exit handler owns the lifecycle
+  }
+}
+
+/** B8: drop every pending ext request, clearing its auto-cancel timer. */
+function clearExtRequests(c: ChildStdoutState): void {
+  for (const e of c.extRequests.values()) {
+    if (e.timer) clearTimeout(e.timer);
+  }
+  c.extRequests.clear();
 }
 
 /** Reject every pending command (child dying / misbehaving). */
@@ -239,6 +326,9 @@ function rejectAllPending(c: ChildStdoutState, err: Error) {
     p.reject(err);
   }
   c.pending.clear();
+  // The child is going away — clear the ext requests (and their timers)
+  // so a stale request never resurfaces or fires after the exit.
+  clearExtRequests(c);
 }
 
 /**
@@ -283,6 +373,8 @@ export function createRpcChildManager(
   const execPath = opts.execPath ?? process.execPath;
   const launcherPath = opts.launcherPath ?? DEFAULT_LAUNCHER;
   const commandTimeoutMs = opts.commandTimeoutMs ?? 60_000;
+  const extRequestTimeoutMs =
+    opts.extRequestTimeoutMs ?? EXT_REQUEST_TIMEOUT_MS;
 
   const children = new Map<number, Child>();
   let nextId = 1;
@@ -367,7 +459,30 @@ export function createRpcChildManager(
       sessionFile: c.sessionFile,
       status: c.status,
       createdAt: c.createdAt,
+      /** B8: unanswered extension_ui_requests (browser badge). */
+      pendingExt: c.extRequests.size,
     };
+  }
+
+  /**
+   * B8: write the auto-cancel line for a still-pending request — exactly
+   * the shape pi's RPC dialogs treat as a user cancel ("cancelled" in r
+   * && r.cancelled, verified in pi's rpc-mode.js). No write when the child
+   * is already closing/dead (the entry was deleted either way).
+   */
+  function writeExtCancel(c: Child, reqId: string): void {
+    if (c.closed || c.status === "dead") return;
+    try {
+      c.proc.stdin?.write(
+        JSON.stringify({
+          type: "extension_ui_response",
+          id: reqId,
+          cancelled: true,
+        }) + "\n",
+      );
+    } catch {
+      // pipe broken — the exit handler owns the lifecycle
+    }
   }
 
   function wireChild(c: Child) {
@@ -484,6 +599,10 @@ export function createRpcChildManager(
     cwd: string,
     extraArgs: string[],
   ): Promise<{ id: number; pid: number; sessionFile: string | null }> {
+    // The child id is minted BEFORE spawn: it is passed to the child via
+    // LITTLE_CODER_WEB_CHILD_ID so the fleet join (noteRuntimePid) can use
+    // it (B6).
+    const id = nextId++;
     const proc = spawn(
       execPath,
       [launcherPath, "--mode", "rpc", ...extraArgs],
@@ -496,12 +615,17 @@ export function createRpcChildManager(
           // fleet member only when these are set (see webui/index.ts).
           LITTLE_CODER_WEB_CHILD: "1",
           LITTLE_CODER_OWNER_PID: String(process.pid),
+          // B6: unique child id for the grandchild-pid join — the child's
+          // webui extension registers it as the member's webChildId.
+          // Replaces the cwd-based join so two children in the SAME allowed
+          // dir can't cross-attribute.
+          LITTLE_CODER_WEB_CHILD_ID: String(id),
           ...(opts.env ?? {}),
         },
       },
     );
     const c: Child = {
-      id: nextId++,
+      id,
       proc,
       pid: proc.pid ?? -1,
       runtimePid: null,
@@ -515,6 +639,8 @@ export function createRpcChildManager(
       outBuf: "",
       closed: false,
       exitNotified: false,
+      extRequestTimeoutMs,
+      onExtRequestCancel: (reqId) => writeExtCancel(c, reqId),
     };
     children.set(c.id, c);
     wireChild(c);
@@ -627,6 +753,9 @@ export function createRpcChildManager(
     if (!c || c.status === "dead" || c.closed) return false;
     c.closed = true;
     c.status = "closing";
+    // B8: no auto-cancel write may follow the close — clear the timers
+    // now (rejectAllPending clears again on exit, harmlessly).
+    clearExtRequests(c);
     try {
       c.proc.stdin?.end(); // EOF → pi RPC graceful shutdown
     } catch {
@@ -660,21 +789,26 @@ export function createRpcChildManager(
   }
 
   /**
-   * Register the pi-runtime GRANDCHILD pid for the launcher child whose
-   * working directory is `cwd`. The manager only knows the launcher pid (the
+   * Register the pi-runtime GRANDCHILD pid for the manager child with the
+   * UNIQUE id `childId` (B6). The manager only knows the launcher pid (the
    * process it spawned); the grandchild pid is known fleet-side, where the
-   * child's own webui extension self-registers a web-rpc member under it.
-   * The owner tick (webui/index.ts) calls this each pass to join the two, so
-   * the exit handler can reach the grandchild if the launcher crashes (H6).
+   * child's own webui extension self-registers a web-rpc member carrying
+   * that webChildId (LITTLE_CODER_WEB_CHILD_ID). The owner tick
+   * (webui/index.ts) calls this each pass to join the two, so the exit
+   * handler can reach the grandchild if the launcher crashes (H6).
    *
-   * First registration wins: an already-set runtimePid is never overwritten.
-   * No-op when no LIVE child matches `cwd` (e.g. it already exited). cwd
-   * strings come from the same manager on both paths (startChild's cwd and
-   * the member's cwd), so strict equality is the correct match — no realpath.
+   * Exact child-id match — no realpath, no cwd: two children in the same
+   * allowed dir (legal) can no longer cross-attribute, and the H6 sweep
+   * can no longer SIGKILL the wrong live session. First registration
+   * wins: an already-set runtimePid is never overwritten. `childId ===
+   * null` is a documented no-op: a mixed-version child that reported no
+   * webChildId is not joinable, so the H6 sweep simply can't reach that
+   * grandchild (accepted).
    */
-  function noteRuntimePid(cwd: string, runtimePid: number): void {
+  function noteRuntimePid(childId: number | null, runtimePid: number): void {
+    if (childId === null) return;
     for (const c of children.values()) {
-      if (c.status !== "dead" && c.cwd === cwd) {
+      if (c.status !== "dead" && c.id === childId) {
         if (c.runtimePid === null) c.runtimePid = runtimePid;
         return;
       }
@@ -753,20 +887,32 @@ export function createRpcChildManager(
 
     pendingExtRequests: (id) => {
       const c = children.get(id);
-      return c ? [...c.extRequests.values()] : [];
+      return c ? [...c.extRequests.values()].map((e) => e.req) : [];
     },
 
     respondExtension(id, reqId, response) {
       const c = children.get(id);
       if (!c || c.closed || c.status === "dead") return false;
+      // B7: protocol fields are AUTHORITATIVE — the client-supplied response
+      // is spread FIRST so it can never override `type` or `id` (the child's
+      // pi runtime matches responses on `type` + `id`; a last spread would
+      // let a malicious/buggy browser client steal another pending request's
+      // slot or inject an arbitrary protocol line, e.g. a `prompt` command,
+      // into the child's stdin). Payload fields pass through untouched.
       const line = JSON.stringify({
+        ...response,
         type: "extension_ui_response",
         id: reqId,
-        ...response,
       });
       try {
         c.proc.stdin?.write(line + "\n");
-        c.extRequests.delete(reqId);
+        // B8: a normal answer cancels the auto-cancel timer — a fired-
+        // after-answer timer must not double-respond.
+        const entry = c.extRequests.get(reqId);
+        if (entry) {
+          if (entry.timer) clearTimeout(entry.timer);
+          c.extRequests.delete(reqId);
+        }
         return true;
       } catch {
         return false;

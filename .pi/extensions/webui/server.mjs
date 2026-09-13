@@ -34,11 +34,13 @@
 // snapshot tests without touching port 15151).
 
 import { createServer } from "node:http";
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  expandHome,
+  isAllowedDir,
   queueOp,
   readWebUiState,
   WEBUI_PORT,
@@ -61,6 +63,12 @@ export const DEFAULT_FLEET_POLL_MS = 1000;
 const HEARTBEAT_MS = 15_000;
 /** Hard cap on POST /api/ops bodies (bytes). */
 const MAX_OP_BODY_BYTES = 256 * 1024;
+/**
+ * SSE stream-ticket lifetime (ms) — deliberately short-lived: the browser
+ * re-mints a ticket on every (re)connect, so a leaked/replayed ticket dies
+ * within a minute. Overridable per server via `streamTicketTtlMs` (tests).
+ */
+const STREAM_TICKET_TTL_MS = 60_000;
 
 /**
  * Client-facing error sanitizer: absolute path-like tokens (unix `/a/b`
@@ -83,7 +91,7 @@ function sanitizeErrorMessage(msg) {
  * { ok } (throws when the request id is unknown), child_close → { closed },
  * everything else → { data }.
  *
- * @type {Record<string, (body: any, mgr: any) => Promise<Record<string, unknown>>>}
+ * @type {Record<string, (body: any, mgr: any, snap: any) => Promise<Record<string, unknown>>>}
  */
 const CHILD_OPS = {
   child_spawn: async (b, m) =>
@@ -286,7 +294,7 @@ export function createSseRegistry({ maxBufferedBytes = 1_048_576 } = {}) {
  * REJECTS with the listen error (EADDRINUSE included) — the caller (index.ts)
  * must treat a failed bind as "not claiming ownership".
  *
- * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => string | null}} [opts]
+ * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => string | null, streamTicketTtlMs?: number}} [opts]
  * @returns {Promise<{port: number, close: () => void}>}
  */
 export function startWebUiServer(opts = {}) {
@@ -324,18 +332,27 @@ export function startWebUiServer(opts = {}) {
   // server restart. When no hash is set the callback is never consulted.
   const getPasswordHash =
     typeof opts.getPasswordHash === "function" ? opts.getPasswordHash : null;
+  // SSE stream tickets (B3): ticket → expiresAt. Server-INSTANCE scope (NOT
+  // module scope) so two servers in tests never share tickets. Short-lived
+  // ONE-SHOT credentials exchanged for a single /events connection — the
+  // durable password digest never sits in a URL (history/logs/referrers).
+  const streamTickets = new Map();
+  const streamTicketTtlMs =
+    typeof opts.streamTicketTtlMs === "number" && opts.streamTicketTtlMs > 0
+      ? opts.streamTicketTtlMs
+      : STREAM_TICKET_TTL_MS;
 
-  /** Is this process the recorded live owner? (never throws) */
-  function isOwnerNow() {
-    try {
-      const snap = buildFleetSnapshot();
-      return snap.owner !== null && snap.owner.pid === ownerPid;
-    } catch {
-      return false;
-    }
+  /**
+   * Is `ownerPid` the recorded live owner within `snap`? The per-request
+   * snapshot is built ONCE at the top of the ops request path (B4) and
+   * shared — ownership is decided from that same read.
+   * @param {ReturnType<typeof buildFleetSnapshot>} snap
+   */
+  function isOwnerNow(snap) {
+    return snap.owner !== null && snap.owner.pid === ownerPid;
   }
-  function requireOwner() {
-    if (!isOwnerNow()) throw new Error("owner only");
+  function requireOwner(snap) {
+    if (!isOwnerNow(snap)) throw new Error("owner only");
   }
   function requireControls() {
     if (!ownerControls) throw new Error("owner controls unavailable");
@@ -410,30 +427,37 @@ export function startWebUiServer(opts = {}) {
   }
 
   /**
-   * Local-process auth gate (see file header): when a web-UI password is
-   * set, /events + /api/* require the sha256 hex of the raw password as a
-   * token — `X-Web-UI-Token` header (browser fetch) or `?token=` query
-   * param (EventSource cannot set headers). The hash is read LAZILY here:
-   * the callback runs only when it is provided and its result is
-   * non-null, i.e. a small settings-file read per request ONLY while a
-   * password is set (deliberately not cached — /web-ui-password clear must
-   * take effect on the very next request without a restart); with no
-   * password the gate adds no read and no check, exactly as before.
+   * The current password hash, read LAZILY (the callback runs per request —
+   * /web-ui-password set/clear applies without a restart). Returns `null`
+   * when legitimately unset (open) and `undefined` when the read THREW
+   * (unknown — settings unreadable), which the gates treat as FAIL CLOSED.
+   * @returns {string | null | undefined}
+   */
+  function readPasswordHash() {
+    if (!getPasswordHash) return null;
+    try {
+      return getPasswordHash();
+    } catch {
+      // B2: a throw means "hash unknown" — distinct from the legitimate
+      // no-password null. Deny is the safe direction for a control plane.
+      return undefined;
+    }
+  }
+
+  /**
+   * Local-process auth gate for the /api/* surface: when a web-UI password
+   * is set, requests must carry its sha256 hex digest as the
+   * `X-Web-UI-Token` header (browser fetch). No query-param form — the
+   * durable digest must never sit in a URL (B3; /events uses one-shot
+   * stream tickets instead). A settings-read throw FAILS CLOSED (B2); a
+   * legitimate null (no password) keeps the API open, exactly as before.
    * @returns {boolean} true when the request may proceed
    */
-  function passwordAuthOk(req, url) {
-    if (!getPasswordHash) return true;
-    // The settings read happens only when a hash IS set — keep the
-    // no-password path read-free.
-    let hash = null;
-    try {
-      hash = getPasswordHash();
-    } catch {
-      hash = null;
-    }
-    if (!hash) return true;
-    const token =
-      req.headers["x-web-ui-token"] ?? url.searchParams.get("token");
+  function passwordAuthOk(req) {
+    const hash = readPasswordHash();
+    if (hash === null) return true; // no password set → open
+    if (hash === undefined) return false; // unknown → fail closed
+    const token = req.headers["x-web-ui-token"];
     if (typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token))
       return false;
     try {
@@ -444,6 +468,32 @@ export function startWebUiServer(opts = {}) {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * /events credential gate (B3): with a password set, the ONLY credential
+   * is a `?ticket=` one-shot stream ticket minted via the `stream_ticket`
+   * op (EventSource cannot set headers, and the durable digest must not sit
+   * in a URL — history, logs, referrers). A valid ticket is deleted on
+   * validation (one-shot: the browser re-mints on every (re)connect).
+   * With NO password set, /events stays open exactly as before (there is
+   * no credential to protect). Expired entries are swept lazily on use.
+   * @returns {boolean} true when the request may proceed
+   */
+  function eventsAuthOk(url) {
+    const hash = readPasswordHash();
+    if (hash === null) return true; // no password → open, as before
+    if (hash === undefined) return false; // unknown → fail closed
+    const now = Date.now();
+    for (const [t, exp] of streamTickets) {
+      if (exp <= now) streamTickets.delete(t); // lazy expiry sweep
+    }
+    const ticket = url.searchParams.get("ticket");
+    if (typeof ticket !== "string") return false;
+    const exp = streamTickets.get(ticket);
+    if (typeof exp !== "number" || exp <= now) return false;
+    streamTickets.delete(ticket); // one-shot: consumed on validation
+    return true;
   }
 
   function broadcast(event, data) {
@@ -475,6 +525,12 @@ export function startWebUiServer(opts = {}) {
       "Content-Type": CONTENT_TYPES[extOf(safe)],
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
+      // B1 anti-framing: a hostile local page must not be able to iframe
+      // the loopback dashboard (fake password input over #authOverlay,
+      // click-through onto real controls — the same-origin CSRF check
+      // passes for the framed page).
+      "Content-Security-Policy": "frame-ancestors 'none'",
+      "X-Frame-Options": "DENY",
     });
     res.end(body);
   }
@@ -495,6 +551,10 @@ export function startWebUiServer(opts = {}) {
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
+      // B1 anti-framing (see serveStatic): the SSE stream is part of the
+      // same dashboard surface a framing page could ride on.
+      "Content-Security-Policy": "frame-ancestors 'none'",
+      "X-Frame-Options": "DENY",
     });
     const conn = registry.add(res);
     registry.send(conn, ": ok\n\n");
@@ -580,12 +640,18 @@ export function startWebUiServer(opts = {}) {
       sendJson(res, 400, { ok: false, error: "op must be a string" });
       return;
     }
+    // B4: ONE snapshot per ops request, shared by every handler below
+    // (each used to call buildFleetSnapshot() — 2 sync state reads + 2
+    // parses + N kill(0) + a concurrency-file read per call). The ≤1 Hz
+    // fleet-poll broadcast and the initial SSE fleet.update frame stay
+    // FRESH (they are not per-request).
+    const snap = buildFleetSnapshot();
     const childOp = CHILD_OPS[body.op];
     if (childOp) {
       return safeOp(res, async () => {
-        requireOwner();
+        requireOwner(snap);
         requireMgr();
-        return await childOp(body, rpcMgr);
+        return await childOp(body, rpcMgr, snap);
       });
     }
     switch (body.op) {
@@ -606,7 +672,6 @@ export function startWebUiServer(opts = {}) {
         }
         // tail: the member must be live; reply with bounded history
         // (last 200 entries) when its session file already exists.
-        const snap = buildFleetSnapshot();
         const member = snap.members.find((m) => m.pid === pid);
         if (!member) {
           sendJson(res, 400, {
@@ -666,7 +731,6 @@ export function startWebUiServer(opts = {}) {
           });
           return;
         }
-        const snap = buildFleetSnapshot();
         const member = snap.members.find((m) => m.pid === pid);
         if (!member) {
           sendJson(res, 400, {
@@ -716,7 +780,6 @@ export function startWebUiServer(opts = {}) {
           });
           return;
         }
-        const snap = buildFleetSnapshot();
         const member = snap.members.find((m) => m.pid === pid);
         if (!member) {
           sendJson(res, 400, {
@@ -744,10 +807,23 @@ export function startWebUiServer(opts = {}) {
         sendJson(res, 200, { ok: true });
         return;
       }
+      // ── B3: SSE stream ticket — mint a short-lived ONE-SHOT ticket the
+      //    browser exchanges for a single /events connection (EventSource
+      //    cannot set headers; the durable digest must not sit in a URL).
+      //    No owner/mgr gate: any authenticated API client may mint — the
+      //    server only runs in the owner process anyway. The browser
+      //    re-mints on every (re)connect, so the ticket is consumed. ──
+      case "stream_ticket": {
+        const ticket = randomBytes(32).toString("hex");
+        streamTickets.set(ticket, Date.now() + streamTicketTtlMs);
+        sendJson(res, 200, { ok: true, ticket, ttlMs: streamTicketTtlMs });
+        return;
+      }
+
       // ── P3: owner controls (model / thinking / tools / rename / compact / stop) ──
       case "owner_control":
         return safeOp(res, async () => {
-          requireOwner();
+          requireOwner(snap);
           requireControls();
           const name = body.name;
           switch (name) {
@@ -771,25 +847,25 @@ export function startWebUiServer(opts = {}) {
         });
       case "owner_models":
         return safeOp(res, async () => {
-          requireOwner();
+          requireOwner(snap);
           requireControls();
           return await ownerControls.listModels();
         });
       case "owner_thinking":
         return safeOp(res, async () => {
-          requireOwner();
+          requireOwner(snap);
           requireControls();
           return ownerControls.getThinking();
         });
       case "owner_tools":
         return safeOp(res, async () => {
-          requireOwner();
+          requireOwner(snap);
           requireControls();
           return ownerControls.getTools();
         });
       case "owner_usage":
         return safeOp(res, async () => {
-          requireOwner();
+          requireOwner(snap);
           requireControls();
           return {
             usage: ownerControls.usage(),
@@ -798,7 +874,7 @@ export function startWebUiServer(opts = {}) {
         });
       case "owner_commands":
         return safeOp(res, async () => {
-          requireOwner();
+          requireOwner(snap);
           requireControls();
           return { commands: ownerControls.commands() };
         });
@@ -806,13 +882,13 @@ export function startWebUiServer(opts = {}) {
       // ── P3: spawn whitelist + session resume picker ──
       case "dirs":
         return safeOp(res, async () => {
-          requireOwner();
+          requireOwner(snap);
           requireMgr();
           return { dirs: rpcMgr.listAllowedDirs() };
         });
       case "add_dir":
         return safeOp(res, async () => {
-          requireOwner();
+          requireOwner(snap);
           requireMgr();
           if (!addAllowedDir) throw new Error("dir management unavailable");
           const r = await addAllowedDir(body.dir);
@@ -821,7 +897,7 @@ export function startWebUiServer(opts = {}) {
         });
       case "remove_dir":
         return safeOp(res, async () => {
-          requireOwner();
+          requireOwner(snap);
           requireMgr();
           if (!removeAllowedDir) throw new Error("dir management unavailable");
           const r = await removeAllowedDir(body.dir);
@@ -830,15 +906,24 @@ export function startWebUiServer(opts = {}) {
         });
       case "sessions":
         return safeOp(res, async () => {
-          requireOwner();
+          requireOwner(snap);
           requireMgr();
-          return { sessions: rpcMgr.listSessions(body.cwd) };
+          // B5 (L1): refuse a session-file listing for a cwd outside the
+          // spawn allowlist — the browser must not be a session indexer
+          // for arbitrary local directories. listSessions receives the
+          // already-expanded cwd (its internal expandHome is a no-op on
+          // an absolute path).
+          const cwd = expandHome(body.cwd);
+          if (!isAllowedDir(cwd, rpcMgr.listAllowedDirs())) {
+            throw new Error("directory is not on the web-UI spawn allowlist");
+          }
+          return { sessions: rpcMgr.listSessions(cwd) };
         });
 
       // ── P3: web-UI child lifecycle ──
       case "children":
         return safeOp(res, async () => {
-          requireOwner();
+          requireOwner(snap);
           requireMgr();
           return {
             children: rpcMgr.listChildren(),
@@ -877,15 +962,17 @@ export function startWebUiServer(opts = {}) {
         });
         return;
       }
-      // Password gate for the SAME API path set (see passwordAuthOk):
-      // the same-origin guard stops cross-origin browser pages (CSRF) but
-      // is NOT a local-process boundary — this is that boundary. A 401 on
-      // /events also stops the browser's EventSource retry loop by design
-      // (the app re-establishes the stream after a successful password
-      // entry via location.reload()).
+      // Password gate for the SAME API path set. The same-origin guard
+      // stops cross-origin browser pages (CSRF) but is NOT a local-process
+      // boundary — this is that boundary. Two explicit per-path helpers
+      // (B3): /api/* uses the `X-Web-UI-Token` header only, /events uses
+      // one-shot stream tickets (`?ticket=`, minted via the `stream_ticket`
+      // op) so the durable digest never sits in a URL. A 401 on /events
+      // also stops the browser's EventSource retry loop by design (the
+      // app re-mints a fresh ticket after a successful password entry).
       if (
         (url.pathname === "/events" || url.pathname.startsWith("/api/")) &&
-        !passwordAuthOk(req, url)
+        !(url.pathname === "/events" ? eventsAuthOk(url) : passwordAuthOk(req))
       ) {
         sendJson(res, 401, { ok: false, error: "password required" });
         return;

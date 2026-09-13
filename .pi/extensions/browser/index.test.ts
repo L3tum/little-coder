@@ -53,7 +53,8 @@ describe("pushHistory", () => {
 
   it("does not truncate below the limit", () => {
     const history: string[] = [];
-    for (let i = 1; i <= 3; i++) pushHistory(history, `https://example.com/p${i}`);
+    for (let i = 1; i <= 3; i++)
+      pushHistory(history, `https://example.com/p${i}`);
     expect(history).toEqual([
       "https://example.com/p1",
       "https://example.com/p2",

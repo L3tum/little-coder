@@ -160,6 +160,7 @@ Enable it from the TUI:
 /web-ui on                  # start the dashboard (claims ownership if no live owner)
 /web-ui status              # is it on? who owns it?
 /web-ui off                 # stop serving
+/web-ui force-release       # break a wedged owner election (reused dead-owner pid); self-healing
 /web-ui-password <password> # protect the API with a shared-machine password
 /web-ui-password clear      # remove the password
 ```
@@ -188,18 +189,20 @@ You can also set `little_coder.web_ui: true` in the global `~/.pi/agent/settings
 ### Security / trust model
 
 - **Loopback ≠ private.** The server binds `127.0.0.1` only, but it is a **local control plane**: without a password, _any_ user or process on the machine can read session transcripts, prompt/steer/abort agents, and spawn children through the API. On a shared machine, set a password — `/web-ui on` prints this warning whenever no password is configured.
-- **`/web-ui-password <password>`** protects the whole API surface (`/api/*` + `/events`). The password is stored **only as its sha256 hash** in the global settings (`little_coder.web_ui_password_hash`); the browser sends the sha256 of the typed password (kept in `sessionStorage`, never transmitted in plaintext) and the server compares digests in constant time. Set/clear takes effect on the very next request — no server restart. Requests without the token get `401 password required`.
+- **Owner election is liveness-gated.** The owner renews its entry in the shared state file every 5 s; an owner that has not renewed within 30 s is treated as dead and its slot becomes re-claimable — so a dead owner whose pid was _reused_ by an unrelated process (which previously wedged the election forever) no longer looks like a live owner. `/web-ui force-release` clears the owner entry to break a wedged election if it ever happens; the current owner re-asserts on its next tick, so it is self-healing.
+- **`/web-ui-password <password>`** protects the whole API surface (`/api/*` + `/events`). The password is stored **only as its sha256 hash** in the global settings (`little_coder.web_ui_password_hash`); the browser sends the sha256 of the typed password (kept in `sessionStorage`, never transmitted in plaintext) and the server compares digests in constant time. The SSE event stream (`/events`) is opened with a short-lived **one-shot stream ticket** minted by an authenticated `stream_ticket` API op — the durable password digest never appears in a URL (tickets expire in 60 s and are single-use, re-minted on every reconnect). Set/clear takes effect on the very next request — no server restart. Requests without the token get `401 password required`.
 - **Static assets stay unauthenticated** — they contain no secrets.
 - **The same-origin guard is not a local-process boundary.** It stops cross-origin _browser_ pages from driving the fleet (CSRF), but it is trivially bypassed by any local process (curl, other users). The password is that boundary.
 
 ### v1 limitations (web UI)
 
-- **Loopback only** — no remote access. Local-process auth is the optional shared-machine password (`/web-ui-password`, see the Security / trust model above); without it the surface relies on the 127.0.0.1 bind + the same-origin CSRF guard below.
+- **Loopback only** — no remote access. Local-process auth is the optional shared-machine password (`/web-ui-password`, see the Security / trust model above); without it the surface relies on the 127.0.0.1 bind + the same-origin CSRF guard below. The auth prompt applies a short client-side submit backoff after failures, but the server has **no lockout** (an accepted v1 limitation on loopback).
 - **Owner controls act on the owner's current session**; the owner's own `/new` is terminal-only. To start fresh work from the browser, spawn a web-UI child.
 - **Attached TUI members** can be sent text + stop + compact, but not driven at the command level (that's what the terminal is for).
 - The **spawn whitelist** is empty by default — add a directory before spawning.
 - **CSRF guard** — the dashboard enforces same-origin checks: requests carrying an `Origin`/`Referer` that is not `http://127.0.0.1:15151` / `http://localhost:15151` are rejected (browser must be opened at the dashboard URL; curl/scripts without Origin still work). This is why drive-by requests from other web pages can't drive the fleet. It is explicitly **not** a local-process boundary — the password feature is.
 - **Pid-based membership** — fleet membership and ops are keyed by pid (same accepted pid-reuse window as the concurrency slot file). A recycled pid within the ~5-10 s reap window is misread as live; there is no per-process token in v1.
+- **Newer state files are read-only** — a state file written by a newer little-coder (schema `v > 1`) is left untouched by this version: it reads as an empty fleet but is never downgraded or wiped.
 - **Orphaned web-UI children** — a child self-terminates when its owner process dies (parent-pid check on its 5 s tick), but a child spawned in the last moments of the owner's life can outlive the owner by up to one tick.
 
 ---

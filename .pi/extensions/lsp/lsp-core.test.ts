@@ -11,10 +11,7 @@ const B = "/tmp/fake/b.ts";
 function fakeClient(paths: string[]) {
   return {
     openFiles: new Map(
-      paths.map((p) => [
-        p,
-        { version: 1, lastAccess: Date.now() } as const,
-      ]),
+      paths.map((p) => [p, { version: 1, lastAccess: Date.now() } as const]),
     ),
     diagnostics: new Map(
       paths.map((p) => [

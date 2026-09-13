@@ -48,6 +48,7 @@
     "test:py": "python3 -m pytest benchmarks/test_rpc_client.py -q",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
+    "format:check": "prettier --check .",
     "webui:e2e": "node scripts/webui-child-e2e.mjs",
     "webui:failover": "node scripts/webui-failover.mjs",
     "webui:browser": "node scripts/webui-browser-smoke.mjs"

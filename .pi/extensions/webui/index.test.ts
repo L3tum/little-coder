@@ -157,10 +157,11 @@ async function fireSessionStart(
 
 async function fireSessionShutdown(
   handlers: Record<string, Array<(...a: unknown[]) => unknown>>,
+  reason: "quit" | "reload" | "new" | "resume" | "fork" = "quit",
 ): Promise<void> {
   const h = handlers["session_shutdown"]?.[0];
   if (!h) throw new Error("session_shutdown not registered");
-  await h({ type: "session_shutdown" });
+  await h({ type: "session_shutdown", reason });
 }
 
 beforeEach(() => {
@@ -556,13 +557,13 @@ describe("webui extension factory", () => {
     await fireSessionShutdown(handlers);
   });
 
-  it("owner tick joins web-rpc fleet members to launcher children (noteRuntimePid)", async () => {
+  it("owner tick joins web-rpc fleet members to launcher children by UNIQUE child id (noteRuntimePid)", async () => {
     enableWebUi();
     rpcMocks.noteRuntimePid.mockClear();
     rpcMocks.close.mockClear();
     // The "grandchild": a live long-lived process standing in for the pi
     // runtime a launcher would drive. It is NOT a tracked manager child — the
-    // manager only learns its pid via the owner tick's noteRuntimePid (H6).
+    // manager only learns its pid via the owner tick's noteRuntimePid (A4).
     const grand = spawn(
       process.execPath,
       ["-e", "setTimeout(() => {}, 60000)"],
@@ -570,6 +571,15 @@ describe("webui extension factory", () => {
     );
     await new Promise<void>((r) => grand.once("spawn", () => r()));
     const grandCwd = mkTmp("grandchild");
+    // A second grandchild from an OLD-version child (no webChildId): the
+    // join must pass null for it (manager no-op — H6 can't reach it).
+    const plain = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 60000)"],
+      { stdio: "ignore" },
+    );
+    await new Promise<void>((r) => plain.once("spawn", () => r()));
+    const plainCwd = mkTmp("plainchild");
 
     // Capture the 5000 ms owner-tick interval for a deterministic kick
     // (same pattern the ops-poll tests use for the 500 ms interval).
@@ -578,11 +588,20 @@ describe("webui extension factory", () => {
     extensionFactory(piAsFactoryArg);
     await fireSessionStart(handlers, makeSessionCtx());
     await until(() => !!readState()?.owner, 3000, "ownership");
-    // Register the grandchild as a live web-rpc member (the fleet side).
+    // Register the grandchildren as live web-rpc members (the fleet side):
+    // the NEW-version one carries its unique launcher-assigned child id.
     await registerMember({
       pid: grand.pid as number,
       startedAt: Date.now(),
       cwd: grandCwd,
+      mode: "web-rpc",
+      parentPid: process.pid,
+      webChildId: 3,
+    });
+    await registerMember({
+      pid: plain.pid as number,
+      startedAt: Date.now(),
+      cwd: plainCwd,
       mode: "web-rpc",
       parentPid: process.pid,
     });
@@ -595,15 +614,226 @@ describe("webui extension factory", () => {
     expect(tickFn).toBeDefined();
     tickFn!(); // second tick → isOwner branch → readMembers + noteRuntimePid
     await until(
-      () => rpcMocks.noteRuntimePid.mock.calls.length > 0,
+      () => rpcMocks.noteRuntimePid.mock.calls.length >= 2,
       2000,
-      "noteRuntimePid call",
+      "noteRuntimePid calls",
     );
+    // Unique child-id correlation: (childId, runtimePid) — the member's
+    // webChildId, NOT the cwd (same-dir children would cross-attribute).
     expect(rpcMocks.noteRuntimePid).toHaveBeenCalledWith(
-      grandCwd,
+      3,
       grand.pid as number,
     );
+    // No webChildId (old-version child) → null (manager no-op).
+    expect(rpcMocks.noteRuntimePid).toHaveBeenCalledWith(
+      null,
+      plain.pid as number,
+    );
     grand.kill("SIGKILL");
+    plain.kill("SIGKILL");
+    await fireSessionShutdown(handlers);
+  });
+
+  it("survives in-process session replacement (/new): no latch, no stopAll, member re-registered, opsPoll alive", async () => {
+    enableWebUi();
+    rpcMocks.close.mockClear();
+    // Stub the owner health probe: the server is MOCKED (nothing listens on
+    // 15151), so without this, 3 consecutive ticks would close+restart the
+    // server on their own and mask the shutdown-branch behavior under test.
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, ownerPid: process.pid }),
+    } as never);
+    // Deterministic kick for the 500 ms ops poll.
+    const intervalSpy = vi.spyOn(globalThis, "setInterval");
+    const { pi, handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(
+      handlers,
+      makeSessionCtx({ sessionFile: "/s/1.jsonl" }),
+    );
+    await until(() => !!readState()?.owner, 3000, "ownership");
+    const firstHandle = (await startMock.mock.results[0].value) as {
+      close: () => void;
+    };
+
+    // THE BUG (/new in the owner terminal): in-process replacement must do
+    // NOTHING — no latch, no stopAll, no removeMember.
+    await fireSessionShutdown(handlers, "new");
+    // The new session starts with a NEW sessionFile.
+    await fireSessionStart(
+      handlers,
+      makeSessionCtx({ sessionFile: "/s/2.jsonl" }),
+    );
+    // The session_start tick re-registers the member with the new sessionFile.
+    await until(
+      () => {
+        const st = readState();
+        const m = (
+          st?.members as Array<Record<string, unknown>> | undefined
+        )?.find((mm) => mm.pid === process.pid);
+        return m?.sessionFile === "/s/2.jsonl";
+      },
+      3000,
+      "member re-registered with new sessionFile",
+    );
+    // Server RUNNING: the original handle was never closed …
+    expect(firstHandle.close).not.toHaveBeenCalled();
+    // … and no stopAll happened (the RPC child manager was not closed).
+    expect(rpcMocks.close).not.toHaveBeenCalled();
+    expect(!!readState()?.owner).toBe(true);
+
+    // opsPoll still alive: a queued send op is consumed (no shuttingDown latch).
+    const q = await queueOp(process.pid, { op: "send", text: "still alive" });
+    expect(q).toEqual({ ok: true });
+    let opsCb: (() => void) | undefined;
+    for (let i = intervalSpy.mock.calls.length - 1; i >= 0; i--) {
+      const [fn, delay] = intervalSpy.mock.calls[i];
+      if (delay === 500) opsCb = fn as unknown as () => void;
+    }
+    expect(opsCb).toBeDefined();
+    opsCb!();
+    await until(
+      () => pi.sendUserMessage.mock.calls.length > 0,
+      2000,
+      "sendUserMessage call",
+    );
+    expect(pi.sendUserMessage).toHaveBeenCalledWith("still alive", undefined);
+
+    // A REAL quit still latches: server closed + member removed.
+    await fireSessionShutdown(handlers, "quit");
+    expect(firstHandle.close).toHaveBeenCalled();
+    await until(() => {
+      const s = readState();
+      return (
+        !s ||
+        !(s.members as Array<{ pid: number }>).some(
+          (m) => m.pid === process.pid,
+        )
+      );
+    });
+    intervalSpy.mockRestore();
+    fetchSpy.mockRestore();
+  });
+
+  it("steps down (stopAll: server + children closed) when assertOwner says owner-live", async () => {
+    enableWebUi();
+    rpcMocks.close.mockClear();
+    rpcMocks.noteRuntimePid.mockClear();
+    // Health probe healthy → the ONLY path that closes our server in this
+    // test is the owner-live step-down (not the 3-strike health restart).
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, ownerPid: process.pid }),
+    } as never);
+    // A live foreign owner: a long-lived child standing in for the winning
+    // claimant whose fresh claim our next assertOwner must yield to.
+    const foreign = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 60000)"],
+      { stdio: "ignore" },
+    );
+    await new Promise<void>((r) => foreign.once("spawn", () => r()));
+    const tickSpy = vi.spyOn(globalThis, "setInterval");
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    await until(
+      () => (readState()?.owner as { pid: number } | null)?.pid === process.pid,
+      3000,
+      "ownership",
+    );
+    const firstHandle = (await startMock.mock.results[0].value) as {
+      close: () => void;
+    };
+    // The file now records a FRESH foreign owner (e.g. our renewedAt aged
+    // out and another claim landed): our next assertOwner → owner-live.
+    writeState({
+      owner: {
+        pid: foreign.pid as number,
+        startedAt: 1,
+        claimedAt: "t",
+        renewedAt: Date.now(),
+      },
+      members: (readState()?.members as unknown) ?? [],
+    });
+    let tickFn: (() => void) | undefined;
+    for (let i = tickSpy.mock.calls.length - 1; i >= 0; i--) {
+      const [fn, delay] = tickSpy.mock.calls[i];
+      if (delay === 5000) tickFn = fn as unknown as () => void;
+    }
+    tickSpy.mockRestore();
+    expect(tickFn).toBeDefined();
+    tickFn!(); // owner branch → assertOwner → owner-live → stopAll(false)
+    await until(
+      () => firstHandle.close.mock.calls.length > 0,
+      2000,
+      "server close (step-down)",
+    );
+    // stopAll ran: our server is closed AND our RPC children were closed
+    // (frees the port for the winning claimant).
+    expect(rpcMocks.close).toHaveBeenCalled();
+    // Stepped down — the foreign owner is still recorded (no re-claim this
+    // tick; the isOwner branch returns after the step-down).
+    expect((readState()?.owner as { pid: number } | null)?.pid).toBe(
+      foreign.pid as number,
+    );
+
+    // Recovery: once the foreign owner dies, our next tick re-claims.
+    foreign.kill("SIGKILL");
+    await new Promise<void>((r) => {
+      if (foreign.exitCode !== null) r();
+      else foreign.once("exit", () => r());
+    });
+    tickFn!();
+    await until(
+      () => (readState()?.owner as { pid: number } | null)?.pid === process.pid,
+      3000,
+      "re-claim after foreign owner death",
+    );
+    expect(startMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+    fetchSpy.mockRestore();
+    await fireSessionShutdown(handlers);
+  });
+
+  it("/web-ui force-release clears a wedged owner and reports it", async () => {
+    enableWebUi();
+    // A LIVE foreign owner pid (a dead one would normalize to null and make
+    // forceRelease a no-op — the wedge is specifically a LIVE reused pid).
+    const foreign = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 60000)"],
+      { stdio: "ignore" },
+    );
+    await new Promise<void>((r) => foreign.once("spawn", () => r()));
+    writeState({
+      owner: { pid: foreign.pid as number, startedAt: 1, claimedAt: "t" },
+      members: [],
+    });
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+
+    const notify = vi.fn();
+    await commands["web-ui"].handler(
+      "force-release",
+      makeSessionCtx({ notify }) as never,
+    );
+    expect(String(notify.mock.calls[0][0])).toContain(
+      "web UI ownership released",
+    );
+    expect(readState()?.owner ?? null).toBeNull();
+
+    // No owner recorded → "nothing released".
+    const n2 = vi.fn();
+    await commands["web-ui"].handler(
+      "force-release",
+      makeSessionCtx({ notify: n2 }) as never,
+    );
+    expect(String(n2.mock.calls[0][0])).toBe(
+      "no owner recorded — nothing released",
+    );
+    foreign.kill("SIGKILL");
     await fireSessionShutdown(handlers);
   });
 });

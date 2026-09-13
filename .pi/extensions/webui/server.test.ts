@@ -236,6 +236,13 @@ describe("startWebUiServer", () => {
       const res = await fetch(`${base}/`);
       expect(res.status).toBe(200);
       expect(res.headers.get("content-type")).toMatch(/text\/html/);
+      // B1 anti-framing: a hostile local page must not be able to iframe
+      // the loopback dashboard (fake password input over #authOverlay,
+      // click-through onto real controls).
+      expect(res.headers.get("content-security-policy")).toBe(
+        "frame-ancestors 'none'",
+      );
+      expect(res.headers.get("x-frame-options")).toBe("DENY");
       const html = await res.text();
       expect(html).toContain("little-coder fleet");
       expect(html).toContain("/app.js");
@@ -254,6 +261,11 @@ describe("startWebUiServer", () => {
       // Static assets carry the nosniff + referrer hardening headers.
       expect(js.headers.get("x-content-type-options")).toBe("nosniff");
       expect(js.headers.get("referrer-policy")).toBe("no-referrer");
+      // …and the B1 anti-framing pair.
+      expect(js.headers.get("content-security-policy")).toBe(
+        "frame-ancestors 'none'",
+      );
+      expect(js.headers.get("x-frame-options")).toBe("DENY");
     } finally {
       handle.close();
     }
@@ -788,6 +800,11 @@ describe("same-origin guard (CSRF) + hardening", () => {
       });
       expect(res.status).toBe(200);
       expect(res.headers.get("content-type")).toMatch(/text\/event-stream/);
+      // B1: the SSE stream carries the same anti-framing headers.
+      expect(res.headers.get("content-security-policy")).toBe(
+        "frame-ancestors 'none'",
+      );
+      expect(res.headers.get("x-frame-options")).toBe("DENY");
       let data = "";
       const reader = res.body!.getReader();
       while (!data.includes("event: fleet.update")) {
@@ -1139,18 +1156,94 @@ describe("password auth (getPasswordHash)", () => {
       );
       expect(ok.status).toBe(200);
       expect(ok.body).toEqual({ ok: true, tailed: [] });
-      // (e) GET /events without token → 401 (JSON, not an SSE stream).
+      // (e) GET /events without a ticket → 401 (JSON, not an SSE stream —
+      // the query-token form is gone; tickets are minted per connection).
       const ev = await fetch(`http://127.0.0.1:${handle.port}/events`);
       expect(ev.status).toBe(401);
       expect(await ev.json()).toEqual({
         ok: false,
         error: "password required",
       });
-      // (d) correct token via QUERY → 200 event-stream; the first frame
-      // arrives (SSE read pattern from the backpressure smoke test).
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("settings-read throw → FAIL CLOSED: 401 on /api/* and /events (B2)", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => {
+        throw new Error("settings unreadable");
+      },
+    });
+    try {
+      // A throw means "hash unknown" (unreadable/locked settings) — distinct
+      // from the legitimate no-password null — and denying is the safe
+      // direction for a control plane: the gate must FAIL CLOSED.
+      const r = await postOpsRaw(handle.port, { op: "untail", pid: 123 });
+      expect(r.status).toBe(401);
+      expect(r.body).toEqual({ ok: false, error: "password required" });
+      // Even a well-formed header can't pass an unknown hash.
+      const withTok = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { "X-Web-UI-Token": HASH },
+      );
+      expect(withTok.status).toBe(401);
+      expect(withTok.body).toEqual({ ok: false, error: "password required" });
+      // /events fails closed the same way (there is no ticket to redeem).
+      const ev = await fetch(`http://127.0.0.1:${handle.port}/events`);
+      expect(ev.status).toBe(401);
+      expect(await ev.json()).toEqual({
+        ok: false,
+        error: "password required",
+      });
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("stream tickets: mint via op, one-shot /events exchange (B3)", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => HASH,
+    });
+    try {
+      // (a) password set, /events WITHOUT a ticket → 401 (the durable digest
+      // is no longer accepted in the URL — no `?token=` form at all).
+      const noTicket = await fetch(`http://127.0.0.1:${handle.port}/events`);
+      expect(noTicket.status).toBe(401);
+      expect(await noTicket.json()).toEqual({
+        ok: false,
+        error: "password required",
+      });
+      // (b) mint: POST {op:"stream_ticket"} WITH the X-Web-UI-Token header
+      // → 200 {ok, ticket, ttlMs: 60000} (no owner/mgr gate — any
+      // authenticated API client may mint; re-minted per (re)connect).
+      const mint = await postOpsRaw(
+        handle.port,
+        { op: "stream_ticket" },
+        { "X-Web-UI-Token": HASH },
+      );
+      expect(mint.status).toBe(200);
+      const minted = mint.body as {
+        ok: boolean;
+        ticket: string;
+        ttlMs: number;
+      };
+      expect(minted.ok).toBe(true);
+      expect(typeof minted.ticket).toBe("string");
+      expect(minted.ttlMs).toBe(60000);
+      const ticket = minted.ticket;
+      // (c) redeem: GET /events?ticket=<it> → 200 + the first SSE frame
+      // (fleet.update) arrives (SSE read pattern from the smoke test).
       const ctrl = new AbortController();
       const es = await fetch(
-        `http://127.0.0.1:${handle.port}/events?token=${HASH}`,
+        `http://127.0.0.1:${handle.port}/events?ticket=${ticket}`,
         {
           headers: { Accept: "text/event-stream" },
           signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(5000)]),
@@ -1167,6 +1260,64 @@ describe("password auth (getPasswordHash)", () => {
       }
       ctrl.abort();
       await reader.cancel().catch(() => {});
+      // (d) reusing the SAME ticket on a second /events → 401 (one-shot:
+      // a redeemed ticket is deleted on validation; the browser re-mints).
+      const reuse = await fetch(
+        `http://127.0.0.1:${handle.port}/events?ticket=${ticket}`,
+      );
+      expect(reuse.status).toBe(401);
+      expect(await reuse.json()).toEqual({
+        ok: false,
+        error: "password required",
+      });
+      // (e) a garbage ticket → 401.
+      const garbage = await fetch(
+        `http://127.0.0.1:${handle.port}/events?ticket=deadbeef`,
+      );
+      expect(garbage.status).toBe(401);
+      expect(await garbage.json()).toEqual({
+        ok: false,
+        error: "password required",
+      });
+      // (f) is covered by the "no hash" test above: with NO password, /events
+      // without any ticket stays open (200) exactly as before — the ticket
+      // exists only to keep the durable digest out of the URL.
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("expired stream ticket → 401 (short TTL — no 60 s wait)", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => HASH,
+      streamTicketTtlMs: 50, // test seam; production default is 60_000
+    });
+    try {
+      const mint = await postOpsRaw(
+        handle.port,
+        { op: "stream_ticket" },
+        { "X-Web-UI-Token": HASH },
+      );
+      expect(mint.status).toBe(200);
+      const minted = mint.body as {
+        ok: boolean;
+        ticket: string;
+        ttlMs: number;
+      };
+      expect(minted.ttlMs).toBe(50);
+      const ticket = minted.ticket;
+      await new Promise((r) => setTimeout(r, 100)); // outlive the 50 ms TTL
+      const ev = await fetch(
+        `http://127.0.0.1:${handle.port}/events?ticket=${ticket}`,
+      );
+      expect(ev.status).toBe(401);
+      expect(await ev.json()).toEqual({
+        ok: false,
+        error: "password required",
+      });
     } finally {
       handle.close();
     }
@@ -1370,7 +1521,7 @@ describe("P3 owner controls + RPC child ops", () => {
       commands: () => [{ name: "new", drivable: "terminal" }],
     };
   }
-  function fakeRpcMgr() {
+  function fakeRpcMgr(allowed: string[] = ["/allowed"]) {
     const calls: Array<unknown[]> = [];
     const rec: Array<Record<string, unknown>> = [];
     let n = 0;
@@ -1385,7 +1536,7 @@ describe("P3 owner controls + RPC child ops", () => {
           status: r.status,
           createdAt: 1,
         })),
-      listAllowedDirs: () => ["/allowed"],
+      listAllowedDirs: () => allowed,
       listSessions: (cwd: string) => {
         calls.push(["listSessions", cwd]);
         return [{ path: "/p/s.jsonl", mtimeMs: 1, name: "sess" }];
@@ -1592,7 +1743,12 @@ describe("P3 owner controls + RPC child ops", () => {
   it("dispatches child lifecycle + dirs/sessions when this pid owns", async () => {
     writeState(ownerState(process.pid));
     const oc = fakeOwnerControls();
-    const mgr = fakeRpcMgr();
+    // A REAL existing dir on the fake allowlist — isAllowedDir realpaths
+    // both sides and fails closed on missing paths, so the B5 sessions
+    // allowlist check needs a path that exists (mkTmp → cleaned by the
+    // shared tmpRoots teardown).
+    const realAllowed = mkTmp("allowed");
+    const mgr = fakeRpcMgr([realAllowed]);
     const handle = await startWebUiServer({
       port: 0,
       pollMs: 60_000,
@@ -1603,9 +1759,21 @@ describe("P3 owner controls + RPC child ops", () => {
     const base = `http://127.0.0.1:${handle.port}`;
     try {
       const dirs = await postOps(base, { op: "dirs" });
-      expect(dirs.body.dirs).toEqual(["/allowed"]);
-      const sess = await postOps(base, { op: "sessions", cwd: "/p" });
-      expect(mgr.calls).toContainEqual(["listSessions", "/p"]);
+      expect(dirs.body.dirs).toEqual([realAllowed]);
+      // B5 (L1): a cwd OUTSIDE the spawn allowlist is refused — the
+      // sessions listing never reaches the manager for arbitrary dirs.
+      const denied = await postOps(base, { op: "sessions", cwd: "/p" });
+      expect(denied.status).toBe(400);
+      expect(denied.body).toEqual({
+        ok: false,
+        error: "directory is not on the web-UI spawn allowlist",
+      });
+      expect(mgr.calls).not.toContainEqual(["listSessions", "/p"]);
+      // …and an ALLOWED cwd still lists sessions (already-expanded cwd —
+      // the manager's internal expandHome is a no-op on absolute paths).
+      const sess = await postOps(base, { op: "sessions", cwd: realAllowed });
+      expect(sess.status).toBe(200);
+      expect(mgr.calls).toContainEqual(["listSessions", realAllowed]);
       expect(sess.body.sessions).toHaveLength(1);
       const spawn = await postOps(base, {
         op: "child_spawn",

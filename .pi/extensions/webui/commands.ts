@@ -12,6 +12,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import {
+  forceReleaseOwner,
   readMembers,
   readWebUiPasswordHash,
   readWebUiStatus,
@@ -37,7 +38,7 @@ export function registerWebUiCommands(
   const { note, tick, stopAll, whitelist } = deps;
 
   pi.registerCommand("web-ui", {
-    description: `Fleet web-UI: /web-ui on | off | status (${WEBUI_URL})`,
+    description: `Fleet web-UI: /web-ui on | off | status | force-release (${WEBUI_URL})`,
     handler: async (args, ctx) => {
       const say = note(ctx);
       const arg = (args ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
@@ -100,7 +101,20 @@ export function registerWebUiCommands(
         );
         return;
       }
-      say("usage: /web-ui on | off | status", "warning");
+      if (arg === "force-release") {
+        // Breaks a wedged election (e.g. a dead owner whose pid was reused):
+        // the current LIVE owner re-asserts on its next 5 s tick, so it is
+        // self-healing, not destructive.
+        const res = await forceReleaseOwner();
+        say(
+          res.released
+            ? "web UI ownership released — a live TUI member will (re)claim within ~5-10 s (the current owner re-asserts on its next tick when it is still the best candidate)"
+            : "no owner recorded — nothing released",
+          "info",
+        );
+        return;
+      }
+      say("usage: /web-ui on | off | status | force-release", "warning");
     },
   });
 
@@ -209,6 +223,9 @@ export function registerWebUiCommands(
         );
         return;
       }
+      // NOTE: the literal argument "clear" IS the clear action — there is no
+      // functional ambiguity because passwords are min 8 chars, so a 5-char
+      // password "clear" can never be set; do not "fix" this into a flag.
       // clear: `delete` provably removes the key (the writer serializes
       // with JSON.stringify, which never emits deleted keys; an
       // `= undefined` assignment would too, but `delete` keeps undefined

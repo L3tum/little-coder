@@ -296,7 +296,10 @@ function registerBrowserTools(pi: ExtensionAPI): void {
         if (!sess.extractCache.has("full")) {
           let text: string = await sess.page.evaluate(readablePageText);
           if (!text) text = await sess.page.evaluate(fallbackPageText);
-          sess.extractCache.set("full", (text ?? "").slice(0, EXTRACT_CACHE_MAX));
+          sess.extractCache.set(
+            "full",
+            (text ?? "").slice(0, EXTRACT_CACHE_MAX),
+          );
         }
         const full = sess.extractCache.get("full") ?? "";
         const startRaw = parseInt((cursor ?? "0") as string, 10);
@@ -350,7 +353,9 @@ function registerBrowserTools(pi: ExtensionAPI): void {
       if (sess.error) return errorResult(`Error: ${sess.error}`);
       if (sess.history.length === 0)
         return textResult("(no pages visited yet)");
-      const lines = sess.history.slice(-HISTORY_LIMIT).map((u, i) => `${i + 1}. ${u}`);
+      const lines = sess.history
+        .slice(-HISTORY_LIMIT)
+        .map((u, i) => `${i + 1}. ${u}`);
       return textResult(lines.join("\n"));
     },
   });

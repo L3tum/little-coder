@@ -4,14 +4,7 @@
 // - invalidateGitStatus() forces a fresh spawn on the next call
 // - the TTL boundary (re-spawn after 3s) is asserted with fake timers.
 // `node:child_process` is mocked; the fake proc dispatches output by args.
-import {
-  describe,
-  expect,
-  it,
-  beforeEach,
-  afterEach,
-  vi,
-} from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 
 const spawnCalls: string[][] = vi.hoisted(() => []);
 
@@ -59,8 +52,7 @@ import {
   invalidateGitBranch,
 } from "./git-status.ts";
 
-const statusSpawns = () =>
-  spawnCalls.filter((a) => a[0] === "status").length;
+const statusSpawns = () => spawnCalls.filter((a) => a[0] === "status").length;
 
 // Flush microtask chains (spawn emit -> runGit resolve -> cache setter).
 async function flush(): Promise<void> {

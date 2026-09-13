@@ -700,3 +700,51 @@ short-lived child processes; `PI_CODING_AGENT_DIR` tmp isolation in every test f
   documented as an accepted self-healing race (do-not-fix comment). Not taken: per-pid
   auth tokens (the password + pid-reuse caveat is documented in README v1 limitations),
   file-watch ops polling (500 ms poll is the accepted cost on loopback).
+- REVIEW-EXEC ROUND 4 (2026-09-13): 4 parallel EXECUTION subagents (lifecycle & election / server
+  & child manager / browser / repo hygiene) + orchestrator verification. **Critical:**
+  `session_shutdown` now branches on `event.reason` — only `"quit"` latches + `stopAll(false)`;
+  in-process replacement (`new`/`resume`/`fork`/`reload`) does NOTHING (verified in pi source:
+  the resource-loader caches `extensionsResult` and `_buildRuntime` REBINDS the same extension
+  instances, so closure state must survive; the new session's `session_start` re-registers with
+  the new sessionFile and the fleet-bridge tailer re-keys). Regression test: full `/new` cycle →
+  server running, children alive, queued op consumed; `quit` still latches. **High:** grandchild
+  join is now by UNIQUE child id (`LITTLE_CODER_WEB_CHILD_ID` env at spawn → `webChildId` member
+  field → `noteRuntimePid(childId, runtimePid)` exact match, first-registration-wins; null =
+  documented no-op for mixed versions) — kills the same-cwd cross-attribution that let the H6
+  sweep SIGKILL a sibling's live session (e2e kill-chain assertion re-verified); owner election
+  staleness: owner entry renews `renewedAt` every 5 s tick via `assertOwner`, `MAX_OWNER_AGE_MS`
+  = 30 s in `normalizeState` (missing `renewedAt` = fresh, back-compat) so a REUSED dead-owner
+  pid no longer wedges the fleet; non-owner step-down: an owner process that sees
+  `owner-live` (it lost the election) runs `stopAll(false)` and re-claims on a later tick;
+  `/web-ui force-release` (state fn + command) clears the owner entry to break a wedged
+  election (self-healing: the current owner re-asserts next tick); state-file version guard:
+  `v > 1` → every writer refuses inside the lock, file stays BYTE-IDENTICAL (no mixed-version
+  wipe of owner + members); SSE stream tickets: `/events` accepts only a one-shot 60 s ticket
+  minted via the authenticated `stream_ticket` op (`streamTicketTtlMs` opt for tests) — the
+  durable sha256 digest no longer appears in any URL; `?token=` removed; password gate
+  fail-CLOSED when the settings read throws (unknown hash ≠ no password); one
+  `buildFleetSnapshot()` per /api/ops request (was per-handler, some twice); `sessions` op
+  allowlist check (was: arbitrary-cwd session-file listing) + `listSessionsForCwd` capped at
+  100 files (`SESSIONS_LIST_MAX`); anti-framing: `frame-ancestors 'none'` + `X-Frame-Options`
+  DENY on static + SSE (kills the overlay-UI password-phish vector); `child_ext_response`
+  fields spread-then-authoritative (client can no longer override `type`/`id` into the
+  child's stdin — protocol injection); pending `extension_ui_request` auto-cancels after
+  5 min (`extRequestTimeoutMs` opt; `{cancelled:true}` = pi's user-cancel shape, verified in
+  rpc-mode.js) + `pendingExt` count on child records + browser "⏸ N UI pending" badge.
+  **Browser:** client-managed EventSource (one-shot tickets can't use built-in auto-retry):
+  `openSse()` mints + generation counter `sseGen` supersedes stale handlers; onerror → close +
+  re-mint; fetch rejection (server down / failover window) → 2.5 s retry beat so the stream
+  self-heals when a successor binds the port (bug caught in orchestrator review: the first
+  pass left the reopen guard latched on rejection → dead reconnect loop); 1.5 s auth-prompt
+  submit backoff. **Hygiene/CI:** `/bash-limit` handler properly typed (2 `any` gone, 8→6 in
+  that file); lint budget `--max-warnings 320` → `298` (= exact baseline, zero drift room);
+  Prettier gate added (`.prettierignore` + `format:check` + CI step; the 5 pre-existing drift
+  files: 4 source files reformatted one-time and RATCHET REMOVED, only the living v2 plan doc
+  intentionally exempt); new CI step `webui-failover.mjs --failover` (real TUIs in PTYs, SIGKILL
+  the owner, assert ≤ ~10 s reclaim — first PTY dependency in CI: util-linux `script` on
+  ubuntu-latest, confirm on first run). README: ticket flow, owner-renewal/force-release,
+  `v > 1` read-only, prompt backoff, `force-release` in the command list. **Verified (all
+  local):** `npm test` 1333 passed / 3 skipped · typecheck clean · `prettier --check .` green ·
+  lint 0 errors / 298 warnings (= budget) · child-e2e PASS (kill chain via child-id join) ·
+  browser smoke PASS (live SSE over tickets + wrong→right password cycle) · failover PASS
+  (reclaim 4.8 s after SIGKILL).

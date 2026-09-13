@@ -14,6 +14,16 @@ export const WEBUI_STATE_FILE: string;
 /** Loopback URL shown in the banner, commands, and docs. */
 export const WEBUI_URL: string;
 
+/**
+ * Max age (ms) of an owner entry's `renewedAt` stamp before the owner is
+ * treated as stale (dead, re-claimable) regardless of pid liveness. The 5 s
+ * owner tick renews via assertOwner, so 30 s = 6 ticks of slack.
+ */
+export const MAX_OWNER_AGE_MS: number;
+
+/** Cap on how many session files listSessionsForCwd stats + tail-reads. */
+export const SESSIONS_LIST_MAX: number;
+
 /** A live owner entry (dead owners normalize to null). */
 export interface WebUiOwnerEntry {
   pid: number;
@@ -21,6 +31,8 @@ export interface WebUiOwnerEntry {
   startedAt: number;
   /** ISO timestamp of the last claim/re-assert. */
   claimedAt: string;
+  /** Epoch ms of the last owner-tick renewal (absent in pre-renewal files). */
+  renewedAt?: number;
 }
 
 /** One op queued for a member by the owner (ops queue, §3.4a of the plan). */
@@ -41,6 +53,8 @@ export interface WebUiMemberEntry {
   sessionName: string | null;
   mode: "tui" | "web-rpc";
   parentPid?: number;
+  /** Unique RPC-child id (set by the child from LITTLE_CODER_WEB_CHILD_ID). */
+  webChildId?: number;
   ops: WebUiMemberOp[];
 }
 
@@ -122,6 +136,8 @@ export interface WebUiMemberFields {
   parentPid?: number;
   sessionFile?: string | null;
   sessionName?: string | null;
+  /** Unique RPC-child id; kept only when a positive integer. */
+  webChildId?: number;
 }
 
 /**
@@ -197,6 +213,16 @@ export function assertOwner(
  */
 export function releaseOwner(
   myPid: number,
+  opts?: WebUiLockOpts,
+): Promise<{ ok: boolean; released: boolean; error?: string }>;
+
+/**
+ * Force-release ownership regardless of who (or what) holds it — breaks a
+ * wedged election (e.g. a dead owner whose pid was reused by an unrelated
+ * process). The current live owner re-asserts on its next tick, so it is
+ * self-healing, not destructive. Never throws.
+ */
+export function forceReleaseOwner(
   opts?: WebUiLockOpts,
 ): Promise<{ ok: boolean; released: boolean; error?: string }>;
 

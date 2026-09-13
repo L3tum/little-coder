@@ -6,10 +6,12 @@
 //   {
 //     "v":       1,   // schema version; unknown FUTURE versions are
 //                     // rejected by normalizeState (treated as unusable)
-//     "owner":   { "pid": N, "startedAt": 1794357600000, "claimedAt": "iso" } | null,
+//     "owner":   { "pid": N, "startedAt": 1794357600000, "claimedAt": "iso",
+//                  "renewedAt"?: N } | null,
 //     "members": [
 //       { "pid": N, "startedAt": N, "cwd": "/abs", "sessionFile": "…jsonl"|null,
 //         "sessionName": "…"|null, "mode": "tui"|"web-rpc", "parentPid"?: N,
+//         "webChildId"?: N,
 //         "ops": [ { "id": "uuid", "op": "send"|"abort"|"compact",
 //                    "text"?: "…", "deliverAs"?: "steer"|"followUp" } ] }
 //     ]
@@ -63,6 +65,13 @@ export const WEBUI_URL = `http://127.0.0.1:${WEBUI_PORT}`;
  * name lookup is display-only and must not read multi-GB session files.
  */
 const SESSION_NAME_TAIL_BYTES = 256 * 1024;
+/**
+ * Cap on how many session files listSessionsForCwd stats + tail-reads (the
+ * resume picker shows RECENT sessions; the cap bounds worst-case sync I/O
+ * to 100 × 256 KB). Applied after the mtime-desc sort, so the kept entries
+ * are the NEWEST. (The async-fs migration is a documented follow-up.)
+ */
+export const SESSIONS_LIST_MAX = 100;
 
 /**
  * Path of the shared web-UI state file:
@@ -84,7 +93,33 @@ export function webUiStatePath() {
  * @returns {Promise<{ok: boolean, path: string, value?: Record<string, unknown>, error?: string}>}
  */
 export function updateWebUiState(mutate, opts) {
-  return updateSettingsFile(webUiStatePath(), mutate, opts);
+  // Version-skew guard (A3): the raw doc is inspected inside the SAME locked
+  // read that mutate runs in (before mutate is called), so the refusal is
+  // race-free and the file is left BYTE-IDENTICAL (mutate never runs and the
+  // false return skips the write). Without this, `normalizeState(doc) ?? {}`
+  // in every writer would normalize a newer-version file to empty and WIPED
+  // its owner + members within one 5 s tick.
+  let versionError;
+  const res = updateSettingsFile(
+    webUiStatePath(),
+    (doc) => {
+      if (
+        doc &&
+        typeof doc === "object" &&
+        !Array.isArray(doc) &&
+        typeof doc.v === "number" &&
+        doc.v > 1
+      ) {
+        versionError = `state file version ${doc.v} is newer than this little-coder supports — refusing to write`;
+        return false; // refuse: no mutate, no write
+      }
+      return mutate(doc);
+    },
+    opts,
+  );
+  return Promise.resolve(res).then((r) =>
+    versionError ? { ok: false, path: r.path, error: versionError } : r,
+  );
 }
 
 /**
@@ -100,11 +135,23 @@ export function normalizeState(raw) {
   // understand (missing/malformed → null, same as a broken file).
   if (raw.v !== undefined && raw.v !== 1) return null;
   const ownerRaw = raw.owner;
+  // A stale owner (not renewed within MAX_OWNER_AGE_MS — e.g. its pid was
+  // reused by an unrelated process, or its extension is wedged) is treated
+  // as dead and re-claimable; the 5 s owner tick renews via assertOwner, so
+  // 30 s = 6 ticks of slack. A missing `renewedAt` (file written before
+  // this change) is treated as fresh for back-compat.
+  const ownerRenewed =
+    !ownerRaw || typeof ownerRaw !== "object" || Array.isArray(ownerRaw)
+      ? false
+      : ownerRaw.renewedAt === undefined ||
+        (typeof ownerRaw.renewedAt === "number" &&
+          Date.now() - ownerRaw.renewedAt <= MAX_OWNER_AGE_MS);
   const owner =
     ownerRaw &&
     typeof ownerRaw === "object" &&
     !Array.isArray(ownerRaw) &&
-    pidAlive(ownerRaw.pid)
+    pidAlive(ownerRaw.pid) &&
+    ownerRenewed
       ? {
           pid: ownerRaw.pid,
           startedAt:
@@ -113,6 +160,11 @@ export function normalizeState(raw) {
             typeof ownerRaw.claimedAt === "string" ? ownerRaw.claimedAt : "",
         }
       : null;
+  // The normalized owner keeps renewedAt when present (assertOwner bumps it
+  // and commits it back; commitState passes state.owner through verbatim).
+  if (owner && ownerRaw && typeof ownerRaw.renewedAt === "number") {
+    owner.renewedAt = ownerRaw.renewedAt;
+  }
   const members = Array.isArray(raw.members)
     ? raw.members.filter(
         (m) =>
@@ -196,6 +248,19 @@ export function readWebUiPasswordHash() {
  * owner? Never throws.
  * @returns {{enabled: boolean, ownerPid: number | null, url: string}}
  */
+/**
+ * Max age of an owner entry's `renewedAt` stamp before it is treated as
+ * dead (stale) and re-claimable, regardless of pid liveness. See
+ * normalizeState's staleness note: the 5 s owner tick renews via assertOwner
+ * so 30 s = 6 ticks of slack.
+ */
+export const MAX_OWNER_AGE_MS = 30_000;
+
+/**
+ * Banner/`/web-ui status` read: is the feature enabled, and is there a LIVE
+ * owner? Never throws.
+ * @returns {{enabled: boolean, ownerPid: number | null, url: string}}
+ */
 export function readWebUiStatus() {
   const state = readWebUiState();
   return {
@@ -214,7 +279,7 @@ function sanitizeString(v, max = 8192) {
 
 /**
  * Validate the caller-supplied fields of a member entry.
- * @param {{pid?: unknown, startedAt?: unknown, cwd?: unknown, mode?: unknown, parentPid?: unknown, sessionFile?: unknown, sessionName?: unknown}} fields
+ * @param {{pid?: unknown, startedAt?: unknown, cwd?: unknown, mode?: unknown, parentPid?: unknown, sessionFile?: unknown, sessionName?: unknown, webChildId?: unknown}} fields
  * @returns {{ok: true, entry: Record<string, unknown>} | {ok: false, error: string}}
  */
 function sanitizeMemberFields(fields) {
@@ -248,6 +313,15 @@ function sanitizeMemberFields(fields) {
     fields.parentPid > 0
   ) {
     entry.parentPid = fields.parentPid;
+  }
+  // Unique RPC-child id (A4): owner-side child ↔ grandchild pid correlation.
+  // Kept only as a positive integer (like parentPid); dropped otherwise.
+  if (
+    typeof fields.webChildId === "number" &&
+    Number.isInteger(fields.webChildId) &&
+    fields.webChildId > 0
+  ) {
+    entry.webChildId = fields.webChildId;
   }
   return { ok: true, entry };
 }
@@ -439,6 +513,7 @@ export async function claimOwnerIfWinner(myPid, myStartedAt, opts) {
       pid: myPid,
       startedAt: myStartedAt,
       claimedAt: new Date().toISOString(),
+      renewedAt: Date.now(),
     };
     doc.members = state.members;
   }, opts);
@@ -470,10 +545,13 @@ export async function assertOwner(myPid, myStartedAt, opts) {
     const state = normalizeState(doc) ?? { owner: null, members: [] };
     if (state.owner && state.owner.pid === myPid) {
       reason = "already-owner";
-      // No claim, but persist if reaping dropped a dead member.
-      const changed = reapChanged(doc, state);
+      // Renew: bump renewedAt every tick so the owner staleness guard (see
+      // normalizeState / MAX_OWNER_AGE_MS) never treats a healthy owner as
+      // dead. The write now happens every 5 s owner tick; registerMember
+      // already writes per tick, so this adds no new write pattern.
+      state.owner.renewedAt = Date.now();
       commitState(doc, state);
-      return changed ? undefined : false;
+      return undefined; // always write (the renewal)
     }
     if (state.owner) {
       reason = "owner-live";
@@ -486,6 +564,7 @@ export async function assertOwner(myPid, myStartedAt, opts) {
       pid: myPid,
       startedAt: myStartedAt,
       claimedAt: new Date().toISOString(),
+      renewedAt: Date.now(),
     };
     doc.members = state.members;
   }, opts);
@@ -493,6 +572,31 @@ export async function assertOwner(myPid, myStartedAt, opts) {
   if (reason === "already-owner") return { ok: true };
   if (reason === "owner-live") return { ok: false, reason: "owner-live" };
   return { ok: true, claimed: true };
+}
+
+/**
+ * Force-release ownership regardless of who (or what) holds it — breaks a
+ * wedged election (e.g. a dead owner whose pid was reused by an unrelated
+ * process, so every claim returns "owner-live" forever). Under ONE locked
+ * read: owner present → doc.owner = null (members kept), commit, {
+ * ok: true, released: true }; no owner → { ok: true, released: false }.
+ * Self-healing, not destructive: the current LIVE owner re-asserts on its
+ * next 5 s tick (assertOwner re-claims when owner is null). Never throws.
+ * @param {{staleMs?: number, maxRetries?: number, retryDelayMs?: number}} [opts]
+ * @returns {Promise<{ok: boolean, released: boolean, error?: string}>}
+ */
+export async function forceReleaseOwner(opts) {
+  let released = false;
+  const res = await updateWebUiState((doc) => {
+    const state = normalizeState(doc) ?? { owner: null, members: [] };
+    if (!state.owner) return false; // no owner → no write
+    released = true;
+    doc.v = 1;
+    doc.owner = null;
+    doc.members = state.members;
+  }, opts);
+  if (!res.ok) return { ok: false, released: false, error: res.error };
+  return { ok: true, released };
 }
 
 /**
@@ -693,8 +797,10 @@ export function sessionDirForCwd(cwd, agentDir) {
  * List a member's own session files (for the cwd-scoped /resume picker):
  * `<agentDir>/sessions/--<encoded cwd>--/*.jsonl`, newest-first (mtime),
  * with the display name when recoverable from the file's `session_info`
- * entries (bounded tail read — display-only heuristic). Missing dir → [].
- * Never throws.
+ * entries (bounded tail read — display-only heuristic). At most
+ * SESSIONS_LIST_MAX (100) NEWEST entries are stat + tail-read (the resume
+ * picker only shows recent sessions; the cap bounds worst-case sync I/O).
+ * Missing dir → []. Never throws.
  * @param {string} cwd
  * @param {{agentDir?: string}} [opts]
  * @returns {Array<{path: string, mtimeMs: number, name: string | null}>}
@@ -720,6 +826,7 @@ export function listSessionsForCwd(cwd, opts) {
     out.push({ path, mtimeMs: st.mtimeMs, name: null });
   }
   out.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  out.length = Math.min(out.length, SESSIONS_LIST_MAX);
   for (const s of out) {
     s.name = readSessionName(s.path);
   }
