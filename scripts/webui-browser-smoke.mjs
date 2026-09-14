@@ -8,11 +8,15 @@
 //   the tail pane which shows the session's history (MARKER-ALPHA), and a
 //   freshly-appended entry (MARKER-LIVE) streams in over the live SSE `entry`
 //   event — the core "live tail" claim.
-//   FLOW B (password): with a password hash configured the initial ops 401,
-//   the page-level auth prompt appears, a WRONG password triggers
-//   location.reload() and re-shows the prompt, and the RIGHT password reloads
-//   into an authed view where the tail pane renders MARKER-ALPHA and the
-//   prompt is gone.
+//   FLOW B (password): with a v2 KDF credential record configured
+//   ({v:2, salt, iter, hash} — the /web-ui-password record shape), the
+//   initial ops 401, the page-level auth prompt appears, a WRONG password
+//   triggers location.reload() and re-shows the prompt, and the RIGHT
+//   password reloads into an authed view where the tail pane renders
+//   MARKER-ALPHA and the prompt is gone. The browser drives the NEW client
+//   scheme itself (stores the typed RAW password in sessionStorage, sends
+//   it via the X-Web-UI-Password header; the server re-derives the PBKDF2
+//   digest) — see postOp/showAuthPrompt in www/app.js.
 //
 // Hermetic: fleet state lives in a throwaway $PI_CODING_AGENT_DIR; the fleet
 // "member" is a live dummy node process (the same spawnLiveDummy trick as
@@ -37,18 +41,18 @@
 
 const GLOBAL_WALL_CLOCK_MS = 120_000;
 
-import {
-  appendFileSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { pbkdf2Sync, randomBytes } from "node:crypto";
+import {
+  armAlarm,
+  freshTmpDir,
+  makeAgentDir,
+  makeHarness,
+  spawnProc,
+  waitForSpawn,
+} from "./_lib/webui-e2e.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = join(HERE, "..", ".pi", "extensions", "webui", "server.mjs");
@@ -58,20 +62,11 @@ const SERVER = join(HERE, "..", ".pi", "extensions", "webui", "server.mjs");
 // here, not in the real ~/.pi/agent. (getAgentDir reads it at call time, but
 // the dynamic import below also guarantees the whole import chain loads after
 // the env is set.)
-const tmpAgent = mkdtempSync(join(tmpdir(), "lc-webui-smoke-agent-"));
-writeFileSync(
-  join(tmpAgent, "settings.json"),
-  JSON.stringify({ little_coder: { web_ui: true } }),
-);
+const tmpAgent = makeAgentDir("lc-webui-smoke-agent-");
 process.env.PI_CODING_AGENT_DIR = tmpAgent;
 
-let failed = false;
-const log = (...a) => console.log("[browser]", ...a);
-const fail = (m) => {
-  failed = true;
-  log("FAIL:", m);
-};
-const pass = (m) => log("PASS:", m);
+// Harness (shared lib): same `[browser]` tag / FAIL / PASS output as before.
+const { log, fail, pass, isFailed } = makeHarness("[browser]");
 
 // One JSONL line. This is the session entry shape the tail pane renders as
 // visible text: `id` + `type: "message"` + `message{role, content}` where
@@ -84,20 +79,19 @@ async function main() {
   // Hard global wall-clock bound (unref'd so it never holds the loop open by
   // itself): even if every per-section timeout stacks up, the run must never
   // exceed this — the alarm forces a FAIL + exit.
-  const globalAlarm = setTimeout(() => {
+  const globalAlarm = armAlarm(GLOBAL_WALL_CLOCK_MS, () => {
     fail(
       "global wall-clock bound (" +
         GLOBAL_WALL_CLOCK_MS / 1000 +
         " s) exceeded",
     );
     process.exit(1);
-  }, GLOBAL_WALL_CLOCK_MS);
-  globalAlarm.unref();
+  });
 
   // Throwaway member cwd + a session JSONL with 3 entries, the last holding
   // the literal text MARKER-ALPHA (a 4th, MARKER-LIVE, is appended live in
   // FLOW A to prove the SSE tail).
-  const tmp = mkdtempSync(join(tmpdir(), "lc-webui-smoke-"));
+  const tmp = freshTmpDir("lc-webui-smoke-");
   const memberCwd = join(tmp, "member");
   mkdirSync(memberCwd, { recursive: true });
   const sessionFile = join(memberCwd, "session.jsonl");
@@ -141,11 +135,13 @@ async function main() {
     // Live fleet-member pid (the e2e's spawnLiveDummy trick): a long-lived
     // node child kept alive for the whole run. 300 s comfortably outlives the
     // 120 s wall-clock bound, so the member is never reaped mid-run.
-    dummy = spawn(process.execPath, ["-e", "setTimeout(() => {}, 300000)"], {
+    dummy = spawnProc({
+      cmd: process.execPath,
+      args: ["-e", "setTimeout(() => {}, 300000)"],
       stdio: "ignore",
     });
-    await new Promise((r) => dummy.once("spawn", () => r()));
-    dummyPid = dummy.pid;
+    await waitForSpawn(dummy.proc);
+    dummyPid = dummy.proc.pid;
     log("fleet member pid=" + dummyPid + " owner pid=" + process.pid);
 
     // Owner = this process; one attached-TUI member = the live dummy, pointing
@@ -216,12 +212,27 @@ async function main() {
     handleA.close();
     handleA = null;
     const PASSWORD = "correct-horse-battery-9x";
-    const HASH = createHash("sha256").update(PASSWORD, "utf8").digest("hex");
+    // v2 credential record — duplicates buildCredentialRecord in
+    // .pi/extensions/webui/commands.ts (PBKDF2-SHA256, 100_000 iterations,
+    // 32-byte random salt, 32-byte output, hex fields; that module is TS
+    // and does not export the helper, so the derivation is mirrored here).
+    // The server's passwordAuthOk verifies the RAW password (sent by the
+    // browser in the X-Web-UI-Password header) re-derived against it.
+    const WEBUI_KDF_ITER = 100_000;
+    const salt = randomBytes(32).toString("hex");
+    const hash = pbkdf2Sync(
+      PASSWORD,
+      Buffer.from(salt, "hex"),
+      WEBUI_KDF_ITER,
+      32,
+      "sha256",
+    ).toString("hex");
+    const CREDENTIAL_RECORD = { v: 2, salt, iter: WEBUI_KDF_ITER, hash };
     handleB = await startWebUiServer({
       port: 0,
       pollMs: 100,
       tailPollMs: 100,
-      getPasswordHash: () => HASH,
+      getPasswordHash: () => CREDENTIAL_RECORD,
     });
     const baseB = "http://127.0.0.1:" + handleB.port;
     // A FRESH context: clean sessionStorage, so no token is carried over from
@@ -240,7 +251,9 @@ async function main() {
     });
     pass("auth prompt shown on load (initial ops 401)");
 
-    // submit() computes sha256, stores it, and location.reload()s — so the
+    // submit() stores the RAW password in sessionStorage and
+    // location.reload()s — postOp then carries it in the X-Web-UI-Password
+    // header and the server re-derives the PBKDF2 digest. So the
     // deterministic wait is the reload navigation itself (armed BEFORE the
     // click; the loopback reload is too fast for a detached-state wait on the
     // overlay to be reliable). A fresh helper for both submits below.
@@ -267,6 +280,14 @@ async function main() {
     const reloadRight = waitForReload(15000);
     await pageB.click(authBtn);
     await reloadRight;
+    // NEW client scheme: the browser stores the RAW password (no
+    // client-side digest) for the tab's lifetime — assert it verbatim.
+    const storedPw = await pageB.evaluate(() =>
+      sessionStorage.getItem("webuiAuthPassword"),
+    );
+    if (storedPw === PASSWORD)
+      pass("browser stores the raw password (v2 client scheme)");
+    else fail("browser did not store the raw password: " + storedPw);
     // Member row rendering proves the (authed) fleet.update arrived.
     await pageB.waitForSelector(memberRow, { timeout: 10000 });
     if (await pageB.$("#authOverlay")) {
@@ -320,8 +341,8 @@ async function main() {
   if (pageErrors.length) fail("page errors: " + pageErrors.join(" | "));
   else pass("no page errors in either flow");
 
-  log(failed ? "RESULT: FAIL" : "RESULT: PASS");
-  process.exit(failed ? 1 : 0);
+  log(isFailed() ? "RESULT: FAIL" : "RESULT: PASS");
+  process.exit(isFailed() ? 1 : 0);
 }
 
 main().catch((err) => {

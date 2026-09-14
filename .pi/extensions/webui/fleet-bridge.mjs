@@ -21,16 +21,29 @@
 //   - A re-keyed tailer (path changed) pointing at a file that already has
 //     entries goes quiet (history semantics, no flood); a re-keyed tailer
 //     pointing at a still-missing file behaves like a fresh pending one.
+//   - INSTANCE TOKEN: the tailer CAPTURES the member's token at start (and
+//     on every re-POST). Within one process's life the member entry's token
+//     never changes, so a sync pass or re-POST seeing a DIFFERENT token at
+//     the same pid means the pid was recycled — the tailer STOPS (it is
+//     never re-keyed/retargeted at the new process's session file; the
+//     pane's browser must re-POST tail to re-arm). Legacy token-less
+//     members match token-less tailers (both null).
 //   - Truncation/rewrite of the same path (size < offset) re-reads and
 //     re-emits ONLY the bounded tail window — the same bounded-read
 //     discipline as the initial read (a multi-GB file is never read whole on
 //     any code path). In-window entries are deduped client-side by entry id.
 //
+// The byte-level machinery (bounded tail-window read, per-file offset +
+// partial-line buffer, shrink/rewrite classification, capped append read)
+// lives in _shared/entry-stream.mjs; this module owns the fleet-specific
+// tailer state (history, pending, instance token) and the watch/poll loop.
+//
 // Plain ESM: importable from server.mjs (jiti-loaded extension) and from
 // tests. Never throws out of the watch/poll callbacks — a bad read must not
 // kill the tail loop.
 
-import { closeSync, openSync, readSync, statSync, watch } from "node:fs";
+import { statSync, watch } from "node:fs";
+import { createByteTail, tailWindowEntries } from "../_shared/entry-stream.mjs";
 
 const HISTORY_LIMIT_DEFAULT = 200;
 // Bounded-read window for session files (which can be multi-GB on
@@ -41,13 +54,6 @@ const TAIL_BYTES_DEFAULT = 512 * 1024;
 const TAIL_BYTES_MIN = 16 * 1024;
 
 /**
- * Cap on the per-poll append read (steady-state tailing path). MB-scale
- * single appends — big tool outputs — drain across successive 2 s polls;
- * `consume()` reassembles split lines, so correctness is preserved.
- */
-const MAX_APPEND_READ = 1024 * 1024;
-
-/**
  * @param {{
  *   onEntry?: (pid: number, entry: Record<string, unknown>) => void,
  *   historyLimit?: number,
@@ -55,9 +61,9 @@ const MAX_APPEND_READ = 1024 * 1024;
  *   tailBytes?: number,
  * }} [opts]
  * @returns {{
- *   tail: (pid: number, sessionFile: string | null) => {history: Array<Record<string, unknown>>, ready: boolean},
+ *   tail: (pid: number, sessionFile: string | null, token?: string) => {history: Array<Record<string, unknown>>, ready: boolean},
  *   untail: (pid: number) => void,
- *   sync: (members: Array<{pid: number, sessionFile?: string | null}>) => void,
+ *   sync: (members: Array<{pid: number, sessionFile?: string | null, token?: string}>) => void,
  *   close: () => void,
  *   tailedPids: () => number[],
  * }}
@@ -82,6 +88,11 @@ export function createSessionTailers(opts = {}) {
 
   /** pid -> tailer */
   const tailers = new Map();
+
+  /** Normalize a captured instance token to a stable comparison value. */
+  function tok(token) {
+    return typeof token === "string" && token.length > 0 ? token : null;
+  }
 
   function stopWatch(t) {
     if (t.watch) {
@@ -116,71 +127,6 @@ export function createSessionTailers(opts = {}) {
   }
 
   /**
-   * Bounded read: the last `maxBytes` of a file (session files can be
-   * multi-GB on long-lived sessions). When the file is bigger than the
-   * window, the first line of the returned buffer is partial — the caller
-   * must drop everything up to and including the first \n (same design as
-   * readSessionName in _shared/webui-state.mjs). Never throws: returns null
-   * on any error (the caller treats that as "retry later").
-   * @param {string} path
-   * @param {number} maxBytes
-   * @returns {Buffer | null}
-   */
-  function readTail(path, maxBytes) {
-    let st;
-    try {
-      st = statSync(path);
-    } catch {
-      return null;
-    }
-    const len = Math.min(st.size, maxBytes);
-    if (len === 0) return Buffer.alloc(0);
-    let fd;
-    try {
-      fd = openSync(path, "r");
-    } catch {
-      return null;
-    }
-    try {
-      const buf = Buffer.alloc(len);
-      const bytesRead = readSync(fd, buf, 0, len, st.size - len);
-      return buf.subarray(0, bytesRead);
-    } catch {
-      return null;
-    } finally {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close errors
-      }
-    }
-  }
-
-  /**
-   * Parse the complete JSONL entries in a file's tail window. When the file
-   * is bigger than the window, the partial first line is dropped. Never
-   * throws.
-   * @param {string} path
-   * @param {number} size — file size from the caller's own stat (for the
-   *   partial-first-line decision)
-   * @returns {Array<Record<string, unknown>> | null} null on read error
-   */
-  function tailEntries(path, size) {
-    const buf = readTail(path, tailBytes);
-    if (!buf) return null;
-    if (size > buf.length) {
-      // Window did not cover the whole file: first line is partial — drop
-      // everything up to and including the first \n (no \n at all: leave
-      // the buffer, the partial line just fails to parse).
-      const nl = buf.indexOf(0x0a);
-      if (nl >= 0) {
-        return parseLines(buf.subarray(nl + 1));
-      }
-    }
-    return parseLines(buf);
-  }
-
-  /**
    * Initialize a tailer against a file that exists NOW: history semantics.
    * Returns true on success (file read), false when the file is still
    * missing (tailer stays pending).
@@ -192,7 +138,7 @@ export function createSessionTailers(opts = {}) {
     } catch {
       return false; // still missing — the fallback poll retries
     }
-    const entries = tailEntries(t.path, st.size);
+    const entries = tailWindowEntries(t.path, st.size, tailBytes);
     if (!entries) return false; // raced the file — retry next poll
     // A pending tailer (file appeared later) must emit what it waited for —
     // the client's pane is open and promised the first flush (bounded: only
@@ -203,28 +149,9 @@ export function createSessionTailers(opts = {}) {
     } else {
       t.history = entries.slice(-historyLimit);
     }
-    t.offset = st.size; // live tailing continues from EOF (unchanged)
-    t.buffer = Buffer.alloc(0);
-    t.ino = st.ino;
-    t.mtimeMs = st.mtimeMs;
+    t.stream.moveTo(st); // live tailing continues from EOF (unchanged)
     startWatch(t);
     return true;
-  }
-
-  function parseLines(raw) {
-    const out = [];
-    const text = raw.toString("utf-8");
-    for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
-      let obj;
-      try {
-        obj = JSON.parse(line);
-      } catch {
-        continue; // malformed line — skip, never break the tail
-      }
-      if (obj && typeof obj === "object") out.push(obj);
-    }
-    return out;
   }
 
   function emit(t, entry) {
@@ -236,19 +163,6 @@ export function createSessionTailers(opts = {}) {
     }
   }
 
-  /** Consume a byte chunk: keep the partial line, emit complete lines. */
-  function consume(t, chunk) {
-    const data = Buffer.concat([t.buffer, chunk]);
-    const lastNl = data.lastIndexOf(0x0a);
-    if (lastNl < 0) {
-      t.buffer = data;
-      return;
-    }
-    t.buffer = data.slice(lastNl + 1);
-    const complete = data.slice(0, lastNl + 1);
-    for (const e of parseLines(complete)) emit(t, e);
-  }
-
   /** One fallback-poll pass: stat + read-from-offset. Never throws. */
   function pollOnce(t) {
     if (!t.path) return;
@@ -258,95 +172,70 @@ export function createSessionTailers(opts = {}) {
     } catch {
       return; // missing — retry next poll
     }
-    // Identity tracking for same-size rewrite detection (S8): computed
-    // BEFORE overwriting tracked fields so the comparison uses the old values.
-    const inoChanged = t.ino !== undefined && st.ino !== t.ino;
-    const sameSizeMtimeChanged =
-      st.size === t.offset &&
-      t.mtimeMs !== undefined &&
-      st.mtimeMs !== undefined &&
-      st.mtimeMs !== t.mtimeMs;
+    // Identity tracking for same-size rewrite detection (S8): classify
+    // using the OLD tracked values (see createByteTail in
+    // _shared/entry-stream.mjs) — computed before any update below.
+    const change = t.stream.classify(st);
     if (t.pending) {
       // The file exists now — resolve the wait: emit what accumulated (the
       // open pane was promised the first flush) and go live from EOF.
       // Accepted trade-off: a file that appears ALREADY large (beyond the
       // tail window) emits only the in-window entries — a fresh session is
       // normally tiny at its first flush, and we must not read multi-GB.
-      const entries = tailEntries(t.path, st.size);
+      const entries = tailWindowEntries(t.path, st.size, tailBytes);
       if (!entries) return; // read raced — stay pending, retry next poll
       t.pending = false;
       t.history = entries.slice(-historyLimit);
-      t.offset = st.size;
-      t.buffer = Buffer.alloc(0);
-      t.ino = st.ino;
-      t.mtimeMs = st.mtimeMs;
+      t.stream.moveTo(st);
       startWatch(t);
       for (const e of entries) emit(t, e);
       return;
     }
-    if (st.size < t.offset || inoChanged || sameSizeMtimeChanged) {
+    if (change === "shrink") {
       // truncated/rewritten in place — re-read ONLY the bounded tail window
       // (same helper + semantics as the initial-tail/pending paths; entries
       // older than the window are not re-emitted, and re-emitted in-window
       // entries are deduped client-side by entry id). Never read from 0:
       // the file may be multi-GB even after the shrink.
-      const entries = tailEntries(t.path, st.size);
+      const entries = tailWindowEntries(t.path, st.size, tailBytes);
       if (!entries) return; // read raced a rewrite — retry next poll
-      t.offset = st.size;
-      t.buffer = Buffer.alloc(0);
+      t.stream.moveTo(st);
       t.history = entries.slice(-historyLimit);
-      t.ino = st.ino;
-      t.mtimeMs = st.mtimeMs;
       for (const e of entries) emit(t, e);
       return;
     }
-    if (st.size === t.offset) {
-      t.ino = st.ino;
-      t.mtimeMs = st.mtimeMs;
+    if (change === "unchanged") {
+      t.stream.noteIdentity(st);
       return;
     }
-    let buf;
-    let bytesRead;
-    try {
-      const fd = openSync(t.path, "r");
-      try {
-        const len = Math.min(st.size - t.offset, MAX_APPEND_READ);
-        buf = Buffer.alloc(len);
-        bytesRead = readSync(fd, buf, 0, len, t.offset);
-      } finally {
-        closeSync(fd);
-      }
-    } catch {
-      return; // raced a rewrite — next poll retries
-    }
-    if (bytesRead === 0) return; // raced a rewrite (shrink) — next poll retries
-    t.offset += bytesRead;
-    t.ino = st.ino;
-    t.mtimeMs = st.mtimeMs;
-    consume(t, buf.subarray(0, bytesRead));
+    // appended: read the new bytes from the tracked offset (capped).
+    const chunk = t.stream.readAppend(t.path, st);
+    if (!chunk) return; // raced a rewrite (shrink) — next poll retries
+    for (const e of t.stream.feed(chunk)) emit(t, e);
   }
 
-  function makeTailer(pid, path) {
+  function makeTailer(pid, path, token) {
     return {
       pid,
       path: path && typeof path === "string" ? path : null,
+      /** Captured member instance token (null = legacy token-less). A
+       *  sync/re-POST seeing a different token at this pid = recycled pid
+       *  → the tailer is stopped, never retargeted (see the header). */
+      token: tok(token),
+      /** Byte-stream state (offset, partial-line buffer, stat identity) —
+       *  see createByteTail in _shared/entry-stream.mjs. */
+      stream: createByteTail(),
       watch: null,
       timer: null,
-      offset: 0,
-      buffer: Buffer.alloc(0),
       /** [] until first successful read; null = never read (pending) */
       history: null,
       /** file did not exist at tail time — emit entries when it appears */
       pending: false,
-      /** inode for same-size rewrite detection (S8); undefined until first stat */
-      ino: undefined,
-      /** mtimeMs for same-size rewrite detection (S8); undefined until first stat */
-      mtimeMs: undefined,
     };
   }
 
-  function startTailer(pid, path) {
-    const t = makeTailer(pid, path);
+  function startTailer(pid, path, token) {
+    const t = makeTailer(pid, path, token);
     if (t.path && !initFromExisting(t)) t.pending = true;
     t.timer = setInterval(() => {
       try {
@@ -368,21 +257,29 @@ export function createSessionTailers(opts = {}) {
     tailers.delete(pid);
   }
 
-  function tail(pid, sessionFile) {
+  function tail(pid, sessionFile, token) {
     const existing = tailers.get(pid);
     if (existing) {
-      // Re-POST (e.g. browser reconnect after failover): same tailer. If the
-      // fleet now reports a different path, sync() re-keys on its next pass —
-      // but apply it immediately for the reconnect case.
-      if (existing.path !== (sessionFile ?? null) && sessionFile) {
-        rekey(existing, sessionFile);
+      // Re-POST (e.g. browser reconnect after failover): same tailer. If
+      // the fleet now reports a different path, sync() re-keys on its next
+      // pass — but apply it immediately for the reconnect case.
+      if (existing.token !== tok(token)) {
+        // The pid was recycled (the original member's token is gone): STOP
+        // the old tailer and start fresh for the new instance at the new
+        // token — never keep streaming the old process's file, and never
+        // silently retarget the old tailer (see the header).
+        stopTailer(pid);
+      } else {
+        if (existing.path !== (sessionFile ?? null) && sessionFile) {
+          rekey(existing, sessionFile);
+        }
+        return {
+          history: existing.history ?? [],
+          ready: existing.history !== null,
+        };
       }
-      return {
-        history: existing.history ?? [],
-        ready: existing.history !== null,
-      };
     }
-    const t = startTailer(pid, sessionFile);
+    const t = startTailer(pid, sessionFile, token);
     return { history: t.history ?? [], ready: t.history !== null };
   }
 
@@ -390,8 +287,7 @@ export function createSessionTailers(opts = {}) {
   function rekey(t, newPath) {
     stopWatch(t);
     t.path = newPath;
-    t.offset = 0;
-    t.buffer = Buffer.alloc(0);
+    t.stream.resetOffset();
     // Existing file → quiet history semantics (no flood of an old session);
     // missing file → pending, emit live when the first flush lands.
     t.history = null;
@@ -402,8 +298,10 @@ export function createSessionTailers(opts = {}) {
 
   /**
    * Align tailers with the live fleet: drop tailers for gone members,
-   * re-key tailers whose sessionFile changed, resolve pending tailers whose
-   * member now reports a path.
+   * STOP tailers whose member re-registered under a DIFFERENT instance
+   * token (recycled pid — never retarget, see the header), re-key tailers
+   * whose sessionFile changed, resolve pending tailers whose member now
+   * reports a path.
    */
   function sync(members) {
     const byPid = new Map();
@@ -413,6 +311,15 @@ export function createSessionTailers(opts = {}) {
     for (const [pid, t] of [...tailers]) {
       const member = byPid.get(pid);
       if (!member) {
+        stopTailer(pid);
+        continue;
+      }
+      // Token identity: a different token at the same pid means the
+      // original member is gone and the pid was recycled — stop the
+      // tailer rather than re-keying it onto the new process's session
+      // file (a re-POST tail re-arms it at the new token; the pane's
+      // browser does that). Legacy token-less (null === null) is unchanged.
+      if (t.token !== tok(member.token)) {
         stopTailer(pid);
         continue;
       }

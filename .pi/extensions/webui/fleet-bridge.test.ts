@@ -569,3 +569,107 @@ describe("createSessionTailers", () => {
     }
   });
 });
+
+describe("createSessionTailers — instance token (recycled-pid defense)", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "lc-bridge-tok-"));
+    tmpRoots.push(dir);
+  });
+  afterEach(() => {
+    while (tmpRoots.length > 0) {
+      const p = tmpRoots.pop()!;
+      rmSync(p, { recursive: true, force: true });
+    }
+  });
+
+  it("sync STOPs a tailer whose member re-registered under a DIFFERENT token (never retargets); a re-POST at the new token re-arms", async () => {
+    const f1 = join(dir, "old.jsonl");
+    const f2 = join(dir, "new.jsonl");
+    writeFileSync(f1, line(entry("old")));
+    writeFileSync(f2, line(entry("new")));
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      // Start with the member's token from the fleet snapshot.
+      const { history, ready } = t.tail(11, f1, "tok-A");
+      expect(ready).toBe(true);
+      expect(history).toEqual([entry("old")]);
+      // Same token on the next sync pass → still tailed.
+      t.sync([{ pid: 11, sessionFile: f1, token: "tok-A" }]);
+      expect(t.tailedPids()).toEqual([11]);
+      // Recycled pid: a DIFFERENT token at the same pid, with a different
+      // session file. The tailer must be STOPPED, not re-keyed onto f2.
+      t.sync([{ pid: 11, sessionFile: f2, token: "tok-B" }]);
+      expect(t.tailedPids()).toEqual([]);
+      // …and it must not be streaming the new process's file: a live append
+      // to f2 is NOT delivered while stopped.
+      appendFileSync(f2, line(entry("live2")));
+      await sleep(120);
+      expect(got).toEqual([]);
+      // A re-POST tail (the pane's browser reconnects) re-arms a FRESH
+      // tailer for the new instance at the new token, on f2.
+      const re = t.tail(11, f2, "tok-B");
+      expect(re.ready).toBe(true);
+      expect(re.history).toEqual([entry("new"), entry("live2")]);
+      expect(t.tailedPids()).toEqual([11]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("re-POST tail at a DIFFERENT token starts a fresh tailer (never keeps streaming the old instance's file)", async () => {
+    const f1 = join(dir, "a.jsonl");
+    const f2 = join(dir, "b.jsonl");
+    writeFileSync(f1, line(entry("old")));
+    writeFileSync(f2, line(entry("new")));
+    const got: unknown[] = [];
+    const t = createSessionTailers({
+      onEntry: (_pid, e) => got.push(e),
+      pollMs: 25,
+    });
+    try {
+      t.tail(11, f1, "tok-A");
+      // Same token, different file → normal re-key (TUI /new behavior).
+      t.tail(11, f2, "tok-A");
+      appendFileSync(f2, line(entry("own2")));
+      await sleep(120);
+      expect(got.map((e) => (e as { id: string }).id)).toEqual(["own2"]);
+      got.length = 0;
+      // Different token → the old tailer is stopped; a fresh one starts on
+      // f2. The old file (f1) must stop streaming.
+      t.tail(11, f2, "tok-B");
+      appendFileSync(f1, line(entry("old-live")));
+      appendFileSync(f2, line(entry("new-live")));
+      await sleep(120);
+      expect(got.map((e) => (e as { id: string }).id)).toEqual(["new-live"]);
+      expect(t.tailedPids()).toEqual([11]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it("legacy token-less tailers are unchanged (null === null re-keys); a token APPEARING on the member stops them", async () => {
+    const f1 = join(dir, "a.jsonl");
+    const f2 = join(dir, "b.jsonl");
+    writeFileSync(f1, line(entry("old")));
+    writeFileSync(f2, line(entry("new")));
+    const t = createSessionTailers({ pollMs: 25 });
+    try {
+      // Legacy: no token anywhere → re-key keeps working exactly as before.
+      t.tail(11, f1);
+      t.sync([{ pid: 11, sessionFile: f2 }]);
+      expect(t.tailedPids()).toEqual([11]);
+      // A token APPEARING on the member entry (e.g. the legacy process
+      // upgraded and re-registered, or a foreign process at the pid) does
+      // not match the token-less tailer (null ≠ "tok") → stop.
+      t.sync([{ pid: 11, sessionFile: f2, token: "tok" }]);
+      expect(t.tailedPids()).toEqual([]);
+    } finally {
+      t.close();
+    }
+  });
+});

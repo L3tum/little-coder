@@ -78,7 +78,7 @@ export function pkgSettingsRoot() {
  * Read one settings file. Returns null when the file is missing, malformed,
  * or has no usable `little_coder` object — never throws.
  * @param {string} path
- * @returns {{namespace: unknown, defaultProjectTrust: string | null} | null}
+ * @returns {{namespace: Record<string, unknown> | null, defaultProjectTrust: string | null} | null}
  */
 export function readLittleCoderScope(path) {
   if (!existsSync(path)) return null;
@@ -91,7 +91,9 @@ export function readLittleCoderScope(path) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const ns = raw.little_coder;
   const namespace =
-    ns && typeof ns === "object" && !Array.isArray(ns) ? ns : null;
+    ns && typeof ns === "object" && !Array.isArray(ns)
+      ? /** @type {Record<string, unknown>} */ (ns)
+      : null;
   const dpt = raw.defaultProjectTrust;
   return {
     namespace,
@@ -102,13 +104,14 @@ export function readLittleCoderScope(path) {
 /**
  * Per-key merge: for each top-level key of `little_coder`, the first scope
  * (project → global → pkg) that HAS the key wins. No deep merge.
- * @param {unknown} project
- * @param {unknown} global
- * @param {unknown} pkg
+ * @param {Record<string, unknown> | null} project
+ * @param {Record<string, unknown> | null} global
+ * @param {Record<string, unknown> | null} pkg
  * @returns {Record<string, unknown>}
  */
 export function mergeNamespaces(project, global, pkg) {
   const scopes = [project, global, pkg].filter((s) => s !== null);
+  /** @type {Record<string, unknown>} */
   const merged = {};
   const keys = new Set();
   for (const scope of scopes) for (const k of Object.keys(scope)) keys.add(k);

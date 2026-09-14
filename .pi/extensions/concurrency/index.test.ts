@@ -5,7 +5,7 @@ vi.mock("../_shared/concurrency.mjs", () => ({
   releaseSlot: vi.fn(),
 }));
 
-import extension, { __resetConcurrencyExtensionTestState } from "./index.ts";
+import extension from "./index.ts";
 import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
 import { createMockPi } from "../_shared/test-mock.ts";
 
@@ -47,7 +47,9 @@ beforeEach(() => {
   acquireMock.mockResolvedValue({ ok: true, slotId: "session-slot" });
   releaseMock.mockReset();
   releaseMock.mockResolvedValue(undefined);
-  __resetConcurrencyExtensionTestState();
+  // Slot state lives inside the extension closure, and each test constructs
+  // a FRESH pi mock + fresh extension instance via setup(), so no module-
+  // level reset is needed — state is isolated per test.
 });
 
 // restore env in a final hook (module scope, runs after all tests)

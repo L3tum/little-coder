@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   mkdtempSync,
@@ -30,11 +30,16 @@ import {
   popMyOps,
   queueOp,
   listSessionsForCwd,
+  isCredentialRecord,
   expandHome,
   isAllowedDir,
   sessionDirForCwd,
   webUiStatePath,
+  getWebUiPort,
+  getWebUiUrl,
   MAX_OWNER_AGE_MS,
+  OWNER_RENEWAL_EVERY_TICKS,
+  OWNER_RENEWAL_THRESHOLD_MS,
   SESSIONS_LIST_MAX,
   WEBUI_PORT,
   WEBUI_STATE_FILE,
@@ -42,6 +47,7 @@ import {
 
 const tmpRoots: string[] = [];
 const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+const prevWebUiPort = process.env.WEBUI_PORT;
 let sleeper: ChildProcess | null = null;
 let sleeperPid: number | null = null;
 
@@ -102,6 +108,8 @@ afterEach(() => {
   stopSleeper();
   if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  if (prevWebUiPort === undefined) delete process.env.WEBUI_PORT;
+  else process.env.WEBUI_PORT = prevWebUiPort;
   while (tmpRoots.length > 0) {
     const p = tmpRoots.pop()!;
     rmSync(p, { recursive: true, force: true });
@@ -122,6 +130,63 @@ describe("webUiStatePath / WEBUI_PORT", () => {
     expect(readWebUiState()).toBeNull();
     writeRaw(webUiStatePath(), "[1, 2]");
     expect(readWebUiState()).toBeNull();
+  });
+});
+
+describe("getWebUiPort / getWebUiUrl (port override)", () => {
+  it("defaults to WEBUI_PORT (15151) when env and settings are absent", () => {
+    expect(getWebUiPort()).toBe(15151);
+    expect(getWebUiUrl()).toBe(`http://127.0.0.1:${WEBUI_PORT}`);
+  });
+
+  it("settings override (little_coder.web_ui_port) wins over the default", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({ little_coder: { web_ui_port: 4000 } }),
+    );
+    expect(getWebUiPort()).toBe(4000);
+    expect(getWebUiUrl()).toBe("http://127.0.0.1:4000");
+  });
+
+  it("env WEBUI_PORT wins over settings", () => {
+    process.env.WEBUI_PORT = "5000";
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({ little_coder: { web_ui_port: 4000 } }),
+    );
+    expect(getWebUiPort()).toBe(5000);
+  });
+
+  // Runs BEFORE any other test that leaves an invalid env value behind: the
+  // env warn latch is per-process, so this must observe the first warn.
+  it("warns ONCE across repeated calls on an invalid env port, falling through to settings", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      writeRaw(
+        settingsPath(),
+        JSON.stringify({ little_coder: { web_ui_port: 4000 } }),
+      );
+      for (const bad of ["abc", "-1", "70000", "12.5"]) {
+        process.env.WEBUI_PORT = bad;
+        // Every invalid env value silently falls through to settings.
+        expect(getWebUiPort(), bad).toBe(4000);
+      }
+      // One-time: env is still invalid, no further warns.
+      expect(getWebUiPort()).toBe(4000);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("falls through to the default when the env port is invalid and settings is absent", () => {
+    process.env.WEBUI_PORT = "99999"; // latch already tripped above: silent
+    expect(getWebUiPort()).toBe(WEBUI_PORT);
+  });
+
+  it("treats 0 (ephemeral) as a valid env port", () => {
+    process.env.WEBUI_PORT = "0";
+    expect(getWebUiPort()).toBe(0);
   });
 });
 
@@ -840,6 +905,259 @@ describe("queueOp / popMyOps", () => {
   });
 });
 
+describe("instance token (pid-recycling defense)", () => {
+  function memberOpsLen(): number {
+    const members = readStateRaw().members as Array<{ ops?: unknown[] }>;
+    return Array.isArray(members[0]?.ops) ? members[0].ops!.length : -1;
+  }
+
+  it("queueOp: correct token delivered, wrong token / missing token refused (no write)", async () => {
+    await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/me",
+      mode: "tui",
+      token: "tok-A",
+    });
+    expect(
+      (readStateRaw().members as Array<Record<string, unknown>>)[0].token,
+    ).toBe("tok-A");
+    // Correct token → delivered.
+    expect(
+      await queueOp(process.pid, { op: "compact" }, { token: "tok-A" }),
+    ).toEqual({ ok: true });
+    expect(memberOpsLen()).toBe(1);
+    // Wrong token → refused, no write.
+    expect(
+      await queueOp(process.pid, { op: "abort" }, { token: "tok-B" }),
+    ).toEqual({ ok: false, error: "member token mismatch" });
+    // Missing token against a token-bearing entry → refused, no write.
+    expect(await queueOp(process.pid, { op: "abort" })).toEqual({
+      ok: false,
+      error: "member token mismatch",
+    });
+    expect(memberOpsLen()).toBe(1);
+  });
+
+  it("queueOp: legacy token-less member accepts only a MISSING token", async () => {
+    await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/me",
+      mode: "tui",
+    });
+    // Legacy entry (no token) + undefined token → delivered.
+    expect(await queueOp(process.pid, { op: "compact" })).toEqual({
+      ok: true,
+    });
+    // Legacy entry + any concrete token → refused (no write).
+    expect(
+      await queueOp(process.pid, { op: "abort" }, { token: "tok-B" }),
+    ).toEqual({ ok: false, error: "member token mismatch" });
+    expect(memberOpsLen()).toBe(1);
+  });
+
+  it("popMyOps: own entry (pid + token match) consumes; foreign token at my pid (recycled pid) does NOT", async () => {
+    // Own entry: register with my token, queue under it, pop under it.
+    await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/me",
+      mode: "tui",
+      token: "mine",
+    });
+    expect(
+      await queueOp(process.pid, { op: "compact" }, { token: "mine" }),
+    ).toEqual({ ok: true });
+    const own = await popMyOps(process.pid, "mine");
+    expect(own).toMatchObject({ ok: true, ops: [{ op: "compact" }] });
+    expect(memberOpsLen()).toBe(0);
+
+    // Recycled-pid scenario: the file says my pid owns an entry carrying a
+    // FOREIGN token (the original process that queued these ops is gone —
+    // only a recycled pid explains the same live pid + different token).
+    // A fresh process (token "fresh") must NOT consume that entry's ops.
+    writeState({
+      owner: null,
+      members: [
+        {
+          pid: process.pid,
+          startedAt: 1,
+          cwd: "/me",
+          mode: "tui",
+          token: "dead-original",
+          ops: [{ id: "stale-1", op: "send", text: "x" }],
+        },
+      ],
+    });
+    const blocked = await popMyOps(process.pid, "fresh");
+    expect(blocked).toEqual({ ok: true, ops: [] });
+    // The foreign entry's stale ops are untouched (no write happened).
+    expect(memberOpsLen()).toBe(1);
+    // ...but MY registration under my own token takes the entry over and
+    // drops the stale ops (see the re-registration test below).
+  });
+
+  it("popMyOps: legacy token-less entry is consumed with a MISSING token only", async () => {
+    writeState({
+      owner: null,
+      members: [
+        {
+          pid: process.pid,
+          startedAt: 1,
+          cwd: "/me",
+          mode: "tui",
+          ops: [{ id: "stale-1", op: "compact" }],
+        },
+      ],
+    });
+    // Missing token matches the legacy entry.
+    const legacy = await popMyOps(process.pid);
+    expect(legacy).toMatchObject({ ok: true, ops: [{ op: "compact" }] });
+    // A concrete token does NOT match the legacy entry (no write).
+    writeState({
+      owner: null,
+      members: [
+        {
+          pid: process.pid,
+          startedAt: 1,
+          cwd: "/me",
+          mode: "tui",
+          ops: [{ id: "stale-2", op: "compact" }],
+        },
+      ],
+    });
+    const mismatched = await popMyOps(process.pid, "tok-B");
+    expect(mismatched).toEqual({ ok: true, ops: [] });
+    expect(memberOpsLen()).toBe(1);
+  });
+
+  it("re-registration under a FOREIGN token at my pid REPLACES the entry wholesale (stale ops dropped, startedAt reset)", async () => {
+    const deadStartedAt = 1;
+    const mineStartedAt = 5_000;
+    writeState({
+      owner: null,
+      members: [
+        {
+          pid: process.pid,
+          startedAt: deadStartedAt,
+          cwd: "/old-cwd",
+          mode: "tui",
+          token: "dead-original",
+          sessionFile: "/old/session.jsonl",
+          ops: [
+            { id: "stale-1", op: "send", text: "x" },
+            { id: "stale-2", op: "abort" },
+          ],
+        },
+      ],
+    });
+    await registerMember({
+      pid: process.pid,
+      startedAt: mineStartedAt,
+      cwd: "/new-cwd",
+      mode: "tui",
+      token: "mine",
+      sessionFile: "/new/session.jsonl",
+    });
+    const m = (readStateRaw().members as Array<Record<string, unknown>>)[0];
+    expect(m.token).toBe("mine");
+    // Whole-entry replacement: the dead instance's startedAt (which would
+    // let a recycled pid win the owner tie-break as "oldest") is reset to
+    // mine, and its stale ops queue is dropped.
+    expect(m.startedAt).toBe(mineStartedAt);
+    expect(m.cwd).toBe("/new-cwd");
+    expect(m.sessionFile).toBe("/new/session.jsonl");
+    expect(m.ops).toEqual([]);
+  });
+
+  it("re-registration with the SAME token (session switch) preserves startedAt + ops; a legacy entry upgrades to my token", async () => {
+    await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/me",
+      mode: "tui",
+      token: "mine",
+      sessionFile: "/a.jsonl",
+    });
+    expect(
+      await queueOp(process.pid, { op: "compact" }, { token: "mine" }),
+    ).toEqual({ ok: true });
+    // Same token, new session file: refresh only, startedAt + ops kept.
+    await registerMember({
+      pid: process.pid,
+      startedAt: 9_999,
+      cwd: "/me",
+      mode: "tui",
+      token: "mine",
+      sessionFile: "/b.jsonl",
+    });
+    let m = (readStateRaw().members as Array<Record<string, unknown>>)[0];
+    expect(m.startedAt).toBe(1);
+    expect(m.sessionFile).toBe("/b.jsonl");
+    expect((m.ops as unknown[]).length).toBe(1);
+
+    // Legacy entry (no token) picks up my token on re-registration.
+    writeState({
+      owner: null,
+      members: [
+        { pid: process.pid, startedAt: 2, cwd: "/me", mode: "tui", ops: [] },
+      ],
+    });
+    await registerMember({
+      pid: process.pid,
+      startedAt: 2,
+      cwd: "/me",
+      mode: "tui",
+      token: "mine",
+    });
+    m = (readStateRaw().members as Array<Record<string, unknown>>)[0];
+    expect(m.token).toBe("mine");
+    expect(m.startedAt).toBe(2);
+  });
+
+  it("claimOwnerIfWinner stores my token; assertOwner takes over a same-pid owner entry with a FOREIGN token and renews with the same token", async () => {
+    await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/me",
+      mode: "tui",
+      token: "mine",
+    });
+    const claimed = await claimOwnerIfWinner(process.pid, 1, "mine");
+    expect(claimed).toEqual({ ok: true });
+    const owner = readStateRaw().owner as Record<string, unknown>;
+    expect(owner.token).toBe("mine");
+
+    // Recycled-pid takeover: a same-pid owner entry with a FOREIGN token
+    // (the original owner died, its pid was reused) is taken over —
+    // re-stamped with MY startedAt + token, not ridden for 30 s.
+    const foreign = {
+      owner: {
+        pid: process.pid,
+        startedAt: 1,
+        claimedAt: "t",
+        renewedAt: Date.now(),
+        token: "dead-owner",
+      },
+      members: readStateRaw().members,
+    };
+    writeState(foreign);
+    const taken = await assertOwner(process.pid, 5_000, "mine");
+    expect(taken.ok).toBe(true);
+    const after = readStateRaw().owner as Record<string, unknown>;
+    expect(after.token).toBe("mine");
+    expect(after.startedAt).toBe(5_000);
+
+    // My own token: plain renewal, token unchanged.
+    const renewed = await assertOwner(process.pid, 5_000, "mine");
+    expect(renewed.ok).toBe(true);
+    expect((readStateRaw().owner as Record<string, unknown>).token).toBe(
+      "mine",
+    );
+  });
+});
+
 describe("expandHome / isAllowedDir (spawn whitelist)", () => {
   it("expands ~ and ~/x; leaves absolute paths; resolves relatives", () => {
     expect(expandHome("~")).toBe(homedir());
@@ -943,7 +1261,7 @@ describe("sessionDirForCwd / listSessionsForCwd / readSessionName", () => {
     }
   });
 
-  it("lists a member's own cwd sessions newest-first, with names", () => {
+  it("lists a member's own cwd sessions newest-first, with names", async () => {
     const agentDir = process.env.PI_CODING_AGENT_DIR!;
     const cwd1 = join(mkTmp("cwd1"), "proj");
     const cwd2 = join(mkTmp("cwd2"), "proj");
@@ -978,25 +1296,25 @@ describe("sessionDirForCwd / listSessionsForCwd / readSessionName", () => {
     utimesSync(fB, new Date(1_800_000_000_000), new Date(1_800_000_000_000));
     utimesSync(fC, new Date(1_750_000_000_000), new Date(1_750_000_000_000));
 
-    const list = listSessionsForCwd(cwd1, { agentDir });
+    const list = await listSessionsForCwd(cwd1, { agentDir });
     expect(list.map((s) => s.path)).toEqual([fB, fA]);
     expect(list[1].name).toBe("my session");
     expect(list[0].name).toBeNull();
 
     // cwd2's sessions must NOT leak into cwd1's picker.
-    const list2 = listSessionsForCwd(cwd2, { agentDir });
+    const list2 = await listSessionsForCwd(cwd2, { agentDir });
     expect(list2.map((s) => s.path)).toEqual([fC]);
   });
 
-  it("returns [] for a missing dir", () => {
-    expect(
+  it("returns [] for a missing dir (async, never throws)", async () => {
+    await expect(
       listSessionsForCwd(join(mkTmp("missing"), "x"), {
         agentDir: process.env.PI_CODING_AGENT_DIR!,
       }),
-    ).toEqual([]);
+    ).resolves.toEqual([]);
   });
 
-  it("caps the list at the SESSIONS_LIST_MAX NEWEST session files", () => {
+  it("caps the list at the SESSIONS_LIST_MAX NEWEST session files", async () => {
     expect(SESSIONS_LIST_MAX).toBe(100);
     const agentDir = process.env.PI_CODING_AGENT_DIR!;
     const dir = sessionDirForCwd("/proj-capped", agentDir);
@@ -1014,7 +1332,7 @@ describe("sessionDirForCwd / listSessionsForCwd / readSessionName", () => {
       utimesSync(p, t, t);
       paths.push(p);
     }
-    const list = listSessionsForCwd("/proj-capped", { agentDir });
+    const list = await listSessionsForCwd("/proj-capped", { agentDir });
     expect(list).toHaveLength(SESSIONS_LIST_MAX);
     // The 100 NEWEST: first = newest, last = the oldest that still fits.
     expect(list[0].path).toBe(paths[total - 1]);
@@ -1052,5 +1370,117 @@ describe("sessionDirForCwd / listSessionsForCwd / readSessionName", () => {
     );
     expect(readSessionName(big)).toBeNull();
     expect(readSessionName(join(root, "missing.jsonl"))).toBeNull();
+  });
+});
+
+describe("isCredentialRecord (shared v2 credential-record validator)", () => {
+  const SALT = "ab".repeat(32); // 64-hex (32-byte) salt
+  const HASH = "cd".repeat(32); // 64-hex (32-byte) hash
+  it("accepts a well-formed v2 record", () => {
+    expect(
+      isCredentialRecord({ v: 2, salt: SALT, iter: 100_000, hash: HASH }),
+    ).toBe(true);
+  });
+  it("rejects a legacy bare-hex sha256 (non-object)", () => {
+    expect(isCredentialRecord(HASH)).toBe(false);
+  });
+  it("rejects a wrong salt length / wrong v / non-integer or 0 iter / non-object iter", () => {
+    expect(
+      isCredentialRecord({ v: 2, salt: "ab".repeat(16), iter: 1, hash: HASH }),
+    ).toBe(false); // 32-hex salt
+    expect(isCredentialRecord({ v: 1, salt: SALT, iter: 1, hash: HASH })).toBe(
+      false,
+    ); // wrong v
+    expect(isCredentialRecord({ v: 2, salt: SALT, iter: 0, hash: HASH })).toBe(
+      false,
+    ); // iter 0 (not a positive iteration count)
+    expect(
+      isCredentialRecord({ v: 2, salt: SALT, iter: 1.5, hash: HASH }),
+    ).toBe(false); // non-integer iter
+    expect(
+      isCredentialRecord({ v: 2, salt: SALT, iter: "1", hash: HASH }),
+    ).toBe(false); // non-number iter
+    expect(
+      isCredentialRecord({
+        v: 2,
+        salt: SALT,
+        iter: 1,
+        hash: HASH.slice(0, 63),
+      }),
+    ).toBe(false); // 63-hex hash
+  });
+  it("rejects non-objects (null, array, string)", () => {
+    expect(isCredentialRecord(null)).toBe(false);
+    expect(isCredentialRecord([2, SALT, 1, HASH])).toBe(false);
+    expect(isCredentialRecord("{} ")).toBe(false);
+  });
+});
+
+describe("assertOwner renewal write-cadence (P3)", () => {
+  it("renews at most every K ticks and skips the write while fresh", async () => {
+    const K = OWNER_RENEWAL_EVERY_TICKS;
+    const threshold = OWNER_RENEWAL_THRESHOLD_MS;
+    // Derive the tick length from the A3-pinned constants (TICK_MS =
+    // MAX_OWNER_AGE_MS / OWNER_MISMATCH_GRACE = 30000 / 6 = 5000). This is
+    // exactly K * TICK_MS, so the renewal period is K ticks.
+    const tickMs = threshold / K;
+    expect(tickMs).toBe(5_000);
+
+    // Drive the clock so "ticks" advance deterministically (no fake timers —
+    // they would break the async proper-lockfile retry loop inside
+    // assertOwner). Date.now() stays monotonic and close to real time.
+    const dateSpy = vi.spyOn(Date, "now");
+    const t0 = Date.now();
+    dateSpy.mockImplementation(() => t0);
+
+    // Seed a live owner whose renewedAt is FRESH (no renewal needed yet).
+    writeState({
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t", renewedAt: t0 },
+      members: [],
+    });
+
+    let writes = 0;
+    const N = 12; // several full renewal periods (K ticks each)
+    for (let tick = 1; tick <= N; tick++) {
+      const now = t0 + tick * tickMs;
+      dateSpy.mockImplementation(() => now);
+      const res = await assertOwner(process.pid, 1);
+      expect(res.ok).toBe(true);
+      // A renewal write is observable ONLY as renewedAt jumping to `now`
+      // (assertOwner changes nothing else on the already-owner path). While
+      // fresh it skips the write and renewedAt stays at its last value.
+      const after = readStateRaw().owner as { renewedAt?: number };
+      if (after.renewedAt === now) writes++;
+    }
+
+    dateSpy.mockRestore();
+    // The renew path works (not skipped forever), reaping still applies, and
+    // the write cadence is at most one renewal per K ticks: N/K upper bound
+    // at K=3 (actually floor(N/(K+1))=3 — the strict `>` threshold adds one
+    // extra tick before the first renewal fires).
+    expect(writes).toBeGreaterThanOrEqual(1);
+    expect(writes).toBeLessThanOrEqual(Math.floor(N / K));
+    expect(writes).toBeLessThan(N);
+  });
+
+  it("still persists a reap of a dead member even while renewedAt is fresh", async () => {
+    // The skip path must not strand a reaped (dead) member: a reap that drops
+    // a dead member still triggers a write even when no renewal is due.
+    const dateSpy = vi.spyOn(Date, "now");
+    const t0 = Date.now();
+    dateSpy.mockImplementation(() => t0);
+    const dead = await getDeadPid();
+    writeState({
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t", renewedAt: t0 },
+      members: [{ pid: dead, startedAt: 1, cwd: "/a", mode: "tui", ops: [] }],
+    });
+    const res = await assertOwner(process.pid, 1);
+    expect(res.ok).toBe(true);
+    const st = readStateRaw();
+    // Owner renewedAt untouched (fresh — no renewal), but the dead member was
+    // reaped out of the persisted file.
+    expect((st.owner as { renewedAt?: number }).renewedAt).toBe(t0);
+    expect((st.members as Array<{ pid: number }>).length).toBe(0);
+    dateSpy.mockRestore();
   });
 });

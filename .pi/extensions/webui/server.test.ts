@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { createHash } from "node:crypto";
+import { createHash, pbkdf2Sync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +17,7 @@ import { webUiStatePath } from "../_shared/webui-state.mjs";
 
 const tmpRoots: string[] = [];
 const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+const prevWebUiPort = process.env.WEBUI_PORT;
 
 function mkTmp(name: string): string {
   const p = mkdtempSync(join(tmpdir(), `lc-webui-server-${name}-`));
@@ -215,11 +216,17 @@ function postOpsRaw(
 
 beforeEach(() => {
   process.env.PI_CODING_AGENT_DIR = mkTmp("agent");
+  // Hermeticity: every test binds an explicit port (0 or an injected
+  // EADDRINUSE one) — an inherited WEBUI_PORT must not leak into the
+  // default-port resolution.
+  delete process.env.WEBUI_PORT;
 });
 
 afterEach(() => {
   if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  if (prevWebUiPort === undefined) delete process.env.WEBUI_PORT;
+  else process.env.WEBUI_PORT = prevWebUiPort;
   while (liveDummies.length > 0) {
     liveDummies.pop()!();
   }
@@ -237,10 +244,17 @@ describe("startWebUiServer", () => {
       const res = await fetch(`${base}/`);
       expect(res.status).toBe(200);
       expect(res.headers.get("content-type")).toMatch(/text\/html/);
+      // L7: strict CSP on the HTML document (external scripts/styles only).
       // B1 anti-framing: a hostile local page must not be able to iframe
       // the loopback dashboard (fake password input over #authOverlay,
-      // click-through onto real controls).
-      expect(res.headers.get("content-security-policy")).toBe(
+      // click-through onto real controls) → frame-ancestors 'none'.
+      expect(res.headers.get("content-security-policy")).toContain(
+        "default-src 'self'",
+      );
+      expect(res.headers.get("content-security-policy")).toContain(
+        "script-src 'self'",
+      );
+      expect(res.headers.get("content-security-policy")).toContain(
         "frame-ancestors 'none'",
       );
       expect(res.headers.get("x-frame-options")).toBe("DENY");
@@ -262,8 +276,11 @@ describe("startWebUiServer", () => {
       // Static assets carry the nosniff + referrer hardening headers.
       expect(js.headers.get("x-content-type-options")).toBe("nosniff");
       expect(js.headers.get("referrer-policy")).toBe("no-referrer");
-      // …and the B1 anti-framing pair.
-      expect(js.headers.get("content-security-policy")).toBe(
+      // …and the L7 strict CSP + B1 anti-framing pair (same as the document).
+      expect(js.headers.get("content-security-policy")).toContain(
+        "default-src 'self'",
+      );
+      expect(js.headers.get("content-security-policy")).toContain(
         "frame-ancestors 'none'",
       );
       expect(js.headers.get("x-frame-options")).toBe("DENY");
@@ -301,6 +318,47 @@ describe("startWebUiServer", () => {
       ({ status, body } = await getJson(url));
       expect(status).toBe(200);
       expect(body).toEqual({ ok: true, ownerPid: 4242, owner: false });
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("P4: strong ETag + no-cache; 304 on If-None-Match; 200 after change", async () => {
+    const dir = mkTmp("etag");
+    const file = join(dir, "index.html");
+    writeFileSync(file, "<html>v1</html>");
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      staticDir: dir,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      // First GET: 200 with a strong opaque ETag + revalidate-via-ETag.
+      const res1 = await fetch(`${base}/`);
+      expect(res1.status).toBe(200);
+      const etag = res1.headers.get("etag");
+      expect(etag).toMatch(/^".*-\d+"$/); // "<mtimeMs>-<size>"
+      expect(res1.headers.get("cache-control")).toBe("no-cache");
+      expect(await res1.text()).toBe("<html>v1</html>");
+
+      // Revalidate unchanged: 304 with NO body, same ETag.
+      const res2 = await fetch(`${base}/`, {
+        headers: { "If-None-Match": etag },
+      });
+      expect(res2.status).toBe(304);
+      expect(res2.headers.get("etag")).toBe(etag);
+      expect(res2.headers.get("cache-control")).toBe("no-cache");
+      expect(await res2.text()).toBe("");
+
+      // Change size (and thus mtime) → new entity → 200 with a full body.
+      writeFileSync(file, "<html>v2-longer-content</html>");
+      const res3 = await fetch(`${base}/`);
+      expect(res3.status).toBe(200);
+      const etag3 = res3.headers.get("etag");
+      expect(etag3).not.toBe(etag);
+      expect(res3.headers.get("cache-control")).toBe("no-cache");
+      expect(await res3.text()).toBe("<html>v2-longer-content</html>");
     } finally {
       handle.close();
     }
@@ -1068,8 +1126,26 @@ describe("same-origin guard (CSRF) + hardening", () => {
 
 describe("password auth (getPasswordHash)", () => {
   const PASSWORD = "s3cret-9x";
-  const HASH = createHash("sha256").update(PASSWORD, "utf8").digest("hex");
-  const WRONG = createHash("sha256").update("wrong-pass").digest("hex");
+  const WRONG_PASSWORD = "wrong-pass";
+  const SALT = "ab".repeat(32); // 64-hex (32-byte) salt, fixed for the tests
+  const ITER = 100_000;
+  // The v2 credential record the server validates: pbkdf2(PASSWORD, salt,
+  // ITER, 32, sha256). A LEGACY 64-hex sha256 (the OLD scheme) is malformed.
+  const RECORD = {
+    v: 2,
+    salt: SALT,
+    iter: ITER,
+    hash: pbkdf2Sync(
+      PASSWORD,
+      Buffer.from(SALT, "hex"),
+      ITER,
+      32,
+      "sha256",
+    ).toString("hex"),
+  };
+  const LEGACY_HASH = createHash("sha256")
+    .update(PASSWORD, "utf8")
+    .digest("hex");
 
   it("no hash (omitted callback) → no auth required, ops work as today", async () => {
     writeState({ owner: null, members: [] });
@@ -1081,7 +1157,7 @@ describe("password auth (getPasswordHash)", () => {
         handle.port,
         { op: "untail", pid: 123 },
         {
-          "X-Web-UI-Token": WRONG,
+          "X-Web-UI-Password": WRONG_PASSWORD,
         },
       );
       expect(r.status).toBe(200);
@@ -1111,48 +1187,48 @@ describe("password auth (getPasswordHash)", () => {
     }
   });
 
-  it("hash set: 401 without/wrong token, 200 with the right one", async () => {
+  it("record set: 401 without/wrong/empty password, 200 with the right one", async () => {
     writeState({ owner: null, members: [] });
     const handle = await startWebUiServer({
       port: 0,
       pollMs: 60_000,
-      getPasswordHash: () => HASH,
+      getPasswordHash: () => RECORD,
     });
     try {
-      // (a) no token → 401 {ok:false,error:"password required"}.
+      // (a) no password header → 401 {ok:false,error:"password required"}.
       const none = await postOpsRaw(handle.port, { op: "untail", pid: 123 });
       expect(none.status).toBe(401);
       expect(none.body).toEqual({ ok: false, error: "password required" });
-      // (b) wrong token (valid hex, wrong password) → 401.
+      // (b) wrong password → 401.
       const wrong = await postOpsRaw(
         handle.port,
         { op: "untail", pid: 123 },
         {
-          "X-Web-UI-Token": WRONG,
+          "X-Web-UI-Password": WRONG_PASSWORD,
         },
       );
       expect(wrong.status).toBe(401);
       expect(wrong.body).toEqual({ ok: false, error: "password required" });
-      // A malformed token (not 64 hex) → 401 as well.
-      const malformed = await postOpsRaw(
+      // (b2) an EMPTY password header is rejected (401), not treated as unset.
+      const empty = await postOpsRaw(
         handle.port,
         {
           op: "untail",
           pid: 123,
         },
         {
-          "X-Web-UI-Token": "nope",
+          "X-Web-UI-Password": "",
         },
       );
-      expect(malformed.status).toBe(401);
-      // (c) correct token via HEADER → op runs (no Origin header =
+      expect(empty.status).toBe(401);
+      // (c) correct password via HEADER → op runs (no Origin header =
       // allowed by the same-origin rule, so a plain test-process fetch
       // stands in for the dashboard tab).
       const ok = await postOpsRaw(
         handle.port,
         { op: "untail", pid: 123 },
         {
-          "X-Web-UI-Token": HASH,
+          "X-Web-UI-Password": PASSWORD,
         },
       );
       expect(ok.status).toBe(200);
@@ -1186,11 +1262,11 @@ describe("password auth (getPasswordHash)", () => {
       const r = await postOpsRaw(handle.port, { op: "untail", pid: 123 });
       expect(r.status).toBe(401);
       expect(r.body).toEqual({ ok: false, error: "password required" });
-      // Even a well-formed header can't pass an unknown hash.
+      // Even a well-formed password header can't pass an unknown record.
       const withTok = await postOpsRaw(
         handle.port,
         { op: "untail", pid: 123 },
-        { "X-Web-UI-Token": HASH },
+        { "X-Web-UI-Password": PASSWORD },
       );
       expect(withTok.status).toBe(401);
       expect(withTok.body).toEqual({ ok: false, error: "password required" });
@@ -1211,24 +1287,24 @@ describe("password auth (getPasswordHash)", () => {
     const handle = await startWebUiServer({
       port: 0,
       pollMs: 60_000,
-      getPasswordHash: () => HASH,
+      getPasswordHash: () => RECORD,
     });
     try {
-      // (a) password set, /events WITHOUT a ticket → 401 (the durable digest
-      // is no longer accepted in the URL — no `?token=` form at all).
+      // (a) password set, /events WITHOUT a ticket → 401 (a credential is
+      // never accepted in the URL — no `?token=` form at all).
       const noTicket = await fetch(`http://127.0.0.1:${handle.port}/events`);
       expect(noTicket.status).toBe(401);
       expect(await noTicket.json()).toEqual({
         ok: false,
         error: "password required",
       });
-      // (b) mint: POST {op:"stream_ticket"} WITH the X-Web-UI-Token header
+      // (b) mint: POST {op:"stream_ticket"} WITH the X-Web-UI-Password header
       // → 200 {ok, ticket, ttlMs: 60000} (no owner/mgr gate — any
       // authenticated API client may mint; re-minted per (re)connect).
       const mint = await postOpsRaw(
         handle.port,
         { op: "stream_ticket" },
-        { "X-Web-UI-Token": HASH },
+        { "X-Web-UI-Password": PASSWORD },
       );
       expect(mint.status).toBe(200);
       const minted = mint.body as {
@@ -1293,14 +1369,14 @@ describe("password auth (getPasswordHash)", () => {
     const handle = await startWebUiServer({
       port: 0,
       pollMs: 60_000,
-      getPasswordHash: () => HASH,
+      getPasswordHash: () => RECORD,
       streamTicketTtlMs: 50, // test seam; production default is 60_000
     });
     try {
       const mint = await postOpsRaw(
         handle.port,
         { op: "stream_ticket" },
-        { "X-Web-UI-Token": HASH },
+        { "X-Web-UI-Password": PASSWORD },
       );
       expect(mint.status).toBe(200);
       const minted = mint.body as {
@@ -1345,14 +1421,14 @@ describe("password auth (getPasswordHash)", () => {
     const handle = await startWebUiServer({
       port: 0,
       pollMs: 60_000,
-      getPasswordHash: () => HASH,
+      getPasswordHash: () => RECORD,
       streamTicketTtlMs: 50, // test seam; production default is 60_000
     });
     try {
       const m1 = await postOpsRaw(
         handle.port,
         { op: "stream_ticket" },
-        { "X-Web-UI-Token": HASH },
+        { "X-Web-UI-Password": PASSWORD },
       );
       expect(m1.status).toBe(200);
       const t1 = (m1.body as { ticket: string }).ticket;
@@ -1362,7 +1438,7 @@ describe("password auth (getPasswordHash)", () => {
       const m2 = await postOpsRaw(
         handle.port,
         { op: "stream_ticket" },
-        { "X-Web-UI-Token": HASH },
+        { "X-Web-UI-Password": PASSWORD },
       );
       expect(m2.status).toBe(200);
       const t2 = (m2.body as { ticket: string }).ticket;
@@ -1391,7 +1467,7 @@ describe("password auth (getPasswordHash)", () => {
     const handle = await startWebUiServer({
       port: 0,
       pollMs: 60_000,
-      getPasswordHash: () => HASH,
+      getPasswordHash: () => RECORD,
       streamTicketsMax: 3, // test seam; production default is 1000
     });
     try {
@@ -1400,7 +1476,7 @@ describe("password auth (getPasswordHash)", () => {
         const m = await postOpsRaw(
           handle.port,
           { op: "stream_ticket" },
-          { "X-Web-UI-Token": HASH },
+          { "X-Web-UI-Password": PASSWORD },
         );
         expect(m.status).toBe(200);
         tickets.push((m.body as { ticket: string }).ticket);
@@ -1409,7 +1485,7 @@ describe("password auth (getPasswordHash)", () => {
       const over = await postOpsRaw(
         handle.port,
         { op: "stream_ticket" },
-        { "X-Web-UI-Token": HASH },
+        { "X-Web-UI-Password": PASSWORD },
       );
       expect(over.status).toBe(429);
       expect(over.body).toEqual({
@@ -1433,7 +1509,7 @@ describe("password auth (getPasswordHash)", () => {
       const again = await postOpsRaw(
         handle.port,
         { op: "stream_ticket" },
-        { "X-Web-UI-Token": HASH },
+        { "X-Web-UI-Password": PASSWORD },
       );
       expect(again.status).toBe(200);
     } finally {
@@ -1441,14 +1517,14 @@ describe("password auth (getPasswordHash)", () => {
     }
   });
 
-  it("malformed stored hash (not 64 lowercase hex) → FAIL CLOSED + one-time warn (S3)", async () => {
+  it("malformed stored value (bare string) → FAIL CLOSED + one-time warn (S3)", async () => {
     writeState({ owner: null, members: [] });
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const handle = await startWebUiServer({
         port: 0,
         pollMs: 60_000,
-        getPasswordHash: () => "abc", // hand-edited settings, wrong shape
+        getPasswordHash: () => "abc", // hand-edited settings, not a v2 record
       });
       try {
         const r1 = await postOpsRaw(handle.port, { op: "untail", pid: 123 });
@@ -1478,23 +1554,23 @@ describe("password auth (getPasswordHash)", () => {
     }
   });
 
-  it("UPPERCASE 64-hex hash is malformed (regex is lowercase-only) → 401 (S3)", async () => {
+  it("legacy bare 64-hex sha256 (old scheme) → MALFORMED → FAIL CLOSED + one-time warn", async () => {
     writeState({ owner: null, members: [] });
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const handle = await startWebUiServer({
         port: 0,
         pollMs: 60_000,
-        getPasswordHash: () => HASH.toUpperCase(),
+        getPasswordHash: () => LEGACY_HASH,
       });
       try {
-        // Even a header matching the stored (uppercase) value must NOT
-        // pass — the stored hash itself is rejected as malformed.
+        // Even a header matching the correct password must NOT pass — the
+        // stored legacy value is rejected as malformed (fail closed).
         const r = await postOpsRaw(
           handle.port,
           { op: "untail", pid: 123 },
           {
-            "X-Web-UI-Token": HASH.toUpperCase(),
+            "X-Web-UI-Password": PASSWORD,
           },
         );
         expect(r.status).toBe(401);
@@ -1508,21 +1584,117 @@ describe("password auth (getPasswordHash)", () => {
     }
   });
 
-  it("hash changes apply lazily without a server restart", async () => {
+  it("malformed OBJECT (wrong shape) → FAIL CLOSED + one-time warn (S3)", async () => {
     writeState({ owner: null, members: [] });
-    let hash: string | null = null;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // An object that is NOT a well-formed v2 record (wrong v, bad salt).
+      const handle = await startWebUiServer({
+        port: 0,
+        pollMs: 60_000,
+        getPasswordHash: () => ({
+          v: 2,
+          salt: "xyz",
+          iter: ITER,
+          hash: "ab".repeat(32),
+        }),
+      });
+      try {
+        const r = await postOpsRaw(
+          handle.port,
+          { op: "untail", pid: 123 },
+          { "X-Web-UI-Password": PASSWORD },
+        );
+        expect(r.status).toBe(401);
+        expect(r.body).toEqual({ ok: false, error: "password required" });
+        const ev = await fetch(`http://127.0.0.1:${handle.port}/events`);
+        expect(ev.status).toBe(401);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy.mock.calls[0]?.[0]).toMatch(
+          /web_ui_password_hash is malformed/,
+        );
+      } finally {
+        handle.close();
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("KDF cache: a repeat request for the same password does not re-derive", async () => {
+    writeState({ owner: null, members: [] });
+    // Injectable KDF: counts derivations but uses the real pbkdf2 so a
+    // wrong password yields a different digest (→ 401).
+    let kdfCalls = 0;
+    const kdf = (password: string, saltHex: string, iter: number) => {
+      kdfCalls += 1;
+      return pbkdf2Sync(
+        password,
+        Buffer.from(saltHex, "hex"),
+        iter,
+        32,
+        "sha256",
+      );
+    };
     const handle = await startWebUiServer({
       port: 0,
       pollMs: 60_000,
-      getPasswordHash: () => hash,
+      getPasswordHash: () => RECORD,
+      kdf: kdf as never,
+    });
+    try {
+      // First request derives (1 call) and passes.
+      const first = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { "X-Web-UI-Password": PASSWORD },
+      );
+      expect(first.status).toBe(200);
+      expect(kdfCalls).toBe(1);
+      // A second request with the SAME record + password is served from the
+      // single-slot cache — NO re-derive.
+      const second = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { "X-Web-UI-Password": PASSWORD },
+      );
+      expect(second.status).toBe(200);
+      expect(kdfCalls).toBe(1);
+      // A DIFFERENT password re-derives (the slot is keyed by record+password)
+      // and the digest mismatch → 401.
+      const third = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { "X-Web-UI-Password": WRONG_PASSWORD },
+      );
+      expect(third.status).toBe(401);
+      expect(kdfCalls).toBe(2);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("credential record changes apply lazily without a server restart", async () => {
+    writeState({ owner: null, members: [] });
+    let record: unknown = null;
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => record,
     });
     try {
       const open = await postOpsRaw(handle.port, { op: "untail", pid: 1 });
       expect(open.status).toBe(200);
-      hash = HASH;
+      record = RECORD;
       const locked = await postOpsRaw(handle.port, { op: "untail", pid: 1 });
       expect(locked.status).toBe(401);
-      hash = null; // "clear" — the NEXT request is open again
+      const unlocked = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { "X-Web-UI-Password": PASSWORD },
+      );
+      expect(unlocked.status).toBe(200);
+      record = null; // "clear" — the NEXT request is open again
       const reopened = await postOpsRaw(handle.port, { op: "untail", pid: 1 });
       expect(reopened.status).toBe(200);
     } finally {
@@ -2120,5 +2292,40 @@ describe("sanitizeErrorMessage (S11)", () => {
     expect(sanitizeErrorMessage("failed to write state.json")).toBe(
       "failed to write state.json",
     );
+  });
+
+  it("L5: masks a spaced path as one unit (no fragment leaks)", () => {
+    // A directory AND file with internal spaces: the entire run must become a
+    // single <path> — no fragment of "My Projects" or the filename survives.
+    const out = sanitizeErrorMessage(
+      "failed to open /home/user/My Projects/x/file.ts",
+    );
+    expect(out).toContain("<path>");
+    expect(out).not.toContain("My Projects");
+    expect(out).not.toContain("Projects");
+    expect(out).not.toContain("file.ts");
+    expect(out).not.toContain("/home");
+    // Trailing context after a colon separator stays (colon is not a
+    // path char), proving the mask stopped at the real path boundary.
+    const colon = sanitizeErrorMessage(
+      "open /home/user/My Projects/x/file.ts: no such file",
+    );
+    expect(colon).toContain("<path>");
+    expect(colon).not.toContain("My Projects");
+    expect(colon).not.toContain("file.ts");
+    expect(colon).toContain("no such file");
+  });
+
+  it("L5: normal (space-free) absolute paths still mask as before", () => {
+    // Unix absolute path — regression guard.
+    const u = sanitizeErrorMessage("failed to open /tmp/a=b/c+d/x");
+    expect(u).toContain("<path>");
+    expect(u).not.toContain("/tmp/a=b");
+    // Windows drive path — regression guard.
+    expect(sanitizeErrorMessage("bad path C:\\Users\\tom\\docs")).toContain(
+      "<path>",
+    );
+    // A single relative slash (a/b) is NOT a path — unchanged.
+    expect(sanitizeErrorMessage("ratio is a/b")).toBe("ratio is a/b");
   });
 });

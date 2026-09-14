@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "allowJs": true,
+    "checkJs": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    // ── checkJs ratchet: documented lower tier (starts green; tighten over time) ──
+    // noImplicitAny off: the .mjs tier predates JSDoc coverage; ~100 implicit-any
+    // sites remain as backlog. Re-enable once JSDoc @param/@returns coverage is done.
+    "noImplicitAny": false,
+    // strictNullChecks off: the .mjs tier relies on truthy/`?? null` idioms
+    // throughout; enabling would surface ~40 null-narrowing errors.
+    "strictNullChecks": false,
+    // useUnknownInCatchVariables off: catch blocks read err.message on the caught value.
+    "useUnknownInCatchVariables": false,
+    // Needed by .mjs files that import sibling .ts modules (subprocess-preload).
+    "allowImportingTsExtensions": true
+  },
+  "include": [".pi/extensions/_shared/*.mjs", ".pi/extensions/webui/*.mjs"]
+}

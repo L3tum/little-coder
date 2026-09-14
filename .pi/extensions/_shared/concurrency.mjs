@@ -315,7 +315,12 @@ export async function acquireSlot(opts = {}) {
     }
     // Pool full (mutate was a no-op): throttled notice, poll, re-read max,
     // retry (or degrade once maxWaitMs elapses, checked at the top of the loop).
-    count = slots.length;
+    // Display count comes from a REAPED view: for a full-pool no-op the
+    // returned document can still hold dead (unreaped) entries, which would
+    // inflate the "N running" notice. The admission decision inside the
+    // locked mutate already uses the reaped list and is unchanged.
+    const displaySlots = reapDeadSlots(slots);
+    count = displaySlots.length;
     if (onWait) {
       const now = Date.now();
       if (count !== lastCount || now - lastNotifyAt >= notifyThrottleMs) {

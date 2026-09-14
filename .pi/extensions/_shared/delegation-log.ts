@@ -138,6 +138,28 @@ export function safeFilePart(name: string): string {
 }
 
 /**
+ * Cap on the raw phase-label length fed into a sidecar filename. Phase
+ * labels are short agent/phase names ("RESEARCH", "COMPOSE (DRAFT)",
+ * "REVIEW-SYNTHESIS"), so the cap exists only to keep a pathological
+ * label from bloating the filename past filesystem limits.
+ */
+export const PHASE_FILE_PART_MAX_LEN = 64;
+
+/**
+ * The ONLY derivation from a phase label to its sidecar path segment:
+ * String-coerce, cap at PHASE_FILE_PART_MAX_LEN, then safeFilePart.
+ * The ledger entry's transcriptPath, the on-disk sidecar file, and any
+ * reader must all go through this function — the same label must yield
+ * the SAME segment at every derivation site, because a drift (a different
+ * sanitization or cap at one site) silently disables crash recovery: the
+ * run-state marker/ledger would point at a transcript file the reader
+ * never finds (or write one it never reads).
+ */
+export function phaseFilePart(phase: string): string {
+  return safeFilePart(String(phase).slice(0, PHASE_FILE_PART_MAX_LEN));
+}
+
+/**
  * Root of the sidecar tree: `~/.little-coder/delegations`, or
  * `LITTLE_CODER_DELEGATIONS_DIR` when set (a `~` prefix is expanded to the
  * home dir, mirroring the `PI_CODING_AGENT_DIR` convention). Tests use the
@@ -276,11 +298,14 @@ export const ORPHAN_RUNNING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 /**
  * mtime slack for the scan's cheap pre-filter (see scanDelegations): a
  * `state.json` not touched within ORPHAN_RUNNING_MAX_AGE_MS + this window
- * is skipped WITHOUT a full read. A `running` marker is written once at
- * run start, so mtime ≈ startedAt — the read is only skipped for markers
- * whose crash notification is long past actionable (it fired once, and the
- * notified.json dedupe marks every surfaced runId). 7 days keeps recent
- * crashes (user away a few days) fully covered.
+ * is skipped WITHOUT a full read ONLY when its runId is already in the
+ * notified.json dedupe set — the skip is safe precisely because the
+ * notification already fired for that run, so the read could only
+ * re-surface a run the dedupe already marked. An un-notified marker past
+ * the window is still read and surfaced once (one-time cost): without
+ * that, a crash whose user never started a session between the crash and
+ * this window would notify never. 7 days keeps recent crashes (user away
+ * a few days) fully covered.
  */
 export const ORPHAN_SCAN_MTIME_SLACK_MS = 7 * ORPHAN_RUNNING_MAX_AGE_MS;
 
@@ -293,9 +318,12 @@ export const ORPHAN_SCAN_MTIME_SLACK_MS = 7 * ORPHAN_RUNNING_MAX_AGE_MS;
  * ledger scan (the same run would otherwise notify twice).
  * The walk is cheap even on an unpruned tree: a `state.json` whose mtime
  * is older than ORPHAN_RUNNING_MAX_AGE_MS + ORPHAN_SCAN_MTIME_SLACK_MS is
- * stat-only and never fully read (its notification window has long passed
- * — the notified.json dedupe already marked any run that was ever
- * surfaced). Everything inside the window is read exactly as before.
+ * stat-only and never fully read — but ONLY when its runId is already in
+ * the notified.json dedupe set (loaded once per scan; the skip is safe
+ * because the notification already fired for that run). A marker past the
+ * window that was never notified is still read and surfaced (one-time
+ * cost, then deduped by the notified.json marker). Everything inside the
+ * window is read exactly as before.
  * Never deletes anything — sidecars are retained (the dir is safe for the
  * user to delete). Never throws — a missing root or a permission error
  * yields an empty list.
@@ -306,6 +334,11 @@ export function scanDelegations(
   excludeRunIds: ReadonlySet<string> = new Set(),
 ): OrphanedRun[] {
   const orphans: OrphanedRun[] = [];
+  // Load the notified-run dedupe set ONCE per scan: the mtime pre-filter
+  // may skip a full read only for markers the notification already fired
+  // for (an un-notified marker must be read even past the window, or its
+  // crash notification could be skipped forever).
+  const notified = readNotifiedRunIds(root);
   let sessionNames: string[];
   try {
     const rootSt = lstatSync(root);
@@ -338,13 +371,17 @@ export function scanDelegations(
         const runSt = lstatSync(runDir);
         if (!runSt.isDirectory()) continue;
         const stateSt = statSync(statePath);
-        // mtime pre-filter: skip the full read for markers far outside the
-        // notification window (run start is written into startedAt, and a
-        // `running` marker's file was written at that same moment, so mtime
-        // ≈ startedAt — a fresh or in-window marker can never be skipped).
+        // mtime pre-filter: skip the full read for markers that are BOTH
+        // far outside the notification window AND already marked notified
+        // (run start is written into startedAt, and a `running` marker's
+        // file was written at that same moment, so mtime ≈ startedAt — a
+        // fresh or in-window marker can never be skipped). An un-notified
+        // marker past the window is still read and surfaced once, then
+        // deduped by the notified.json marker.
         if (
           now - stateSt.mtimeMs >
-          ORPHAN_RUNNING_MAX_AGE_MS + ORPHAN_SCAN_MTIME_SLACK_MS
+            ORPHAN_RUNNING_MAX_AGE_MS + ORPHAN_SCAN_MTIME_SLACK_MS &&
+          notified.has(runId)
         ) {
           continue;
         }

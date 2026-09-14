@@ -275,6 +275,44 @@ describe("acquireSlot / releaseSlot", () => {
     await releaseSlot(secondRes.slotId);
   });
 
+  it("onWait reports the REAPED count, not the raw count, when the state file holds dead-pid slots", async () => {
+    writeRaw(
+      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+      JSON.stringify({ little_coder: { max_concurrency: 1 } }),
+    );
+    const deadPid = await getDeadPid();
+    // Raw count 3, reaped count 1 (only the live slot survives) — the pool
+    // is still full (1 >= max 1), so the waiter must queue and be told "1
+    // running", not "3 running".
+    writeRaw(
+      concurrencyStatePath(),
+      JSON.stringify({
+        slots: [
+          { slotId: "dead-1", pid: deadPid, startedAt: "t0" },
+          { slotId: "dead-2", pid: deadPid, startedAt: "t0" },
+          { slotId: "live-1", pid: process.pid, startedAt: "t0" },
+        ],
+      }),
+    );
+    const waits: Array<[number, number]> = [];
+    const waiter = acquireSlot({
+      onWait: (count, max) => waits.push([count, max]),
+      waitMs: 5,
+      notifyThrottleMs: 0,
+      maxWaitMs: 10_000,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(waits.length).toBeGreaterThan(0);
+    // Reaped count: only live-1 is alive (raw document had 3 slots).
+    expect(waits[0]).toEqual([1, 1]);
+    // Finish: free the live slot so the waiter can register, then release it.
+    await releaseSlot("live-1");
+    const res = await waiter;
+    expect(res.ok).toBe(true);
+    expect(res.slotId).toBeTruthy();
+    await releaseSlot(res.slotId);
+  });
+
   it("a live /max-concurrency bump unblocks a waiter without a release", async () => {
     writeRaw(
       join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),

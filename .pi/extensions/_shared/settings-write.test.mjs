@@ -212,7 +212,7 @@ describe("settings-write.mjs (shared locked atomic writer)", () => {
           updateSettingsFile(
             path,
             (doc) => {
-              doc.count = (doc.count ?? 0) + 1;
+              doc.count = /** @type {number} */ (doc.count ?? 0) + 1;
             },
             opts,
           ),

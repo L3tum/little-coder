@@ -7,15 +7,29 @@
 //     "v":       1,   // schema version; unknown FUTURE versions are
 //                     // rejected by normalizeState (treated as unusable)
 //     "owner":   { "pid": N, "startedAt": 1794357600000, "claimedAt": "iso",
-//                  "renewedAt"?: N } | null,
+//                  "renewedAt"?: N, "token"?: "uuid" } | null,
 //     "members": [
 //       { "pid": N, "startedAt": N, "cwd": "/abs", "sessionFile": "…jsonl"|null,
 //         "sessionName": "…"|null, "mode": "tui"|"web-rpc", "parentPid"?: N,
-//         "webChildId"?: N,
+//         "webChildId"?: N, "token"?: "uuid",
 //         "ops": [ { "id": "uuid", "op": "send"|"abort"|"compact",
 //                    "text"?: "…", "deliverAs"?: "steer"|"followUp" } ] }
 //     ]
 //   }
+//
+// INSTANCE TOKEN (per-process identity, additive — v stays 1): every
+// little-coder process mints ONE token (randomUUID) at extension load and
+// rides it in its member entry (`token`) and, when it claims ownership, in
+// the owner entry. Validation rule (queueOp, popMyOps): the stored token
+// and the passed token must AGREE — including both absent (legacy
+// pre-token entries accept only a missing token; a token-bearing entry
+// accepts only its exact token). Same-pid re-registration with a FOREIGN
+// token (only possible after pid recycling — pids are unique among live
+// processes) REPLACES the entry wholesale under the lock, dropping its
+// stale ops queue and restarting the startedAt tie-break key. A LIVE
+// same-pid owner entry with a foreign token (assertOwner) is TAKEN OVER
+// (re-stamped with the caller's startedAt + token). Reaping rules stay
+// pid/staleness-based (there is no way to query "is THIS token alive?").
 //
 // Design (see plans/webui-implementation-plan-v2.md):
 //   - Every read-reap-claim cycle runs under the shared proper-lockfile
@@ -42,10 +56,10 @@ import {
   openSync,
   readSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   statSync,
 } from "node:fs";
+import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -53,12 +67,86 @@ import { getAgentDir, readLittleCoderScope } from "./little-coder-settings.mjs";
 import { updateSettingsFile } from "./settings-write.mjs";
 import { pidAlive } from "./concurrency.mjs";
 
-/** Fixed loopback port for the fleet web-UI (hardcoded; the server enforces same-origin checks on /api/* + /events — see webui/server.mjs). */
+/**
+ * DEFAULT loopback port for the fleet web-UI (overridable — see
+ * getWebUiPort; the server enforces same-origin checks on /api/* + /events
+ * against the ACTUAL bound port — see webui/server.mjs).
+ */
 export const WEBUI_PORT = 15151;
 /** State file name (sibling of settings.json in the agent dir). */
 export const WEBUI_STATE_FILE = "little-coder-webui.json";
-/** Loopback URL shown in the banner, commands, and docs. */
-export const WEBUI_URL = `http://127.0.0.1:${WEBUI_PORT}`;
+/**
+ * Per-source "already warned" latches so a present-but-invalid port source
+ * warns AT MOST ONCE per process (the 5 s tick would otherwise spam the
+ * console on every call).
+ */
+const portWarned = { env: false, settings: false };
+
+/**
+ * Validate ONE web-UI port source. Absent (null/undefined, empty env
+ * string) → null silently. Present but invalid (not an integer,
+ * < 0, > 65535) → null, with a ONE-TIME console.warn (per-source latch in
+ * `portWarned`). A valid 0 comes back as 0 (ephemeral), so null is the
+ * "not a valid port" sentinel. Never throws.
+ * @param {unknown} raw the env string or the settings value
+ * @param {"env"|"settings"} warnKey which latch to use for the one-time warn
+ * @returns {number | null}
+ */
+function parsePortSource(raw, warnKey) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string" && raw.trim().length === 0) return null;
+  const value = typeof raw === "string" ? Number(raw.trim()) : raw;
+  if (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= 65535
+  ) {
+    return value;
+  }
+  if (!portWarned[warnKey]) {
+    portWarned[warnKey] = true;
+    console.warn(
+      `little-coder: ignoring invalid web-UI port ${JSON.stringify(raw)} — ` +
+        `must be an integer 0-65535; falling back to the next port source`,
+    );
+  }
+  return null;
+}
+
+/**
+ * Resolve the fleet web-UI port: `WEBUI_PORT` env var → global settings
+ * `little_coder.web_ui_port` → the default WEBUI_PORT (15151). Each source
+ * must be an integer 0 <= p <= 65535 (0 = ephemeral, allowed); a
+ * present-but-invalid source is silently skipped to the next, with a
+ * ONE-TIME console.warn per invalid source. GLOBAL scope only — a project
+ * scope must never steer the shared fleet dashboard's port (same rule as
+ * readWebUiSetting). The override exists so several users of one shared
+ * machine (separate $PI_CODING_AGENT_DIR per user) can each serve their
+ * dashboard on their own port instead of one squatting 15151. Never throws.
+ * @returns {number}
+ */
+export function getWebUiPort() {
+  const fromEnv = parsePortSource(process.env.WEBUI_PORT, "env");
+  if (fromEnv !== null) return fromEnv;
+  const scope = readLittleCoderScope(join(getAgentDir(), "settings.json"));
+  const fromSettings = parsePortSource(
+    scope?.namespace?.web_ui_port,
+    "settings",
+  );
+  if (fromSettings !== null) return fromSettings;
+  return WEBUI_PORT;
+}
+
+/**
+ * Loopback URL of the fleet web-UI at the RESOLVED port (see
+ * getWebUiPort): `http://127.0.0.1:<port>`. Shown in the banner, commands,
+ * and status output.
+ * @returns {string}
+ */
+export function getWebUiUrl() {
+  return `http://127.0.0.1:${getWebUiPort()}`;
+}
 /**
  * Tail window (bytes) used to look up a session's display name from the END
  * of its JSONL file (the latest `session_info` entry). Bounded on purpose —
@@ -67,9 +155,10 @@ export const WEBUI_URL = `http://127.0.0.1:${WEBUI_PORT}`;
 const SESSION_NAME_TAIL_BYTES = 256 * 1024;
 /**
  * Cap on how many session files listSessionsForCwd stats + tail-reads (the
- * resume picker shows RECENT sessions; the cap bounds worst-case sync I/O
- * to 100 × 256 KB). Applied after the mtime-desc sort, so the kept entries
- * are the NEWEST. (The async-fs migration is a documented follow-up.)
+ * resume picker shows RECENT sessions; the cap bounds worst-case I/O to
+ * 100 × 256 KB). Applied after the mtime-desc sort, so the kept entries
+ * are the NEWEST. listSessionsForCwd is async (fs/promises) so this I/O
+ * never blocks the owner event loop on the HTTP resume-picker path.
  */
 export const SESSIONS_LIST_MAX = 100;
 
@@ -125,8 +214,8 @@ export function updateWebUiState(mutate, opts) {
 /**
  * Normalize a raw parsed document into the expected shape (defensive: the
  * file may have been hand-edited or left by a crashed writer). Never throws.
- * @param {unknown} raw
- * @returns {{owner: {pid: number, startedAt: number, claimedAt: string} | null, members: Array<Record<string, unknown>>} | null}
+ * @param {{v?: number, owner?: {pid?: number, startedAt?: number, claimedAt?: string, renewedAt?: number, token?: string} | null, members?: Array<Record<string, unknown>>} | null} raw
+ * @returns {{owner: {pid: number, startedAt: number, claimedAt: string, renewedAt?: number, token?: string} | null, members: Array<Record<string, unknown>>} | null}
  *   null when the file is missing/malformed/unusable.
  */
 export function normalizeState(raw) {
@@ -146,6 +235,7 @@ export function normalizeState(raw) {
       : ownerRaw.renewedAt === undefined ||
         (typeof ownerRaw.renewedAt === "number" &&
           Date.now() - ownerRaw.renewedAt <= MAX_OWNER_AGE_MS);
+  /** @type {{pid: number, startedAt: number, claimedAt: string, renewedAt?: number, token?: string} | null} */
   const owner =
     ownerRaw &&
     typeof ownerRaw === "object" &&
@@ -164,6 +254,12 @@ export function normalizeState(raw) {
   // and commits it back; commitState passes state.owner through verbatim).
   if (owner && ownerRaw && typeof ownerRaw.renewedAt === "number") {
     owner.renewedAt = ownerRaw.renewedAt;
+  }
+  // The normalized owner keeps the instance token when present (claims
+  // write it; the assertOwner takeover path re-stamps it — see the header
+  // comment). Legacy owner entries (pre-token) normalize without one.
+  if (owner && ownerRaw && typeof ownerRaw.token === "string") {
+    owner.token = ownerRaw.token;
   }
   const members = Array.isArray(raw.members)
     ? raw.members.filter(
@@ -227,6 +323,35 @@ export function readWebUiSetting() {
 }
 
 /**
+ * Is `v` a well-formed v2 web-UI credential record — the salted PBKDF2
+ * record `/web-ui-password` stores (`{v:2, salt, iter, hash}`)? Pure shape
+ * check: a (non-array) object with `v === 2`, a 64-hex (32-byte) `salt`, a
+ * positive-integer `iter`, and a 64-hex (32-byte) `hash`. A legacy bare
+ * 64-hex sha256 (or any other shape) is MALFORMED, not a credential.
+ *
+ * Single source of truth for the format validation: the web-UI server's
+ * readPasswordHash (webui/server.mjs — the fail-closed gate) and the
+ * /web-ui command (webui/commands.ts) both import THIS function; do not
+ * re-implement the hex checks locally.
+ * @param {{v?: unknown, salt?: unknown, iter?: number, hash?: unknown} | null} v the raw stored settings value
+ * @returns {boolean}
+ */
+export function isCredentialRecord(v) {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    !Array.isArray(v) &&
+    v.v === 2 &&
+    typeof v.salt === "string" &&
+    /^[0-9a-f]{64}$/.test(v.salt) &&
+    Number.isInteger(v.iter) &&
+    v.iter > 0 &&
+    typeof v.hash === "string" &&
+    /^[0-9a-f]{64}$/.test(v.hash)
+  );
+}
+
+/**
  * Read the web-UI password hash (`little_coder.web_ui_password_hash`) from
  * the GLOBAL settings file only — same scope rule as readWebUiSetting: a
  * project scope must never grant or gate web-UI access. A stored value is
@@ -235,8 +360,9 @@ export function readWebUiSetting() {
  * present-but-malformed hash locks the dashboard (fail-closed) instead of
  * silently opening it (round-6 fix: the reader must never normalize
  * invalid → null, that made the fail-closed contract dead code). The
- * PLAINTEXT password is never stored — only its sha256 hex digest. Never
- * throws.
+ * PLAINTEXT password is never stored — the stored value is the v2 salted-
+ * PBKDF2 credential record `{ v: 2, salt, iter, hash }` (built by
+ * /web-ui-password; the server validates + re-derives it). Never throws.
  * @returns {unknown} null when unset, else the raw stored value
  */
 export function readWebUiPasswordHash() {
@@ -244,6 +370,75 @@ export function readWebUiPasswordHash() {
   const hash = scope?.namespace?.web_ui_password_hash;
   if (hash === null || hash === undefined) return null;
   return hash;
+}
+
+/**
+ * TTL backstop (ms) for the web-UI password read cache below. The PRIMARY
+ * freshness signal is the settings file's mtimeMs + size; the TTL is a
+ * safety net for the (rare) case where a rewrite lands on the same
+ * millisecond AND leaves the byte size unchanged, guaranteeing a re-read
+ * within this window regardless.
+ */
+const PASSWORD_HASH_CACHE_TTL_MS = 500;
+/**
+ * settings.json path → { key, cachedAt, value }. One entry per agent dir
+ * (keyed by the settings path, so a PI_CODING_AGENT_DIR change yields a fresh
+ * key — nothing leaks across it, and tests that mint a temp dir per case are
+ * isolated for free).
+ *
+ * `key` is the freshness key: `${mtimeMs}:${size}`, or null when the file is
+ * absent. Node's fs.Stats does NOT expose a nanosecond timestamp (mtimeNs
+ * is undefined — only the *Ms fields exist), so mtimeMs is the finest
+ * mtime resolution available; the size second-guards a same-millisecond
+ * rewrite, and the TTL bounds the remaining sub-millisecond same-size
+ * corner case.
+ */
+const passwordHashCache = new Map();
+
+/**
+ * Per-request (memoized) reader for the web-UI password hash. The ONLY
+ * difference from readWebUiPasswordHash() is the cache. The server consults
+ * its getPasswordHash() callback on EVERY /api/* and /events request (so a
+ * /web-ui-password set/clear applies without a restart), so leaving this
+ * unmemoized meant a synchronous readFileSync + JSON.parse of the GLOBAL
+ * settings file on every request (~3-4 blocking reads/s at idle, even with
+ * no password set). This memoizes the PARSED value, keyed by the settings
+ * path, and re-checks freshness CHEAPLY via statSync: mtimeMs + size
+ * unchanged AND younger than PASSWORD_HASH_CACHE_TTL_MS → reuse the cached
+ * value (no readFileSync/JSON.parse); otherwise re-read + re-parse and
+ * refresh the entry. The set/clear flow stays lazy-by-design: the atomic
+ * settings write changes mtimeMs (and usually the size), so the NEXT request
+ * re-reads and picks up the new value with no restart. A throw from the re-read PROPAGATES (readWebUiPasswordHash
+ * itself never throws — a malformed file resolves to null — but the server's
+ * readPasswordHash wraps the callback in try/catch and maps a throw to
+ * undefined = FAIL CLOSED, the three-state contract); an erroring read is
+ * never cached, so the next call retries. @returns {unknown} null when unset,
+ * else the raw stored value
+ */
+export function readWebUiPasswordHashCached() {
+  const path = join(getAgentDir(), "settings.json");
+  let key = null;
+  try {
+    const st = statSync(path);
+    key = `${st.mtimeMs}:${st.size}`;
+  } catch {
+    // missing file → password unset; cache the null keyed on "absent"
+  }
+  const now = Date.now();
+  const prev = passwordHashCache.get(path);
+  if (
+    prev &&
+    prev.key === key &&
+    now - prev.cachedAt <= PASSWORD_HASH_CACHE_TTL_MS
+  ) {
+    return prev.value; // possibly null — reuse the parsed value
+  }
+  // Miss: first read, mtime/size changed, TTL expired, or the file appeared
+  // or vanished. NOT wrapped in try/catch — a throw must propagate to the
+  // caller's fail-closed handling (see readPasswordHash in server.mjs).
+  const value = readWebUiPasswordHash();
+  passwordHashCache.set(path, { key, cachedAt: now, value });
+  return value;
 }
 
 /**
@@ -255,6 +450,38 @@ export function readWebUiPasswordHash() {
 export const MAX_OWNER_AGE_MS = 30_000;
 
 /**
+ * Owner renewal write-cadence (P3). The owner tick (index.ts, TICK_MS =
+ * 5 000 ms) re-asserts via assertOwner; previously it bumped+rewrote
+ * `renewedAt` on EVERY tick even when nothing else changed. assertOwner now
+ * skips the renewal write while the stored `renewedAt` is younger than
+ * OWNER_RENEWAL_THRESHOLD_MS, and only bumps+writes once it is older.
+ *
+ * Derivation (kept in lockstep by the A3 timing invariant asserted in
+ * webui/index.test.ts): MAX_OWNER_AGE_MS = OWNER_MISMATCH_GRACE * TICK_MS
+ * (30 000 = 6 * 5 000). We renew at most every OWNER_RENEWAL_EVERY_TICKS
+ * ticks (K = 3), i.e. write when `renewedAt` is older than K * TICK_MS =
+ * (K / GRACE) * MAX_OWNER_AGE_MS = (3/6) * 30 000 = 15 000 ms. Expressed as
+ * (K * MAX_OWNER_AGE_MS) / 6 so the value tracks MAX_OWNER_AGE_MS when the
+ * A3-pinned constants change.
+ *
+ * Worst-case LIVE staleness = (K+1) * TICK_MS = 4 * 5 000 = 20 000 ms —
+ * only 2/3 of the 30 000 ms reap threshold, so a healthy owner can NEVER be
+ * misread as stale by normalizeState.
+ *
+ * Failover is UNCHANGED: a dead owner's entry stops renewing, and
+ * normalizeState reclaims it once `renewedAt` age > MAX_OWNER_AGE_MS — a
+ * bound that does not depend on the write cadence. A dead owner's last
+ * written `renewedAt` is at most 20 000 ms old at the moment of death, so it
+ * is reaped within ≤ MAX_OWNER_AGE_MS of death, exactly as before (this
+ * change only widens the DISTRIBUTION of renewal writes, not the reap
+ * guarantee).
+ */
+export const OWNER_RENEWAL_EVERY_TICKS = 3;
+export const OWNER_RENEWAL_THRESHOLD_MS = Math.floor(
+  (OWNER_RENEWAL_EVERY_TICKS * MAX_OWNER_AGE_MS) / 6,
+);
+
+/**
  * Banner/`/web-ui status` read: is the feature enabled, and is there a LIVE
  * owner? Never throws.
  * @returns {{enabled: boolean, ownerPid: number | null, url: string}}
@@ -264,7 +491,7 @@ export function readWebUiStatus() {
   return {
     enabled: readWebUiSetting(),
     ownerPid: state && state.owner ? state.owner.pid : null,
-    url: WEBUI_URL,
+    url: getWebUiUrl(),
   };
 }
 
@@ -276,8 +503,36 @@ function sanitizeString(v, max = 8192) {
 }
 
 /**
+ * Coerce the per-process instance token: only a non-empty string passes
+ * (undefined otherwise). Bounded: tokens are UUIDs; a hand-edited absurd
+ * value must not bloat the state file every writer re-reads.
+ * @param {unknown} v
+ * @returns {string | undefined}
+ */
+function sanitizeToken(v) {
+  return typeof v === "string" && v.length > 0 && v.length <= 256
+    ? v
+    : undefined;
+}
+
+/**
+ * Instance-token match rule, shared by queueOp (enqueue) and popMyOps
+ * (consume): the entry's stored token and the passed token must AGREE —
+ * including BOTH absent (legacy pre-token entries: a missing token is
+ * accepted, any concrete one is rejected; a token-bearing entry accepts
+ * only its exact token, never a missing one). Never throws.
+ * @param {Record<string, unknown>} member a member entry
+ * @param {string | undefined} passed the token presented by the caller
+ * @returns {boolean}
+ */
+function memberTokenMatches(member, passed) {
+  const stored = typeof member.token === "string" ? member.token : null;
+  return stored === (typeof passed === "string" ? passed : null);
+}
+
+/**
  * Validate the caller-supplied fields of a member entry.
- * @param {{pid?: unknown, startedAt?: unknown, cwd?: unknown, mode?: unknown, parentPid?: unknown, sessionFile?: unknown, sessionName?: unknown, webChildId?: unknown}} fields
+ * @param {{pid?: unknown, startedAt?: unknown, cwd?: unknown, mode?: unknown, parentPid?: unknown, sessionFile?: unknown, sessionName?: unknown, webChildId?: unknown, token?: unknown}} fields
  * @returns {{ok: true, entry: Record<string, unknown>} | {ok: false, error: string}}
  */
 function sanitizeMemberFields(fields) {
@@ -321,25 +576,50 @@ function sanitizeMemberFields(fields) {
   ) {
     entry.webChildId = fields.webChildId;
   }
+  // Per-process instance token (see the header comment): kept only as a
+  // non-empty string, dropped otherwise (legacy callers pass none).
+  const token = sanitizeToken(fields.token);
+  if (token !== undefined) entry.token = token;
   return { ok: true, entry };
 }
 
 /**
  * Upsert this process's member entry (on session_start / tick). A re-
  * registration by the SAME pid (session switch) preserves the original
- * `startedAt` — the owner tie-break must never change mid-life. Dead-pid
- * members are reaped under the same lock. Never throws.
- * @param {{pid: number, startedAt: number, cwd: string, mode?: "tui"|"web-rpc", parentPid?: number, sessionFile?: string | null, sessionName?: string | null}} fields
+ * `startedAt` — the owner tie-break must never change mid-life. Same-pid
+ * re-registration under a FOREIGN token (pid recycling — the original
+ * process is dead, since pids are unique among live processes) REPLACES
+ * the entry wholesale under the same lock: stale ops dropped, startedAt
+ * reset to the registering process's (inheriting the dead instance's old
+ * startedAt would let a recycled pid win ownership elections as
+ * "oldest"). Dead-pid members are reaped under the same lock. Never throws.
+ * @param {{pid: number, startedAt: number, cwd: string, mode?: "tui"|"web-rpc", parentPid?: number, sessionFile?: string | null, sessionName?: string | null, token?: string}} fields
  * @param {{staleMs?: number, maxRetries?: number, retryDelayMs?: number}} [opts]
  * @returns {Promise<{ok: boolean, error?: string}>}
  */
 export async function registerMember(fields, opts) {
   const san = sanitizeMemberFields(fields);
-  if (!san.ok) return { ok: false, error: san.error };
+  if (san.ok === false) return { ok: false, error: san.error };
   const res = await updateWebUiState((doc) => {
     const state = normalizeState(doc) ?? { owner: null, members: [] };
     const existing = state.members.find((m) => m.pid === fields.pid);
     if (existing) {
+      // Instance-token identity (pid-recycling defense, see the header
+      // comment): a same-pid entry carrying a token this caller did NOT
+      // present belongs to a dead original (only a recycled pid explains a
+      // same-pid re-registration with a different/missing token). Replace
+      // the whole entry ATOMICALLY under this same locked read — its stale
+      // ops queue is dropped and the startedAt tie-break key restarts from
+      // THIS process's startedAt.
+      if (
+        typeof existing.token === "string" &&
+        existing.token !==
+          (typeof san.entry.token === "string" ? san.entry.token : undefined)
+      ) {
+        state.members.splice(state.members.indexOf(existing), 1, san.entry);
+        commitState(doc, state);
+        return;
+      }
       const nextSessionFile =
         san.entry.sessionFile ?? existing.sessionFile ?? null;
       const nextSessionName =
@@ -356,10 +636,19 @@ export async function registerMember(fields, opts) {
         existing.parentPid === nextParentPid &&
         Array.isArray(existing.ops)
       ) {
-        // Nothing to refresh (the 5 s tick re-registers even when idle):
-        // skip the write UNLESS reaping changed the document (a dead
-        // owner/member was dropped) — then persist the reaped state.
-        const changed = reapChanged(doc, state);
+        // Legacy upgrade: a token-less entry picks up the caller's token
+        // even when NOTHING ELSE changed (the 5 s tick re-registers with
+        // identical fields) — otherwise the entry would never get a token
+        // and token-validated delivery against it would stay refused
+        // forever. Applying a token is a change worth persisting.
+        let tokenUpgraded = false;
+        if (existing.token === undefined && san.entry.token !== undefined) {
+          existing.token = san.entry.token;
+          tokenUpgraded = true;
+        }
+        // Skip the write UNLESS something changed (reaping dropped a dead
+        // owner/member, or the token upgrade above) — then persist.
+        const changed = tokenUpgraded || reapChanged(doc, state);
         commitState(doc, state);
         return changed ? undefined : false;
       }
@@ -370,6 +659,12 @@ export async function registerMember(fields, opts) {
       existing.mode = san.entry.mode;
       if (san.entry.parentPid !== undefined)
         existing.parentPid = san.entry.parentPid;
+      // Legacy upgrade: an entry written before the token existed (or by a
+      // legacy caller) picks up the token on the next registration. The
+      // foreign-token case is handled by the wholesale replacement above.
+      if (existing.token === undefined && san.entry.token !== undefined) {
+        existing.token = san.entry.token;
+      }
       if (!Array.isArray(existing.ops)) existing.ops = [];
     } else {
       state.members.push(san.entry);
@@ -460,10 +755,11 @@ export function readMembers() {
  * fails, so ownership is never held without a server.
  * @param {number} myPid
  * @param {number} myStartedAt
+ * @param {string} [myToken] my per-process instance token (stored in the owner entry when the claim lands — the ownership side of the pid-recycling defense, see the header comment)
  * @param {{staleMs?: number, maxRetries?: number, retryDelayMs?: number}} [opts]
  * @returns {Promise<{ok: boolean, reason?: "owner-live"|"not-winner"|"bad-args", error?: string}>}
  */
-export async function claimOwnerIfWinner(myPid, myStartedAt, opts) {
+export async function claimOwnerIfWinner(myPid, myStartedAt, myToken, opts) {
   if (
     typeof myPid !== "number" ||
     !Number.isInteger(myPid) ||
@@ -512,6 +808,9 @@ export async function claimOwnerIfWinner(myPid, myStartedAt, opts) {
       startedAt: myStartedAt,
       claimedAt: new Date().toISOString(),
       renewedAt: Date.now(),
+      ...(sanitizeToken(myToken) !== undefined
+        ? { token: sanitizeToken(myToken) }
+        : {}),
     };
     doc.members = state.members;
   }, opts);
@@ -521,18 +820,23 @@ export async function claimOwnerIfWinner(myPid, myStartedAt, opts) {
 
 /**
  * Owner self-heal re-assert: under the lock, keep the entry when I already
- * own it (bumps `renewedAt` and writes on every call — the 5 s owner tick
- * keeps the staleness guard fresh), claim when no LIVE owner exists (write),
- * and refuse when a DIFFERENT live pid owns it (no write). The claim branch
+ * own it (bumps `renewedAt` per the renewal cadence and writes when due),
+ * claim when no LIVE owner exists (write), and refuse when a DIFFERENT
+ * live pid owns it (no write). Same-pid owner entry with a FOREIGN token
+ * (pid recycling — the original owner is dead, since pids are unique
+ * among live processes) is TAKEN OVER: re-stamped with the caller's
+ * startedAt + token (otherwise a recycled pid would inherit the dead
+ * instance's stale startedAt in the tie-break). The claim branch
  * (owner null) deliberately does NOT apply the oldest-member tie-break —
  * the current owner re-asserts even when an older TUI exists (self-heal by
  * design). Never throws.
  * @param {number} myPid
  * @param {number} myStartedAt
+ * @param {string} [myToken] my per-process instance token
  * @param {{staleMs?: number, maxRetries?: number, retryDelayMs?: number}} [opts]
  * @returns {Promise<{ok: boolean, claimed?: boolean, reason?: "owner-live"|"bad-args", error?: string}>}
  */
-export async function assertOwner(myPid, myStartedAt, opts) {
+export async function assertOwner(myPid, myStartedAt, myToken, opts) {
   if (
     typeof myPid !== "number" ||
     !Number.isInteger(myPid) ||
@@ -545,15 +849,52 @@ export async function assertOwner(myPid, myStartedAt, opts) {
   let reason;
   const res = await updateWebUiState((doc) => {
     const state = normalizeState(doc) ?? { owner: null, members: [] };
+    const myTok = sanitizeToken(myToken);
     if (state.owner && state.owner.pid === myPid) {
       reason = "already-owner";
-      // Renew: bump renewedAt every tick so the owner staleness guard (see
-      // normalizeState / MAX_OWNER_AGE_MS) never treats a healthy owner as
-      // dead. The write now happens every 5 s owner tick; registerMember
-      // already writes per tick, so this adds no new write pattern.
-      state.owner.renewedAt = Date.now();
+      // PID-RECYCLING TAKEOVER: a same-pid owner entry bearing a token I
+      // did NOT present cannot be mine — the only explanation is that the
+      // original owner died and its pid was reused (live pids are unique).
+      // Take the slot over immediately rather than riding the 30 s
+      // renewedAt staleness window: re-stamp with MY startedAt + token.
+      // Legacy cases are left alone: a token-less entry (pre-token file) or
+      // a token-less caller (legacy process) cannot be discriminated from
+      // "genuinely the same owner", so plain renewal applies.
+      const storedTok =
+        typeof state.owner.token === "string" ? state.owner.token : undefined;
+      if (
+        storedTok !== undefined &&
+        myTok !== undefined &&
+        storedTok !== myTok
+      ) {
+        state.owner = {
+          pid: myPid,
+          startedAt: myStartedAt,
+          claimedAt: new Date().toISOString(),
+          renewedAt: Date.now(),
+          token: myTok,
+        };
+        // The owner entry itself changed, so this always writes (a reap
+        // that dropped a dead member rides the same commit).
+        commitState(doc, state);
+        return;
+      }
+      // Renew (P3): bump renewedAt only once it is older than
+      // OWNER_RENEWAL_THRESHOLD_MS (at most every K ticks — see that
+      // constant's derivation). While it is still fresh, skip the write
+      // entirely — nothing changed, so no file rewrite. A reap that dropped
+      // a dead owner/member in this pass is still persisted (`changed`),
+      // because a reaped file must not linger. Reaping a DEAD owner is
+      // unaffected: it keys off renewedAt age > MAX_OWNER_AGE_MS,
+      // independent of this write cadence.
+      const stored = state.owner.renewedAt;
+      const now = Date.now();
+      const needsRenewal =
+        typeof stored !== "number" || now - stored > OWNER_RENEWAL_THRESHOLD_MS;
+      if (needsRenewal) state.owner.renewedAt = now;
+      const changed = reapChanged(doc, state);
       commitState(doc, state);
-      return undefined; // always write (the renewal)
+      return needsRenewal || changed ? undefined : false;
     }
     if (state.owner) {
       reason = "owner-live";
@@ -567,6 +908,7 @@ export async function assertOwner(myPid, myStartedAt, opts) {
       startedAt: myStartedAt,
       claimedAt: new Date().toISOString(),
       renewedAt: Date.now(),
+      ...(myTok !== undefined ? { token: myTok } : {}),
     };
     doc.members = state.members;
   }, opts);
@@ -640,12 +982,15 @@ const OP_TEXT_MAX = 16 * 1024;
  * client-supplied extras (e.g. the removed `forceLiteral`) are stripped so
  * junk never lands in the shared state file. Refused with
  * `{ok:false, error:"ops queue full"}` when the member's queue already has
- * OPS_QUEUE_MAX pending ops (no write), and with
+ * OPS_QUEUE_MAX pending ops (no write), with
  * `{ok:false, error:"member not found or dead"}` when the member is absent
- * or dead (no write). Never throws.
+ * or dead (no write), and with
+ * `{ok:false, error:"member token mismatch"}` when the presented instance
+ * token does not agree with the member entry's stored token under the
+ * shared-lock rule (see the header comment; no write). Never throws.
  * @param {number} pid
  * @param {{op: string, text?: string, deliverAs?: "steer"|"followUp"}} op
- * @param {{staleMs?: number, maxRetries?: number, retryDelayMs?: number}} [opts]
+ * @param {{staleMs?: number, maxRetries?: number, retryDelayMs?: number, token?: string}} [opts] `token` = the TARGET member's instance token (the caller's own snapshot read — delivery-time validation under the lock, NOT browser-supplied trust)
  * @returns {Promise<{ok: boolean, error?: string}>}
  */
 export async function queueOp(pid, op, opts) {
@@ -666,20 +1011,35 @@ export async function queueOp(pid, op, opts) {
   };
   let enqueued = false;
   let queueFull = false;
+  let tokenMismatch = false;
   const res = await updateWebUiState((doc) => {
     const state = normalizeState(doc) ?? { owner: null, members: [] };
     const member = state.members.find((m) => m.pid === pid);
     if (!member) return false; // absent or dead → refuse, no write
+    // Delivery-time identity check UNDER THE LOCK: even if the caller's
+    // snapshot was fresh at request time, a recycled pid that re-registered
+    // with a new token between the snapshot read and this locked write is
+    // rejected here (the op is refused, not misdelivered).
+    if (
+      !memberTokenMatches(
+        member,
+        typeof opts?.token === "string" ? opts.token : undefined,
+      )
+    ) {
+      tokenMismatch = true;
+      return false; // no write
+    }
     if (!Array.isArray(member.ops)) member.ops = [];
-    if (member.ops.length >= OPS_QUEUE_MAX) {
+    if (/** @type {unknown[]} */ (member.ops).length >= OPS_QUEUE_MAX) {
       queueFull = true;
       return false; // full → refuse, no write
     }
-    member.ops.push(entry);
+    /** @type {unknown[]} */ (member.ops).push(entry);
     enqueued = true;
     commitState(doc, state);
   }, opts);
   if (!res.ok) return { ok: false, error: res.error };
+  if (tokenMismatch) return { ok: false, error: "member token mismatch" };
   if (queueFull) return { ok: false, error: "ops queue full" };
   return enqueued
     ? { ok: true }
@@ -691,26 +1051,38 @@ export async function queueOp(pid, op, opts) {
  * lock-FREE read first; when I have no ops this returns [] without touching
  * the lock (the 250 ms poll must not hammer the shared lock). Only when ops
  * are pending does it take the lock and pop only THIS pid's ops.
- * Never throws.
+ * Instance token: `token` is MY per-process token (the one I registered
+ * with). If the entry at my pid carries a DIFFERENT token (a recycled pid —
+ * the original process that queued those ops is long gone), I must NOT
+ * consume that entry's ops — neither on the fast path nor under the lock
+ * (the foreign entry's ops stay until the owner's queue cap or the dead
+ * original's reap). A legacy token-less entry is consumed with a missing
+ * token only (see the header comment's match rule). Never throws.
  * @param {number} pid
+ * @param {string} [token] my per-process instance token
  * @param {{staleMs?: number, maxRetries?: number, retryDelayMs?: number}} [opts]
  * @returns {Promise<{ok: boolean, ops: Array<Record<string, unknown>>, error?: string}>}
  */
-export async function popMyOps(pid, opts) {
+export async function popMyOps(pid, token, opts) {
   let pending = 0;
+  let tokenBlocked = false;
   try {
     const state = readWebUiState();
     const member = state?.members.find((m) => m.pid === pid);
+    if (member && !memberTokenMatches(member, token)) tokenBlocked = true;
     pending = Array.isArray(member?.ops) ? member.ops.length : 0;
   } catch {
     pending = 0;
   }
-  if (pending === 0) return { ok: true, ops: [] };
+  if (pending === 0 || tokenBlocked) return { ok: true, ops: [] };
   let popped = [];
   const res = await updateWebUiState((doc) => {
     const state = normalizeState(doc) ?? { owner: null, members: [] };
     const member = state.members.find((m) => m.pid === pid);
-    if (!member || !Array.isArray(member.ops) || member.ops.length === 0) {
+    // Same identity check under the lock (re-validated: the lock-free read
+    // is advisory, this is the commit point).
+    if (!member || !memberTokenMatches(member, token)) return false;
+    if (!Array.isArray(member.ops) || member.ops.length === 0) {
       return false; // nothing to pop → no write
     }
     popped = member.ops;
@@ -801,17 +1173,24 @@ export function sessionDirForCwd(cwd, agentDir) {
  * with the display name when recoverable from the file's `session_info`
  * entries (bounded tail read — display-only heuristic). At most
  * SESSIONS_LIST_MAX (100) NEWEST entries are stat + tail-read (the resume
- * picker only shows recent sessions; the cap bounds worst-case sync I/O).
- * Missing dir → []. Never throws.
+ * picker only shows recent sessions; the cap bounds worst-case I/O to
+ * 100 × 256 KB).
+ *
+ * ASYNC (fs/promises): the owner's HTTP server dispatches this on the
+ * "sessions" RPC (resume picker), so a synchronous readdir/stat/open/read
+ * loop of up to 100 × 256 KB would block the owner event loop for every
+ * HTTP request in flight. Same semantics as the former sync version:
+ * identical caps, newest-first order, fail-soft — missing dir → [] and
+ * never throws.
  * @param {string} cwd
  * @param {{agentDir?: string}} [opts]
- * @returns {Array<{path: string, mtimeMs: number, name: string | null}>}
+ * @returns {Promise<Array<{path: string, mtimeMs: number, name: string | null}>>}
  */
-export function listSessionsForCwd(cwd, opts) {
+export async function listSessionsForCwd(cwd, opts) {
   const dir = sessionDirForCwd(cwd, opts?.agentDir);
   let entries;
   try {
-    entries = readdirSync(dir).filter((f) => f.endsWith(".jsonl"));
+    entries = (await readdir(dir)).filter((f) => f.endsWith(".jsonl"));
   } catch {
     return [];
   }
@@ -820,7 +1199,7 @@ export function listSessionsForCwd(cwd, opts) {
     const path = join(dir, f);
     let st;
     try {
-      st = statSync(path);
+      st = await stat(path);
     } catch {
       continue;
     }
@@ -830,9 +1209,43 @@ export function listSessionsForCwd(cwd, opts) {
   out.sort((a, b) => b.mtimeMs - a.mtimeMs);
   out.length = Math.min(out.length, SESSIONS_LIST_MAX);
   for (const s of out) {
-    s.name = readSessionName(s.path);
+    s.name = await readSessionNameAsync(s.path);
   }
   return out;
+}
+
+/**
+/**
+ * Parse the LATEST `session_info` entry's name out of a (possibly partial)
+ * tail of a session file. `droppedPartialLine` (true when the file was
+ * larger than the SESSION_NAME_TAIL_BYTES window) means the first line of
+ * `text` is a fragment and is skipped. Pure (no I/O) — shared by the sync
+ * and async tail readers below. Returns null when no name is recoverable.
+ * @param {string} text
+ * @param {boolean} droppedPartialLine
+ * @returns {string | null}
+ */
+function parseSessionNameTail(text, droppedPartialLine) {
+  if (droppedPartialLine) {
+    const nl = text.indexOf("\n");
+    if (nl >= 0) text = text.slice(nl + 1); // drop the partial first line
+  }
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (entry && typeof entry === "object" && entry.type === "session_info") {
+      const name = typeof entry.name === "string" ? entry.name.trim() : "";
+      return name.length > 0 ? name : null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -857,26 +1270,8 @@ export function readSessionName(path) {
     fd = openSync(path, "r");
     const buf = Buffer.alloc(len);
     const bytesRead = readSync(fd, buf, 0, len, size - len);
-    let text = buf.toString("utf-8", 0, bytesRead);
-    if (len < size) {
-      const nl = text.indexOf("\n");
-      if (nl >= 0) text = text.slice(nl + 1); // drop the partial first line
-    }
-    const lines = text.split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      let entry;
-      try {
-        entry = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (entry && typeof entry === "object" && entry.type === "session_info") {
-        const name = typeof entry.name === "string" ? entry.name.trim() : "";
-        return name.length > 0 ? name : null;
-      }
-    }
+    const text = buf.toString("utf-8", 0, bytesRead);
+    return parseSessionNameTail(text, len < size);
   } catch {
     return null;
   } finally {
@@ -886,5 +1281,36 @@ export function readSessionName(path) {
       // already closed
     }
   }
-  return null;
+}
+
+/**
+ * Async (fs/promises) twin of readSessionName — identical bounded-tail
+ * semantics, sharing parseSessionNameTail. Used by listSessionsForCwd so
+ * the resume-picker path never blocks the owner event loop. Returns null
+ * when absent/unrecoverable. Never rejects.
+ * @param {string} path
+ * @returns {Promise<string | null>}
+ */
+async function readSessionNameAsync(path) {
+  let fh;
+  try {
+    fh = await open(path, "r");
+    const size = (await fh.stat()).size;
+    if (size === 0) return null;
+    const len = Math.min(size, SESSION_NAME_TAIL_BYTES);
+    const buf = Buffer.alloc(len);
+    const { bytesRead } = await fh.read(buf, 0, len, size - len);
+    const text = buf.toString("utf-8", 0, bytesRead);
+    return parseSessionNameTail(text, len < size);
+  } catch {
+    return null;
+  } finally {
+    if (fh) {
+      try {
+        await fh.close();
+      } catch {
+        // already closed
+      }
+    }
+  }
 }

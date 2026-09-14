@@ -8,7 +8,8 @@
  *     (all reads/writes under the shared proper-lockfile lock);
  *   - when `little_coder.web_ui` is enabled and no live owner exists,
  *     claims ownership (tie-break: oldest startedAt, then lower pid, decided
- *     inside ONE locked read) and serves http://127.0.0.1:15151;
+ *     inside ONE locked read) and serves the resolved loopback port (default
+ *     http://127.0.0.1:15151; WEBUI_PORT / little_coder.web_ui_port override);
  *   - `/web-ui on|off|status` and `/web-ui-dirs add|rm|list` commands;
  *   - the 500 ms ops poll for attached-TUI members (send/abort/compact),
  *     dispatched via the retained session-start context;
@@ -22,13 +23,13 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-  WEBUI_PORT,
   assertOwner,
   claimOwnerIfWinner,
+  getWebUiPort,
   listSessionsForCwd,
   popMyOps,
   readMembers,
-  readWebUiPasswordHash,
+  readWebUiPasswordHashCached,
   readWebUiSetting,
   readWebUiState,
   registerMember,
@@ -36,6 +37,7 @@ import {
   removeMember,
 } from "../_shared/webui-state.mjs";
 import { pidAlive } from "../_shared/concurrency.mjs";
+import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startWebUiServer, type WebUiServerHandle } from "./server.mjs";
@@ -47,7 +49,21 @@ import { registerWebUiCommands } from "./commands.ts";
 const WWW_DIR = join(dirname(fileURLToPath(import.meta.url)), "www");
 
 const STARTED_AT = Date.now();
-const TICK_MS = 5_000;
+/**
+ * Per-process instance token (minted ONCE at extension load — per PROCESS,
+ * not per session): rides my member entry + owner claim, is validated at
+ * op delivery (queueOp/popMyOps) and by the tailer sync (fleet-bridge),
+ * and is passed to web children via LITTLE_CODER_OWNER_TOKEN so a child can
+ * tell "my owner renewed late" from "my owner's pid was recycled". See the
+ * header comment of _shared/webui-state.mjs.
+ */
+export const MY_MEMBER_TOKEN = randomUUID();
+/** Owner tick interval (ms). A3 timing invariant (tested in index.test.ts):
+ *  OWNER_MISMATCH_GRACE * TICK_MS === MAX_OWNER_AGE_MS (6 * 5000 = 30000). */
+export const TICK_MS = 5_000;
+/** Consecutive owner-mismatch ticks before a web child concludes its owner's
+ *  pid was reused and shuts down. Part of the A3 timing invariant above. */
+export const OWNER_MISMATCH_GRACE = 6;
 const OPS_POLL_MS = 500;
 const HEALTH_TIMEOUT_MS = 500;
 /** Consecutive failed health probes before the server is closed+restarted. */
@@ -69,6 +85,14 @@ function webChildOwnerPid(): number | undefined {
   return Number.isInteger(n) && n > 0 ? n : undefined;
 }
 
+/** The owner's instance token, set by the owner at spawn (new owners only;
+ *  undefined for children of legacy owners — the token check then falls
+ *  back to the pid-only rule). */
+function webChildOwnerToken(): string | undefined {
+  const t = process.env.LITTLE_CODER_OWNER_TOKEN;
+  return typeof t === "string" && t.length > 0 ? t : undefined;
+}
+
 async function healthCheck(port: number, ownerPid: number): Promise<boolean> {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/health`, {
@@ -87,6 +111,7 @@ export default function (pi: ExtensionAPI) {
 
   const webChild = isWebChild();
   const childOwnerPid = webChild ? webChildOwnerPid() : undefined;
+  const childOwnerToken = webChild ? webChildOwnerToken() : undefined;
 
   let retainedCtx: ExtensionContext | null = null;
   let mode: "tui" | "rpc" | "json" | "print" | null = null;
@@ -101,7 +126,6 @@ export default function (pi: ExtensionAPI) {
   // owner-staleness window), riding out election gaps where owner is
   // briefly null during failover.
   let ownerMismatchStreak = 0;
-  const OWNER_MISMATCH_GRACE = 6;
   let activeRpcMgr: RpcChildManager | null = null;
   let activeOwnerControls: OwnerControls | null = null;
   let tickRunning = false;
@@ -116,14 +140,17 @@ export default function (pi: ExtensionAPI) {
    *  one-shot latch went silent after the first failure, leaving a wedged
    *  owner squatting the port a permanent, un-surfaced outage. */
   async function notifyPortBusy(): Promise<void> {
+    // The resolved port (env/settings override aware) — the message must
+    // name the port the owner actually tried to bind.
+    const port = getWebUiPort();
     try {
-      const res = await fetch(`http://127.0.0.1:${WEBUI_PORT}/health`, {
+      const res = await fetch(`http://127.0.0.1:${port}/health`, {
         signal: AbortSignal.timeout(750),
       });
       const body = (await res.json()) as { ownerPid?: number };
       if (typeof body.ownerPid === "number") {
         notify(
-          `web-UI: port ${WEBUI_PORT} busy — held by pid ${body.ownerPid} (the recorded owner is stale; kill it or use /web-ui force-release; lsof -i :${WEBUI_PORT})`,
+          `web-UI: port ${port} busy — held by pid ${body.ownerPid} (the recorded owner is stale; kill it or use /web-ui force-release; lsof -i :${port})`,
           "warning",
         );
         return;
@@ -132,7 +159,7 @@ export default function (pi: ExtensionAPI) {
       // no /health answer — generic message below
     }
     notify(
-      `web-UI: port ${WEBUI_PORT} is busy — not owning the server (lsof -i :${WEBUI_PORT} to find the holder)`,
+      `web-UI: port ${port} is busy — not owning the server (lsof -i :${port} to find the holder)`,
       "warning",
     );
   }
@@ -159,6 +186,10 @@ export default function (pi: ExtensionAPI) {
       startedAt: STARTED_AT,
       cwd: retainedCtx?.cwd ?? process.cwd(),
       mode: (webChild ? "web-rpc" : "tui") as "tui" | "web-rpc",
+      // Per-process instance token (see MY_MEMBER_TOKEN): persists in the
+      // member entry; a same-pid re-registration under a foreign token
+      // (recycled pid) replaces the entry wholesale instead of merging.
+      token: MY_MEMBER_TOKEN,
       ...(childOwnerPid ? { parentPid: childOwnerPid } : {}),
       ...(Number.isInteger(wcid) && wcid > 0 ? { webChildId: wcid } : {}),
       ...(sessionFile ? { sessionFile } : {}),
@@ -201,13 +232,23 @@ export default function (pi: ExtensionAPI) {
       // the H6 grandchild sweep can't reach it either). The owner entry
       // is renewed every 5 s by the live owner (MAX_OWNER_AGE_MS 30 s
       // staleness), so a stale/mismatched entry means the recorded owner
-      // is no longer actively owning. NOTE: a brief ownerless fleet is
-      // NOT an orphan — the grace window (OWNER_MISMATCH_GRACE
-      // consecutive ticks, one full staleness window) rides out election
-      // gaps where owner is briefly null during failover. Only pid-reuse
-      // is the accepted-risk case this check closes.
+      // is no longer actively owning. The INSTANCE TOKEN closes the one
+      // case the pid check alone can't see: the owner's pid reused by ANOTHER
+      // little-coder instance that re-claimed — the pid still matches, but
+      // the owner entry's token (or its absence) does not match the one my
+      // owner set at spawn. (childOwnerToken undefined = legacy owner →
+      // pid-only rule, unchanged.) NOTE: a brief ownerless fleet is NOT an
+      // orphan — the grace window (OWNER_MISMATCH_GRACE consecutive ticks,
+      // one full staleness window) rides out election gaps where owner is
+      // briefly null during failover. Only pid-reuse is the accepted-risk
+      // case this check closes.
       if (webChild && childOwnerPid !== undefined) {
-        if (readWebUiState()?.owner?.pid === childOwnerPid) {
+        const ownerRec = readWebUiState()?.owner;
+        const ownerMatches =
+          ownerRec?.pid === childOwnerPid &&
+          (childOwnerToken === undefined ||
+            (ownerRec !== undefined && ownerRec.token === childOwnerToken));
+        if (ownerMatches) {
           ownerMismatchStreak = 0;
         } else {
           ownerMismatchStreak += 1;
@@ -278,7 +319,7 @@ export default function (pi: ExtensionAPI) {
         // a single flaky 500 ms probe must not close the server (which used
         // to SIGTERM every spawned RPC child on rebind).
         const healthy = server
-          ? await healthCheck(WEBUI_PORT, process.pid)
+          ? await healthCheck(getWebUiPort(), process.pid)
           : false;
         if (healthy) {
           unhealthyStreak = 0;
@@ -298,7 +339,11 @@ export default function (pi: ExtensionAPI) {
           }
         }
         if (server) {
-          const res = await assertOwner(process.pid, STARTED_AT);
+          const res = await assertOwner(
+            process.pid,
+            STARTED_AT,
+            MY_MEMBER_TOKEN,
+          );
           if (res.ok) {
             // assertOwner renewed our entry in place (already-owner) or
             // re-claimed it when the owner slot was null (e.g. after a
@@ -342,7 +387,11 @@ export default function (pi: ExtensionAPI) {
       // command's stopAll is the source of truth and the next tick's
       // top-of-tick disabled path self-stops.
       if (!readWebUiSetting()) return;
-      const claim = await claimOwnerIfWinner(process.pid, STARTED_AT);
+      const claim = await claimOwnerIfWinner(
+        process.pid,
+        STARTED_AT,
+        MY_MEMBER_TOKEN,
+      );
       if (!claim.ok) return;
       try {
         server = await startServer();
@@ -407,17 +456,30 @@ export default function (pi: ExtensionAPI) {
     activeRpcMgr ??= createRpcChildManager({
       listAllowedDirs: () => whitelist.list(),
       listSessionsForCwd: (cwd) => listSessionsForCwd(cwd),
+      // Spawned children learn my instance token (LITTLE_CODER_OWNER_TOKEN)
+      // so their owner-liveness check survives an owner pid reuse by
+      // ANOTHER little-coder instance (pid match alone can't see it).
+      ownerToken: MY_MEMBER_TOKEN,
     });
     return startWebUiServer({
+      // The resolved port (WEBUI_PORT env / little_coder.web_ui_port /
+      // default 15151) — the health probes and port-busy messages above
+      // all key off the same getWebUiPort(), so bind, banner, and lsof
+      // hint must all agree.
+      port: getWebUiPort(),
       staticDir: WWW_DIR,
       ownerControls: activeOwnerControls,
       rpcMgr: activeRpcMgr,
       // Arity/`this`-safe wrappers (the server just calls fn(dir)).
       addAllowedDir: (dir: string) => whitelist.add(dir),
       removeAllowedDir: (dir: string) => whitelist.remove(dir),
-      // Lazy: the server consults this per request (when a hash is set),
+      // Lazy: the server consults this per request (when a password is set),
       // so /web-ui-password set/clear applies without a server restart.
-      getPasswordHash: () => readWebUiPasswordHash(),
+      // The CACHED reader (P1): re-checks the settings file's mtimeMs+size
+      // cheaply per request instead of synchronously reading + JSON.parsing
+      // the whole global settings file on every request; a set/clear changes
+      // mtimeMs so the next request re-reads (the lazy contract is preserved).
+      getPasswordHash: () => readWebUiPasswordHashCached(),
     });
   }
 
@@ -428,7 +490,7 @@ export default function (pi: ExtensionAPI) {
   async function opsPoll(): Promise<void> {
     if (shuttingDown) return;
     try {
-      const res = await popMyOps(process.pid);
+      const res = await popMyOps(process.pid, MY_MEMBER_TOKEN);
       if (!res.ok) return;
       for (const op of res.ops) {
         if (op.op === "send") {

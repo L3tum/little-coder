@@ -4,6 +4,7 @@ import {
   rmSync,
   writeFileSync,
   readFileSync,
+  existsSync,
   symlinkSync,
   realpathSync,
 } from "node:fs";
@@ -99,5 +100,48 @@ describe("web-ui-dirs whitelist (createDirWhitelist)", () => {
     });
     // Other top-level keys survive the wholesale namespace replacement.
     expect(doc.other).toBe("kept");
+  });
+
+  it("refuses to allowlist the filesystem root and persists nothing", async () => {
+    const wl = createDirWhitelist();
+    const r = await wl.add("/");
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("refusing to allowlist a system directory");
+    expect(wl.list()).toEqual([]);
+    expect(existsSync(settingsPath())).toBe(false);
+  });
+
+  it("refuses shared top-level system roots (but not their sub-paths)", async () => {
+    const wl = createDirWhitelist();
+    if (process.platform === "win32") {
+      const r = await wl.add("C:\\");
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain("refusing to allowlist a system directory");
+    } else {
+      // Pick roots that exist on this platform (guarded for CI images
+      // where some top-level dirs are absent).
+      const existing = ["/etc", "/tmp", "/usr", "/var"].filter(existsSync);
+      expect(existing.length).toBeGreaterThan(0);
+      for (const root of existing) {
+        const r = await wl.add(root);
+        expect(r.ok).toBe(false);
+        expect(r.error).toContain(
+          `refusing to allowlist a system directory: ${root}`,
+        );
+      }
+    }
+    expect(wl.list()).toEqual([]);
+    // A sub-path of a refused root (mkTmp lives under /tmp) is still
+    // allowlistable — only the exact root is refused.
+    const sub = mkTmp("subpath");
+    expect(await wl.add(sub)).toEqual({ ok: true });
+    expect(wl.list()).toEqual([realpathSync(sub)]);
+  });
+
+  it("still allowlists a normal project-like directory", async () => {
+    const dir = mkTmp("proj");
+    const wl = createDirWhitelist();
+    expect(await wl.add(dir)).toEqual({ ok: true });
+    expect(wl.list()).toEqual([realpathSync(dir)]);
   });
 });

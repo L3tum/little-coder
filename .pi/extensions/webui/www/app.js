@@ -74,13 +74,17 @@ function shortCwd(p) {
 }
 
 // ── auth (shared-machine password, /web-ui-password) ────────────────────────
-// The token is the sha256 hex of the password — the plaintext is typed into
-// the prompt once and is NEVER sent or stored. sessionStorage: closing the
-// tab ends the auth session.
-const AUTH_TOKEN_KEY = "webuiAuthToken";
-function getAuthToken() {
+// Server-side salted PBKDF2 verification: the browser stores the typed RAW
+// password and sends it over the loopback connection in the
+// `X-Web-UI-Password` header (it is no longer a client-computed digest). The
+// server re-derives the KDF and compares in constant time; only the salted
+// KDF record is ever stored (server-side, in settings). sessionStorage keeps
+// the raw password for the tab's lifetime and survives the post-submit
+// location.reload(); closing the tab ends the auth session.
+const AUTH_PASSWORD_KEY = "webuiAuthPassword";
+function getAuthPassword() {
   try {
-    return sessionStorage.getItem(AUTH_TOKEN_KEY) || "";
+    return sessionStorage.getItem(AUTH_PASSWORD_KEY) || "";
   } catch {
     return "";
   }
@@ -88,8 +92,8 @@ function getAuthToken() {
 
 async function postOp(body) {
   const headers = { "Content-Type": "application/json" };
-  const tok = getAuthToken();
-  if (tok) headers["X-Web-UI-Token"] = tok;
+  const pw = getAuthPassword();
+  if (pw) headers["X-Web-UI-Password"] = pw;
   const res = await fetch("/api/ops", {
     method: "POST",
     headers,
@@ -102,10 +106,10 @@ async function postOp(body) {
     out = { ok: false, error: `HTTP ${res.status}` };
   }
   if (res.status === 401) {
-    // Bad/absent token: drop the stale one and surface the password prompt
-    // (re-entrant 401s are guarded inside showAuthPrompt).
+    // Bad/absent password: drop the stale one and surface the password
+    // prompt (re-entrant 401s are guarded inside showAuthPrompt).
     try {
-      sessionStorage.removeItem(AUTH_TOKEN_KEY);
+      sessionStorage.removeItem(AUTH_PASSWORD_KEY);
     } catch {
       /* storage unavailable — the prompt still shows */
     }
@@ -1106,7 +1110,23 @@ function refreshChildren() {
     })
     .catch(() => {});
 }
-setInterval(refreshChildren, 2500);
+
+// P5: adaptive dashboard polling. The children re-fetch is the FALLBACK
+// transport: while the SSE stream is connected it already delivers
+// fleet/entry changes (and the browser keeps the EventSource live even in a
+// background tab, while throttling setInterval hard), so we SKIP the tick
+// when the tab is hidden AND the stream is up. When the SSE is down
+// (connecting/closed/error — e.g. the owner just failed over and the
+// re-open loop in openSse hasn't succeeded yet) we MUST keep polling even
+// while hidden, because the poll is the only thing keeping state fresh (and
+// re-establishing it) — that is exactly the fallback we must not break.
+function sseConnected() {
+  return !!sse && sse.readyState === EventSource.OPEN;
+}
+setInterval(() => {
+  if (document.hidden && sseConnected()) return; // SSE delivering — skip
+  void refreshChildren();
+}, 2500);
 
 // ── entry rendering ────────────────────────────────────────────────────────
 function contentText(content) {
@@ -1279,7 +1299,7 @@ function showAuthPrompt(message) {
   const fail = (msg) => {
     errEl.textContent = msg;
   };
-  const submit = async () => {
+  const submit = () => {
     const pw = input.value;
     if (!pw) {
       fail("enter a password");
@@ -1290,34 +1310,21 @@ function showAuthPrompt(message) {
       btn.disabled = false;
     }, 1500);
     try {
-      if (!window.crypto || !crypto.subtle) {
-        fail(
-          "password auth requires a secure context (http://127.0.0.1:PORT is one)",
-        );
-        return;
-      }
-      const digest = await crypto.subtle.digest(
-        "SHA-256",
-        new TextEncoder().encode(pw),
-      );
-      const hex = Array.from(new Uint8Array(digest))
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("");
+      // Store the RAW password (not a digest) — the server re-derives the
+      // PBKDF2 digest server-side from it over the loopback connection.
       try {
-        sessionStorage.setItem(AUTH_TOKEN_KEY, hex);
+        sessionStorage.setItem(AUTH_PASSWORD_KEY, pw);
       } catch {
         /* sessionStorage unavailable — the 401 loop will re-prompt */
       }
-      location.reload(); // clean re-sync: SSE + all state re-fetch w/ token
-    } catch (e) {
-      fail(String(e));
+      location.reload(); // clean re-sync: SSE + all state re-fetch w/ password
     } finally {
       btn.disabled = false;
     }
   };
-  btn.addEventListener("click", () => void submit());
+  btn.addEventListener("click", () => submit());
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") void submit();
+    if (e.key === "Enter") submit();
   });
   card.append(title, text, input, errEl, btn);
   overlay.appendChild(card);
@@ -1352,7 +1359,7 @@ function markConnected() {
 // reconnects), so EventSource's built-in auto-retry (which would reuse the
 // same, already-consumed ticket URL) must NOT be relied upon. openSse()
 // mints a fresh ticket via postOp (which already sends the stored
-// X-Web-UI-Token header and routes 401 → showAuthPrompt), creates the
+// X-Web-UI-Password header and routes 401 → showAuthPrompt), creates the
 // EventSource, and stores it in the module-level `sse`. The generation
 // counter (sseGen) ensures a stale EventSource's handlers never act after a
 // newer connection supersedes it.

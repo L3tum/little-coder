@@ -8,7 +8,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { WEBUI_URL } from "../_shared/webui-state.mjs";
+import { getWebUiUrl } from "../_shared/webui-state.mjs";
 import { buildWebUiStatusLine } from "./index";
 
 // Stub the powerline welcome header so importing the extension never loads
@@ -33,13 +33,13 @@ const theme = {
 describe("buildWebUiStatusLine (branding header web-UI status line)", () => {
   it("renders the status line when enabled with a live owner", () => {
     expect(buildWebUiStatusLine({ enabled: true, ownerPid: 4242 }, theme)).toBe(
-      `Web UI: ${WEBUI_URL} (owner pid 4242)`,
+      `Web UI: ${getWebUiUrl()} (owner pid 4242)`,
     );
   });
 
   it("renders owner-pending when enabled without a live owner", () => {
     expect(buildWebUiStatusLine({ enabled: true, ownerPid: null }, theme)).toBe(
-      `Web UI: ${WEBUI_URL} (owner pending)`,
+      `Web UI: ${getWebUiUrl()} (owner pending)`,
     );
   });
 

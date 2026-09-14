@@ -47,7 +47,10 @@ function openTmpExclusive(tmp) {
   try {
     return openSync(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600);
   } catch (err) {
-    if (err instanceof Error && err.code === "EEXIST") {
+    if (
+      err instanceof Error &&
+      /** @type {{code?: string}} */ (err).code === "EEXIST"
+    ) {
       // The temp path already exists. Distinguish the two cases:
       //   - a regular file → a stale temp left by a crashed writer (pid reuse
       //     or a crash between create and rename): unlink once and retry.

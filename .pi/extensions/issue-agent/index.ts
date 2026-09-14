@@ -952,8 +952,8 @@ function handleSubAgentJsonLine(
  * (including the code !== 0 throw); releaseSlot(null) is a no-op for a
  * degraded acquire (run anyway). The activeSubAgent entry is registered
  * BEFORE the slot wait (kill = queueController.abort), so a stop issued while
- * queued actually cancels the wait: acquireSlot resolves degraded with the
- * abort flag and runSubAgentDirect throws before spawning, so the run never
+ * queued actually cancels the wait: acquireSlot resolves with the `aborted`
+ * flag and runSubAgentDirect throws before spawning, so the run never
  * starts. Once the child is running the entry is swapped for the child-kill
  * and queueController is inert.
  */
@@ -968,7 +968,7 @@ async function runSubAgentDirect(
   let slotId: string | null = null;
   const queueController = new AbortController();
   // Two-phase stop: while queued, "kill" = abort the slot wait (acquireSlot
-  // resolves degraded with the abort flag, which we throw on below). On spawn
+  // resolves with the `aborted` flag, which we throw on below). On spawn
   // the entry is swapped for the real child-kill. A stop during the queue
   // therefore actually cancels the run instead of being a no-op.
   const queueWaitEntry = { kill: () => queueController.abort() };
@@ -982,11 +982,11 @@ async function runSubAgentDirect(
           "info",
         ),
     });
-    if (slot.slotId === null && queueController.signal.aborted) {
-      // A stop arrived while we were queued: acquireSlot resolves degraded
-      // (it never rejects) with slotId null, and signal.aborted marks that it
-      // was aborted by a stop (not the maxWait timeout). Throw so the run
-      // never spawns instead of degrading to run-anyway.
+    if (slot.slotId === null && "aborted" in slot) {
+      // A stop arrived while we were queued: acquireSlot resolves with
+      // `aborted: true` (it never rejects) when the signal aborts, while the
+      // maxWait timeout still degrades to run-anyway. Throw so the run never
+      // spawns.
       throw new Error("sub-agent cancelled while waiting for a slot");
     }
     slotId = slot.slotId;

@@ -18,23 +18,24 @@ import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
 // Fail-safe: a degraded acquire (malformed state / lock exhaustion) holds no
 // slot and runs anyway — a concurrency failure must never block a session.
 
-let currentSlotId: string | null = null;
-
 function isSubagentProcess(): boolean {
   return Boolean(
     process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH,
   );
 }
 
-/** Release the in-flight slot if one is held (agent_settled / defensive). */
-async function releaseCurrentSlot(): Promise<void> {
-  if (currentSlotId === null) return;
-  const slotId = currentSlotId;
-  currentSlotId = null;
-  await releaseSlot(slotId);
-}
-
 export default function (pi: ExtensionAPI) {
+  // Per-instance state: each extension instantiation tracks its own slot,
+  // so concurrent / multiple instances cannot clobber each other's slot id.
+  let currentSlotId: string | null = null;
+
+  /** Release the in-flight slot if one is held (agent_settled / defensive). */
+  async function releaseCurrentSlot(): Promise<void> {
+    if (currentSlotId === null) return;
+    const slotId = currentSlotId;
+    currentSlotId = null;
+    await releaseSlot(slotId);
+  }
   pi.on("before_agent_start", async (_event, ctx) => {
     // Defensive: if a previous request's slot was never released (agent
     // settled skipped), free it before double-counting this one.
@@ -60,10 +61,4 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", async () => {
     await releaseCurrentSlot();
   });
-}
-
-// Exported for test isolation — the module-level slot var persists across
-// tests in the same file.
-export function __resetConcurrencyExtensionTestState(): void {
-  currentSlotId = null;
 }

@@ -286,10 +286,37 @@ The owner is a terminal TUI the user is already at, so the web UI's job is to gi
 | `GET /events` | SSE: `fleet.update {members(+slotHeld), owner}` (coalesced ≤1 Hz, also on connect), `entry {pid, entry}`, `dialog {pid, id, type, payload}`, `error {for?, message}` |
 | `POST /api/ops` | JSON `{op, …}`: `tail/untail {pid}` (per-connection), `send {pid, text, deliverAs, forceLiteral?}` (TUI; **`/…` refused unless `forceLiteral`**), `commands` (→ owner's `getCommands()`+builtins, each tagged `control`/`terminal`), `control {name, args?}` (owner-only native control — model/thinking/compact/tools/rename/stop/quit §3.4b), **rpc-child surface**: `prompt/steer/follow_up/abort/new_session/switch_session/fork/set_model/set_thinking_level/compact/set_session_name {pid, …}` (§3.3), `list_sessions {pid}` (→ cwd-scoped resume picker), `dialog {pid, id, answer}`, `spawn {cwd, prompt?}`, `resume {sessionFile}`, `close {pid}` |
 
-No auth (loopback-only — same trust model as the whole fleet); no `/api/fleet` REST
+Auth is optional (loopback-only by default; the optional same-machine password gate is
+§3.7); no `/api/fleet` REST
 (initial state arrives as the first SSE event); no `contextUsage`/`state` events (streaming
 from slots, model from session entries / `get_state` for children). `ws` package is **not
 used** (SSE + POST cover everything; `EventSource` gives free auto-reconnect).
+
+### 3.7 Authentication: why a credential never goes in the URL
+
+The web-UI's durable credential is a **salted PBKDF2-SHA256 record** (100k iterations,
+`{v:2, salt, iter, hash}`) that `/web-ui-password` stores in the global settings; it is
+what the whole API surface is gated on. The durable credential is **no longer a
+client-computed digest** — the browser stores the typed raw password and sends it in the
+`X-Web-UI-Password` header on `/api/*` (loopback-only), and the server re-derives the
+PBKDF2 digest server-side and compares it in constant time (only the salted KDF record is
+ever stored; the password crosses the loopback connection). Even so, a URL-borne
+credential is a bad secret: URLs land in browser history, in shell history, in proxy and
+server access logs, and are re-sent in `Referer` headers whenever the page loads any
+cross-origin resource — each is a place a long-lived credential would be written to disk
+or leaked — so the URL-hygiene rationale (never put credentials in URLs) still applies.
+The two transport surfaces therefore carry the credential differently. `POST /api/*` is an
+ordinary `fetch`, which can set request headers, so the raw password rides in the
+`X-Web-UI-Password` header and never appears in the URL, in a log, or in a referrer.
+`GET /events` (Server-Sent Events) is the exception: the browser's `EventSource` API
+**cannot set request headers**, so a header credential is impossible there. Instead the
+browser mints a short-TTL, single-use **stream ticket** through an authenticated
+`stream_ticket` op on `/api/ops` (unchanged); it is the ticket — not the password — that
+`/events` validates in its query string. Each ticket is consumed on first validation and a
+fresh one is re-minted on every (re)connect, so a URL ever holds more than a 60-second,
+one-time token that becomes useless the instant the stream opens. The durable credential
+stays out of every URL; the one-shot, time- and use-bounded tickets keep `/events` from
+ever exposing something reusable.
 
 ## 4. Settings, commands, banner (requirements 4, 5, 6)
 
@@ -867,3 +894,12 @@ short-lived child processes; `PI_CODING_AGENT_DIR` tmp isolation in every test f
   truncation; not reproduced in the 3 consecutive full-green runs after; the one
   previously-flaky test now deterministically waits on its notify) · typecheck clean ·
   `prettier --check .` green · lint 0 errors / 298 warnings (= CI budget).
+- CI PLACEMENT DECISION (2026-09-13): the failover gate (`webui-failover.mjs --failover`)
+  **stays on per-push CI** and is NOT moved to a nightly schedule. It is a timing-sensitive
+  safety gate over the ownership/failover logic (owner-renewal staleness, dead-owner
+  reclaim, RPC-child handover) that changes push-to-push, so it must run on every push that
+  can touch that code, not once a day. The prior flake risk that made a nightly carve-out
+  tempting — a watchdog timeout shorter than the CI step's own time budgets killing a
+  healthy but slow run — is fixed by watchdog headroom (the watchdog is given margin over
+  the step budget, so a slow-but-passing run is no longer cut off). If the gate proves
+  flaky in practice, revisit moving it to a nightly schedule.

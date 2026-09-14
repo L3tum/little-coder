@@ -116,7 +116,15 @@ const EXT_REQUEST_TIMEOUT_MS = 300_000;
 
 export interface RpcChildManagerOpts {
   listAllowedDirs?: () => string[];
-  listSessionsForCwd?: (cwd: string) => SessionFileMeta[];
+  /**
+   * Session-listing for the resume picker. May be SYNC or ASYNC: the real
+   * wiring passes the fs/promises-backed listSessionsForCwd, and the RPC
+   * dispatch below awaits it so the capped I/O never blocks the owner
+   * event loop (sync fakes are still accepted by the await).
+   */
+  listSessionsForCwd?: (
+    cwd: string,
+  ) => SessionFileMeta[] | Promise<SessionFileMeta[]>;
   execPath?: string;
   launcherPath?: string;
   env?: Record<string, string | undefined>;
@@ -128,6 +136,15 @@ export interface RpcChildManagerOpts {
    */
   extRequestTimeoutMs?: number;
   onChildExit?: (rec: RpcChildRecord) => void;
+  /**
+   * The owner's per-process instance token. Passed to spawned children via
+   * LITTLE_CODER_OWNER_TOKEN so a child's owner-liveness check can tell
+   * "my owner renewed late" from "my owner's pid was recycled by ANOTHER
+   * little-coder instance" (pid match alone cannot see it — see the
+   * instance-token rule in _shared/webui-state.mjs). Absent for children
+   * spawned by legacy owners: the check falls back to the pid-only rule.
+   */
+  ownerToken?: string;
 }
 
 interface Child {
@@ -215,7 +232,12 @@ export interface RpcChildManager {
   noteRuntimePid(childId: number | null, runtimePid: number): void;
   listChildren(): RpcChildRecord[];
   listAllowedDirs(): string[];
-  listSessions(cwd: string): SessionFileMeta[];
+  /**
+   * Resume-picker session listing. Async-capable (returns a Promise when
+   * the wired listSessionsForCwd is async — the server's "sessions" RPC
+   * awaits it); sync implementations stay accepted.
+   */
+  listSessions(cwd: string): SessionFileMeta[] | Promise<SessionFileMeta[]>;
   close(): void;
 }
 
@@ -650,6 +672,15 @@ export function createRpcChildManager(
           // Replaces the cwd-based join so two children in the SAME allowed
           // dir can't cross-attribute.
           LITTLE_CODER_WEB_CHILD_ID: String(id),
+          // The owner's instance token (minted once per process): the child
+          // uses it to validate the owner entry on its owner-liveness
+          // check (a pid-recycled owner entry has a foreign token, so the
+          // child concludes "owner gone" instead of trusting a same-pid
+          // stranger). Undefined when the owner is a legacy process.
+          // (undefined value would DELETE the var from the child env).
+          ...(typeof opts.ownerToken === "string" && opts.ownerToken.length > 0
+            ? { LITTLE_CODER_OWNER_TOKEN: opts.ownerToken }
+            : {}),
           ...(opts.env ?? {}),
         },
       },
@@ -956,9 +987,9 @@ export function createRpcChildManager(
     noteRuntimePid,
     listChildren: () => [...children.values()].map(record),
     listAllowedDirs: () => allowedDirs(),
-    listSessions: (cwd) => {
+    listSessions: async (cwd) => {
       try {
-        return listSessionsForCwd(expandHome(cwd));
+        return await listSessionsForCwd(expandHome(cwd));
       } catch {
         return [];
       }

@@ -13,7 +13,7 @@ import {
 import { readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { WEBUI_URL, readWebUiStatus } from "../_shared/webui-state.mjs";
+import { getWebUiUrl, readWebUiStatus } from "../_shared/webui-state.mjs";
 
 // Replace pi's built-in startup header + terminal title with little-coder
 // branding. The interactive TUI's "pi vX.Y.Z" logo, the "Pi can explain its
@@ -89,7 +89,7 @@ export function buildWebUiStatusLine(
   if (!status?.enabled) return null;
   return [
     theme.fg("muted", "Web UI: "),
-    theme.fg("text", WEBUI_URL),
+    theme.fg("text", getWebUiUrl()),
     theme.fg(
       "dim",
       status.ownerPid === null
@@ -200,9 +200,11 @@ function buildHeader(theme: Theme): string[] {
     theme.fg("text", "/subprocess"),
     theme.fg("muted", " to inspect background workers"),
   ].join("");
-  // "Web UI: http://127.0.0.1:15151 (owner pending)" — owner-pending only
-  // while a live owner does not exist; the line is omitted when disabled.
-  // buildWebUiStatusLine emits the line prefix exactly once.
+  // "Web UI: http://127.0.0.1:15151 (owner pending)" — the URL is the
+  // RESOLVED port (default 15151; WEBUI_PORT / little_coder.web_ui_port
+  // override). Owner-pending only while a live owner does not exist; the
+  // line is omitted when disabled. buildWebUiStatusLine emits the line
+  // prefix exactly once.
   const webUiLines: string[] = [];
   const webUiStatusLine = buildWebUiStatusLine(webUiStatus, theme);
   if (webUiStatusLine !== null) webUiLines.push(webUiStatusLine);

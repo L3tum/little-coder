@@ -31,19 +31,20 @@
 // its EventSource auto-reconnects, so failover stays transparent.
 //
 // Test seams: `createServer` and `pollMs` are injectable (EADDRINUSE /
-// snapshot tests without touching port 15151).
+// snapshot tests bind port 0, never the real dashboard port).
 
 import { createServer } from "node:http";
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   expandHome,
+  getWebUiPort,
   isAllowedDir,
+  isCredentialRecord, // shared v2 credential-record validator (webui-state.mjs; also used by commands.ts)
   queueOp,
   readWebUiState,
-  WEBUI_PORT,
 } from "../_shared/webui-state.mjs";
 import { concurrencyStatePath, pidAlive } from "../_shared/concurrency.mjs";
 import { createSessionTailers } from "./fleet-bridge.mjs";
@@ -56,6 +57,18 @@ const CONTENT_TYPES = {
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
 };
+/**
+ * L7: strict Content-Security-Policy for the whole static surface (index.html
+ * + app.js + esc.js + style.css — all external, NO inline scripts or inline
+ * event handlers; verified against www/index.html and app.js). `frame-ancestors
+ * 'none'` keeps the existing B1 anti-framing posture (stronger than the
+ * 'self' alternative in the review note, paired with X-Frame-Options: DENY).
+ * All fetches (fetch/EventSource) are same-origin → `connect-src 'self'`.
+ */
+const CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self'; " +
+  "connect-src 'self'; img-src 'self' data:; object-src 'none'; " +
+  "base-uri 'self'; frame-ancestors 'none'";
 
 /** Fleet snapshot polling interval (ms) — the ≤1 Hz fan-out cadence. */
 export const DEFAULT_FLEET_POLL_MS = 1000;
@@ -78,21 +91,48 @@ const STREAM_TICKET_TTL_MS = 60_000;
 const STREAM_TICKETS_MAX = 1000;
 
 /**
- * Client-facing error sanitizer: absolute path-like tokens (unix `/a/b`
- * and windows `\a\b` runs) are replaced, whitespace collapsed, length
- * capped — local filesystem layout never leaks to the browser. Path
- * segments may contain `=`, `+`, `@` and non-ASCII characters (npm scoped
- * `@scope/pkg+dep` deps, unicode dir names). Deliberate limit: paths with
- * SPACES cannot appear unquoted in these one-token JSON error messages —
- * that case is not handled.
+ * Client-facing error sanitizer: absolute path-like tokens are replaced by
+ * a single opaque `<path>` marker, whitespace collapsed, length capped —
+ * local filesystem layout never leaks to the browser.
+ *
+ * Contract (L5): any path-like token → `<path>`, with NO recognizable
+ * fragment left behind — not a spaced directory ("My Projects") and not the
+ * filename. A path is an optional Windows drive letter, then 2+ slash- OR
+ * backslash-separated segments; each segment may contain INTERNAL spaces
+ * (a segment is one or more word chunks joined by spaces, e.g. `My Projects`),
+ * so the whole run — leading separator through the last segment, spaces
+ * included — is masked as one unit. Segment chars may be `=`, `+`, `@` and
+ * non-ASCII (npm scoped `@scope/pkg+dep` deps, unicode dir names). Over-
+ * masking an innocuous trailing word is safe (a sanitizer that masks too
+ * much never leaks); under-masking is not, hence the whole-run mask.
  */
 export function sanitizeErrorMessage(msg) {
   return msg
-    .replace(/(?:\/[A-Za-z0-9._=@+\u00C0-\uFFFF-]+){2,}/g, "<path>")
-    .replace(/(?:\\[A-Za-z0-9._=@+\u00C0-\uFFFF-]+)+/g, "<path>")
+    .replace(
+      /(?:[A-Za-z]:)?(?:[\\/](?:[A-Za-z0-9._=@+\u00C0-\uFFFF-]+(?:[ \t]+[A-Za-z0-9._=@+\u00C0-\uFFFF-]+)*)){2,}/g,
+      "<path>",
+    )
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 300);
+}
+
+// isCredentialRecord is the SHARED v2 credential-record validator, imported
+// from ../_shared/webui-state.mjs (single source of truth — the /web-ui
+// command in commands.ts uses the same function; the hex rules live there).
+
+/**
+ * Default credential KDF: PBKDF2-SHA256, 32-byte output, 32-byte salt decoded
+ * from its hex form. Injectable per server via `opts.kdf` (tests) so the
+ * 100k-iteration derivation can be counted without waiting on real crypto.
+ *
+ * @param {string} password raw password from the `X-Web-UI-Password` header
+ * @param {string} saltHex  64-hex (32-byte) salt from the stored record
+ * @param {number} iter     PBKDF2 iteration count from the stored record
+ * @returns {Buffer} 32-byte derived digest
+ */
+function defaultKdf(password, saltHex, iter) {
+  return pbkdf2Sync(password, Buffer.from(saltHex, "hex"), iter, 32, "sha256");
 }
 
 /**
@@ -200,6 +240,12 @@ export function buildFleetSnapshot() {
       mode: m.mode,
       parentPid: m.parentPid,
       slotHeld: slotsHolding().has(m.pid),
+      // Per-process instance token (pid-recycling defense): carried in the
+      // snapshot so the ops/tail handlers validate against it under the
+      // shared lock at delivery time (the browser never sends it). It rides
+      // the fleet.update frame too — harmless: the browser is loopback-only
+      // and any local process can already read the state file.
+      token: m.token,
     }));
   return { owner, members };
 }
@@ -320,11 +366,14 @@ export function createSseRegistry({ maxBufferedBytes = 1_048_576 } = {}) {
  * REJECTS with the listen error (EADDRINUSE included) — the caller (index.ts)
  * must treat a failed bind as "not claiming ownership".
  *
- * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => string | null, streamTicketTtlMs?: number, streamTicketsMax?: number}} [opts]
+ * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>, opts?: {token?: string}) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => unknown, kdf?: (password: string, saltHex: string, iter: number) => import("node:buffer").Buffer, streamTicketTtlMs?: number, streamTicketsMax?: number, ownerControls?: import("./owner-controls.ts").OwnerControls | null, rpcMgr?: import("./rpc-children.ts").RpcChildManager | null, addAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, removeAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>}} [opts]
  * @returns {Promise<{port: number, close: () => void}>}
  */
 export function startWebUiServer(opts = {}) {
-  const port = opts.port ?? WEBUI_PORT;
+  // Default to the RESOLVED port (WEBUI_PORT env / little_coder.web_ui_port
+  // override / 15151) so a caller that omits `port` binds where the banner,
+  // commands, and health probes say it binds (index.ts passes it explicitly).
+  const port = opts.port ?? getWebUiPort();
   // The actually-bound port (port 0 → ephemeral): captured in the listen
   // callback, read by originAllowed().
   let actualPort = port;
@@ -353,18 +402,28 @@ export function startWebUiServer(opts = {}) {
     typeof opts.sseMaxBufferedBytes === "number" && opts.sseMaxBufferedBytes > 0
       ? opts.sseMaxBufferedBytes
       : 1_048_576;
-  // Lazy password-hash callback (see WebUiServerOpts.getPasswordHash):
+  // Lazy credential-record callback (see WebUiServerOpts.getPasswordHash):
   // consulted PER REQUEST so a /web-ui-password set/clear applies WITHOUT
   // a server restart. index.ts always provides one, so even the no-
   // password path performs a cheap settings read per request (accepted);
-  // the malformed-hash fail-closed check (see readPasswordHash) rides
+  // the malformed-record fail-closed check (see readPasswordHash) rides
   // that same read.
   const getPasswordHash =
     typeof opts.getPasswordHash === "function" ? opts.getPasswordHash : null;
+  // Credential KDF (see defaultKdf): injectable for tests.
+  const kdf = typeof opts.kdf === "function" ? opts.kdf : defaultKdf;
+  // Single-slot KDF cache, SERVER-INSTANCE scope: the 100k-iteration
+  // derivation runs once per (record, password) pair, not per request. The
+  // candidate password lives in this one in-memory slot (loopback-only,
+  // single-user) so a repeated submission skips the re-derive; any change to
+  // the stored record or to the password re-derives. Never logged.
+  let kdfCache = null;
   // SSE stream tickets (B3): ticket → expiresAt. Server-INSTANCE scope (NOT
   // module scope) so two servers in tests never share tickets. Short-lived
   // ONE-SHOT credentials exchanged for a single /events connection — the
-  // durable password digest never sits in a URL (history/logs/referrers).
+  // durable credential (the stored KDF record) is verified via the
+  // `X-Web-UI-Password` header on /api/* and never sits in a URL
+  // (history/logs/referrers).
   const streamTickets = new Map();
   const streamTicketTtlMs =
     typeof opts.streamTicketTtlMs === "number" && opts.streamTicketTtlMs > 0
@@ -457,6 +516,34 @@ export function startWebUiServer(opts = {}) {
   const registry = createSseRegistry({ maxBufferedBytes: sseMaxBufferedBytes });
   let pollTimer = null;
   let lastSnapshotJson = "";
+  // P6: server-INSTANCE-scoped fleet-snapshot freshness cache, shared by the
+  // ≤1 Hz poll loop AND the per-request ops path (one cache, not two — the
+  // poll's snapshot is what a request reuses, and vice-versa). A request reuses
+  // the last built snapshot when it is younger than SNAPSHOT_FRESH_MS; otherwise
+  // it rebuilds. 250 ms bounds ops-path staleness to a quarter of the ≤1 Hz
+  // poll tick while collapsing bursty request bursts (N near-simultaneous
+  // /api/ops reads the state file once, not N times). The initial SSE
+  // fleet.update frame and the poll broadcast stay FRESH (see their call sites
+  // — they call buildFleetSnapshot() directly); this cache only dedupes the
+  // per-request read + the poll's read of the SAME underlying state.
+  const SNAPSHOT_FRESH_MS = 250;
+  /** @type {{at: number, snap: ReturnType<typeof buildFleetSnapshot>} | null} */
+  let snapshotCache = null;
+  /**
+   * The fleet snapshot, reusing the last build when it is still fresh
+   * (< SNAPSHOT_FRESH_MS old), otherwise rebuilding. Never throws (the poll
+   * caller keeps its own guard; the per-request caller is wrapped by the
+   * ops handler). @returns {ReturnType<typeof buildFleetSnapshot>}
+   */
+  function getFleetSnapshot() {
+    const now = Date.now();
+    if (snapshotCache !== null && now - snapshotCache.at <= SNAPSHOT_FRESH_MS) {
+      return snapshotCache.snap;
+    }
+    const snap = buildFleetSnapshot();
+    snapshotCache = { at: now, snap };
+    return snap;
+  }
   // Session tailers (P2): live entry stream for the tailed set. Entries
   // are broadcast to ALL SSE clients (single-user loopback; the browser
   // filters by the open pane).
@@ -476,36 +563,39 @@ export function startWebUiServer(opts = {}) {
   }
 
   /**
-   * The current password hash, read LAZILY (the callback runs per request —
-   * /web-ui-password set/clear applies without a restart, and the
-   * malformed-hash check below rides that same read). Returns one of:
+   * The current credential record, read LAZILY (the callback runs per
+   * request — /web-ui-password set/clear applies without a restart, and the
+   * malformed-record check below rides that same read). Returns one of:
    *   - `null` when legitimately UNSET (callback absent, or it returned
    *     null/undefined for an absent key) — the gates stay OPEN;
-   *   - `undefined` when the read THREW (settings unreadable) or the
-   *     stored value is not exactly 64 lowercase hex (hand-edited
-   *     settings) — the gates FAIL CLOSED (a one-time console.warn fires
-   *     for the malformed case);
-   *   - the hash string otherwise.
-   * @returns {string | null | undefined}
+   *   - `undefined` when the read THREW (settings unreadable) or the stored
+   *     value is not a well-formed v2 KDF record (a legacy bare 64-hex
+   *     sha256, a hand-edited/truncated object, wrong type, …) — the gates
+   *     FAIL CLOSED (a one-time console.warn fires for the malformed case);
+   *   - the v2 record object otherwise.
+   * @returns {{v: number, salt: string, iter: number, hash: string} | null | undefined}
    */
   function readPasswordHash() {
     if (!getPasswordHash) return null;
     let v;
     try {
-      v = getPasswordHash();
+      v =
+        /** @type {{v: number, salt: string, iter: number, hash: string} | null | undefined} */ (
+          getPasswordHash()
+        );
     } catch {
-      // B2 + S3: a throw means "hash unknown" — distinct from the
+      // B2 + S3: a throw means "credential unknown" — distinct from the
       // legitimate no-password null. Throw and malformed both converge on
       // undefined = fail closed; deny is the safe direction for a control
       // plane.
       return undefined;
     }
     if (v === null || v === undefined) return null; // absent key → open
-    if (typeof v !== "string" || !/^[0-9a-f]{64}$/.test(v)) {
+    if (!isCredentialRecord(v)) {
       if (!warnedInvalidHash) {
         warnedInvalidHash = true;
         console.warn(
-          "web-UI: stored web_ui_password_hash is malformed (expected 64 lowercase hex); authentication is disabled (fail-closed) until it is fixed",
+          "web-UI: stored web_ui_password_hash is malformed (must be a v2 KDF record {v:2, salt, iter, hash}; a legacy bare 64-hex sha256 value is unsupported); authentication is disabled (fail-closed) until it is re-set with /web-ui-password <password>",
         );
       }
       return undefined; // malformed → fail closed, like an unreadable read
@@ -514,25 +604,47 @@ export function startWebUiServer(opts = {}) {
   }
 
   /**
+   * Derive the PBKDF2 digest for a request password against `record`,
+   * reusing the single-slot cache so the 100k-iteration KDF runs once per
+   * (record, password) pair rather than per request.
+   * @param {{v: number, salt: string, iter: number, hash: string}} record
+   * @param {string} password
+   * @returns {Buffer}
+   */
+  function derivedDigest(record, password) {
+    const key = JSON.stringify(record);
+    if (kdfCache && kdfCache.key === key && kdfCache.password === password) {
+      return kdfCache.digest;
+    }
+    const digest = kdf(password, record.salt, record.iter);
+    kdfCache = { key, password, digest };
+    return digest;
+  }
+
+  /**
    * Local-process auth gate for the /api/* surface: when a web-UI password
-   * is set, requests must carry its sha256 hex digest as the
-   * `X-Web-UI-Token` header (browser fetch). No query-param form — the
-   * durable digest must never sit in a URL (B3; /events uses one-shot
-   * stream tickets instead). A settings-read throw FAILS CLOSED (B2); a
-   * legitimate null (no password) keeps the API open, exactly as before.
+   * is set, requests must carry the RAW password as the `X-Web-UI-Password`
+   * header (browser fetch over the loopback connection — it is no longer a
+   * client-computed digest). The server re-derives the PBKDF2 digest from
+   * the password + the stored salt/iter and compares it to the stored hash
+   * in constant time. No query-param form — a credential must never sit in
+   * a URL (B3; /events uses one-shot stream tickets instead). An
+   * absent/empty password header is rejected. A settings-read throw FAILS
+   * CLOSED (B2); a legitimate null (no password) keeps the API open, exactly
+   * as before. The password is never logged.
    * @returns {boolean} true when the request may proceed
    */
   function passwordAuthOk(req) {
-    const hash = readPasswordHash();
-    if (hash === null) return true; // no password set → open
-    if (hash === undefined) return false; // unknown → fail closed
-    const token = req.headers["x-web-ui-token"];
-    if (typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token))
-      return false;
+    const record = readPasswordHash();
+    if (record === null) return true; // no password set → open
+    if (record === undefined) return false; // unknown/malformed → fail closed
+    const password = req.headers["x-web-ui-password"];
+    if (typeof password !== "string" || password.length === 0) return false;
+    const digest = derivedDigest(record, password);
+    const expected = Buffer.from(record.hash, "hex");
     try {
-      return timingSafeEqual(
-        Buffer.from(token, "hex"),
-        Buffer.from(hash, "hex"),
+      return (
+        digest.length === expected.length && timingSafeEqual(digest, expected)
       );
     } catch {
       return false;
@@ -542,17 +654,17 @@ export function startWebUiServer(opts = {}) {
   /**
    * /events credential gate (B3): with a password set, the ONLY credential
    * is a `?ticket=` one-shot stream ticket minted via the `stream_ticket`
-   * op (EventSource cannot set headers, and the durable digest must not sit
-   * in a URL — history, logs, referrers). A valid ticket is deleted on
+   * op (EventSource cannot set headers, and a credential must not sit in a
+   * URL — history, logs, referrers). A valid ticket is deleted on
    * validation (one-shot: the browser re-mints on every (re)connect).
    * With NO password set, /events stays open exactly as before (there is
    * no credential to protect). Expired entries are swept lazily on use.
    * @returns {boolean} true when the request may proceed
    */
   function eventsAuthOk(url) {
-    const hash = readPasswordHash();
-    if (hash === null) return true; // no password → open, as before
-    if (hash === undefined) return false; // unknown → fail closed
+    const record = readPasswordHash();
+    if (record === null) return true; // no password → open, as before
+    if (record === undefined) return false; // unknown → fail closed
     sweepStreamTickets(); // lazy expiry sweep (shared with the mint op)
     const now = Date.now();
     const ticket = url.searchParams.get("ticket");
@@ -571,7 +683,26 @@ export function startWebUiServer(opts = {}) {
     for (const conn of registry.conns) registry.send(conn, text);
   }
 
-  function serveStatic(res, pathname) {
+  /**
+   * Strong-compare the request's `If-None-Match` against `etag` (P4).
+   * Handles the `*` wildcard and comma-separated lists (a client may send
+   * several candidate tags); a `W/` weak prefix is tolerated (we emit strong
+   * tags, so this only ever loosens toward a safe 304). Returns true when
+   * the entity is unchanged and a 304 (empty body) may be sent.
+   * @param {string} inm If-None-Match header value
+   * @param {string} etag the strong ETag of the current entity
+   */
+  function etagMatches(inm, etag) {
+    if (inm === "*") return true;
+    for (const raw of inm.split(",")) {
+      let t = raw.trim();
+      if (t.startsWith("W/")) t = t.slice(2);
+      if (t === etag) return true;
+    }
+    return false;
+  }
+
+  function serveStatic(res, req, pathname) {
     const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
     // Static allow-list: only known www/ filenames, no traversal.
     const safe = normalize(rel);
@@ -580,9 +711,34 @@ export function startWebUiServer(opts = {}) {
       res.end("not found");
       return;
     }
+    const file = join(staticDir, safe);
+    let st;
+    try {
+      st = statSync(file);
+    } catch {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("not found");
+      return;
+    }
+    // P4: strong opaque ETag from (mtimeMs, size) — no hashing, no content
+    // read on a cache hit. `Cache-Control: no-cache` forces revalidation via
+    // If-None-Match: never serves a stale dashboard after an update, but an
+    // unchanged file is a 304 (no full retransfer).
+    const etag = `"${st.mtimeMs}-${st.size}"`;
+    const inm = req.headers["if-none-match"];
+    if (typeof inm === "string" && inm.length > 0 && etagMatches(inm, etag)) {
+      res.writeHead(304, {
+        ETag: etag,
+        "Cache-Control": "no-cache",
+        "Content-Security-Policy": CSP,
+        "X-Frame-Options": "DENY",
+      });
+      res.end();
+      return;
+    }
     let body;
     try {
-      body = readFileSync(join(staticDir, safe));
+      body = readFileSync(file);
     } catch {
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("not found");
@@ -590,13 +746,17 @@ export function startWebUiServer(opts = {}) {
     }
     res.writeHead(200, {
       "Content-Type": CONTENT_TYPES[extOf(safe)],
+      "Content-Length": body.length,
+      ETag: etag,
+      // P4: revalidate via ETag (see above).
+      "Cache-Control": "no-cache",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
-      // B1 anti-framing: a hostile local page must not be able to iframe
-      // the loopback dashboard (fake password input over #authOverlay,
-      // click-through onto real controls — the same-origin CSRF check
-      // passes for the framed page).
-      "Content-Security-Policy": "frame-ancestors 'none'",
+      // L7 (strict, see CSP) + B1 anti-framing: a hostile local page must not
+      // be able to iframe the loopback dashboard (fake password input over
+      // #authOverlay, click-through onto real controls — the same-origin CSRF
+      // check passes for the framed page).
+      "Content-Security-Policy": CSP,
       "X-Frame-Options": "DENY",
     });
     res.end(body);
@@ -695,10 +855,12 @@ export function startWebUiServer(opts = {}) {
     }
     // B4: ONE snapshot per ops request, shared by every handler below
     // (each used to call buildFleetSnapshot() — 2 sync state reads + 2
-    // parses + N kill(0) + a concurrency-file read per call). The ≤1 Hz
-    // fleet-poll broadcast and the initial SSE fleet.update frame stay
-    // FRESH (they are not per-request).
-    const snap = buildFleetSnapshot();
+    // parses + N kill(0) + a concurrency-file read per call). getFleetSnapshot
+    // (P6) reuses the last build when it is < SNAPSHOT_FRESH_MS old, so a burst
+    // of requests reads the state file once. The ≤1 Hz fleet-poll broadcast
+    // and the initial SSE fleet.update frame stay FRESH (they are not
+    // per-request).
+    const snap = getFleetSnapshot();
     const childOp = CHILD_OPS[body.op];
     if (childOp) {
       return safeOp(res, async () => {
@@ -733,7 +895,11 @@ export function startWebUiServer(opts = {}) {
           });
           return;
         }
-        const { history, ready } = tailers.tail(pid, member.sessionFile);
+        const { history, ready } = tailers.tail(
+          pid,
+          member.sessionFile,
+          member.token,
+        );
         sendJson(res, 200, {
           ok: true,
           history,
@@ -805,11 +971,20 @@ export function startWebUiServer(opts = {}) {
           body.deliverAs === "steer" || body.deliverAs === "followUp"
             ? body.deliverAs
             : undefined;
-        const queued = await enqueueOp(pid, {
-          op: "send",
-          text,
-          ...(deliverAs ? { deliverAs } : {}),
-        });
+        // The token comes FROM THIS SNAPSHOT (the server's own state read —
+        // the browser sends only the pid) and is re-validated under the
+        // shared lock at delivery time: a recycled pid that re-registered
+        // with a new token between the snapshot and the locked write is
+        // refused ("member token mismatch"), not misdelivered.
+        const queued = await enqueueOp(
+          pid,
+          {
+            op: "send",
+            text,
+            ...(deliverAs ? { deliverAs } : {}),
+          },
+          { token: member.token },
+        );
         if (!queued.ok) {
           sendJson(res, 400, {
             ok: false,
@@ -849,7 +1024,15 @@ export function startWebUiServer(opts = {}) {
           });
           return;
         }
-        const queued = await enqueueOp(pid, { op: body.op });
+        // Same snapshot-sourced instance-token validation as send (see
+        // there): delivery-time check under the lock, not browser trust.
+        const queued = await enqueueOp(
+          pid,
+          { op: body.op },
+          {
+            token: member.token,
+          },
+        );
         if (!queued.ok) {
           sendJson(res, 400, {
             ok: false,
@@ -862,7 +1045,7 @@ export function startWebUiServer(opts = {}) {
       }
       // ── B3: SSE stream ticket — mint a short-lived ONE-SHOT ticket the
       //    browser exchanges for a single /events connection (EventSource
-      //    cannot set headers; the durable digest must not sit in a URL).
+      //    cannot set headers; a credential must not sit in a URL).
       //    No owner/mgr gate: any authenticated API client may mint — the
       //    server only runs in the owner process anyway. The browser
       //    re-mints on every (re)connect, so the ticket is consumed.
@@ -977,12 +1160,14 @@ export function startWebUiServer(opts = {}) {
           // spawn allowlist — the browser must not be a session indexer
           // for arbitrary local directories. listSessions receives the
           // already-expanded cwd (its internal expandHome is a no-op on
-          // an absolute path).
+          // an absolute path). Awaited: the wired manager lists sessions
+          // via fs/promises, so the capped I/O never blocks the owner
+          // event loop.
           const cwd = expandHome(body.cwd);
           if (!isAllowedDir(cwd, rpcMgr.listAllowedDirs())) {
             throw new Error("directory is not on the web-UI spawn allowlist");
           }
-          return { sessions: rpcMgr.listSessions(cwd) };
+          return { sessions: await rpcMgr.listSessions(cwd) };
         });
 
       // ── P3: web-UI child lifecycle ──
@@ -1033,9 +1218,10 @@ export function startWebUiServer(opts = {}) {
       // Password gate for the SAME API path set. The same-origin guard
       // stops cross-origin browser pages (CSRF) but is NOT a local-process
       // boundary — this is that boundary. Two explicit per-path helpers
-      // (B3): /api/* uses the `X-Web-UI-Token` header only, /events uses
+      // (B3): /api/* uses the `X-Web-UI-Password` header only (raw password
+      // over loopback, verified server-side), /events uses
       // one-shot stream tickets (`?ticket=`, minted via the `stream_ticket`
-      // op) so the durable digest never sits in a URL. A 401 on /events
+      // op) so a credential never sits in a URL. A 401 on /events
       // also stops the browser's EventSource retry loop by design (the
       // app re-mints a fresh ticket after a successful password entry).
       if (
@@ -1064,7 +1250,7 @@ export function startWebUiServer(opts = {}) {
           handleSse(req, res);
           return;
         }
-        serveStatic(res, url.pathname);
+        serveStatic(res, req, url.pathname);
         return;
       }
       if (req.method === "POST" && url.pathname === "/api/ops") {
@@ -1111,17 +1297,22 @@ export function startWebUiServer(opts = {}) {
       pollTimer = setInterval(() => {
         let snap;
         try {
-          snap = buildFleetSnapshot();
+          // P6: share the per-request freshness cache — a recent request
+          // snapshot is reused here rather than re-read.
+          snap = getFleetSnapshot();
         } catch {
           return; // snapshot read must never kill the fan-out loop
         }
         // Keep the tailers aligned with the live fleet (dead members
-        // reaped, sessionFile changes re-keyed) on every snapshot pass.
+        // reaped, sessionFile changes re-keyed, a re-registered member at a
+        // recycled pid — different instance token — STOPS its tailer
+        // instead of being silently retargeted; see fleet-bridge.mjs).
         try {
           tailers.sync(
             snap.members.map((m) => ({
               pid: m.pid,
               sessionFile: m.sessionFile,
+              token: m.token,
             })),
           );
         } catch {

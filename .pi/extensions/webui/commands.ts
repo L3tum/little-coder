@@ -10,16 +10,50 @@ import type {
   ExtensionAPI,
   ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
-import { createHash } from "node:crypto";
+import { pbkdf2Sync, randomBytes } from "node:crypto";
 import {
   forceReleaseOwner,
+  getWebUiUrl,
+  isCredentialRecord as sharedIsCredentialRecord,
   readMembers,
   readWebUiPasswordHash,
   readWebUiStatus,
-  WEBUI_URL,
 } from "../_shared/webui-state.mjs";
 import { updateGlobalSettings } from "../_shared/little-coder-settings.mjs";
 import type { DirWhitelist } from "./web-ui-dirs.ts";
+
+/** PBKDF2-SHA256 iteration count for the web-UI credential record. */
+const WEBUI_KDF_ITER = 100_000;
+
+/** A v2 web-UI credential record (salted PBKDF2-SHA256). */
+interface CredentialRecord {
+  v: 2;
+  salt: string; // 64 hex chars = 32 bytes
+  iter: number;
+  hash: string; // 64 hex chars = 32 bytes
+}
+
+/** Build the v2 credential record for a raw password (32-byte random salt). */
+function buildCredentialRecord(pw: string): CredentialRecord {
+  const salt = randomBytes(32).toString("hex");
+  const hash = pbkdf2Sync(
+    pw,
+    Buffer.from(salt, "hex"),
+    WEBUI_KDF_ITER,
+    32,
+    "sha256",
+  ).toString("hex");
+  return { v: 2, salt, iter: WEBUI_KDF_ITER, hash };
+}
+
+/**
+ * Is `v` a well-formed v2 credential record? Thin TS type-guard wrapper
+ * over the SHARED validator (_shared/webui-state.mjs `isCredentialRecord`
+ * — the single source of truth, also used by the server's readPasswordHash
+ * fail-closed gate); only the `v is CredentialRecord` narrowing lives here.
+ */
+const isCredentialRecord = (v: unknown): v is CredentialRecord =>
+  sharedIsCredentialRecord(v);
 
 /** Behaviors the command handlers need from the extension. */
 export interface RegisterWebUiCommandDeps {
@@ -38,7 +72,7 @@ export function registerWebUiCommands(
   const { note, tick, stopAll, whitelist } = deps;
 
   pi.registerCommand("web-ui", {
-    description: `Fleet web-UI: /web-ui on | off | status | force-release (${WEBUI_URL})`,
+    description: `Fleet web-UI: /web-ui on | off | status | force-release (${getWebUiUrl()})`,
     handler: async (args, ctx) => {
       const say = note(ctx);
       const arg = (args ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
@@ -70,10 +104,9 @@ export function registerWebUiCommands(
           // a present-but-malformed hash means the dashboard is FAIL-CLOSED
           // LOCKED, not "protected".
           const storedHash = readWebUiPasswordHash();
-          const passwordValid =
-            typeof storedHash === "string" && /^[0-9a-f]{64}$/.test(storedHash);
+          const passwordValid = isCredentialRecord(storedHash);
           say(
-            `web UI enabled — ${WEBUI_URL} (starts on the next tick if this terminal owns it)${
+            `web UI enabled — ${getWebUiUrl()} (starts on the next tick if this terminal owns it)${
               passwordValid ? " (password protected)" : ""
             }`,
             "info",
@@ -85,7 +118,7 @@ export function registerWebUiCommands(
             );
           } else if (!passwordValid) {
             say(
-              "warning: the stored web_ui_password_hash is malformed — the dashboard is LOCKED (fail-closed). Reset it with: /web-ui-password <password>",
+              "warning: the stored web_ui_password_hash is malformed (it must be a v2 KDF record — a legacy bare sha256 value is unsupported) — the dashboard is LOCKED (fail-closed). Reset it with: /web-ui-password <password>",
               "warning",
             );
           }
@@ -93,7 +126,7 @@ export function registerWebUiCommands(
         } else {
           // Off: if I am the owner, stop serving now.
           await stopAll(true);
-          say(`web UI disabled — ${WEBUI_URL} stopped`, "info");
+          say(`web UI disabled — ${getWebUiUrl()} stopped`, "info");
         }
         return;
       }
@@ -200,19 +233,20 @@ export function registerWebUiCommands(
           say("password must be at least 8 characters", "error");
           return;
         }
-        // Only the sha256 hex of the raw password is persisted (the
-        // server compares the request token in constant time) — the
-        // plaintext is never written to disk.
-        const hash = createHash("sha256").update(pw, "utf8").digest("hex");
+        // Only a salted PBKDF2-SHA256 credential record is persisted (the
+        // server re-derives the digest from the raw password it receives
+        // over the loopback connection and compares in constant time) — the
+        // plaintext password is never written to disk.
+        const record = buildCredentialRecord(pw);
         const res = await updateGlobalSettings((doc) => {
           const ns = doc.little_coder;
           if (!ns || typeof ns !== "object" || Array.isArray(ns)) {
             // Absent or corrupt namespace: do NOT spread it (an Array would
             // spread into a nonsense object and clobber the file) — replace
             // wholesale, same as web-ui's guard above.
-            doc.little_coder = { web_ui_password_hash: hash };
+            doc.little_coder = { web_ui_password_hash: record };
           } else {
-            (ns as Record<string, unknown>).web_ui_password_hash = hash;
+            (ns as Record<string, unknown>).web_ui_password_hash = record;
           }
         });
         if (!res.ok) {
@@ -220,8 +254,16 @@ export function registerWebUiCommands(
           return;
         }
         // Re-read-verify (the pattern web-ui-dirs uses for the shared
-        // writer): the hash must round-trip through the file.
-        if (readWebUiPasswordHash() !== hash) {
+        // writer): the record must round-trip through the file field-for-
+        // field (the JSON writer preserves key order, but compare explicitly
+        // so a re-write that dropped a field is caught, not papered over).
+        const reread = readWebUiPasswordHash();
+        if (
+          !isCredentialRecord(reread) ||
+          reread.salt !== record.salt ||
+          reread.iter !== record.iter ||
+          reread.hash !== record.hash
+        ) {
           say(
             "web-UI password: settings write failed: re-read mismatch",
             "error",
@@ -229,7 +271,7 @@ export function registerWebUiCommands(
           return;
         }
         say(
-          "web UI password set (sha256 hash stored in global settings; the password itself is never stored)",
+          "web UI password set (salted PBKDF2-SHA256 KDF record stored in global settings; the password itself is never stored)",
           "info",
         );
         return;

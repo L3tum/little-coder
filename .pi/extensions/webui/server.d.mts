@@ -29,6 +29,12 @@ export interface FleetMember {
   sessionName: string | null;
   mode: "tui" | "web-rpc";
   parentPid?: number;
+  /**
+   * Per-process instance token (pid-recycling defense). Carried in the
+   * snapshot for server-side delivery-time validation only — the browser
+   * never sends it (ops carry just the pid).
+   */
+  token?: string;
   /** True when the member currently holds a concurrency slot (running). */
   slotHeld: boolean;
 }
@@ -73,11 +79,14 @@ export interface WebUiServerOpts {
   streamTicketsMax?: number;
   /**
    * Enqueue an op for a member's 250 ms ops poll (default: queueOp from
-   * webui-state.mjs). Injectable for tests.
+   * webui-state.mjs). Injectable for tests. `opts.token` is the target
+   * member's instance token taken from the per-request fleet snapshot
+   * (delivery-time validation under the lock, not browser trust).
    */
   enqueueOp?: (
     pid: number,
     op: Record<string, unknown>,
+    opts?: { token?: string },
   ) => Promise<{ ok: boolean; error?: string }>;
   /**
    * P3 owner control surface (owner process only). When absent, the owner
@@ -91,30 +100,44 @@ export interface WebUiServerOpts {
   /** P3 spawn-whitelist remove (writes global settings). */
   removeAllowedDir?: (dir: string) => Promise<{ ok: boolean; error?: string }>;
   /**
-   * Lazy callback returning the stored web-UI password hash.
+   * Lazy callback returning the stored web-UI credential record.
    * Called per request for /events + /api/* — a LAZY callback so
    * /web-ui-password set/clear applies without a server restart. It is
    * consulted on EVERY request (including the no-password path — a cheap
    * settings read, accepted). The server (readPasswordHash) enforces
-   * exactly three states:
+   * exactly three states, keyed on the credential record `{v:2, salt,
+   * iter, hash}` (a salted PBKDF2-SHA256 record):
    *   - `null`/`undefined` return = no password set → /events + /api/*
    *     are open exactly as without the option;
-   *   - a 64-char lowercase hex string (the sha256 of the raw password)
-   *     = protected: /api/* requests must carry the hash as the
-   *     `X-Web-UI-Token` header (browser fetch — no query-param form, the
-   *     durable digest never sits in a URL), and /events requires a
-   *     `?ticket=` one-shot stream ticket minted via the `stream_ticket`
+   *   - a well-formed v2 record = protected: /api/* requests must carry
+   *     the RAW password as the `X-Web-UI-Password` header (browser fetch
+   *     over the loopback connection — no query-param form, a credential
+   *     never sits in a URL); the server re-derives the PBKDF2 digest and
+   *     compares it to the stored hash in constant time. /events requires
+   *     a `?ticket=` one-shot stream ticket minted via the `stream_ticket`
    *     op (EventSource cannot set headers); otherwise 401
    *     `password required`;
-   *   - anything else (a malformed stored value — hand-edited/truncated/
-   *     wrong case/non-string) = FAIL CLOSED (401) with a one-time
-   *     console.warn, same as a callback that THROWS (treated as "hash
-   *     unknown" / settings unreadable) — distinct from the legitimate
-   *     no-password null. The reader (readWebUiPasswordHash) passes the
-   *     raw stored value through unmodified, so the `unknown` type is
-   *     intentional.
+   *   - anything else (a legacy bare 64-hex sha256 value, a hand-edited/
+   *     truncated/wrong-type record) = MALFORMED → FAIL CLOSED (401) with a
+   *     one-time console.warn, same as a callback that THROWS (treated as
+   *     "credential unknown" / settings unreadable) — distinct from the
+   *     legitimate no-password null. The reader (readWebUiPasswordHash)
+   *     passes the raw stored value through unmodified, so the `unknown`
+   *     type is intentional.
    */
   getPasswordHash?: () => unknown;
+  /**
+   * Credential KDF used to verify a request password against the stored
+   * record (default: PBKDF2-SHA256, 32-byte output, 32-byte hex-decoded
+   * salt). Injectable for tests so the 100k-iteration derivation can be
+   * counted. `saltHex` is the record's 64-hex salt; the return must be the
+   * 32-byte digest compared against `record.hash`.
+   */
+  kdf?: (
+    password: string,
+    saltHex: string,
+    iter: number,
+  ) => import("node:crypto").Buffer;
 }
 
 /**

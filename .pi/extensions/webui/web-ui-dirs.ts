@@ -21,6 +21,45 @@ import { expandHome } from "../_shared/webui-state.mjs";
 /** Result of one whitelist mutation. */
 type DirOpResult = { ok: boolean; error?: string };
 
+/**
+ * Shared top-level system directories refused by exact match against the
+ * RESOLVED real path. Sub-paths of these are fine to allowlist (e.g. a
+ * user's home under `/home` or `/Users`) — only the shared root itself is
+ * refused, because any allowlisted dir would then contain every path.
+ */
+const SYSTEM_ROOTS = new Set([
+  "/bin",
+  "/boot",
+  "/dev",
+  "/etc",
+  "/home",
+  "/lib",
+  "/lib64",
+  "/media",
+  "/mnt",
+  "/opt",
+  "/proc",
+  "/root",
+  "/run",
+  "/sbin",
+  "/srv",
+  "/sys",
+  "/tmp",
+  "/usr",
+  "/var",
+  "/System",
+  "/Library",
+  "/Applications",
+  "/Users",
+]);
+
+/** True if the resolved path is the filesystem root or a shared system root. */
+function isSystemRoot(real: string): boolean {
+  if (real === "/") return true; // posix root
+  if (process.platform === "win32" && /^[A-Za-z]:\\?$/.test(real)) return true;
+  return SYSTEM_ROOTS.has(real);
+}
+
 /** The spawn-whitelist surface shared by /web-ui-dirs and the web-UI server. */
 export interface DirWhitelist {
   add(dir: string): Promise<DirOpResult>;
@@ -40,6 +79,12 @@ export function createDirWhitelist(): DirWhitelist {
       return { ok: false, error: `path does not exist: ${dir}` };
     }
     if (!isDir(real)) return { ok: false, error: `not a directory: ${dir}` };
+    if (isSystemRoot(real)) {
+      return {
+        ok: false,
+        error: `refusing to allowlist a system directory: ${real}`,
+      };
+    }
     const current = list();
     if (
       current.some((d) => {

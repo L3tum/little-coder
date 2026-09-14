@@ -13,11 +13,13 @@ import {
   CUSTOM_TYPE_RUN_STATE,
   ORPHAN_RUNNING_MAX_AGE_MS,
   ORPHAN_SCAN_MTIME_SLACK_MS,
+  PHASE_FILE_PART_MAX_LEN,
   delegationDir,
   delegationsRoot,
   ensureDelegationDir,
   interruptedRunsInBranch,
   orphanedRunningRuns,
+  phaseFilePart,
   readNotifiedRunIds,
   readRunState,
   scanDelegations,
@@ -51,6 +53,30 @@ describe("safeFilePart / delegationDir", () => {
     // 'abc-DEF_1.0/x\y z' -> / , \ and the space each map to one '_'.
     expect(safeFilePart("abc-DEF_1.0/x\\y z")).toBe("abc-DEF_1.0_x_y_z");
     expect(safeFilePart("")).toBe("");
+  });
+
+  it("phaseFilePart: the same label yields the same segment across calls", () => {
+    // Deterministic: every derivation site (ledger transcriptPath, the
+    // on-disk sidecar file, any reader) must agree on the segment.
+    expect(phaseFilePart("RESEARCH")).toBe(phaseFilePart("RESEARCH"));
+    expect(phaseFilePart("COMPOSE (DRAFT)")).toBe(
+      phaseFilePart("COMPOSE (DRAFT)"),
+    );
+    expect(phaseFilePart("COMPOSE (DRAFT)")).toBe("COMPOSE__DRAFT_");
+  });
+
+  it("phaseFilePart: characters outside [A-Za-z0-9._-] map to _", () => {
+    // / and : and spaces each map to one '_' (no collapsing), matching
+    // the safeFilePart rule.
+    expect(phaseFilePart("review/plan: step 2")).toBe("review_plan__step_2");
+    expect(phaseFilePart("abc-DEF_1.0/x\\y z")).toBe("abc-DEF_1.0_x_y_z");
+  });
+
+  it("phaseFilePart: String-coerces non-string labels and caps length", () => {
+    expect(phaseFilePart(42 as unknown as string)).toBe("42");
+    // Past the cap the raw label is truncated BEFORE sanitization.
+    const long = "a".repeat(PHASE_FILE_PART_MAX_LEN + 36);
+    expect(phaseFilePart(long)).toBe("a".repeat(PHASE_FILE_PART_MAX_LEN));
   });
 
   it("delegationDir points under ~/.little-coder/delegations/<sanitizedId>", () => {
@@ -337,10 +363,11 @@ describe("orphanedRunningRuns / scanDelegations", () => {
     expect(orphans[0].ageMs).toBe(25 * h);
   });
 
-  it("a running marker whose mtime is far outside the window is skipped (no read)", () => {
+  it("a running marker whose mtime is far outside the window AND already notified is skipped (no read)", () => {
     const root = path.join(tmp, "root");
     // startedAt AND mtime are 10 days old — far outside MAX + slack; the
-    // old code would still flag it, the pre-filter skips the read.
+    // runId is in notified.json (the notification fired), so the
+    // pre-filter skips the read.
     const p = writeMarker(
       root,
       "s1",
@@ -348,6 +375,29 @@ describe("orphanedRunningRuns / scanDelegations", () => {
       new Date(NOW - 10 * 24 * h).toISOString(),
     );
     ageFileTo(p, 10 * 24 * h); // mtime far outside MAX + slack
+    markRunIdsNotified(root, ["r-ancient"]);
+    expect(orphanedRunningRuns(root, NOW)).toEqual([]);
+  });
+
+  it("an un-notified running marker past the window is surfaced ONCE, then deduped (the notification can never be skipped forever)", () => {
+    const root = path.join(tmp, "root");
+    // 9 days old — past MAX + slack (8 days) — but the user never started
+    // a session in between, so the notification never fired and the runId
+    // is NOT in notified.json. The scan must still read it and surface it
+    // (one-time cost) instead of stat-skipping it forever.
+    const p = writeMarker(
+      root,
+      "s1",
+      "r-old-unnotified",
+      new Date(NOW - 9 * 24 * h).toISOString(),
+    );
+    ageFileTo(p, 9 * 24 * h); // mtime past MAX + slack
+    const orphans = orphanedRunningRuns(root, NOW);
+    expect(orphans.map((o) => o.runId)).toEqual(["r-old-unnotified"]);
+    expect(orphans[0].ageMs).toBe(9 * 24 * h);
+    // Once the notification fired and the runId was marked notified, the
+    // marker is stat-skipped and never re-surfaced (existing dedupe).
+    markRunIdsNotified(root, ["r-old-unnotified"]);
     expect(orphanedRunningRuns(root, NOW)).toEqual([]);
   });
 
@@ -359,6 +409,10 @@ describe("orphanedRunningRuns / scanDelegations", () => {
     ageFileTo(pIn, boundary - 1 * h); // just inside → read → flagged
     const pOut = writeMarker(root, "s1", "r-out", startedAt);
     ageFileTo(pOut, boundary + 1 * h); // just outside → stat-only skip
+    // r-out is already marked notified (notification fired), so the
+    // out-of-window pre-filter applies to it; the in-window marker is
+    // always read regardless of the dedupe set.
+    markRunIdsNotified(root, ["r-out"]);
     const orphans = scanDelegations(root, NOW);
     expect(orphans.map((o) => o.runId)).toEqual(["r-in"]);
   });

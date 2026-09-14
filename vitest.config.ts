@@ -7,6 +7,7 @@ export default defineConfig({
       ".pi/extensions/**/*.test.mjs",
       "bin/**/*.test.mjs",
       "scripts/**/*.test.mjs",
+      "scripts/**/*.test.ts",
     ],
   },
 });

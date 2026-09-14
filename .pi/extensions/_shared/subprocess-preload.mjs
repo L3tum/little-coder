@@ -25,25 +25,44 @@ try {
 if (!globalThis.__littleCoderSubprocessPreloadInstalled) {
   globalThis.__littleCoderSubprocessPreloadInstalled = true;
   const originalSpawn = childProcess.spawn;
-  childProcess.spawn = function littleCoderTrackedSpawn(
-    command,
-    args,
-    options,
-  ) {
-    const normalizedArgs = Array.isArray(args) ? args : [];
-    const normalizedOptions = Array.isArray(args) ? options : args;
-    const child = originalSpawn.apply(this, arguments);
-    try {
-      registerChildProcess(child, String(command), normalizedArgs.map(String), {
-        cwd:
-          normalizedOptions && typeof normalizedOptions === "object"
-            ? normalizedOptions.cwd
-            : undefined,
-      });
-    } catch {
-      // Never let observability break process startup.
+  childProcess.spawn = /** @type {typeof childProcess.spawn} */ (
+    /**
+     * @param {string} command
+     * @param {(string | string[]) | import("node:child_process").SpawnOptions} [args]
+     * @param {import("node:child_process").SpawnOptions} [options]
+     */
+    function littleCoderTrackedSpawn(command, args, options) {
+      const normalizedArgs = Array.isArray(args) ? args : [];
+      const normalizedOptions = Array.isArray(args) ? options : args;
+      // Forward the ORIGINAL arity (spawn is variadic: (command[, args][, options]))
+      // without typing `arguments`. Single-signature cast: `.call` with a
+      // variadic count breaks TS overload resolution on spawn's overloads.
+      const spawnImpl =
+        /** @type {(command: string, ...rest: unknown[]) => import("node:child_process").ChildProcess} */
+        (originalSpawn);
+      const child =
+        args === undefined
+          ? spawnImpl(command)
+          : options === undefined
+            ? spawnImpl(command, args)
+            : spawnImpl(command, args, options);
+      try {
+        registerChildProcess(
+          child,
+          String(command),
+          normalizedArgs.map(String),
+          {
+            cwd:
+              normalizedOptions && typeof normalizedOptions === "object"
+                ? normalizedOptions.cwd
+                : undefined,
+          },
+        );
+      } catch {
+        // Never let observability break process startup.
+      }
+      return child;
     }
-    return child;
-  };
+  );
   syncBuiltinESMExports();
 }

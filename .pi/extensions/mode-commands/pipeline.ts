@@ -23,7 +23,7 @@ import {
   CUSTOM_TYPE_RUN_STATE,
   ensureDelegationDir,
   makeRunId,
-  safeFilePart,
+  phaseFilePart,
   writeRunState,
   type RunStateEntryData,
 } from "../_shared/delegation-log.js";
@@ -431,9 +431,11 @@ export function createRunLedger(
     phaseTranscriptPath(phase) {
       // Each phase is a fresh child session, so each gets its own sidecar
       // file (a second child --session-ing the same path would RESUME the
-      // first phase's transcript as its context).
+      // first phase's transcript as its context). phaseFilePart (shared
+      // delegation-log) is the ONLY phase-label→path-segment derivation —
+      // see its doc comment: a drift silently disables crash recovery.
       return dir
-        ? join(dir, `${runId}-${safeFilePart(phase)}.jsonl`)
+        ? join(dir, `${runId}-${phaseFilePart(phase)}.jsonl`)
         : undefined;
     },
     phase(phase, status, extra) {

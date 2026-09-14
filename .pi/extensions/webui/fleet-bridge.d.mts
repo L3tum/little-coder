@@ -7,20 +7,33 @@ export interface SessionTailerHandle {
    * has not reported a path yet — the tailer waits). Returns the bounded
    * history (last 200 entries) when the file already exists, plus `ready`.
    * A pending tailer's first file contents are emitted live instead (the
-   * "blank until first assistant flush" caveat).
+   * "blank until first assistant flush" caveat). `token` is the member's
+   * instance token captured at start: a re-POST at a DIFFERENT token
+   * (recycled pid) stops the old tailer and starts fresh for the new
+   * instance — it never retargets the old one (legacy token-less tailers
+   * match token-less re-POSTs).
    */
   tail(
     pid: number,
     sessionFile: string | null,
+    token?: string,
   ): { history: Array<Record<string, unknown>>; ready: boolean };
   /** Stop the tail for `pid` (no-op when not tailed). */
   untail(pid: number): void;
   /**
    * Align tailers with the live fleet: drop tailers for gone members,
-   * re-key tailers whose sessionFile changed (TUI /new, /resume), resolve
-   * tailers waiting for a path.
+   * STOP tailers whose member re-registered under a DIFFERENT instance
+   * token (recycled pid — never retarget; a re-POST re-arms at the new
+   * token), re-key tailers whose sessionFile changed (TUI /new, /resume),
+   * resolve tailers waiting for a path.
    */
-  sync(members: Array<{ pid: number; sessionFile?: string | null }>): void;
+  sync(
+    members: Array<{
+      pid: number;
+      sessionFile?: string | null;
+      token?: string;
+    }>,
+  ): void;
   /** Stop all tailers. */
   close(): void;
   /** Pids currently tailed. */

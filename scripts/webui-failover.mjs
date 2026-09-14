@@ -11,9 +11,10 @@
 //
 //   --smoke (default when no TTY-less env is assumed):
 //     1. one TUI with little_coder.web_ui=true registers as a member;
-//     2. it claims ownership and serves the dashboard (default
-//        http://127.0.0.1:15151, WEBUI_PORT overrides the port) —
-//        /health reports its pid, / serves the dashboard HTML;
+//     2. it claims ownership and serves the dashboard on a PER-RUN RANDOM
+//        FREE loopback port (bound via 127.0.0.1:0 at startup, exported as
+//        WEBUI_PORT into both spawned terminals) — /health reports its pid,
+//        / serves the dashboard HTML;
 //     3. `/web-ui status` (typed into the PTY) reports enabled + owner.
 //
 //   --failover:
@@ -26,49 +27,51 @@
 // Exit code 0 = PASS, 1 = FAIL (with diagnostics). No network, no LLM
 // calls required: the TUIs sit idle at the prompt.
 //
-// Self-contained: the one-off spike scripts' shared scaffolding
-// (webui-spike-shared.mjs) was removed; the helpers this gate needs are
-// inlined below.
+// Shared scaffolding (harness, port picker, env setup, spawn/teardown,
+// poll + alarm helpers) lives in ./_lib/webui-e2e.mjs, which this gate
+// imports alongside its failover-specific flow below.
 
-import { spawn } from "node:child_process";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  armAlarm,
+  freshTmpDir,
+  makeHarness,
+  pickFreeLoopbackPort,
+  readFileText,
+  readJsonFileOrNull,
+  spawnProc,
+  waitFor,
+  writeAgentSettings,
+} from "./_lib/webui-e2e.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const LAUNCHER = join(HERE, "..", "bin", "little-coder.mjs");
-// Dashboard port: overridable via WEBUI_PORT for local crash drills that
-// need a free port. Used consistently for every URL this gate talks to.
-const PORT = process.env.WEBUI_PORT || 15151;
-const BASE = `http://127.0.0.1:${PORT}`;
 
-// ── spike scaffolding (inlined from webui-spike-shared.mjs) ───────────────
+// Set inside main() before any fetch (see pickFreeLoopbackPort).
+let PORT = null;
+let BASE = "";
+function base(path) {
+  return `${BASE}${path}`;
+}
+
+// ── spike scaffolding (shared pieces from ./_lib/webui-e2e.mjs) ──────────
 
 /**
  * Temp root + isolated agent/proj dirs + web_ui=true settings for the gate.
  * Returns { tmp, agentDir, projA, projB, tsA, tsB, statePath }.
  */
 function makeSpikeEnv(prefix) {
-  const tmp = mkdtempSync(join(tmpdir(), prefix));
+  const tmp = freshTmpDir(prefix);
   const agentDir = join(tmp, "agent");
   const projA = join(tmp, "projA");
   const projB = join(tmp, "projB");
   const tsA = join(tmp, "A.typescript");
   const tsB = join(tmp, "B.typescript");
-  mkdirSync(agentDir, { recursive: true });
+  writeAgentSettings(agentDir);
   mkdirSync(projA, { recursive: true });
   mkdirSync(projB, { recursive: true });
-  writeFileSync(
-    join(agentDir, "settings.json"),
-    JSON.stringify({ little_coder: { web_ui: true } }),
-  );
   return {
     tmp,
     agentDir,
@@ -80,83 +83,58 @@ function makeSpikeEnv(prefix) {
   };
 }
 
-/**
- * log/PASS/FAIL helpers with the script's tag. Exposes isFailed() so
- * helpers (until, finish) can share the flag.
- */
-function makeHarness(tag) {
-  let failed = false;
-  const log = (...a) => console.log(tag, ...a);
-  const fail = (msg) => {
-    failed = true;
-    log("FAIL:", msg);
-  };
-  const pass = (msg) => log("PASS:", msg);
-  return { log, fail, pass, isFailed: () => failed };
-}
-
-/** Read + parse the fleet state file; null when unreadable/invalid. */
-function makeReadState(statePath) {
-  return () => {
-    try {
-      return JSON.parse(readFileSync(statePath, "utf-8"));
-    } catch {
-      return null;
-    }
-  };
-}
-
 async function fetchJson(path) {
-  const res = await fetch(BASE + path, { signal: AbortSignal.timeout(3000) });
+  const res = await fetch(base(path), { signal: AbortSignal.timeout(3000) });
   return { status: res.status, body: await res.json() };
 }
 
 async function fetchText(path) {
-  const res = await fetch(BASE + path, { signal: AbortSignal.timeout(3000) });
+  const res = await fetch(base(path), { signal: AbortSignal.timeout(3000) });
   return { status: res.status, text: await res.text() };
 }
 
 /**
- * Poll pred every 300 ms until truthy, timeout, or a FAIL was logged.
- * Pass the harness's isFailed so polling stops on the first failure.
+ * Poll pred every 300 ms until truthy, timeout, or a FAIL was logged
+ * (the lib's waitFor, boolean-adapted with the harness's isFailed stop
+ * condition).
  */
 function makeUntil(isFailed) {
   return async (pred, timeoutMs) => {
-    const start = Date.now();
-    while (!isFailed()) {
-      try {
-        if (await pred()) return true;
-      } catch {
-        // keep polling
-      }
-      if (Date.now() - start > timeoutMs) return false;
-      await new Promise((r) => setTimeout(r, 300));
-    }
-    return false;
+    const v = await waitFor(pred, { timeoutMs, stopWhen: isFailed });
+    return v !== null;
   };
 }
 
 /**
  * Spawn a little-coder TUI inside a PTY (`script -qec`) against the
  * isolated agent dir. `captureStdout` additionally accumulates the raw PTY
- * output in t.stdout (for diagnostics). Returns { terminals, spawnTerminal,
- * killAll }.
+ * output (for diagnostics). Returns { terminals, spawnTerminal, killAll }.
  */
 function makeTerminals({ agentDir, log, captureStdout = false }) {
-  const terminals = []; // { label, proc, piPid, kill() }
+  const terminals = []; // { label, handle, piPid, kill() }
   function spawnTerminal(label, cwd, tsFile) {
-    const proc = spawn("script", ["-qec", `node ${LAUNCHER}`, tsFile], {
+    const handle = spawnProc({
+      cmd: "script",
+      args: ["-qec", `node ${LAUNCHER}`, tsFile],
       cwd,
       env: {
         ...process.env,
         PI_CODING_AGENT_DIR: agentDir,
         TERM: "xterm-256color",
+        // Per-run port override: the web-UI extension binds this exact port
+        // (WEBUI_PORT is the highest-precedence port source), so both
+        // terminals agree with the URL this gate polls. The explicit key
+        // overrides any inherited WEBUI_PORT from the calling shell.
+        WEBUI_PORT: String(PORT),
       },
-      stdio: ["pipe", "pipe", "pipe"],
+      captureStdout,
+      onError: (err) => log(`terminal ${label} spawn error:`, String(err)),
+      onExit: (code, signal) =>
+        log(`terminal ${label} (script) exited code=${code} signal=${signal}`),
     });
     const t = {
       label,
-      proc,
+      handle,
       piPid: null,
       kill() {
         if (t.piPid && !t.killed) {
@@ -166,25 +144,10 @@ function makeTerminals({ agentDir, log, captureStdout = false }) {
             // already gone
           }
         }
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // already gone
-        }
+        handle.kill("SIGKILL");
         t.killed = true;
       },
     };
-    if (captureStdout) t.stdout = "";
-    proc.stdout.on("data", (d) => {
-      if (captureStdout) t.stdout += d.toString();
-    });
-    proc.stderr.on("data", () => {});
-    proc.on("error", (err) => {
-      log(`terminal ${label} spawn error:`, String(err));
-    });
-    proc.on("exit", (code, signal) => {
-      log(`terminal ${label} (script) exited code=${code} signal=${signal}`);
-    });
     terminals.push(t);
     return t;
   }
@@ -215,12 +178,13 @@ function makeLifecycle({ tmp, harness, killAll, watchdogMs, onWatchdog }) {
     rmSync(tmp, { recursive: true, force: true });
     process.exit(130);
   });
-  // Overall watchdog: never hang the gate forever.
-  setTimeout(() => {
+  // Overall watchdog: never hang the gate forever (unref'd alarm — see
+  // armAlarm).
+  armAlarm(watchdogMs, () => {
     fail(`overall watchdog (${Math.round(watchdogMs / 1000)} s) expired`);
     if (onWatchdog) onWatchdog();
     finish();
-  }, watchdogMs).unref();
+  });
   return { finish };
 }
 
@@ -232,7 +196,7 @@ const { log, fail, pass, isFailed } = harness;
 const { tmp, agentDir, projA, projB, tsA, tsB, statePath } =
   makeSpikeEnv("lc-webui-e2e-");
 
-const readState = makeReadState(statePath);
+const readState = () => readJsonFileOrNull(statePath);
 const until = makeUntil(isFailed);
 const { terminals, spawnTerminal, killAll } = makeTerminals({
   agentDir,
@@ -241,7 +205,7 @@ const { terminals, spawnTerminal, killAll } = makeTerminals({
 });
 
 function typeInto(t, text) {
-  t.proc.stdin.write(text + "\r");
+  t.handle.proc.stdin.write(text + "\r");
 }
 
 /** Discover the pi pid for a terminal from the fleet state (by cwd). */
@@ -252,7 +216,9 @@ function memberPidForCwd(cwd) {
 }
 
 async function main() {
-  log(`mode=${mode} tmp=${tmp}`);
+  PORT = await pickFreeLoopbackPort();
+  BASE = `http://127.0.0.1:${PORT}`;
+  log(`mode=${mode} port=${PORT} tmp=${tmp}`);
   const a = spawnTerminal("A", projA, tsA);
   a.cwd = projA;
   log("terminal A launched (projA)");
@@ -309,7 +275,7 @@ async function main() {
   // /web-ui status typed into the PTY → notification in the typescript.
   typeInto(a, "/web-ui status");
   const statusShown = await until(
-    async () => /web UI enabled/.test(tsContents(tsA)),
+    async () => /web UI enabled/.test(readFileText(tsA)),
     15_000,
   );
   if (!statusShown) fail("/web-ui status did not report in the TUI");
@@ -382,18 +348,10 @@ async function main() {
   finish();
 }
 
-function tsContents(path) {
-  try {
-    return readFileSync(path, "utf-8");
-  } catch {
-    return "";
-  }
-}
-
 function dump() {
   for (const t of terminals) {
     log(`── terminal ${t.label} typescript (tail) ──`);
-    const c = tsContents(t.label === "A" ? tsA : tsB);
+    const c = readFileText(t.label === "A" ? tsA : tsB);
     log(c.split("\n").slice(-30).join("\n"));
   }
 }
@@ -402,7 +360,10 @@ const { finish } = makeLifecycle({
   tmp,
   harness,
   killAll,
-  watchdogMs: 120_000,
+  // Must stay ABOVE the sum of all `until(...)` step budgets (45+30+10+15+45+20+20 = 185 s)
+  // plus headroom for process spawns/teardown, otherwise the overall watchdog
+  // fires mid-run and masks step-level diagnostics.
+  watchdogMs: 210_000,
   onWatchdog: () => {
     dump();
   },

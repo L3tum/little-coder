@@ -758,18 +758,42 @@ export function applyTextPatch(current, patch) {
   return current.replace(patch.oldText, patch.newText);
 }
 
-export function applyPostinstallPatches(root = process.cwd()) {
+/**
+ * Apply all file-stub and text patches under `root` (default: cwd, i.e. the
+ * project root containing node_modules). Failures are collected, not thrown:
+ * a stale upstream package (text changed since the patch was written) must
+ * not crash postinstall silently — instead every failure is reported.
+ *
+ * @param {string} [root]
+ * @param {Array<{name: string, path: string[], oldText: string, newText: string, alreadyAppliedText?: string[]}>} [patches]
+ * @param {Array<{name: string, path: string[], content: string}>} [fileStubs]
+ * @returns {{ ok: boolean, failed: { name: string, error: Error }[] }}
+ *   `ok` is true when every patch/stub applied (or was a no-op); `failed`
+ *   lists `{ name, error }` for each failure.
+ */
+export function applyPostinstallPatches(
+  root = process.cwd(),
+  patches = PATCHES,
+  fileStubs = FILE_STUBS,
+) {
+  const failed = [];
+
   // Apply full file stubs (e.g. tsc type stubs for generated files)
-  for (const stub of FILE_STUBS) {
+  for (const stub of fileStubs) {
     const file = join(root, ...stub.path);
     if (!existsSync(file)) continue;
     const current = readFileSync(file, "utf8");
     if (current === stub.content) continue; // already patched
-    writeFileSync(file, stub.content);
+    try {
+      writeFileSync(file, stub.content);
+      console.log(`[postinstall] applied file stub: ${stub.name}`);
+    } catch (e) {
+      failed.push({ name: stub.name, error: e });
+    }
   }
 
   // Apply text patches
-  for (const patch of PATCHES) {
+  for (const patch of patches) {
     const file = join(root, ...patch.path);
     if (!existsSync(file)) continue;
     const current = readFileSync(file, "utf8");
@@ -777,13 +801,43 @@ export function applyPostinstallPatches(root = process.cwd()) {
     try {
       next = applyTextPatch(current, patch);
     } catch (e) {
-      console.warn(`postinstall patch skipped: ${e.message}`);
+      console.warn(`postinstall patch failed: ${e.message}`);
+      failed.push({ name: patch.name, error: e });
       continue;
     }
-    if (next !== current) writeFileSync(file, next);
+    if (next !== current) {
+      try {
+        writeFileSync(file, next);
+      } catch (e) {
+        failed.push({ name: patch.name, error: e });
+        continue;
+      }
+    }
+    console.log(`[postinstall] applied: ${patch.name}`);
   }
+
+  const ok = failed.length === 0;
+  if (!ok) {
+    const lines = [
+      "",
+      "[postinstall] FATAL: node_modules patching FAILED.",
+      "The upstream package text has changed and the postinstall patch no longer",
+      "matches. The installed package is likely broken — update the patch in",
+      "scripts/patch-extension-notifications.mjs to the new upstream text.",
+      "",
+      `Failed patches (${failed.length}):`,
+      ...failed.map(
+        (f) => `  - ${f.name}: ${f.error?.message ?? String(f.error)}`,
+      ),
+      "",
+    ];
+    console.error(lines.join("\n"));
+  }
+
+  return { ok, failed };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  applyPostinstallPatches();
+  const { ok } = applyPostinstallPatches();
+  if (!ok) process.exit(1);
 }

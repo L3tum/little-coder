@@ -17,22 +17,27 @@
 // the run must never exceed this — the alarm below forces a FAIL + exit.
 const GLOBAL_WALL_CLOCK_MS = 120_000;
 
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { rmSync, mkdirSync } from "node:fs";
+import { fileURLToPath, dirname, join } from "node:path";
 import { createJiti } from "jiti";
+import {
+  armAlarm,
+  freshTmpDir,
+  makeAgentDir,
+  makeHarness,
+  waitFor,
+  waitForProcessGone,
+} from "./_lib/webui-e2e.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const LAUNCHER = join(HERE, "..", "bin", "little-coder.mjs");
 
 // Throwaway agent dir so fleet state never touches the real agent dir.
-const tmpAgent = mkdtempSync(join(tmpdir(), "lc-webui-e2e-agent-"));
-writeFileSync(
-  join(tmpAgent, "settings.json"),
-  JSON.stringify({ little_coder: { web_ui: true } }),
-);
+const tmpAgent = makeAgentDir("lc-webui-e2e-agent-");
 process.env.PI_CODING_AGENT_DIR = tmpAgent;
+
+// Harness (shared lib): same `[e2e]` tag / FAIL / PASS output as before.
+const { log, fail, pass, isFailed } = makeHarness("[e2e]");
 
 // Load the manager (TS) and the shared state module (MJS) the same way the
 // extension host does — via jiti.
@@ -46,14 +51,6 @@ const { readMembers } = jiti(
 
 runE2E(createRpcChildManager, readMembers);
 
-let failed = false;
-const log = (...a) => console.log("[e2e]", ...a);
-const fail = (m) => {
-  failed = true;
-  log("FAIL:", m);
-};
-const pass = (m) => log("PASS:", m);
-
 async function runE2E(createRpcChildManager, readMembers) {
   const start = Date.now();
   // Per-section timing: marks the sections reached so far (the global
@@ -66,14 +63,13 @@ async function runE2E(createRpcChildManager, readMembers) {
   // Hard global alarm (unref'd so it never holds the event loop open by
   // itself): if the run has not finished by the wall-clock bound, record a
   // failure through the usual failure state and exit non-zero.
-  const globalAlarm = setTimeout(() => {
+  const globalAlarm = armAlarm(GLOBAL_WALL_CLOCK_MS, () => {
     fail(`global wall-clock bound (${GLOBAL_WALL_CLOCK_MS / 1000} s) exceeded`);
     log("sections reached so far: " + sectionsReached.join(", "));
     process.exit(1);
-  }, GLOBAL_WALL_CLOCK_MS);
-  globalAlarm.unref();
+  });
 
-  const tmp = mkdtempSync(join(tmpdir(), "lc-webui-child-e2e-"));
+  const tmp = freshTmpDir("lc-webui-child-e2e-");
   const allowed = join(tmp, "allowed");
   const proj = join(allowed, "proj");
   mkdirSync(proj, { recursive: true });
@@ -200,8 +196,8 @@ async function runE2E(createRpcChildManager, readMembers) {
     rmSync(tmp, { recursive: true, force: true });
     rmSync(tmpAgent, { recursive: true, force: true });
   }
-  log(failed ? "RESULT: FAIL" : "RESULT: PASS");
-  process.exit(failed ? 1 : 0);
+  log(isFailed() ? "RESULT: FAIL" : "RESULT: PASS");
+  process.exit(isFailed() ? 1 : 0);
 }
 
 async function waitForFleetMember(
@@ -209,65 +205,42 @@ async function waitForFleetMember(
   timeoutMs = 15000,
   intervalMs = 500,
 ) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
+  return waitFor(
+    () => {
       const members = readMembers() ?? [];
-      const m = members.find(
-        (x) => x && x.mode === "web-rpc" && x.parentPid === process.pid,
+      // State file mid-write: readMembers throws — waitFor swallows and
+      // retries (same as the old inline catch).
+      return (
+        members.find(
+          (x) => x && x.mode === "web-rpc" && x.parentPid === process.pid,
+        ) ?? null
       );
-      if (m) return m;
-    } catch {
-      // state file mid-write; retry
-    }
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  return null;
+    },
+    { timeoutMs, intervalMs },
+  );
 }
 
 async function waitForEntries(mgr, id, pred, timeoutMs = 20000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
+  return waitFor(
+    async () => {
+      // Child may be mid-turn: getEntries throws — retry.
       const data = await mgr.getEntries(id);
       const list = Array.isArray(data)
         ? data
         : (data?.entries ?? data?.messages ?? []);
-      if (Array.isArray(list) && pred(list)) return list;
-    } catch {
-      // child may be mid-turn; retry
-    }
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  return null;
+      return Array.isArray(list) && pred(list) ? list : null;
+    },
+    { timeoutMs, intervalMs: 200 },
+  );
 }
 
 async function waitForExit(mgr, id, timeoutMs = 10000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const c = mgr.listChildren().find((x) => x.id === id);
-    if (!c || c.status === "dead") return true;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  return false;
-}
-
-// signal-0 probe: success or EPERM → alive, ESRCH → dead.
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e && e.code === "EPERM";
-  }
-}
-
-// Poll up to timeoutMs (default 20 × 150 ms) until the pid is gone.
-async function waitForProcessGone(pid, timeoutMs = 3000, intervalMs = 150) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    if (!pidAlive(pid)) return true;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  return !pidAlive(pid);
+  const v = await waitFor(
+    () => {
+      const c = mgr.listChildren().find((x) => x.id === id);
+      return !c || c.status === "dead" ? true : null;
+    },
+    { timeoutMs, intervalMs: 100 },
+  );
+  return v === true;
 }

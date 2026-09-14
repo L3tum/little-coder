@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { createHash } from "node:crypto";
+import { pbkdf2Sync } from "node:crypto";
 import {
   mkdtempSync,
   rmSync,
@@ -54,8 +54,15 @@ import {
   queueOp,
   registerMember,
   webUiStatePath,
+  MAX_OWNER_AGE_MS,
+  OWNER_RENEWAL_EVERY_TICKS,
+  OWNER_RENEWAL_THRESHOLD_MS,
 } from "../_shared/webui-state.mjs";
-import extensionFactory from "./index";
+import extensionFactory, {
+  TICK_MS,
+  OWNER_MISMATCH_GRACE,
+  MY_MEMBER_TOKEN,
+} from "./index";
 
 const startMock = vi.mocked(startWebUiServer);
 
@@ -65,6 +72,7 @@ const prevSubagent = process.env.LITTLE_CODER_SUBAGENT;
 const prevWebChild = process.env.LITTLE_CODER_WEB_CHILD;
 const prevOwnerPid = process.env.LITTLE_CODER_OWNER_PID;
 const prevDepth = process.env.PI_SUBAGENT_DEPTH;
+const prevWebUiPort = process.env.WEBUI_PORT;
 
 function mkTmp(name: string): string {
   const p = mkdtempSync(join(tmpdir(), `lc-webui-idx-${name}-`));
@@ -196,6 +204,10 @@ beforeEach(() => {
   // need subagent mode set it themselves).
   delete process.env.PI_SUBAGENT_DEPTH;
   delete process.env.LITTLE_CODER_SUBAGENT;
+  // Hermeticity: the status / port-busy assertions below key off the
+  // DEFAULT port (15151) — an inherited WEBUI_PORT env var would skew them,
+  // so force the default-port resolution.
+  delete process.env.WEBUI_PORT;
   startMock.mockReset();
   startMock.mockResolvedValue({ port: 0, close: vi.fn() });
 });
@@ -211,6 +223,8 @@ afterEach(() => {
   else process.env.LITTLE_CODER_OWNER_PID = prevOwnerPid;
   if (prevDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
   else process.env.PI_SUBAGENT_DEPTH = prevDepth;
+  if (prevWebUiPort === undefined) delete process.env.WEBUI_PORT;
+  else process.env.WEBUI_PORT = prevWebUiPort;
   while (tmpRoots.length > 0) {
     const p = tmpRoots.pop()!;
     rmSync(p, { recursive: true, force: true });
@@ -519,7 +533,7 @@ describe("webui extension factory", () => {
     await fireSessionShutdown(handlers);
   });
 
-  it("/web-ui-password set: stores ONLY the sha256 hash; refuses short; clear removes the key", async () => {
+  it("/web-ui-password set: stores ONLY a salted KDF record; refuses short; clear removes the key", async () => {
     const { handlers, commands, piAsFactoryArg } = makeMockPi();
     extensionFactory(piAsFactoryArg);
     await fireSessionStart(handlers, makeSessionCtx());
@@ -546,12 +560,10 @@ describe("webui extension factory", () => {
     );
     expect(existsSync(settingsPath())).toBe(false);
 
-    // (b) valid ≥8-char password → settings contains the sha256 hex;
-    // the plaintext is NOWHERE in the file.
+    // (b) valid ≥8-char password → settings contains the v2 salted KDF
+    // record (v/salt/iter/hash); the plaintext is NOWHERE in the file and
+    // the hash re-derives from (password, salt, iter).
     const password = "s3cret-9x";
-    const expectedHash = createHash("sha256")
-      .update(password, "utf8")
-      .digest("hex");
     const setNotify = vi.fn();
     await commands["web-ui-password"].handler(
       password,
@@ -562,7 +574,20 @@ describe("webui extension factory", () => {
     expect(setMsg).not.toContain(password); // plaintext never echoed
     const raw = readFileSync(settingsPath(), "utf-8");
     const doc = JSON.parse(raw);
-    expect(doc.little_coder.web_ui_password_hash).toBe(expectedHash);
+    const record = doc.little_coder.web_ui_password_hash;
+    expect(record.v).toBe(2);
+    expect(record.salt).toMatch(/^[0-9a-f]{64}$/);
+    expect(record.iter).toBe(100_000);
+    expect(record.hash).toMatch(/^[0-9a-f]{64}$/);
+    // The stored hash re-derives from the raw password + stored salt/iter.
+    const derived = pbkdf2Sync(
+      password,
+      Buffer.from(record.salt, "hex"),
+      record.iter,
+      32,
+      "sha256",
+    ).toString("hex");
+    expect(record.hash).toBe(derived);
     expect(raw).not.toContain(password);
 
     // (d) clear → the key is gone from the raw JSON (not undefined,
@@ -577,6 +602,27 @@ describe("webui extension factory", () => {
     );
     const raw2 = readFileSync(settingsPath(), "utf-8");
     expect(raw2).not.toContain("web_ui_password_hash");
+    await fireSessionShutdown(handlers);
+  });
+
+  it("/web-ui on: pins the exact LOCKED (fail-closed) message when the stored credential is malformed", async () => {
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    // A legacy bare 64-hex sha256 (the OLD scheme) is not a v2 KDF record →
+    // present-but-malformed → the dashboard is LOCKED (fail-closed).
+    writeFileSync(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: { web_ui: true, web_ui_password_hash: "ab".repeat(32) },
+      }),
+    );
+    const notify = vi.fn();
+    await commands["web-ui"].handler("on", makeSessionCtx({ notify }) as never);
+    const messages = notify.mock.calls.map((c) => String(c[0]));
+    expect(messages).toContain(
+      "warning: the stored web_ui_password_hash is malformed (it must be a v2 KDF record — a legacy bare sha256 value is unsupported) — the dashboard is LOCKED (fail-closed). Reset it with: /web-ui-password <password>",
+    );
     await fireSessionShutdown(handlers);
   });
 
@@ -922,7 +968,12 @@ describe("webui extension factory", () => {
     expect(!!readState()?.owner).toBe(true);
 
     // opsPoll still alive: a queued send op is consumed (no shuttingDown latch).
-    const q = await queueOp(process.pid, { op: "send", text: "still alive" });
+    // Token = this extension's own (the member entry was registered with it).
+    const q = await queueOp(
+      process.pid,
+      { op: "send", text: "still alive" },
+      { token: MY_MEMBER_TOKEN },
+    );
     expect(q).toEqual({ ok: true });
     let opsCb: (() => void) | undefined;
     for (let i = intervalSpy.mock.calls.length - 1; i >= 0; i--) {
@@ -1176,7 +1227,11 @@ describe("ops poll dispatch (web → TUI send/abort/compact)", () => {
     extensionFactory(piAsFactoryArg);
     await fireSessionStart(handlers, makeSessionCtx());
     await until(() => !!readState()?.owner, 3000, "ownership");
-    const q = await queueOp(process.pid, { op: "send", text: "hello" });
+    const q = await queueOp(
+      process.pid,
+      { op: "send", text: "hello" },
+      { token: MY_MEMBER_TOKEN },
+    );
     expect(q).toEqual({ ok: true });
     kickOpsPoll(); // deterministic kick; the live interval would do it too
     await until(
@@ -1196,7 +1251,11 @@ describe("ops poll dispatch (web → TUI send/abort/compact)", () => {
     await until(() => !!readState()?.owner, 3000, "ownership");
     // A slash op written DIRECTLY to the shared queue file (bypassing the
     // server's enqueue refusal) must be skipped by the ops poll.
-    const slash = await queueOp(process.pid, { op: "send", text: "/model x" });
+    const slash = await queueOp(
+      process.pid,
+      { op: "send", text: "/model x" },
+      { token: MY_MEMBER_TOKEN },
+    );
     expect(slash).toEqual({ ok: true });
     kickOpsPoll();
     // The slash op is CONSUMED (popped) from the queue ...
@@ -1214,7 +1273,11 @@ describe("ops poll dispatch (web → TUI send/abort/compact)", () => {
     // ...but NOT delivered to the session.
     expect(pi.sendUserMessage).not.toHaveBeenCalled();
     // A subsequent normal send still works (the slash op did not wedge the queue).
-    const q = await queueOp(process.pid, { op: "send", text: "hello" });
+    const q = await queueOp(
+      process.pid,
+      { op: "send", text: "hello" },
+      { token: MY_MEMBER_TOKEN },
+    );
     expect(q).toEqual({ ok: true });
     kickOpsPoll();
     await until(
@@ -1234,7 +1297,11 @@ describe("ops poll dispatch (web → TUI send/abort/compact)", () => {
     extensionFactory(piAsFactoryArg);
     await fireSessionStart(handlers, ctx);
     await until(() => !!readState()?.owner, 3000, "ownership");
-    const q = await queueOp(process.pid, { op: "abort" });
+    const q = await queueOp(
+      process.pid,
+      { op: "abort" },
+      { token: MY_MEMBER_TOKEN },
+    );
     expect(q).toEqual({ ok: true });
     kickOpsPoll();
     await until(() => abort.mock.calls.length > 0, 2000, "abort call");
@@ -1250,11 +1317,52 @@ describe("ops poll dispatch (web → TUI send/abort/compact)", () => {
     extensionFactory(piAsFactoryArg);
     await fireSessionStart(handlers, ctx);
     await until(() => !!readState()?.owner, 3000, "ownership");
-    const q = await queueOp(process.pid, { op: "compact" });
+    const q = await queueOp(
+      process.pid,
+      { op: "compact" },
+      { token: MY_MEMBER_TOKEN },
+    );
     expect(q).toEqual({ ok: true });
     kickOpsPoll();
     await until(() => compact.mock.calls.length > 0, 2000, "compact call");
     expect(compact).toHaveBeenCalled();
     await fireSessionShutdown(handlers);
+  });
+});
+
+describe("A3 timing invariant (ownership staleness window)", () => {
+  // The whole owner-failover story hangs on this relationship holding ONLY
+  // by construction: normalizeState reaps a dead owner at MAX_OWNER_AGE_MS,
+  // and a web child's owner-mismatch grace rides exactly one full staleness
+  // window (OWNER_MISMATCH_GRACE consecutive TICK_MS ticks). If any one of
+  // the three is changed without the others, the grace is no longer "one full
+  // window" and failover/identity semantics drift. These constants are
+  // imported from their real modules so a future change fails here.
+  it("TICK_MS and OWNER_MISMATCH_GRACE are positive integers", () => {
+    expect(Number.isInteger(TICK_MS)).toBe(true);
+    expect(TICK_MS).toBeGreaterThan(0);
+    expect(Number.isInteger(OWNER_MISMATCH_GRACE)).toBe(true);
+    expect(OWNER_MISMATCH_GRACE).toBeGreaterThan(0);
+    expect(Number.isInteger(MAX_OWNER_AGE_MS)).toBe(true);
+    expect(MAX_OWNER_AGE_MS).toBeGreaterThan(0);
+  });
+
+  it("OWNER_MISMATCH_GRACE * TICK_MS === MAX_OWNER_AGE_MS", () => {
+    expect(OWNER_MISMATCH_GRACE * TICK_MS).toBe(MAX_OWNER_AGE_MS);
+  });
+
+  it("P3 renewal threshold tracks the A3-pinned tick length", () => {
+    // OWNER_RENEWAL_THRESHOLD_MS must equal K ticks, where the tick length is
+    // derived from the same invariant (TICK_MS = MAX_OWNER_AGE_MS / GRACE).
+    const tickMs = MAX_OWNER_AGE_MS / OWNER_MISMATCH_GRACE;
+    expect(Number.isInteger(OWNER_RENEWAL_EVERY_TICKS)).toBe(true);
+    expect(OWNER_RENEWAL_EVERY_TICKS).toBeGreaterThan(0);
+    expect(OWNER_RENEWAL_THRESHOLD_MS).toBe(OWNER_RENEWAL_EVERY_TICKS * tickMs);
+    // The renewal cadence must stay strictly inside the reap window: worst-
+    // case live staleness (K+1) ticks is under MAX_OWNER_AGE_MS, so a healthy
+    // owner is never misread as stale.
+    expect((OWNER_RENEWAL_EVERY_TICKS + 1) * tickMs).toBeLessThan(
+      MAX_OWNER_AGE_MS,
+    );
   });
 });

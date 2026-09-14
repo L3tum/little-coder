@@ -9,6 +9,7 @@ node_modules/
 dist/
 build/
 .git/
+coverage/
 
 # Python test sandbox + bytecode (not gitignored, would otherwise be scanned).
 .venv-test/
@@ -38,6 +39,14 @@ tmp-*
 *.tmp
 *.log
 debug_payload.json
+
+# Generated / lockfiles / minified bundles (not hand-written source).
+# The changelog and lockfile are machine-generated and large; a *.min.*
+# bundle would be minified. Keep the gate scoped to hand-written source.
+package-lock.json
+CHANGELOG.md
+*.min.js
+*.min.mjs
 
 # ── Intentionally unformatted working docs ──────────────────────────────────
 # The v2 web-UI implementation plan is a LIVING working doc (append-style

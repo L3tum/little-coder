@@ -1,18 +1,62 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import reflectSkills, {
   readHistory,
   recordHistory,
+  reflectionQueue,
   writeProposal,
   type Proposal,
 } from "./index.ts";
 
+let agentRoot: string;
+
+beforeEach(() => {
+  agentRoot = mkdtempSync(join(tmpdir(), "lc-reflect-agent-"));
+  process.env.PI_CODING_AGENT_DIR = agentRoot;
+});
+
 afterEach(() => {
   delete process.env.LITTLE_CODER_USER_SKILLS_DIR;
   delete process.env.LITTLE_CODER_REFLECT_HISTORY;
+  delete process.env.PI_CODING_AGENT_DIR;
 });
+
+// Handler-level harness: register the extension with a mock pi, invoke the
+// captured command handlers directly, capture ctx.ui.notify output.
+function registerCommands() {
+  const commands = new Map<string, any>();
+  const pi: any = {
+    registerCommand: (name: string, spec: any) => commands.set(name, spec),
+  };
+  reflectSkills(pi);
+  return commands;
+}
+
+function uiCtx(messages: string[] = []) {
+  return { ui: { notify: (msg: string) => messages.push(msg) } };
+}
+
+function writeFixtureSession(text: string): void {
+  const sessions = join(agentRoot, "sessions", "p");
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(
+    join(sessions, "fixture.jsonl"),
+    JSON.stringify({
+      timestamp: "2026-01-02",
+      cwd: "/repo/fixture",
+      role: "user",
+      content: text,
+    }) + "\n",
+  );
+}
 
 describe("reflect-skills extension", () => {
   it("registers reflection review and approval commands", () => {
@@ -67,6 +111,73 @@ describe("reflect-skills extension", () => {
       content: "x",
     };
     expect(() => writeProposal(proposal)).toThrow("invalid skill slug");
+  });
+
+  describe("async proposal handlers (discoverSessionsAsync regression guard)", () => {
+    it("/reflect queues a real proposal object, not a Promise", async () => {
+      writeFixtureSession("fix payment route");
+      const commands = registerCommands();
+      const messages: string[] = [];
+      const before = reflectionQueue().length;
+
+      await commands.get("reflect").handler("", uiCtx(messages));
+
+      const q = reflectionQueue();
+      expect(q.length).toBe(before + 1);
+      const item = q[before];
+      // Key regression guard: proposalFromRecent is async; the handler must
+      // await it, or this would be a pending Promise in the queue.
+      expect(item).not.toBeInstanceOf(Promise);
+      expect(typeof item.name).toBe("string");
+      expect(item.name).toMatch(/^session-reflection-\d{4}-\d{2}-\d{2}$/);
+      expect(typeof item.createdAt).toBe("string");
+      expect(typeof item.content).toBe("string");
+      // Guidance-free draft markers.
+      expect(item.content).toContain("Review this draft before accepting");
+      expect(item.content).toContain("Recent pattern summary:");
+      expect(item.content).toContain("fix payment route");
+      expect(item.content).not.toContain("User edit guidance:");
+      expect(messages[0]).toContain("Queued reflection proposal");
+    });
+
+    it("/reflect-review edit regenerates the queued proposal with guidance", async () => {
+      writeFixtureSession("fix payment route");
+      const commands = registerCommands();
+      const messages: string[] = [];
+      const before = reflectionQueue().length;
+
+      await commands.get("reflect").handler("", uiCtx(messages));
+      const initial = reflectionQueue()[before];
+
+      const guidance = "mention the retry budget";
+      await commands
+        .get("reflect-review")
+        .handler(`edit ${before + 1} ${guidance}`, uiCtx(messages));
+
+      const q = reflectionQueue();
+      expect(q.length).toBe(before + 1); // regenerated in place, not appended
+      const item = q[before];
+      expect(item).not.toBeInstanceOf(Promise);
+      expect(item).not.toBe(initial);
+      expect(typeof item.name).toBe("string");
+      expect(item.content).toContain(`User edit guidance:\n\n${guidance}`);
+      expect(item.content).toContain("Recent pattern summary:");
+      expect(messages.at(-1)).toBe(
+        `Regenerated reflection proposal ${before + 1} with edit guidance.`,
+      );
+    });
+
+    it("/reflect-review edit with no queued proposal reports the real message", async () => {
+      writeFixtureSession("fix payment route");
+      const commands = registerCommands();
+      const messages: string[] = [];
+
+      await commands
+        .get("reflect-review")
+        .handler("edit 99 add guidance", uiCtx(messages));
+
+      expect(messages).toEqual(["No such reflection proposal."]);
+    });
   });
 
   it("records reflection history", () => {
