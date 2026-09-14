@@ -46,7 +46,11 @@ import {
   queueOp,
   readWebUiState,
 } from "../_shared/webui-state.mjs";
-import { concurrencyStatePath, pidAlive } from "../_shared/concurrency.mjs";
+import {
+  concurrencyStatePath,
+  degradedPids,
+  pidAlive,
+} from "../_shared/concurrency.mjs";
 import { createSessionTailers } from "./fleet-bridge.mjs";
 
 const WWW_DIR = join(dirname(fileURLToPath(import.meta.url)), "www");
@@ -229,6 +233,10 @@ const CHILD_OPS = {
 export function buildFleetSnapshot() {
   const state = readWebUiState();
   const owner = state && state.owner ? { ...state.owner } : null;
+  // Read each state file ONCE per snapshot, not once per member: N members
+  // must not mean N reads+parses of the concurrency file.
+  const holding = slotsHolding();
+  const degraded = degradedPids();
   const members = (state ? state.members : [])
     .filter((m) => pidAlive(m.pid))
     .map((m) => ({
@@ -239,7 +247,12 @@ export function buildFleetSnapshot() {
       sessionName: m.sessionName ?? null,
       mode: m.mode,
       parentPid: m.parentPid,
-      slotHeld: slotsHolding().has(m.pid),
+      slotHeld: holding.has(m.pid),
+      // Degraded-run marker: this process ran (or is running) at least one
+      // request WITHOUT a slot (queue-wait timeout / state failure). The
+      // fleet view flags it "uncounted" instead of showing it misleadingly
+      // idle while such a run is in flight. Reaped by pid liveness.
+      slotDegraded: degraded.has(m.pid),
       // Per-process instance token (pid-recycling defense): carried in the
       // snapshot so the ops/tail handlers validate against it under the
       // shared lock at delivery time (the browser never sends it). It rides

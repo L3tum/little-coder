@@ -18,7 +18,15 @@ import type { AgentConfig } from "../subagent/agents.js";
 import { runAgent as runSubagentProcess } from "../subagent/runner.js";
 import { getFinalOutput } from "../subagent/types.js";
 import { startSubprocess } from "../_shared/subprocess.js";
-import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
+import {
+  acquireSlot,
+  releaseSlot,
+  borrowSlot,
+  unborrowSlot,
+  getProcessSlotId,
+  isSlotLendable,
+  SUBAGENT_SLOT_ENV,
+} from "../_shared/concurrency.mjs";
 
 const STATES = [
   "PLANNING",
@@ -966,6 +974,7 @@ async function runSubAgentDirect(
   marker: string,
 ): Promise<string> {
   let slotId: string | null = null;
+  let borrowedSlot: string | null = null;
   const queueController = new AbortController();
   // Two-phase stop: while queued, "kill" = abort the slot wait (acquireSlot
   // resolves with the `aborted` flag, which we throw on below). On spawn
@@ -974,22 +983,62 @@ async function runSubAgentDirect(
   const queueWaitEntry = { kill: () => queueController.abort() };
   activeSubAgent = queueWaitEntry;
   try {
-    const slot = await acquireSlot({
-      signal: queueController.signal,
-      onWait: (count, max) =>
-        emit(
-          `Queued — waiting for a free instance slot (${count}/${max} running)…`,
-          "info",
-        ),
-    });
-    if (slot.slotId === null && "aborted" in slot) {
-      // A stop arrived while we were queued: acquireSlot resolves with
-      // `aborted: true` (it never rejects) when the signal aborts, while the
-      // maxWait timeout still degrades to run-anyway. Throw so the run never
-      // spawns.
-      throw new Error("sub-agent cancelled while waiting for a slot");
+    // Slot BORROWING first (same rule as runAgent): this session holds a
+    // slot (its own, or one inherited via SUBAGENT_SLOT_ENV) and will wait
+    // on the sub-agent, so lend it instead of drawing a second slot for the
+    // pair. borrowSlot is the atomic first-writer-wins gate; on loss the
+    // run falls through to its own acquireSlot below.
+    const isSubagent = Boolean(
+      process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH,
+    );
+    const lendableSlotId =
+      getProcessSlotId() ??
+      (isSubagent ? process.env[SUBAGENT_SLOT_ENV] : null) ??
+      null;
+    if (lendableSlotId && isSlotLendable(lendableSlotId)) {
+      const borrow = await borrowSlot(lendableSlotId, process.pid);
+      if (borrow.borrowed) {
+        slotId = lendableSlotId;
+        borrowedSlot = lendableSlotId;
+        if (queueController.signal.aborted) {
+          // A stop raced the borrow: give the loan back and never spawn.
+          await unborrowSlot(lendableSlotId, process.pid);
+          borrowedSlot = null;
+          slotId = null;
+          throw new Error("sub-agent cancelled while waiting for a slot");
+        }
+      }
     }
-    slotId = slot.slotId;
+    if (slotId === null) {
+      const slot = await acquireSlot({
+        signal: queueController.signal,
+        onWait: (count, max) =>
+          emit(
+            `Queued — waiting for a free instance slot (${count}/${max} running)…`,
+            "info",
+          ),
+      });
+      if (slot.slotId === null && "aborted" in slot) {
+        // A stop arrived while we were queued: acquireSlot resolves with
+        // `aborted: true` (it never rejects) when the signal aborts, while
+        // the maxWait timeout still degrades to run-anyway. Throw so the
+        // run never spawns.
+        throw new Error("sub-agent cancelled while waiting for a slot");
+      }
+      if (slot.slotId === null && "degraded" in slot) {
+        // Visible over-admission notice: the sub-agent starts UNCOUNTED
+        // against the cap (the degrade is also marked in the shared state
+        // file). The wording distinguishes a bounded queue wait that timed
+        // out from a slot state/lock failure (no queue wait happened).
+        emit(
+          slot.reason === "state-error"
+            ? "Concurrency slot state/lock failed — sub-agent runs UNCOUNTED against the cap."
+            : "Concurrency queue wait ended without a slot — sub-agent runs UNCOUNTED against the cap.",
+          "warning",
+        );
+      }
+      slotId = slot.slotId;
+    }
     const subAgent = subAgentCommand();
     const args = [
       ...subAgent.prefix,
@@ -1012,6 +1061,11 @@ async function runSubAgentDirect(
         LITTLE_CODER_NO_UPDATE_CHECK: "1",
         LITTLE_CODER_SUBAGENT: "1",
         CI: "1",
+        // Lendable slot: the child's first subagent can borrow it (one slot
+        // per waiting pair; deeper levels acquire their own while this loan
+        // is still held). An undefined value removes the var from the child
+        // env.
+        [SUBAGENT_SLOT_ENV]: slotId ?? undefined,
       },
       stdio: ["ignore", "pipe", "pipe"],
     }).child;
@@ -1087,7 +1141,10 @@ async function runSubAgentDirect(
     if (slotId === null && activeSubAgent === queueWaitEntry) {
       activeSubAgent = undefined;
     }
-    await releaseSlot(slotId);
+    // Borrowed: return the loan (guarded on borrower pid). Acquired:
+    // release. Degraded (slotId null, not borrowed): no-op.
+    if (borrowedSlot) await unborrowSlot(borrowedSlot, process.pid);
+    else await releaseSlot(slotId);
   }
 }
 

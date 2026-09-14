@@ -46,10 +46,22 @@ vi.mock("node:fs", async (importOriginal) => {
 // Global concurrency gate seam: runAgent acquires/releases one machine-wide
 // slot per run; the tests drive the outcome (slot / aborted / degraded) via
 // the mock implementation and assert the acquire/release call order.
-vi.mock("../_shared/concurrency.mjs", () => ({
-  acquireSlot: vi.fn(),
-  releaseSlot: vi.fn(),
-}));
+vi.mock("../_shared/concurrency.mjs", async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import("../_shared/concurrency.mjs")>();
+  return {
+    acquireSlot: vi.fn(),
+    releaseSlot: vi.fn(),
+    borrowSlot: vi.fn(),
+    unborrowSlot: vi.fn(),
+    getProcessSlotId: vi.fn(),
+    // runner.ts imports isSlotLendable for the lock-free borrow pre-check.
+    isSlotLendable: vi.fn(),
+    // Use the REAL constant so a rename cannot leave the mock self-
+    // consistently green while production chain-borrow silently breaks.
+    SUBAGENT_SLOT_ENV: real.SUBAGENT_SLOT_ENV,
+  };
+});
 
 // Spawn seam for the runAgent gate tests: replace the real `pi` child with a
 // fake child that closes 0 immediately, so the tests exercise the
@@ -57,6 +69,7 @@ vi.mock("../_shared/concurrency.mjs", () => ({
 const startedSubprocesses: Array<{
   command: string;
   args: string[];
+  env: Record<string, string> | undefined;
   child: import("node:events").EventEmitter & Record<string, unknown>;
 }> = [];
 // Per-test child behavior hook (streaming coalescing tests): when set, the
@@ -79,7 +92,12 @@ vi.mock("../_shared/subprocess.js", async (importOriginal) => {
       child.stdout = new PassThrough();
       child.stderr = new PassThrough();
       child.kill = vi.fn(() => true);
-      startedSubprocesses.push({ command, args: [...args], child });
+      startedSubprocesses.push({
+        command,
+        args: [...args],
+        env: options.env as Record<string, string> | undefined,
+        child,
+      });
       if (spawnMockState.behavior) {
         spawnMockState.behavior(child);
       } else {
@@ -99,9 +117,21 @@ vi.mock("../_shared/subprocess.js", async (importOriginal) => {
   };
 });
 
-import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
+import {
+  acquireSlot,
+  releaseSlot,
+  borrowSlot,
+  unborrowSlot,
+  getProcessSlotId,
+  isSlotLendable,
+  SUBAGENT_SLOT_ENV,
+} from "../_shared/concurrency.mjs";
 const acquireSlotMock = vi.mocked(acquireSlot);
 const releaseSlotMock = vi.mocked(releaseSlot);
+const borrowSlotMock = vi.mocked(borrowSlot);
+const unborrowSlotMock = vi.mocked(unborrowSlot);
+const getProcessSlotIdMock = vi.mocked(getProcessSlotId);
+const isSlotLendableMock = vi.mocked(isSlotLendable);
 
 // ---------------------------------------------------------------------------
 // resolveTaskArg — the inline vs @file routing decision
@@ -325,6 +355,24 @@ describe("runAgent global concurrency gate", () => {
     acquireSlotMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
     releaseSlotMock.mockReset();
     releaseSlotMock.mockResolvedValue(undefined);
+    // Borrowing off by default: no session slot held, env unset, a borrow
+    // attempt loses (falls through to acquireSlot).
+    getProcessSlotIdMock.mockReset();
+    getProcessSlotIdMock.mockReturnValue(null);
+    borrowSlotMock.mockReset();
+    borrowSlotMock.mockResolvedValue({ ok: true, borrowed: false });
+    unborrowSlotMock.mockReset();
+    unborrowSlotMock.mockResolvedValue(undefined);
+    isSlotLendableMock.mockReset();
+    // Lendable by default so the borrow tests still take the borrow path
+    // (a pre-check returning false would skip the round-trip and fall
+    // straight through to acquireSlot).
+    isSlotLendableMock.mockReturnValue(true);
+    delete process.env[SUBAGENT_SLOT_ENV];
+    // Clear the subagent markers so isSubagent is false unless a test sets
+    // them (a top-level process must not borrow a foreign chain slot).
+    delete process.env.LITTLE_CODER_SUBAGENT;
+    delete process.env.PI_SUBAGENT_DEPTH;
     startedSubprocesses.length = 0;
   });
 
@@ -389,12 +437,39 @@ describe("runAgent global concurrency gate", () => {
     expect(releaseSlotMock).not.toHaveBeenCalled();
   });
 
-  it("degraded acquire: still runs and returns a SingleResult (no throw)", async () => {
+  it("degraded acquire: still runs, flags the uncounted run, no slot env", async () => {
     acquireSlotMock.mockResolvedValue({
       ok: true,
       slotId: null,
       degraded: true,
+      reason: "queue-timeout",
     });
+    const updates: string[] = [];
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "short task",
+      onUpdate: (partial) => {
+        const part = partial.content?.find((c) => c.type === "text");
+        if (part) updates.push(part.text);
+      },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(startedSubprocesses).toHaveLength(1);
+    // nothing was acquired → release is a no-op call with null
+    expect(releaseSlotMock).toHaveBeenCalledWith(null);
+    // the over-admission is VISIBLE through onUpdate (the uncounted run)
+    expect(updates.some((t) => t.includes("UNCOUNTED against the cap"))).toBe(
+      true,
+    );
+    // and the child inherits no lendable slot (nothing to lend)
+    expect(startedSubprocesses[0].env?.[SUBAGENT_SLOT_ENV]).toBeUndefined();
+  });
+
+  it("borrows the session slot instead of acquiring (first subagent)", async () => {
+    getProcessSlotIdMock.mockReturnValue("session-slot");
+    borrowSlotMock.mockResolvedValue({ ok: true, borrowed: true });
     const result = await runAgent({
       ...baseOpts,
       agents: [testAgent],
@@ -402,9 +477,73 @@ describe("runAgent global concurrency gate", () => {
       task: "short task",
     });
     expect(result.exitCode).toBe(0);
-    expect(startedSubprocesses).toHaveLength(1);
-    // nothing was acquired → release is a no-op call with null
-    expect(releaseSlotMock).toHaveBeenCalledWith(null);
+    // no second slot was drawn for the pair
+    expect(acquireSlotMock).not.toHaveBeenCalled();
+    expect(borrowSlotMock).toHaveBeenCalledWith("session-slot", process.pid);
+    // the child inherits the lendable slot id for the chain
+    expect(startedSubprocesses[0].env?.[SUBAGENT_SLOT_ENV]).toBe(
+      "session-slot",
+    );
+    // the loan is returned in the finally (not released — the session owns it)
+    expect(unborrowSlotMock).toHaveBeenCalledWith("session-slot", process.pid);
+    expect(releaseSlotMock).not.toHaveBeenCalled();
+  });
+
+  it("falls back to acquireSlot when the borrow is lost (sibling already lending)", async () => {
+    getProcessSlotIdMock.mockReturnValue("session-slot");
+    borrowSlotMock.mockResolvedValue({ ok: true, borrowed: false });
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(0);
+    expect(acquireSlotMock).toHaveBeenCalledTimes(1);
+    expect(startedSubprocesses[0].env?.[SUBAGENT_SLOT_ENV]).toBe("gate-slot");
+    expect(unborrowSlotMock).not.toHaveBeenCalled();
+    expect(releaseSlotMock).toHaveBeenCalledWith("gate-slot");
+  });
+
+  it("borrows the inherited chain slot (LITTLE_CODER_SLOT_ID) in a subagent process", async () => {
+    // This process IS a subagent, so the inherited chain slot is lendable
+    // (m3: a top-level process would ignore the foreign env slot).
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    process.env[SUBAGENT_SLOT_ENV] = "chain-slot";
+    getProcessSlotIdMock.mockReturnValue(null); // subagent process: no own slot
+    borrowSlotMock.mockResolvedValue({ ok: true, borrowed: true });
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(0);
+    expect(acquireSlotMock).not.toHaveBeenCalled();
+    expect(borrowSlotMock).toHaveBeenCalledWith("chain-slot", process.pid);
+    expect(startedSubprocesses[0].env?.[SUBAGENT_SLOT_ENV]).toBe("chain-slot");
+    expect(unborrowSlotMock).toHaveBeenCalledWith("chain-slot", process.pid);
+    expect(releaseSlotMock).not.toHaveBeenCalled();
+  });
+
+  it("aborted before the borrow: the loan is returned, no spawn, nothing held", async () => {
+    getProcessSlotIdMock.mockReturnValue("session-slot");
+    const controller = new AbortController();
+    controller.abort();
+    borrowSlotMock.mockResolvedValue({ ok: true, borrowed: true });
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "short task",
+      signal: controller.signal,
+    });
+    expect(result.stopReason).toBe("error");
+    expect(result.errorMessage).toContain("Aborted while waiting");
+    expect(startedSubprocesses).toHaveLength(0);
+    expect(acquireSlotMock).not.toHaveBeenCalled();
+    expect(unborrowSlotMock).toHaveBeenCalledWith("session-slot", process.pid);
+    expect(releaseSlotMock).not.toHaveBeenCalled();
   });
 
   it("early-return failure paths (unknown agent) never touch the slot pool", async () => {

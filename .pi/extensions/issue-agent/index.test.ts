@@ -13,21 +13,56 @@ import { __issueAgentTest } from "./index.ts";
 // ISSUE_AGENT_LITTLE_CODER_BIN branch) never touches the developer's real
 // ~/.pi/agent/little-coder-concurrency.json — it would otherwise create/lock
 // that file and count as a live slot against real running instances.
-vi.mock("../_shared/concurrency.mjs", () => ({
-  acquireSlot: vi.fn(),
-  releaseSlot: vi.fn(),
-}));
+vi.mock("../_shared/concurrency.mjs", async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import("../_shared/concurrency.mjs")>();
+  return {
+    acquireSlot: vi.fn(),
+    releaseSlot: vi.fn(),
+    borrowSlot: vi.fn(),
+    unborrowSlot: vi.fn(),
+    getProcessSlotId: vi.fn(),
+    isSlotLendable: vi.fn(),
+    // use the real constant so the mock stays in sync if it is renamed
+    SUBAGENT_SLOT_ENV: real.SUBAGENT_SLOT_ENV,
+  };
+});
 
-import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
+import {
+  acquireSlot,
+  releaseSlot,
+  borrowSlot,
+  unborrowSlot,
+  getProcessSlotId,
+  isSlotLendable,
+  SUBAGENT_SLOT_ENV,
+} from "../_shared/concurrency.mjs";
 
 const acquireMock = vi.mocked(acquireSlot);
 const releaseMock = vi.mocked(releaseSlot);
+const borrowSlotMock = vi.mocked(borrowSlot);
+const unborrowSlotMock = vi.mocked(unborrowSlot);
+const getProcessSlotIdMock = vi.mocked(getProcessSlotId);
+const isSlotLendableMock = vi.mocked(isSlotLendable);
 
 beforeEach(() => {
   acquireMock.mockReset();
   acquireMock.mockResolvedValue({ ok: true, slotId: "mock-slot" } as never);
   releaseMock.mockReset();
   releaseMock.mockResolvedValue(undefined);
+  // Borrowing off by default: no lendable session slot, env unset, a borrow
+  // attempt loses (falls through to acquireSlot → "mock-slot").
+  getProcessSlotIdMock.mockReset();
+  getProcessSlotIdMock.mockReturnValue(null);
+  borrowSlotMock.mockReset();
+  borrowSlotMock.mockResolvedValue({ ok: true, borrowed: false } as never);
+  unborrowSlotMock.mockReset();
+  unborrowSlotMock.mockResolvedValue(undefined);
+  // Lendable by default: tests that drive the borrow path don't have to
+  // opt in; env-slot fallback tests set the env var explicitly.
+  isSlotLendableMock.mockReset();
+  isSlotLendableMock.mockReturnValue(true);
+  delete process.env[SUBAGENT_SLOT_ENV];
 });
 
 function script(dir: string, body: string): string {
@@ -578,6 +613,102 @@ describe("issue-agent runSubAgent", () => {
     expect(out).toBe("complete");
     expect(existsSync(join(tmp, ".issue-agent-markers"))).toBe(true);
   });
+
+  it("borrows the session slot (no second slot) and passes it to the chain", async () => {
+    getProcessSlotIdMock.mockReturnValue("session-slot");
+    borrowSlotMock.mockResolvedValue({ ok: true, borrowed: true } as never);
+    process.env.ISSUE_AGENT_LITTLE_CODER_BIN = script(
+      tmp,
+      `
+      if (process.env.${SUBAGENT_SLOT_ENV} !== 'session-slot') process.exit(2);
+      console.log(${JSON.stringify(assistantLine("complete"))});
+    `,
+    );
+    const out = await __issueAgentTest.runSubAgent(
+      "prompt",
+      tmp,
+      tmp,
+      undefined,
+      undefined,
+      () => undefined,
+    );
+    expect(out).toBe("complete");
+    // no second slot drawn for the pair; the loan is returned, not released
+    expect(acquireMock).not.toHaveBeenCalled();
+    expect(borrowSlotMock).toHaveBeenCalledWith("session-slot", process.pid);
+    expect(unborrowSlotMock).toHaveBeenCalledWith("session-slot", process.pid);
+    expect(releaseMock).not.toHaveBeenCalled();
+  });
+
+  it("emits the queue-timeout UNCOUNTED notice and omits the slot env when acquire degrades", async () => {
+    // No lendable slot (getProcessSlotId null, env unset) → borrow path is
+    // skipped entirely; the degraded acquire then spawns without a slot.
+    acquireMock.mockResolvedValue({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "queue-timeout",
+    } as never);
+    process.env.ISSUE_AGENT_LITTLE_CODER_BIN = script(
+      tmp,
+      `
+      if (process.env.${SUBAGENT_SLOT_ENV} !== undefined) process.exit(2);
+      console.log(${JSON.stringify(assistantLine("complete"))});
+    `,
+    );
+    const emitted: Array<{ msg: string; type?: string }> = [];
+    const out = await __issueAgentTest.runSubAgent(
+      "prompt",
+      tmp,
+      tmp,
+      undefined,
+      undefined,
+      (msg: string, type?: "info" | "warning" | "error") =>
+        emitted.push({ msg, type }),
+    );
+    expect(out).toBe("complete"); // child exited 0 → env omitted the slot var
+    const warning = emitted.find(
+      (e) => e.type === "warning" && e.msg.includes("UNCOUNTED"),
+    );
+    expect(warning?.msg).toBe(
+      "Concurrency queue wait ended without a slot — sub-agent runs UNCOUNTED against the cap.",
+    );
+    // No slot was held (borrow skipped, degraded acquire) → nothing released.
+    expect(borrowSlotMock).not.toHaveBeenCalled();
+    expect(unborrowSlotMock).not.toHaveBeenCalled();
+    expect(releaseMock).toHaveBeenCalledWith(null);
+  });
+
+  it("uses the state-error wording for the UNCOUNTED notice when the slot state/lock failed", async () => {
+    acquireMock.mockResolvedValue({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "state-error",
+    } as never);
+    process.env.ISSUE_AGENT_LITTLE_CODER_BIN = script(
+      tmp,
+      `console.log(${JSON.stringify(assistantLine("complete"))});`,
+    );
+    const emitted: Array<{ msg: string; type?: string }> = [];
+    await __issueAgentTest.runSubAgent(
+      "prompt",
+      tmp,
+      tmp,
+      undefined,
+      undefined,
+      (msg: string, type?: "info" | "warning" | "error") =>
+        emitted.push({ msg, type }),
+    );
+    expect(
+      emitted.some(
+        (e) =>
+          e.type === "warning" &&
+          e.msg.includes("UNCOUNTED") &&
+          e.msg.includes("state/lock failed"),
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("issue-agent stop wiring (two-phase kill)", () => {
@@ -648,6 +779,50 @@ describe("issue-agent stop wiring (two-phase kill)", () => {
 
     // a second stop is a harmless no-op (no throw, entry stays undefined)
     expect(() => __issueAgentTest.stopActiveSubAgent()).not.toThrow();
+    expect(__issueAgentTest.getActiveSubAgent()).toBeUndefined();
+  });
+
+  it("a stop that lands after a successful borrow returns the loan and never spawns", async () => {
+    // If the child were ever spawned it would create this sentinel — so its
+    // absence proves spawn never happened (module-independent spawn proof).
+    process.env.ISSUE_AGENT_LITTLE_CODER_BIN = script(
+      tmp,
+      `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(join(tmp, "spawned"))}, "1"); setTimeout(() => {}, 120000);`,
+    );
+    getProcessSlotIdMock.mockReturnValue("session-slot");
+    // Borrow stays PENDING until we resolve it, so the stop is guaranteed to
+    // land after the borrow resolves but before spawn (the code checks
+    // signal.aborted right after the borrow).
+    let resolveBorrow: (v: { ok: boolean; borrowed: boolean }) => void;
+    borrowSlotMock.mockImplementation(
+      () => new Promise((r) => (resolveBorrow = r)) as never,
+    );
+
+    const run = __issueAgentTest.runSubAgent(
+      "prompt",
+      tmp,
+      tmp,
+      undefined,
+      undefined,
+      () => undefined,
+    );
+
+    // Wait until the run has actually entered the borrow.
+    await vi.waitFor(() => expect(borrowSlotMock).toHaveBeenCalledTimes(1));
+
+    // Resolve the borrow, then stop: the abort lands in the microtask gap
+    // before the run's post-borrow continuation checks the signal.
+    resolveBorrow!({ ok: true, borrowed: true });
+    __issueAgentTest.stopActiveSubAgent();
+
+    // (a) the loan is returned, the run rejects, and no spawn happens.
+    await expect(run).rejects.toThrow(/cancelled while waiting for a slot/);
+    expect(borrowSlotMock).toHaveBeenCalledWith("session-slot", process.pid);
+    expect(unborrowSlotMock).toHaveBeenCalledWith("session-slot", process.pid);
+    expect(releaseMock).not.toHaveBeenCalledWith("session-slot");
+    expect(existsSync(join(tmp, "spawned"))).toBe(false);
+
+    // (b) the pre-spawn exit cleared the dangling queue-wait entry.
     expect(__issueAgentTest.getActiveSubAgent()).toBeUndefined();
   });
 

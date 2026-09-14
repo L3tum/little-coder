@@ -78,11 +78,24 @@ export interface LittleCoderSettings {
   subagent_level?: SubagentLevel;
   /** Global machine-wide cap on concurrent pi instances (default 8). */
   max_concurrency?: number;
+  /**
+   * Bounded queue wait (ms) before a queued request degrades to running
+   * WITHOUT a slot (uncounted). Read by _shared/concurrency.mjs
+   * readQueueMaxWaitMs() (its own reader, same file + namespace — keep in
+   * sync); missing/invalid → the 10-minute default. Must stay finite: the
+   * bound is the nested-delegation deadlock breaker (no "wait forever");
+   * capped at 1 hour.
+   */
+  concurrency_queue_max_wait_ms?: number;
   [key: string]: unknown;
 }
 
 /** Default global max concurrency (matches _shared/concurrency.mjs). */
 export const DEFAULT_MAX_CONCURRENCY = 8;
+/** Default bounded queue wait (ms; matches _shared/concurrency.mjs). */
+export const DEFAULT_QUEUE_MAX_WAIT_MS = 10 * 60 * 1000;
+/** Cap for the queue wait (ms; matches _shared/concurrency.mjs). */
+export const MAX_QUEUE_MAX_WAIT_MS = 60 * 60 * 1000;
 
 export interface PiSettings {
   little_coder?: LittleCoderSettings;
@@ -196,6 +209,29 @@ export async function setMaxConcurrency(
 ): Promise<SettingsWriteResult> {
   return mutateLittleCoderSettings((lc) => {
     lc.max_concurrency = value;
+  });
+}
+
+/**
+ * Read `little_coder.concurrency_queue_max_wait_ms` (bounded queue wait,
+ * ms). Cross-reference: _shared/concurrency.mjs readQueueMaxWaitMs() reads
+ * the SAME settingsPath() file + key — keep the two readers in sync
+ * (invalid / non-positive → DEFAULT_QUEUE_MAX_WAIT_MS; clamped to
+ * MAX_QUEUE_MAX_WAIT_MS; the shared reader also clamps).
+ */
+export function getQueueMaxWaitMs(): number {
+  const raw = readSettings().little_coder?.concurrency_queue_max_wait_ms;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
+    return Math.min(Math.floor(raw), MAX_QUEUE_MAX_WAIT_MS);
+  }
+  return DEFAULT_QUEUE_MAX_WAIT_MS;
+}
+
+export async function setQueueMaxWaitMs(
+  value: number,
+): Promise<SettingsWriteResult> {
+  return mutateLittleCoderSettings((lc) => {
+    lc.concurrency_queue_max_wait_ms = value;
   });
 }
 

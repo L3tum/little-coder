@@ -21,9 +21,19 @@ import {
   acquireSlot,
   concurrencyStatePath,
   readMaxConcurrency,
+  readQueueMaxWaitMs,
   releaseSlot,
+  borrowSlot,
+  unborrowSlot,
+  recordDegradedRun,
+  degradedPids,
+  setProcessSlotId,
+  getProcessSlotId,
+  isSlotLendable,
   pidAlive,
   DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_MAX_WAIT_MS,
+  MAX_QUEUE_WAIT_MS,
   CONCURRENCY_STATE_FILE,
   BYTES_PER_SLOT,
   MIN_EFFECTIVE_CONCURRENCY,
@@ -353,15 +363,26 @@ describe("acquireSlot / releaseSlot", () => {
   it("malformed state file degrades to run-anyway (never throws)", async () => {
     writeRaw(concurrencyStatePath(), "{not-json");
     const res = await acquireSlot({ waitMs: 5 });
-    expect(res).toEqual({ ok: true, slotId: null, degraded: true });
-    // the corrupt file is never clobbered
+    expect(res).toEqual({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "state-error",
+    });
+    // the corrupt file is never clobbered (and the degraded marker cannot
+    // be written either — the same writer refuses the malformed file)
     expect(readFileSync(concurrencyStatePath(), "utf-8")).toBe("{not-json");
   });
 
   it("a non-object state root degrades (the writer refuses it)", async () => {
     writeRaw(concurrencyStatePath(), "[1, 2]");
     const res = await acquireSlot({ waitMs: 5 });
-    expect(res).toEqual({ ok: true, slotId: null, degraded: true });
+    expect(res).toEqual({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "state-error",
+    });
   });
 
   it("an already-aborted signal returns aborted without registering", async () => {
@@ -410,8 +431,14 @@ describe("acquireSlot / releaseSlot", () => {
       waitMs: 5,
       maxWaitMs: 40,
     });
-    expect(res).toEqual({ ok: true, slotId: null, degraded: true });
+    expect(res).toEqual({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "queue-timeout",
+    });
     expect(Date.now() - started).toBeGreaterThanOrEqual(40);
+    expect(Date.now() - started).toBeLessThan(5000);
     // ran anyway: did not register a second slot (only the held one remains)
     expect(readState().slots).toHaveLength(1);
     await releaseSlot(held.slotId);
@@ -439,5 +466,340 @@ describe("acquireSlot / releaseSlot", () => {
     // no slot held yet — release the held one and let the waiter finish
     await releaseSlot(held.slotId);
     await resPromise;
+  });
+
+  it("a queue-timeout degrade is MARKED in the state file (degraded array)", async () => {
+    writeRaw(
+      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+      JSON.stringify({ little_coder: { max_concurrency: 1 } }),
+    );
+    const held = await acquireSlot();
+    expect(held.slotId).toBeTruthy();
+    const res = await acquireSlot({ waitMs: 5, maxWaitMs: 40 });
+    expect(res.degraded).toBe(true);
+    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(Array.isArray(doc.degraded)).toBe(true);
+    expect(doc.degraded).toEqual([
+      expect.objectContaining({ pid: process.pid, reason: "queue-timeout" }),
+    ]);
+    expect(degradedPids()).toContain(process.pid);
+    // a re-degrade of the same pid UPDATES the entry instead of appending
+    await recordDegradedRun("state-error");
+    const doc2 = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc2.degraded).toHaveLength(1);
+    expect(doc2.degraded[0].reason).toBe("state-error");
+    await releaseSlot(held.slotId);
+  });
+
+  it("a successful acquire clears this process's degraded record (M4) and no longer reaps dead-pid records (m10)", async () => {
+    const deadPid = await getDeadPid();
+    writeRaw(
+      concurrencyStatePath(),
+      JSON.stringify({
+        slots: [],
+        degraded: [
+          { pid: deadPid, at: "t0", reason: "queue-timeout" },
+          { pid: process.pid, at: "t0", reason: "queue-timeout" },
+        ],
+      }),
+    );
+    const res = await acquireSlot();
+    expect(res.slotId).toBeTruthy();
+    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    // M4: this process's degraded record is cleared in the same locked write.
+    expect(doc.degraded).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ pid: process.pid })]),
+    );
+    // m10: the dead-pid record is NO LONGER reaped on acquire — it stays in
+    // the file but is filtered out at read time by degradedPids().
+    expect(doc.degraded).toEqual([expect.objectContaining({ pid: deadPid })]);
+    expect(degradedPids().has(process.pid)).toBe(false);
+    expect(degradedPids().has(deadPid)).toBe(false);
+    await releaseSlot(res.slotId);
+  });
+
+  it("a successful acquire clears a recordDegradedRun flag (M4)", async () => {
+    await recordDegradedRun("state-error");
+    expect(degradedPids()).toContain(process.pid);
+    // Pool has room (empty, default cap) → the acquire succeeds and un-marks.
+    const res = await acquireSlot();
+    expect(res.slotId).toBeTruthy();
+    expect(degradedPids()).not.toContain(process.pid);
+    await releaseSlot(res.slotId);
+  });
+});
+
+describe("readQueueMaxWaitMs", () => {
+  const settingsPath = () =>
+    join(process.env.PI_CODING_AGENT_DIR!, "settings.json");
+
+  it("defaults to the 10-minute constant when the setting is missing", () => {
+    expect(readQueueMaxWaitMs()).toBe(DEFAULT_MAX_WAIT_MS);
+  });
+
+  it("returns a valid positive value in ms", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({ little_coder: { concurrency_queue_max_wait_ms: 2500 } }),
+    );
+    expect(readQueueMaxWaitMs()).toBe(2500);
+  });
+
+  it("floors a fractional value", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: { concurrency_queue_max_wait_ms: 2500.9 },
+      }),
+    );
+    expect(readQueueMaxWaitMs()).toBe(2500);
+  });
+
+  it("falls back to the default for invalid / non-positive values", () => {
+    for (const bad of [0, -1, "ten", null, "2500", Infinity]) {
+      writeRaw(
+        settingsPath(),
+        JSON.stringify({
+          little_coder: { concurrency_queue_max_wait_ms: bad },
+        }),
+      );
+      expect(readQueueMaxWaitMs()).toBe(DEFAULT_MAX_WAIT_MS);
+    }
+  });
+
+  it("acquireSlot honors the setting as the queue-wait bound", async () => {
+    writeRaw(
+      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+      JSON.stringify({
+        little_coder: { max_concurrency: 1, concurrency_queue_max_wait_ms: 40 },
+      }),
+    );
+    const held = await acquireSlot();
+    expect(held.slotId).toBeTruthy();
+    // No explicit maxWaitMs: the 40 ms from settings must bind (not the
+    // 10-minute default).
+    const started = Date.now();
+    const res = await acquireSlot({ waitMs: 5 });
+    expect(res).toEqual({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "queue-timeout",
+    });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(40);
+    expect(Date.now() - started).toBeLessThan(5000);
+    await releaseSlot(held.slotId);
+  });
+
+  it("clamps an oversized value to MAX_QUEUE_WAIT_MS (M2)", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: { concurrency_queue_max_wait_ms: 1e18 },
+      }),
+    );
+    expect(readQueueMaxWaitMs()).toBe(MAX_QUEUE_WAIT_MS);
+  });
+
+  it("returns a valid mid value below the cap as-is (M2)", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: { concurrency_queue_max_wait_ms: 5 * 60 * 1000 },
+      }),
+    );
+    expect(readQueueMaxWaitMs()).toBe(5 * 60 * 1000);
+  });
+});
+
+describe("borrowSlot / unborrowSlot", () => {
+  it("borrows a live slot (sets borrowedBy) and refuses a second loan", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    const b1 = await borrowSlot(a.slotId!, 4242);
+    expect(b1).toEqual({ ok: true, borrowed: true });
+    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.slots[0].borrowedBy).toBe(4242);
+    // the slot stays in the pool — borrowing adds nothing, so it never
+    // over-admits: the entry count is unchanged
+    expect(doc.slots).toHaveLength(1);
+    // a second loan of the same slot fails (first-writer-wins)
+    const b2 = await borrowSlot(a.slotId!, 4343);
+    expect(b2).toEqual({ ok: true, borrowed: false });
+    const doc2 = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc2.slots[0].borrowedBy).toBe(4242);
+    await releaseSlot(a.slotId);
+  });
+
+  it("returns {borrowed:false} for an unknown slot id", async () => {
+    expect(await borrowSlot("does-not-exist", 1)).toEqual({
+      ok: true,
+      borrowed: false,
+    });
+  });
+
+  it("returns {borrowed:false} for a genuinely missing state file", async () => {
+    const path = concurrencyStatePath();
+    if (existsSync(path)) rmSync(path);
+    expect(await borrowSlot("does-not-exist", 1)).toEqual({
+      ok: true,
+      borrowed: false,
+    });
+  });
+
+  it("borrowSlot input guards (empty / null id) → {borrowed:false}", async () => {
+    expect(await borrowSlot("", 1)).toEqual({ ok: true, borrowed: false });
+    expect(await borrowSlot(null as any, 1)).toEqual({
+      ok: true,
+      borrowed: false,
+    });
+  });
+
+  it("concurrent borrows of the same live slot: exactly ONE wins (first-writer-wins)", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    const [r1, r2, r3] = await Promise.all([
+      borrowSlot(a.slotId!, 4242),
+      borrowSlot(a.slotId!, 4343),
+      borrowSlot(a.slotId!, 4444),
+    ]);
+    const winners = [r1, r2, r3].filter((r) => r.borrowed);
+    expect(winners).toHaveLength(1);
+    // the winning pid is recorded on-disk; still exactly one pool entry
+    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.slots).toHaveLength(1);
+    expect([4242, 4343, 4444]).toContain(doc.slots[0].borrowedBy);
+    // clean up: unborrow the winner, then release the slot
+    await unborrowSlot(a.slotId!, doc.slots[0].borrowedBy);
+    await releaseSlot(a.slotId);
+  });
+
+  it("re-borrow after unborrow: a new borrower can take the freed loan", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    expect(await borrowSlot(a.slotId!, 4242)).toEqual({
+      ok: true,
+      borrowed: true,
+    });
+    await unborrowSlot(a.slotId!, 4242);
+    expect(await borrowSlot(a.slotId!, 4343)).toEqual({
+      ok: true,
+      borrowed: true,
+    });
+    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.slots).toHaveLength(1);
+    expect(doc.slots[0].borrowedBy).toBe(4343);
+    await unborrowSlot(a.slotId!, 4343);
+    await releaseSlot(a.slotId);
+  });
+
+  it("borrowSlot on a slot owned by a dead pid → {borrowed:false} and reaps the entry", async () => {
+    const deadPid = await getDeadPid();
+    writeRaw(
+      concurrencyStatePath(),
+      JSON.stringify({
+        slots: [{ slotId: "dead-owner", pid: deadPid, startedAt: "t0" }],
+      }),
+    );
+    const res = await borrowSlot("dead-owner", 4242);
+    expect(res).toEqual({ ok: true, borrowed: false });
+    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.slots).toHaveLength(0);
+  });
+
+  it("unborrowSlot clears the loan only for the matching borrower pid", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    expect(await borrowSlot(a.slotId!, 4242)).toEqual({
+      ok: true,
+      borrowed: true,
+    });
+    // a foreign pid (a deeper chain level that re-borrowed it) must not be
+    // clobbered: the loan is untouched
+    await unborrowSlot(a.slotId!, 9999);
+    let doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.slots[0].borrowedBy).toBe(4242);
+    await unborrowSlot(a.slotId!, 4242);
+    doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.slots[0].borrowedBy).toBeUndefined();
+    // unborrowing a gone slot is a no-op (never throws)
+    await expect(unborrowSlot("gone", 4242)).resolves.toBeUndefined();
+    await releaseSlot(a.slotId);
+  });
+
+  it("a released slot cannot be borrowed (the entry is gone)", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    await releaseSlot(a.slotId);
+    expect(await borrowSlot(a.slotId!, 4242)).toEqual({
+      ok: true,
+      borrowed: false,
+    });
+  });
+
+  it("isSlotLendable: true fresh, false after borrow, false unknown, false no-file", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    expect(isSlotLendable(a.slotId!)).toBe(true); // fresh, live owner, unborrowed
+    expect(await borrowSlot(a.slotId!, 4242)).toEqual({
+      ok: true,
+      borrowed: true,
+    });
+    expect(isSlotLendable(a.slotId!)).toBe(false); // now borrowed
+    expect(isSlotLendable("does-not-exist")).toBe(false); // unknown id
+    await unborrowSlot(a.slotId!, 4242);
+    expect(isSlotLendable(a.slotId!)).toBe(true); // lendable again
+    await releaseSlot(a.slotId);
+    rmSync(concurrencyStatePath(), { force: true });
+    expect(isSlotLendable(a.slotId!)).toBe(false); // missing state file
+  });
+});
+
+describe("process session slot id", () => {
+  afterEach(() => setProcessSlotId(null));
+
+  it("set/get round-trip, and null on invalid values", () => {
+    expect(getProcessSlotId()).toBeNull();
+    setProcessSlotId("abc123");
+    expect(getProcessSlotId()).toBe("abc123");
+    setProcessSlotId(null);
+    expect(getProcessSlotId()).toBeNull();
+    setProcessSlotId("" as never);
+    expect(getProcessSlotId()).toBeNull();
+  });
+});
+
+describe("degradedPids", () => {
+  it("returns live pids only (dead pids filtered)", async () => {
+    const deadPid = await getDeadPid();
+    writeRaw(
+      concurrencyStatePath(),
+      JSON.stringify({
+        slots: [],
+        degraded: [
+          { pid: deadPid, at: "t0", reason: "queue-timeout" },
+          { pid: process.pid, at: "t0", reason: "state-error" },
+        ],
+      }),
+    );
+    const pids = degradedPids();
+    expect(pids.has(process.pid)).toBe(true);
+    expect(pids.has(deadPid)).toBe(false);
+  });
+
+  it("returns an empty set with no state file", () => {
+    expect(degradedPids().size).toBe(0);
+  });
+
+  it("degradedPids returns an empty Set on a malformed state file", () => {
+    writeRaw(concurrencyStatePath(), "{not-json");
+    expect(degradedPids().size).toBe(0);
+  });
+
+  it("recordDegradedRun never throws / does not clobber a corrupt state file", async () => {
+    const path = concurrencyStatePath();
+    writeRaw(path, "{not-json");
+    await expect(recordDegradedRun("state-error")).resolves.toBeUndefined();
+    expect(readFileSync(path, "utf-8")).toBe("{not-json");
   });
 });

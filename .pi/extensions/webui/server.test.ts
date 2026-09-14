@@ -718,7 +718,7 @@ describe("startWebUiServer", () => {
     ).rejects.toMatchObject({ code: "EADDRINUSE" });
   });
 
-  it("buildFleetSnapshot merges slotHeld from the concurrency file", async () => {
+  it("buildFleetSnapshot merges slotHeld + slotDegraded from the concurrency file", async () => {
     const concPath = join(
       process.env.PI_CODING_AGENT_DIR!,
       "little-coder-concurrency.json",
@@ -760,6 +760,41 @@ describe("startWebUiServer", () => {
     );
     snap = buildFleetSnapshot();
     expect(snap.members[0].slotHeld).toBe(false);
+    // slotDegraded: a LIVE degraded pid is flagged "uncounted"…
+    writeFileSync(
+      concPath,
+      JSON.stringify({
+        slots: [],
+        degraded: [{ pid: process.pid, at: 1, reason: "queue-timeout" }],
+      }),
+    );
+    snap = buildFleetSnapshot();
+    expect(snap.members[0].slotHeld).toBe(false);
+    expect(snap.members[0].slotDegraded).toBe(true);
+    // …but a DEAD degraded pid is not (degradedPids filters by liveness).
+    writeFileSync(
+      concPath,
+      JSON.stringify({
+        slots: [],
+        degraded: [{ pid: 99999999, at: 1, reason: "queue-timeout" }],
+      }),
+    );
+    snap = buildFleetSnapshot();
+    expect(snap.members[0].slotDegraded).toBe(false);
+    // Independence of the two flags: a member can hold a slot AND be
+    // degraded at the same time (the subagent-degrade-while-parent-holds-
+    // a-slot case) — both must be true, so the UI can show running PLUS
+    // the uncounted secondary marker.
+    writeFileSync(
+      concPath,
+      JSON.stringify({
+        slots: [{ pid: process.pid, acquiredAt: Date.now() }],
+        degraded: [{ pid: process.pid, at: 1, reason: "queue-timeout" }],
+      }),
+    );
+    snap = buildFleetSnapshot();
+    expect(snap.members[0].slotHeld).toBe(true);
+    expect(snap.members[0].slotDegraded).toBe(true);
   });
 });
 

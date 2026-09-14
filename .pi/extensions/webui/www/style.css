@@ -6,6 +6,7 @@
   --accent: #6cb2ff;
   --ok: #67d49b;
   --warn: #e0b060;
+  --danger: #e07060;
 }
 * {
   box-sizing: border-box;
@@ -101,6 +102,10 @@ main {
 .badge.idle {
   background: #3a3222;
   color: var(--warn);
+}
+.badge.degraded {
+  background: #3a2222;
+  color: var(--danger);
 }
 .notice {
   background: #3a3222;
@@ -227,7 +232,7 @@ main {
   cursor: default;
 }
 .error {
-  color: #e08060;
+  color: var(--danger);
   font-size: 12px;
   word-break: break-word;
 }
@@ -265,6 +270,10 @@ tr.owner td {
 }
 .state-idle {
   color: var(--warn);
+}
+.state-degraded {
+  color: var(--danger);
+  font-style: italic;
 }
 tr.dead td {
   color: var(--muted);

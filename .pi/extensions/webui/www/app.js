@@ -127,9 +127,17 @@ function renderFleet(snap) {
       lastOwnerPid !== null && snap.owner && snap.owner.pid === m.pid;
     const cls =
       (isOwner ? "owner " : "") + (isMemberOpen(m.pid) ? "selected" : "");
+    // Both flags at once (a degraded run WHILE the parent holds a slot —
+    // the common subagent-degrade case): show running PLUS the uncounted
+    // secondary marker, never just one of the two.
     const state = m.slotHeld
-      ? '<span class="state-running">running</span>'
-      : '<span class="state-idle">idle</span>';
+      ? '<span class="state-running">running</span>' +
+        (m.slotDegraded
+          ? ' <span class="state-degraded" title="concurrency degraded — a run started without a slot (uncounted against the cap)">⚠</span>'
+          : "")
+      : m.slotDegraded
+        ? '<span class="state-degraded" title="concurrency degraded — a run started without a slot (uncounted against the cap)">uncounted</span>'
+        : '<span class="state-idle">idle</span>';
     const session = m.sessionName
       ? esc(m.sessionName)
       : m.sessionFile
@@ -276,11 +284,13 @@ function openMember(m) {
   const isOwner = lastOwnerPid !== null && m.pid === lastOwnerPid;
   const parts = [];
   if (isOwner) parts.push('<span class="badge owner">owner</span>');
-  parts.push(
-    m.slotHeld
-      ? '<span class="badge running">running</span>'
-      : '<span class="badge idle">idle</span>',
-  );
+  if (m.slotHeld) parts.push('<span class="badge running">running</span>');
+  if (m.slotDegraded)
+    parts.push(
+      '<span class="badge degraded" title="concurrency degraded — a run started without a slot (uncounted against the cap)">uncounted</span>',
+    );
+  if (!m.slotHeld && !m.slotDegraded)
+    parts.push('<span class="badge idle">idle</span>');
   if (m.sessionName)
     parts.push(`<span class="badge">${esc(m.sessionName)}</span>`);
   renderDetailHeader(

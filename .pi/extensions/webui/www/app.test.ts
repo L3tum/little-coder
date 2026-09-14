@@ -385,6 +385,81 @@ describe("fleet list", () => {
     expect(r100b.querySelector(".state-running")).toBeNull();
   });
 
+  it("renders slotDegraded rows: uncounted alone, or running + uncounted marker when both", async () => {
+    const es = await boot();
+    es.emit(
+      "fleet.update",
+      JSON.stringify({
+        owner: { pid: 100, cwd: "/home/tom/owner" },
+        members: [
+          member({ pid: 200, slotHeld: false, slotDegraded: true }),
+          member({ pid: 300, slotHeld: true, slotDegraded: true }),
+          member({ pid: 400, slotHeld: false, slotDegraded: false }),
+        ],
+      }),
+    );
+    await flush();
+    // degraded only → "uncounted", not running, not idle.
+    const r200 = document.querySelector('tr[data-pid="200"]')!;
+    expect(r200.querySelector(".state-running")).toBeNull();
+    expect(r200.querySelector(".state-idle")).toBeNull();
+    expect(r200.querySelector(".state-degraded")!.textContent).toBe(
+      "uncounted",
+    );
+    // BOTH flags → running PLUS the uncounted secondary marker.
+    const r300 = document.querySelector('tr[data-pid="300"]')!;
+    expect(r300.querySelector(".state-running")!.textContent).toBe("running");
+    expect(r300.querySelector(".state-idle")).toBeNull();
+    expect(r300.querySelector(".state-degraded")!.textContent).toBe("⚠");
+    // neither → plain idle, no degraded marker.
+    const r400 = document.querySelector('tr[data-pid="400"]')!;
+    expect(r400.querySelector(".state-idle")).not.toBeNull();
+    expect(r400.querySelector(".state-degraded")).toBeNull();
+  });
+
+  it("detail badges: running + uncounted when both flags, uncounted alone when degraded only", async () => {
+    const es = await boot();
+    es.emit(
+      "fleet.update",
+      JSON.stringify({
+        owner: { pid: 100, cwd: "/home/tom/owner" },
+        members: [
+          member({ pid: 100, sessionName: "owner", slotHeld: true }),
+          member({
+            pid: 200,
+            cwd: "/srv/work",
+            slotHeld: false,
+            slotDegraded: true,
+          }),
+          member({
+            pid: 300,
+            cwd: "/srv/work",
+            slotHeld: true,
+            slotDegraded: true,
+          }),
+        ],
+      }),
+    );
+    await flush();
+    const badges = () => document.getElementById("detailBadges")!;
+    // Both flags → running badge AND the uncounted (degraded) badge.
+    document.querySelector('tr[data-pid="300"]')!.click();
+    await flush();
+    expect(badges().querySelector(".badge.running")).not.toBeNull();
+    expect(badges().querySelector(".badge.degraded")!.textContent).toBe(
+      "uncounted",
+    );
+    expect(badges().querySelector(".badge.idle")).toBeNull();
+    // Degraded only → uncounted badge, no running badge.
+    document.querySelector('tr[data-pid="200"]')!.click();
+    await flush();
+    expect(badges().querySelector(".badge.running")).toBeNull();
+    expect(badges().querySelector(".badge.degraded")!.textContent).toBe(
+      "uncounted",
+    );
+    expect(badges().querySelector(".badge.idle")).toBeNull();
+  });
+
   it("escapes hostile member sessionName/cwd — no markup injection (esc.js)", async () => {
     const es = await boot();
     const hostile = "<img src=x onerror=alert(1)>\";'&";

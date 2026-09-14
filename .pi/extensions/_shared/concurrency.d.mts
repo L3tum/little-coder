@@ -15,11 +15,29 @@ export const CONCURRENCY_STATE_FILE: string;
 /** Poll interval (ms) between slot-wait retries while the pool is full. */
 export const DEFAULT_SLOT_WAIT_MS: number;
 /**
- * Bounded queue wait (ms): after this long of unsuccessful polling, acquire
- * degrades to run-anyway (no slot) rather than waiting forever. Breaks the
- * nested-delegation deadlock; worst case a brief over-admission, never a hang.
+ * Bounded queue wait (ms) — the DEFAULT when the optional
+ * `little_coder.concurrency_queue_max_wait_ms` setting is missing/invalid.
+ * After this long of unsuccessful polling, acquire degrades to run-anyway
+ * (no slot) rather than waiting forever. Breaks the nested-delegation
+ * deadlock; the run goes UNCOUNTED above the cap for its whole duration
+ * (marked in the state file, flagged in the fleet view) — never a hang.
  */
 export const DEFAULT_MAX_WAIT_MS: number;
+/**
+ * Hard cap on the bounded queue wait (ms): 1 hour. The
+ * `concurrency_queue_max_wait_ms` setting is clamped to this value so an
+ * absurdly large user setting still honors the "no wait-forever" guarantee.
+ */
+export const MAX_QUEUE_WAIT_MS: number;
+/** Settings key overriding the bounded queue wait (ms; positive). */
+export const QUEUE_MAX_WAIT_SETTING_KEY: string;
+/**
+ * Env var carrying the lendable slot id to a subagent child (so the first
+ * subagent of a waiting level borrows the parent's slot — one slot per
+ * waiting pair; deeper levels acquire their own while the parent's loan is
+ * still held).
+ */
+export const SUBAGENT_SLOT_ENV: string;
 /** Default onWait re-notify throttle (ms) while the pool stays full. */
 export const NOTIFY_THROTTLE_MS: number;
 /**
@@ -51,6 +69,14 @@ export function concurrencyStatePath(): string;
 export function readMaxConcurrency(): number;
 
 /**
+ * Read `little_coder.concurrency_queue_max_wait_ms` from the GLOBAL settings
+ * file: a finite value ≥ 1 is used as an integer millisecond count; missing
+ * / invalid / non-positive → DEFAULT_MAX_WAIT_MS. Never throws. There is no
+ * "wait forever" value — the bound is the nested-deadlock breaker.
+ */
+export function readQueueMaxWaitMs(): number;
+
+/**
  * RAM-aware effective concurrency cap:
  * `max(2, min(configuredMax, floor(os.freemem() / BYTES_PER_SLOT)))`. Free
  * memory only LOWERS the configured cap; the floor guards low-memory
@@ -71,6 +97,71 @@ export function pidAlive(pid: unknown): boolean;
  * state file.
  */
 export function __resetOwnedSlotIds(): void;
+
+/**
+ * Register the slot id this process's TOP-LEVEL session holds (null when
+ * the session runs degraded / is a subagent process, i.e. holds no session
+ * slot). Set by the concurrency extension; read by runAgent/issue-agent to
+ * decide whether they can borrow the session slot. Relies on the
+ * one-top-level-session-per-process invariant: a second instance in the same
+ * process would clobber the first's id (conservative failure — a missed
+ * borrow, never over-admission).
+ */
+export function setProcessSlotId(slotId: string | null): void;
+
+/** @returns the session slot id this process holds, or null. */
+export function getProcessSlotId(): string | null;
+
+/**
+ * Lend `slotId` to a subagent run the caller will wait on: under the shared
+ * lock, set `borrowedBy` = borrowerPid on the entry IF it exists and is not
+ * already borrowed (atomic first-writer-wins for the parallel fan-out: the
+ * first subagent borrows, siblings fall back to acquireSlot). The slot
+ * stays in the pool and is still reaped by the OWNER's liveness. Never
+ * rejects — any failure (missing/unknown/released slot, malformed state,
+ * lock exhaustion) → `{ ok: true, borrowed: false }`.
+ */
+export function borrowSlot(
+  slotId: string,
+  borrowerPid: number,
+): Promise<{ ok: true; borrowed: boolean }>;
+
+/**
+ * Lock-free pre-check: is `slotId` currently lendable — its slot entry
+ * exists, is NOT already borrowed, and is owned by a live pid? Used to skip
+ * the borrowSlot round-trip in a parallel fan-out where a sibling will win
+ * the race anyway. Reads the state file WITHOUT the shared lock; a `false`
+ * here is advisory only (caller falls through to acquireSlot, the safe
+ * over-count direction). Never throws.
+ */
+export function isSlotLendable(slotId: string): boolean;
+
+/**
+ * Return a borrowed slot to its owner: clear `borrowedBy`, but ONLY when it
+ * still names borrowerPid (the guard exists so one borrower never clears a
+ * DIFFERENT pid's live loan — e.g. a same-process sibling that won the race,
+ * or a stale call — preserving the under-count fail-safe). No-op when the
+ * entry is gone. Never throws.
+ */
+export function unborrowSlot(
+  slotId: string,
+  borrowerPid: number,
+): Promise<void>;
+
+/**
+ * Record that this process ran (or is running) a degraded, uncounted
+ * request: one entry per pid in the state file's `degraded` array
+ * ({pid, at, reason}); a re-degrade updates the existing entry. Dead-pid
+ * entries are reaped under the same lock. Never throws.
+ */
+export function recordDegradedRun(reason: string): Promise<void>;
+
+/**
+ * Pids with a LIVE degraded-run record (dead pids filtered) — the fleet
+ * view uses this to flag a member that ran uncounted instead of showing it
+ * misleadingly idle. Never throws.
+ */
+export function degradedPids(): Set<number>;
 
 export interface AcquireSlotOptions {
   /**
@@ -100,7 +191,12 @@ export interface AcquireSlotOptions {
  */
 export type AcquireSlotResult =
   | { ok: true; slotId: string }
-  | { ok: true; slotId: null; degraded: true }
+  | {
+      ok: true;
+      slotId: null;
+      degraded: true;
+      reason: "queue-timeout" | "state-error";
+    }
   | { ok: true; slotId: null; aborted: true };
 
 /**

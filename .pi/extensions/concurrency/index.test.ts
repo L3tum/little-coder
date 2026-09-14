@@ -3,14 +3,20 @@ import { describe, expect, it, beforeEach, afterAll, vi } from "vitest";
 vi.mock("../_shared/concurrency.mjs", () => ({
   acquireSlot: vi.fn(),
   releaseSlot: vi.fn(),
+  setProcessSlotId: vi.fn(),
 }));
 
 import extension from "./index.ts";
-import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
+import {
+  acquireSlot,
+  releaseSlot,
+  setProcessSlotId,
+} from "../_shared/concurrency.mjs";
 import { createMockPi } from "../_shared/test-mock.ts";
 
 const acquireMock = vi.mocked(acquireSlot);
 const releaseMock = vi.mocked(releaseSlot);
+const setProcessSlotIdMock = vi.mocked(setProcessSlotId);
 
 type BeforeAgentStartHandler = (
   event: unknown,
@@ -47,6 +53,8 @@ beforeEach(() => {
   acquireMock.mockResolvedValue({ ok: true, slotId: "session-slot" });
   releaseMock.mockReset();
   releaseMock.mockResolvedValue(undefined);
+  setProcessSlotIdMock.mockReset();
+  setProcessSlotIdMock.mockResolvedValue(undefined);
   // Slot state lives inside the extension closure, and each test constructs
   // a FRESH pi mock + fresh extension instance via setup(), so no module-
   // level reset is needed — state is isolated per test.
@@ -90,11 +98,91 @@ describe("concurrency extension: session slot gate", () => {
   });
 
   it("a degraded acquire holds nothing: release is a no-op, never throws", async () => {
-    acquireMock.mockResolvedValue({ ok: true, slotId: null, degraded: true });
+    acquireMock.mockResolvedValue({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "queue-timeout",
+    });
     const { before, settled } = setup();
     await expect(before({}, makeCtx())).resolves.toBeUndefined();
     await expect(settled({})).resolves.toBeUndefined();
     expect(releaseMock).not.toHaveBeenCalled();
+  });
+
+  it("a degraded acquire notifies: the run is UNCOUNTED against the cap", async () => {
+    acquireMock.mockResolvedValue({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "queue-timeout",
+    });
+    const { before } = setup();
+    const ctx = makeCtx();
+    await before({}, ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("UNCOUNTED"),
+      "warning",
+    );
+    // a degraded session lends nothing: the process slot id stays unset
+    expect(setProcessSlotIdMock).not.toHaveBeenCalledWith("session-slot");
+  });
+
+  it("a state-error degraded acquire says state/lock failed (not queue timeout)", async () => {
+    acquireMock.mockResolvedValue({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "state-error",
+    });
+    const { before } = setup();
+    const ctx = makeCtx();
+    await before({}, ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("state/lock failed"),
+      "warning",
+    );
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("UNCOUNTED"),
+      "warning",
+    );
+    expect(ctx.ui.notify).not.toHaveBeenCalledWith(
+      expect.stringContaining("queue wait ended"),
+      expect.anything(),
+    );
+  });
+
+  it("a queue-timeout degraded acquire keeps the queue-timed-out wording", async () => {
+    acquireMock.mockResolvedValue({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "queue-timeout",
+    });
+    const { before } = setup();
+    const ctx = makeCtx();
+    await before({}, ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("queue wait ended without a slot"),
+      "warning",
+    );
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("UNCOUNTED"),
+      "warning",
+    );
+  });
+
+  it("a degraded acquire does not crash a no-UI context", async () => {
+    acquireMock.mockResolvedValue({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "state-error",
+    });
+    const { before } = setup();
+    await expect(
+      before({}, makeCtx({ hasUI: false, ui: {} })),
+    ).resolves.toBeUndefined();
   });
 
   it("an aborted acquire holds nothing", async () => {
@@ -145,5 +233,22 @@ describe("concurrency extension: session slot gate", () => {
     await settled({});
     await settled({});
     expect(releaseMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("registers the held slot as the lendable process slot id (borrowing)", async () => {
+    const { before, settled } = setup();
+    await before({}, makeCtx());
+    expect(setProcessSlotIdMock).toHaveBeenCalledWith("session-slot");
+    await settled({});
+    // clearing to null happens on release, so a winding-down runAgent can
+    // no longer borrow a slot that is already being freed
+    expect(setProcessSlotIdMock).toHaveBeenLastCalledWith(null);
+  });
+
+  it("a subagent process registers no lendable slot id", async () => {
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    const { before } = setup();
+    await before({}, makeCtx());
+    expect(setProcessSlotIdMock).not.toHaveBeenCalled();
   });
 });

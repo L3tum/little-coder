@@ -50,6 +50,7 @@
     "typecheck": "tsc --noEmit",
     "typecheck:checkjs": "tsc -p tsconfig.checkjs.json",
     "lint": "eslint . --max-warnings=298",
+    "format": "prettier --write .",
     "format:check": "prettier --check .",
     "webui:e2e": "node scripts/webui-child-e2e.mjs",
     "webui:failover": "node scripts/webui-failover.mjs",

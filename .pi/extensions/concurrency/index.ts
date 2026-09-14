@@ -1,5 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
+import {
+  acquireSlot,
+  releaseSlot,
+  setProcessSlotId,
+} from "../_shared/concurrency.mjs";
 
 // Global max-concurrency gate for TOP-LEVEL session requests.
 //
@@ -15,8 +19,16 @@ import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
 // returns early — without the guard the subagent's own before_agent_start
 // would take a second slot for the same work (double count).
 //
-// Fail-safe: a degraded acquire (malformed state / lock exhaustion) holds no
-// slot and runs anyway — a concurrency failure must never block a session.
+// Fail-safe: a degraded acquire (queue-wait timeout / malformed state /
+// lock exhaustion) holds no slot and runs anyway — a concurrency failure
+// must never block a session. The degrade is MARKED in the shared state
+// file (recordDegradedRun inside acquireSlot) and surfaced here as a
+// warning notice, so an over-admitted run is visible instead of starting
+// silently once the "queued" message stops.
+
+// Hold the held slot id process-wide so this session's runAgent/issue-agent
+// calls can BORROW it for a subagent they wait on (one slot for the pair,
+// not two — see _shared/concurrency.mjs slot borrowing).
 
 function isSubagentProcess(): boolean {
   return Boolean(
@@ -34,6 +46,10 @@ export default function (pi: ExtensionAPI) {
     if (currentSlotId === null) return;
     const slotId = currentSlotId;
     currentSlotId = null;
+    // Clear the lendable id BEFORE releasing: a still-winding-down runAgent
+    // must not borrow a slot that is already being freed (borrowSlot is
+    // lock-guarded anyway — this just keeps the invariant visible).
+    setProcessSlotId(null);
     await releaseSlot(slotId);
   }
   pi.on("before_agent_start", async (_event, ctx) => {
@@ -53,9 +69,22 @@ export default function (pi: ExtensionAPI) {
     });
     if (result.slotId === null) {
       // aborted or degraded — nothing held, nothing to release
+      if ("degraded" in result && ctx.hasUI) {
+        // The acquire degraded — either the queue wait timed out or the
+        // slot state/lock failed — and this session runs uncounted against
+        // the cap. Say so explicitly (worded per reason): for a timeout
+        // the "queued" working message above just stops, which otherwise
+        // reads as "started while the limit was reached".
+        const line =
+          result.reason === "state-error"
+            ? "Concurrency slot state/lock failed — this session runs UNCOUNTED against the cap."
+            : "Concurrency queue wait ended without a slot — this session runs UNCOUNTED against the cap.";
+        ctx.ui.notify(line, "warning");
+      }
       return;
     }
     currentSlotId = result.slotId;
+    setProcessSlotId(result.slotId);
   });
 
   pi.on("agent_settled", async () => {

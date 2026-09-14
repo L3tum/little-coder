@@ -6,7 +6,15 @@
 
 import { spawn } from "node:child_process";
 import { startSubprocess } from "../_shared/subprocess.js";
-import { acquireSlot, releaseSlot } from "../_shared/concurrency.mjs";
+import {
+  acquireSlot,
+  releaseSlot,
+  borrowSlot,
+  unborrowSlot,
+  getProcessSlotId,
+  isSlotLendable,
+  SUBAGENT_SLOT_ENV,
+} from "../_shared/concurrency.mjs";
 import { createTrailingThrottle } from "../_shared/throttle.mjs";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
@@ -641,40 +649,30 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     );
   }
 
-  // Global concurrency gate: one machine-wide slot per in-flight runAgent,
-  // held for the WHOLE run (including transient retries) and released in
-  // the outer finally below. The slot owner pid is THIS parent pi process
-  // (the child is spawned via startSubprocess directly, not the launcher);
-  // a subagent process's own before_agent_start does not re-acquire (the
-  // concurrency extension skips LITTLE_CODER_SUBAGENT / PI_SUBAGENT_DEPTH
-  // processes), so there is no double count.
+  // Global concurrency gate: a machine-wide slot for this run, held for the
+  // WHOLE run (including transient retries) and released in the outer
+  // finally below.
   //
-  // Fail-safe: a degraded acquire (malformed state / lock exhaustion) holds
-  // NO slot and runs anyway — a concurrency failure must never kill a
-  // subagent; releaseSlot(null) is a no-op. Aborting while queued returns a
-  // failure result (nothing held).
-  let slotId: string | null = null;
-  const slot = await acquireSlot({
-    signal,
-    onWait: (count, max) => {
-      if (!onUpdate) return;
-      onUpdate({
-        content: [
-          {
-            type: "text",
-            text: `Queued — waiting for a free instance slot (${count}/${max} running)…`,
-          },
-        ],
-        details: makeDetails([]),
-      });
-    },
-  });
-  if (slot.slotId === null && "aborted" in slot) {
-    // Clean up the temp dirs created above — this early return never reaches
-    // the outer try/finally that owns cleanup (mirrors the prep-failure path).
-    cleanupTempDir(promptTmpDir);
-    if (!forkSessionShared) cleanupTempDir(forkSessionTmpDir);
-    cleanupTempDir(taskTmpDir);
+  // Slot BORROWING first: if THIS process holds a slot the subagent can
+  // inherit (our session slot, or a slot we inherited from our own parent
+  // via SUBAGENT_SLOT_ENV — the first subagent of a waiting level borrows
+  // the parent's slot, one slot per waiting pair; deeper levels acquire
+  // their own), lend it: borrowSlot is the atomic first-writer-wins gate under
+  // the shared lock, so of N parallel tasks the first one borrows and the
+  // rest fall through to their own acquireSlot. The slot owner pid stays
+  // the OWNER process (reaped by owner liveness); the child's own
+  // before_agent_start does not re-acquire (the concurrency extension
+  // skips LITTLE_CODER_SUBAGENT / PI_SUBAGENT_DEPTH processes), so there is
+  // no double count.
+  //
+  // Fail-safe: a degraded acquire (queue-wait timeout / state or lock
+  // failure) holds NO slot and runs anyway — a concurrency failure must
+  // never kill a subagent; releaseSlot(null) is a no-op. The degrade is
+  // marked in the shared state file (recordDegradedRun inside acquireSlot)
+  // and reported through onUpdate so the uncounted run is visible. Aborting
+  // while queued returns a failure result (nothing held).
+  const abortBeforeSpawn = (cleanup: () => void): SingleResult => {
+    cleanup();
     return makeFailureResult(
       agent.name,
       agent.source,
@@ -682,8 +680,79 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       "Aborted while waiting for a global concurrency slot.",
       agent.model,
     );
+  };
+  // Clean up the temp dirs created above — an early return never reaches
+  // the outer try/finally that owns cleanup (mirrors the prep-failure path).
+  const cleanupPrep = (): void => {
+    cleanupTempDir(promptTmpDir);
+    if (!forkSessionShared) cleanupTempDir(forkSessionTmpDir);
+    cleanupTempDir(taskTmpDir);
+  };
+  let slotId: string | null = null;
+  let borrowedSlot: string | null = null;
+  const isSubagent = Boolean(
+    process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH,
+  );
+  const lendableSlotId =
+    getProcessSlotId() ??
+    (isSubagent ? process.env[SUBAGENT_SLOT_ENV] : null) ??
+    null;
+  if (lendableSlotId && isSlotLendable(lendableSlotId)) {
+    const borrow = await borrowSlot(lendableSlotId, process.pid);
+    if (borrow.borrowed) {
+      slotId = lendableSlotId;
+      borrowedSlot = lendableSlotId;
+      if (signal?.aborted) {
+        // Borrowing has no wait to interrupt — check explicitly and give
+        // the loan back before the early return (mirrors the aborted
+        // acquire below; nothing must be held at that point).
+        await unborrowSlot(lendableSlotId, process.pid);
+        borrowedSlot = null;
+        slotId = null;
+        return abortBeforeSpawn(cleanupPrep);
+      }
+    }
   }
-  slotId = slot.slotId;
+  if (slotId === null) {
+    const slot = await acquireSlot({
+      signal,
+      onWait: (count, max) => {
+        if (!onUpdate) return;
+        onUpdate({
+          content: [
+            {
+              type: "text",
+              text: `Queued — waiting for a free instance slot (${count}/${max} running)…`,
+            },
+          ],
+          details: makeDetails([]),
+        });
+      },
+    });
+    if (slot.slotId === null && "aborted" in slot) {
+      return abortBeforeSpawn(cleanupPrep);
+    }
+    if (slot.slotId === null && "degraded" in slot) {
+      // Visible over-admission notice: this subagent starts UNCOUNTED
+      // against the cap regardless of WHY there is no slot. The "queued"
+      // line above just stops otherwise, which reads as "started while the
+      // limit was reached". Branch on the reason: "state-error" means the
+      // slot state/lock failed (no queue wait was ever entered), while
+      // "queue-timeout" means the queue wait ran out first.
+      const degradedReason = "reason" in slot ? slot.reason : "queue-timeout";
+      const degradedText =
+        degradedReason === "state-error"
+          ? "Concurrency slot state/lock failed — this subagent runs UNCOUNTED against the cap…"
+          : "Concurrency queue wait ended without a slot — this subagent runs UNCOUNTED against the cap…";
+      if (onUpdate) {
+        onUpdate({
+          content: [{ type: "text", text: degradedText }],
+          details: makeDetails([]),
+        });
+      }
+    }
+    slotId = slot.slotId;
+  }
 
   // One spawn attempt: fresh result object, its own event collection, and
   // its own live-update closure. Retried by withTransientRetry below.
@@ -755,14 +824,22 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
         shell: false,
         stdio: ["pipe", "pipe", "pipe"],
         env: {
+          // The caller's `env` is spread FIRST (after the process base) so
+          // the fixed/computed keys below always win — a caller must not be
+          // able to override the subagent markers or the lendable slot.
           ...process.env,
+          ...env,
           [SUBAGENT_DEPTH_ENV]: String(nextDepth),
           [SUBAGENT_MAX_DEPTH_ENV]: String(propagatedMaxDepth),
           [SUBAGENT_STACK_ENV]: JSON.stringify(propagatedStack),
           [SUBAGENT_PREVENT_CYCLES_ENV]: preventCycles ? "1" : "0",
           [PI_OFFLINE_ENV]: "1",
           LITTLE_CODER_SUBAGENT: "1",
-          ...env,
+          // Lendable slot for the chain: the child's first subagent can
+          // borrow this slot (one slot per waiting pair; deeper levels
+          // acquire their own). Undefined when this run holds nothing
+          // (degraded) — an undefined value removes the var from the child env.
+          [SUBAGENT_SLOT_ENV]: slotId ?? undefined,
         },
       }).child;
 
@@ -928,7 +1005,11 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     }
     return result;
   } finally {
-    await releaseSlot(slotId);
+    // Borrowed: return the loan (guarded on borrower pid — a deeper chain
+    // level that re-borrowed it has already cleared it). Acquired: release.
+    // Degraded (slotId null, not borrowed): releaseSlot(null) is a no-op.
+    if (borrowedSlot) await unborrowSlot(borrowedSlot, process.pid);
+    else await releaseSlot(slotId);
     cleanupTempDir(promptTmpDir);
     if (!forkSessionShared) cleanupTempDir(forkSessionTmpDir);
     cleanupTempDir(taskTmpDir);

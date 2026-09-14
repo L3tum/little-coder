@@ -47,6 +47,9 @@ import {
   setSubagentLevel,
   getMaxConcurrency,
   setMaxConcurrency,
+  getQueueMaxWaitMs,
+  setQueueMaxWaitMs,
+  DEFAULT_QUEUE_MAX_WAIT_MS,
   settingsPath,
   getSubagentModels,
   subagentModel,
@@ -58,7 +61,10 @@ import {
   type SettingsWriteResult,
   type SubagentLevel,
 } from "./settings.js";
-import { effectiveMaxConcurrency } from "../_shared/concurrency.mjs";
+import {
+  effectiveMaxConcurrency,
+  MAX_QUEUE_WAIT_MS,
+} from "../_shared/concurrency.mjs";
 import { createTrailingThrottle } from "../_shared/throttle.mjs";
 import { type RenderTheme, renderCall, renderResult } from "./render.js";
 import { getResultSummaryText } from "./runner-events.js";
@@ -603,6 +609,64 @@ export default function (pi: ExtensionAPI) {
         ctx,
         await setMaxConcurrency(n),
         `Max concurrency set to ${n} (saved to ${settingsPath()}, active for new requests now).`,
+      );
+    },
+  });
+
+  // Registered next to /max-concurrency (outside the canUseSubagentTool
+  // gate): the bounded queue wait applies to session slots, not just
+  // subagents.
+  const formatQueueWait = (ms: number): string => {
+    if (ms % 60_000 === 0) return `${ms / 60_000} min`;
+    if (ms % 1_000 === 0) return `${ms / 1_000} s`;
+    return `${ms} ms`;
+  };
+  pi.registerCommand("max-concurrency-wait", {
+    description:
+      "Show or set the bounded concurrency queue wait (minutes; `ms` suffix for raw milliseconds): /max-concurrency-wait [minutes|ms]",
+    handler: async (args, ctx) => {
+      const raw = String(args ?? "").trim();
+      if (!raw) {
+        const current = getQueueMaxWaitMs();
+        ctx.ui?.notify?.(
+          current === DEFAULT_QUEUE_MAX_WAIT_MS
+            ? `Concurrency queue wait is ${formatQueueWait(current)} (the default). A request waiting longer runs UNCOUNTED against the cap (announced, not silent).`
+            : `Concurrency queue wait is ${formatQueueWait(current)}. A request waiting longer runs UNCOUNTED against the cap (announced, not silent).`,
+          "info",
+        );
+        return;
+      }
+      const isMs = raw.toLowerCase().endsWith("ms");
+      const numStr = isMs ? raw.slice(0, -2).trim() : raw;
+      const n = Number(numStr);
+      // Plain number = MINUTES (the unit users think in); `ms` suffix = raw
+      // milliseconds. Anything else is a usage error (no writes).
+      if (
+        !/^\d+(\.\d+)?$/.test(numStr) ||
+        !Number.isFinite(n) ||
+        n <= 0 ||
+        (isMs ? n < 1 : n < 0.01)
+      ) {
+        ctx.ui?.notify?.(
+          "Usage: /max-concurrency-wait <minutes> (e.g. 15, 0.5) or <milliseconds>ms (e.g. 90000ms)",
+          "warning",
+        );
+        return;
+      }
+      let ms = Math.round(isMs ? n : n * 60_000);
+      if (ms > MAX_QUEUE_WAIT_MS) {
+        // No "wait forever" mode: the bound is the nested-delegation
+        // deadlock breaker — clamp, don't refuse.
+        ctx.ui?.notify?.(
+          `Note: capped at ${formatQueueWait(MAX_QUEUE_WAIT_MS)} — the bound must stay finite (no "wait forever").`,
+          "warning",
+        );
+        ms = MAX_QUEUE_WAIT_MS;
+      }
+      notifySettingsResult(
+        ctx,
+        await setQueueMaxWaitMs(ms),
+        `Concurrency queue wait set to ${formatQueueWait(ms)} (saved to ${settingsPath()}, active for new waits now).`,
       );
     },
   });

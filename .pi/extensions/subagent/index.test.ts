@@ -26,7 +26,12 @@ import {
 } from "./agents.ts";
 import { emptyUsage, type SingleResult } from "./types.ts";
 import subagentExtension from "./index.ts";
-import { settingsPath, getMaxConcurrency } from "./settings.ts";
+import {
+  settingsPath,
+  getMaxConcurrency,
+  getQueueMaxWaitMs,
+  MAX_QUEUE_MAX_WAIT_MS,
+} from "./settings.ts";
 import { BYTES_PER_SLOT } from "../_shared/concurrency.mjs";
 import { createMockPi } from "../_shared/test-mock.ts";
 
@@ -783,6 +788,184 @@ describe("/max-concurrency command", () => {
       "info",
     );
     expect(getMaxConcurrency()).toBe(101);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /max-concurrency-wait command — same harness as /max-concurrency.
+// ---------------------------------------------------------------------------
+describe("/max-concurrency-wait command", () => {
+  const origAgentDir = process.env.PI_CODING_AGENT_DIR;
+  let testHome: string;
+
+  beforeEach(() => {
+    testHome = mkdtempSync(join(tmpdir(), "lc-max-concurrency-wait-"));
+    process.env.PI_CODING_AGENT_DIR = join(testHome, "user-config");
+    __subagentTest.__resetSettingsCache();
+  });
+
+  afterEach(() => {
+    if (origAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = origAgentDir;
+    rmSync(testHome, { recursive: true, force: true });
+    __subagentTest.__resetSettingsCache();
+  });
+
+  /** Register the extension on a mock pi and return the command defs. */
+  function register(): Record<
+    string,
+    {
+      description: string;
+      handler: (args: unknown, ctx: unknown) => Promise<void>;
+    }
+  > {
+    const { pi } = createMockPi();
+    const commands: Record<
+      string,
+      {
+        description: string;
+        handler: (args: unknown, ctx: unknown) => Promise<void>;
+      }
+    > = {};
+    (pi as unknown as Record<string, unknown>).registerFlag = vi.fn();
+    (pi as unknown as Record<string, unknown>).registerCommand = vi.fn(
+      (
+        name: string,
+        def: {
+          description: string;
+          handler: (args: unknown, ctx: unknown) => Promise<void>;
+        },
+      ) => {
+        commands[name] = def;
+      },
+    );
+    (pi as unknown as Record<string, unknown>).registerTool = vi.fn();
+    (pi as unknown as Record<string, unknown>).getFlag = vi.fn(() => undefined);
+    subagentExtension(pi as never);
+    return commands;
+  }
+
+  it("is registered even at subagent level off", () => {
+    const commands = register();
+    expect(commands["max-concurrency-wait"]).toBeTruthy();
+  });
+
+  it("reports the default (10 min) with no arg when unset", async () => {
+    const cmd = register()["max-concurrency-wait"];
+    const notify = vi.fn();
+    await cmd.handler(undefined, { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      "Concurrency queue wait is 10 min (the default). A request waiting longer runs UNCOUNTED against the cap (announced, not silent).",
+      "info",
+    );
+  });
+
+  it("reports a saved value", async () => {
+    const sp = settingsPath();
+    mkdirSync(join(sp, ".."), { recursive: true });
+    writeFileSync(
+      sp,
+      JSON.stringify({
+        little_coder: { concurrency_queue_max_wait_ms: 900000 },
+      }),
+    );
+    const cmd = register()["max-concurrency-wait"];
+    const notify = vi.fn();
+    await cmd.handler("", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      "Concurrency queue wait is 15 min. A request waiting longer runs UNCOUNTED against the cap (announced, not silent).",
+      "info",
+    );
+  });
+
+  it("treats a plain number as minutes", async () => {
+    const cmd = register()["max-concurrency-wait"];
+    const notify = vi.fn();
+    await cmd.handler("15", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      `Concurrency queue wait set to 15 min (saved to ${settingsPath()}, active for new waits now).`,
+      "info",
+    );
+    expect(getQueueMaxWaitMs()).toBe(900000);
+  });
+
+  it("accepts fractional minutes (0.5 → 30 s)", async () => {
+    const cmd = register()["max-concurrency-wait"];
+    const notify = vi.fn();
+    await cmd.handler("0.5", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      `Concurrency queue wait set to 30 s (saved to ${settingsPath()}, active for new waits now).`,
+      "info",
+    );
+    expect(getQueueMaxWaitMs()).toBe(30_000);
+  });
+
+  it("accepts the ms suffix for raw milliseconds (90000ms → 90 s)", async () => {
+    const cmd = register()["max-concurrency-wait"];
+    const notify = vi.fn();
+    await cmd.handler("90000ms", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      `Concurrency queue wait set to 90 s (saved to ${settingsPath()}, active for new waits now).`,
+      "info",
+    );
+    expect(getQueueMaxWaitMs()).toBe(90_000);
+  });
+
+  it("rejects invalid args with the usage warning (no write)", async () => {
+    const cmd = register()["max-concurrency-wait"];
+    for (const arg of ["0", "-3", "abc", "1.5x", "ms", "0.001"]) {
+      const notify = vi.fn();
+      await cmd.handler(arg, { ui: { notify } });
+      expect(notify, `arg=${arg}`).toHaveBeenCalledWith(
+        "Usage: /max-concurrency-wait <minutes> (e.g. 15, 0.5) or <milliseconds>ms (e.g. 90000ms)",
+        "warning",
+      );
+      expect(notify, `arg=${arg}`).toHaveBeenCalledTimes(1);
+    }
+    expect(existsSync(settingsPath())).toBe(false);
+  });
+
+  it("clamps values above the 1-hour cap (warns, still sets)", async () => {
+    const cmd = register()["max-concurrency-wait"];
+    const notify = vi.fn();
+    await cmd.handler("90", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      `Note: capped at ${Math.round(MAX_QUEUE_MAX_WAIT_MS / 60_000)} min — the bound must stay finite (no "wait forever").`,
+      "warning",
+    );
+    expect(notify).toHaveBeenCalledWith(
+      `Concurrency queue wait set to ${Math.round(MAX_QUEUE_MAX_WAIT_MS / 60_000)} min (saved to ${settingsPath()}, active for new waits now).`,
+      "info",
+    );
+    expect(getQueueMaxWaitMs()).toBe(MAX_QUEUE_MAX_WAIT_MS);
+  });
+
+  it("accepts the exact cap (60 min) with no warning", async () => {
+    const cmd = register()["max-concurrency-wait"];
+    const notify = vi.fn();
+    await cmd.handler("60", { ui: { notify } });
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(
+      `Concurrency queue wait set to 60 min (saved to ${settingsPath()}, active for new waits now).`,
+      "info",
+    );
+    expect(getQueueMaxWaitMs()).toBe(MAX_QUEUE_MAX_WAIT_MS);
+  });
+
+  it("reports a sub-second saved value in ms", async () => {
+    const sp = settingsPath();
+    mkdirSync(join(sp, ".."), { recursive: true });
+    writeFileSync(
+      sp,
+      JSON.stringify({ little_coder: { concurrency_queue_max_wait_ms: 1500 } }),
+    );
+    const cmd = register()["max-concurrency-wait"];
+    const notify = vi.fn();
+    await cmd.handler(undefined, { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      "Concurrency queue wait is 1500 ms. A request waiting longer runs UNCOUNTED against the cap (announced, not silent).",
+      "info",
+    );
   });
 });
 

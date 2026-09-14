@@ -146,7 +146,9 @@ little-coder caps how many `pi` agent instances (top-level session requests + de
 
 Set and view it with `/max-concurrency [n]` (the command enforces a floor of 2; values above 100 set but warn). Practical guidance: keep `max` ≥ 2 — a single session holds one slot of its own, so `max: 1` would deadlock a session that delegates to subagents. For sessions doing parallel fan-out, ≥ 5 (the default 8) is comfortable.
 
-Queueing is bounded: if a request or subagent can't get a slot, it waits up to 10 minutes and then degrades to run-anyway (no slot held) rather than hanging forever. This means even a pathological nested-delegation deadlock (a slot-holder waiting on its nested child's slot) resolves on its own after the timeout — at the cost of a brief over-admission, never a stall.
+Queueing is bounded: if a request or subagent can't get a slot, it waits up to a configurable bound — default 10 minutes, set with `/max-concurrency-wait [minutes|ms]` (stored as `little_coder.concurrency_queue_max_wait_ms` in milliseconds; the bound must stay finite and is capped at 1 hour — there is no "wait forever") — and a request that times out of the queue then runs UNCOUNTED against the cap (no slot held) rather than hanging forever. It does not start silently: it announces itself ("runs uncounted against the cap") so the over-admission is visible, not silent. This means even a pathological nested-delegation deadlock (a slot-holder waiting on its nested child's slot) resolves on its own after the timeout — at the cost of an uncounted run, never a stall.
+
+Slot borrowing: when a session launches a subagent and waits on it, it lends its own slot to the subagent, so the waiting pair costs one slot, not two (one slot per waiting pair).
 
 ---
 
@@ -173,7 +175,7 @@ You can also set `little_coder.web_ui: true` in the global `~/.pi/agent/settings
 
 **What you can do in the browser:**
 
-- **Fleet list** — every member with its cwd, running/idle (does it hold a concurrency slot?), mode, and session name; the owner is badged.
+- **Fleet list** — every member with its cwd, running / idle / uncounted (started without a slot after the queue wait timed out or the slot state failed — it shows whether it holds a concurrency slot), mode, and session name; the owner is badged.
 - **Owner** (the process serving the dashboard) — first-class in-browser controls for _its_ session: **model picker**, **thinking level**, **tool toggles**, **context-usage**, plus **Compact / Stop / Rename / Quit**. A live transcript tail and a slash-command palette are shown too. Prompt the owner in its terminal (or spawn a child below).
 - **Attached TUI members** (sessions you're running in a terminal) — a live transcript tail, a **Send** composer, and **Stop / Compact**.
 - **Web-UI children** — sessions the web UI spawns as headless `--mode rpc` processes. These get **full control**: prompt / steer / follow-up, Stop, Stop-bash, Compact, set model / thinking, New session, Clone, Export HTML, Rename — plus a slash-command palette and any extension-UI prompts (select/confirm/input) surface in the browser. Spawn one with the **"+ New session"** button: pick a whitelisted directory, optionally a model / thinking level / initial prompt, **or resume an existing session** from that directory's history (newest first). Kill a child with **close**; it's reaped when it (or the owner) dies.
