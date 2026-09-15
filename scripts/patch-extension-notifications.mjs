@@ -71,6 +71,16 @@ export const PATCHES = [
     newText: `Available tools include lsp, findRead, read, bash, grep, find, ls,`,
   },
   {
+    name: "plannotator planning prompt guidance (literal submit tool name)",
+    path: ["node_modules", "@plannotator", "pi-extension", "plannotator.json"],
+    // 0.27.x renderTemplate only interpolates buildPromptVariables keys
+    // (planFilePath, phase, todo counters) — ${PLAN_SUBMIT_TOOL} rendered as
+    // an empty string and produced an "unknown template variables" warning.
+    // Use the literal tool name instead.
+    oldText: `edit (markdown only), \${PLAN_SUBMIT_TOOL}\\n\\nDo not run destructive commands`,
+    newText: `edit (markdown only), plannotator_submit_plan\\n\\nDo not run destructive commands`,
+  },
+  {
     name: "plannotator planning workflow tool order",
     path: ["node_modules", "@plannotator", "pi-extension", "plannotator.json"],
     oldText: `1. **Explore** — Use the available reading, searching, and command tools to understand the codebase. Actively search for existing functions, utilities, and patterns that can be reused — avoid proposing new code when suitable implementations already exist.\\n2. **Update the plan file** — After each discovery, immediately capture what you learned in the plan. Don't wait until the end. Use the available file tools to create the initial draft and make targeted updates.\\n3. **Ask the user** — When you hit an ambiguity or decision you can't resolve from code alone, ask. Then go back to step 1.`,

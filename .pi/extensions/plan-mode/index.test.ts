@@ -70,6 +70,50 @@ describe("plan mode integration", () => {
     expect(fresh).toContain("Available tools include lsp, findRead");
   });
 
+  it("planning prompt guidance uses the literal submit tool name (no unknown template variable)", () => {
+    const base = PATCHES.find(
+      (p) => p.name === "plannotator planning prompt guidance",
+    );
+    const dropTool = PATCHES.find(
+      (p) =>
+        p.name ===
+        "plannotator planning prompt guidance (drop missing code_search)",
+    );
+    const literal = PATCHES.find(
+      (p) =>
+        p.name ===
+        "plannotator planning prompt guidance (literal submit tool name)",
+    );
+    expect(base).toBeDefined();
+    expect(dropTool).toBeDefined();
+    expect(literal).toBeDefined();
+    // Fresh install chain: upstream -> base -> drop-tool -> literal name.
+    const v3 = applyTextPatch(
+      applyTextPatch(applyTextPatch(base!.oldText, base!), dropTool!),
+      literal!,
+    );
+    expect(v3).not.toContain("code_search");
+    expect(v3).not.toContain("${PLAN_SUBMIT_TOOL}");
+    expect(v3).toContain("edit (markdown only), plannotator_submit_plan");
+    // Idempotent on the final state (newText is the marker).
+    expect(isPatchApplied(v3, literal!)).toBe(true);
+    expect(applyTextPatch(v3, literal!)).toBe(v3);
+  });
+
+  it("planning prompt guidance matches the installed dependency", () => {
+    const literal = PATCHES.find(
+      (p) =>
+        p.name ===
+        "plannotator planning prompt guidance (literal submit tool name)",
+    );
+    expect(literal).toBeDefined();
+    const file = literal!.path.join("/");
+    if (!existsSync(file)) return; // node_modules absent (CI pruned install)
+    const current = readFileSync(file, "utf8");
+    expect(isPatchApplied(current, literal!)).toBe(true);
+    expect(current).not.toContain("${PLAN_SUBMIT_TOOL}");
+  });
+
   it("phase-exit patches stop plannotator re-applying the stale plan-entry model and thinking level", () => {
     const stage1 = PATCHES.find(
       (p) => p.name === "plannotator skip stale model restore on phase exit",
