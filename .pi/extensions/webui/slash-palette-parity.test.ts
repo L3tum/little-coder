@@ -4,20 +4,20 @@
  * node_modules and check the hand-written mirror against it).
  *
  * SOURCE OF TRUTH (installed pi, version pinned in package.json — as of
- * 0.83.0 the dist is plain tsgo output, NOT minified):
+ * 0.85.1 the dist is plain tsgo output, NOT minified):
  *   BUILTIN_SLASH_COMMANDS  →  dist/core/slash-commands.js
  *     module-top declaration: `export const BUILTIN_SLASH_COMMANDS = [...]`
- *   THINKING_LEVELS         →  dist/core/agent-session.js
- *     module-top declaration: `const THINKING_LEVELS = [...]`
- *     (this is the list the TUI exposes via getThinking().levels; the wider
- *     `VALID_THINKING_LEVELS` in dist/cli/args.js is a separate CLI-parsing
- *     list and is NOT what the web UI mirrors)
+ *   THINKING_LEVEL_OPTIONS  →  dist/core/defaults.js
+ *     module-top declaration: `export const THINKING_LEVEL_OPTIONS = [...]`
+ *     (this is the list the TUI exposes via getAvailableThinkingLevels() when
+ *     no model is set; the wider CLI-parsing list in dist/cli/args.js is
+ *     separate and is NOT what the web UI mirrors)
  *
  * MIRRORS (hand-maintained; pi does not export these from its public API):
  *   BUILTIN_SLASH   →  ./slash-palette.ts   (header: mirrors
  *                    BUILTIN_SLASH_COMMANDS, "kept in sync by hand")
  *   THINKING_LEVELS →  ./owner-controls.ts  (header: "mirrors pi's
- *                    agent-session THINKING_LEVELS")
+ *                    THINKING_LEVEL_OPTIONS")
  *
  * EXTRACTION: the two arrays are located by their declaration anchor (which
  * must occur exactly once in the file) and parsed with one regex pass over
@@ -40,9 +40,9 @@ import { THINKING_LEVELS } from "./owner-controls.ts";
 // existing slash-palette.test.ts relies on for its deep import).
 const PI_PKG = "../../../node_modules/@earendil-works/pi-coding-agent";
 const SLASH_FILE = "dist/core/slash-commands.js";
-const SESSION_FILE = "dist/core/agent-session.js";
+const DEFAULTS_FILE = "dist/core/defaults.js";
 const SLASH_ANCHOR = "export const BUILTIN_SLASH_COMMANDS =";
-const THINKING_ANCHOR = "const THINKING_LEVELS =";
+const THINKING_ANCHOR = "export const THINKING_LEVEL_OPTIONS =";
 
 function readPiDist(relPath: string): string {
   return readFileSync(
@@ -117,7 +117,11 @@ describe("slash-palette source parity (vs installed pi dist text)", () => {
       extractArrayBody(readPiDist(SLASH_FILE), SLASH_ANCHOR, SLASH_FILE),
     );
     piThinkingLevels = extractLevelValues(
-      extractArrayBody(readPiDist(SESSION_FILE), THINKING_ANCHOR, SESSION_FILE),
+      extractArrayBody(
+        readPiDist(DEFAULTS_FILE),
+        THINKING_ANCHOR,
+        DEFAULTS_FILE,
+      ),
     );
   });
 
@@ -217,7 +221,8 @@ describe("slash-palette source parity (vs installed pi dist text)", () => {
     const body = extractArrayBody(fakeSlashes, SLASH_ANCHOR, "fake");
     expect(extractCommandNames(body)).toEqual(["compact", "new"]);
 
-    const fakeLevels = 'const THINKING_LEVELS = ["off", "low"];\n';
+    const fakeLevels =
+      'export const THINKING_LEVEL_OPTIONS = ["off", "low"];\n';
     expect(
       extractLevelValues(extractArrayBody(fakeLevels, THINKING_ANCHOR, "fake")),
     ).toEqual(["off", "low"]);

@@ -300,14 +300,14 @@ type BrandingCtx = {
   model?: { name?: string; id?: string; provider?: string };
 };
 
-function applyBranding(ctx: BrandingCtx): void {
+async function applyBranding(ctx: BrandingCtx): Promise<void> {
   const modelName = ctx.model?.name || ctx.model?.id || "No model";
   const providerName = ctx.model?.provider || "Unknown";
   refreshWebUiStatusLine();
   const powerlineHeader = new WelcomeHeader(
     modelName,
     providerName,
-    getRecentSessions(3),
+    await getRecentSessions(3),
     discoverLoadedCounts(),
   );
 
@@ -340,18 +340,22 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     if (!ctx.hasUI) return;
 
-    applyBranding(ctx);
-    setTimeout(() => applyBranding(ctx), 0);
-    setTimeout(() => applyBranding(ctx), 150);
+    await applyBranding(ctx);
+    setTimeout(() => {
+      void applyBranding(ctx);
+    }, 0);
+    setTimeout(() => {
+      void applyBranding(ctx);
+    }, 150);
   });
 
   pi.on("turn_start", async (_event, ctx) => {
     if (!ctx.hasUI) return;
-    applyBranding(ctx);
+    await applyBranding(ctx);
   });
 
   pi.on("turn_end", async (_event, ctx) => {
     if (!ctx.hasUI) return;
-    applyBranding(ctx);
+    await applyBranding(ctx);
   });
 }

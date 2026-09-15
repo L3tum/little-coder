@@ -40,13 +40,15 @@ export interface ModelInfo {
   name?: string;
 }
 
-/** Canonical thinking levels (mirrors pi's agent-session THINKING_LEVELS). */
+/** Canonical thinking levels (mirrors pi's THINKING_LEVEL_OPTIONS in dist/core/defaults.js). */
 export const THINKING_LEVELS = [
   "off",
   "minimal",
   "low",
   "medium",
   "high",
+  "xhigh",
+  "max",
 ] as const;
 
 export interface OwnerControls {

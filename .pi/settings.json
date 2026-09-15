@@ -1,5 +1,6 @@
 {
   "quietStartup": true,
+  "tuiMode": "fullscreen",
   "compaction": {
     "enabled": true,
     "compactPercent": 85

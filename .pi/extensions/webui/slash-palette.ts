@@ -36,6 +36,11 @@ export const BUILTIN_SLASH: ReadonlyArray<{
     argumentHint: "<provider/model>",
   },
   {
+    name: "thinking",
+    description: "Set thinking level",
+    argumentHint: "<level>",
+  },
+  {
     name: "scoped-models",
     description: "Enable/disable models for Ctrl+P cycling",
   },
