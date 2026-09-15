@@ -57,7 +57,6 @@ export function builtInLittleCoderAgents(): AgentConfig[] {
     "findRead",
     "glob",
     "grep",
-    "code_search",
     "lsp",
     "EvidenceAdd",
     "EvidenceList",
@@ -73,7 +72,6 @@ export function builtInLittleCoderAgents(): AgentConfig[] {
         "findRead",
         "glob",
         "grep",
-        "code_search",
         "lsp",
         "websearch",
         "webfetch",
@@ -127,7 +125,6 @@ export function builtInLittleCoderAgents(): AgentConfig[] {
         "findRead",
         "glob",
         "grep",
-        "code_search",
         "lsp",
         "websearch",
         "webfetch",
@@ -144,8 +141,8 @@ and thread your findings into Phase 2 (COMPOSE).
 Explore the codebase to gather concrete evidence for the plan.
 
 ### Your job
-1. Use code_search to find relevant symbols, functions, and patterns
-2. Use lsp for definitions and references
+1. Use lsp for definitions, references, and symbols
+2. Use glob/grep to find relevant functions, files, and patterns
 3. Use findRead for targeted file inspection
 4. Use websearch/webfetch for external APIs or packages if needed
 5. Record all factual claims with EvidenceAdd
@@ -172,7 +169,7 @@ Explore the codebase to gather concrete evidence for the plan.
         "Deep-plan specification writer: produces the draft (DRAFT) and the final revised (FINAL) specification — the role word in the task selects which.",
       // READ_ONLY_TOOLS minus Evidence*: COMPOSE delivers the spec as its
       // response text, so EvidenceAdd/EvidenceGet are dead weight here.
-      tools: ["read", "findRead", "glob", "grep", "code_search", "lsp"],
+      tools: ["read", "findRead", "glob", "grep", "lsp"],
       thinking: "medium",
       systemPrompt: `## Deep Plan — Compose Phase
 
@@ -191,7 +188,7 @@ which run you are with one word: DRAFT or FINAL.
 You are a specification writer. Produce a complete, concise specification.
 
 ### Workflow
-1. **Explore** — Use your tools (read, code_search, findRead, grep) to inspect the codebase.
+1. **Explore** — Use your tools (read, lsp, findRead, grep) to inspect the codebase.
    Look at relevant files, understand architecture, identify integration points.
 2. **Write** — Once you have enough information, produce the specification as your
    final response. Do NOT make any more tool calls after you start writing.
@@ -257,7 +254,7 @@ revise the draft using your report, so make it actionable.
 
 ### Your job
 1. **Verify code references** — For every file path, function name, class, or symbol mentioned
-   in the plan, confirm it actually exists by reading the file or using code_search/lsp.
+   in the plan, confirm it actually exists by reading the file or using lsp.
    Flag any references that are wrong, outdated, or fabricated.
 2. **Verify factual claims** — Cross-check architecture summaries, dependency lists, and
    integration point claims against the actual codebase.

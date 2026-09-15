@@ -8,7 +8,7 @@ Use `/plan` to enter planning mode. This is the canonical command.
 
 In planning mode the agent should research before proposing changes:
 
-- Prefer `code_search` and `lsp` for codebase navigation.
+- Prefer `lsp` (with `glob`/`grep`) for codebase navigation.
 - Use `findRead` or targeted `read` only after narrowing scope.
 - Use `websearch`/`webfetch` for external package, API, or tool-choice research.
 - Use `EvidenceAdd` for facts that the final plan cites.

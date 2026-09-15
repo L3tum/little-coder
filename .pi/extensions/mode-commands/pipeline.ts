@@ -525,7 +525,7 @@ const THEMED_REVIEW_MODES = {
     label: "themed project-wide code review",
     themePrefix: "REVIEW-PROJECT-",
     themeTask: (theme: string) =>
-      `Review the entire project codebase. Use code_search and glob to explore the codebase structure, then examine relevant files. Focus specifically on ${theme} concerns and return a structured report with findings sorted by severity.`,
+      `Review the entire project codebase. Use lsp and glob to explore the codebase structure, then examine relevant files. Focus specifically on ${theme} concerns and return a structured report with findings sorted by severity.`,
     overallPrompt: overallProjectReviewPrompt,
   },
 } as const;

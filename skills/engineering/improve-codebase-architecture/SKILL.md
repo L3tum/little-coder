@@ -19,7 +19,7 @@ keywords:
     locality,
     leverage,
   ]
-requires_tools: [code_search, lsp, read, write]
+requires_tools: [lsp, read, write]
 ---
 
 # Improve Codebase Architecture
@@ -48,7 +48,7 @@ Key principles:
 ## Process
 
 1. Explore domain glossary/docs and ADRs first.
-2. Use code_search/lsp/read to identify friction:
+2. Use lsp/read to identify friction:
    - understanding one concept requires bouncing through many small modules;
    - modules are shallow;
    - pure functions were extracted for testability but bugs hide in orchestration;

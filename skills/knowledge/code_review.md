@@ -24,7 +24,7 @@ keywords:
     testability,
     maintainability,
   ]
-requires_tools: [read, code_search, lsp]
+requires_tools: [read, lsp]
 user-invocable: false
 description: Concise guidance for Code Review.
 ---

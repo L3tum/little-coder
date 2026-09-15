@@ -49,26 +49,50 @@ export const PATCHES = [
   {
     name: "plannotator /plan canonical command shim",
     path: ["node_modules", "@plannotator", "pi-extension", "index.ts"],
-    oldText: `\tpi.registerCommand("plannotator", {\n\t\tdescription: "Toggle plannotator planning mode",\n\t\thandler: async (_args, ctx) => {\n\t\t\tawait togglePlanMode(ctx);\n\t\t},\n\t});`,
-    newText: `\tconst planCommandHandler = async (_args: string, ctx: ExtensionContext): Promise<void> => {\n\t\tawait togglePlanMode(ctx);\n\t};\n\n\tpi.registerCommand("plan", {\n\t\tdescription: "Toggle planning mode",\n\t\thandler: planCommandHandler,\n\t});\n\n\tpi.registerCommand("plannotator", {\n\t\tdescription: "Compatibility alias for /plan",\n\t\thandler: planCommandHandler,\n\t});`,
+    oldText: `\tpi.registerCommand("plannotator-plan-mode", {\n\t\tdescription: "Toggle plannotator planning mode",\n\t\thandler: async (_args, ctx) => {\n\t\t\tawait togglePlanMode(ctx);\n\t\t},\n\t});`,
+    newText: `\tconst planCommandHandler = async (_args: string, ctx: ExtensionContext): Promise<void> => {\n\t\tawait togglePlanMode(ctx);\n\t};\n\n\tpi.registerCommand("plan", {\n\t\tdescription: "Toggle planning mode",\n\t\thandler: planCommandHandler,\n\t});\n\n\tpi.registerCommand("plannotator-plan-mode", {\n\t\tdescription: "Toggle plannotator planning mode",\n\t\thandler: planCommandHandler,\n\t});`,
   },
   {
     name: "plannotator planning prompt guidance",
-    path: ["node_modules", "@plannotator", "pi-extension", "index.ts"],
+    path: ["node_modules", "@plannotator", "pi-extension", "plannotator.json"],
     oldText: `Do not run destructive commands (rm, git push, npm install, etc.) — focus on reading and exploring the codebase. Web fetching is fine.`,
-    newText: `Available tools include code_search, lsp, findRead, read, bash, grep, find, ls, websearch, webfetch, EvidenceAdd, ask_user, write (markdown only), edit (markdown only), \${PLAN_SUBMIT_TOOL}\n\nDo not run destructive commands (rm, git push, npm install, etc.) — focus on reading and exploring the codebase. Use websearch/webfetch for external package, API, library, compatibility, or tool-choice research.`,
+    newText: `Available tools include code_search, lsp, findRead, read, bash, grep, find, ls, websearch, webfetch, EvidenceAdd, ask_user, write (markdown only), edit (markdown only), \${PLAN_SUBMIT_TOOL}\\n\\nDo not run destructive commands (rm, git push, npm install, etc.) — focus on reading and exploring the codebase. Use websearch/webfetch for external package, API, library, compatibility, or tool-choice research.`,
+    // Marker for the migrated text (the "drop missing code_search" patch
+    // below rewrote this line) — keeps postinstall idempotent on installs
+    // that already have the final text.
+    alreadyAppliedText: [
+      "Available tools include lsp, findRead, read, bash, grep, find, ls,",
+    ],
+  },
+  {
+    name: "plannotator planning prompt guidance (drop missing code_search)",
+    path: ["node_modules", "@plannotator", "pi-extension", "plannotator.json"],
+    oldText: `Available tools include code_search, lsp, findRead, read, bash, grep, find, ls,`,
+    newText: `Available tools include lsp, findRead, read, bash, grep, find, ls,`,
   },
   {
     name: "plannotator planning workflow tool order",
-    path: ["node_modules", "@plannotator", "pi-extension", "index.ts"],
-    oldText: `1. **Explore** — Use the available reading, searching, and command tools to understand the codebase. Actively search for existing functions, utilities, and patterns that can be reused — avoid proposing new code when suitable implementations already exist.\n2. **Update the plan file** — After each discovery, immediately capture what you learned in the plan. Don't wait until the end. Use the available file tools to create the initial draft and make targeted updates.\n3. **Ask the user** — When you hit an ambiguity or decision you can't resolve from code alone, ask. Then go back to step 1.`,
-    newText: `1. **Explore** — Prefer code_search for symbols/relationships/semantic search, then lsp for definitions/references/types/diagnostics, then bounded findRead, then targeted read. Avoid broad grep/find/read sweeps unless code-aware tools cannot answer the question. Actively search for existing functions, utilities, and patterns that can be reused — avoid proposing new code when suitable implementations already exist.\n2. **Research and record evidence** — Use EvidenceAdd for any factual claim the final plan will cite. Use websearch/webfetch for external package, API, library, compatibility, or tool-choice research. Do not rely on memory for external facts that affect the plan.\n3. **Update the plan file** — After each discovery, immediately capture what you learned in the plan. Don't wait until the end. Use write for the initial draft, then edit for all subsequent updates.\n4. **Ask the user** — After code/web research, use ask_user for unresolved user decisions when available; otherwise ask plain end-of-turn questions. Then go back to step 1.`,
+    path: ["node_modules", "@plannotator", "pi-extension", "plannotator.json"],
+    oldText: `1. **Explore** — Use the available reading, searching, and command tools to understand the codebase. Actively search for existing functions, utilities, and patterns that can be reused — avoid proposing new code when suitable implementations already exist.\\n2. **Update the plan file** — After each discovery, immediately capture what you learned in the plan. Don't wait until the end. Use the available file tools to create the initial draft and make targeted updates.\\n3. **Ask the user** — When you hit an ambiguity or decision you can't resolve from code alone, ask. Then go back to step 1.`,
+    newText: `1. **Explore** — Prefer code_search for symbols/relationships/semantic search, then lsp for definitions/references/types/diagnostics, then bounded findRead, then targeted read. Avoid broad grep/find/read sweeps unless code-aware tools cannot answer the question. Actively search for existing functions, utilities, and patterns that can be reused — avoid proposing new code when suitable implementations already exist.\\n2. **Research and record evidence** — Use EvidenceAdd for any factual claim the final plan will cite. Use websearch/webfetch for external package, API, library, compatibility, or tool-choice research. Do not rely on memory for external facts that affect the plan.\\n3. **Update the plan file** — After each discovery, immediately capture what you learned in the plan. Don't wait until the end. Use write for the initial draft, then edit for all subsequent updates.\\n4. **Ask the user** — After code/web research, use ask_user for unresolved user decisions when available; otherwise ask plain end-of-turn questions. Then go back to step 1.`,
+    // Marker for the migrated text (the "drop missing code_search" patch
+    // below rewrote step 1) — keeps postinstall idempotent on installs that
+    // already have the final text.
+    alreadyAppliedText: [
+      "Prefer lsp for definitions/references/types/diagnostics, then bounded findRead",
+    ],
+  },
+  {
+    name: "plannotator planning workflow tool order (drop missing code_search)",
+    path: ["node_modules", "@plannotator", "pi-extension", "plannotator.json"],
+    oldText: `Prefer code_search for symbols/relationships/semantic search, then lsp for definitions/references/types/diagnostics, then bounded findRead, then targeted read.`,
+    newText: `Prefer lsp for definitions/references/types/diagnostics, then bounded findRead, then targeted read.`,
   },
   {
     name: "plannotator planning ask_user guidance",
-    path: ["node_modules", "@plannotator", "pi-extension", "index.ts"],
-    oldText: `### Asking Good Questions\n\n- Never ask what you could find out by reading the code.\n- Batch related questions together.\n- Focus on things only the user can answer: requirements, preferences, tradeoffs, edge-case priorities.\n- Scale depth to the task — a vague feature request needs many rounds; a focused bug fix may need one or none.`,
-    newText: `### Asking Good Questions\n\n- Never ask what you could find out by reading the code or researching relevant external sources.\n- Prefer ask_user for unresolved decisions when it is available; fallback to clear plain-text end-of-turn questions if not.\n- Batch related questions together and include enough context for the user to answer.\n- Focus on things only the user can answer: requirements, preferences, tradeoffs, edge-case priorities.\n- Scale depth to the task — a vague feature request needs many rounds; a focused bug fix may need one or none.`,
+    path: ["node_modules", "@plannotator", "pi-extension", "plannotator.json"],
+    oldText: `### Asking Good Questions\\n\\n- Never ask what you could find out by reading the code.\\n- Batch related questions together.\\n- Focus on things only the user can answer: requirements, preferences, tradeoffs, edge-case priorities.\\n- Scale depth to the task — a vague feature request needs many rounds; a focused bug fix may need one or none.`,
+    newText: `### Asking Good Questions\\n\\n- Never ask what you could find out by reading the code or researching relevant external sources.\\n- Prefer ask_user for unresolved decisions when it is available; fallback to clear plain-text end-of-turn questions if not.\\n- Batch related questions together and include enough context for the user to answer.\\n- Focus on things only the user can answer: requirements, preferences, tradeoffs, edge-case priorities.\\n- Scale depth to the task — a vague feature request needs many rounds; a focused bug fix may need one or none.`,
   },
   {
     name: "plannotator browser URL notification",
@@ -739,6 +763,37 @@ import { writeFileSync } from "fs";`,
     oldText: `\tasync function applyPhaseConfig(ctx: ExtensionContext, opts: { restoreSavedState?: boolean } = {}): Promise<void> {\n\t\tconst profile = getPhaseProfile();\n\t\tif (opts.restoreSavedState !== false && savedState) {\n\t\t\tawait restoreSavedState(ctx);\n\t\t}\n\n\t\tif (phase === "planning" || phase === "executing") {`,
     newText: `\tasync function applyPhaseConfig(ctx: ExtensionContext, opts: { restoreSavedState?: boolean } = {}): Promise<void> {\n\t\tconst profile = getPhaseProfile();\n\t\t// little-coder: capture the user's model before phase profile overrides.\n\t\t// When restoreSavedState is true (plan approved), preserve the original model.\n\t\tlet littleCoderPreApplyModel: { provider: string; id: string } | null = null;\n\t\tif (opts.restoreSavedState !== false && savedState?.model) {\n\t\t\tlittleCoderPreApplyModel = { provider: savedState.model.provider, id: savedState.model.id };\n\t\t}\n\t\tif (opts.restoreSavedState !== false && savedState) {\n\t\t\tawait restoreSavedState(ctx);\n\t\t}\n\n\t\tif (phase === "planning" || phase === "executing") {`,
     alreadyAppliedText: ["littleCoderPreApplyModel"],
+  },
+  {
+    // Root-cause fix for the "model switches back to the default after a
+    // plannotator call" report: savedState.model is captured ONCE when
+    // planning starts. Re-applying it (on plan approval, idle exit, or the
+    // session_start/session_tree resync) reverts any model the user switched
+    // to mid-plan back to the plan-entry model — usually the session
+    // default. The user's current model wins. Stage 2 below applies the same
+    // to the thinking level. (The model-preserve extension, written to counter this, is
+    // a production no-op — plannotator never puts its framing in the system
+    // prompt, so its detection never fires — and was removed with this fix.)
+    name: "plannotator skip stale model restore on phase exit",
+    path: ["node_modules", "@plannotator", "pi-extension", "index.ts"],
+    oldText: `\tasync function restoreSavedState(ctx: ExtensionContext): Promise<void> {\n\t\tif (!savedState) return;\n\n\t\tif (savedState.model) {\n\t\t\tawait applyModelRef(savedState.model, ctx, "restore");\n\t\t}\n\t\tpi.setThinkingLevel(savedState.thinkingLevel);\n\t}`,
+    newText: `\tasync function restoreSavedState(ctx: ExtensionContext): Promise<void> {\n\t\tif (!savedState) return;\n\n\t\t// little-coder: intentionally do NOT re-apply savedState.model here.\n\t\t// It was captured once when planning started, so re-applying it on\n\t\t// plan approval, idle exit, or session-resume/branch resync reverts\n\t\t// any model the user switched to mid-plan back to the plan-entry\n\t\t// model (often the session default). The user's current model wins.\n\t\tpi.setThinkingLevel(savedState.thinkingLevel);\n\t}`,
+    // Marker for the migrated text (stage 2 below rewrites the comment) -
+    // keeps postinstall idempotent on installs that already have the final
+    // text.
+    alreadyAppliedText: [
+      "little-coder: intentionally do NOT re-apply savedState.model or",
+    ],
+  },
+  {
+    // Stage 2 of the stale-restore fix (user request): stop restoring the
+    // plan-entry thinking level too - a mid-plan thinking-level change must
+    // not be reverted on approval, idle exit, or session resync. Idempotent
+    // because newText is the final restoreSavedState body.
+    name: "plannotator skip stale thinking-level restore on phase exit",
+    path: ["node_modules", "@plannotator", "pi-extension", "index.ts"],
+    oldText: `\tasync function restoreSavedState(ctx: ExtensionContext): Promise<void> {\n\t\tif (!savedState) return;\n\n\t\t// little-coder: intentionally do NOT re-apply savedState.model here.\n\t\t// It was captured once when planning started, so re-applying it on\n\t\t// plan approval, idle exit, or session-resume/branch resync reverts\n\t\t// any model the user switched to mid-plan back to the plan-entry\n\t\t// model (often the session default). The user's current model wins.\n\t\tpi.setThinkingLevel(savedState.thinkingLevel);\n\t}`,
+    newText: `\tasync function restoreSavedState(ctx: ExtensionContext): Promise<void> {\n\t\tif (!savedState) return;\n\n\t\t// little-coder: intentionally do NOT re-apply savedState.model or\n\t\t// savedState.thinkingLevel here. Both were captured once when\n\t\t// planning started, so re-applying them on plan approval, idle\n\t\t// exit, or session-resume/branch resync reverts any model or\n\t\t// thinking level the user switched to mid-plan back to the\n\t\t// plan-entry values (often the session defaults). The user's\n\t\t// current model and thinking level win.\n\t}`,
   },
   {
     name: "plannotator remove the bottom task-list widget",

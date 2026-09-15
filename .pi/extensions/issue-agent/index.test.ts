@@ -371,7 +371,7 @@ describe("issue-agent lifecycle helpers", () => {
       undefined,
       "",
     );
-    expect(prompt).toContain("code_search");
+    expect(prompt).not.toContain("code_search");
     expect(prompt).toContain("EvidenceAdd");
     expect(prompt).toContain("issueAgentAsk");
   });

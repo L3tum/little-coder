@@ -18,7 +18,7 @@ describe("plan mode integration", () => {
   });
 
   it("shared planning prompt prefers code-aware research and evidence", () => {
-    expect(SHARED_PLANNING_GUIDANCE).toContain("code_search");
+    expect(SHARED_PLANNING_GUIDANCE).not.toContain("code_search");
     expect(SHARED_PLANNING_GUIDANCE).toContain("lsp");
     expect(SHARED_PLANNING_GUIDANCE).toContain("findRead");
     expect(SHARED_PLANNING_GUIDANCE).toContain("EvidenceAdd");
@@ -36,15 +36,94 @@ describe("plan mode integration", () => {
     expect(prompt).toContain("Do not call ask_user");
   });
 
-  it("postinstall patch makes /plan canonical and /plannotator a compat alias", () => {
+  it("postinstall patch makes /plan canonical and /plannotator-plan-mode a compat alias", () => {
     const patch = PATCHES.find(
       (p) => p.name === "plannotator /plan canonical command shim",
     );
     expect(patch).toBeDefined();
     const patched = applyTextPatch(patch!.oldText, patch!);
     expect(patched).toContain('registerCommand("plan"');
-    expect(patched).toContain('registerCommand("plannotator"');
-    expect(patched).toContain("Compatibility alias for /plan");
+    expect(patched).toContain('registerCommand("plannotator-plan-mode"');
+    // Both commands route through the shared handler (no duplicated logic).
+    const handlerRefs = patched.match(/handler: planCommandHandler/g) ?? [];
+    expect(handlerRefs).toHaveLength(2);
+  });
+
+  it("planning prompt patches drop the missing code_search tool", () => {
+    const base = PATCHES.find(
+      (p) => p.name === "plannotator planning prompt guidance",
+    );
+    const dropTool = PATCHES.find(
+      (p) =>
+        p.name ===
+        "plannotator planning prompt guidance (drop missing code_search)",
+    );
+    expect(base).toBeDefined();
+    expect(dropTool).toBeDefined();
+    // Fresh install chain: upstream text -> base patch -> drop-tool patch,
+    // leaving no code_search in the result.
+    const fresh = applyTextPatch(
+      applyTextPatch(base!.oldText, base!),
+      dropTool!,
+    );
+    expect(fresh).not.toContain("code_search");
+    expect(fresh).toContain("Available tools include lsp, findRead");
+  });
+
+  it("phase-exit patches stop plannotator re-applying the stale plan-entry model and thinking level", () => {
+    const stage1 = PATCHES.find(
+      (p) => p.name === "plannotator skip stale model restore on phase exit",
+    );
+    const stage2 = PATCHES.find(
+      (p) =>
+        p.name ===
+        "plannotator skip stale thinking-level restore on phase exit",
+    );
+    expect(stage1).toBeDefined();
+    expect(stage2).toBeDefined();
+    // Fresh-install chain: upstream -> stage 1 -> stage 2.
+    const v1 = applyTextPatch(stage1!.oldText, stage1!);
+    // Stage 1: model re-apply gone, thinking level still restores.
+    expect(v1).not.toContain("applyModelRef(savedState.model");
+    expect(v1).toContain("pi.setThinkingLevel(savedState.thinkingLevel)");
+    // Stage 2: thinking-level re-apply gone too; nothing of savedState is
+    // re-applied on phase exit (the user's current model and thinking
+    // level win).
+    const v2 = applyTextPatch(v1, stage2!);
+    expect(v2).not.toContain("applyModelRef(savedState.model");
+    expect(v2).not.toContain("pi.setThinkingLevel(savedState.thinkingLevel)");
+    expect(v2).toContain(
+      "little-coder: intentionally do NOT re-apply savedState.model or",
+    );
+    // Both stages idempotent on their respective states.
+    expect(isPatchApplied(v1, stage1!)).toBe(true);
+    expect(isPatchApplied(v2, stage1!)).toBe(true);
+    expect(isPatchApplied(v2, stage2!)).toBe(true);
+    expect(applyTextPatch(v2, stage2!)).toBe(v2);
+  });
+
+  it("stale restore patches match the installed dependency", () => {
+    const stage1 = PATCHES.find(
+      (p) => p.name === "plannotator skip stale model restore on phase exit",
+    );
+    const stage2 = PATCHES.find(
+      (p) =>
+        p.name ===
+        "plannotator skip stale thinking-level restore on phase exit",
+    );
+    expect(stage1).toBeDefined();
+    expect(stage2).toBeDefined();
+    const file = stage2!.path.join("/");
+    if (!existsSync(file)) return; // node_modules absent (CI pruned install)
+    const current = readFileSync(file, "utf8");
+    // Installed file must be at the final state (both stages applied):
+    // restoreSavedState re-applies neither the model nor the thinking level.
+    expect(isPatchApplied(current, stage1!)).toBe(true);
+    expect(isPatchApplied(current, stage2!)).toBe(true);
+    expect(current).not.toContain("applyModelRef(savedState.model");
+    expect(current).not.toContain(
+      "pi.setThinkingLevel(savedState.thinkingLevel)",
+    );
   });
 
   it("pi-vcc proactive trigger patch guards against double compaction", () => {

@@ -58,7 +58,7 @@ describe("built-in agents", () => {
     const plan = agents.find((a) => a.name === "PLAN");
     expect(plan).toBeDefined();
     expect(plan!.thinking).toBe("high");
-    expect(plan!.tools).toContain("code_search");
+    expect(plan!.tools).not.toContain("code_search");
     expect(plan!.tools).toContain("websearch");
   });
 });
@@ -69,7 +69,7 @@ describe("deep plan phase agents", () => {
     const research = agents.find((a) => a.name === "RESEARCH");
     expect(research).toBeDefined();
     expect(research!.thinking).toBe("medium");
-    expect(research!.tools).toContain("code_search");
+    expect(research!.tools).not.toContain("code_search");
     expect(research!.tools).toContain("EvidenceAdd");
     expect(research!.tools).toContain("websearch");
     expect(research!.systemPrompt).toContain("Deep Plan — Research Phase");
@@ -100,7 +100,7 @@ describe("deep plan phase agents", () => {
     expect(reviewPlan).toBeDefined();
     expect(reviewPlan!.thinking).toBe("high");
     expect(reviewPlan!.tools).toContain("read");
-    expect(reviewPlan!.tools).toContain("code_search");
+    expect(reviewPlan!.tools).not.toContain("code_search");
     expect(reviewPlan!.tools).toContain("EvidenceAdd");
     expect(reviewPlan!.tools).toContain("EvidenceList");
     expect(reviewPlan!.systemPrompt).toContain("Deep Plan — Review Phase");
@@ -117,7 +117,7 @@ describe("deep plan phase agents", () => {
     expect(ponytail).toBeDefined();
     expect(ponytail!.thinking).toBe("medium");
     expect(ponytail!.tools).toContain("read");
-    expect(ponytail!.tools).toContain("code_search");
+    expect(ponytail!.tools).not.toContain("code_search");
     expect(ponytail!.tools).toContain("EvidenceAdd");
     expect(ponytail!.tools).toContain("EvidenceList");
     // Read-only plan reviewer — no bash, no write/edit
@@ -146,7 +146,6 @@ describe("deep plan phase agents", () => {
         "findRead",
         "glob",
         "grep",
-        "code_search",
         "lsp",
         "EvidenceAdd",
         "EvidenceList",
