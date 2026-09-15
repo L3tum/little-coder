@@ -740,6 +740,15 @@ import { writeFileSync } from "fs";`,
     newText: `\tasync function applyPhaseConfig(ctx: ExtensionContext, opts: { restoreSavedState?: boolean } = {}): Promise<void> {\n\t\tconst profile = getPhaseProfile();\n\t\t// little-coder: capture the user's model before phase profile overrides.\n\t\t// When restoreSavedState is true (plan approved), preserve the original model.\n\t\tlet littleCoderPreApplyModel: { provider: string; id: string } | null = null;\n\t\tif (opts.restoreSavedState !== false && savedState?.model) {\n\t\t\tlittleCoderPreApplyModel = { provider: savedState.model.provider, id: savedState.model.id };\n\t\t}\n\t\tif (opts.restoreSavedState !== false && savedState) {\n\t\t\tawait restoreSavedState(ctx);\n\t\t}\n\n\t\tif (phase === "planning" || phase === "executing") {`,
     alreadyAppliedText: ["littleCoderPreApplyModel"],
   },
+  {
+    name: "plannotator remove the bottom task-list widget",
+    path: ["node_modules", "@plannotator", "pi-extension", "index.ts"],
+    oldText: `\tfunction updateWidget(ctx: ExtensionContext): void {\n\t\tif (phase === "executing" && checklistItems.length > 0) {\n\t\t\tconst lines = checklistItems.map((item) => {\n\t\t\t\tif (item.completed) {\n\t\t\t\t\treturn (\n\t\t\t\t\t\tctx.ui.theme.fg("success", "☑ ") +\n\t\t\t\t\t\tctx.ui.theme.fg("muted", ctx.ui.theme.strikethrough(item.text))\n\t\t\t\t\t);\n\t\t\t\t}\n\t\t\t\treturn \`\${ctx.ui.theme.fg("muted", "☐ ")}\${item.text}\`;\n\t\t\t});\n\t\t\tctx.ui.setWidget("plannotator-progress", lines);\n\t\t} else {\n\t\t\tctx.ui.setWidget("plannotator-progress", undefined);\n\t\t}\n\t}`,
+    newText: `\tfunction updateWidget(ctx: ExtensionContext): void {\n\t\t// little-coder: the bottom-of-screen task list is intentionally\n\t\t// removed (user preference — it lingered for the whole execution\n\t\t// phase and past incomplete steps). Only ever clear the widget, so\n\t\t// a list left behind by an older plannotator version is wiped on\n\t\t// the next refresh.\n\t\tctx.ui.setWidget("plannotator-progress", undefined);\n\t}`,
+    alreadyAppliedText: [
+      "little-coder: the bottom-of-screen task list is intentionally",
+    ],
+  },
 ];
 
 export function isPatchApplied(current, patch) {
