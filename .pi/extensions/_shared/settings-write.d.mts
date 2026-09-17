@@ -47,6 +47,15 @@ export function acquireSettingsLock(
  */
 export function atomicWriteJson(path: string, value: unknown): void;
 
+/**
+ * Atomically write `text` verbatim to `path` (0o600 temp + rename,
+ * O_EXCL | O_NOFOLLOW temp, parent dirs created). Sibling of atomicWriteJson
+ * for plain-text artifacts (the pipeline phase-output sidecars): a reader
+ * must never observe a torn half-write. Synchronous; throws on failure
+ * (best-effort callers wrap in try/catch). Re-exported from atomic-write.mjs.
+ */
+export function atomicWriteText(path: string, text: string): void;
+
 export interface SettingsFileUpdateResult {
   ok: boolean;
   /** The settings path that was (or would have been) written. */

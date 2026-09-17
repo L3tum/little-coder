@@ -46,13 +46,14 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { dirname } from "node:path";
 import {
   CUSTOM_TYPE_DELEGATION,
   CUSTOM_TYPE_RUN_STATE,
-  delegationsRoot,
   interruptedRunsInBranch,
   markRunIdsNotified,
   orphanedRunningRuns,
+  pipelineRecoveryMessage,
   readNotifiedRunIds,
   readRunState,
   sessionDelegationDir,
@@ -190,10 +191,21 @@ export default function delegationLogExtension(pi: ExtensionAPI): void {
             markerStartedMs >= MODULE_LOADED_AT;
           if (!mayBeLiveInProcess) {
             excludedRunIds.add(run.runId);
+            // The full recovery message: what happened + where the done
+            // work is + /pipeline-resume <runId> (reuses the done phases) +
+            // the exact restart-from-scratch command.
             notify(
-              `Previous ${stripAnsi(run.command)} run was interrupted after phase ` +
-                `${stripAnsi(run.lastPhase)}; outputs preserved at ` +
-                `${stripAnsi(delegationsRoot())} — re-run to retry.`,
+              stripAnsi(
+                pipelineRecoveryMessage({
+                  command: run.command,
+                  label: run.label,
+                  runId: run.runId,
+                  lastPhase: run.lastPhase,
+                  runDir: dir ? `${dir}/${run.runId}` : undefined,
+                  kind: "interrupted",
+                  commandArgs: run.commandArgs,
+                }),
+              ),
             );
             newlyNotified.push(run.runId);
           }
@@ -219,13 +231,18 @@ export default function delegationLogExtension(pi: ExtensionAPI): void {
             excludedRunIds,
           )) {
             notify(
-              `Orphaned ${stripAnsi(orphan.state.command)} run (${stripAnsi(
-                orphan.runId,
-              )}) was ` +
-                `interrupted after phase ${stripAnsi(
-                  orphan.state.phase ?? "start",
-                )}; outputs ` +
-                `preserved at ${stripAnsi(delegationsRoot())} — re-run to retry.`,
+              stripAnsi(
+                pipelineRecoveryMessage({
+                  command: orphan.state.command,
+                  label: orphan.state.prompt,
+                  runId: orphan.runId,
+                  lastPhase: orphan.state.phase ?? "start",
+                  runDir: dirname(orphan.statePath),
+                  kind: "interrupted",
+                  commandArgs: orphan.state.commandArgs,
+                  sessionHint: orphan.sessionId,
+                }),
+              ),
             );
             newlyNotified.push(orphan.runId);
           }

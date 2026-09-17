@@ -120,3 +120,47 @@ export function atomicWriteJson(path, value) {
     throw err;
   }
 }
+
+/**
+ * Atomically write `text` verbatim to `path` (0o600 temp + rename, O_EXCL |
+ * O_NOFOLLOW temp, parent dirs created). The sibling of atomicWriteJson for
+ * plain-text artifacts (today: the pipeline phase-output sidecars in the
+ * delegation tree) — a reader (a pipeline resume) must never observe a torn
+ * half-write, so the same full-write + rename protocol applies. Synchronous;
+ * throws on failure like atomicWriteJson (callers that need best-effort
+ * behavior wrap it in try/catch).
+ */
+export function atomicWriteText(path, text) {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}`;
+  let fd;
+  try {
+    fd = openTmpExclusive(tmp);
+    try {
+      const buf = Buffer.from(text, "utf8");
+      let offset = 0;
+      while (offset < buf.length) {
+        offset += writeSync(fd, buf, offset, buf.length - offset);
+      }
+    } finally {
+      closeSync(fd);
+      fd = undefined;
+    }
+    renameSync(tmp, path);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* already closed */
+      }
+    }
+    try {
+      const st = lstatSync(tmp);
+      if (!st.isSymbolicLink()) unlinkSync(tmp);
+    } catch {
+      /* renamed, never created, or a symlink we must not touch */
+    }
+    throw err;
+  }
+}

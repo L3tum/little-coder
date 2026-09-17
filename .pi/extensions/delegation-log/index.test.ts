@@ -349,9 +349,10 @@ describe("session_start interruption detection", () => {
     });
     expect(notify).toHaveBeenCalledTimes(1);
     const [message, level] = notify.mock.calls[0];
-    expect(message).toContain("deep-plan");
+    expect(message).toContain("Deep plan");
     expect(message).toContain("RESEARCH");
-    expect(message).toContain("re-run to retry");
+    expect(message).toContain("cannot be resumed");
+    expect(message).toContain("Restart from scratch: /deep-plan <prompt>");
     expect(level).toBe("warning");
   });
 
@@ -407,7 +408,7 @@ describe("session_start interruption detection", () => {
     const notify = vi.fn();
     fireSessionStart(pi, sessionCtx(notify), { reason: "resume" });
     expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][0]).toContain("deep-plan");
+    expect(notify.mock.calls[0][0]).toContain("Deep plan");
   });
 
   // -----------------------------------------------------------------------
@@ -433,7 +434,8 @@ describe("session_start interruption detection", () => {
       { reason: "resume" },
     );
     expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][0]).toContain("deep-plan");
+    expect(notify.mock.calls[0][0]).toContain("Deep plan");
+    expect(notify.mock.calls[0][0]).toContain("/pipeline-resume r1");
     // The runId lands in notified.json (marking is deferred a tick).
     await nextTick();
     const notifiedPath = join(
@@ -492,7 +494,7 @@ describe("session_start interruption detection", () => {
         { reason: "resume" },
       );
       expect(notify, `status=${status}`).toHaveBeenCalledTimes(1);
-      expect(notify.mock.calls[0][0]).toContain("deep-plan");
+      expect(notify.mock.calls[0][0]).toContain("Deep plan");
     }
   });
 
@@ -577,8 +579,9 @@ describe("session_start interruption detection", () => {
     await nextTick();
     expect(notify).toHaveBeenCalledTimes(1);
     const [message, level] = notify.mock.calls[0];
-    expect(message).toContain("Orphaned review run");
+    expect(message).toContain("Orphaned Themed code review");
     expect(message).toContain("r-stale");
+    expect(message).toContain("/pipeline-resume r-stale");
     expect(level).toBe("warning");
   });
 
@@ -618,7 +621,7 @@ describe("session_start interruption detection", () => {
     expect(notify).toHaveBeenCalledTimes(2);
     expect(notify.mock.calls.map((c: string[]) => c[0])).toEqual(
       expect.arrayContaining([
-        expect.stringContaining("deep-plan"),
+        expect.stringContaining("Deep plan"),
         expect.stringContaining("r2"),
       ]),
     );

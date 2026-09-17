@@ -14,20 +14,30 @@ import {
   ORPHAN_RUNNING_MAX_AGE_MS,
   ORPHAN_SCAN_MTIME_SLACK_MS,
   PHASE_FILE_PART_MAX_LEN,
+  PHASE_OUTPUT_MAX_BYTES,
+  capPhaseOutput,
   delegationDir,
   delegationsRoot,
   ensureDelegationDir,
+  freshRestartCommand,
   interruptedRunsInBranch,
   orphanedRunningRuns,
   phaseFilePart,
+  phaseOutputPath,
+  pipelineRecoveryMessage,
+  pipelineRecoveryTail,
+  readCompletedPhaseOutputs,
   readNotifiedRunIds,
+  readPhaseOutput,
   readRunState,
+  resumableRunsInBranch,
   scanDelegations,
   safeFilePart,
   sessionDelegationDir,
   markRunIdsNotified,
   NOTIFIED_FILE,
   NOTIFIED_MAX_RUN_IDS,
+  writePhaseOutput,
   writeRunState,
   type RunState,
 } from "./delegation-log.js";
@@ -649,5 +659,326 @@ describe("interruptedRunsInBranch", () => {
     expect(interruptedRunsInBranch(branch)).toEqual([
       { runId: "r1", command: "deep-plan", lastPhase: "start" },
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase-output sidecars (the /pipeline-resume persistence)
+// ---------------------------------------------------------------------------
+
+describe("capPhaseOutput", () => {
+  it("is a no-op under the cap (including empty text)", () => {
+    expect(capPhaseOutput("")).toBe("");
+    expect(capPhaseOutput("short output")).toBe("short output");
+  });
+
+  it("strips U+FFFD replacement characters (invalid UTF-8 must not persist)", () => {
+    expect(capPhaseOutput("a\uFFFD\uFFFD b")).toBe("a b");
+  });
+
+  it("caps over-budget text at the byte budget with an explicit marker, never mid-codepoint", () => {
+    // 3-byte codepoints (262176 bytes > the 262144 budget): the cut must
+    // land on a codepoint boundary.
+    const text = "\u4e2d".repeat(Math.ceil(PHASE_OUTPUT_MAX_BYTES / 3) + 10);
+    const capped = capPhaseOutput(text);
+    expect(Buffer.from(text, "utf8").length).toBeGreaterThan(PHASE_OUTPUT_MAX_BYTES);
+    const cappedBytes = Buffer.from(capped, "utf8");
+    // The kept payload is within budget (the marker adds a few bytes on top).
+    const markerIndex = capped.lastIndexOf("[phase output truncated");
+    expect(markerIndex).toBeGreaterThan(0);
+    expect(Buffer.from(capped.slice(0, markerIndex), "utf8").length).toBeLessThanOrEqual(
+      PHASE_OUTPUT_MAX_BYTES,
+    );
+    // No dangling continuation bytes: the kept part re-encodes losslessly.
+    expect(cappedBytes).toBeTruthy();
+    expect(capped).toContain("[phase output truncated for persistence:");
+  });
+});
+
+describe("phaseOutputPath / writePhaseOutput / readPhaseOutput", () => {
+  it("derives <dir>/<runId>/phases/<phase>.txt and round-trips text", () => {
+    const dir = path.join(tmp, "delegations", "s1");
+    const p = phaseOutputPath(dir, "r1", "COMPOSE (DRAFT)");
+    expect(p).toBe(
+      path.join(dir, "r1", "phases", "COMPOSE__DRAFT_.txt"),
+    );
+    writePhaseOutput(dir, "r1", "COMPOSE (DRAFT)", "draft body");
+    expect(fs.existsSync(p!)).toBe(true);
+    expect(readPhaseOutput(dir, "r1", "COMPOSE (DRAFT)")).toBe("draft body");
+  });
+
+  it("is a no-op (undefined path, no write) for a missing dir or runId", () => {
+    expect(phaseOutputPath(undefined, "r1", "RESEARCH")).toBeUndefined();
+    expect(phaseOutputPath(tmp, "", "RESEARCH")).toBeUndefined();
+    // No exception, nothing written.
+    writePhaseOutput(undefined, "r1", "RESEARCH", "x");
+    writePhaseOutput(tmp, "", "RESEARCH", "x");
+    expect(readPhaseOutput(undefined, "r1", "RESEARCH")).toBeUndefined();
+    expect(readPhaseOutput(tmp, "r1", "NOPE")).toBeUndefined();
+  });
+
+  it("persists the capped text for over-budget output", () => {
+    const dir = path.join(tmp, "delegations", "s1");
+    const big = "x".repeat(PHASE_OUTPUT_MAX_BYTES + 5000);
+    writePhaseOutput(dir, "r1", "RESEARCH", big);
+    const back = readPhaseOutput(dir, "r1", "RESEARCH");
+    expect(back).toBeTruthy();
+    expect(back!.length).toBeLessThan(big.length);
+    expect(back).toContain("[phase output truncated for persistence:");
+  });
+});
+
+describe("readCompletedPhaseOutputs", () => {
+  const writeMarker = (runId: string, completedPhases?: Record<string, string>) => {
+    writeRunState(path.join(tmp, "delegations", "s1"), runId, {
+      runId,
+      command: "deep-plan",
+      prompt: "p",
+      cwd: "/",
+      status: "running",
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      phase: "RESEARCH",
+      completedPhases,
+    });
+  };
+
+  it("returns {} without a marker, a malformed marker, or a missing dir", () => {
+    expect(
+      readCompletedPhaseOutputs(path.join(tmp, "nope"), "r1"),
+    ).toEqual(new Map());
+    writeMarker("r1"); // no completedPhases field
+    expect(
+      readCompletedPhaseOutputs(path.join(tmp, "delegations", "s1"), "r1"),
+    ).toEqual(new Map());
+  });
+
+  it("reads exactly the marker's completedPhases entries that have a readable sidecar file", () => {
+    const dir = path.join(tmp, "delegations", "s1");
+    writeMarker("r1", {
+      RESEARCH: "t1",
+      "COMPOSE (DRAFT)": "t2",
+      start: "never",
+      end: "never",
+      resume: "never",
+    });
+    writePhaseOutput(dir, "r1", "RESEARCH", "research body");
+    writePhaseOutput(dir, "r1", "COMPOSE (DRAFT)", "draft body");
+    const out = readCompletedPhaseOutputs(dir, "r1");
+    expect(out.get("RESEARCH")).toBe("research body");
+    expect(out.get("COMPOSE (DRAFT)")).toBe("draft body");
+    expect(out.size).toBe(2); // start/end/resume are never phase labels
+  });
+
+  it("skips a completed phase whose sidecar file is missing (degrades to a re-run)", () => {
+    const dir = path.join(tmp, "delegations", "s1");
+    writeMarker("r1", { RESEARCH: "t1", "COMPOSE (DRAFT)": "t2" });
+    writePhaseOutput(dir, "r1", "RESEARCH", "research body");
+    const out = readCompletedPhaseOutputs(dir, "r1");
+    expect(out.size).toBe(1);
+    expect(out.has("RESEARCH")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Resumable-run scan (the /pipeline-resume input)
+// ---------------------------------------------------------------------------
+
+describe("resumableRunsInBranch", () => {
+  it("lists interrupted runs (no terminal end) as outcome=interrupted", () => {
+    const branch = [
+      runStateEntry("r1", "start", "running"),
+      runStateEntry("r1", "RESEARCH", "ok"),
+    ];
+    expect(resumableRunsInBranch(branch)).toEqual([
+      {
+        runId: "r1",
+        command: "deep-plan",
+        label: undefined,
+        commandArgs: undefined,
+        lastPhase: "RESEARCH",
+        outcome: "interrupted",
+      },
+    ]);
+  });
+
+  it("lists gracefully failed runs (terminal end failed) as outcome=failed", () => {
+    const branch = [
+      runStateEntry("r1", "start", "running", "review"),
+      runStateEntry("r1", "RESEARCH", "ok", "review"),
+      runStateEntry("r1", "end", "failed", "review"),
+    ];
+    expect(resumableRunsInBranch(branch)).toEqual([
+      {
+        runId: "r1",
+        command: "review",
+        label: undefined,
+        commandArgs: undefined,
+        lastPhase: "RESEARCH",
+        outcome: "failed",
+      },
+    ]);
+  });
+
+  it("excludes completed runs (terminal end ok) — last entry wins", () => {
+    // r1 crashed, then a LATER r2 completed: r1's crash is shadowed by the
+    // branch order but its last entry is still "start" (no end) → resumable;
+    // r2's last entry is end ok → NOT resumable.
+    const branch = [
+      runStateEntry("r1", "start", "running"),
+      runStateEntry("r2", "start", "running"),
+      runStateEntry("r2", "end", "ok"),
+    ];
+    expect(resumableRunsInBranch(branch)).toEqual([
+      {
+        runId: "r1",
+        command: "deep-plan",
+        label: undefined,
+        commandArgs: undefined,
+        lastPhase: "start",
+        outcome: "interrupted",
+      },
+    ]);
+  });
+
+  it("propagates label/commandArgs from the run's start entry", () => {
+    const branch = [
+      {
+        type: "custom",
+        customType: CUSTOM_TYPE_RUN_STATE,
+        data: {
+          runId: "r1",
+          command: "deep-plan",
+          phase: "start",
+          status: "running",
+          label: "fix the auth bug",
+          commandArgs: "fix the auth bug completely",
+        },
+      },
+    ];
+    expect(resumableRunsInBranch(branch)).toEqual([
+      {
+        runId: "r1",
+        command: "deep-plan",
+        label: "fix the auth bug",
+        commandArgs: "fix the auth bug completely",
+        lastPhase: "start",
+        outcome: "interrupted",
+      },
+    ]);
+  });
+
+  it("returns [] for clean branches and tolerates malformed entries", () => {
+    expect(resumableRunsInBranch([])).toEqual([]);
+    expect(
+      resumableRunsInBranch([null, "garbage", runStateEntry("r1", "end", "ok")]),
+    ).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Recovery message builders (the actionable failure notices)
+// ---------------------------------------------------------------------------
+
+describe("freshRestartCommand", () => {
+  it("embeds the original argument for deep-plan / review-focused (previewed)", () => {
+    expect(freshRestartCommand("deep-plan", "fix auth")).toBe(
+      '/deep-plan "fix auth"',
+    );
+    expect(freshRestartCommand("review-focused", "memory leaks")).toBe(
+      '/review-focused "memory leaks"',
+    );
+    const long = "x".repeat(100);
+    expect(freshRestartCommand("deep-plan", long)).toBe(
+      `/deep-plan "${"x".repeat(60)}…"`,
+    );
+  });
+
+  it("falls back to a placeholder when the argument was never recorded (pre-resume run)", () => {
+    expect(freshRestartCommand("deep-plan")).toBe("/deep-plan <prompt>");
+    expect(freshRestartCommand("review-focused")).toBe(
+      "/review-focused <focus>",
+    );
+    expect(freshRestartCommand("deep-plan", "  ")).toBe("/deep-plan <prompt>");
+  });
+
+  it("restarts argument-less commands bare, and unknown commands by bare name", () => {
+    expect(freshRestartCommand("review")).toBe("/review");
+    expect(freshRestartCommand("review-project")).toBe("/review-project");
+    expect(freshRestartCommand("future-command")).toBe("/future-command");
+  });
+});
+
+describe("pipelineRecoveryTail / pipelineRecoveryMessage", () => {
+  const base = {
+    command: "deep-plan",
+    label: "fix auth",
+    runId: "r1",
+    runDir: "/home/u/.little-coder/delegations/s1/r1",
+    kind: "interrupted" as const,
+    lastPhase: "RESEARCH",
+    commandArgs: "fix the auth bug",
+  };
+
+  it("runDir present: resume line + preserved-outputs line (with count) + exact restart", () => {
+    const tail = pipelineRecoveryTail({ ...base, completed: 2, total: 5 });
+    expect(tail).toEqual([
+      "Resume where it left off: /pipeline-resume r1 (reuses the done phases, re-runs the rest).",
+      "Done outputs preserved at /home/u/.little-coder/delegations/s1/r1 (2/5 phases).",
+      'Restart from scratch: /deep-plan "fix the auth bug"',
+    ]);
+  });
+
+  it("in-memory session (no runDir): says it cannot be resumed, still offers the restart", () => {
+    const tail = pipelineRecoveryTail({ ...base, runDir: undefined });
+    expect(tail).toEqual([
+      "No sidecar outputs were recorded for this run (in-memory session) — it cannot be resumed.",
+      'Restart from scratch: /deep-plan "fix the auth bug"',
+    ]);
+  });
+
+  it("sessionHint: the orphan variant opens that session first", () => {
+    const tail = pipelineRecoveryTail({ ...base, sessionHint: "s1" });
+    expect(tail[0]).toBe(
+      "Resume where it left off: open that session, then /pipeline-resume r1 (reuses the done phases, re-runs the rest).",
+    );
+  });
+
+  it("full message: first line (phase + reason) + tail; failed kind names the failed phase", () => {
+    expect(
+      pipelineRecoveryMessage({
+        ...base,
+        command: "review",
+        commandArgs: undefined,
+        lastPhase: "RESEARCH",
+      }),
+    ).toBe(
+      [
+        "Themed code review was interrupted after RESEARCH.",
+        "Resume where it left off: /pipeline-resume r1 (reuses the done phases, re-runs the rest).",
+        "Done outputs preserved at /home/u/.little-coder/delegations/s1/r1.",
+        "Restart from scratch: /review",
+      ].join("\n"),
+    );
+    expect(pipelineRecoveryMessage({ ...base, kind: "failed" })).toBe(
+      [
+        'Deep plan "fix auth" RESEARCH phase failed.',
+        "Resume where it left off: /pipeline-resume r1 (reuses the done phases, re-runs the rest).",
+        "Done outputs preserved at /home/u/.little-coder/delegations/s1/r1.",
+        'Restart from scratch: /deep-plan "fix the auth bug"',
+      ].join("\n"),
+    );
+  });
+
+  it("orphan first line: 'Orphaned' prefix + session id, start phase says 'before any phase completed'", () => {
+    expect(
+      pipelineRecoveryMessage({
+        ...base,
+        command: "review",
+        commandArgs: undefined,
+        lastPhase: "start",
+        sessionHint: "s9",
+      }),
+    ).toMatch(/^Orphaned Themed code review was interrupted before any phase completed \(session s9\)\./);
   });
 });

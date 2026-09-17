@@ -24,7 +24,11 @@ import {
   ensureDelegationDir,
   makeRunId,
   phaseFilePart,
+  pipelineRecoveryTail,
+  readRunState,
+  writePhaseOutput,
   writeRunState,
+  type PipelineRecoveryFacts,
   type RunStateEntryData,
 } from "../_shared/delegation-log.js";
 // Subagent extension's curated PUBLIC API (see subagent/api.js) — the single
@@ -361,11 +365,18 @@ export interface RunLedger {
   runId: string;
   /** Sidecar transcript path a phase at this label should spawn into. */
   phaseTranscriptPath(phase: string): string | undefined;
-  /** Record a completed phase (status + optional transcript path/error). */
+  /** Number of phases completed ok across ALL attempts (resume-aware). */
+  readonly completed: number;
+  /**
+   * Record a completed phase (status + optional transcript path/error).
+   * For `status: "ok"`, pass the phase's full output in `extra.output` —
+   * it is persisted as a sidecar file (`phases/<phase>.txt`, byte-capped) that
+   * a /pipeline-resume of this run reuses instead of re-running the phase.
+   */
   phase(
     phase: string,
     status: "ok" | "failed",
-    extra?: { transcriptPath?: string; error?: string },
+    extra?: { transcriptPath?: string; error?: string; output?: string },
   ): void;
   /** Terminal marker + end entry (idempotent — a run finalizes once). */
   finish(
@@ -374,25 +385,55 @@ export interface RunLedger {
   ): void;
 }
 
+/**
+ * State for CONTINUING an interrupted or failed pipeline run
+ * (/pipeline-resume): the ORIGINAL runId (the ledger and the sidecar run dir
+ * are continued, not recreated) and the COMPLETED phases' preserved outputs
+ * (exact phase label → text) that the pipeline feeds back in place of
+ * re-running those phases. A phase absent from `saved` is re-run.
+ */
+export interface PipelineResumeState {
+  runId: string;
+  /** The original run's display label (prompt preview / "themed code review"). */
+  label: string;
+  /** The full original command argument (deep-plan prompt / focus). */
+  commandArgs: string;
+  saved: Map<string, string>;
+}
+
 // Cap for the /resume session label ("<command>: <label>"): a long
 // focused-review focus would otherwise overflow pi's session-name budget.
 const SESSION_NAME_MAX_LEN = 120;
 
-export function createRunLedger(
+/**
+ * Shared body of createRunLedger / continueRunLedger: the per-phase recording
+ * (ledger entry + state.json marker + phase-output sidecar) and the terminal
+ * finalization. `commandArgs` and the `completedPhases` map ride along on
+ * EVERY marker rewrite so a crash mid-attempt leaves a marker a resume can
+ * still read (which phases are done, what the original argument was).
+ */
+function makeLedgerCore(
   pi: ExtensionAPI,
   ctx: PipelineCtx,
   command: string,
   label: string,
+  runId: string,
+  dir: string | undefined,
+  commandArgs: string | undefined,
+  startedAt: string,
+  initialCompletedPhases: Record<string, string>,
+  /**
+   * The most recent /pipeline-resume attempt's time (set by
+   * continueRunLedger): carried on EVERY marker rewrite so a crash mid
+   * resume-attempt still records that the run was resumed (audit aid).
+   */
+  resumedAt?: string,
 ): RunLedger {
-  const dir = ctx.delegationDir
-    ? ensureDelegationDir(ctx.delegationDir)
-    : undefined;
-  // Collision-safe run id (shared makeRunId — the single source of the runId
-  // format): two concurrent runs never share a sidecar.
-  const runId = makeRunId();
   const cwd = ctx.cwd ?? process.cwd();
-  const startedAt = new Date().toISOString();
   let finished = false;
+  const completedPhases: Record<string, string> = {
+    ...initialCompletedPhases,
+  };
 
   const append = (data: RunStateEntryData): void => {
     try {
@@ -402,38 +443,27 @@ export function createRunLedger(
     }
   };
 
-  // Name the session so it is identifiable in the /resume list — but ONLY
-  // when the user has not already named it (a pipeline run must never
-  // clobber an existing session name). Then write the running marker +
-  // start entry (the crash-recovery pair).
-  if (!ctx.currentSessionName) {
-    try {
-      pi.setSessionName(`${command}: ${label}`.slice(0, SESSION_NAME_MAX_LEN));
-    } catch {
-      /* best-effort */
-    }
-  }
-  writeRunState(dir, runId, {
-    runId,
-    command,
-    prompt: label,
-    cwd,
-    status: "running",
-    startedAt,
-    updatedAt: startedAt,
-  });
-  append({
-    runId,
-    command,
-    phase: "start",
-    status: "running",
-    cwd,
-    startedAt,
-    at: startedAt,
-  });
+  const writeMarker = (patch: Partial<RunStateMarkerPatch>): void => {
+    writeRunState(dir, runId, {
+      runId,
+      command,
+      prompt: label,
+      cwd,
+      status: "running",
+      startedAt,
+      updatedAt: new Date().toISOString(),
+      commandArgs,
+      completedPhases: { ...completedPhases },
+      ...(resumedAt ? { resumedAt } : {}),
+      ...patch,
+    });
+  };
 
   return {
     runId,
+    get completed() {
+      return Object.keys(completedPhases).length;
+    },
     phaseTranscriptPath(phase) {
       // Each phase is a fresh child session, so each gets its own sidecar
       // file (a second child --session-ing the same path would RESUME the
@@ -450,6 +480,14 @@ export function createRunLedger(
       // corrupting the crash-recovery signature the marker exists for.
       if (finished) return;
       const at = new Date().toISOString();
+      if (status === "ok") {
+        completedPhases[phase] = at;
+        // Persist the completed phase's output for /pipeline-resume
+        // (best-effort — a persistence failure degrades to re-running the
+        // phase, never breaks this run).
+        if (extra?.output !== undefined)
+          writePhaseOutput(dir, runId, phase, extra.output);
+      }
       append({
         runId,
         command,
@@ -460,28 +498,14 @@ export function createRunLedger(
         error: extra?.error,
       });
       // Keep the marker's "last phase reached" fresh (still running overall).
-      writeRunState(dir, runId, {
-        runId,
-        command,
-        prompt: label,
-        cwd,
-        status: "running",
-        startedAt,
-        updatedAt: at,
-        phase,
-      });
+      writeMarker({ updatedAt: at, phase });
     },
     finish(status, extra) {
       if (finished) return;
       finished = true;
       const finishedAt = new Date().toISOString();
-      writeRunState(dir, runId, {
-        runId,
-        command,
-        prompt: label,
-        cwd,
+      writeMarker({
         status,
-        startedAt,
         updatedAt: finishedAt,
         finishedAt,
         phase: extra?.phase,
@@ -500,6 +524,154 @@ export function createRunLedger(
       });
     },
   };
+}
+
+// The marker fields makeLedgerCore's patch spreads over the base marker (a
+// structural subset of RunState — writeRunState types the whole object).
+type RunStateMarkerPatch = Partial<{
+  status: "running" | "ok" | "failed";
+  updatedAt: string;
+  finishedAt: string;
+  phase: string;
+  error: string;
+  specPath: string;
+}>;
+
+export function createRunLedger(
+  pi: ExtensionAPI,
+  ctx: PipelineCtx,
+  command: string,
+  label: string,
+  /** Full original command argument (deep-plan prompt / focus) — persisted for resume + the restart-from-scratch notice. */
+  commandArgs?: string,
+): RunLedger {
+  const dir = ctx.delegationDir
+    ? ensureDelegationDir(ctx.delegationDir)
+    : undefined;
+  // Collision-safe run id (shared makeRunId — the single source of the runId
+  // format): two concurrent runs never share a sidecar.
+  const runId = makeRunId();
+  const cwd = ctx.cwd ?? process.cwd();
+  const startedAt = new Date().toISOString();
+
+  // Name the session so it is identifiable in the /resume list — but ONLY
+  // when the user has not already named it (a pipeline run must never
+  // clobber an existing session name).
+  if (!ctx.currentSessionName) {
+    try {
+      pi.setSessionName(`${command}: ${label}`.slice(0, SESSION_NAME_MAX_LEN));
+    } catch {
+      /* best-effort */
+    }
+  }
+  // The running marker + start entry (the crash-recovery pair). The start
+  // entry carries the label + full command args so an in-branch reader
+  // (the resume command, the restart notice) can act without the marker.
+  writeRunState(dir, runId, {
+    runId,
+    command,
+    prompt: label,
+    cwd,
+    status: "running",
+    startedAt,
+    updatedAt: startedAt,
+    commandArgs,
+    completedPhases: {},
+  });
+  try {
+    pi.appendEntry(CUSTOM_TYPE_RUN_STATE, {
+      runId,
+      command,
+      label,
+      commandArgs,
+      phase: "start",
+      status: "running",
+      cwd,
+      startedAt,
+      at: startedAt,
+    });
+  } catch {
+    /* best-effort recording */
+  }
+
+  return makeLedgerCore(
+    pi,
+    ctx,
+    command,
+    label,
+    runId,
+    dir,
+    commandArgs,
+    startedAt,
+    {},
+    undefined,
+  );
+}
+
+/**
+ * Continue the ledger of an EXISTING run (/pipeline-resume): appends a
+ * `resume` entry (reopening the run for the branch scan — its last entry is
+ * now "resume"/running, not the previous terminal `end`) and flips the
+ * state.json marker back to `running`, PRESERVING the previous attempt's
+ * identity (startedAt, cwd, label) and its `completedPhases` map — a resume
+ * of a resume still sees the union of every phase that ever completed. The
+ * returned ledger behaves exactly like a fresh one from here on (a crashed
+ * resume attempt leaves the marker at `running` again — the same crash
+ * signature, same recovery paths).
+ */
+export function continueRunLedger(
+  pi: ExtensionAPI,
+  ctx: PipelineCtx,
+  runId: string,
+  command: string,
+  label: string,
+  /** Full original command argument — the previous marker's value is kept when absent. */
+  commandArgs?: string,
+): RunLedger {
+  const dir = ctx.delegationDir
+    ? ensureDelegationDir(ctx.delegationDir)
+    : undefined;
+  const at = new Date().toISOString();
+  const prior = dir ? readRunState(dir, runId) : undefined;
+  const resolvedArgs = commandArgs ?? prior?.commandArgs;
+  const resolvedLabel = prior?.prompt ?? label;
+  writeRunState(dir, runId, {
+    runId,
+    command,
+    prompt: resolvedLabel,
+    cwd: prior?.cwd ?? (ctx.cwd ?? process.cwd()),
+    status: "running",
+    startedAt: prior?.startedAt ?? at,
+    updatedAt: at,
+    commandArgs: resolvedArgs,
+    completedPhases: { ...(prior?.completedPhases ?? {}) },
+    resumedAt: at,
+  });
+  try {
+    pi.appendEntry(CUSTOM_TYPE_RUN_STATE, {
+      runId,
+      command,
+      label: resolvedLabel,
+      commandArgs: resolvedArgs,
+      phase: "resume",
+      status: "running",
+      at,
+    });
+  } catch {
+    /* best-effort recording */
+  }
+  return makeLedgerCore(
+    pi,
+    ctx,
+    command,
+    resolvedLabel,
+    runId,
+    dir,
+    resolvedArgs,
+    prior?.startedAt ?? at,
+    prior?.completedPhases ?? {},
+    at,
+  );
 }
 
 // The 7 themed reviewers, shared by /review (change-scoped) and /review-project
@@ -577,24 +749,62 @@ export async function runThemedReviewPipeline(
   mode: ThemedReviewMode,
   switchMode: (prompt: string) => void,
   focus?: string,
+  resume?: PipelineResumeState,
 ): Promise<void> {
   const opts = THEMED_REVIEW_MODES[mode];
+  const ledgerCommand = focus ? "review-focused" : mode;
   const depth = resolvePipelineDepthGate(pi, ctx);
   if (!depth) return;
-  const label = focus
-    ? `focused themed code review on: "${
-        focus.length > 60 ? `${focus.slice(0, 60)}...` : focus
-      }"`
-    : opts.label;
+  const label =
+    resume?.label ??
+    (focus
+      ? `focused themed code review on: "${
+          focus.length > 60 ? `${focus.slice(0, 60)}...` : focus
+        }"`
+      : opts.label);
   // Run ledger from the moment the run is known to start (the gate passed):
   // a hard crash from here on leaves the marker/last entry at "running".
-  const ledger = createRunLedger(
-    pi,
-    ctx,
-    focus ? "review-focused" : mode,
-    focus ? focus.slice(0, 40) : label,
+  // A resume CONTINUES the original run's ledger (same runId, same sidecar
+  // run dir) instead of starting a new one.
+  const ledger = resume
+    ? continueRunLedger(
+        pi,
+        ctx,
+        resume.runId,
+        ledgerCommand,
+        resume.label,
+        resume.commandArgs,
+      )
+    : createRunLedger(
+        pi,
+        ctx,
+        ledgerCommand,
+        focus ? focus.slice(0, 40) : label,
+        focus,
+      );
+  // The recovery tail appended to every failure notice: where the done work
+  // is, how to resume the same run (reusing the done phases), and how to
+  // restart from scratch — an interrupted run is never left dangling.
+  const recoveryTail = (): string[] =>
+    pipelineRecoveryTail({
+      command: ledgerCommand,
+      label,
+      runId: ledger.runId,
+      runDir: ctx.delegationDir
+        ? join(ctx.delegationDir, ledger.runId)
+        : undefined,
+      completed: ledger.completed,
+      total: THEMED_REVIEW_THEMES.length + 1,
+      commandArgs: focus,
+    });
+  ctx.ui?.notify?.(
+    resume
+      ? `Resuming ${label} (reusing ${resume.saved.size} done phase${
+          resume.saved.size === 1 ? "" : "s"
+        })...`
+      : `Starting ${label} (7 focused reviews)...`,
+    "info",
   );
-  ctx.ui?.notify?.(`Starting ${label} (7 focused reviews)...`, "info");
   let progress: PipelineProgress | null = null;
   try {
     const themeAgents = THEMED_REVIEW_THEMES.map((theme) => ({
@@ -609,9 +819,12 @@ export async function runThemedReviewPipeline(
     ]);
     if (missing.length > 0) {
       ctx.ui?.notify?.(
-        `${label}: unknown built-in agent(s): ${missing.join(
-          ", ",
-        )} — the pipeline cannot start.`,
+        [
+          `${label}: unknown built-in agent(s): ${missing.join(
+            ", ",
+          )} — the pipeline cannot start.`,
+          ...recoveryTail(),
+        ].join("\n"),
         "error",
       );
       ledger.finish("failed", {
@@ -641,13 +854,21 @@ export async function runThemedReviewPipeline(
         themeAgents,
         PIPELINE_CONCURRENCY,
         async (t) => {
+          panel.start(t.name);
+          // Resume: reuse the preserved output of an already-completed
+          // theme — no child spawn, no ledger re-record (the original
+          // attempt already recorded the phase).
+          const saved = resume?.saved.get(t.name);
+          if (saved !== undefined) {
+            panel.finish(t.name, true);
+            return { name: t.name, run: { ok: true, text: saved } };
+          }
           // Each theme gets its OWN child controller: this pipeline tolerates
           // per-theme failure, so one wedged reviewer's watchdog must abort
           // only itself — aborting the shared pipelineAbort would sink the
           // six healthy in-flight siblings. A user cancel on the parent still
           // propagates down to every phase.
           const phaseAbort = childPipelineController(pipelineAbort);
-          panel.start(t.name);
           const run = await runPipelineAgent(
             ctx,
             depth,
@@ -666,6 +887,7 @@ export async function runThemedReviewPipeline(
           ledger.phase(t.name, run.ok ? "ok" : "failed", {
             transcriptPath: run.transcriptPath,
             error: run.error,
+            output: run.ok ? run.text : undefined,
           });
           return { name: t.name, run };
         },
@@ -686,7 +908,10 @@ export async function runThemedReviewPipeline(
 
     if (themeRuns.every(({ run }) => !run.ok)) {
       ctx.ui?.notify?.(
-        `${label}: all themed reviews failed — no synthesis report.`,
+        [
+          `${label}: all themed reviews failed — no synthesis report.`,
+          ...recoveryTail(),
+        ].join("\n"),
         "error",
       );
       ledger.finish("failed", {
@@ -696,28 +921,42 @@ export async function runThemedReviewPipeline(
       return;
     }
 
-    panel.start("REVIEW-SYNTHESIS");
-    const synthesis = await runPipelineAgent(
-      ctx,
-      depth,
-      byName.get("REVIEW-SYNTHESIS")!,
-      opts.overallPrompt(
-        untrustedData("review-findings", combinedFindings, nonce),
-        focus,
-      ),
-      pipelineAbort,
-      undefined,
-      (line) => panel.activity("REVIEW-SYNTHESIS", line),
-      ledger.phaseTranscriptPath("REVIEW-SYNTHESIS"),
-    );
-    panel.finish("REVIEW-SYNTHESIS", synthesis.ok, synthesis.error);
-    ledger.phase("REVIEW-SYNTHESIS", synthesis.ok ? "ok" : "failed", {
-      transcriptPath: synthesis.transcriptPath,
-      error: synthesis.error,
-    });
+    const savedSynthesis = resume?.saved.get("REVIEW-SYNTHESIS");
+    let synthesis: PhaseOutcome & { transcriptPath?: string };
+    if (savedSynthesis !== undefined) {
+      // Resume: the synthesis already completed — deliver its preserved
+      // report (no child spawn, no ledger re-record).
+      panel.start("REVIEW-SYNTHESIS");
+      panel.finish("REVIEW-SYNTHESIS", true);
+      synthesis = { ok: true, text: savedSynthesis };
+    } else {
+      panel.start("REVIEW-SYNTHESIS");
+      synthesis = await runPipelineAgent(
+        ctx,
+        depth,
+        byName.get("REVIEW-SYNTHESIS")!,
+        opts.overallPrompt(
+          untrustedData("review-findings", combinedFindings, nonce),
+          focus,
+        ),
+        pipelineAbort,
+        undefined,
+        (line) => panel.activity("REVIEW-SYNTHESIS", line),
+        ledger.phaseTranscriptPath("REVIEW-SYNTHESIS"),
+      );
+      panel.finish("REVIEW-SYNTHESIS", synthesis.ok, synthesis.error);
+      ledger.phase("REVIEW-SYNTHESIS", synthesis.ok ? "ok" : "failed", {
+        transcriptPath: synthesis.transcriptPath,
+        error: synthesis.error,
+        output: synthesis.ok ? synthesis.text : undefined,
+      });
+    }
     if (!synthesis.ok) {
       ctx.ui?.notify?.(
-        `${label}: synthesis failed: ${synthesis.error ?? "unknown error"}`,
+        [
+          `${label}: synthesis failed: ${synthesis.error ?? "unknown error"}`,
+          ...recoveryTail(),
+        ].join("\n"),
         "error",
       );
       ledger.finish("failed", {
@@ -744,9 +983,12 @@ export async function runThemedReviewPipeline(
       error: err instanceof Error ? err.message : String(err),
     });
     ctx.ui?.notify?.(
-      `${label} failed unexpectedly: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
+      [
+        `${label} failed unexpectedly: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        ...recoveryTail(),
+      ].join("\n"),
       "error",
     );
   } finally {
@@ -826,9 +1068,16 @@ export async function runDeepPlanPipeline(
   ctx: PipelineCtx,
   prompt: string,
   opts: DeepPlanPipelineOptions,
+  resume?: PipelineResumeState,
 ): Promise<void> {
   ctx.ui?.notify?.(
-    `Starting deep plan: "${prompt.slice(0, 60)}${prompt.length > 60 ? "..." : ""}"`,
+    resume
+      ? `Resuming deep plan: "${prompt.slice(0, 60)}${
+          prompt.length > 60 ? "..." : ""
+        }" (reusing ${resume.saved.size} done phase${
+          resume.saved.size === 1 ? "" : "s"
+        })...`
+      : `Starting deep plan: "${prompt.slice(0, 60)}${prompt.length > 60 ? "..." : ""}"`,
     "info",
   );
 
@@ -855,9 +1104,43 @@ export async function runDeepPlanPipeline(
   // deliverable).
   const depth = resolvePipelineDepthGate(pi, ctx);
   if (!depth) return;
+  const ledgerLabel = resume?.label ?? prompt.slice(0, 40);
+  const ledgerCommandArgs = resume?.commandArgs ?? prompt;
   // Run ledger from the moment the run is known to start (the gate passed):
   // a hard crash from here on leaves the marker/last entry at "running".
-  const ledger = createRunLedger(pi, ctx, "deep-plan", prompt.slice(0, 40));
+  // A resume CONTINUES the original run's ledger (same runId, same sidecar
+  // run dir) instead of starting a new one.
+  const ledger = resume
+    ? continueRunLedger(
+        pi,
+        ctx,
+        resume.runId,
+        "deep-plan",
+        resume.label,
+        resume.commandArgs,
+      )
+    : createRunLedger(
+        pi,
+        ctx,
+        "deep-plan",
+        ledgerLabel,
+        ledgerCommandArgs,
+      );
+  // The recovery tail appended to every failure notice: where the done work
+  // is, how to resume the same run (reusing the done phases), and how to
+  // restart from scratch — an interrupted run is never left dangling.
+  const recoveryTail = (): string[] =>
+    pipelineRecoveryTail({
+      command: "deep-plan",
+      label: ledgerLabel,
+      runId: ledger.runId,
+      runDir: ctx.delegationDir
+        ? join(ctx.delegationDir, ledger.runId)
+        : undefined,
+      completed: ledger.completed,
+      total: 5,
+      commandArgs: ledgerCommandArgs,
+    });
 
   // Whether plannotator's planning phase is actually entered (true only
   // when a listener answered the plan-mode request — the fallback timeout
@@ -914,7 +1197,10 @@ export async function runDeepPlanPipeline(
     plannotatorFailed = true;
     if (plannotatorEntered) await plannotatorPlanMode("exit");
     ctx.ui?.notify?.(
-      `Deep plan ${phase} failed: ${error ?? "unknown error"}`,
+      [
+        `Deep plan ${phase} failed: ${error ?? "unknown error"}`,
+        ...recoveryTail(),
+      ].join("\n"),
       "error",
     );
   };
@@ -964,21 +1250,31 @@ export async function runDeepPlanPipeline(
 
     // Phase 1: RESEARCH — explore the codebase and gather evidence.
     panel.start("RESEARCH");
-    const research = await runPipelineAgent(
-      ctx,
-      depth,
-      researchAgent,
-      `Research the codebase for this request: "${quotedPrompt}". Explore relevant files, understand architecture, identify integration points, and record all factual findings with EvidenceAdd.`,
-      pipelineAbort,
-      undefined,
-      (line) => panel.activity("RESEARCH", line),
-      ledger.phaseTranscriptPath("RESEARCH"),
-    );
-    panel.finish("RESEARCH", research.ok, research.error);
-    ledger.phase("RESEARCH", research.ok ? "ok" : "failed", {
-      transcriptPath: research.transcriptPath,
-      error: research.error,
-    });
+    let research: PhaseOutcome & { transcriptPath?: string };
+    const savedResearch = resume?.saved.get("RESEARCH");
+    if (savedResearch !== undefined) {
+      // Resume: reuse the preserved research output — no child spawn, no
+      // ledger re-record (the original attempt already recorded the phase).
+      panel.finish("RESEARCH", true);
+      research = { ok: true, text: savedResearch };
+    } else {
+      research = await runPipelineAgent(
+        ctx,
+        depth,
+        researchAgent,
+        `Research the codebase for this request: "${quotedPrompt}". Explore relevant files, understand architecture, identify integration points, and record all factual findings with EvidenceAdd.`,
+        pipelineAbort,
+        undefined,
+        (line) => panel.activity("RESEARCH", line),
+        ledger.phaseTranscriptPath("RESEARCH"),
+      );
+      panel.finish("RESEARCH", research.ok, research.error);
+      ledger.phase("RESEARCH", research.ok ? "ok" : "failed", {
+        transcriptPath: research.transcriptPath,
+        error: research.error,
+        output: research.ok ? research.text : undefined,
+      });
+    }
     if (!research.ok) {
       await phaseFailed("RESEARCH phase", research.error);
       return;
@@ -987,21 +1283,29 @@ export async function runDeepPlanPipeline(
     // Phase 2: COMPOSE (DRAFT) — the role word selects the draft pass; the
     // research output is appended (bounded by truncateForThreading).
     panel.start("COMPOSE (DRAFT)");
-    const draft = await runPipelineAgent(
-      ctx,
-      depth,
-      composeAgent,
-      `Role: DRAFT.\nCompose the draft specification for this request: "${quotedPrompt}". Use the research findings from Phase 1, included in full below. Produce the complete markdown specification following the Output Format in your system prompt.\n\nFull research findings:\n${untrustedData("research-findings", truncateForThreading(research.text), nonce)}`,
-      pipelineAbort,
-      undefined,
-      (line) => panel.activity("COMPOSE (DRAFT)", line),
-      ledger.phaseTranscriptPath("COMPOSE (DRAFT)"),
-    );
-    panel.finish("COMPOSE (DRAFT)", draft.ok, draft.error);
-    ledger.phase("COMPOSE (DRAFT)", draft.ok ? "ok" : "failed", {
-      transcriptPath: draft.transcriptPath,
-      error: draft.error,
-    });
+    let draft: PhaseOutcome & { transcriptPath?: string };
+    const savedDraft = resume?.saved.get("COMPOSE (DRAFT)");
+    if (savedDraft !== undefined) {
+      panel.finish("COMPOSE (DRAFT)", true);
+      draft = { ok: true, text: savedDraft };
+    } else {
+      draft = await runPipelineAgent(
+        ctx,
+        depth,
+        composeAgent,
+        `Role: DRAFT.\nCompose the draft specification for this request: "${quotedPrompt}". Use the research findings from Phase 1, included in full below. Produce the complete markdown specification following the Output Format in your system prompt.\n\nFull research findings:\n${untrustedData("research-findings", truncateForThreading(research.text), nonce)}`,
+        pipelineAbort,
+        undefined,
+        (line) => panel.activity("COMPOSE (DRAFT)", line),
+        ledger.phaseTranscriptPath("COMPOSE (DRAFT)"),
+      );
+      panel.finish("COMPOSE (DRAFT)", draft.ok, draft.error);
+      ledger.phase("COMPOSE (DRAFT)", draft.ok ? "ok" : "failed", {
+        transcriptPath: draft.transcriptPath,
+        error: draft.error,
+        output: draft.ok ? draft.text : undefined,
+      });
+    }
     if (!draft.ok) {
       await phaseFailed("COMPOSE (DRAFT) phase", draft.error);
       return;
@@ -1030,6 +1334,13 @@ export async function runDeepPlanPipeline(
     try {
       reviews = await mapConcurrent(reviewers, 2, async (r) => {
         panel.start(r.agent.name);
+        // Resume: reuse the preserved review output (no child spawn, no
+        // ledger re-record).
+        const saved = resume?.saved.get(r.agent.name);
+        if (saved !== undefined) {
+          panel.finish(r.agent.name, true);
+          return { name: r.agent.name, run: { ok: true, text: saved } };
+        }
         const run = await runPipelineAgent(
           ctx,
           depth,
@@ -1044,6 +1355,7 @@ export async function runDeepPlanPipeline(
         ledger.phase(r.agent.name, run.ok ? "ok" : "failed", {
           transcriptPath: run.transcriptPath,
           error: run.error,
+          output: run.ok ? run.text : undefined,
         });
         return { name: r.agent.name, run };
       });
@@ -1062,21 +1374,29 @@ export async function runDeepPlanPipeline(
     // Phase 4: COMPOSE (FINAL) — the bounded draft plus BOTH review reports
     // (or FAILED placeholders).
     panel.start("COMPOSE (FINAL)");
-    const finalSpec = await runPipelineAgent(
-      ctx,
-      depth,
-      composeAgent,
-      `Role: FINAL.\nRevise the draft specification for: "${quotedPrompt}" using the two review reports included in full below. Apply every valid correction and simplification; where the reports conflict, resolve in favor of what you can verify in the codebase. Produce the complete final markdown specification as your response.\n\nDraft specification:\n${untrustedData("draft-specification", draftText, nonce)}\n\n${untrustedData("review-reports", reviewSections, nonce)}`,
-      pipelineAbort,
-      undefined,
-      (line) => panel.activity("COMPOSE (FINAL)", line),
-      ledger.phaseTranscriptPath("COMPOSE (FINAL)"),
-    );
-    panel.finish("COMPOSE (FINAL)", finalSpec.ok, finalSpec.error);
-    ledger.phase("COMPOSE (FINAL)", finalSpec.ok ? "ok" : "failed", {
-      transcriptPath: finalSpec.transcriptPath,
-      error: finalSpec.error,
-    });
+    let finalSpec: PhaseOutcome & { transcriptPath?: string };
+    const savedFinal = resume?.saved.get("COMPOSE (FINAL)");
+    if (savedFinal !== undefined) {
+      panel.finish("COMPOSE (FINAL)", true);
+      finalSpec = { ok: true, text: savedFinal };
+    } else {
+      finalSpec = await runPipelineAgent(
+        ctx,
+        depth,
+        composeAgent,
+        `Role: FINAL.\nRevise the draft specification for: "${quotedPrompt}" using the two review reports included in full below. Apply every valid correction and simplification; where the reports conflict, resolve in favor of what you can verify in the codebase. Produce the complete final markdown specification as your response.\n\nDraft specification:\n${untrustedData("draft-specification", draftText, nonce)}\n\n${untrustedData("review-reports", reviewSections, nonce)}`,
+        pipelineAbort,
+        undefined,
+        (line) => panel.activity("COMPOSE (FINAL)", line),
+        ledger.phaseTranscriptPath("COMPOSE (FINAL)"),
+      );
+      panel.finish("COMPOSE (FINAL)", finalSpec.ok, finalSpec.error);
+      ledger.phase("COMPOSE (FINAL)", finalSpec.ok ? "ok" : "failed", {
+        transcriptPath: finalSpec.transcriptPath,
+        error: finalSpec.error,
+        output: finalSpec.ok ? finalSpec.text : undefined,
+      });
+    }
     if (!finalSpec.ok) {
       await phaseFailed("COMPOSE (FINAL) phase", finalSpec.error);
       return;
@@ -1152,9 +1472,12 @@ export async function runDeepPlanPipeline(
       }
     }
     ctx.ui?.notify?.(
-      `Deep plan pipeline failed unexpectedly: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
+      [
+        `Deep plan pipeline failed unexpectedly: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        ...recoveryTail(),
+      ].join("\n"),
       "error",
     );
     ledger.finish("failed", {

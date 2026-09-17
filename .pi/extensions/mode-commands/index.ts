@@ -3,6 +3,11 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { sessionDelegationDir } from "../_shared/delegation-log.js";
 import {
+  readCompletedPhaseOutputs,
+  readRunState,
+  resumableRunsInBranch,
+} from "../_shared/delegation-log.js";
+import {
   autoresearchModePrompt,
   executionModePrompt,
   planModePrompt,
@@ -11,6 +16,7 @@ import {
   runDeepPlanPipeline,
   runThemedReviewPipeline,
   type PipelineCtx,
+  type PipelineResumeState,
 } from "./pipeline.js";
 
 /**
@@ -331,6 +337,148 @@ export default function (pi: ExtensionAPI) {
             switchSystemPrompt(ctx, prompt, armDeepPlan),
         },
       );
+    },
+  });
+
+  pi.registerCommand("pipeline-resume", {
+    description:
+      "Resume an interrupted or failed pipeline run, reusing its completed phases (no args: list resumable runs in this session)",
+    handler: async (args, ctx) => {
+      if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+        ctx.ui?.notify?.(
+          "/pipeline-resume is interactive-only and is disabled in subagent mode.",
+          "warning",
+        );
+        return;
+      }
+
+      const arg = args?.trim();
+      const dir = ledgerDelegationDir(ctx.sessionManager);
+      const branch = (ctx.sessionManager as { getBranch?: () => unknown[] } | null | undefined)
+        ?.getBranch?.() ?? [];
+      const runs = resumableRunsInBranch(branch);
+
+      // No args: list the resumable runs in THIS session's ledger. Runs of
+      // other sessions are surfaced by the delegation-log extension's
+      // orphan/or interruption notices (with the session to open).
+      if (!arg) {
+        if (runs.length === 0) {
+          ctx.ui?.notify?.(
+            "No resumable pipeline runs in this session's ledger (interrupted or failed runs with preserved phases).",
+            "info",
+          );
+          return;
+        }
+        const lines = runs.map((r) => {
+          const label = r.label ? ` “${r.label}”` : "";
+          return `${r.runId} — ${r.command}${label}, ${r.outcome}, last phase: ${r.lastPhase}`;
+        });
+        ctx.ui?.notify?.(
+          `Resumable pipeline runs:\n${lines.join("\n")}\nUse /pipeline-resume <runId> to continue one (completed phases are reused, the rest is re-run).`,
+          "info",
+        );
+        return;
+      }
+
+      const run = runs.find((r) => r.runId === arg);
+      if (!run) {
+        ctx.ui?.notify?.(
+          `No resumable run with id “${arg}” in this session's ledger. Use /pipeline-resume (no args) to list resumable runs, or open the session that ran the pipeline.`,
+          "warning",
+        );
+        return;
+      }
+
+      // Rebuild the resume state: the ORIGINAL run identity + the completed
+      // phases' preserved outputs (phase label -> text). Pre-resume runs
+      // lack commandArgs in the ledger — deep-plan / focused review cannot
+      // faithfully resume them (their argument is gone from the ledger), so
+      // those are pointed at a fresh restart instead.
+      let state: PipelineResumeState;
+      if (dir) {
+        const marker = readRunState(dir, run.runId);
+        state = {
+          runId: run.runId,
+          label: run.label ?? marker?.prompt ?? run.command,
+          commandArgs: run.commandArgs ?? marker?.commandArgs ?? "",
+          saved: readCompletedPhaseOutputs(dir, run.runId),
+        };
+      } else {
+        // In-memory session: nothing was persisted (no sidecar), so a resume
+        // cannot reuse any phase — it re-runs everything under the same runId.
+        ctx.ui?.notify?.(
+          "No sidecar outputs for this run (in-memory session) — the resume re-runs every phase under the same run.",
+          "warning",
+        );
+        state = {
+          runId: run.runId,
+          label: run.label ?? run.command,
+          commandArgs: run.commandArgs ?? "",
+          saved: new Map(),
+        };
+      }
+      if (state.saved.size > 0) {
+        ctx.ui?.notify?.(
+          `Resuming ${run.command} ${run.runId}: reusing ${state.saved.size} completed phase${state.saved.size === 1 ? "" : "s"}.`,
+          "info",
+        );
+      }
+
+      const pctx = pipelineCtx(ctx, ctx.sessionManager);
+      const switchReviewMode = (prompt: string) => switchSystemPrompt(ctx, prompt);
+      switch (run.command) {
+        case "deep-plan":
+          if (!state.commandArgs) {
+            ctx.ui?.notify?.(
+              "This run predates resume support: its original prompt is not recorded in the ledger. Restart it with /deep-plan <prompt> instead.",
+              "warning",
+            );
+            return;
+          }
+          await runDeepPlanPipeline(
+            pi,
+            pctx,
+            state.commandArgs,
+            {
+              modePrompt: STATIC_DEEP_PLAN_PROMPT,
+              handoffRule: DEEP_PLAN_HANDOFF_RULE,
+              switchMode: (prompt, armDeepPlan) =>
+                switchSystemPrompt(ctx, prompt, armDeepPlan),
+            },
+            state,
+          );
+          return;
+        case "review-focused":
+          if (!state.commandArgs) {
+            ctx.ui?.notify?.(
+              "This run predates resume support: its original focus is not recorded in the ledger. Restart it with /review-focused <focus> instead.",
+              "warning",
+            );
+            return;
+          }
+          // The SAME change-scoped themed pipeline as /review, narrowed to
+          // the original focus (threaded into every reviewer + synthesis).
+          await runThemedReviewPipeline(
+            pi,
+            pctx,
+            "review",
+            switchReviewMode,
+            state.commandArgs,
+            state,
+          );
+          return;
+        case "review":
+          await runThemedReviewPipeline(pi, pctx, "review", switchReviewMode, undefined, state);
+          return;
+        case "review-project":
+          await runThemedReviewPipeline(pi, pctx, "review-project", switchReviewMode, undefined, state);
+          return;
+        default:
+          ctx.ui?.notify?.(
+            `Cannot resume: unknown pipeline command “${run.command}”.`,
+            "warning",
+          );
+      }
     },
   });
 

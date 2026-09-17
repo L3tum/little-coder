@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetSettingsCache } from "../subagent/settings.js";
 import { createRunLedger } from "./pipeline.js";
-import { readRunState } from "../_shared/delegation-log.js";
+import { readRunState, writeRunState, writePhaseOutput } from "../_shared/delegation-log.js";
 
 const require = createRequire(import.meta.url);
 
@@ -2018,5 +2018,251 @@ describe("pipeline helpers (direct unit tests)", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /pipeline-resume — continue an interrupted/failed run, reusing the done
+// phases' preserved outputs (the crash-recovery payoff).
+// ---------------------------------------------------------------------------
+describe("/pipeline-resume command", () => {
+  const SESSION_ID = "resume-sess-900";
+
+  beforeEach(() => {
+    // Pin the sidecar tree under the temp $HOME (same pattern as the run
+    // ledger describe — win32's homedir ignores $HOME).
+    vi.stubEnv(
+      "LITTLE_CODER_DELEGATIONS_DIR",
+      join(process.env.HOME as string, ".little-coder", "delegations"),
+    );
+  });
+
+  const sessionDir = (): string =>
+    join(process.env.LITTLE_CODER_DELEGATIONS_DIR as string, SESSION_ID);
+
+  function seedRunCtx(
+    runId: string,
+    command: string,
+    opts: {
+      label?: string;
+      commandArgs?: string;
+      /** Completed (ok) phases: exact phase label -> preserved output text. */
+      completed: Record<string, string>;
+      /** The terminal end entry the branch carries: omitted = crashed. */
+      endStatus?: "ok" | "failed";
+    },
+  ): { ctx: any; notifications: { text: string; level?: string }[] } {
+    const now = new Date().toISOString();
+    const lastCompleted = Object.keys(opts.completed).pop();
+    writeRunState(sessionDir(), runId, {
+      runId,
+      command,
+      prompt: opts.label ?? command,
+      cwd: "/",
+      status: opts.endStatus ?? "running",
+      startedAt: now,
+      updatedAt: now,
+      phase: lastCompleted ?? "start",
+      commandArgs: opts.commandArgs,
+      completedPhases: Object.fromEntries(
+        Object.keys(opts.completed).map((p) => [p, now]),
+      ),
+    });
+    for (const [phase, text] of Object.entries(opts.completed)) {
+      writePhaseOutput(sessionDir(), runId, phase, text);
+    }
+    // The session branch the run left behind (its ledger entries).
+    const branch: unknown[] = [
+      {
+        type: "custom",
+        customType: "pipeline:run-state",
+        data: {
+          runId,
+          command,
+          phase: "start",
+          status: "running",
+          label: opts.label,
+          commandArgs: opts.commandArgs,
+        },
+      },
+      ...Object.keys(opts.completed).map((phase) => ({
+        type: "custom",
+        customType: "pipeline:run-state",
+        data: { runId, command, phase, status: "ok" },
+      })),
+      ...(opts.endStatus
+        ? [
+            {
+              type: "custom",
+              customType: "pipeline:run-state",
+              data: { runId, command, phase: "end", status: opts.endStatus },
+            },
+          ]
+        : []),
+    ];
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
+    ctx.sessionManager.getBranch = () => branch;
+    return { ctx, notifications };
+  }
+
+  it("is registered and interactive-only (subagent-mode guard)", async () => {
+    const { commands, handlers } = await makePi();
+    expect(commands).toContain("pipeline-resume");
+    vi.stubEnv("LITTLE_CODER_SUBAGENT", "1");
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["pipeline-resume"]("r1", ctx);
+    expect(notifications[0].text).toContain("subagent mode");
+    expect(runnerState.calls).toHaveLength(0);
+  });
+
+  it("deep-plan: reuses the preserved done phases and re-runs only the rest, continuing the SAME run (runId, marker, union completedPhases)", async () => {
+    // The original run: deep-plan "some feature" — RESEARCH completed ok,
+    // then it FAILED at the draft (graceful failure, terminal end failed).
+    const { ctx, notifications } = seedRunCtx("r1", "deep-plan", {
+      label: "some feat",
+      commandArgs: "some feature",
+      completed: { RESEARCH: "SAVED-RESEARCH-OUT" },
+      endStatus: "failed",
+    });
+    runnerState.output["COMPOSE"] = "NEW-DRAFT";
+    const { handlers, appendEntry, userMessages } = await makePi();
+    await handlers["pipeline-resume"]("r1", ctx);
+
+    // RESEARCH is REUSED (no child spawn) — only the remaining four phases
+    // run, and the DRAFT is threaded with the SAVED research output.
+    expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "COMPOSE",
+      "REVIEW-PLAN",
+      "REVIEW-PLAN-PONYTAIL",
+      "COMPOSE",
+    ]);
+    expect(runnerState.calls[0].task).toContain("SAVED-RESEARCH-OUT");
+    // The resume reused exactly one preserved phase (announced, not silent).
+    expect(notifications.some((n) => n.text.includes("reusing 1 completed phase"))).toBe(true);
+
+    // The ledger CONTINUES the original run: the first NEW entry is a
+    // `resume` entry for the SAME runId — no start / RESEARCH re-record.
+    const entries = (appendEntry.mock.calls as unknown[][]).filter(
+      (c) => c[0] === "pipeline:run-state",
+    );
+    expect(entries[0][1].phase).toBe("resume");
+    expect(entries[0][1].runId).toBe("r1");
+    expect(entries.map((c) => (c[1] as any).phase)).not.toContain("start");
+    expect(entries.map((c) => (c[1] as any).phase)).toEqual([
+      "resume",
+      "COMPOSE (DRAFT)",
+      "REVIEW-PLAN",
+      "REVIEW-PLAN-PONYTAIL",
+      "COMPOSE (FINAL)",
+      "end",
+    ]);
+
+    // The SAME on-disk marker (runId r1): back to running, then terminal ok,
+    // with the UNION of completed phases (the seed RESEARCH + the four
+    // re-run ones) and the original startedAt preserved.
+    const st = JSON.parse(
+      fs.readFileSync(
+        join(sessionDir(), "r1", "state.json"),
+        "utf-8",
+      ),
+    );
+    expect(st.runId).toBe("r1");
+    expect(st.status).toBe("ok");
+    expect(st.resumedAt).toBeTruthy();
+    expect(Object.keys(st.completedPhases).sort()).toEqual([
+      "COMPOSE (DRAFT)",
+      "COMPOSE (FINAL)",
+      "RESEARCH",
+      "REVIEW-PLAN",
+      "REVIEW-PLAN-PONYTAIL",
+    ].sort());
+    // The run succeeded: the follow-up message delivers the final spec.
+    expect(userMessages).toHaveLength(1);
+  });
+
+  it("review: reuses the preserved themes and only spawns the missing ones + synthesis", async () => {
+    const { ctx } = seedRunCtx("r2", "review", {
+      completed: { "REVIEW-SECURITY": "SAVED-SECURITY-OUT" },
+    });
+    const { handlers, userMessages } = await makePi();
+    await handlers["pipeline-resume"]("r2", ctx);
+
+    expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "REVIEW-ARCHITECTURE",
+      "REVIEW-TESTS",
+      "REVIEW-BUGS",
+      "REVIEW-PERFORMANCE",
+      "REVIEW-LINTING",
+      "REVIEW-PONYTAIL",
+      "REVIEW-SYNTHESIS",
+    ]);
+    // The synthesis weighs the SAVED security findings (themed in full).
+    const synthesis = runnerState.calls[runnerState.calls.length - 1];
+    expect(synthesis.agent).toBe("REVIEW-SYNTHESIS");
+    expect(synthesis.task).toContain("SAVED-SECURITY-OUT");
+    // The run succeeded: the follow-up message delivers the synthesis output.
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("OUTPUT-REVIEW-SYNTHESIS");
+  });
+
+  it("no args: lists ONLY the resumable runs in this session (completed runs excluded)", async () => {
+    // r1: crashed after RESEARCH (resumable). r2: completed cleanly (not).
+    const { ctx: ctxA } = seedRunCtx("r1", "deep-plan", {
+      label: "some feat",
+      commandArgs: "some feature",
+      completed: { RESEARCH: "x" },
+    });
+    const { ctx: ctxB } = seedRunCtx("r2", "review", {
+      completed: {},
+      endStatus: "ok",
+    });
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
+    ctx.sessionManager.getBranch = () => [
+      ...(ctxA.sessionManager.getBranch() as unknown[]),
+      ...(ctxB.sessionManager.getBranch() as unknown[]),
+    ];
+    const { handlers } = await makePi();
+    await handlers["pipeline-resume"](undefined, ctx);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0].text).toContain("r1");
+    expect(notifications[0].text).toContain("deep-plan");
+    expect(notifications[0].text).not.toContain("r2");
+    expect(runnerState.calls).toHaveLength(0);
+  });
+
+  it("unknown runId: warns (no spawn), pointing at the no-arg listing", async () => {
+    const { ctx, notifications } = seedRunCtx("r1", "deep-plan", {
+      commandArgs: "some feature",
+      completed: {},
+    });
+    const { handlers } = await makePi();
+    await handlers["pipeline-resume"]("nope", ctx);
+    expect(notifications.some((n) => n.text.includes("No resumable run with id"))).toBe(true);
+    expect(runnerState.calls).toHaveLength(0);
+  });
+
+  it("pre-resume deep-plan run (no commandArgs recorded): refuses the resume and points at a fresh restart", async () => {
+    // A ledger start entry without commandArgs/label: the original prompt is
+    // gone from the ledger — a resume could not feed it back in.
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
+    ctx.sessionManager.getBranch = () => [
+      {
+        type: "custom",
+        customType: "pipeline:run-state",
+        data: { runId: "r9", command: "deep-plan", phase: "start", status: "running" },
+      },
+    ];
+    const { handlers } = await makePi();
+    await handlers["pipeline-resume"]("r9", ctx);
+    expect(notifications.some((n) => n.text.includes("/deep-plan <prompt>"))).toBe(true);
+    expect(runnerState.calls).toHaveLength(0);
+  });
+
+  it("in-memory session (no sidecar dir): lists nothing to resume", async () => {
+    const { handlers } = await makePi();
+    const { ctx, notifications } = makeCtx(); // no sessionId -> no header -> no sidecar dir
+    await handlers["pipeline-resume"](undefined, ctx);
+    expect(notifications[0].text).toContain("No resumable pipeline runs");
+    expect(runnerState.calls).toHaveLength(0);
   });
 });

@@ -26,7 +26,12 @@
  *        run-state marker (0600, atomic). Written `running` at pipeline
  *        start and again at every terminal path; a hard crash leaves it at
  *        `running`, which is exactly the crash signature the orphan scan
- *        detects.
+ *        detects. Also carries `completedPhases` (phase → completion time),
+ *        which is the resume map for which phase outputs to reuse;
+ *      - `<sessionDir>/<runId>/phases/<phase>.txt` — the preserved output
+ *        of every COMPLETED phase (0600, atomic, byte-capped): the input a
+ *        pipeline resume (/pipeline-resume) feeds back in place of re-running
+ *        that phase;
  *      - `<root>/notified.json`                 — the runIds the
  *        interruption notification has already fired for, so a crash
  *        notifies once instead of on every session start.
@@ -56,7 +61,7 @@ import { join } from "node:path";
 import lockfile from "proper-lockfile";
 // Re-exported (and typed via settings-write.d.mts) from atomic-write.mjs:
 // 0600 temp + rename with O_EXCL | O_NOFOLLOW temp creation — crash-safe.
-import { atomicWriteJson } from "./settings-write.mjs";
+import { atomicWriteJson, atomicWriteText } from "./settings-write.mjs";
 
 // ---------------------------------------------------------------------------
 // Custom-entry types + shared shapes
@@ -101,7 +106,7 @@ export interface RunStateEntryData {
   runId: string;
   /** Command discriminator: "review" | "review-focused" | "review-project" | "deep-plan". */
   command: string;
-  /** "start" | a phase label | "end". */
+  /** "start" | a phase label | "resume" | "end". */
   phase: string;
   status: "running" | "ok" | "failed";
   transcriptPath?: string;
@@ -113,6 +118,16 @@ export interface RunStateEntryData {
   at?: string;
   /** deep-plan: the spec file the run wrote (terminal entry only). */
   specPath?: string;
+  /** Display label the run used (deep-plan prompt preview, "themed code review", …) — start/resume entries. */
+  label?: string;
+  /**
+   * The FULL original command argument (deep-plan prompt / focused-review
+   * focus) — start/resume entries. What `label` points at is truncated for
+   * display; this is what a restart-from-scratch (or a resume, which never
+   * asks the user to retype anything) must reproduce. Persisted schema is
+   * additive-only: readers must tolerate its absence (pre-resume runs).
+   */
+  commandArgs?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -218,7 +233,8 @@ export interface RunState {
   command: string;
   /** Display label/preview passed by the pipeline (a ≤40-60 char preview),
    * not the full prompt text. The field name is historical (persisted
-   * schema — do not rename). */
+   * schema — do not rename); the full original argument lives in
+   * `commandArgs`. */
   prompt: string;
   cwd: string;
   status: "running" | "ok" | "failed";
@@ -230,6 +246,25 @@ export interface RunState {
   finishedAt?: string;
   /** deep-plan: the spec file the run wrote. */
   specPath?: string;
+  /**
+   * The FULL original command argument (deep-plan prompt / focused-review
+   * focus) — what a restart from scratch must reproduce and what a resume
+   * (/pipeline-resume) feeds back into the pipeline, so the user never
+   * retypes it. Capped at COMMAND_ARGS_MAX_BYTES with an explicit marker;
+   * when the cap is hit (pathological paste), the full text is still in the
+   * session transcript where the command was typed, and the resume notices
+   * fall back to "restart from scratch". Additive-only: readers must
+   * tolerate its absence (pre-resume runs).
+   */
+  commandArgs?: string;
+  /**
+   * COMPLETED (ok) phases: exact phase label → ISO completion timestamp.
+   * Drives /pipeline-resume: a phase is reused only if listed here AND its
+   * `phases/<phase>.txt` sidecar is still readable. Additive-only.
+   */
+  completedPhases?: Record<string, string>;
+  /** ISO time of the most recent /pipeline-resume attempt (audit aid). */
+  resumedAt?: string;
 }
 
 /**
@@ -272,6 +307,125 @@ export function readRunState(
   } catch {
     return undefined;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Phase-output sidecars (the /pipeline-resume input)
+// ---------------------------------------------------------------------------
+
+/**
+ * Persistence cap for one phase's raw output (256 KB). Generous on purpose:
+ * a phase is only RE-RUN when its output exceeds this (degradation, never
+ * data loss — the full transcript sidecar always has the raw text). The
+ * threading budget (64 KB in mode-commands/pipeline.ts) is a strict prefix
+ * of this cap, so a resume threads `truncate(saved)` byte-identically to
+ * what the original run threaded for outputs under the cap.
+ */
+export const PHASE_OUTPUT_MAX_BYTES = 256 * 1024;
+
+/**
+ * Cap a phase's raw output for persistence (same discipline as
+ * pipeline.ts's truncateForThreading): strip U+FFFD replacement characters
+ * (a local model can emit invalid UTF-8 into transcript text, and the
+ * persisted file must stay valid UTF-8), then cut at the budget BYTES
+ * (never mid-codepoint) with an explicit marker. No-op under the cap.
+ */
+export function capPhaseOutput(text: string): string {
+  if (!text) return text;
+  const cleaned = text.includes("\uFFFD")
+    ? text.replace(/\uFFFD/g, "")
+    : text;
+  const buf = Buffer.from(cleaned, "utf8");
+  if (buf.length <= PHASE_OUTPUT_MAX_BYTES) return cleaned;
+  let bytes = PHASE_OUTPUT_MAX_BYTES;
+  while (bytes > 0 && (buf[bytes] & 0xc0) === 0x80) bytes--;
+  const keptKb = Math.floor(bytes / 1024);
+  const totalKb = Math.floor(buf.length / 1024);
+  return (
+    buf.subarray(0, bytes).toString("utf8") +
+    `\n[phase output truncated for persistence: showing ${keptKb} KB of ${totalKb} KB]`
+  );
+}
+
+/**
+ * The one derivation site for a completed phase's preserved-output path:
+ * `<delegationDir>/<runId>/phases/<phaseFilePart(phase)>.txt` (the run dir
+ * also holds state.json, so it is a directory — never confused with a
+ * `*.jsonl` transcript sidecar by the orphan scan). `undefined` for a
+ * missing dir (in-memory session — nothing is persisted there).
+ */
+export function phaseOutputPath(
+  dir: string | null | undefined,
+  runId: string,
+  phase: string,
+): string | undefined {
+  if (!dir || !runId) return undefined;
+  return join(
+    dir,
+    safeFilePart(runId),
+    "phases",
+    phaseFilePart(phase) + ".txt",
+  );
+}
+
+/**
+ * Persist a completed phase's output (0600, atomic). NEVER throws — a
+ * failed persistence must not break the pipeline run; the degradation is a
+ * resume that simply re-runs the phase.
+ */
+export function writePhaseOutput(
+  dir: string | null | undefined,
+  runId: string,
+  phase: string,
+  text: string | undefined | null,
+): void {
+  const p = phaseOutputPath(dir, runId, phase);
+  if (!p) return;
+  try {
+    atomicWriteText(p, capPhaseOutput(text ?? ""));
+  } catch {
+    /* best-effort persistence */
+  }
+}
+
+/** Read one phase's preserved output; `undefined` when absent. */
+export function readPhaseOutput(
+  dir: string | null | undefined,
+  runId: string,
+  phase: string,
+): string | undefined {
+  const p = phaseOutputPath(dir, runId, phase);
+  if (!p) return undefined;
+  try {
+    return readFileSync(p, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read every COMPLETED phase's preserved output for a run — the resume
+ * input. The state.json marker's `completedPhases` map drives which
+ * sidecar files are read: a phase is reusable only if the parent recorded
+ * it ok AND the file is still present. Missing marker / malformed JSON /
+ * missing file all degrade to "no preserved outputs" (a resume then
+ * re-runs everything under the same runId). Never throws.
+ */
+export function readCompletedPhaseOutputs(
+  dir: string | null | undefined,
+  runId: string,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!dir || !runId) return out;
+  const completed = readRunState(dir, runId)?.completedPhases;
+  if (!completed || typeof completed !== "object") return out;
+  for (const phase of Object.keys(completed)) {
+    if (!phase || phase === "start" || phase === "end" || phase === "resume")
+      continue;
+    const text = readPhaseOutput(dir, runId, phase);
+    if (text !== undefined) out.set(phase, text);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -541,6 +695,46 @@ export interface InterruptedRun {
   command: string;
   /** Last phase label recorded for the run (for "after phase X"). */
   lastPhase: string;
+  /** Display label from the run's start entry (prompt preview, …). */
+  label?: string;
+  /** Full original command argument from the run's start entry (restart hint). */
+  commandArgs?: string;
+}
+
+/**
+ * A pipeline run that /pipeline-resume can continue. The two resumable
+ * shapes: "interrupted" — start but no terminal end entry (a hard crash /
+ * kill / quit mid-flight); "failed" — a terminal end entry with status
+ * "failed" (a graceful phase failure). Both keep their completed phase
+ * outputs in the sidecar, so a resume re-runs only what is missing.
+ * Completed runs (end "ok") are NOT resumable — nothing is left to do.
+ */
+export interface ResumableRun {
+  runId: string;
+  command: string;
+  /** Display label from the run's start entry (prompt preview, …). */
+  label?: string;
+  /** Full original command argument from the run's start entry. */
+  commandArgs?: string;
+  /** Last phase label recorded for the run (for "after phase X"). */
+  lastPhase: string;
+  outcome: "interrupted" | "failed";
+}
+
+interface BranchRunInfo {
+  runId: string;
+  command: string;
+  label?: string;
+  commandArgs?: string;
+  lastPhase: string;
+  /**
+   * The status of the run's LAST entry when it is a terminal end entry —
+   * last-entry-wins: a /pipeline-resume attempt appends a `resume` entry
+   * AFTER a previous `end` entry, which reopens the run; while that attempt
+   * is in flight (or after it crashes) the run is interrupted again, and a
+   * resumed run that completes ends with its new `end` entry.
+   */
+  terminalStatus?: "ok" | "failed";
 }
 
 interface BranchEntryLike {
@@ -560,68 +754,122 @@ function runStateData(entry: BranchEntryLike): RunStateEntryData | undefined {
 }
 
 /**
- * Scan a session branch (custom entries) for ALL interrupted pipeline runs:
- * every runId that has at least one `pipeline:run-state` entry and NO
- * terminal ("end") entry with status "ok" or "failed" is interrupted.
- * (Completed runs always end with their `end` entry; a hard crash leaves
- * the last entry at whatever the last recorded state was.)
+ * One pass over a session branch collecting per-run ledger info for ALL
+ * `pipeline:run-state` runs (interrupted, failed, completed alike).
  *
  * Return order: the order in which each runId's FIRST entry appears in the
- * branch. Per-run `command` and `lastPhase` are computed from that run's
- * own entries (lastPhase = last non-start/non-end phase label, default
- * "start"; command = from the run's entries).
+ * branch. Per-run `command`/`label`/`commandArgs` come from the run's
+ * entries (start/resume entries carry them), `lastPhase` is the last
+ * non-start/non-resume/non-end phase label (default "start"), and
+ * `terminalStatus` is the status of the run's LAST entry when that entry
+ * is a terminal end entry (last-entry-wins — see ResumableRun).
  *
- * Returns an empty array for clean branches. Never throws on malformed
- * entries.
+ * Never throws on malformed entries.
+ */
+function scanRunsInBranch(branch: readonly unknown[]): BranchRunInfo[] {
+  const firstSeen: string[] = [];
+  const seenSet = new Set<string>();
+  const meta = new Map<
+    string,
+    { command?: string; label?: string; commandArgs?: string }
+  >();
+  const lastEntry = new Map<string, { phase?: unknown; status?: unknown }>();
+  const lastPhase = new Map<string, string>();
+
+  for (const entry of branch ?? []) {
+    const d = runStateData(entry as BranchEntryLike);
+    if (!d) continue;
+    if (!seenSet.has(d.runId)) {
+      seenSet.add(d.runId);
+      firstSeen.push(d.runId);
+      meta.set(d.runId, {
+        command:
+          typeof d.command === "string" && d.command ? d.command : undefined,
+        label: typeof d.label === "string" ? d.label : undefined,
+        commandArgs:
+          typeof d.commandArgs === "string" ? d.commandArgs : undefined,
+      });
+    }
+    lastEntry.set(d.runId, { phase: d.phase, status: d.status });
+    if (
+      typeof d.phase === "string" &&
+      d.phase !== "start" &&
+      d.phase !== "resume" &&
+      d.phase !== "end"
+    ) {
+      lastPhase.set(d.runId, d.phase);
+    }
+  }
+
+  return firstSeen.map((runId) => {
+    const m = meta.get(runId) ?? {};
+    const le = lastEntry.get(runId) ?? {};
+    const terminalStatus =
+      le.phase === "end" && (le.status === "ok" || le.status === "failed")
+        ? le.status
+        : undefined;
+    return {
+      runId,
+      command: m.command ?? "pipeline",
+      label: m.label,
+      commandArgs: m.commandArgs,
+      lastPhase: lastPhase.get(runId) ?? "start",
+      terminalStatus,
+    };
+  });
+}
+
+/**
+ * Scan a session branch (custom entries) for ALL interrupted pipeline runs:
+ * every run whose LAST `pipeline:run-state` entry is not a terminal end
+ * entry (a hard crash leaves the last entry at whatever the last recorded
+ * state was; a /pipeline-resume attempt in flight — or crashed again —
+ * reopens a previously terminal run via its `resume` entry).
+ *
+ * (Completed runs always end with their `end` entry; a run that finished
+ * "failed" is NOT interrupted here — it already reported in-session and is
+ * resumable via resumableRunsInBranch instead.)
+ *
+ * Return order: the order in which each runId's FIRST entry appears in the
+ * branch. Returns an empty array for clean branches. Never throws on
+ * malformed entries.
  */
 export function interruptedRunsInBranch(
   branch: readonly unknown[],
 ): InterruptedRun[] {
-  const entries: RunStateEntryData[] = [];
-  for (const entry of branch ?? []) {
-    const d = runStateData(entry as BranchEntryLike);
-    if (d) entries.push(d);
-  }
-  if (entries.length === 0) return [];
+  return scanRunsInBranch(branch)
+    .filter((r) => r.terminalStatus === undefined)
+    .map(({ runId, command, lastPhase, label, commandArgs }) => ({
+      runId,
+      command,
+      lastPhase,
+      label,
+      commandArgs,
+    }));
+}
 
-  // Identify which runs are terminated (have a terminal end entry).
-  const terminated = new Set<string>();
-  for (const d of entries) {
-    if (d.phase === "end" && (d.status === "ok" || d.status === "failed")) {
-      terminated.add(d.runId);
-    }
-  }
-
-  // Track first-seen order of each runId.
-  const firstSeen: string[] = [];
-  const seenSet = new Set<string>();
-  for (const d of entries) {
-    if (!seenSet.has(d.runId)) {
-      seenSet.add(d.runId);
-      firstSeen.push(d.runId);
-    }
-  }
-
-  const results: InterruptedRun[] = [];
-  for (const runId of firstSeen) {
-    if (terminated.has(runId)) continue;
-    // Compute lastPhase and command from this run's own entries.
-    let lastPhase = "start";
-    let command = "";
-    for (const d of entries) {
-      if (d.runId !== runId) continue;
-      if (typeof d.command === "string" && d.command) command = d.command;
-      if (
-        typeof d.phase === "string" &&
-        d.phase !== "start" &&
-        d.phase !== "end"
-      ) {
-        lastPhase = d.phase;
-      }
-    }
-    results.push({ runId, command, lastPhase });
-  }
-  return results;
+/**
+ * Scan a session branch for all runs /pipeline-resume can continue:
+ * interrupted runs (no terminal end entry) plus gracefully failed runs
+ * (terminal end "failed"). Completed runs (end "ok") are excluded.
+ * `label`/`commandArgs` (when the run's start entry carries them) let the
+ * command list runs and feed a resume without the user retyping anything;
+ * pre-resume runs lack `commandArgs` and the command falls back to
+ * "restart from scratch" for them. Never throws on malformed entries.
+ */
+export function resumableRunsInBranch(
+  branch: readonly unknown[],
+): ResumableRun[] {
+  return scanRunsInBranch(branch)
+    .filter((r) => r.terminalStatus !== "ok")
+    .map((r) => ({
+      runId: r.runId,
+      command: r.command,
+      label: r.label,
+      commandArgs: r.commandArgs,
+      lastPhase: r.lastPhase,
+      outcome: r.terminalStatus === "failed" ? "failed" : "interrupted",
+    }));
 }
 
 /** Ensure the sidecar tree exists (mkdir -p, best-effort, mode 0o700). */
@@ -635,4 +883,148 @@ export function ensureDelegationDir(
   } catch {
     return undefined;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline recovery message (the "what do I do now" notice)
+// ---------------------------------------------------------------------------
+
+/** Facts a recovery notice needs (the in-session and on-restart sites). */
+export interface PipelineRecoveryFacts {
+  /** Ledger command: "deep-plan" | "review" | "review-focused" | "review-project". */
+  command: string;
+  /** Display label: the deep-plan prompt preview / focus preview / "themed code review". */
+  label?: string;
+  runId: string;
+  /** Last phase reached: "start" (nothing completed) or a phase label. */
+  lastPhase?: string;
+  /** Absolute sidecar run dir (`<delegations>/<session>/<runId>`); undefined for in-memory sessions (nothing persisted). */
+  runDir?: string;
+  /** How the run stopped: a phase failure (default) or cancel/abort/crash. */
+  kind?: "failed" | "interrupted";
+  /** The failure reason (phase error / abort reason) — shown verbatim. */
+  reason?: string;
+  /** Completed phase count (in-session notices know it; restart notices omit it). */
+  completed?: number;
+  /** Total phase count for this command. */
+  total?: number;
+  /** Full original command argument — the restart-from-scratch hint (previewed). */
+  commandArgs?: string;
+  /** Orphan runs only: the session dir name the run belongs to (open that session to resume). */
+  sessionHint?: string;
+}
+
+/** Max chars of the original argument shown in the restart-from-scratch hint. */
+const RECOVERY_ARGS_PREVIEW_MAX = 60;
+
+/**
+ * The exact command that restarts the pipeline from scratch (fresh run, no
+ * carry-over): argument-less commands restart bare; deep-plan / focused
+ * review embed the original argument (previewed — a truncated preview is
+ * still recognizable, and the primary recovery path is the resume, which
+ * never needs the argument typed). Runs recorded before resume support
+ * lack the argument — the placeholder says to re-enter it.
+ */
+export function freshRestartCommand(
+  command: string,
+  commandArgs?: string,
+): string {
+  if (command === "deep-plan" || command === "review-focused") {
+    const arg = (commandArgs ?? "").trim();
+    if (!arg)
+      return `/${command} <${command === "deep-plan" ? "prompt" : "focus"}>`;
+    const preview =
+      arg.length <= RECOVERY_ARGS_PREVIEW_MAX
+        ? arg
+        : arg.slice(0, RECOVERY_ARGS_PREVIEW_MAX) + "…";
+    return `/${command} "${preview}"`;
+  }
+  return `/${command}`;
+}
+
+function recoveryDisplay(command: string, label?: string): string {
+  switch (command) {
+    case "deep-plan":
+      return label ? `Deep plan "${label}"` : "Deep plan";
+    case "review-focused":
+      return label
+        ? `Focused themed review on: "${label}"`
+        : "Focused themed review";
+    case "review-project":
+      return "Project-wide themed review";
+    case "review":
+      return "Themed code review";
+    default:
+      return label ? `${command} "${label}"` : command;
+  }
+}
+
+/**
+ * The recovery TAIL: the "what do I do now" lines every pipeline failure
+ * notice carries — how to RESUME the same run reusing the done phases
+ * (`/pipeline-resume <runId>`), where the done outputs are preserved, and
+ * how to restart from scratch (the exact command with the original
+ * argument). The in-session failure notices (mode-commands/pipeline.ts)
+ * build their own first line (phase + reason, matching the pre-resume
+ * wording) and append these; the on-restart notices (delegation-log
+ * extension) use pipelineRecoveryMessage, which adds the first line.
+ *
+ * In-memory sessions (no `runDir`) cannot be resumed — the lines say so
+ * instead of pointing at a dir that does not exist.
+ */
+export function pipelineRecoveryTail(f: PipelineRecoveryFacts): string[] {
+  const lines: string[] = [];
+  if (f.runDir) {
+    lines.push(
+      `Resume where it left off: ${
+        f.sessionHint ? "open that session, then " : ""
+      }/pipeline-resume ${f.runId} (reuses the done phases, re-runs the rest).`,
+    );
+    const count =
+      typeof f.completed === "number" && typeof f.total === "number"
+        ? ` (${f.completed}/${f.total} phases)`
+        : "";
+    lines.push(`Done outputs preserved at ${f.runDir}${count}.`);
+  } else {
+    lines.push(
+      "No sidecar outputs were recorded for this run (in-memory session) — it cannot be resumed.",
+    );
+  }
+  if (f.command) {
+    lines.push(
+      `Restart from scratch: ${freshRestartCommand(f.command, f.commandArgs)}`,
+    );
+  }
+  return lines;
+}
+
+/**
+ * The full on-restart interruption notice: a first line describing what
+ * happened (phase reached, any reason, orphan/session context) plus the
+ * recovery tail (see pipelineRecoveryTail). This is the message the
+ * delegation-log extension prints when a session (re)starts and a pipeline
+ * run in it has no terminal ledger entry.
+ */
+export function pipelineRecoveryMessage(f: PipelineRecoveryFacts): string {
+  const display = recoveryDisplay(f.command, f.label);
+  const phase =
+    f.lastPhase && f.lastPhase !== "start" && f.lastPhase !== "startup"
+      ? f.lastPhase
+      : undefined;
+  const reason = f.reason ? `: ${f.reason}` : "";
+  let phrase: string;
+  if (f.kind === "failed") {
+    phrase = phase
+      ? `${phase} phase failed${reason}`
+      : `could not start${reason}`;
+  } else {
+    phrase = phase
+      ? `was interrupted after ${phase}${reason ? ` (${reason})` : ""}`
+      : `was interrupted before any phase completed${
+          reason ? ` (${reason})` : ""
+        }`;
+  }
+  if (f.sessionHint) phrase += ` (session ${f.sessionHint})`;
+  const firstLine = `${f.sessionHint ? "Orphaned " : ""}${display} ${phrase}.`;
+  return [firstLine, ...pipelineRecoveryTail(f)].join("\n");
 }

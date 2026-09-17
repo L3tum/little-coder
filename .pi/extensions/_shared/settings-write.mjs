@@ -54,12 +54,12 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import lockfile from "proper-lockfile";
-import { atomicWriteJson } from "./atomic-write.mjs";
+import { atomicWriteJson, atomicWriteText } from "./atomic-write.mjs";
 
-// Re-exported for the TS importers (settings-write.d.mts declares it): the
-// implementation lives in atomic-write.mjs (shared with the lock-free
+// Re-exported for the TS importers (settings-write.d.mts declares them):
+// the implementations live in atomic-write.mjs (shared with the lock-free
 // launcher cache writer).
-export { atomicWriteJson };
+export { atomicWriteJson, atomicWriteText };
 
 const SETTINGS_LOCK_MAX_ATTEMPTS = 10;
 const SETTINGS_LOCK_DELAY_MS = 20;
