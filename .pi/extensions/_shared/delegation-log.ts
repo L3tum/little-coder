@@ -289,9 +289,13 @@ export interface OrphanedRun {
 }
 
 /**
- * A pipeline phase is budgeted at 30 minutes (resolvePhaseTimeoutMs) and a
- * whole run is minutes to tens of minutes — a `running` marker older than
- * this has no live run behind it (the process died).
+ * A pipeline run is only live while its owning process is alive, and a run
+ * wedged for 24 h without user intervention is treated as dead for scan
+ * purposes — the per-phase watchdog is disabled by default (no time budget
+ * bounds a phase), so a wedged-but-attached run is the only way a marker
+ * this old could still be live. The worst case is one spurious "interrupted
+ * run" notification about an abandoned wedged run; the notified.json dedupe
+ * keeps it a one-time notice.
  */
 export const ORPHAN_RUNNING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 

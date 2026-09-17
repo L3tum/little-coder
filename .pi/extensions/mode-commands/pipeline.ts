@@ -206,18 +206,23 @@ export function childPipelineController(
   return child;
 }
 
-// Per-phase watchdog: a phase running longer than this is treated as wedged
-// (even a whole-codebase review finishes in minutes, not half an hour).
-export const DEFAULT_PIPELINE_PHASE_TIMEOUT_MS = 30 * 60 * 1000;
+// Per-phase watchdog: when enabled (>0), a phase running longer than this is
+// treated as wedged and aborted. DISABLED by default (0) — a wedged phase is
+// stopped only by a user cancel (or the bounded concurrency queue wait for
+// queued phases), not by a time budget. Set LITTLE_CODER_PIPELINE_PHASE_TIMEOUT_MS
+// to a positive millisecond value (e.g. 1800000 = 30 min, the former default)
+// to re-enable it.
+export const DEFAULT_PIPELINE_PHASE_TIMEOUT_MS = 0;
 export const PIPELINE_PHASE_TIMEOUT_ENV =
   "LITTLE_CODER_PIPELINE_PHASE_TIMEOUT_MS";
 
 /**
- * Resolve the per-phase pipeline watchdog timeout. Defaults to 30 minutes so
- * a wedged child can never block the command handler forever; 0 disables it
- * (documented escape hatch for genuinely long phases); invalid values fall
- * back to the default (with a warning, matching the depth.ts env parsing)
- * rather than silently disabling the watchdog.
+ * Resolve the per-phase pipeline watchdog timeout. Defaults to 0 (disabled):
+ * pipeline phases run without a time budget, and a wedged phase is stopped
+ * only by a user cancel. A positive value (milliseconds) enables the
+ * watchdog — e.g. 1800000 for the former 30-minute default. Invalid values
+ * fall back to the default (with a warning, matching the depth.ts env
+ * parsing).
  */
 export function resolvePhaseTimeoutMs(): number {
   const raw = process.env[PIPELINE_PHASE_TIMEOUT_ENV];
@@ -227,7 +232,7 @@ export function resolvePhaseTimeoutMs(): number {
   const parsed = parseNonNegativeInt(raw);
   if (parsed === null) {
     console.warn(
-      `[pi-pipeline] Ignoring invalid ${PIPELINE_PHASE_TIMEOUT_ENV}="${raw}". Expected a non-negative integer (0 disables the watchdog).`,
+      `[pi-pipeline] Ignoring invalid ${PIPELINE_PHASE_TIMEOUT_ENV}="${raw}". Expected a non-negative integer (positive value in ms enables the watchdog; 0 disables it, which is the default).`,
     );
     return DEFAULT_PIPELINE_PHASE_TIMEOUT_MS;
   }
@@ -244,9 +249,10 @@ export function resolvePhaseTimeoutMs(): number {
  * delegation depth gets the same ceiling on pipeline children instead of
  * hardcoded maxDepth:3.
  *
- * A per-phase watchdog (resolvePhaseTimeoutMs) aborts the phase's controller
- * if the child exceeds the budget — the only guaranteed escape when the host
- * provides no live abort signal (the idle-command case). Failure-fast
+ * When enabled (resolvePhaseTimeoutMs() > 0 — disabled by default), a
+ * per-phase watchdog aborts the phase's controller if the child exceeds the
+ * budget; with it disabled, a wedged phase is stopped only by a user cancel
+ * (or the bounded queue wait for a phase still queued). Failure-fast
  * pipelines pass the shared pipeline controller (a wedged phase sinks the
  * run); failure-tolerant ones pass a per-phase child
  * (childPipelineController) so a wedged phase takes down only itself.

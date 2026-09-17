@@ -125,10 +125,35 @@ export function isResultError(r: SingleResult): boolean {
   return !isResultSuccess(r);
 }
 
-/** Reconcile process exit status with semantic completion observed from Pi's event stream. */
+/**
+ * Human-readable text for an AbortController's `reason` (typically an Error
+ * or a string). Returns undefined when the reason carries no text (undefined,
+ * an empty/whitespace string, or an Error with an empty message) — callers
+ * treat that as "no explicit reason" and keep the generic message.
+ */
+export function describeAbortReason(reason: unknown): string | undefined {
+  if (reason instanceof Error) {
+    const text = reason.message.trim();
+    return text.length > 0 ? text : undefined;
+  }
+  if (typeof reason === "string") {
+    const text = reason.trim();
+    return text.length > 0 ? text : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Reconcile process exit status with semantic completion observed from Pi's
+ * event stream. `abortReason` (the aborting controller's `reason`) is
+ * surfaced in the abort message when it carries text — so e.g. a pipeline
+ * phase-watchdog abort reports "Subagent was aborted: RESEARCH exceeded the
+ * 1800000 ms phase timeout" instead of an undiagnosable generic line.
+ */
 export function normalizeCompletedResult(
   result: SingleResult,
   wasAborted: boolean,
+  abortReason?: unknown,
 ): SingleResult {
   const hasSemanticSuccess = hasSemanticCompletion(result);
 
@@ -136,14 +161,21 @@ export function normalizeCompletedResult(
     if (hasSemanticSuccess) {
       result.exitCode = 0;
       if (result.stopReason === "aborted") result.stopReason = undefined;
-      if (result.errorMessage === "Subagent was aborted.") {
+      // Clear the abort message stamped by the runner — including any
+      // reason-suffixed variant (the child finished semantically before the
+      // abort landed, so the abort is noise).
+      if (result.errorMessage?.startsWith("Subagent was aborted")) {
         result.errorMessage = undefined;
       }
     } else {
+      const reason = describeAbortReason(abortReason);
+      const message = reason
+        ? `Subagent was aborted: ${reason}`
+        : "Subagent was aborted.";
       result.exitCode = 130;
       result.stopReason = "aborted";
-      result.errorMessage = "Subagent was aborted.";
-      if (!result.stderr.trim()) result.stderr = "Subagent was aborted.";
+      result.errorMessage = message;
+      if (!result.stderr.trim()) result.stderr = message;
     }
     return result;
   }

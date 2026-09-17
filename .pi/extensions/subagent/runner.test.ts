@@ -546,6 +546,26 @@ describe("runAgent global concurrency gate", () => {
     expect(releaseSlotMock).not.toHaveBeenCalled();
   });
 
+  it("aborted before the borrow with a reason: the reason is surfaced", async () => {
+    getProcessSlotIdMock.mockReturnValue("session-slot");
+    const controller = new AbortController();
+    controller.abort(new Error("user cancel"));
+    borrowSlotMock.mockResolvedValue({ ok: true, borrowed: true });
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "short task",
+      signal: controller.signal,
+    });
+    expect(result.stopReason).toBe("error");
+    expect(result.errorMessage).toBe(
+      "Aborted while waiting for a global concurrency slot: user cancel",
+    );
+    expect(startedSubprocesses).toHaveLength(0);
+    expect(unborrowSlotMock).toHaveBeenCalledWith("session-slot", process.pid);
+  });
+
   it("early-return failure paths (unknown agent) never touch the slot pool", async () => {
     const result = await runAgent({
       ...baseOpts,

@@ -593,6 +593,51 @@ describe("normalizeCompletedResult", () => {
     expect(r.stderr).toBe("Subagent was aborted.");
   });
 
+  it("aborted + reason: the reason is surfaced in the message", () => {
+    const r = makeResult({ exitCode: 130, messages: [] });
+    normalizeCompletedResult(
+      r,
+      true,
+      new Error("RESEARCH exceeded the 1800000 ms phase timeout"),
+    );
+    expect(r.exitCode).toBe(130);
+    expect(r.stopReason).toBe("aborted");
+    expect(r.errorMessage).toBe(
+      "Subagent was aborted: RESEARCH exceeded the 1800000 ms phase timeout",
+    );
+    expect(r.stderr).toBe(
+      "Subagent was aborted: RESEARCH exceeded the 1800000 ms phase timeout",
+    );
+  });
+
+  it("aborted + reason-less abort (undefined/blank reason): generic message unchanged", () => {
+    const r1 = makeResult({ exitCode: 130, messages: [] });
+    normalizeCompletedResult(r1, true, undefined);
+    expect(r1.errorMessage).toBe("Subagent was aborted.");
+    const r2 = makeResult({ exitCode: 130, messages: [] });
+    normalizeCompletedResult(r2, true, "   ");
+    expect(r2.errorMessage).toBe("Subagent was aborted.");
+    const r3 = makeResult({ exitCode: 130, messages: [] });
+    normalizeCompletedResult(r3, true, new Error(""));
+    expect(r3.errorMessage).toBe("Subagent was aborted.");
+  });
+
+  it("aborted + semantic success + reason: the suffixed message is still cleared", () => {
+    const r = makeResult({
+      exitCode: 130,
+      stopReason: "aborted" as const,
+      errorMessage: "Subagent was aborted: phase timeout",
+      sawAgentEnd: true,
+      messages: [
+        { role: "assistant", content: [{ type: "text", text: "done" }] },
+      ],
+    });
+    normalizeCompletedResult(r, true, new Error("phase timeout"));
+    expect(r.exitCode).toBe(0);
+    expect(r.stopReason).toBeUndefined();
+    expect(r.errorMessage).toBeUndefined();
+  });
+
   it("exitCode > 0 + clean semantic success: exitCode → 0, stopReason cleared", () => {
     // The child produced a real final answer (clean stop + text +
     // agent_end) but exited non-zero for an unrelated shutdown reason —

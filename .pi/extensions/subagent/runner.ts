@@ -35,6 +35,7 @@ import {
   type DelegationMode,
   type SingleResult,
   type SubagentDetails,
+  describeAbortReason,
   emptyUsage,
   getFinalOutput,
   isResultError,
@@ -673,11 +674,16 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
   // while queued returns a failure result (nothing held).
   const abortBeforeSpawn = (cleanup: () => void): SingleResult => {
     cleanup();
+    // Surface the aborting controller's reason (e.g. the pipeline phase
+    // watchdog's "exceeded the … ms phase timeout", or a user cancel) so
+    // the queued-abort message is diagnosable on its own.
+    const reason = describeAbortReason(signal?.reason);
+    const base = "Aborted while waiting for a global concurrency slot";
     return makeFailureResult(
       agent.name,
       agent.source,
       task,
-      "Aborted while waiting for a global concurrency slot.",
+      reason ? `${base}: ${reason}` : `${base}.`,
       agent.model,
     );
   };
@@ -968,7 +974,11 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     });
 
     attemptResult.exitCode = exitCode;
-    const normalized = normalizeCompletedResult(attemptResult, wasAborted);
+    const normalized = normalizeCompletedResult(
+      attemptResult,
+      wasAborted,
+      signal?.reason,
+    );
     // Caller-owned sidecar: carry the attempt's ACTUAL path back (the runner
     // never deletes it — the `finally` below only cleans the *TmpDir locals).
     if (attemptTranscriptPath)

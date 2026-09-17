@@ -1986,21 +1986,23 @@ describe("pipeline helpers (direct unit tests)", () => {
     );
   });
 
-  it("resolvePhaseTimeoutMs: default, explicit 0 (disabled), valid, and invalid", async () => {
+  it("resolvePhaseTimeoutMs: default (0, disabled), explicit value, and invalid", async () => {
     const {
       resolvePhaseTimeoutMs,
       DEFAULT_PIPELINE_PHASE_TIMEOUT_MS,
       PIPELINE_PHASE_TIMEOUT_ENV,
     } = await import("./pipeline.ts");
     try {
+      // The default is 0 (disabled): phases run without a time budget.
+      expect(DEFAULT_PIPELINE_PHASE_TIMEOUT_MS).toBe(0);
       vi.stubEnv(PIPELINE_PHASE_TIMEOUT_ENV, "");
       expect(resolvePhaseTimeoutMs()).toBe(DEFAULT_PIPELINE_PHASE_TIMEOUT_MS);
-      // 0 is the documented escape hatch: the watchdog is disabled.
+      // 0 is the default: the watchdog is explicitly disabled.
       vi.stubEnv(PIPELINE_PHASE_TIMEOUT_ENV, "0");
       expect(resolvePhaseTimeoutMs()).toBe(0);
       vi.stubEnv(PIPELINE_PHASE_TIMEOUT_ENV, "1234");
       expect(resolvePhaseTimeoutMs()).toBe(1234);
-      // Invalid values fall back to the default (not to "disabled").
+      // Invalid values fall back to the default (0 — disabled), with a warning.
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       try {
         for (const invalid of ["12.5", "abc", "-5", ""] as const) {

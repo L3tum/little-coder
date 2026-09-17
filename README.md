@@ -79,6 +79,10 @@ Use `/review` (changes only), `/review-project` or `/review-focused` for a subag
 
 Every subagent run and every `/deep-plan`/`/review*` pipeline phase is recorded in the session itself as compact ledger entries (visible in `/resume`), and spawn-mode child transcripts are persisted as sidecars under `~/.little-coder/delegations/<session>/` so a run that crashes mid-flight is detected on the next launch (a one-line notice points at the preserved outputs — re-run the command to retry). The dir holds only your delegation artifacts, is not pruned automatically (like pi's own session files), and is safe to delete at any time.
 
+Pipeline phases run **without a time budget by default**: a wedged phase (e.g. a local model that stops producing output) is stopped only by cancelling the run (Esc). If you want a per-phase watchdog, set `LITTLE_CODER_PIPELINE_PHASE_TIMEOUT_MS` to a positive value in milliseconds (e.g. `1800000` for the former 30-minute default): a phase over budget is aborted and reported as a phase failure — in failure-tolerant fan-outs (the parallel reviews) only the wedged phase is affected. Invalid values fall back to the default (disabled) with a warning.
+
+Aborted subagent runs report the **reason** they were aborted instead of a bare "Subagent was aborted.": e.g. `Subagent was aborted: RESEARCH exceeded the 1800000 ms phase timeout` (watchdog) or `Aborted while waiting for a global concurrency slot: user cancel` (a run that was still queued for a slot when the cancel landed).
+
 little-coder uses reflection-generated skills and breadcrumbs for reusable session learning. Use `/reflect`, `/reflect-review`, `/breadcrumbs`, `/skills`, and `/promote-user-skill` to draft, review, search, load, and promote reusable guidance. Reflection writes accepted drafts to user-level `~/.pi/skills/<skill>/SKILL.md`; `/promote-user-skill [skill]` copies stable user skills into repo `skills/user/<skill>/` after duplicate checks so they can be packaged.
 
 Use `/usage` for the inline usage dashboard and `/insights` for the vendored Pi Insights report.

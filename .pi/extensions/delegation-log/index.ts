@@ -26,10 +26,11 @@
  *        age-gated orphan scan; a `running` marker started by an earlier
  *        process is necessarily dead — a fresh crash — and notifies now;
  *    (b) ORPHAN scan — on-disk state.json markers still `running` older than
- *        24 h (a pipeline never legitimately runs that long given the
- *        per-phase watchdog): the crash signature for the fresh-session
- *        window where the ledger entries were never flushed. It is
- *        scheduled with `setImmediate` so the synchronous walk over every
+ *        24 h: the crash signature for the fresh-session window where the
+ *        ledger entries were never flushed (a run whose owning process died
+ *        cannot legitimately keep running — with the per-phase watchdog
+ *        disabled by default, there is no time budget to bound it either). It
+ *        is scheduled with `setImmediate` so the synchronous walk over every
  *        session dir cannot stall session startup.
  *
  *    Both are best-effort and notification-only (re-run the command to
