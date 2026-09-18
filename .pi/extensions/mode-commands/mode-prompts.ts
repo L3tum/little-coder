@@ -504,6 +504,10 @@ ${themedFindings}`;
 // Short STATIC mode prompt for the pipeline-driven review commands. The
 // pipelines now run programmatically and the main agent receives exactly one
 // finished result, so the prompt only has to say what to do with that result.
+// The wording is CARRIER-AGNOSTIC on purpose: the mode prompt is delivered as
+// the session's system prompt (fresh session) OR as a user message appended
+// to the transcript (mid-session — the system prompt is left untouched), and
+// the report always arrives as its own (data-fenced) user message.
 // The review prompt deliberately does NOT contain "Deep Plan Pipeline" — the
 // mode-switch contract requires entering any other mode to leave the deep-plan
 // prompt behind.
@@ -518,14 +522,28 @@ export function staticReviewPrompt(scope: "code" | "project"): string {
       : "7 themed reviewers";
   return `## ${heading}
 
-The themed ${scope === "project" ? "project-wide " : ""}code review pipeline ran programmatically in subagents (${scopePhrase}, then one synthesis). The follow-up user message is the finished synthesis report — present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
+The themed ${scope === "project" ? "project-wide " : ""}code review pipeline ran programmatically in subagents (${scopePhrase}, then one synthesis). The finished synthesis report is delivered as its own user message (data-fenced by the pipeline) — present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
 }
 
 export const STATIC_REVIEW_PROMPT = staticReviewPrompt("code");
 export const STATIC_REVIEW_PROJECT_PROMPT = staticReviewPrompt("project");
 
+// Short STATIC mode prompt for /review-quick. Like the other pipeline review
+// prompts it only points at the report user message (which carries the
+// finished report); the scope is a SINGLE REVIEW subagent over the current
+// changes (no themed fan-out, no synthesis). Carrier-agnostic wording (system
+// prompt or appended user message). Same deep-plan contract: must
+// NOT contain "Deep Plan Pipeline" (entering any other mode leaves the
+// deep-plan prompt behind).
+export function staticQuickReviewPrompt(): string {
+  return `## Quick Code Review
+
+The quick code review ran programmatically as a single REVIEW subagent over the current changes (no themed fan-out, no synthesis). The finished review report is delivered as its own user message (data-fenced by the pipeline) — present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the review; do not implement fixes unless asked.`;
+}
+export const STATIC_QUICK_REVIEW_PROMPT = staticQuickReviewPrompt();
+
 // Short STATIC mode prompt for /review-focused. Like the themed-review
-// prompts it only points at the follow-up user message (which carries the
+// prompts it only points at the report user message (which carries the
 // finished report); the focus is embedded so the mode records what was
 // reviewed. /review-focused runs the SAME themed pipeline as /review (7
 // themed reviewers + one synthesis), just with every phase given special
@@ -534,5 +552,21 @@ export const STATIC_REVIEW_PROJECT_PROMPT = staticReviewPrompt("project");
 export function staticFocusedReviewPrompt(focusText: string): string {
   return `## Focused Code Review
 
-The focused code review pipeline ran programmatically in subagents (the same 7 themed reviewers as /review, all given special attention to: "${focusText}", then one synthesis). The follow-up user message is the finished synthesis report — present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
+The focused code review pipeline ran programmatically in subagents (the same 7 themed reviewers as /review, all given special attention to: "${focusText}", then one synthesis). The finished synthesis report is delivered as its own user message (data-fenced by the pipeline) — present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
+}
+
+/**
+ * Frame for a mode prompt delivered as a USER message instead of a system
+ * prompt (mid-session mode switch: the session already has history, so its
+ * system prompt is left untouched and the mode instructions are appended to
+ * the end of the transcript). The message is user-initiated (a mode command
+ * the user ran in this session), so — unlike subagent output — it carries
+ * real instructions, framed as such.
+ */
+export function modeUserMessage(modeName: string, prompt: string): string {
+  return (
+    `[MODE: ${modeName}] — entered via a mode command in this session; you are now in ${modeName} mode. ` +
+    `The session's system prompt is intentionally unchanged (this session already had history). ` +
+    `Until the user switches modes again (e.g. /mode code), follow the mode instructions below.\n\n${prompt}`
+  );
 }

@@ -104,7 +104,7 @@ export interface DelegationEntryData {
 /** Data shape of a `pipeline:run-state` entry. */
 export interface RunStateEntryData {
   runId: string;
-  /** Command discriminator: "review" | "review-focused" | "review-project" | "deep-plan". */
+  /** Command discriminator: "review" | "review-quick" | "review-focused" | "review-project" | "deep-plan". */
   command: string;
   /** "start" | a phase label | "resume" | "end". */
   phase: string;
@@ -891,7 +891,7 @@ export function ensureDelegationDir(
 
 /** Facts a recovery notice needs (the in-session and on-restart sites). */
 export interface PipelineRecoveryFacts {
-  /** Ledger command: "deep-plan" | "review" | "review-focused" | "review-project". */
+  /** Ledger command: "deep-plan" | "review" | "review-quick" | "review-focused" | "review-project". */
   command: string;
   /** Display label: the deep-plan prompt preview / focus preview / "themed code review". */
   label?: string;
@@ -952,6 +952,8 @@ function recoveryDisplay(command: string, label?: string): string {
         : "Focused themed review";
     case "review-project":
       return "Project-wide themed review";
+    case "review-quick":
+      return "Quick code review";
     case "review":
       return "Themed code review";
     default:

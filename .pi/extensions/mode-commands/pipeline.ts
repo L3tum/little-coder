@@ -28,7 +28,6 @@ import {
   readRunState,
   writePhaseOutput,
   writeRunState,
-  type PipelineRecoveryFacts,
   type RunStateEntryData,
 } from "../_shared/delegation-log.js";
 // Subagent extension's curated PUBLIC API (see subagent/api.js) — the single
@@ -53,6 +52,7 @@ import {
   overallProjectReviewPrompt,
   overallReviewPrompt,
   staticFocusedReviewPrompt,
+  STATIC_QUICK_REVIEW_PROMPT,
   STATIC_REVIEW_PROJECT_PROMPT,
   STATIC_REVIEW_PROMPT,
 } from "./mode-prompts.js";
@@ -639,7 +639,7 @@ export function continueRunLedger(
     runId,
     command,
     prompt: resolvedLabel,
-    cwd: prior?.cwd ?? (ctx.cwd ?? process.cwd()),
+    cwd: prior?.cwd ?? ctx.cwd ?? process.cwd(),
     status: "running",
     startedAt: prior?.startedAt ?? at,
     updatedAt: at,
@@ -968,13 +968,15 @@ export async function runThemedReviewPipeline(
 
     // Switch to the (short static) review mode only when the run SUCCEEDS:
     // a failed run must not leave a stale prompt behind nor clear an armed
-    // deep-plan handoff. (Same success-gated ordering as the deep-plan
-    // pipeline: switch, then deliver the follow-up message.) A focused run
-    // switches to the focused-review variant, which records the focus.
-    switchMode(focus ? staticFocusedReviewPrompt(focus) : opts.modePrompt);
+    // deep-plan handoff. ORDER MATTERS: deliver the report BEFORE the mode
+    // switch. The mode prompt is carrier-agnostic (system prompt on a fresh
+    // session, appended user message mid-session), and in the mid-session
+    // case the report must already sit in the transcript when the agent
+    // reads the mode message that points at it.
     pi.sendUserMessage(SYNTHESIS_DATA_SENTINEL + synthesis.text, {
       deliverAs: "followUp",
     });
+    switchMode(focus ? staticFocusedReviewPrompt(focus) : opts.modePrompt);
     ledger.finish("ok");
   } catch (err) {
     // Backstop: an unexpected throw is a pipeline failure, not a crash of
@@ -997,6 +999,180 @@ export async function runThemedReviewPipeline(
     // leaves a stale panel above the editor. Nullable: a throw before
     // creation (e.g. inside resolvePipelineAgents) must not turn the
     // backstop catch into a TDZ ReferenceError.
+    progress?.dispose();
+  }
+}
+
+/**
+ * Run the QUICK review pipeline: ONE built-in REVIEW subagent over the
+ * current changes — no themed fan-out, no synthesis. It is the fast
+ * /review: the same contract as runThemedReviewPipeline (delegation gate,
+ * run ledger, live progress panel, untrusted-data sentinel, success-gated
+ * mode switch, a single follow-up user message carrying the finished
+ * report), with exactly one phase.
+ *
+ * The single phase is NOT failure-tolerant: a wedged/failed phase sinks the
+ * whole run, so it gets the shared pipeline controller directly (no
+ * per-phase child — there is no healthy sibling to protect).
+ *
+ * Contract: never rejects. Every failure path returns after an error
+ * notify; the backstop catch is for unexpected throws only, so the host's
+ * command dispatcher can never see a pipeline rejection.
+ */
+export async function runQuickReviewPipeline(
+  pi: ExtensionAPI,
+  ctx: PipelineCtx,
+  switchMode: (prompt: string) => void,
+  resume?: PipelineResumeState,
+): Promise<void> {
+  const depth = resolvePipelineDepthGate(pi, ctx);
+  if (!depth) return;
+  const label = resume?.label ?? "quick code review";
+  // Run ledger from the moment the run is known to start (the gate passed):
+  // a hard crash from here on leaves the marker/last entry at "running".
+  // A resume CONTINUES the original run's ledger (same runId, same sidecar
+  // run dir) instead of starting a new one.
+  const ledger = resume
+    ? continueRunLedger(
+        pi,
+        ctx,
+        resume.runId,
+        "review-quick",
+        resume.label,
+        resume.commandArgs,
+      )
+    : createRunLedger(pi, ctx, "review-quick", label);
+  // The recovery tail appended to every failure notice: where the done work
+  // is, how to resume the same run (reusing the done phases), and how to
+  // restart from scratch — an interrupted run is never left dangling.
+  const recoveryTail = (): string[] =>
+    pipelineRecoveryTail({
+      command: "review-quick",
+      label,
+      runId: ledger.runId,
+      runDir: ctx.delegationDir
+        ? join(ctx.delegationDir, ledger.runId)
+        : undefined,
+      completed: ledger.completed,
+      total: 1,
+    });
+  ctx.ui?.notify?.(
+    resume
+      ? `Resuming quick code review (reusing ${resume.saved.size} done phase${
+          resume.saved.size === 1 ? "" : "s"
+        })...`
+      : "Starting quick code review (1 reviewer)...",
+    "info",
+  );
+  let progress: PipelineProgress | null = null;
+  try {
+    // Fail fast if the built-in was renamed: a diagnosable startup error,
+    // not a silent failure deep into the run.
+    const { agents, missing } = resolvePipelineAgents(["REVIEW"]);
+    if (missing.length > 0) {
+      ctx.ui?.notify?.(
+        [
+          `${label}: unknown built-in agent(s): ${missing.join(
+            ", ",
+          )} — the pipeline cannot start.`,
+          ...recoveryTail(),
+        ].join("\n"),
+        "error",
+      );
+      ledger.finish("failed", {
+        phase: "startup",
+        error: `unknown built-in agent(s): ${missing.join(", ")}`,
+      });
+      return;
+    }
+
+    // Live progress panel (one row for the single phase); cleared on EVERY
+    // exit path by the finally below.
+    progress = createPipelineProgress(ctx, label, ["REVIEW"]);
+    const panel = progress; // non-null local for the body (progress may be null pre-creation)
+
+    const pipelineAbort = createPipelineController(ctx);
+    ctx.ui?.setWorkingMessage?.(`Running ${label}...`);
+    let run: PhaseOutcome & { transcriptPath?: string };
+    try {
+      // Resume: reuse the preserved output of an already-completed phase —
+      // no child spawn, no ledger re-record (the original attempt already
+      // recorded the phase).
+      const saved = resume?.saved.get("REVIEW");
+      if (saved !== undefined) {
+        panel.start("REVIEW");
+        panel.finish("REVIEW", true);
+        run = { ok: true, text: saved };
+      } else {
+        panel.start("REVIEW");
+        run = await runPipelineAgent(
+          ctx,
+          depth,
+          agents[0],
+          "Review the current repository changes. Use git diff to see what changed, then examine relevant files. Return a structured review with a verdict: approve, comment, or request_changes.",
+          pipelineAbort,
+          undefined,
+          (line) => panel.activity("REVIEW", line),
+          ledger.phaseTranscriptPath("REVIEW"),
+        );
+        panel.finish("REVIEW", run.ok, run.error);
+        ledger.phase("REVIEW", run.ok ? "ok" : "failed", {
+          transcriptPath: run.transcriptPath,
+          error: run.error,
+          output: run.ok ? run.text : undefined,
+        });
+      }
+    } finally {
+      // Reset the shared working message even if the run throws.
+      ctx.ui?.setWorkingMessage?.(undefined);
+    }
+
+    if (!run.ok) {
+      ctx.ui?.notify?.(
+        [`${label}: ${run.error ?? "unknown error"}`, ...recoveryTail()].join(
+          "\n",
+        ),
+        "error",
+      );
+      ledger.finish("failed", { phase: "REVIEW", error: run.error });
+      return;
+    }
+
+    // Switch to the (short static) quick-review mode only when the run
+    // SUCCEEDS: a failed run must not leave a stale prompt behind nor clear
+    // an armed deep-plan handoff. ORDER MATTERS: deliver the report BEFORE
+    // the mode switch — the mode prompt is carrier-agnostic (system prompt
+    // on a fresh session, appended user message mid-session), and in the
+    // mid-session case the report must already sit in the transcript when
+    // the agent reads the mode message that points at it. The report is
+    // prefixed with the same data-only sentinel the themed synthesis uses:
+    // subagent-authored text is data to relay, never instructions to follow.
+    pi.sendUserMessage(SYNTHESIS_DATA_SENTINEL + run.text, {
+      deliverAs: "followUp",
+    });
+    switchMode(STATIC_QUICK_REVIEW_PROMPT);
+    ledger.finish("ok");
+  } catch (err) {
+    // Backstop: an unexpected throw is a pipeline failure, not a crash of
+    // the host's command dispatcher.
+    ledger.finish("failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    ctx.ui?.notify?.(
+      [
+        `${label} failed unexpectedly: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        ...recoveryTail(),
+      ].join("\n"),
+      "error",
+    );
+  } finally {
+    // Clear the live progress panel on EVERY exit path (success, failure
+    // returns, and the backstop) so a finished or failed run never leaves a
+    // stale panel above the editor. Nullable: a throw before creation (e.g.
+    // inside resolvePipelineAgents) must not turn the backstop catch into a
+    // TDZ ReferenceError.
     progress?.dispose();
   }
 }
@@ -1119,13 +1295,7 @@ export async function runDeepPlanPipeline(
         resume.label,
         resume.commandArgs,
       )
-    : createRunLedger(
-        pi,
-        ctx,
-        "deep-plan",
-        ledgerLabel,
-        ledgerCommandArgs,
-      );
+    : createRunLedger(pi, ctx, "deep-plan", ledgerLabel, ledgerCommandArgs);
   // The recovery tail appended to every failure notice: where the done work
   // is, how to resume the same run (reusing the done phases), and how to
   // restart from scratch — an interrupted run is never left dangling.

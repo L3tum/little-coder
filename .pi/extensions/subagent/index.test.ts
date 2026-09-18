@@ -66,17 +66,22 @@ vi.mock("node:os", async (importOriginal) => {
 
 // runAgent seam for the parallel progress-throttle test: default to the
 // REAL runner, tests replace the child run per task via the behavior hook.
+// `calls` records every runAgent invocation so the /subagent command tests
+// can assert the launch contract (agent, task, mode) without spawning.
 const mockRunAgentState: {
   behavior?: (opts: any) => Promise<SingleResult>;
-} = {};
+  calls: any[];
+} = { calls: [] };
 vi.mock("./runner.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./runner.js")>();
   return {
     ...actual,
-    runAgent: (opts: any) =>
-      mockRunAgentState.behavior
+    runAgent: (opts: any) => {
+      mockRunAgentState.calls.push(opts);
+      return mockRunAgentState.behavior
         ? mockRunAgentState.behavior(opts)
-        : actual.runAgent(opts),
+        : actual.runAgent(opts);
+    },
   };
 });
 
@@ -1411,5 +1416,255 @@ describe("subagent delegation ledger entries", () => {
       expect(call[1].mode).toBe("spawn");
       expect(call[1].transcriptPath).toBe(s.transcriptPath);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /subagent command — manually launch one subagent (the command-path twin of
+// the subagent tool's single mode). No name / unknown name lists the
+// available agents; a valid launch records a delegation entry and delivers
+// the output as a sentinel-prefixed follow-up user message.
+// ---------------------------------------------------------------------------
+describe("/subagent command (manual launch)", () => {
+  let tmp: string;
+  let oldHome: string | undefined;
+  let oldConfigDir: string | undefined;
+  let oldDelRoot: string | undefined;
+  let oldDepth: string | undefined;
+  let oldAncestors: string | undefined;
+
+  async function makeSubagent(): Promise<{
+    commands: Record<
+      string,
+      { handler: (args?: string, ctx?: any) => Promise<void> }
+    >;
+    pi: any;
+  }> {
+    // Fresh module instance so the depth/level gate resolves against the
+    // env THIS test stubbed (the top-level import's gate was resolved
+    // against the ambient env at collection time).
+    vi.resetModules();
+    const mod = await import("./index.ts");
+    const commands: Record<
+      string,
+      { handler: (args?: string, ctx?: any) => Promise<void> }
+    > = {};
+    const { pi } = createMockPi();
+    const p: any = pi;
+    p.registerFlag = vi.fn();
+    p.getFlag = vi.fn(() => undefined);
+    p.registerTool = vi.fn();
+    p.registerCommand = (name: string, def: any) => {
+      commands[name] = def;
+    };
+    p.appendEntry = vi.fn();
+    mod.default(p as never);
+    return { commands, pi: p };
+  }
+
+  function makeCommandCtx(): {
+    ctx: any;
+    notifications: { text: string; level?: string }[];
+  } {
+    const notifications: { text: string; level?: string }[] = [];
+    const ctx: any = {
+      cwd: tmp,
+      hasUI: true,
+      ui: {
+        notify: (text: string, level?: string) =>
+          notifications.push({ text, level }),
+        confirm: vi.fn(async () => true),
+        setWorkingMessage: vi.fn(),
+      },
+      sessionManager: {
+        getHeader: () => ({ type: "header", id: "subagent-cmd-sess" }),
+        getBranch: () => [],
+      },
+      signal: undefined,
+    };
+    return { ctx, notifications };
+  }
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "lc-subagent-cmd-"));
+    oldHome = process.env.HOME;
+    process.env.HOME = tmp;
+    oldConfigDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = join(tmp, "user-config");
+    oldDelRoot = process.env.LITTLE_CODER_DELEGATIONS_DIR;
+    process.env.LITTLE_CODER_DELEGATIONS_DIR = join(tmp, "delegations");
+    oldDepth = process.env.PI_SUBAGENT_DEPTH;
+    oldAncestors = process.env.PI_SUBAGENT_ANCESTORS;
+    delete process.env.PI_SUBAGENT_DEPTH;
+    delete process.env.PI_SUBAGENT_ANCESTORS;
+    mockRunAgentState.calls.length = 0;
+    mockRunAgentState.behavior = undefined;
+    __resetAgentDiscoveryCache();
+  });
+
+  afterEach(() => {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    if (oldConfigDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldConfigDir;
+    if (oldDelRoot === undefined)
+      delete process.env.LITTLE_CODER_DELEGATIONS_DIR;
+    else process.env.LITTLE_CODER_DELEGATIONS_DIR = oldDelRoot;
+    if (oldDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
+    else process.env.PI_SUBAGENT_DEPTH = oldDepth;
+    if (oldAncestors === undefined) delete process.env.PI_SUBAGENT_ANCESTORS;
+    else process.env.PI_SUBAGENT_ANCESTORS = oldAncestors;
+    rmSync(tmp, { recursive: true, force: true });
+    __resetAgentDiscoveryCache();
+    mockRunAgentState.calls.length = 0;
+    mockRunAgentState.behavior = undefined;
+  });
+
+  it("is registered", async () => {
+    const { commands } = await makeSubagent();
+    expect(commands["subagent"]).toBeTruthy();
+  });
+
+  it("no name: usage + the list of available subagents, no run", async () => {
+    const { commands } = await makeSubagent();
+    const { ctx, notifications } = makeCommandCtx();
+    await commands["subagent"].handler(undefined, ctx);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0].level).toBe("info");
+    expect(notifications[0].text).toContain(
+      "Usage: /subagent [--spawn | --fork] <agent name> <task text>",
+    );
+    expect(notifications[0].text).toContain("Available subagents (");
+    // A couple of built-in names must be listed.
+    expect(notifications[0].text).toContain("PLAN");
+    expect(notifications[0].text).toContain("RESEARCH");
+    expect(mockRunAgentState.calls).toHaveLength(0);
+  });
+
+  it("unknown name: warning + the list of available subagents, no run", async () => {
+    const { commands } = await makeSubagent();
+    const { ctx, notifications } = makeCommandCtx();
+    await commands["subagent"].handler("NOPE do a thing", ctx);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0].level).toBe("warning");
+    expect(notifications[0].text).toContain('Unknown agent "NOPE"');
+    expect(notifications[0].text).toContain("Available subagents (");
+    expect(notifications[0].text).toContain("RESEARCH");
+    expect(mockRunAgentState.calls).toHaveLength(0);
+  });
+
+  it("name without a task: usage warning, no run", async () => {
+    const { commands } = await makeSubagent();
+    const { ctx, notifications } = makeCommandCtx();
+    await commands["subagent"].handler("RESEARCH", ctx);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0].level).toBe("warning");
+    expect(notifications[0].text).toContain("A task is required");
+    expect(mockRunAgentState.calls).toHaveLength(0);
+  });
+
+  it("valid launch: one spawn run, a delegation entry, and a sentinel-prefixed follow-up message", async () => {
+    mockRunAgentState.behavior = async (opts) => ({
+      ...result(opts.agentName, 0),
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "SUBAGENT-OUT" }],
+        },
+      ],
+    });
+    const { commands, pi } = await makeSubagent();
+    const { ctx, notifications } = makeCommandCtx();
+    await commands["subagent"].handler("RESEARCH look into the cache bug", ctx);
+
+    // The launch mirrors the tool's single mode: spawn by default, the
+    // task is everything after the name.
+    expect(mockRunAgentState.calls).toHaveLength(1);
+    const call = mockRunAgentState.calls[0];
+    expect(call.agentName).toBe("RESEARCH");
+    expect(call.task).toBe("look into the cache bug");
+    expect(call.delegationMode).toBe("spawn");
+    expect(call.forkSessionSnapshotJsonl).toBeUndefined();
+
+    // A delegation ledger entry was recorded (paths, never transcript text).
+    const entries = (pi.appendEntry.mock.calls as unknown[][]).filter(
+      (c) => c[0] === "subagent:delegation",
+    );
+    expect(entries).toHaveLength(1);
+    expect(entries[0][1]).toMatchObject({
+      agent: "RESEARCH",
+      mode: "spawn",
+      ok: true,
+    });
+
+    // The output is delivered as ONE follow-up user message, framed as
+    // data (the user-message channel is where the agent looks for
+    // instructions), plus a completion notify.
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    const [msg, opts] = pi.sendUserMessage.mock.calls[0] as [string, any];
+    expect(msg).toContain("[SYSTEM-GENERATED SUBAGENT OUTPUT");
+    expect(msg).toContain("RESEARCH");
+    expect(msg).toContain("SUBAGENT-OUT");
+    expect(opts).toEqual({ deliverAs: "followUp" });
+    expect(
+      notifications.some(
+        (n) => n.level === "info" && /RESEARCH finished/.test(n.text),
+      ),
+    ).toBe(true);
+  });
+
+  it("--fork passes the session snapshot to the run", async () => {
+    mockRunAgentState.behavior = async (opts) => result(opts.agentName, 0);
+    const { commands } = await makeSubagent();
+    const { ctx, notifications } = makeCommandCtx();
+    ctx.sessionManager.getBranch = () => [
+      { type: "message", message: { role: "user", content: "earlier turn" } },
+    ];
+    await commands["subagent"].handler(
+      "--fork EXPLORE what changed recently",
+      ctx,
+    );
+    expect(mockRunAgentState.calls).toHaveLength(1);
+    const call = mockRunAgentState.calls[0];
+    expect(call.agentName).toBe("EXPLORE");
+    expect(call.task).toBe("what changed recently");
+    expect(call.delegationMode).toBe("fork");
+    // The snapshot is the session JSONL: header first, then the branch.
+    expect(call.forkSessionSnapshotJsonl).toContain("subagent-cmd-sess");
+    expect(call.forkSessionSnapshotJsonl).toContain("earlier turn");
+    // A fork run with no assistant output reports "finished with no output"
+    // and sends no follow-up message.
+    expect(ctx.ui.setWorkingMessage).toHaveBeenCalled();
+    expect(
+      notifications.some((n) => /finished with no output/.test(n.text)),
+    ).toBe(true);
+  });
+
+  it("failed run: error notify with the failure text, no follow-up message", async () => {
+    mockRunAgentState.behavior = async (opts) =>
+      result(opts.agentName, 1, "RESEARCH failed (simulated)");
+    const { commands, pi } = await makeSubagent();
+    const { ctx, notifications } = makeCommandCtx();
+    await commands["subagent"].handler("RESEARCH something", ctx);
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(
+      notifications.some(
+        (n) =>
+          n.level === "error" &&
+          /RESEARCH failed/.test(n.text) &&
+          n.text.includes("RESEARCH failed (simulated)"),
+      ),
+    ).toBe(true);
+  });
+
+  it("disabled (delegation depth limit reached): error, no run", async () => {
+    process.env.PI_SUBAGENT_DEPTH = "3"; // default maxDepth is 3
+    const { commands } = await makeSubagent();
+    const { ctx, notifications } = makeCommandCtx();
+    await commands["subagent"].handler("RESEARCH something", ctx);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0].level).toBe("error");
+    expect(notifications[0].text).toContain("disabled");
+    expect(mockRunAgentState.calls).toHaveLength(0);
   });
 });

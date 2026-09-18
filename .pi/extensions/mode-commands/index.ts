@@ -10,10 +10,17 @@ import {
 import {
   autoresearchModePrompt,
   executionModePrompt,
+  exploreModePrompt,
   planModePrompt,
+  staticFocusedReviewPrompt,
+  STATIC_QUICK_REVIEW_PROMPT,
+  STATIC_REVIEW_PROJECT_PROMPT,
+  STATIC_REVIEW_PROMPT,
+  modeUserMessage,
 } from "./mode-prompts.js";
 import {
   runDeepPlanPipeline,
+  runQuickReviewPipeline,
   runThemedReviewPipeline,
   type PipelineCtx,
   type PipelineResumeState,
@@ -50,7 +57,7 @@ function pipelineCtx(
   };
 }
 
-function latestPlan(cwd: string): string | undefined {
+function latestPlan(cwd: string): { path: string; text: string } | undefined {
   const dirs = [join(cwd, "plans"), cwd];
   let newest: { path: string; mtime: number } | undefined;
   for (const dir of dirs) {
@@ -64,7 +71,9 @@ function latestPlan(cwd: string): string | undefined {
         newest = { path, mtime: st.mtimeMs };
     }
   }
-  return newest ? readFileSync(newest.path, "utf-8") : undefined;
+  return newest
+    ? { path: newest.path, text: readFileSync(newest.path, "utf-8") }
+    : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -84,6 +93,10 @@ The deep plan pipeline ran programmatically in subagents (research → draft →
 Do NOT implement the plan yourself in the main session — after the plan is approved, follow the handoff rule in that follow-up message exactly (spawn the EXECUTION subagent in spawn mode and relay its summary).`;
 
 let activeModePrompt: string | undefined;
+// Display name of the active mode (footer status + /mode listing). The
+// default ("code") is represented by undefined: the footer only shows a
+// non-default mode, and /mode reports "code (default)" when unset.
+let activeModeName: string | undefined;
 // Whether the post-approval handoff reminder is armed for the current
 // /deep-plan run. It is delivered as a compact hidden message at most ONCE
 // per run (delivered optimistically: if the host drops `result.message` there
@@ -96,29 +109,112 @@ let activeModePrompt: string | undefined;
 let deepPlanHandoffArmed = false;
 let deepPlanHandoffDelivered = false;
 
-// Minimal ctx surface switchSystemPrompt needs (the full pi command context
-// carries more; the mode switcher only touches ui.notify).
+// Footer status key (rendered by the powerline footer's status section).
+const MODE_STATUS_KEY = "mode";
+
+// Minimal ctx surface the mode switcher needs (the full pi command context
+// carries more; switchMode touches ui.notify, ui.setStatus, and
+// sessionManager.getBranch).
 type ModeSwitchCtx = {
   ui?: {
     notify?: (message: string, level?: "info" | "warning" | "error") => void;
+    setStatus?: (key: string, text: string | undefined) => void;
   };
+  /**
+   * The session manager: used to detect a session that ALREADY has
+   * conversation history — such a session keeps its system prompt and
+   * receives the mode prompt as a user message instead (see switchMode).
+   */
+  sessionManager?: { getBranch?: () => unknown[] } | null;
 };
 
-// Enter a mode's system prompt for subsequent turns. Passing `armHandoff`
-// (deep-plan only) arms the one-time post-approval handoff reminder for that
-// run in the SAME call, so mode prompt and handoff state can never desync
-// (any other mode clears it). The handoff RULE is not passed here — it lives
-// in the persistent follow-up user message and is never re-delivered from
-// module state, so this flag is all the mode switcher needs to know.
-function switchSystemPrompt(
+// True when the session's current branch already contains conversation
+// messages — i.e. the agent has been working in this session (a long coding
+// session, etc). A mode switch then must not replace the system prompt.
+function sessionHasMessages(
+  sessionManager?: ModeSwitchCtx["sessionManager"],
+): boolean {
+  const branch = sessionManager?.getBranch?.() ?? [];
+  return branch.some(
+    (entry) =>
+      entry != null &&
+      typeof entry === "object" &&
+      (entry as { type?: unknown }).type === "message",
+  );
+}
+
+// Execution-mode prompt for a mode switch. FRESH session: inline the full
+// plan text into the system prompt (the prompt IS the plan). MID-SESSION: the
+// mode prompt travels as a user message, and inlining a whole plan into the
+// transcript would bloat it — point at the plan file instead.
+function executionModePromptFor(
+  cwd: string,
+  sessionManager?: ModeSwitchCtx["sessionManager"],
+): string {
+  const plan = latestPlan(cwd);
+  if (!plan) return executionModePrompt();
+  if (!sessionHasMessages(sessionManager)) {
+    return executionModePrompt(plan.text);
+  }
+  return (
+    executionModePrompt() +
+    `\n\nThe approved plan file is \`${plan.path}\` — read it in full first.`
+  );
+}
+
+// Enter `modeName` with `prompt`, choosing the carrier by session state:
+//
+// - FRESH session (no messages yet): switch the SYSTEM PROMPT for subsequent
+//   turns (the original behavior — nothing is displaced).
+// - MID-SESSION: leave the session's system prompt UNTOUCHED (a long coding
+//   session must not lose its prompt because someone runs /review at the end)
+//   and append the mode prompt as a user message at the end of the
+//   transcript, so the next turn starts from it.
+//
+// Either way: passing `armHandoff` (deep-plan only) arms the one-time
+// post-approval handoff reminder for that run in the SAME call, so mode
+// prompt and handoff state can never desync (any other mode clears it). The
+// handoff RULE is not passed here — it lives in the persistent follow-up
+// user message and is never re-delivered from module state, so this flag is
+// all the mode switcher needs to know. The active mode is also shown in the
+// footer (cleared for the default "code" mode by clearMode).
+function switchMode(
+  pi: ExtensionAPI,
   ctx: ModeSwitchCtx,
+  modeName: string,
   prompt: string,
   armHandoff = false,
 ): void {
-  activeModePrompt = prompt;
   deepPlanHandoffArmed = armHandoff;
   deepPlanHandoffDelivered = false;
-  ctx.ui?.notify?.("Mode system prompt updated for subsequent turns.", "info");
+  activeModeName = modeName;
+
+  if (!sessionHasMessages(ctx.sessionManager)) {
+    activeModePrompt = prompt;
+    ctx.ui?.notify?.(
+      `Mode: ${modeName} (system prompt for subsequent turns).`,
+      "info",
+    );
+  } else {
+    activeModePrompt = undefined;
+    pi.sendUserMessage(modeUserMessage(modeName, prompt), {
+      deliverAs: "followUp",
+    });
+    ctx.ui?.notify?.(
+      `Mode: ${modeName} (appended to the transcript; system prompt unchanged).`,
+      "info",
+    );
+  }
+  ctx.ui?.setStatus?.(MODE_STATUS_KEY, `mode: ${modeName}`);
+}
+
+// Leave any active mode: back to the session's original system prompt.
+function clearMode(ctx: ModeSwitchCtx): void {
+  activeModePrompt = undefined;
+  activeModeName = undefined;
+  deepPlanHandoffArmed = false;
+  deepPlanHandoffDelivered = false;
+  ctx.ui?.setStatus?.(MODE_STATUS_KEY, undefined);
 }
 
 // The post-approval handoff triggers. The first three are substrings of the
@@ -182,15 +278,23 @@ export const DEEP_PLAN_HANDOFF_REMINDER =
 export default function (pi: ExtensionAPI) {
   if (typeof (pi as any).on === "function") {
     pi.on("before_agent_start", async () => {
-      if (!activeModePrompt) return;
+      const handoffDue = deepPlanHandoffArmed && !deepPlanHandoffDelivered;
+      // The handoff reminder must fire even when NO mode system prompt is
+      // set: mid-session mode switches append a user message and leave the
+      // system prompt alone, but the deep-plan handoff rule still has to be
+      // re-armed on the turn after the pipeline runs.
+      if (activeModePrompt === undefined && !handoffDue) return;
       const result: {
-        systemPrompt: string;
+        systemPrompt?: string;
         message?: { customType: string; content: string; display: boolean };
-      } = { systemPrompt: activeModePrompt };
+      } = {};
+      if (activeModePrompt !== undefined) {
+        result.systemPrompt = activeModePrompt;
+      }
       // Inject the compact handoff reminder once per deep-plan run; the message
       // then persists in the transcript, so re-injecting every turn would only
       // duplicate it.
-      if (deepPlanHandoffArmed && !deepPlanHandoffDelivered) {
+      if (handoffDue) {
         deepPlanHandoffDelivered = true;
         result.message = {
           customType: "deep-plan-handoff",
@@ -211,17 +315,128 @@ export default function (pi: ExtensionAPI) {
         );
         return;
       }
-      switchSystemPrompt(ctx, planModePrompt("interactive"));
+      switchMode(pi, ctx, "plan", planModePrompt("interactive"));
     },
   });
 
   pi.registerCommand("execute", {
     description: "Enter execution mode for the latest plan",
     handler: async (_args, ctx) => {
-      switchSystemPrompt(
+      switchMode(
+        pi,
         ctx,
-        executionModePrompt(latestPlan(ctx.cwd ?? process.cwd())),
+        "execution",
+        executionModePromptFor(ctx.cwd ?? process.cwd(), ctx.sessionManager),
       );
+    },
+  });
+
+  // The modes /mode can switch to, and the one-line description shown by the
+  // bare /mode listing. "code" is the default: the session's original system
+  // prompt, no mode overlay.
+  const MODES: Record<string, string> = {
+    code: "default — leaves any active mode (original system prompt)",
+    plan: "interactive planning, no implementation (same as /plan-prompt)",
+    execution: "implement the latest plan (same as /execute)",
+    review: "present the finished themed review report (post /review)",
+    "review-quick":
+      "present the finished quick review report (post /review-quick)",
+    "review-focused":
+      "present the finished focused review report (post /review-focused): /mode review-focused <focus>",
+    "review-project":
+      "present the finished project-wide review report (post /review-project)",
+    explore: "read-only codebase exploration",
+    autoresearch: "bounded experiment loop (same as /autoresearch)",
+    "deep-plan":
+      "deep-plan handoff (post /deep-plan; re-arms the approval handoff — only meaningful after a /deep-plan run)",
+  };
+
+  const modeListText = () =>
+    `Current mode: ${activeModeName ?? "code (default)"}\n` +
+    "Available modes:\n" +
+    Object.entries(MODES)
+      .map(([name, desc]) => `  ${name.padEnd(15)} ${desc}`)
+      .join("\n");
+
+  pi.registerCommand("mode", {
+    description:
+      "Show the current agent mode, or switch: /mode <code|plan|execution|review|review-quick|review-focused <focus>|review-project|explore|autoresearch|deep-plan>",
+    handler: async (args, ctx) => {
+      if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+        ctx.ui?.notify?.(
+          "/mode is interactive-only and is disabled in subagent mode.",
+          "warning",
+        );
+        return;
+      }
+      const arg = (args ?? "").trim();
+      if (!arg) {
+        ctx.ui?.notify?.(modeListText(), "info");
+        return;
+      }
+      const [rawName, ...rest] = arg.split(/\s+/);
+      const name = (rawName ?? "").toLowerCase();
+      if (!(name in MODES)) {
+        ctx.ui?.notify?.(
+          `Unknown mode "${rawName}".\n${modeListText()}`,
+          "warning",
+        );
+        return;
+      }
+      if (name === "code") {
+        clearMode(ctx);
+        ctx.ui?.notify?.(
+          "Mode: code (default) — any active mode cleared.",
+          "info",
+        );
+        return;
+      }
+      if (name === "review-focused") {
+        const focus = rest.join(" ").trim();
+        if (!focus) {
+          ctx.ui?.notify?.(
+            "Usage: /mode review-focused <focus> — the concern the review runs against.",
+            "warning",
+          );
+          return;
+        }
+        switchMode(pi, ctx, "review-focused", staticFocusedReviewPrompt(focus));
+        return;
+      }
+      switch (name) {
+        case "plan":
+          switchMode(pi, ctx, "plan", planModePrompt("interactive"));
+          break;
+        case "execution":
+          switchMode(
+            pi,
+            ctx,
+            "execution",
+            executionModePromptFor(
+              ctx.cwd ?? process.cwd(),
+              ctx.sessionManager,
+            ),
+          );
+          break;
+        case "review":
+          switchMode(pi, ctx, "review", STATIC_REVIEW_PROMPT);
+          break;
+        case "review-quick":
+          switchMode(pi, ctx, "review-quick", STATIC_QUICK_REVIEW_PROMPT);
+          break;
+        case "review-project":
+          switchMode(pi, ctx, "review-project", STATIC_REVIEW_PROJECT_PROMPT);
+          break;
+        case "explore":
+          switchMode(pi, ctx, "explore", exploreModePrompt());
+          break;
+        case "autoresearch":
+          switchMode(pi, ctx, "autoresearch", autoresearchModePrompt());
+          break;
+        case "deep-plan":
+          switchMode(pi, ctx, "deep-plan", STATIC_DEEP_PLAN_PROMPT, true);
+          break;
+      }
     },
   });
 
@@ -241,7 +456,27 @@ export default function (pi: ExtensionAPI) {
         pi,
         pipelineCtx(ctx, ctx.sessionManager),
         "review",
-        (prompt) => switchSystemPrompt(ctx, prompt),
+        (prompt) => switchMode(pi, ctx, "review", prompt),
+      );
+    },
+  });
+
+  pi.registerCommand("review-quick", {
+    description:
+      "Quick review: run ONE built-in REVIEW subagent over the current changes (no themed fan-out, no synthesis) — the fast /review",
+    handler: async (_args, ctx) => {
+      if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+        ctx.ui?.notify?.(
+          "/review-quick is interactive-only and is disabled in subagent mode.",
+          "warning",
+        );
+        return;
+      }
+
+      await runQuickReviewPipeline(
+        pi,
+        pipelineCtx(ctx, ctx.sessionManager),
+        (prompt) => switchMode(pi, ctx, "review-quick", prompt),
       );
     },
   });
@@ -273,7 +508,7 @@ export default function (pi: ExtensionAPI) {
         pi,
         pipelineCtx(ctx, ctx.sessionManager),
         "review",
-        (prompt) => switchSystemPrompt(ctx, prompt),
+        (prompt) => switchMode(pi, ctx, "review-focused", prompt),
         focusText,
       );
     },
@@ -295,7 +530,7 @@ export default function (pi: ExtensionAPI) {
         pi,
         pipelineCtx(ctx, ctx.sessionManager),
         "review-project",
-        (prompt) => switchSystemPrompt(ctx, prompt),
+        (prompt) => switchMode(pi, ctx, "review-project", prompt),
       );
     },
   });
@@ -334,7 +569,7 @@ export default function (pi: ExtensionAPI) {
           modePrompt: STATIC_DEEP_PLAN_PROMPT,
           handoffRule: DEEP_PLAN_HANDOFF_RULE,
           switchMode: (prompt, armDeepPlan) =>
-            switchSystemPrompt(ctx, prompt, armDeepPlan),
+            switchMode(pi, ctx, "deep-plan", prompt, armDeepPlan),
         },
       );
     },
@@ -354,8 +589,11 @@ export default function (pi: ExtensionAPI) {
 
       const arg = args?.trim();
       const dir = ledgerDelegationDir(ctx.sessionManager);
-      const branch = (ctx.sessionManager as { getBranch?: () => unknown[] } | null | undefined)
-        ?.getBranch?.() ?? [];
+      const branch =
+        (
+          ctx.sessionManager as
+            { getBranch?: () => unknown[] } | null | undefined
+        )?.getBranch?.() ?? [];
       const runs = resumableRunsInBranch(branch);
 
       // No args: list the resumable runs in THIS session's ledger. Runs of
@@ -425,7 +663,8 @@ export default function (pi: ExtensionAPI) {
       }
 
       const pctx = pipelineCtx(ctx, ctx.sessionManager);
-      const switchReviewMode = (prompt: string) => switchSystemPrompt(ctx, prompt);
+      const switchToReviewMode = (modeName: string) => (prompt: string) =>
+        switchMode(pi, ctx, modeName, prompt);
       switch (run.command) {
         case "deep-plan":
           if (!state.commandArgs) {
@@ -443,7 +682,7 @@ export default function (pi: ExtensionAPI) {
               modePrompt: STATIC_DEEP_PLAN_PROMPT,
               handoffRule: DEEP_PLAN_HANDOFF_RULE,
               switchMode: (prompt, armDeepPlan) =>
-                switchSystemPrompt(ctx, prompt, armDeepPlan),
+                switchMode(pi, ctx, "deep-plan", prompt, armDeepPlan),
             },
             state,
           );
@@ -462,16 +701,40 @@ export default function (pi: ExtensionAPI) {
             pi,
             pctx,
             "review",
-            switchReviewMode,
+            switchToReviewMode("review-focused"),
             state.commandArgs,
             state,
           );
           return;
         case "review":
-          await runThemedReviewPipeline(pi, pctx, "review", switchReviewMode, undefined, state);
+          await runThemedReviewPipeline(
+            pi,
+            pctx,
+            "review",
+            switchToReviewMode("review"),
+            undefined,
+            state,
+          );
+          return;
+        case "review-quick":
+          // Single-phase run: a completed REVIEW phase means the run already
+          // delivered its report, so a resume re-runs at most the one phase.
+          await runQuickReviewPipeline(
+            pi,
+            pctx,
+            switchToReviewMode("review-quick"),
+            state,
+          );
           return;
         case "review-project":
-          await runThemedReviewPipeline(pi, pctx, "review-project", switchReviewMode, undefined, state);
+          await runThemedReviewPipeline(
+            pi,
+            pctx,
+            "review-project",
+            switchToReviewMode("review-project"),
+            undefined,
+            state,
+          );
           return;
         default:
           ctx.ui?.notify?.(
@@ -485,7 +748,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("autoresearch", {
     description: "Enter autoresearch mode",
     handler: async (_args, ctx) => {
-      switchSystemPrompt(ctx, autoresearchModePrompt());
+      switchMode(pi, ctx, "autoresearch", autoresearchModePrompt());
     },
   });
 }

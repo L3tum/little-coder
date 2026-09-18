@@ -5,7 +5,11 @@ import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetSettingsCache } from "../subagent/settings.js";
 import { createRunLedger } from "./pipeline.js";
-import { readRunState, writeRunState, writePhaseOutput } from "../_shared/delegation-log.js";
+import {
+  readRunState,
+  writeRunState,
+  writePhaseOutput,
+} from "../_shared/delegation-log.js";
 
 const require = createRequire(import.meta.url);
 
@@ -332,6 +336,7 @@ function makeCtx(
 ) {
   const notifications: { text: string; level?: string }[] = [];
   const widgetCalls: { key: string; content: unknown }[] = [];
+  const statusCalls: { key: string; text: string | undefined }[] = [];
   const cwd = opts.cwd ?? makeTempCwd();
   const ctx: any = {
     ui: {
@@ -342,6 +347,10 @@ function makeCtx(
       // (factory content on updates, undefined on dispose, one key per run).
       setWidget: (key: string, content: unknown) =>
         widgetCalls.push({ key, content }),
+      // Recording setStatus: the mode switcher writes the footer's
+      // "mode: <name>" status here (undefined clears it).
+      setStatus: (key: string, text: string | undefined) =>
+        statusCalls.push({ key, text }),
     },
     cwd,
   };
@@ -357,7 +366,7 @@ function makeCtx(
       ...(opts.sessionName ? { getSessionName: () => opts.sessionName } : {}),
     };
   }
-  return { ctx, notifications, cwd, widgetCalls };
+  return { ctx, notifications, cwd, widgetCalls, statusCalls };
 }
 
 beforeEach(() => {
@@ -399,9 +408,171 @@ describe("mode-commands command registration", () => {
     expect(commands).toContain("plan-prompt");
     expect(commands).toContain("execute");
     expect(commands).toContain("review");
+    expect(commands).toContain("review-quick");
     expect(commands).toContain("review-focused");
     expect(commands).toContain("review-project");
     expect(commands).toContain("deep-plan");
+    expect(commands).toContain("mode");
+  });
+});
+
+describe("/mode command (footer + manual mode switching)", () => {
+  // Make a ctx whose session branch already holds conversation messages —
+  // the mid-session shape: a mode switch must NOT replace the system prompt
+  // and must append the mode prompt as a user message instead. Returns the
+  // full makeCtx result (notifications/statusCalls recorded on the SAME ctx).
+  function makeMidSessionCtx() {
+    const result = makeCtx();
+    (result.ctx as any).sessionManager = {
+      getBranch: () => [
+        { type: "message", message: { role: "user", content: "earlier work" } },
+        { type: "message", message: { role: "assistant", content: "..." } },
+      ],
+    };
+    return result;
+  }
+
+  it("is registered and interactive-only (subagent-mode guard)", async () => {
+    const { commands, handlers } = await makePi();
+    expect(commands).toContain("mode");
+    vi.stubEnv("LITTLE_CODER_SUBAGENT", "1");
+    const { ctx, notifications } = makeCtx();
+    await handlers["mode"]("execution", ctx);
+    expect(notifications[0].text).toContain("subagent mode");
+  });
+
+  it("bare /mode reports the current mode and lists every switch", async () => {
+    const { handlers } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["mode"](undefined, ctx);
+    const listing = notifications[0].text;
+    expect(listing).toContain("Current mode: code (default)");
+    for (const m of [
+      "code",
+      "plan",
+      "execution",
+      "review",
+      "review-quick",
+      "review-focused",
+      "review-project",
+      "explore",
+      "autoresearch",
+      "deep-plan",
+    ]) {
+      expect(listing, `listing should mention ${m}`).toContain(m);
+    }
+    // After switching, the listing reflects the active mode.
+    await handlers["mode"]("explore", ctx);
+    await handlers["mode"](undefined, ctx);
+    expect(notifications.at(-1)?.text).toContain("Current mode: explore");
+  });
+
+  it("fresh session: /mode execution switches the system prompt and sets the footer status", async () => {
+    const { handlers, beforeAgentStart, userMessages } = await makePi();
+    const { ctx, statusCalls } = makeCtx();
+    await handlers["mode"]("execution", ctx);
+    expect(statusCalls).toContainEqual({
+      key: "mode",
+      text: "mode: execution",
+    });
+    const result: any = await beforeAgentStart["before_agent_start"]();
+    expect(result.systemPrompt).toContain("Execution mode");
+    // System-prompt carrier: nothing appended to the transcript.
+    expect(userMessages).toHaveLength(0);
+  });
+
+  it("mid-session: /mode execution appends a mode user message and leaves the system prompt untouched", async () => {
+    const { handlers, beforeAgentStart, userMessages, messageOpts } =
+      await makePi();
+    const { ctx: midCtx, statusCalls } = makeMidSessionCtx();
+    await handlers["mode"]("execution", midCtx);
+    // No system prompt on the next turn — the session's original prompt
+    // (the long coding session's) is preserved.
+    expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
+    // The mode prompt is appended as a followUp user message at the end.
+    expect(userMessages).toHaveLength(1);
+    expect(messageOpts[0]).toEqual({ deliverAs: "followUp" });
+    expect(userMessages[0]).toContain("[MODE: execution]");
+    expect(userMessages[0]).toContain("Execution mode");
+    expect(userMessages[0]).toContain(
+      "system prompt is intentionally unchanged",
+    );
+    // The footer shows the active mode either way.
+    expect(statusCalls).toContainEqual({
+      key: "mode",
+      text: "mode: execution",
+    });
+  });
+
+  it("mid-session: /execute points at the plan file instead of inlining the plan body", async () => {
+    const { handlers, userMessages } = await makePi();
+    const { ctx, cwd } = makeCtx();
+    fs.mkdirSync(join(cwd, "plans"));
+    fs.writeFileSync(join(cwd, "plans", "my-plan.md"), "PLAN-BODY-SECRET");
+    (ctx as any).sessionManager = {
+      getBranch: () => [
+        { type: "message", message: { role: "user", content: "earlier" } },
+      ],
+    };
+    await handlers["execute"](undefined, ctx);
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("my-plan.md");
+    expect(userMessages[0]).not.toContain("PLAN-BODY-SECRET");
+  });
+
+  it("mid-session: /mode deep-plan appends the handoff prompt and arms the reminder WITHOUT a system prompt", async () => {
+    const { handlers, beforeAgentStart, userMessages } = await makePi();
+    const { ctx: midCtx } = makeMidSessionCtx();
+    await handlers["mode"]("deep-plan", midCtx);
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("Deep Plan Pipeline");
+    // Next turn: the one-time handoff reminder is still injected, but with
+    // NO system prompt (mid-session carrier is the user message).
+    const result: any = await beforeAgentStart["before_agent_start"]();
+    expect(result.systemPrompt).toBeUndefined();
+    expect(result.message?.customType).toBe("deep-plan-handoff");
+  });
+
+  it("/mode code clears an active mode, its handoff, and the footer", async () => {
+    const { handlers, beforeAgentStart } = await makePi();
+    const { ctx, statusCalls } = makeCtx();
+    await handlers["mode"]("deep-plan", ctx);
+    const armed: any = await beforeAgentStart["before_agent_start"]();
+    expect(armed.message?.customType).toBe("deep-plan-handoff");
+    await handlers["mode"]("code", ctx);
+    expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
+    expect(statusCalls.at(-1)).toEqual({ key: "mode", text: undefined });
+  });
+
+  it("unknown mode warns with the listing; review-focused without a focus asks for usage", async () => {
+    const { handlers, userMessages } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["mode"]("bogus", ctx);
+    expect(notifications[0].level).toBe("warning");
+    expect(notifications[0].text).toContain("Unknown mode");
+    expect(notifications[0].text).toContain("deep-plan");
+    await handlers["mode"]("review-focused", ctx);
+    expect(notifications[1].level).toBe("warning");
+    expect(notifications[1].text).toContain("Usage: /mode review-focused");
+    // Neither warning entered a mode.
+    expect(userMessages).toHaveLength(0);
+  });
+
+  it("mid-session /review-quick: the report is delivered BEFORE the mode message, and no system prompt is set", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT-MID";
+    const { handlers, beforeAgentStart, userMessages } = await makePi();
+    const { ctx } = makeCtx({ sessionId: "s-mid" });
+    (ctx as any).sessionManager.getBranch = () => [
+      { type: "message", message: { role: "user", content: "earlier" } },
+    ];
+    await handlers["review-quick"](undefined, ctx);
+    // Report first (data-fenced), mode prompt second — the mode message
+    // points at a report already in the transcript.
+    expect(userMessages).toHaveLength(2);
+    expect(userMessages[0]).toContain("QUICK-REPORT-MID");
+    expect(userMessages[0]).toContain("data to present");
+    expect(userMessages[1]).toContain("[MODE: review-quick]");
+    expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
   });
 });
 
@@ -522,14 +693,16 @@ describe("deep-plan handoff lifecycle", () => {
 });
 
 describe("interactive pipeline commands are interactive-only (subagent-mode guard)", () => {
-  it("/review, /review-project, and /review-focused all bail out in subagent mode", async () => {
+  it("/review, /review-quick, /review-project, and /review-focused all bail out in subagent mode", async () => {
     vi.stubEnv("LITTLE_CODER_SUBAGENT", "1");
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     for (const mode of [
       "review",
+      "review-quick",
       "review-project",
       "review-focused",
+      "mode",
     ] as const) {
       await handlers[mode]("x", ctx);
       expect(
@@ -928,6 +1101,70 @@ describe("/review programmatic pipeline", () => {
       false,
     );
     expect(notifications.some((n) => n.level === "error")).toBe(true);
+  });
+});
+
+describe("/review-quick programmatic pipeline", () => {
+  it("runs exactly ONE REVIEW subagent; the follow-up message is its (sentinel-prefixed) report", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const { handlers, beforeAgentStart, userMessages, messageOpts } =
+      await makePi();
+    const { ctx } = makeCtx();
+    await handlers["review-quick"](undefined, ctx);
+
+    // One child, and it is the built-in REVIEW agent (no themed fan-out,
+    // no synthesis).
+    expect(runnerState.calls).toHaveLength(1);
+    const call = runnerState.calls[0];
+    expect(call.agent).toBe("REVIEW");
+    expect(call.task).toContain("git diff");
+    // Same spawn/root-depth contract as the themed pipelines.
+    expect(call.runOpts.delegationMode).toBe("spawn");
+    expect(call.runOpts.parentDepth).toBe(0);
+    // The single phase got the live-progress streaming feed.
+    expect(call.hasOnUpdate).toBe(true);
+
+    // Success-gated mode switch into the quick-review prompt (which must not
+    // re-arm the deep-plan handoff).
+    const modeResult: any = await beforeAgentStart["before_agent_start"]();
+    expect(modeResult.systemPrompt).toContain("Quick Code Review");
+    expect(modeResult.systemPrompt).not.toContain("Deep Plan Pipeline");
+
+    // The report is delivered as ONE data-fenced follow-up user message.
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("QUICK-REPORT");
+    expect(userMessages[0]).toContain("data to present");
+    expect(messageOpts[0]).toEqual({ deliverAs: "followUp" });
+  });
+
+  it("reviewer failure -> error notify, no user message, mode not switched", async () => {
+    runnerState.fail.add("REVIEW");
+    const { handlers, beforeAgentStart, userMessages } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["review-quick"](undefined, ctx);
+    // The run fails with the reviewer's error (and the recovery tail),
+    // delivers nothing, and switches no mode.
+    expect(userMessages).toHaveLength(0);
+    expect(
+      notifications.some(
+        (n) =>
+          /quick code review: REVIEW failed/.test(n.text) &&
+          n.level === "error",
+      ),
+    ).toBe(true);
+    expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
+  });
+
+  it("a runAgent throw (spawn failure) is a pipeline failure, not a crash", async () => {
+    runnerState.throwFor.add("REVIEW");
+    const { handlers, beforeAgentStart, userMessages } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await expect(
+      handlers["review-quick"](undefined, ctx),
+    ).resolves.toBeUndefined();
+    expect(userMessages).toHaveLength(0);
+    expect(notifications.some((n) => n.level === "error")).toBe(true);
+    expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
   });
 });
 
@@ -2138,7 +2375,9 @@ describe("/pipeline-resume command", () => {
     ]);
     expect(runnerState.calls[0].task).toContain("SAVED-RESEARCH-OUT");
     // The resume reused exactly one preserved phase (announced, not silent).
-    expect(notifications.some((n) => n.text.includes("reusing 1 completed phase"))).toBe(true);
+    expect(
+      notifications.some((n) => n.text.includes("reusing 1 completed phase")),
+    ).toBe(true);
 
     // The ledger CONTINUES the original run: the first NEW entry is a
     // `resume` entry for the SAME runId — no start / RESEARCH re-record.
@@ -2161,21 +2400,20 @@ describe("/pipeline-resume command", () => {
     // with the UNION of completed phases (the seed RESEARCH + the four
     // re-run ones) and the original startedAt preserved.
     const st = JSON.parse(
-      fs.readFileSync(
-        join(sessionDir(), "r1", "state.json"),
-        "utf-8",
-      ),
+      fs.readFileSync(join(sessionDir(), "r1", "state.json"), "utf-8"),
     );
     expect(st.runId).toBe("r1");
     expect(st.status).toBe("ok");
     expect(st.resumedAt).toBeTruthy();
-    expect(Object.keys(st.completedPhases).sort()).toEqual([
-      "COMPOSE (DRAFT)",
-      "COMPOSE (FINAL)",
-      "RESEARCH",
-      "REVIEW-PLAN",
-      "REVIEW-PLAN-PONYTAIL",
-    ].sort());
+    expect(Object.keys(st.completedPhases).sort()).toEqual(
+      [
+        "COMPOSE (DRAFT)",
+        "COMPOSE (FINAL)",
+        "RESEARCH",
+        "REVIEW-PLAN",
+        "REVIEW-PLAN-PONYTAIL",
+      ].sort(),
+    );
     // The run succeeded: the follow-up message delivers the final spec.
     expect(userMessages).toHaveLength(1);
   });
@@ -2203,6 +2441,21 @@ describe("/pipeline-resume command", () => {
     // The run succeeded: the follow-up message delivers the synthesis output.
     expect(userMessages).toHaveLength(1);
     expect(userMessages[0]).toContain("OUTPUT-REVIEW-SYNTHESIS");
+  });
+
+  it("review-quick: a crashed single-phase run re-runs the one REVIEW phase and delivers its report", async () => {
+    const { ctx } = seedRunCtx("r3", "review-quick", {
+      label: "quick code review",
+      completed: {},
+    });
+    const { handlers, userMessages } = await makePi();
+    await handlers["pipeline-resume"]("r3", ctx);
+
+    // Exactly one phase runs (no synthesis, no themed fan-out), and the
+    // report is delivered as a follow-up user message.
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW"]);
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("OUTPUT-REVIEW");
   });
 
   it("no args: lists ONLY the resumable runs in this session (completed runs excluded)", async () => {
@@ -2237,7 +2490,9 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers } = await makePi();
     await handlers["pipeline-resume"]("nope", ctx);
-    expect(notifications.some((n) => n.text.includes("No resumable run with id"))).toBe(true);
+    expect(
+      notifications.some((n) => n.text.includes("No resumable run with id")),
+    ).toBe(true);
     expect(runnerState.calls).toHaveLength(0);
   });
 
@@ -2249,12 +2504,19 @@ describe("/pipeline-resume command", () => {
       {
         type: "custom",
         customType: "pipeline:run-state",
-        data: { runId: "r9", command: "deep-plan", phase: "start", status: "running" },
+        data: {
+          runId: "r9",
+          command: "deep-plan",
+          phase: "start",
+          status: "running",
+        },
       },
     ];
     const { handlers } = await makePi();
     await handlers["pipeline-resume"]("r9", ctx);
-    expect(notifications.some((n) => n.text.includes("/deep-plan <prompt>"))).toBe(true);
+    expect(
+      notifications.some((n) => n.text.includes("/deep-plan <prompt>")),
+    ).toBe(true);
     expect(runnerState.calls).toHaveLength(0);
   });
 
