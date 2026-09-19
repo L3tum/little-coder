@@ -4,13 +4,17 @@
  * Two jobs for the subagent/pipeline persistence that the subagent tool and
  * the mode-commands pipelines write (see _shared/delegation-log.js):
  *
- * 1. RENDERERS — the two custom session entry types
- *    (`subagent:delegation`, `pipeline:run-state`) are state persistence,
- *    never sent to the LLM. The TUI asks extensions for an EntryRenderer
- *    for every `type: "custom"` entry, so without these the records would be
- *    invisible in /resume. Each renders as one compact line (paths, not
- *    text — the full child transcripts live in the sidecar files the
- *    entries reference).
+ * 1. RENDERER — `pipeline:run-state` entries render as one compact line
+ *    (paths, not text — the full phase outputs live in the sidecar files
+ *    the entries reference), because a pipeline's phase progress is
+ *    otherwise only ever transient notifications. `subagent:delegation`
+ *    entries are deliberately NOT rendered: the subagent tool's own
+ *    call/result rendering already reports every run (agent, mode,
+ *    ok/failed, output, usage), so a second line per run would be
+ *    redundant noise. The entries are still appended to the session JSONL
+ *    (state persistence, never sent to the LLM) and remain the durable
+ *    in-session pointer at each run's sidecar transcript — the TUI simply
+ *    skips custom entries that have no registered renderer.
  *
  * 2. INTERRUPTION DETECTION — at session_start, surface a pipeline run that
  *    a crash left in flight:
@@ -48,7 +52,6 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { dirname } from "node:path";
 import {
-  CUSTOM_TYPE_DELEGATION,
   CUSTOM_TYPE_RUN_STATE,
   interruptedRunsInBranch,
   markRunIdsNotified,
@@ -57,7 +60,6 @@ import {
   readNotifiedRunIds,
   readRunState,
   sessionDelegationDir,
-  type DelegationEntryData,
   type RunStateEntryData,
 } from "../_shared/delegation-log.js";
 import { stripAnsi } from "../_shared/terminal.js";
@@ -72,26 +74,17 @@ const MODULE_LOADED_AT = Date.now();
 
 export default function delegationLogExtension(pi: ExtensionAPI): void {
   // -----------------------------------------------------------------------
-  // Renderers (one compact line each — no large embedded text)
+  // Renderer (one compact line — no large embedded text)
+  //
+  // NOTE: there is deliberately NO renderer for `subagent:delegation`
+  // entries. The subagent tool's renderCall/renderResult already reports
+  // each run (agent, mode, ok/failed, output, usage); rendering the ledger
+  // entry too would double-print the same status (plus a 200-char task
+  // preview and the full transcript path) on top of it. An unregistered
+  // customType renders nothing in the TUI (addCustomEntryToChat skips it),
+  // so the entries stay invisible while remaining persisted in the session
+  // JSONL.
   // -----------------------------------------------------------------------
-
-  pi.registerEntryRenderer(CUSTOM_TYPE_DELEGATION, (entry) => {
-    const d = entry.data as DelegationEntryData | undefined;
-    if (!d || typeof d !== "object") return undefined;
-    // Strip every interpolated value: these come from task text / repo
-    // content and must not carry terminal escape sequences into the TUI.
-    const preview = d.taskPreview ? ` — ${stripAnsi(d.taskPreview)}` : "";
-    const transcript = d.transcriptPath
-      ? ` [transcript: ${stripAnsi(d.transcriptPath)}]`
-      : "";
-    return new Text(
-      `↪ delegation ${stripAnsi(d.agent)} (${stripAnsi(d.mode)}) ${
-        d.ok ? "ok" : "failed"
-      }${preview}${transcript}`,
-      0,
-      0,
-    );
-  });
 
   pi.registerEntryRenderer(CUSTOM_TYPE_RUN_STATE, (entry) => {
     const d = entry.data as RunStateEntryData | undefined;

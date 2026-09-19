@@ -1,7 +1,8 @@
 /**
- * Tests for the delegation-log extension: the two compact entry renderers
- * (the custom entries must be visible in /resume, not just persisted) and
- * the session_start interruption detection (in-branch ledger scan + orphan
+ * Tests for the delegation-log extension: the compact pipeline run-state
+ * entry renderer (delegation entries are deliberately UNRENDERED — the
+ * subagent tool's own result rendering already reports each run) and the
+ * session_start interruption detection (in-branch ledger scan + orphan
  * state.json scan for the fresh-session crash window).
  */
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
@@ -12,7 +13,6 @@ import {
   CUSTOM_TYPE_DELEGATION,
   CUSTOM_TYPE_RUN_STATE,
   ORPHAN_RUNNING_MAX_AGE_MS,
-  type DelegationEntryData,
   type RunStateEntryData,
 } from "../_shared/delegation-log.js";
 import delegationLogExtension from "./index.ts";
@@ -48,85 +48,22 @@ function fireSessionStart(pi: any, ctx: any, event?: unknown): void {
 const nextTick = (): Promise<void> => new Promise((r) => setImmediate(r));
 
 // ---------------------------------------------------------------------------
-// Renderers — one compact line per entry (paths, never transcript text)
+// Renderer — pipeline:run-state only (delegation entries stay invisible)
 // ---------------------------------------------------------------------------
 describe("entry renderers", () => {
-  it("registers a renderer for both custom entry types", () => {
+  it("registers a renderer for pipeline:run-state only — delegation entries are deliberately unrendered", () => {
     const pi = makePi();
-    expect(pi.registerEntryRenderer).toHaveBeenCalledWith(
-      CUSTOM_TYPE_DELEGATION,
-      expect.any(Function),
-    );
     expect(pi.registerEntryRenderer).toHaveBeenCalledWith(
       CUSTOM_TYPE_RUN_STATE,
       expect.any(Function),
     );
-  });
-
-  it("delegation renderer: one compact line with agent, mode, status, preview, transcript path", () => {
-    const pi = makePi();
-    const render = rendererFor(pi, CUSTOM_TYPE_DELEGATION);
-    const data: DelegationEntryData = {
-      runId: "r1",
-      agent: "RESEARCH",
-      agentSource: "user",
-      mode: "spawn",
-      taskPreview: "do things",
-      ok: true,
-      usage: {
-        input: 1,
-        output: 2,
-        cacheRead: 0,
-        cacheWrite: 0,
-        cost: 0,
-        contextTokens: 3,
-        turns: 1,
-      },
-      startedAt: "2026-01-01T00:00:00.000Z",
-      finishedAt: "2026-01-01T00:00:01.000Z",
-      transcriptPath: "/d/x.jsonl",
-    };
-    const node = render({
-      type: "custom",
-      customType: CUSTOM_TYPE_DELEGATION,
-      data,
-    });
-    expect(node).toBeTruthy();
-    const line = node.render(200).join(" ");
-    for (const part of ["RESEARCH", "spawn", "ok", "do things", "/d/x.jsonl"]) {
-      expect(line).toContain(part);
-    }
-  });
-
-  it("delegation renderer: fork mode without a transcript renders without one", () => {
-    const pi = makePi();
-    const render = rendererFor(pi, CUSTOM_TYPE_DELEGATION);
-    const node = render({
-      data: {
-        runId: "r1",
-        agent: "COMPOSE",
-        agentSource: "user",
-        mode: "fork",
-        taskPreview: "x",
-        ok: false,
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          cost: 0,
-          contextTokens: 0,
-          turns: 0,
-        },
-        startedAt: "",
-        finishedAt: "",
-      },
-    });
-    const line = node.render(200).join(" ");
-    expect(line).toContain("COMPOSE");
-    expect(line).toContain("fork");
-    expect(line).toContain("failed");
-    expect(line).not.toContain("transcript:");
+    // The subagent tool's own renderCall/renderResult already reports each
+    // run; a renderer for the ledger entry would double-print it. The TUI
+    // skips unregistered custom types, so the entries persist without noise.
+    const delegationCall = pi.registerEntryRenderer.mock.calls.find(
+      (c: unknown[]) => c[0] === CUSTOM_TYPE_DELEGATION,
+    );
+    expect(delegationCall).toBeUndefined();
   });
 
   it("run-state renderer: compact line with command, phase, status, spec path", () => {
@@ -145,49 +82,12 @@ describe("entry renderers", () => {
     }
   });
 
-  it("malformed data renders nothing (undefined) instead of crashing", () => {
+  it("run-state renderer: malformed data renders nothing (undefined) instead of crashing", () => {
     const pi = makePi();
-    for (const customType of [CUSTOM_TYPE_DELEGATION, CUSTOM_TYPE_RUN_STATE]) {
-      const render = rendererFor(pi, customType);
-      expect(render({ data: null })).toBeUndefined();
-      expect(render({ data: "garbage" })).toBeUndefined();
-      expect(render({})).toBeUndefined();
-    }
-  });
-
-  it("delegation renderer strips ANSI escapes from interpolated values", () => {
-    const pi = makePi();
-    const render = rendererFor(pi, CUSTOM_TYPE_DELEGATION);
-    const data: DelegationEntryData = {
-      runId: "r1",
-      agent: "\x1b[31mRESEARCH\x1b[0m",
-      agentSource: "user",
-      mode: "spawn",
-      taskPreview: "\x1b[31mRED do things\x1b[0m",
-      ok: true,
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        cost: 0,
-        contextTokens: 0,
-        turns: 0,
-      },
-      startedAt: "",
-      finishedAt: "",
-    };
-    const node = render({
-      type: "custom",
-      customType: CUSTOM_TYPE_DELEGATION,
-      data,
-    });
-    expect(node).toBeTruthy();
-    const line = node.render(200).join(" ");
-    // The visible text survives; the terminal escape sequences do not.
-    expect(line).not.toContain("\x1b");
-    expect(line).toContain("RESEARCH");
-    expect(line).toContain("RED do things");
+    const render = rendererFor(pi, CUSTOM_TYPE_RUN_STATE);
+    expect(render({ data: null })).toBeUndefined();
+    expect(render({ data: "garbage" })).toBeUndefined();
+    expect(render({})).toBeUndefined();
   });
 
   it("run-state renderer strips ANSI escapes from interpolated values", () => {
