@@ -4,6 +4,8 @@ vi.mock("../_shared/concurrency.mjs", () => ({
   acquireSlot: vi.fn(),
   releaseSlot: vi.fn(),
   setProcessSlotId: vi.fn(),
+  getProcessSlotId: vi.fn(() => null),
+  DEFAULT_MAX_WAIT_MS: 10 * 60 * 1000,
 }));
 
 import extension from "./index.ts";
@@ -11,12 +13,14 @@ import {
   acquireSlot,
   releaseSlot,
   setProcessSlotId,
+  getProcessSlotId,
 } from "../_shared/concurrency.mjs";
 import { createMockPi } from "../_shared/test-mock.ts";
 
 const acquireMock = vi.mocked(acquireSlot);
 const releaseMock = vi.mocked(releaseSlot);
 const setProcessSlotIdMock = vi.mocked(setProcessSlotId);
+const getProcessSlotIdMock = vi.mocked(getProcessSlotId);
 
 type BeforeAgentStartHandler = (
   event: unknown,
@@ -55,6 +59,8 @@ beforeEach(() => {
   releaseMock.mockResolvedValue(undefined);
   setProcessSlotIdMock.mockReset();
   setProcessSlotIdMock.mockResolvedValue(undefined);
+  getProcessSlotIdMock.mockReset();
+  getProcessSlotIdMock.mockReturnValue(null);
   // Slot state lives inside the extension closure, and each test constructs
   // a FRESH pi mock + fresh extension instance via setup(), so no module-
   // level reset is needed — state is isolated per test.
@@ -237,6 +243,12 @@ describe("concurrency extension: session slot gate", () => {
 
   it("registers the held slot as the lendable process slot id (borrowing)", async () => {
     const { before, settled } = setup();
+    // mirror the real registry so the clear-on-release guard can see it
+    let currentProcessSlotId: string | null = null;
+    setProcessSlotIdMock.mockImplementation((id) => {
+      currentProcessSlotId = id;
+    });
+    getProcessSlotIdMock.mockImplementation(() => currentProcessSlotId);
     await before({}, makeCtx());
     expect(setProcessSlotIdMock).toHaveBeenCalledWith("session-slot");
     await settled({});
@@ -250,5 +262,92 @@ describe("concurrency extension: session slot gate", () => {
     const { before } = setup();
     await before({}, makeCtx());
     expect(setProcessSlotIdMock).not.toHaveBeenCalled();
+  });
+
+  it("self-heals a slot whose agent_settled never fired (held > 10 min)", async () => {
+    vi.useFakeTimers();
+    try {
+      const { before } = setup();
+      acquireMock
+        .mockResolvedValueOnce({ ok: true, slotId: "slot-stale" })
+        .mockResolvedValueOnce({ ok: true, slotId: "slot-new" });
+      await before({}, makeCtx());
+      vi.advanceTimersByTime(11 * 60 * 1000);
+      await before({}, makeCtx());
+      expect(releaseMock).toHaveBeenCalledWith("slot-stale");
+      expect(acquireMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("concurrency extension: overlapping runs (sendUserMessage race)", () => {
+  // Two fire-and-forget sendUserMessages issued microseconds apart can BOTH
+  // pass prompt()'s isStreaming check before the first run starts: two
+  // before_agent_start events interleave, both acquire, the loser's
+  // agent.prompt() throws immediately and settles first, the winner
+  // settles later. The loser always acquires LAST and settles FIRST.
+  it("releases BOTH slots — no stale slot leaks (the reported bug)", async () => {
+    const { before, settled } = setup();
+    acquireMock
+      .mockResolvedValueOnce({ ok: true, slotId: "slot-winner" })
+      .mockResolvedValueOnce({ ok: true, slotId: "slot-loser" });
+    await before({}, makeCtx());
+    await before({}, makeCtx());
+    // Phantom settles first (its agent.prompt threw); winner still running.
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+    expect(releaseMock).toHaveBeenCalledWith("slot-loser");
+    // Winner settles later: its own slot is released too.
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(2);
+    expect(releaseMock).toHaveBeenCalledWith("slot-winner");
+    // Stack is empty: further settles are no-ops.
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the winner lending its slot while the phantom settles first", async () => {
+    const { before, settled } = setup();
+    let currentProcessSlotId: string | null = null;
+    setProcessSlotIdMock.mockImplementation((id) => {
+      currentProcessSlotId = id;
+    });
+    getProcessSlotIdMock.mockImplementation(() => currentProcessSlotId);
+    acquireMock
+      .mockResolvedValueOnce({ ok: true, slotId: "slot-winner" })
+      .mockResolvedValueOnce({ ok: true, slotId: "slot-loser" });
+    await before({}, makeCtx());
+    await before({}, makeCtx());
+    expect(currentProcessSlotId).toBe("slot-loser"); // last acquire wins
+    await settled({}); // phantom settles first
+    expect(releaseMock).toHaveBeenCalledWith("slot-loser");
+    // The still-running winner must keep lending ITS slot to subagents
+    // (a null here would make every parent+subagent pair draw two pool
+    // slots and drain the cap).
+    expect(currentProcessSlotId).toBe("slot-winner");
+    await settled({});
+    expect(currentProcessSlotId).toBeNull();
+  });
+
+  it("degraded acquires in the overlap pair hold nothing and never pop a sibling's slot", async () => {
+    const { before, settled } = setup();
+    acquireMock
+      .mockResolvedValueOnce({ ok: true, slotId: "slot-winner" })
+      .mockResolvedValueOnce({
+        ok: true,
+        slotId: null,
+        degraded: true,
+        reason: "queue-timeout",
+      });
+    await before({}, makeCtx());
+    await before({}, makeCtx());
+    // The degraded run's settle must not release the winner's slot.
+    await settled({});
+    expect(releaseMock).not.toHaveBeenCalled();
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+    expect(releaseMock).toHaveBeenCalledWith("slot-winner");
   });
 });

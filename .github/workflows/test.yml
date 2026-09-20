@@ -58,6 +58,12 @@ jobs:
       - name: Run web-UI child E2E
         run: node scripts/webui-child-e2e.mjs
 
+      # Hermetic (dead localhost endpoint, no external network): drives a real
+      # pi process + real slot manager and asserts the fire-and-forget slot
+      # race leaves the state file clean. ~25 s.
+      - name: Run concurrency slot-race E2E
+        run: node scripts/concurrency-race-e2e.mjs
+
       - name: Web UI browser smoke (headless chromium)
         run: node scripts/webui-browser-smoke.mjs
 
