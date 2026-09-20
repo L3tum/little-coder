@@ -681,14 +681,16 @@ describe("capPhaseOutput", () => {
     // land on a codepoint boundary.
     const text = "\u4e2d".repeat(Math.ceil(PHASE_OUTPUT_MAX_BYTES / 3) + 10);
     const capped = capPhaseOutput(text);
-    expect(Buffer.from(text, "utf8").length).toBeGreaterThan(PHASE_OUTPUT_MAX_BYTES);
+    expect(Buffer.from(text, "utf8").length).toBeGreaterThan(
+      PHASE_OUTPUT_MAX_BYTES,
+    );
     const cappedBytes = Buffer.from(capped, "utf8");
     // The kept payload is within budget (the marker adds a few bytes on top).
     const markerIndex = capped.lastIndexOf("[phase output truncated");
     expect(markerIndex).toBeGreaterThan(0);
-    expect(Buffer.from(capped.slice(0, markerIndex), "utf8").length).toBeLessThanOrEqual(
-      PHASE_OUTPUT_MAX_BYTES,
-    );
+    expect(
+      Buffer.from(capped.slice(0, markerIndex), "utf8").length,
+    ).toBeLessThanOrEqual(PHASE_OUTPUT_MAX_BYTES);
     // No dangling continuation bytes: the kept part re-encodes losslessly.
     expect(cappedBytes).toBeTruthy();
     expect(capped).toContain("[phase output truncated for persistence:");
@@ -699,9 +701,7 @@ describe("phaseOutputPath / writePhaseOutput / readPhaseOutput", () => {
   it("derives <dir>/<runId>/phases/<phase>.txt and round-trips text", () => {
     const dir = path.join(tmp, "delegations", "s1");
     const p = phaseOutputPath(dir, "r1", "COMPOSE (DRAFT)");
-    expect(p).toBe(
-      path.join(dir, "r1", "phases", "COMPOSE__DRAFT_.txt"),
-    );
+    expect(p).toBe(path.join(dir, "r1", "phases", "COMPOSE__DRAFT_.txt"));
     writePhaseOutput(dir, "r1", "COMPOSE (DRAFT)", "draft body");
     expect(fs.existsSync(p!)).toBe(true);
     expect(readPhaseOutput(dir, "r1", "COMPOSE (DRAFT)")).toBe("draft body");
@@ -729,7 +729,10 @@ describe("phaseOutputPath / writePhaseOutput / readPhaseOutput", () => {
 });
 
 describe("readCompletedPhaseOutputs", () => {
-  const writeMarker = (runId: string, completedPhases?: Record<string, string>) => {
+  const writeMarker = (
+    runId: string,
+    completedPhases?: Record<string, string>,
+  ) => {
     writeRunState(path.join(tmp, "delegations", "s1"), runId, {
       runId,
       command: "deep-plan",
@@ -744,9 +747,9 @@ describe("readCompletedPhaseOutputs", () => {
   };
 
   it("returns {} without a marker, a malformed marker, or a missing dir", () => {
-    expect(
-      readCompletedPhaseOutputs(path.join(tmp, "nope"), "r1"),
-    ).toEqual(new Map());
+    expect(readCompletedPhaseOutputs(path.join(tmp, "nope"), "r1")).toEqual(
+      new Map(),
+    );
     writeMarker("r1"); // no completedPhases field
     expect(
       readCompletedPhaseOutputs(path.join(tmp, "delegations", "s1"), "r1"),
@@ -871,7 +874,11 @@ describe("resumableRunsInBranch", () => {
   it("returns [] for clean branches and tolerates malformed entries", () => {
     expect(resumableRunsInBranch([])).toEqual([]);
     expect(
-      resumableRunsInBranch([null, "garbage", runStateEntry("r1", "end", "ok")]),
+      resumableRunsInBranch([
+        null,
+        "garbage",
+        runStateEntry("r1", "end", "ok"),
+      ]),
     ).toEqual([]);
   });
 });
@@ -979,6 +986,8 @@ describe("pipelineRecoveryTail / pipelineRecoveryMessage", () => {
         lastPhase: "start",
         sessionHint: "s9",
       }),
-    ).toMatch(/^Orphaned Themed code review was interrupted before any phase completed \(session s9\)\./);
+    ).toMatch(
+      /^Orphaned Themed code review was interrupted before any phase completed \(session s9\)\./,
+    );
   });
 });

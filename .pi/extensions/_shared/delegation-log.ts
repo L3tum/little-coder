@@ -332,9 +332,7 @@ export const PHASE_OUTPUT_MAX_BYTES = 256 * 1024;
  */
 export function capPhaseOutput(text: string): string {
   if (!text) return text;
-  const cleaned = text.includes("\uFFFD")
-    ? text.replace(/\uFFFD/g, "")
-    : text;
+  const cleaned = text.includes("\uFFFD") ? text.replace(/\uFFFD/g, "") : text;
   const buf = Buffer.from(cleaned, "utf8");
   if (buf.length <= PHASE_OUTPUT_MAX_BYTES) return cleaned;
   let bytes = PHASE_OUTPUT_MAX_BYTES;
