@@ -137,7 +137,8 @@ function sessionHasMessages(
   const branch = sessionManager?.getBranch?.() ?? [];
   return branch.some(
     (entry) =>
-      entry != null &&
+      entry !== null &&
+      entry !== undefined &&
       typeof entry === "object" &&
       (entry as { type?: unknown }).type === "message",
   );
