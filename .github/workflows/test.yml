@@ -64,6 +64,13 @@ jobs:
       - name: Run concurrency slot-race E2E
         run: node scripts/concurrency-race-e2e.mjs
 
+      # Hermetic (dead localhost endpoint, no external network): drives three
+      # real pi processes against ONE shared slot state file (cap 2) and
+      # asserts the machine-wide cap holds ACROSS processes — the (cap+1)th
+      # child queues and runs a second wave. ~35 s.
+      - name: Run concurrency cross-process E2E
+        run: node scripts/concurrency-cross-process-e2e.mjs
+
       - name: Web UI browser smoke (headless chromium)
         run: node scripts/webui-browser-smoke.mjs
 
