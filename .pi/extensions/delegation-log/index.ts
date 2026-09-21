@@ -50,7 +50,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   CUSTOM_TYPE_RUN_STATE,
   interruptedRunsInBranch,
@@ -118,7 +118,7 @@ export default function delegationLogExtension(pi: ExtensionAPI): void {
 
     // Notification dedupe: a crash notifies exactly once per runId. Without
     // this marker the orphan scan would re-notify the same run on every
-    // session start in every project — sidecars are never pruned, so until
+    // session start (per project) — sidecars are never pruned, so until
     // the user deletes the dir (or the 200-id cap rolls the id out). Read
     // once at the top; ids notified in THIS call are marked once at the end.
     const notified = readNotifiedRunIds();
@@ -218,11 +218,24 @@ export default function delegationLogExtension(pi: ExtensionAPI): void {
     try {
       setImmediate(() => {
         try {
+          // Orphan notices are PER-PROJECT: a crashed run from ANOTHER
+          // project must not ping this project's TUI (its notice points at
+          // that project's session — resuming from here is impossible). The
+          // current project is this session's cwd — the same source the
+          // pipeline stores in the marker's `cwd`, so a same-project run
+          // always matches; resolve() only normalizes form (trailing slash,
+          // dot segments) and is pure string math for absolute paths. A
+          // marker lacking a cwd (corrupt) still notifies: better one
+          // unattributed notice than a silently swallowed crash.
+          const projectCwd = resolve(ctx.cwd ?? process.cwd());
           for (const orphan of orphanedRunningRuns(
             undefined,
             Date.now(),
             excludedRunIds,
           )) {
+            if (orphan.state.cwd && resolve(orphan.state.cwd) !== projectCwd) {
+              continue;
+            }
             notify(
               stripAnsi(
                 pipelineRecoveryMessage({

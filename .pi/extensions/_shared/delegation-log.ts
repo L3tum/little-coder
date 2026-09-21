@@ -593,7 +593,7 @@ export function orphanedRunningRuns(
  * Marker file name: `<root>/notified.json` — a JSON array of runIds that
  * the session_start interruption notification has already fired for. A
  * crash notification must fire exactly ONCE per run: without this marker,
- * a single crashed run re-notifies on every session start in every project
+ * a single crashed run re-notifies on every session start (per project)
  * until the user deletes the sidecar dir, or a later successful run
  * terminates its ledger (in-branch scan). The file lives at the sidecar
  * root, where `scanDelegations` skips non-directory entries, so the scan

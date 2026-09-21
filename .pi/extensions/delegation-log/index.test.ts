@@ -158,11 +158,17 @@ describe("session_start interruption detection", () => {
     data: { runId, command, phase, status },
   });
 
+  // The "current project" for ctx mocks — must equal the markers' cwd for
+  // the orphan scan's per-project filter to let them through.
+  const PROJ_A = "/proj/a";
+
   function writeOrphanMarker(
     sessionId: string,
     runId: string,
     ageMs: number,
     command = "review",
+    /** null omits the field entirely (corrupt-marker test). */
+    cwd: string | null = PROJ_A,
   ): void {
     const runDir = join(tmp, ".little-coder", "delegations", sessionId, runId);
     fs.mkdirSync(runDir, { recursive: true });
@@ -173,7 +179,7 @@ describe("session_start interruption detection", () => {
         runId,
         command,
         prompt: "p",
-        cwd: "/",
+        ...(cwd ? { cwd } : {}),
         status: "running",
         startedAt,
         updatedAt: startedAt,
@@ -197,6 +203,8 @@ describe("session_start interruption detection", () => {
       startedAt?: string;
       command?: string;
       phase?: string;
+      /** null omits the field entirely (corrupt-marker test). */
+      cwd?: string | null;
     } = {},
   ): void {
     const {
@@ -205,6 +213,7 @@ describe("session_start interruption detection", () => {
       startedAt = new Date(Date.now() - ageMs).toISOString(),
       command = "deep-plan",
       phase = "RESEARCH",
+      cwd = PROJ_A,
     } = opts;
     const runDir = join(tmp, ".little-coder", "delegations", sessionId, runId);
     fs.mkdirSync(runDir, { recursive: true });
@@ -214,7 +223,7 @@ describe("session_start interruption detection", () => {
         runId,
         command,
         prompt: "p",
-        cwd: "/",
+        ...(cwd ? { cwd } : {}),
         status,
         startedAt,
         updatedAt: startedAt,
@@ -230,6 +239,7 @@ describe("session_start interruption detection", () => {
 
   const sessionCtx = (notify: any, extra: Record<string, unknown> = {}) => ({
     hasUI: true,
+    cwd: PROJ_A,
     ui: { notify },
     sessionManager: { getBranch: () => interruptedBranch(), ...extra },
   });
@@ -471,6 +481,7 @@ describe("session_start interruption detection", () => {
     const notify = vi.fn();
     fireSessionStart(pi, {
       hasUI: true,
+      cwd: PROJ_A,
       ui: { notify },
       sessionManager: { getBranch: () => [] },
     });
@@ -491,12 +502,62 @@ describe("session_start interruption detection", () => {
     const notify = vi.fn();
     fireSessionStart(pi, {
       hasUI: true,
+      cwd: PROJ_A,
       ui: { notify },
       sessionManager: { getBranch: () => [] },
     });
     // The deferred orphan pass must still run and decide "may be live".
     await nextTick();
     expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("orphan notices are per-project: another project's crash stays silent (this project's notifies)", async () => {
+    // Two stale orphan markers: one from THIS project (the ctx cwd), one
+    // from a different project. Only the same-project one may notify —
+    // the other points at a session that cannot be resumed from here, so
+    // pinging this project's TUI with it is pure noise (the reported
+    // cross-project notice).
+    writeOrphanMarker("s1", "r-mine", ORPHAN_RUNNING_MAX_AGE_MS + 60_000);
+    writeOrphanMarker(
+      "s2",
+      "r-theirs",
+      ORPHAN_RUNNING_MAX_AGE_MS + 60_000,
+      "review",
+      "/proj/b",
+    );
+    const pi = makePi();
+    const notify = vi.fn();
+    fireSessionStart(pi, {
+      hasUI: true,
+      cwd: PROJ_A,
+      ui: { notify },
+      sessionManager: { getBranch: () => [] },
+    });
+    await nextTick();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toContain("r-mine");
+    expect(notify.mock.calls[0][0]).not.toContain("r-theirs");
+  });
+
+  it("an orphan marker without a cwd (corrupt) still notifies (over-notify safety)", async () => {
+    writeOrphanMarker(
+      "s1",
+      "r-nocwd",
+      ORPHAN_RUNNING_MAX_AGE_MS + 60_000,
+      "review",
+      null,
+    );
+    const pi = makePi();
+    const notify = vi.fn();
+    fireSessionStart(pi, {
+      hasUI: true,
+      cwd: PROJ_A,
+      ui: { notify },
+      sessionManager: { getBranch: () => [] },
+    });
+    await nextTick();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toContain("r-nocwd");
   });
 
   it("the same run is not double-notified (in-branch scan + orphan scan)", async () => {
@@ -509,6 +570,7 @@ describe("session_start interruption detection", () => {
     const notify = vi.fn();
     fireSessionStart(pi, {
       hasUI: true,
+      cwd: PROJ_A,
       ui: { notify },
       sessionManager: {
         getBranch: () => [
@@ -533,6 +595,7 @@ describe("session_start interruption detection", () => {
     const notify = vi.fn();
     fireSessionStart(pi, {
       hasUI: true,
+      cwd: PROJ_A,
       ui: { notify },
       sessionManager: {
         getBranch: () => [
@@ -558,6 +621,7 @@ describe("session_start interruption detection", () => {
     const secondNotify = vi.fn();
     const ctx = {
       hasUI: true,
+      cwd: PROJ_A,
       ui: { notify: firstNotify },
       sessionManager: { getBranch: () => [] },
     };
@@ -621,6 +685,7 @@ describe("session_start interruption detection", () => {
     const notify = vi.fn();
     fireSessionStart(pi, {
       hasUI: true,
+      cwd: PROJ_A,
       ui: { notify },
       sessionManager: {
         getBranch: () => [
