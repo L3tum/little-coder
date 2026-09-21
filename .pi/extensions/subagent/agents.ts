@@ -884,6 +884,25 @@ export function discoverAgentsWithStarter(
   }
 }
 
+/**
+ * Resolve a requested agent name against a discovered agent list.
+ *
+ * Exact match first, then a case-insensitive ToUpper comparison on both
+ * sides. Small models routinely request a built-in like "EXECUTION" as
+ * "execution" — the ToUpper fallback turns that whole class of "Unknown
+ * agent" failures into a successful run. Exact match wins, so two agents
+ * that differ only by case still resolve exactly as before.
+ */
+export function findAgentByName(
+  agents: AgentConfig[],
+  name: string,
+): AgentConfig | undefined {
+  const exact = agents.find((a) => a.name === name);
+  if (exact) return exact;
+  const upper = name.toUpperCase();
+  return agents.find((a) => a.name.toUpperCase() === upper);
+}
+
 // ---------------------------------------------------------------------------
 // Validation — check that all built-in agents have required fields
 // ---------------------------------------------------------------------------

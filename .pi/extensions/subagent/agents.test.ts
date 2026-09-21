@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { builtInLittleCoderAgents, validateBuiltInAgents } from "./agents.js";
+import {
+  builtInLittleCoderAgents,
+  findAgentByName,
+  validateBuiltInAgents,
+} from "./agents.js";
 
 describe("built-in agents", () => {
   it("all built-in agents have required fields", () => {
@@ -180,5 +184,59 @@ describe("deep plan phase agents", () => {
       expect(agent!.tools).not.toContain("write");
       expect(agent!.tools).not.toContain("edit");
     }
+  });
+});
+
+describe("findAgentByName", () => {
+  const agents = builtInLittleCoderAgents();
+
+  it("resolves an exact match", () => {
+    expect(findAgentByName(agents, "EXECUTION")?.name).toBe("EXECUTION");
+  });
+
+  it("resolves a case variant via ToUpper (the small-model 'execution' case)", () => {
+    expect(findAgentByName(agents, "execution")?.name).toBe("EXECUTION");
+    expect(findAgentByName(agents, "Execution")?.name).toBe("EXECUTION");
+    expect(findAgentByName(agents, "research")?.name).toBe("RESEARCH");
+    expect(findAgentByName(agents, "review-plan")?.name).toBe("REVIEW-PLAN");
+  });
+
+  it("resolves lowercase custom (non-built-in) agent names too", () => {
+    const custom = [
+      ...agents,
+      {
+        name: "explorer",
+        description: "test",
+        systemPrompt: "",
+        source: "user" as const,
+        filePath: "/tmp/explorer.md",
+      },
+    ];
+    // The starter agent's lowercase name must survive the lookup unchanged.
+    expect(findAgentByName(custom, "explorer")?.name).toBe("explorer");
+    expect(findAgentByName(custom, "EXPLORER")?.name).toBe("explorer");
+  });
+
+  it("prefers an exact match when a case variant coexists", () => {
+    const both = [
+      ...agents,
+      {
+        name: "execution",
+        description: "lowercase twin",
+        systemPrompt: "",
+        source: "user" as const,
+        filePath: "/tmp/execution.md",
+      },
+    ];
+    // Exact-first keeps today's behavior for case-distinct duplicates.
+    expect(findAgentByName(both, "execution")?.description).toBe(
+      "lowercase twin",
+    );
+    expect(findAgentByName(both, "EXECUTION")?.name).toBe("EXECUTION");
+  });
+
+  it("returns undefined for an unknown name", () => {
+    expect(findAgentByName(agents, "NOPE")).toBeUndefined();
+    expect(findAgentByName(agents, "nope")).toBeUndefined();
   });
 });

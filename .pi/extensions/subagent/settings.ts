@@ -264,9 +264,28 @@ export function subagentModel(
 ): string | undefined {
   // Named override wins over the "all" fallback (same precedence as
   // subagentThinking): /subagent-model-all X then /subagent-model writer Y
-  // must give writer Y, not X.
+  // must give writer Y, not X. Keys are matched case-insensitively
+  // (entryForKey) so legacy/hand-edited lowercase keys still apply to
+  // canonical agents ("research" → RESEARCH).
   const m = models ?? getSubagentModels();
-  return pickModelEntry(m[agent]) ?? pickModelEntry(m.all);
+  return (
+    pickModelEntry(entryForKey(m, agent)) ?? pickModelEntry(entryForKey(m, "all"))
+  );
+}
+
+/**
+ * Case-insensitive settings-key lookup (ToUpper), exact key first. Keys
+ * written by /subagent-* commands are canonical agent names (or "all"),
+ * but keys written before case-insensitive matching landed — or hand-edited
+ * — may differ in case. With several case-variant keys the first match in
+ * object key order wins (the same determinism rule as findAgentByName in
+ * agents.ts). Returns undefined when no key matches at all.
+ */
+function entryForKey(map: Record<string, unknown>, key: string): unknown {
+  if (key in map) return map[key];
+  const upper = key.toUpperCase();
+  const found = Object.keys(map).find((k) => k.toUpperCase() === upper);
+  return found !== undefined ? map[found] : undefined;
 }
 
 function pickModelEntry(value: unknown): string | undefined {
@@ -305,8 +324,12 @@ export function subagentThinking(
   agent: string,
   thinking?: Record<string, unknown>,
 ): SubagentLevel | undefined {
+  // Case-insensitive key match like subagentModel (see entryForKey).
   const s = thinking ?? getSubagentThinkingSettings();
-  return pickThinkingEntry(s[agent]) ?? pickThinkingEntry(s.all);
+  return (
+    pickThinkingEntry(entryForKey(s, agent)) ??
+    pickThinkingEntry(entryForKey(s, "all"))
+  );
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

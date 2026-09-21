@@ -360,6 +360,23 @@ describe("subagent parameter and runtime guard helpers", () => {
       __subagentTest.getCycleViolations(new Set(["EXECUTION"]), ["PLAN"]),
     ).toEqual([]);
   });
+
+  it("detects cycles case-insensitively (same agent, different casing)", () => {
+    // Agent lookup is ToUpper-based (findAgentByName), so a request for
+    // "research" resolves to the "RESEARCH" already in the stack — the
+    // same agent must not recurse through a case mismatch.
+    expect(
+      __subagentTest.getCycleViolations(new Set(["research"]), ["RESEARCH"]),
+    ).toEqual(["research"]);
+    expect(
+      __subagentTest.getCycleViolations(new Set(["Research"]), [
+        "research",
+      ]),
+    ).toEqual(["Research"]);
+    expect(
+      __subagentTest.getCycleViolations(new Set(["PLAN"]), ["plan"]),
+    ).toEqual(["PLAN"]);
+  });
 });
 
 describe("buildParallelToolResult", () => {
@@ -793,6 +810,135 @@ describe("/max-concurrency command", () => {
       "info",
     );
     expect(getMaxConcurrency()).toBe(101);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /subagent-model and /subagent-thinking write path — the agent argument is
+// resolved case-insensitively (ToUpper) and the CANONICAL name is stored as
+// the settings key; unknown names are rejected instead of being stored as
+// silently dead config. "all" (any casing) is the global-fallback key.
+// ---------------------------------------------------------------------------
+describe("subagent settings commands store canonical keys", () => {
+  const origAgentDir = process.env.PI_CODING_AGENT_DIR;
+  let testHome: string;
+
+  beforeEach(() => {
+    testHome = mkdtempSync(join(tmpdir(), "lc-subagent-settings-"));
+    process.env.PI_CODING_AGENT_DIR = join(testHome, "user-config");
+    __subagentTest.__resetSettingsCache();
+    __resetAgentDiscoveryCache();
+  });
+
+  afterEach(() => {
+    if (origAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = origAgentDir;
+    rmSync(testHome, { recursive: true, force: true });
+    __subagentTest.__resetSettingsCache();
+    __resetAgentDiscoveryCache();
+  });
+
+  /** Register the extension on a mock pi and return the command defs. */
+  function register(): Record<
+    string,
+    {
+      description: string;
+      handler: (args: unknown, ctx: unknown) => Promise<void>;
+    }
+  > {
+    const { pi } = createMockPi();
+    const commands: Record<
+      string,
+      {
+        description: string;
+        handler: (args: unknown, ctx: unknown) => Promise<void>;
+      }
+    > = {};
+    (pi as unknown as Record<string, unknown>).registerFlag = vi.fn();
+    (pi as unknown as Record<string, unknown>).registerCommand = vi.fn(
+      (
+        name: string,
+        def: {
+          description: string;
+          handler: (args: unknown, ctx: unknown) => Promise<void>;
+        },
+      ) => {
+        commands[name] = def;
+      },
+    );
+    (pi as unknown as Record<string, unknown>).registerTool = vi.fn();
+    (pi as unknown as Record<string, unknown>).getFlag = vi.fn(() => undefined);
+    subagentExtension(pi as never);
+    return commands;
+  }
+
+  function readStoredSettings(): any {
+    __subagentTest.__resetSettingsCache();
+    return __subagentTest.readSettings();
+  }
+
+  function makeCtx(notify: ReturnType<typeof vi.fn>) {
+    return { cwd: testHome, ui: { notify } };
+  }
+
+  it("stores the canonical name as the key when requested with a case variant (model)", async () => {
+    const cmd = register()["subagent-model"];
+    const notify = vi.fn();
+    await cmd.handler("execution some-model", makeCtx(notify));
+    expect(notify).toHaveBeenCalledWith(
+      "Subagent model for EXECUTION set to some-model.",
+      "info",
+    );
+    expect(readStoredSettings().little_coder?.subagent_models).toEqual({
+      EXECUTION: "some-model",
+    });
+  });
+
+  it("stores the canonical name as the key when requested with a case variant (thinking)", async () => {
+    const cmd = register()["subagent-thinking"];
+    const notify = vi.fn();
+    await cmd.handler("Research high", makeCtx(notify));
+    expect(notify).toHaveBeenCalledWith(
+      "Subagent thinking level for RESEARCH set to high.",
+      "info",
+    );
+    expect(readStoredSettings().little_coder?.subagent_thinking).toEqual({
+      RESEARCH: "high",
+    });
+  });
+
+  it("stores the global all key lowercase for any casing", async () => {
+    const cmd = register()["subagent-model"];
+    await cmd.handler("All some-model", makeCtx(vi.fn()));
+    expect(readStoredSettings().little_coder?.subagent_models).toEqual({
+      all: "some-model",
+    });
+  });
+
+  it("rejects an unknown agent without writing (no dead config)", async () => {
+    const cmd = register()["subagent-model"];
+    const notify = vi.fn();
+    await cmd.handler("no-such-agent some-model", makeCtx(notify));
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining('Unknown agent: "no-such-agent"'),
+      "warning",
+    );
+    expect(existsSync(settingsPath())).toBe(false);
+  });
+
+  it("reports a stored override for a case-variant request (show path)", async () => {
+    const cmds = register();
+    await cmds["subagent-model"].handler(
+      "execution some-model",
+      makeCtx(vi.fn()),
+    );
+    const notify = vi.fn();
+    // Raw "execution" request must still find the canonical "EXECUTION" key.
+    await cmds["subagent-model"].handler("execution", makeCtx(notify));
+    expect(notify).toHaveBeenCalledWith(
+      "Subagent model for execution is some-model.",
+      "info",
+    );
   });
 });
 
@@ -1551,6 +1697,39 @@ describe("/subagent command (manual launch)", () => {
     expect(notifications[0].text).toContain("Available subagents (");
     expect(notifications[0].text).toContain("RESEARCH");
     expect(mockRunAgentState.calls).toHaveLength(0);
+  });
+
+  it("case variant resolves (ToUpper lookup): 'research' runs RESEARCH", async () => {
+    // Small models routinely type "research" for the built-in "RESEARCH"
+    // agent; the command must resolve it instead of warning Unknown agent.
+    mockRunAgentState.behavior = async (opts) => result(opts.agentName, 0);
+    const { commands } = await makeSubagent();
+    const { ctx, notifications } = makeCommandCtx();
+    await commands["subagent"].handler("research look into the cache bug", ctx);
+    // No "Unknown agent" warning — the run went through.
+    expect(
+      notifications.some((n) => n.text.includes("Unknown agent")),
+    ).toBe(false);
+    expect(mockRunAgentState.calls).toHaveLength(1);
+    // The command resolves the case variant and runs the canonical name.
+    expect(mockRunAgentState.calls[0].agentName).toBe("RESEARCH");
+    expect(mockRunAgentState.calls[0].task).toBe("look into the cache bug");
+  });
+
+  it("cycle guard matches case variants: 'research' blocked by a RESEARCH ancestor", async () => {
+    process.env.PI_SUBAGENT_STACK = JSON.stringify(["RESEARCH"]);
+    try {
+      const { commands } = await makeSubagent();
+      const { ctx, notifications } = makeCommandCtx();
+      await commands["subagent"].handler("research do a thing", ctx);
+      expect(notifications).toHaveLength(1);
+      expect(notifications[0].level).toBe("error");
+      expect(notifications[0].text).toContain("Blocked:");
+      expect(notifications[0].text).toContain("delegation stack");
+      expect(mockRunAgentState.calls).toHaveLength(0);
+    } finally {
+      delete process.env.PI_SUBAGENT_STACK;
+    }
   });
 
   it("name without a task: usage warning, no run", async () => {

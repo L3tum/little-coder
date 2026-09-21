@@ -393,6 +393,28 @@ describe("runAgent global concurrency gate", () => {
     expect(releaseSlotMock).toHaveBeenCalledWith("gate-slot");
   });
 
+  it("resolves agent names case-insensitively (ToUpper match)", async () => {
+    // Small models routinely send "execution" for the built-in "EXECUTION"
+    // agent; the lookup must resolve the case variant and run it instead of
+    // failing with Unknown agent.
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "gate-agent",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.errorMessage).toBeUndefined();
+    expect(startedSubprocesses).toHaveLength(1);
+    expect(releaseSlotMock).toHaveBeenCalledTimes(1);
+    // The delegation stack stores the CANONICAL name, not the requested
+    // casing — "Current stack" must read consistently whether the run was
+    // requested as "gate-agent" or "GATE-AGENT".
+    expect(JSON.parse(startedSubprocesses[0].env!.PI_SUBAGENT_STACK)).toEqual([
+      "GATE-AGENT",
+    ]);
+  });
+
   it("emits the queued line through onUpdate while the pool is full", async () => {
     acquireSlotMock.mockImplementation(async (opts) => {
       opts?.onWait?.(4, 4);

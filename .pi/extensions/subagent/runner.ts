@@ -29,6 +29,7 @@ type AgentToolResult<TDetails = unknown> = {
   usage?: Record<string, number>;
 };
 import type { AgentConfig } from "./agents.js";
+import { findAgentByName } from "./agents.js";
 import { parseInheritedCliArgs } from "./runner-cli.js";
 import { processPiJsonLine } from "./runner-events.js";
 import {
@@ -563,7 +564,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     transcriptPath,
   } = opts;
 
-  const agent = agents.find((a) => a.name === agentName);
+  const agent = findAgentByName(agents, agentName);
   if (!agent) {
     const available = agents.map((a) => `"${a.name}"`).join(", ") || "none";
     return makeFailureResult(
@@ -822,10 +823,14 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     const exitCode = await new Promise<number>((resolve) => {
       const nextDepth = Math.max(0, Math.floor(parentDepth)) + 1;
       const propagatedMaxDepth = Math.max(0, Math.floor(maxDepth));
-      const propagatedStack = [...parentAgentStack, agentName];
+      // Canonical name (agent.name), not the raw requested casing: the
+      // tool path can request "execution" for "EXECUTION", and the stack
+      // feeds the cycle guard's "Current stack" display — entries must
+      // read consistently across tool- and command-launched runs.
+      const propagatedStack = [...parentAgentStack, agent.name];
       const { command, prefixArgs } = resolvePiSpawn();
       const proc = startSubprocess(command, [...prefixArgs, ...piArgs], {
-        name: `subagent:${agentName}`,
+        name: `subagent:${agent.name}`,
         cwd: taskCwd ?? cwd,
         shell: false,
         stdio: ["pipe", "pipe", "pipe"],

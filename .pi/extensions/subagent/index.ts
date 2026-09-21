@@ -29,6 +29,7 @@ import {
   type AgentConfig,
   discoverAgents,
   discoverAgentsWithStarter,
+  findAgentByName,
 } from "./agents.js";
 import {
   resolveDelegationDepthConfig,
@@ -116,7 +117,8 @@ function steeringForLevel(level: SubagentLevel): string {
 
 const TaskItem = Type.Object({
   agent: Type.String({
-    description: "Name of an available agent (must match exactly)",
+    description:
+      "Name of an available agent (matched case-insensitively, e.g. 'execution' resolves to 'EXECUTION')",
   }),
   task: Type.String({
     description:
@@ -131,7 +133,7 @@ const SubagentParams = Type.Object({
   agent: Type.Optional(
     Type.String({
       description:
-        "Agent name for single mode. Must match an available agent name exactly.",
+        "Agent name for single mode. Matched case-insensitively against available agents (e.g. 'execution' resolves to 'EXECUTION').",
     }),
   ),
   task: Type.Optional(
@@ -347,8 +349,14 @@ function getCycleViolations(
   ancestorAgentStack: string[],
 ): string[] {
   if (requestedNames.size === 0 || ancestorAgentStack.length === 0) return [];
-  const stackSet = new Set(ancestorAgentStack);
-  return Array.from(requestedNames).filter((name) => stackSet.has(name));
+  // Case-insensitive on purpose: agent lookup resolves case variants via
+  // findAgentByName ("execution" -> "EXECUTION"), so a stack entry and a
+  // request for the same agent must compare equal regardless of casing,
+  // or the same agent could recurse through a case mismatch.
+  const stackSet = new Set(ancestorAgentStack.map((n) => n.toUpperCase()));
+  return Array.from(requestedNames).filter((name) =>
+    stackSet.has(name.toUpperCase()),
+  );
 }
 
 /** Get project-local agents referenced by the current request. */
@@ -357,7 +365,7 @@ function getRequestedProjectAgents(
   requestedNames: Set<string>,
 ): AgentConfig[] {
   return Array.from(requestedNames)
-    .map((name) => agents.find((a) => a.name === name))
+    .map((name) => findAgentByName(agents, name))
     .filter((a): a is AgentConfig => a?.source === "project");
 }
 
@@ -496,10 +504,34 @@ export default function (pi: ExtensionAPI) {
         );
         return;
       }
+      // Resolve the agent name case-insensitively (ToUpper) and store the
+      // CANONICAL name as the settings key: new keys are always canonical
+      // agent names, and an unknown name is rejected instead of being
+      // stored as silently dead config. "all" (any casing) is the
+      // global-fallback key and is stored lowercase.
+      const agents = discoverAgentsWithStarter(ctx.cwd).discovery.agents;
+      if (agent.toUpperCase() === "ALL") {
+        notifySettingsResult(
+          ctx,
+          await setSubagentModel("all", model),
+          `Subagent model for all agents set to ${model}.`,
+        );
+        return;
+      }
+      const resolved = findAgentByName(agents, agent);
+      if (!resolved) {
+        ctx.ui?.notify?.(
+          `Unknown agent: "${agent}". Available: ${agents
+            .map((a) => a.name)
+            .join(", ")}`,
+          "warning",
+        );
+        return;
+      }
       notifySettingsResult(
         ctx,
-        await setSubagentModel(agent, model),
-        `Subagent model for ${agent} set to ${model}.`,
+        await setSubagentModel(resolved.name, model),
+        `Subagent model for ${resolved.name} set to ${model}.`,
       );
     },
   });
@@ -549,10 +581,32 @@ export default function (pi: ExtensionAPI) {
         );
         return;
       }
+      // Same canonical-key resolution as /subagent-model: store the
+      // resolved agent's canonical name (or lowercase "all"), and reject
+      // unknown names instead of writing dead config.
+      const agents = discoverAgentsWithStarter(ctx.cwd).discovery.agents;
+      if (agent.toUpperCase() === "ALL") {
+        notifySettingsResult(
+          ctx,
+          await setSubagentThinking("all", thinking as SubagentLevel),
+          `Subagent thinking level for all agents set to ${thinking}.`,
+        );
+        return;
+      }
+      const resolved = findAgentByName(agents, agent);
+      if (!resolved) {
+        ctx.ui?.notify?.(
+          `Unknown agent: "${agent}". Available: ${agents
+            .map((a) => a.name)
+            .join(", ")}`,
+          "warning",
+        );
+        return;
+      }
       notifySettingsResult(
         ctx,
-        await setSubagentThinking(agent, thinking as SubagentLevel),
-        `Subagent thinking level for ${agent} set to ${thinking}.`,
+        await setSubagentThinking(resolved.name, thinking as SubagentLevel),
+        `Subagent thinking level for ${resolved.name} set to ${thinking}.`,
       );
     },
   });
@@ -615,7 +669,7 @@ export default function (pi: ExtensionAPI) {
         );
         return;
       }
-      const agent = agents.find((a) => a.name === agentName);
+      const agent = findAgentByName(agents, agentName);
       if (!agent) {
         ctx.ui?.notify?.(
           [
