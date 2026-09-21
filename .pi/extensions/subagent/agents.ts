@@ -50,14 +50,23 @@ export const STARTER_AGENT_FILE_NAME = "explorer.md";
 
 export function builtInLittleCoderAgents(): AgentConfig[] {
   const filePath = "little-coder:programmatic";
-  // Read-only tools shared by the read-only agents (EXPLORE, REVIEW-PLAN,
-  // REVIEW-PLAN-PONYTAIL). Distinct from REVIEW_TOOLS, which also includes bash.
+  // Read-only tools shared by read-only agents (EXPLORE, REVIEW-PLAN,
+  // REVIEW-PLAN-PONYTAIL, REVIEW-SYNTHESIS, and — via REVIEW_TOOLS — the
+  // REVIEW and themed/project review agents). websearch/webfetch are
+  // read-only retrieval and belong in the read-only set: reviewers often
+  // need external docs, upstream API behavior, or dependency versions.
+  // `tools` is the discovery tool these prompts tell the model to call when
+  // unsure which tool fits, so it must be in the allowlist.
+  // Distinct from REVIEW_TOOLS, which also includes bash.
   const READ_ONLY_TOOLS = [
     "read",
     "findRead",
     "glob",
     "grep",
     "lsp",
+    "websearch",
+    "webfetch",
+    "tools",
     "EvidenceAdd",
     "EvidenceList",
   ];
@@ -75,6 +84,7 @@ export function builtInLittleCoderAgents(): AgentConfig[] {
         "lsp",
         "websearch",
         "webfetch",
+        "tools",
         "EvidenceAdd",
         "EvidenceList",
       ],
@@ -128,6 +138,7 @@ export function builtInLittleCoderAgents(): AgentConfig[] {
         "lsp",
         "websearch",
         "webfetch",
+        "tools",
         "EvidenceAdd",
         "EvidenceList",
       ],
@@ -169,7 +180,7 @@ Explore the codebase to gather concrete evidence for the plan.
         "Deep-plan specification writer: produces the draft (DRAFT) and the final revised (FINAL) specification — the role word in the task selects which.",
       // READ_ONLY_TOOLS minus Evidence*: COMPOSE delivers the spec as its
       // response text, so EvidenceAdd/EvidenceGet are dead weight here.
-      tools: ["read", "findRead", "glob", "grep", "lsp"],
+      tools: ["read", "findRead", "glob", "grep", "lsp", "tools"],
       thinking: "medium",
       systemPrompt: `## Deep Plan — Compose Phase
 

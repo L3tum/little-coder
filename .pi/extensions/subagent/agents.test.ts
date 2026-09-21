@@ -47,6 +47,11 @@ describe("built-in agents", () => {
       expect(agent).toBeDefined();
       // Should have read tools
       expect(agent!.tools).toContain("read");
+      // Web tools: reviewers may need external docs/upstream references
+      expect(agent!.tools).toContain("websearch");
+      expect(agent!.tools).toContain("webfetch");
+      // The prompts tell the model to call `tools` when unsure
+      expect(agent!.tools).toContain("tools");
       // Should NOT have write/edit tools (read-only reviewers)
       expect(agent!.tools).not.toContain("write");
       expect(agent!.tools).not.toContain("edit");
@@ -60,6 +65,8 @@ describe("built-in agents", () => {
     expect(plan!.thinking).toBe("high");
     expect(plan!.tools).not.toContain("code_search");
     expect(plan!.tools).toContain("websearch");
+    expect(plan!.tools).toContain("webfetch");
+    expect(plan!.tools).toContain("tools");
   });
 });
 
@@ -72,6 +79,8 @@ describe("deep plan phase agents", () => {
     expect(research!.tools).not.toContain("code_search");
     expect(research!.tools).toContain("EvidenceAdd");
     expect(research!.tools).toContain("websearch");
+    expect(research!.tools).toContain("webfetch");
+    expect(research!.tools).toContain("tools");
     expect(research!.systemPrompt).toContain("Deep Plan — Research Phase");
     expect(research!.systemPrompt).toContain("Phase 1");
   });
@@ -92,6 +101,8 @@ describe("deep plan phase agents", () => {
     // Dual role keyed on the explicit DRAFT/FINAL word in the task
     expect(compose!.systemPrompt).toContain("DRAFT");
     expect(compose!.systemPrompt).toContain("FINAL");
+    // The prompt tells the model to call `tools` when unsure
+    expect(compose!.tools).toContain("tools");
   });
 
   it("has REVIEW-PLAN agent with high thinking for adversarial review (Phase 3)", () => {
@@ -138,7 +149,7 @@ describe("deep plan phase agents", () => {
     const readOnly = ["EXPLORE", "REVIEW-PLAN", "REVIEW-PLAN-PONYTAIL"].map(
       (name) => agents.find((a) => a.name === name)!.tools!,
     );
-    // Exact match by VALUE — a stray 9th tool (e.g. bash) must fail this test,
+    // Exact match by VALUE — a stray 11th tool (e.g. bash) must fail this test,
     // while each agent keeps its own array (no shared reference to mutate).
     for (const tools of readOnly) {
       expect(tools).toEqual([
@@ -147,6 +158,9 @@ describe("deep plan phase agents", () => {
         "glob",
         "grep",
         "lsp",
+        "websearch",
+        "webfetch",
+        "tools",
         "EvidenceAdd",
         "EvidenceList",
       ]);
