@@ -33,6 +33,37 @@ describe("built-in agents", () => {
     expect(names).toContain("REVIEW-TESTS");
     expect(names).toContain("REVIEW-BUGS");
     expect(names).toContain("REVIEW-PERFORMANCE");
+    // Ralph loop verdict agents (ralph-loop extension spawns these)
+    expect(names).toContain("RALPH-EVALUATOR");
+    expect(names).toContain("RALPH-SUMMARIZER");
+  });
+
+  it("ralph loop agents are read-only with no bash (judge/report writers never mutate)", () => {
+    const agents = builtInLittleCoderAgents();
+    for (const name of ["RALPH-EVALUATOR", "RALPH-SUMMARIZER"]) {
+      const agent = agents.find((a) => a.name === name);
+      expect(agent).toBeDefined();
+      expect(agent!.tools).toEqual([
+        "read",
+        "findRead",
+        "glob",
+        "grep",
+        "lsp",
+        "websearch",
+        "webfetch",
+        "tools",
+        "EvidenceAdd",
+        "EvidenceList",
+      ]);
+      expect(agent!.tools).not.toContain("bash");
+      expect(agent!.tools).not.toContain("write");
+      expect(agent!.tools).not.toContain("edit");
+    }
+    const evaluator = agents.find((a) => a.name === "RALPH-EVALUATOR");
+    expect(evaluator!.thinking).toBe("medium");
+    expect(evaluator!.systemPrompt).toContain("{\"verdict\":\"pass\" or \"fail\"");
+    const summarizer = agents.find((a) => a.name === "RALPH-SUMMARIZER");
+    expect(summarizer!.thinking).toBe("low");
   });
 
   it("themed review agents have read-only tools", () => {

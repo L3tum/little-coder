@@ -41,6 +41,19 @@ export const SUBAGENT_SLOT_ENV: string;
 /** Default onWait re-notify throttle (ms) while the pool stays full. */
 export const NOTIFY_THROTTLE_MS: number;
 /**
+ * Default "user-wait" tool names: tool calls that block until a HUMAN
+ * responds (an interactive question, or a plan review in the browser). While
+ * a top-level session is blocked on such a call, the concurrency extension
+ * releases the session's slot and re-acquires it (bounded queue wait) when
+ * the call returns.
+ */
+export const DEFAULT_USER_WAIT_TOOLS: string[];
+/**
+ * Settings key overriding the user-wait tool list (array of tool-name
+ * strings; an explicit empty array disables the slot release).
+ */
+export const USER_WAIT_TOOLS_SETTING_KEY: string;
+/**
  * RAM budget per concurrently running agent slot (v1 constant; an optional
  * user setting is a named follow-up). A slot is a FULL pi process
  * (~300–500 MB RSS).
@@ -75,6 +88,26 @@ export function readMaxConcurrency(): number;
  * "wait forever" value — the bound is the nested-deadlock breaker.
  */
 export function readQueueMaxWaitMs(): number;
+
+/**
+ * Read `little_coder.concurrency_user_wait_tools` from the GLOBAL settings
+ * file: an array of trimmed, non-empty tool-name strings. Any array value
+ * is the user's explicit choice — empty array = feature disabled, and
+ * invalid entries (non-strings, blank) are dropped (an all-invalid array
+ * becomes `[]`, i.e. disabled). Only missing / null / non-array values / a
+ * read failure fall back to DEFAULT_USER_WAIT_TOOLS. Re-read on every call
+ * so a live settings edit applies to the next tool call. Never throws.
+ */
+export function readUserWaitTools(): string[];
+
+/**
+ * Lock-free pre-check: does `slotId`'s slot entry currently carry a
+ * `borrowedBy`? Used before releasing the session's slot while waiting on
+ * user feedback (releasing a LOANED slot would drop the child's
+ * accounting). A read failure returns `true` (keep holding — never orphan a
+ * loan); an unknown slot id returns `false`. Never throws.
+ */
+export function isSlotBorrowed(slotId: string): boolean;
 
 /**
  * RAM-aware effective concurrency cap:

@@ -77,7 +77,7 @@ const isCompactionEnabled = (cwd?: string) =>
 // on those stops is what fast-tracks the concise correction.
 //
 // Also exports `isTokenLimitError()` for use by other extensions that
-// handle error turns (e.g. compatibility, quality-monitor).
+// handle error turns (e.g. compatibility, quality-monitor, ralph-loop).
 //
 // Steer-failure semantics (documented limitation): the try/catch around
 // pi.sendUserMessage (via steer() below) covers the ONE throw the extension

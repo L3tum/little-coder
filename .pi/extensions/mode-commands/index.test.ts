@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetSettingsCache } from "../subagent/settings.js";
 import { createRunLedger } from "./pipeline.js";
+import { modeUserMessage, STATIC_QUICK_REVIEW_PROMPT } from "./mode-prompts.js";
 import {
   readRunState,
   writeRunState,
@@ -240,7 +241,17 @@ vi.mock("../subagent/runner.js", async (importOriginal) => {
 });
 
 async function makePi(
-  opts: { respondPlannotator?: boolean; emitThrows?: boolean } = {},
+  opts: {
+    respondPlannotator?: boolean;
+    emitThrows?: boolean;
+    /**
+     * Host delivery simulation (ordered-delivery tests): a "sent"
+     * follow-up message is appended to host.branch as a user entry — the
+     * acceptance signal ensureDelivered polls — with optional delay or
+     * loss (see makeHostSim).
+     */
+    host?: HostSim;
+  } = {},
 ) {
   // Dynamic import so each test gets the fresh module instance registered by
   // the resetModules() in beforeEach (mode-commands keeps module-level mode
@@ -291,6 +302,7 @@ async function makePi(
     sendUserMessage: (text: string, options?: unknown) => {
       userMessages.push(text);
       messageOpts.push(options);
+      opts.host?.deliver(text);
     },
     // Run-ledger surface (pipeline.ts): custom-entry persistence + the
     // /resume session label. Mocked so the pipeline's ledger wiring is
@@ -321,6 +333,63 @@ function makeTempCwd(): string {
   return dir;
 }
 
+// ---------------------------------------------------------------------------
+// Host delivery simulation (ordered-delivery tests).
+//
+// Mirrors the real host's user-message path: a "sent" follow-up message is
+// appended to the session's current branch as a user entry — the acceptance
+// signal ensureDelivered polls. Options model the two slow paths: a delayed
+// acceptance (the host appends asynchronously — ordering proof: the
+// pipeline must not send the NEXT message before the first has landed) and
+// a lost send (submission failed — exercises the re-fire; "lostOnce" drops
+// only the first attempt so the retry succeeds, "lostTexts" drops every
+// attempt so the final-failure path is covered). `sends` records each send
+// with the branch length AT SEND TIME — the ordering assertion.
+// ---------------------------------------------------------------------------
+interface HostSim {
+  branch: unknown[];
+  sends: { text: string; branchLen: number }[];
+  deliver: (text: string) => void;
+}
+function makeHostSim(
+  opts: {
+    delayFirstMs?: number;
+    lostTexts?: string[];
+    lostOnce?: string[];
+  } = {},
+): HostSim {
+  const branch: unknown[] = [];
+  const sends: { text: string; branchLen: number }[] = [];
+  const lostTexts = new Set(opts.lostTexts ?? []);
+  const lostOnce = new Set(opts.lostOnce ?? []);
+  let firstDelivery = true;
+  return {
+    branch,
+    sends,
+    deliver: (text: string) => {
+      sends.push({ text, branchLen: branch.length });
+      let lost = lostTexts.has(text);
+      if (!lost && lostOnce.has(text)) {
+        lostOnce.delete(text);
+        lost = true;
+      }
+      if (lost) {
+        firstDelivery = false;
+        return;
+      }
+      const append = () =>
+        branch.push({
+          type: "message",
+          message: { role: "user", content: [{ type: "text", text }] },
+        });
+      const delay = firstDelivery ? (opts.delayFirstMs ?? 0) : 0;
+      firstDelivery = false;
+      if (delay > 0) setTimeout(append, delay);
+      else append();
+    },
+  };
+}
+
 function makeCtx(
   opts: {
     cwd?: string;
@@ -332,6 +401,13 @@ function makeCtx(
      * clobber it (setSessionName stays uncalled).
      */
     sessionName?: string;
+    /**
+     * Host delivery simulation (ordered-delivery tests): ctx.
+     * sessionManager.getBranch reads host.branch so the pipeline's delivery
+     * (ensureDelivered) is confirmable, and isIdle reports an idle host (a
+     * delivery timeout then means "lost", not "queued behind a run").
+     */
+    host?: HostSim;
   } = {},
 ) {
   const notifications: { text: string; level?: string }[] = [];
@@ -358,13 +434,15 @@ function makeCtx(
   // An on-disk session header: with this set, the command handlers compute a
   // per-session delegation sidecar dir for the run ledger (state.json +
   // phase transcripts) under $HOME/.little-coder/delegations/<id>/.
-  if (opts.sessionId || opts.sessionName) {
+  if (opts.sessionId || opts.sessionName || opts.host) {
     ctx.sessionManager = {
       ...(opts.sessionId
         ? { getHeader: () => ({ type: "header", id: opts.sessionId }) }
         : {}),
       ...(opts.sessionName ? { getSessionName: () => opts.sessionName } : {}),
+      ...(opts.host ? { getBranch: () => opts.host.branch } : {}),
     };
+    if (opts.host) ctx.isIdle = () => true;
   }
   return { ctx, notifications, cwd, widgetCalls, statusCalls };
 }
@@ -558,20 +636,24 @@ describe("/mode command (footer + manual mode switching)", () => {
     expect(userMessages).toHaveLength(0);
   });
 
-  it("mid-session /review-quick: the report is delivered BEFORE the mode message, and no system prompt is set", async () => {
+  it("mid-session /review-quick: the mode message is delivered BEFORE the report, and no system prompt is set", async () => {
     runnerState.output["REVIEW"] = "QUICK-REPORT-MID";
-    const { handlers, beforeAgentStart, userMessages } = await makePi();
-    const { ctx } = makeCtx({ sessionId: "s-mid" });
-    (ctx as any).sessionManager.getBranch = () => [
-      { type: "message", message: { role: "user", content: "earlier" } },
-    ];
+    const host = makeHostSim();
+    host.branch.push({
+      type: "message",
+      message: { role: "user", content: "earlier" },
+    });
+    const { handlers, beforeAgentStart, userMessages } = await makePi({ host });
+    const { ctx } = makeCtx({ sessionId: "s-mid", host });
     await handlers["review-quick"](undefined, ctx);
-    // Report first (data-fenced), mode prompt second — the mode message
-    // points at a report already in the transcript.
+    // Mode message FIRST (confirmed landed via ensureDelivered) so the
+    // mode context is in force when the model reads the report — the old
+    // report-first order handed the report to the PREVIOUS mode (the mode
+    // prompt only arrived after that turn, too late to steer it).
     expect(userMessages).toHaveLength(2);
-    expect(userMessages[0]).toContain("QUICK-REPORT-MID");
-    expect(userMessages[0]).toContain("data to present");
-    expect(userMessages[1]).toContain("[MODE: review-quick]");
+    expect(userMessages[0]).toContain("[MODE: review-quick]");
+    expect(userMessages[1]).toContain("QUICK-REPORT-MID");
+    expect(userMessages[1]).toContain("data to present");
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
   });
 });
@@ -2288,7 +2370,11 @@ describe("/pipeline-resume command", () => {
       /** The terminal end entry the branch carries: omitted = crashed. */
       endStatus?: "ok" | "failed";
     },
-  ): { ctx: any; notifications: { text: string; level?: string }[] } {
+  ): {
+    ctx: any;
+    notifications: { text: string; level?: string }[];
+    host: HostSim;
+  } {
     const now = new Date().toISOString();
     const lastCompleted = Object.keys(opts.completed).pop();
     writeRunState(sessionDir(), runId, {
@@ -2308,8 +2394,12 @@ describe("/pipeline-resume command", () => {
     for (const [phase, text] of Object.entries(opts.completed)) {
       writePhaseOutput(sessionDir(), runId, phase, text);
     }
-    // The session branch the run left behind (its ledger entries).
-    const branch: unknown[] = [
+    // The session branch the run left behind (its ledger entries). The
+    // branch lives in a host simulation so a RESUMED run's pipeline delivery
+    // (ensureDelivered) can confirm the sent message landed — pass `host` to
+    // makePi for pipeline-running tests.
+    const host = makeHostSim();
+    host.branch.push(
       {
         type: "custom",
         customType: "pipeline:run-state",
@@ -2336,10 +2426,9 @@ describe("/pipeline-resume command", () => {
             },
           ]
         : []),
-    ];
-    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
-    ctx.sessionManager.getBranch = () => branch;
-    return { ctx, notifications };
+    );
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID, host });
+    return { ctx, notifications, host };
   }
 
   it("is registered and interactive-only (subagent-mode guard)", async () => {
@@ -2355,14 +2444,14 @@ describe("/pipeline-resume command", () => {
   it("deep-plan: reuses the preserved done phases and re-runs only the rest, continuing the SAME run (runId, marker, union completedPhases)", async () => {
     // The original run: deep-plan "some feature" — RESEARCH completed ok,
     // then it FAILED at the draft (graceful failure, terminal end failed).
-    const { ctx, notifications } = seedRunCtx("r1", "deep-plan", {
+    const { ctx, notifications, host } = seedRunCtx("r1", "deep-plan", {
       label: "some feat",
       commandArgs: "some feature",
       completed: { RESEARCH: "SAVED-RESEARCH-OUT" },
       endStatus: "failed",
     });
     runnerState.output["COMPOSE"] = "NEW-DRAFT";
-    const { handlers, appendEntry, userMessages } = await makePi();
+    const { handlers, appendEntry, userMessages } = await makePi({ host });
     await handlers["pipeline-resume"]("r1", ctx);
 
     // RESEARCH is REUSED (no child spawn) — only the remaining four phases
@@ -2414,15 +2503,20 @@ describe("/pipeline-resume command", () => {
         "REVIEW-PLAN-PONYTAIL",
       ].sort(),
     );
-    // The run succeeded: the follow-up message delivers the final spec.
+    // The run succeeded: the follow-up carrier delivers the final spec — and
+    // this session had no conversation messages before the carrier (ledger
+    // entries only), so `wasFresh` keeps the FRESH path: the mode prompt is
+    // the system prompt, and NO redundant mode message is sent.
     expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("Deep plan pipeline for:");
+    expect(userMessages[0]).toContain("plannotator_submit_plan");
   });
 
   it("review: reuses the preserved themes and only spawns the missing ones + synthesis", async () => {
-    const { ctx } = seedRunCtx("r2", "review", {
+    const { ctx, host } = seedRunCtx("r2", "review", {
       completed: { "REVIEW-SECURITY": "SAVED-SECURITY-OUT" },
     });
-    const { handlers, userMessages } = await makePi();
+    const { handlers, userMessages } = await makePi({ host });
     await handlers["pipeline-resume"]("r2", ctx);
 
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
@@ -2444,11 +2538,11 @@ describe("/pipeline-resume command", () => {
   });
 
   it("review-quick: a crashed single-phase run re-runs the one REVIEW phase and delivers its report", async () => {
-    const { ctx } = seedRunCtx("r3", "review-quick", {
+    const { ctx, host } = seedRunCtx("r3", "review-quick", {
       label: "quick code review",
       completed: {},
     });
-    const { handlers, userMessages } = await makePi();
+    const { handlers, userMessages } = await makePi({ host });
     await handlers["pipeline-resume"]("r3", ctx);
 
     // Exactly one phase runs (no synthesis, no themed fan-out), and the
@@ -2526,5 +2620,427 @@ describe("/pipeline-resume command", () => {
     await handlers["pipeline-resume"](undefined, ctx);
     expect(notifications[0].text).toContain("No resumable pipeline runs");
     expect(runnerState.calls).toHaveLength(0);
+  });
+});
+
+describe("ordered delivery (mode message before pipeline report)", () => {
+  // The pipeline's deterministic ordered delivery: the mode message is sent
+  // first and CONFIRMED landed in the session branch (ensureDelivered polls
+  // getBranch) before the pipeline report is sent — so the mode context is
+  // in force when the model first reads the report (a report sent first is
+  // handled under the PREVIOUS mode, and the old same-tick double-send race
+  // — the second fire-and-forget send's prompt() throwing "Agent is already
+  // processing" — lost the mode message entirely).
+  //
+  // Timing: the production 250 ms poll / 90 s window would make the loss
+  // tests slow; the handler module is re-imported fresh per test, so
+  // process env (read at call time) is the only cross-instance knob.
+  beforeEach(() => {
+    vi.stubEnv("LC_PIPELINE_DELIVERY_POLL_MS", "5");
+    vi.stubEnv("LC_PIPELINE_DELIVERY_TOTAL_MS", "100");
+  });
+
+  function seedMidSession(host: HostSim) {
+    host.branch.push(
+      { type: "message", message: { role: "user", content: "earlier work" } },
+      { type: "message", message: { role: "assistant", content: "..." } },
+    );
+  }
+
+  it("mid-session /review-quick: mode message lands before the report", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const host = makeHostSim();
+    seedMidSession(host);
+    const { handlers, userMessages, messageOpts } = await makePi({ host });
+    const { ctx } = makeCtx({ host });
+    await handlers["review-quick"](undefined, ctx);
+
+    // Mode message FIRST, report second — both follow-up user messages, so
+    // the model reads the report with the mode context already in force.
+    expect(userMessages).toHaveLength(2);
+    expect(userMessages[0]).toContain("[MODE: review-quick]");
+    expect(userMessages[0]).toContain("Quick Code Review");
+    expect(userMessages[1]).toContain("QUICK-REPORT");
+    expect(userMessages[1]).toContain("data to present");
+    expect(messageOpts[0]).toEqual({ deliverAs: "followUp" });
+    expect(messageOpts[1]).toEqual({ deliverAs: "followUp" });
+  });
+
+  it("the report is never sent before the mode message has landed", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    // The host accepts the first send (the mode message) asynchronously
+    // (25 ms later). A regression to the old same-tick back-to-back double
+    // send would fire the report while the mode message is still absent
+    // from the branch — exactly what sends[].branchLen (branch length at
+    // send time) captures.
+    const host = makeHostSim({ delayFirstMs: 25 });
+    seedMidSession(host);
+    const { handlers } = await makePi({ host });
+    const { ctx } = makeCtx({ host });
+    await handlers["review-quick"](undefined, ctx);
+
+    expect(host.sends).toHaveLength(2);
+    expect(host.sends[0].text).toContain("[MODE: review-quick]");
+    expect(host.sends[1].text).toContain("QUICK-REPORT");
+    // At the report's send, the mode message has already landed (branch
+    // grew by one since the mode's send).
+    expect(host.sends[1].branchLen).toBeGreaterThan(host.sends[0].branchLen);
+  });
+
+  it("a lost mode message is re-fired once and the report follows the re-fire", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const modeText = modeUserMessage(
+      "review-quick",
+      STATIC_QUICK_REVIEW_PROMPT,
+    );
+    const host = makeHostSim({ lostOnce: [modeText] });
+    seedMidSession(host);
+    const { handlers, userMessages } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    await handlers["review-quick"](undefined, ctx);
+
+    // Both mode attempts, then the report — the report still lands after
+    // the (re-fired) mode message, and the successful re-fire produces no
+    // error notification.
+    expect(userMessages).toHaveLength(3);
+    expect(userMessages[0]).toBe(modeText);
+    expect(userMessages[1]).toBe(modeText);
+    expect(userMessages[2]).toContain("QUICK-REPORT");
+    expect(notifications.some((n) => n.level === "error")).toBe(false);
+  });
+
+  it("a persistently lost mode message notifies and still delivers the report", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const modeText = modeUserMessage(
+      "review-quick",
+      STATIC_QUICK_REVIEW_PROMPT,
+    );
+    const host = makeHostSim({ lostTexts: [modeText] });
+    seedMidSession(host);
+    const { handlers, userMessages } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    await handlers["review-quick"](undefined, ctx);
+
+    // Two attempts (both lost), then the report — the report must not be
+    // held hostage to the mode message, and the user is told the mode
+    // context may be missing.
+    expect(userMessages).toHaveLength(3);
+    expect(userMessages[0]).toBe(modeText);
+    expect(userMessages[1]).toBe(modeText);
+    expect(userMessages[2]).toContain("QUICK-REPORT");
+    expect(
+      notifications.some(
+        (n) =>
+          n.level === "error" &&
+          n.text.includes("mode message") &&
+          n.text.includes("not delivered after two attempts"),
+      ),
+    ).toBe(true);
+  });
+
+  it("a window expiry behind a BUSY host is not a loss (no re-fire, no error)", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    // The mode message never lands within the window, but the host is BUSY
+    // (a user run is active): the message is treated as queued — it cannot
+    // be lost from the queue, so no re-fire (no duplicate) and no error
+    // notification. The report is still sent exactly once.
+    const modeText = modeUserMessage(
+      "review-quick",
+      STATIC_QUICK_REVIEW_PROMPT,
+    );
+    const host = makeHostSim({ lostTexts: [modeText] });
+    seedMidSession(host);
+    const { handlers, userMessages } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    ctx.isIdle = () => false; // a user run is active throughout
+    await handlers["review-quick"](undefined, ctx);
+
+    expect(userMessages).toHaveLength(2);
+    expect(userMessages[0]).toBe(modeText);
+    expect(userMessages[1]).toContain("QUICK-REPORT");
+    expect(notifications.some((n) => n.level === "error")).toBe(false);
+  });
+
+  // Compaction-window hardening: the host's prompt() REJECTS a send while
+  // compaction is in progress (and the extension wrapper swallows that
+  // rejection) — the message is silently lost, while isIdle() reads "busy"
+  // exactly like a safely-queued send. ensureDelivered must tell the two
+  // apart via the pending-message count + a bounded wait-for-idle, and
+  // re-fire rather than accept the loss.
+  function makeCompactionHost(
+    opts: {
+      /** Host is busy (compacting OR streaming) until this ms; Infinity = never. */
+      busyUntilMs: number;
+      /**
+       * While busy, REJECT sends (compaction — the host throws "Cannot submit
+       * a prompt while compaction is in progress" and the wrapper swallows it:
+       * the message is silently lost, never appended) rather than queue them
+       * (streaming — accepted, pending, appended after appendMs).
+       */
+      rejectWhileBusy: boolean;
+      /** Delay (ms) before an ACCEPTED send is appended to the branch. */
+      appendMs?: number;
+      /** Omit hasPendingMessages from ctx entirely (minimal-host fallback). */
+      noPendingApi?: boolean;
+    },
+  ) {
+    // Timing is anchored to the FIRST send, not sim creation: the first
+    // deliver happens after the dynamic module import + handler setup, so
+    // anchoring at creation would let that startup overhead (load-dependent)
+    // eat into the fixed windows and make the scenarios flaky.
+    let start = 0;
+    const branch: unknown[] = [];
+    const sends: { text: string; atMs: number }[] = [];
+    let pending = 0;
+    let firstAccepted = true;
+    return {
+      branch,
+      sends,
+      deliver: (text: string) => {
+        if (!start) start = Date.now(); // anchor to the first send
+        const now = Date.now() - start;
+        sends.push({ text, atMs: now });
+        if (opts.rejectWhileBusy && now < opts.busyUntilMs) return; // rejected
+        const append = () => {
+          pending--;
+          branch.push({
+            type: "message",
+            message: { role: "user", content: [{ type: "text", text }] },
+          });
+        };
+        pending++;
+        // appendMs models the FIRST accepted send (the mode message) queued
+        // behind a long run — appended when the run ends. Later sends (the
+        // report) are accepted by an idle/freeing host and append
+        // immediately (their own run starts now).
+        const delay = firstAccepted ? (opts.appendMs ?? 0) : 0;
+        firstAccepted = false;
+        if (delay > 0) setTimeout(append, delay);
+        else append();
+      },
+      isIdle: () => start > 0 && Date.now() - start >= opts.busyUntilMs,
+      hasPendingMessages: () => pending > 0,
+      noPendingApi: opts.noPendingApi ?? false,
+    };
+  }
+
+  it("a compaction-rejected mode message is re-fired after the host goes idle (no silent loss)", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const modeText = modeUserMessage(
+      "review-quick",
+      STATIC_QUICK_REVIEW_PROMPT,
+    );
+    // Compacting for 150 ms (window is 100 ms): the first send is rejected
+    // and silently lost; the host goes idle at 150 ms, inside the
+    // idle-wait — "still missing after idle" is a reliable loss, so the
+    // re-fire goes into an idle host and lands.
+    const host = makeCompactionHost({
+      busyUntilMs: 150,
+      rejectWhileBusy: true,
+    });
+    seedMidSession(host);
+    const { handlers, userMessages } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    ctx.isIdle = host.isIdle;
+    ctx.hasPendingMessages = host.hasPendingMessages;
+    await handlers["review-quick"](undefined, ctx);
+
+    // Two mode attempts (first rejected/lost, re-fire landed) + the report.
+    expect(
+      host.sends.filter((s) => s.text === modeText),
+    ).toHaveLength(2);
+    // The re-fire landed: exactly one mode entry on the branch, and the
+    // report followed it.
+    const modeEntries = host.branch.filter(
+      (e) =>
+        e &&
+        (e as any).type === "message" &&
+        (e as any).message.role === "user" &&
+        JSON.stringify((e as any).message.content).includes("[MODE: review-quick]"),
+    );
+    expect(modeEntries).toHaveLength(1);
+    expect(userMessages).toHaveLength(3);
+    expect(userMessages[1]).toBe(modeText);
+    expect(userMessages[2]).toContain("QUICK-REPORT");
+    expect(notifications.some((n) => n.level === "error")).toBe(false);
+  });
+
+  it("a busy host WITH a pending message is accepted (no re-fire, no duplicate, no error)", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const modeText = modeUserMessage(
+      "review-quick",
+      STATIC_QUICK_REVIEW_PROMPT,
+    );
+    // Streaming (not compacting) forever: sends are accepted and queued
+    // (pending), appended far outside the test horizon. The window expiry
+    // must accept via the pending path — no re-fire (a duplicate) and no
+    // error. (Acceptance is the correctness invariant; whether it fast-
+    // accepts at the window or after a bounded idle-wait is a latency
+    // property, so this test asserts counts, not wall-clock time — both
+    // paths are correct and a timing bound would flake under load.)
+    const host = makeCompactionHost({
+      busyUntilMs: Infinity,
+      rejectWhileBusy: false,
+      appendMs: 60_000,
+    });
+    seedMidSession(host);
+    const { handlers, userMessages } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    ctx.isIdle = host.isIdle;
+    ctx.hasPendingMessages = host.hasPendingMessages;
+    await handlers["review-quick"](undefined, ctx);
+
+    expect(
+      host.sends.filter((s) => s.text === modeText),
+    ).toHaveLength(1); // exactly one mode send — no re-fire (duplicate)
+    expect(userMessages).toHaveLength(2);
+    expect(userMessages[1]).toContain("QUICK-REPORT");
+    expect(notifications.some((n) => n.level === "error")).toBe(false);
+  });
+
+  it("a compaction longer than both windows fails honestly (re-fire + error notify, no silent accept)", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const modeText = modeUserMessage(
+      "review-quick",
+      STATIC_QUICK_REVIEW_PROMPT,
+    );
+    // Compacting forever (within the test): every send is rejected; the
+    // pending count is definitively empty, so "still busy after the bound"
+    // must be reported LOST — the caller re-fires once and then fails
+    // honestly with an error notify (the old code silently accepted a
+    // busy-host timeout here, losing the mode message).
+    const host = makeCompactionHost({
+      busyUntilMs: Infinity,
+      rejectWhileBusy: true,
+    });
+    seedMidSession(host);
+    const { handlers } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    ctx.isIdle = host.isIdle;
+    ctx.hasPendingMessages = host.hasPendingMessages;
+    await handlers["review-quick"](undefined, ctx);
+
+    // Two mode attempts (both rejected), then the report (two attempts too).
+    expect(host.sends.filter((s) => s.text === modeText)).toHaveLength(2);
+    expect(host.sends).toHaveLength(4);
+    // Nothing landed; the user is told the mode context may be missing.
+    expect(host.branch).toHaveLength(2); // only the seeded mid-session pair
+    expect(
+      notifications.some(
+        (n) =>
+          n.level === "error" &&
+          n.text.includes("mode message") &&
+          n.text.includes("not delivered after two attempts"),
+      ),
+    ).toBe(true);
+  });
+
+  it("without the pending-count API, a busy host still confirms a late landing during the idle wait (no re-fire)", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const modeText = modeUserMessage(
+      "review-quick",
+      STATIC_QUICK_REVIEW_PROMPT,
+    );
+    // Minimal host (no hasPendingMessages): busy (a long user run) until
+    // 150 ms, the accepted mode message lands at 140 ms — inside the
+    // idle-wait after the first window. The idle-wait must keep CONFIRMING
+    // (landed → done, one send) instead of treating "busy + unconfirmed" as
+    // a loss (a regression to re-fire there would duplicate the message).
+    const host = makeCompactionHost({
+      busyUntilMs: 150,
+      rejectWhileBusy: false,
+      appendMs: 140,
+      noPendingApi: true,
+    });
+    seedMidSession(host);
+    const { handlers } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    ctx.isIdle = host.isIdle; // NO ctx.hasPendingMessages — minimal host
+    await handlers["review-quick"](undefined, ctx);
+
+    expect(
+      host.sends.filter((s) => s.text === modeText),
+    ).toHaveLength(1);
+    expect(notifications.some((n) => n.level === "error")).toBe(false);
+  });
+
+  it("fresh session: the report is the only message (mode is the system prompt), still confirmed", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const host = makeHostSim();
+    // No seed: a fresh session — the mode prompt goes into the system
+    // prompt, so only the report is delivered (and confirmed landed).
+    const { handlers, userMessages, beforeAgentStart } = await makePi({ host });
+    const { ctx } = makeCtx({ host });
+    await handlers["review-quick"](undefined, ctx);
+
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("QUICK-REPORT");
+    const modeResult: any = await beforeAgentStart["before_agent_start"]();
+    expect(modeResult.systemPrompt).toContain("Quick Code Review");
+  });
+
+  it("mid-session /deep-plan: the carrier lands before the mode message", async () => {
+    const host = makeHostSim();
+    seedMidSession(host);
+    const { handlers, userMessages, messageOpts } = await makePi({ host });
+    const { ctx } = makeCtx({ host });
+    await handlers["deep-plan"]("some feature", ctx);
+
+    // The carrier (plan path + full handoff rule) is delivered and
+    // confirmed BEFORE the mode message — the half-armed state the old
+    // fire-and-forget ordering risked cannot survive.
+    expect(userMessages).toHaveLength(2);
+    expect(userMessages[0]).toContain("Deep plan pipeline for:");
+    expect(userMessages[0]).toContain("plannotator_submit_plan");
+    expect(userMessages[1]).toContain("[MODE: deep-plan]");
+    expect(messageOpts[0]).toEqual({ deliverAs: "followUp" });
+    expect(messageOpts[1]).toEqual({ deliverAs: "followUp" });
+  });
+
+  it("mid-session /deep-plan: a lost carrier fails the run (no half-armed mode)", async () => {
+    const host = makeHostSim();
+    seedMidSession(host);
+    // The host never accepts ANY send (every attempt lost) and the host
+    // is idle — both carrier attempts fail at submission.
+    host.deliver = () => {};
+    const { handlers, userMessages } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    await handlers["deep-plan"]("some feature", ctx);
+
+    // The run fails at the delivery phase: the mode switch never runs
+    // (no [MODE: deep-plan] message, handoff not armed), and the user is
+    // told the run failed with a recovery tail.
+    expect(userMessages.every((m) => !m.includes("[MODE: deep-plan]"))).toBe(
+      true,
+    );
+    expect(
+      notifications.some(
+        (n) =>
+          n.level === "error" && n.text.includes("handoff message delivery"),
+      ),
+    ).toBe(true);
+  });
+
+  it("fresh /deep-plan: the carrier lands, but the mode is still the system prompt (no redundant mode message)", async () => {
+    // wasFresh is captured BEFORE the carrier send: once the carrier is
+    // confirmed it is the session's first user entry, and a post-send branch
+    // read would take the mid-session path (a mode message = an extra model
+    // turn) for a genuinely fresh session. The fresh path is preserved.
+    const host = makeHostSim();
+    // No seed: a fresh session.
+    const { handlers, userMessages, beforeAgentStart } = await makePi({ host });
+    const { ctx } = makeCtx({ host });
+    await handlers["deep-plan"]("some feature", ctx);
+
+    // Only the carrier — no [MODE: deep-plan] message.
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("Deep plan pipeline for:");
+    expect(userMessages[0]).not.toContain("[MODE: deep-plan]");
+    // And the confirmed carrier did land in the branch (delivery confirmed,
+    // not fire-and-forget).
+    expect(host.branch).toHaveLength(1);
+    // The mode prompt is the system prompt (fresh path).
+    const modeResult: any = await beforeAgentStart["before_agent_start"]();
+    expect(modeResult.systemPrompt).toContain("Deep Plan Pipeline");
   });
 });

@@ -22,6 +22,7 @@ import {
   concurrencyStatePath,
   readMaxConcurrency,
   readQueueMaxWaitMs,
+  readUserWaitTools,
   releaseSlot,
   borrowSlot,
   unborrowSlot,
@@ -30,6 +31,7 @@ import {
   setProcessSlotId,
   getProcessSlotId,
   isSlotLendable,
+  isSlotBorrowed,
   pidAlive,
   DEFAULT_MAX_CONCURRENCY,
   DEFAULT_MAX_WAIT_MS,
@@ -801,5 +803,108 @@ describe("degradedPids", () => {
     writeRaw(path, "{not-json");
     await expect(recordDegradedRun("state-error")).resolves.toBeUndefined();
     expect(readFileSync(path, "utf-8")).toBe("{not-json");
+  });
+});
+
+describe("readUserWaitTools", () => {
+  const settingsPath = () =>
+    join(process.env.PI_CODING_AGENT_DIR!, "settings.json");
+
+  it("defaults to ask_user + plannotator_submit_plan when the setting is missing", () => {
+    expect(readUserWaitTools()).toEqual(["ask_user", "plannotator_submit_plan"]);
+  });
+
+  it("returns a valid list as-is (trimmed)", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: { concurrency_user_wait_tools: [" ask_user ", "myTool"] },
+      }),
+    );
+    expect(readUserWaitTools()).toEqual(["ask_user", "myTool"]);
+  });
+
+  it("honors an EXPLICIT empty array (feature disabled)", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({ little_coder: { concurrency_user_wait_tools: [] } }),
+    );
+    expect(readUserWaitTools()).toEqual([]);
+  });
+
+  it("drops invalid entries (non-strings, blank strings)", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: { concurrency_user_wait_tools: ["ask_user", 42, "  ", null] },
+      }),
+    );
+    expect(readUserWaitTools()).toEqual(["ask_user"]);
+  });
+
+  it("returns [] (feature disabled) when ALL entries are invalid", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: { concurrency_user_wait_tools: [42, null, "  "] },
+      }),
+    );
+    expect(readUserWaitTools()).toEqual([]);
+  });
+
+  it("falls back to the default for non-array values", () => {
+    for (const bad of ["ask_user", 42, null, { ask_user: true }]) {
+      writeRaw(
+        settingsPath(),
+        JSON.stringify({ little_coder: { concurrency_user_wait_tools: bad } }),
+      );
+      expect(readUserWaitTools()).toEqual(["ask_user", "plannotator_submit_plan"]);
+    }
+  });
+
+  it("falls back to the default on a malformed settings file", () => {
+    writeRaw(settingsPath(), "{not-json");
+    expect(readUserWaitTools()).toEqual(["ask_user", "plannotator_submit_plan"]);
+  });
+});
+
+describe("isSlotBorrowed", () => {
+  it("false for a fresh (unborrowed) slot, true while borrowed", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    expect(isSlotBorrowed(a.slotId!)).toBe(false);
+    expect(await borrowSlot(a.slotId!, 4242)).toEqual({
+      ok: true,
+      borrowed: true,
+    });
+    expect(isSlotBorrowed(a.slotId!)).toBe(true);
+    await unborrowSlot(a.slotId!, 4242);
+    expect(isSlotBorrowed(a.slotId!)).toBe(false);
+    await releaseSlot(a.slotId);
+  });
+
+  it("false for an unknown slot id (valid state, no such entry)", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    expect(isSlotBorrowed("does-not-exist")).toBe(false);
+    await releaseSlot(a.slotId);
+  });
+
+  it("true on a MISSING state file (fail-safe: keep holding, never orphan a loan)", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    rmSync(concurrencyStatePath(), { force: true });
+    expect(isSlotBorrowed(a.slotId!)).toBe(true);
+    await releaseSlot(a.slotId);
+  });
+
+  it("true on a MALFORMED state file (fail-safe: keep holding)", () => {
+    writeRaw(concurrencyStatePath(), "{not-json");
+    expect(isSlotBorrowed("anything")).toBe(true);
+  });
+
+  it("input guards (empty / non-string id) → false", () => {
+    expect(isSlotBorrowed("")).toBe(false);
+    expect(isSlotBorrowed(null as never)).toBe(false);
   });
 });

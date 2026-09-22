@@ -118,6 +118,21 @@ export const SUBAGENT_SLOT_ENV = "LITTLE_CODER_SLOT_ID";
  */
 export const NOTIFY_THROTTLE_MS = 5000;
 /**
+ * Default "user-wait" tool names: tool calls that block until a HUMAN
+ * responds (an interactive question, or a plan review in the browser). While
+ * a top-level session is blocked on such a call it does no work, so the
+ * concurrency extension releases the session's slot and re-acquires it (with
+ * the same bounded queue wait) when the call returns — see
+ * .pi/extensions/concurrency/index.ts (tool_execution_start/end handlers).
+ */
+export const DEFAULT_USER_WAIT_TOOLS = ["ask_user", "plannotator_submit_plan"];
+/**
+ * Settings key overriding the user-wait tool list: an array of tool-name
+ * strings. An EXPLICIT empty array is honored as-is (the slot release is
+ * disabled); missing / invalid → DEFAULT_USER_WAIT_TOOLS.
+ */
+export const USER_WAIT_TOOLS_SETTING_KEY = "concurrency_user_wait_tools";
+/**
  * RAM budget per concurrently running agent slot (v1 constant; an optional
  * user setting is a named follow-up). A slot is a FULL pi process
  * (~300–500 MB RSS); 512 MB leaves headroom for working-set growth.
@@ -208,6 +223,79 @@ export function readQueueMaxWaitMs() {
     // missing file / malformed JSON / unreadable → default
   }
   return DEFAULT_MAX_WAIT_MS;
+}
+
+/**
+ * Read `little_coder.concurrency_user_wait_tools` from the GLOBAL settings
+ * file: an array of trimmed, non-empty tool-name strings. Any array value
+ * is honored as the user's explicit choice — entries that are non-strings or
+ * blank are dropped, so an all-invalid array becomes `[]` (feature
+ * disabled); only missing / null / NON-array values / read failure fall
+ * back to DEFAULT_USER_WAIT_TOOLS. Re-read on every call (like
+ * readMaxConcurrency in the wait loop) so a live settings edit applies to
+ * the NEXT user-wait tool call, not just the next process start.
+ * Never throws.
+ * @returns {string[]}
+ */
+export function readUserWaitTools() {
+  try {
+    const raw = JSON.parse(
+      readFileSync(join(getAgentDir(), "settings.json"), "utf-8"),
+    );
+    const ns =
+      raw && typeof raw === "object" && !Array.isArray(raw)
+        ? raw.little_coder
+        : undefined;
+    const value =
+      ns && typeof ns === "object" && !Array.isArray(ns)
+        ? ns[USER_WAIT_TOOLS_SETTING_KEY]
+        : undefined;
+    if (Array.isArray(value)) {
+      // An explicit array is the user's choice: an empty array = feature
+      // disabled; invalid entries (non-strings, blank) are dropped, so an
+      // all-invalid array also filters down to [] (same effect). Only a
+      // NON-array value falls back to the default list.
+      return value
+        .filter((t) => typeof t === "string" && t.trim().length > 0)
+        .map((t) => t.trim());
+    }
+  } catch {
+    // missing file / malformed JSON / unreadable → default
+  }
+  return DEFAULT_USER_WAIT_TOOLS;
+}
+
+/**
+ * Lock-free pre-check: does `slotId`'s slot entry currently carry a
+ * `borrowedBy` (a subagent holds the slot on loan)? The concurrency
+ * extension uses this BEFORE releasing the session's slot while the run
+ * waits on user feedback: releasing a LOANED slot would drop the child's
+ * accounting (the child would run uncounted), so a borrowed slot keeps
+ * being held (the release is simply skipped — conservative, it only forgoes
+ * the optimization in the rare parallel subagent + user-wait-tool case).
+ *
+ * Reads the state file WITHOUT the shared lock (the rename-based atomic
+ * write guarantees a consistent snapshot read — same rule as isSlotLendable).
+ * Fail-safe directions: a READ FAILURE (missing file, malformed state) returns
+ * `true` — treat the slot as borrowed and keep holding it (never orphan a
+ * loan on a state hiccup); an UNKNOWN slot id (no entry) returns `false`
+ * (nothing was ever loaned from a nonexistent entry; releaseSlot would be a
+ * no-op anyway). Never throws.
+ * @param {string} slotId
+ * @returns {boolean}
+ */
+export function isSlotBorrowed(slotId) {
+  if (typeof slotId !== "string" || !slotId) return false;
+  try {
+    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    const slots = doc && Array.isArray(doc.slots) ? doc.slots : [];
+    const slot = slots.find((s) => s && s.slotId === slotId);
+    if (!slot) return false;
+    return slot.borrowedBy !== undefined && slot.borrowedBy !== null;
+  } catch {
+    // unreadable state → keep holding (never orphan a loan)
+    return true;
+  }
 }
 
 /**

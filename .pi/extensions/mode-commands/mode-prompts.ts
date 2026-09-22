@@ -507,7 +507,9 @@ ${themedFindings}`;
 // The wording is CARRIER-AGNOSTIC on purpose: the mode prompt is delivered as
 // the session's system prompt (fresh session) OR as a user message appended
 // to the transcript (mid-session — the system prompt is left untouched), and
-// the report always arrives as its own (data-fenced) user message.
+// in BOTH cases the report arrives AFTER the mode context is in force — the
+// pipeline delivers the mode message first (confirmed landed via
+// ensureDelivered, pipeline.ts) and only then the (data-fenced) report.
 // The review prompt deliberately does NOT contain "Deep Plan Pipeline" — the
 // mode-switch contract requires entering any other mode to leave the deep-plan
 // prompt behind.
@@ -522,7 +524,7 @@ export function staticReviewPrompt(scope: "code" | "project"): string {
       : "7 themed reviewers";
   return `## ${heading}
 
-The themed ${scope === "project" ? "project-wide " : ""}code review pipeline ran programmatically in subagents (${scopePhrase}, then one synthesis). The finished synthesis report is delivered as its own user message (data-fenced by the pipeline) — present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
+The themed ${scope === "project" ? "project-wide " : ""}code review pipeline ran programmatically in subagents (${scopePhrase}, then one synthesis). The finished synthesis report will arrive as its own user message (data-fenced by the pipeline). When it arrives, present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
 }
 
 export const STATIC_REVIEW_PROMPT = staticReviewPrompt("code");
@@ -538,7 +540,7 @@ export const STATIC_REVIEW_PROJECT_PROMPT = staticReviewPrompt("project");
 export function staticQuickReviewPrompt(): string {
   return `## Quick Code Review
 
-The quick code review ran programmatically as a single REVIEW subagent over the current changes (no themed fan-out, no synthesis). The finished review report is delivered as its own user message (data-fenced by the pipeline) — present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the review; do not implement fixes unless asked.`;
+The quick code review ran programmatically as a single REVIEW subagent over the current changes (no themed fan-out, no synthesis). The finished review report will arrive as its own user message (data-fenced by the pipeline). When it arrives, present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the review; do not implement fixes unless asked.`;
 }
 export const STATIC_QUICK_REVIEW_PROMPT = staticQuickReviewPrompt();
 
@@ -552,7 +554,7 @@ export const STATIC_QUICK_REVIEW_PROMPT = staticQuickReviewPrompt();
 export function staticFocusedReviewPrompt(focusText: string): string {
   return `## Focused Code Review
 
-The focused code review pipeline ran programmatically in subagents (the same 7 themed reviewers as /review, all given special attention to: "${focusText}", then one synthesis). The finished synthesis report is delivered as its own user message (data-fenced by the pipeline) — present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
+The focused code review pipeline ran programmatically in subagents (the same 7 themed reviewers as /review, all given special attention to: "${focusText}", then one synthesis). The finished synthesis report will arrive as its own user message (data-fenced by the pipeline). When it arrives, present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
 }
 
 /**
