@@ -28,6 +28,7 @@ benchmarks/repro_logs/
 # Auto-generated plan artifacts (also gitignored).
 plans/archive/
 plans/deep-plan-*.md
+plans/deslop-*.md
 plans/review-synthesis-*.md
 PLAN.md
 

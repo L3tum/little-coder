@@ -76,6 +76,7 @@ In the TUI you can use `/tools` to list loaded tools and `/skills` to list avail
 Use `/plan` to enter browser-reviewed planning mode before implementation.
 Use `/deep-plan` for a subagent-focused planning pipeline: RESEARCH, COMPOSE (draft), dual parallel review (REVIEW-PLAN fact-check + REVIEW-PLAN-PONYTAIL lazy-engineering), and COMPOSE (final). After approval a fresh EXECUTION subagent implements the plan instead of the main agent.
 Use `/review` (changes only), `/review-project` or `/review-focused` for a subagent focused reviewing pipeline including 7 different subagents.
+Use `/deslop` (changes only) or `/deslop-project` (entire codebase) to scan for AI-generated “slop” (the tells a human coder would never write), plan a behavior-preserving cleanup, and apply it only after you approve the plan in the browser.
 
 ### Ralph loop — `--fresh` multi-agent research & implementation runs
 

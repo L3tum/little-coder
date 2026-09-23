@@ -33,6 +33,9 @@ describe("built-in agents", () => {
     expect(names).toContain("REVIEW-TESTS");
     expect(names).toContain("REVIEW-BUGS");
     expect(names).toContain("REVIEW-PERFORMANCE");
+    // Slop pair (REVIEW-SLOP detects, DESLOPPIFY fixes)
+    expect(names).toContain("REVIEW-SLOP");
+    expect(names).toContain("DESLOPPIFY");
     // Ralph loop verdict agents (ralph-loop extension spawns these)
     expect(names).toContain("RALPH-EVALUATOR");
     expect(names).toContain("RALPH-SUMMARIZER");
@@ -61,7 +64,7 @@ describe("built-in agents", () => {
     }
     const evaluator = agents.find((a) => a.name === "RALPH-EVALUATOR");
     expect(evaluator!.thinking).toBe("medium");
-    expect(evaluator!.systemPrompt).toContain("{\"verdict\":\"pass\" or \"fail\"");
+    expect(evaluator!.systemPrompt).toContain('{"verdict":"pass" or "fail"');
     const summarizer = agents.find((a) => a.name === "RALPH-SUMMARIZER");
     expect(summarizer!.thinking).toBe("low");
   });
@@ -76,6 +79,7 @@ describe("built-in agents", () => {
       "REVIEW-PERFORMANCE",
       "REVIEW-LINTING",
       "REVIEW-PONYTAIL",
+      "REVIEW-SLOP",
       "REVIEW-SYNTHESIS",
     ]) {
       const agent = agents.find((a) => a.name === name);
@@ -102,6 +106,27 @@ describe("built-in agents", () => {
     expect(plan!.tools).toContain("websearch");
     expect(plan!.tools).toContain("webfetch");
     expect(plan!.tools).toContain("tools");
+  });
+
+  it("slop pair: DESLOPPIFY has no tools field and neither new agent pins thinking", () => {
+    const agents = builtInLittleCoderAgents();
+    const fixer = agents.find((a) => a.name === "DESLOPPIFY");
+    const detector = agents.find((a) => a.name === "REVIEW-SLOP");
+    expect(fixer).toBeDefined();
+    expect(detector).toBeDefined();
+    // Lock the review/fix boundary: the fixer must inherit the parent's tools
+    // (no tools field). If someone later gives it a tools field it silently
+    // loses edit/write — this fails loudly instead.
+    expect(fixer!.tools).toBeUndefined();
+    // Lock the catalog default as UNSET so the override chain (the
+    // /subagent-thinking settings, then the parent --thinking flag) owns the
+    // effective level. A later pinned "medium" would silently shadow it.
+    expect(fixer!.thinking).toBeUndefined();
+    expect(detector!.thinking).toBeUndefined();
+    // The detector half is read-only (tools pinned by the containment test
+    // above) but must NOT have a thinking pin either.
+    expect(detector!.tools).not.toContain("write");
+    expect(detector!.tools).not.toContain("edit");
   });
 });
 
