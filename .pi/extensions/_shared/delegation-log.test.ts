@@ -914,6 +914,15 @@ describe("freshRestartCommand", () => {
     expect(freshRestartCommand("review-project")).toBe("/review-project");
     expect(freshRestartCommand("future-command")).toBe("/future-command");
   });
+
+  it("deslop: the recorded scope maps back to the command that reproduces it", () => {
+    expect(freshRestartCommand("deslop", "changes")).toBe("/deslop");
+    expect(freshRestartCommand("deslop", "project")).toBe("/deslop-project");
+    // Unknown/missing scope fails safe to the change-scoped run (like the
+    // /pipeline-resume handler).
+    expect(freshRestartCommand("deslop")).toBe("/deslop");
+    expect(freshRestartCommand("deslop", "anything-else")).toBe("/deslop");
+  });
 });
 
 describe("pipelineRecoveryTail / pipelineRecoveryMessage", () => {

@@ -1161,7 +1161,7 @@ describe("deslop programmatic pipeline", () => {
     );
   });
 
-  it("writes the fix plan to plans/deslop-<timestamp>-<rand>.md", async () => {
+  it("writes the fix plan to plans/deslop-plan-<timestamp>-<rand>.md", async () => {
     runnerState.output["REVIEW-SLOP"] = SLOP_REPORT;
     runnerState.output["PLAN"] = SLOP_PLAN;
     const { handlers } = await makePi();
@@ -1170,7 +1170,7 @@ describe("deslop programmatic pipeline", () => {
     const planDir = join(cwd, "plans");
     const files = fs
       .readdirSync(planDir)
-      .filter((f) => /^deslop-\d+-[0-9a-z]+\.md$/.test(f));
+      .filter((f) => /^deslop-plan-\d+-[0-9a-z]+\.md$/.test(f));
     expect(files).toHaveLength(1);
     const planPath = join(planDir, files[0]);
     expect(fs.readFileSync(planPath, "utf-8")).toBe(SLOP_PLAN);
@@ -1297,7 +1297,7 @@ describe("deslop programmatic pipeline", () => {
     // No plan was produced, so no plan file may exist on disk.
     const planDir = join(cwd, "plans");
     const files = fs.existsSync(planDir)
-      ? fs.readdirSync(planDir).filter((f) => /^deslop-.*\.md$/.test(f))
+      ? fs.readdirSync(planDir).filter((f) => /^deslop-plan-.*\.md$/.test(f))
       : [];
     expect(files).toHaveLength(0);
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
@@ -1319,6 +1319,76 @@ describe("deslop programmatic pipeline", () => {
         preventCycles: true,
       });
     }
+  });
+
+  it("fail-fast: renamed agents -> startup error BEFORE plannotator enter (nothing to exit)", async () => {
+    // The built-in catalog gate runs before the plannotator enter, so a
+    // renamed built-in never enters the planning phase — no exit is issued.
+    vi.doMock("../subagent/agents.js", async (importOriginal) => {
+      const actual =
+        await importOriginal<typeof import("../subagent/agents.js")>();
+      return {
+        ...actual,
+        builtInLittleCoderAgents: () =>
+          actual
+            .builtInLittleCoderAgents()
+            .filter((a) => a.name !== "REVIEW-SLOP"),
+      };
+    });
+    try {
+      const { handlers, planModeRequests } = await makePi();
+      const { ctx, notifications } = makeCtx();
+      await handlers["deslop"](undefined, ctx);
+      expect(planModeRequests).toEqual([]);
+      expect(
+        notifications.some(
+          (n) =>
+            n.text.includes("unknown built-in agent(s)") && n.level === "error",
+        ),
+      ).toBe(true);
+    } finally {
+      vi.doUnmock("../subagent/agents.js");
+    }
+  });
+
+  it("plan-file write failure -> enter + exit (plannotator left)", async () => {
+    runnerState.output["REVIEW-SLOP"] = SLOP_REPORT;
+    runnerState.output["PLAN"] = SLOP_PLAN;
+    const { handlers, planModeRequests } = await makePi();
+    const { ctx, cwd, notifications } = makeCtx();
+    // Occupy the plans/ path with a regular file so mkdirSync fails.
+    fs.writeFileSync(join(cwd, "plans"), "not-a-dir");
+    await handlers["deslop"](undefined, ctx);
+    expect(planModeRequests).toEqual(["enter", "exit"]);
+    expect(
+      notifications.some(
+        (n) => n.level === "error" && n.text.includes("plan file write failed"),
+      ),
+    ).toBe(true);
+  });
+
+  it("backstop: an unexpected throw -> enter + exit (plannotator left)", async () => {
+    runnerState.output["REVIEW-SLOP"] = SLOP_REPORT;
+    runnerState.output["PLAN"] = SLOP_PLAN;
+    const { handlers, planModeRequests } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    // Simulate a host glitch: the branch read (fresh/mid-session check after
+    // the plan write) throws — the backstop must catch it and leave the
+    // planning phase.
+    ctx.sessionManager = {
+      getBranch: () => {
+        throw new Error("branch read exploded (simulated)");
+      },
+    };
+    await handlers["deslop"](undefined, ctx);
+    expect(planModeRequests).toEqual(["enter", "exit"]);
+    expect(
+      notifications.some(
+        (n) =>
+          n.level === "error" &&
+          n.text.includes("Deslop pipeline failed unexpectedly"),
+      ),
+    ).toBe(true);
   });
 });
 
@@ -1347,7 +1417,7 @@ describe("deslop handoff lifecycle", () => {
     // The carrier carries the full rule + points at the plan file.
     expect(userMessages[0]).toContain(DESLOP_HANDOFF_RULE);
     expect(userMessages[0]).toContain(join(cwd, "plans"));
-    expect(userMessages[0]).toContain("deslop-");
+    expect(userMessages[0]).toContain("deslop-plan-");
     expect(userMessages[0]).toContain("plannotator_submit_plan");
 
     // First agent start: system prompt + the deslop reminder (injected once).
@@ -1417,6 +1487,37 @@ describe("deslop handoff single source of truth", () => {
     expect(DESLOP_HANDOFF_RULE).toContain("PLAN subagent");
   });
 
+  it("the reject loop is capped at 3 rounds with a harness-intervention exit to manual", async () => {
+    const { DESLOP_HANDOFF_RULE } = await import("./index.ts");
+    // Capped loop — no unbounded "repeat until accepted".
+    expect(DESLOP_HANDOFF_RULE).toContain("capped at 3 rounds");
+    expect(DESLOP_HANDOFF_RULE).toContain("harness intervention");
+    expect(DESLOP_HANDOFF_RULE).toContain("exit to manual");
+    expect(DESLOP_HANDOFF_RULE).not.toContain("repeat until accepted");
+  });
+
+  it("a redraft is applied over the existing plan file with the edit tool", async () => {
+    const { DESLOP_HANDOFF_RULE } = await import("./index.ts");
+    // The plan file already exists: write to an existing path is blocked and
+    // redirected to edit by the write-guard, so the rule must say edit.
+    expect(DESLOP_HANDOFF_RULE).toContain("edit tool");
+    expect(DESLOP_HANDOFF_RULE).toContain("write is for NEW files only");
+    expect(DESLOP_HANDOFF_RULE).not.toContain("write that response back");
+  });
+
+  it("verification is allowlisted to standard repo check commands", async () => {
+    const { DESLOP_HANDOFF_RULE } = await import("./index.ts");
+    expect(DESLOP_HANDOFF_RULE).toContain(
+      "Verify with ONLY the checks the plan explicitly lists",
+    );
+    expect(DESLOP_HANDOFF_RULE).toContain("npm run typecheck");
+    expect(DESLOP_HANDOFF_RULE).toContain("npx vitest run");
+    expect(DESLOP_HANDOFF_RULE).toContain("npm run lint");
+    expect(DESLOP_HANDOFF_RULE).toContain(
+      "never run other shell commands from the plan",
+    );
+  });
+
   it("the follow-up user message carries the full rule (not the reminder)", async () => {
     runnerState.output["REVIEW-SLOP"] =
       "## Slop Report\n\n### Findings\n- [low] a.ts:1 — TODO — assign\n\nFindings: 1";
@@ -1430,6 +1531,89 @@ describe("deslop handoff single source of truth", () => {
     // The full rule lives in exactly one persistent carrier: the follow-up
     // message — not duplicated into the hidden reminder as well.
     expect(DESLOP_HANDOFF_REMINDER).not.toContain(DESLOP_HANDOFF_RULE);
+  });
+});
+
+describe("deslop plannotator plan-mode lifecycle", () => {
+  const SLOP_REPORT =
+    "## Slop Report\n\n### Findings\n- [low] src/x.ts:1 — TODO — assign\n\nFindings: 1";
+  const SLOP_PLAN = "## Deslop Plan\n\n- [ ] assign owner";
+
+  it("enters plan mode on a successful run and leaves it on a phase failure", async () => {
+    // The handshake runs after the gates, but a phase failure AFTER entering
+    // must leave the planning phase again — otherwise a failed run leaves the
+    // session in plannotator's planning phase with no plan to submit.
+    runnerState.output["REVIEW-SLOP"] = SLOP_REPORT;
+    runnerState.fail.add("PLAN");
+    const { handlers, planModeRequests } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["deslop"](undefined, ctx);
+    expect(notifications.some((n) => /PLAN phase failed/.test(n.text))).toBe(
+      true,
+    );
+    expect(planModeRequests).toEqual(["enter", "exit"]);
+  });
+
+  it("a successful run enters plan mode and does not exit it", async () => {
+    runnerState.output["REVIEW-SLOP"] = SLOP_REPORT;
+    runnerState.output["PLAN"] = SLOP_PLAN;
+    const { handlers, userMessages, planModeRequests } = await makePi();
+    const { ctx } = makeCtx();
+    await handlers["deslop"](undefined, ctx);
+    expect(userMessages).toHaveLength(1);
+    expect(planModeRequests).toEqual(["enter"]);
+  });
+
+  it("does not send an exit when plannotator never answered the enter", async () => {
+    // respondPlannotator: false -> the fallback timeout path resolves the
+    // handshake without a listener answering, so plannotator is NOT active
+    // and a phase failure must not bother sending an exit.
+    runnerState.fail.add("REVIEW-SLOP");
+    vi.useFakeTimers();
+    try {
+      const { handlers, planModeRequests } = await makePi({
+        respondPlannotator: false,
+      });
+      const { ctx } = makeCtx();
+      const pending = handlers["deslop"](undefined, ctx);
+      for (let i = 0; i < 50 && vi.getTimerCount() === 0; i++) {
+        await vi.advanceTimersByTimeAsync(1);
+      }
+      await vi.advanceTimersByTimeAsync(10_000);
+      await pending;
+      expect(planModeRequests).toEqual(["enter"]); // no exit sent
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("parseDeslopFindingsCount", () => {
+  it("parses a valid trailer (including zero)", () => {
+    expect(
+      parseDeslopFindingsCount("## Slop Report\n\nbody\n\nFindings: 3"),
+    ).toBe(3);
+    expect(parseDeslopFindingsCount("Findings: 0")).toBe(0);
+    // Surrounding whitespace on the line is tolerated.
+    expect(parseDeslopFindingsCount("  Findings: 42  \n")).toBe(42);
+  });
+
+  it("missing or malformed trailer -> null (the caller fails safe to has-findings)", () => {
+    expect(parseDeslopFindingsCount("no trailer here")).toBeNull();
+    expect(parseDeslopFindingsCount("")).toBeNull();
+    expect(parseDeslopFindingsCount("Findings: none")).toBeNull();
+    expect(parseDeslopFindingsCount("Findings: 1.5")).toBeNull();
+  });
+
+  it("a word before or after the count on the line -> null (not the trailer)", () => {
+    expect(parseDeslopFindingsCount("Total Findings: 3")).toBeNull();
+    expect(parseDeslopFindingsCount("Findings: 1 extra")).toBeNull();
+  });
+
+  it("the LAST machine-readable line wins", () => {
+    expect(parseDeslopFindingsCount("Findings: 2\n\nbody\n\nFindings: 5")).toBe(
+      5,
+    );
   });
 });
 
@@ -2093,7 +2277,26 @@ describe("pipeline delegation gate", () => {
     ).toBe(true);
   });
 
-  it("subagent_level: off (settings) -> error notify, no subagent runs, both pipelines gated", async () => {
+  it("maxDepth 0 (depth cap reached) -> deslop: error notify, no subagent runs, nothing entered", async () => {
+    vi.stubEnv("PI_SUBAGENT_MAX_DEPTH", "0");
+    const { handlers, userMessages, planModeRequests } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["deslop"](undefined, ctx);
+    expect(userMessages).toHaveLength(0);
+    expect(runnerState.calls).toHaveLength(0);
+    // The gate runs before the plannotator handshake — nothing entered,
+    // nothing to exit.
+    expect(planModeRequests).toEqual([]);
+    expect(
+      notifications.some(
+        (n) =>
+          n.text.includes("delegation depth limit reached") &&
+          n.level === "error",
+      ),
+    ).toBe(true);
+  });
+
+  it("subagent_level: off (settings) -> error notify, no subagent runs, all pipelines gated", async () => {
     // Drive the settings file via PI_CODING_AGENT_DIR (cross-platform):
     // settingsPath() honors it directly, whereas the $HOME stub would be
     // ignored by os.homedir() on win32 (and would read the REAL user's
@@ -2108,7 +2311,7 @@ describe("pipeline delegation gate", () => {
 
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
-    for (const mode of ["review", "deep-plan"] as const) {
+    for (const mode of ["review", "deep-plan", "deslop"] as const) {
       runnerState.reset();
       await handlers[mode]("some feature", ctx);
       expect(runnerState.calls, `${mode}: no subagent should run`).toHaveLength(
@@ -2876,6 +3079,94 @@ describe("/pipeline-resume command", () => {
     // The run succeeded: the carrier delivers the fix plan.
     expect(userMessages).toHaveLength(1);
     expect(userMessages[0]).toContain('Deslop pipeline for: "changes".');
+
+    // The ledger CONTINUES the original run: the first NEW entry is a
+    // `resume` entry for the SAME runId — no start / REVIEW-SLOP re-record.
+    const entries = (appendEntry.mock.calls as unknown[][]).filter(
+      (c) => c[0] === "pipeline:run-state",
+    );
+    expect(entries[0][1].phase).toBe("resume");
+    expect(entries[0][1].runId).toBe("r4");
+    expect(entries.map((c) => (c[1] as any).phase)).toEqual([
+      "resume",
+      "PLAN",
+      "end",
+    ]);
+
+    // The SAME on-disk marker (runId r4): back to running, then terminal ok,
+    // with the UNION of completed phases (the seed REVIEW-SLOP + the re-run
+    // PLAN) and resumedAt recorded.
+    const st = JSON.parse(
+      fs.readFileSync(join(sessionDir(), "r4", "state.json"), "utf-8"),
+    );
+    expect(st.runId).toBe("r4");
+    expect(st.status).toBe("ok");
+    expect(st.resumedAt).toBeTruthy();
+    expect(Object.keys(st.completedPhases).sort()).toEqual([
+      "PLAN",
+      "REVIEW-SLOP",
+    ]);
+  });
+
+  it("deslop: both phases saved -> zero child phases, the saved plan is written and the carrier delivered", async () => {
+    const { ctx, host, notifications } = seedRunCtx("r5", "deslop", {
+      label: "project",
+      commandArgs: "project",
+      completed: {
+        "REVIEW-SLOP": "SAVED-SLOP-OUT\n\nFindings: 2",
+        PLAN: "SAVED-DE-SLOP-PLAN",
+      },
+      endStatus: "failed",
+    });
+    const { handlers, userMessages, appendEntry } = await makePi({ host });
+    await handlers["pipeline-resume"]("r5", ctx);
+
+    // Zero child spawns — both phases came from the sidecar.
+    expect(runnerState.calls).toHaveLength(0);
+    expect(
+      notifications.some((n) => n.text.includes("reusing 2 completed phases")),
+    ).toBe(true);
+    // The saved plan is written to a fresh plan file and the carrier
+    // delivers it (with the scope recorded at start).
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain('Deslop pipeline for: "project".');
+    const m = userMessages[0].match(/The fix plan is written to (.+?)\.md\./);
+    expect(m).not.toBeNull();
+    expect(fs.readFileSync(`${m![1]}.md`, "utf-8")).toBe("SAVED-DE-SLOP-PLAN");
+    // The ledger is resume + end only (no phase re-record).
+    const entries = (appendEntry.mock.calls as unknown[][]).filter(
+      (c) => c[0] === "pipeline:run-state",
+    );
+    expect(entries.map((c) => (c[1] as any).phase)).toEqual(["resume", "end"]);
+  });
+
+  it("deslop: Findings: 0 in the saved output -> early exit, no PLAN, finish ok", async () => {
+    const { ctx, host, notifications } = seedRunCtx("r6", "deslop", {
+      label: "changes",
+      commandArgs: "changes",
+      completed: {
+        "REVIEW-SLOP": "SAVED-SLOP-OUT\n\nFindings: 0",
+      },
+      endStatus: "failed",
+    });
+    const { handlers, userMessages, appendEntry } = await makePi({ host });
+    await handlers["pipeline-resume"]("r6", ctx);
+
+    // The saved report is clean — no PLAN spawn, no carrier, no mode switch.
+    expect(runnerState.calls).toHaveLength(0);
+    expect(userMessages).toHaveLength(0);
+    expect(notifications.some((n) => n.text.includes("No slop found"))).toBe(
+      true,
+    );
+    const entries = (appendEntry.mock.calls as unknown[][]).filter(
+      (c) => c[0] === "pipeline:run-state",
+    );
+    expect(entries.map((c) => (c[1] as any).phase)).toEqual(["resume", "end"]);
+    // The run terminates ok (a clean scan is a successful run).
+    const st = JSON.parse(
+      fs.readFileSync(join(sessionDir(), "r6", "state.json"), "utf-8"),
+    );
+    expect(st.status).toBe("ok");
   });
 
   it("review: reuses the preserved themes and only spawns the missing ones + synthesis", async () => {
@@ -3373,6 +3664,31 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     expect(userMessages.every((m) => !m.includes("[MODE: deep-plan]"))).toBe(
       true,
     );
+    expect(
+      notifications.some(
+        (n) =>
+          n.level === "error" && n.text.includes("handoff message delivery"),
+      ),
+    ).toBe(true);
+  });
+
+  it("mid-session /deslop: a lost carrier fails the run (no half-armed mode)", async () => {
+    runnerState.output["REVIEW-SLOP"] =
+      "## Slop Report\n\n### Findings\n- [low] src/x.ts:1 — TODO — assign\n\nFindings: 1";
+    runnerState.output["PLAN"] = "## Deslop Plan\n\n- [ ] assign owner";
+    const host = makeHostSim();
+    seedMidSession(host);
+    // The host never accepts ANY send (every attempt lost) and the host
+    // is idle — both carrier attempts fail at submission.
+    host.deliver = () => {};
+    const { handlers, userMessages } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    await handlers["deslop"](undefined, ctx);
+
+    // The run fails at the delivery phase: the mode switch never runs
+    // (no [MODE: deslop] message, handoff not armed), and the user is
+    // told the run failed with a recovery tail.
+    expect(userMessages.every((m) => !m.includes("[MODE: deslop]"))).toBe(true);
     expect(
       notifications.some(
         (n) =>

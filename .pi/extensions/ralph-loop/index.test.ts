@@ -136,7 +136,7 @@ vi.mock("../subagent/runner.js", async (importOriginal) => {
       const text =
         typeof item === "string"
           ? item
-          : runnerState.output[agentName] ?? `OUTPUT-${agentName}`;
+          : (runnerState.output[agentName] ?? `OUTPUT-${agentName}`);
       return {
         ...base,
         exitCode: 0,
@@ -203,9 +203,7 @@ async function makePi() {
   return { commands, handlers, events, tools, userMessages, messageOpts, pi };
 }
 
-function makeCtx(
-  opts: { sessionId?: string; sessionName?: string } = {},
-) {
+function makeCtx(opts: { sessionId?: string; sessionName?: string } = {}) {
   const notifications: { text: string; level?: string }[] = [];
   const statusCalls: { key: string; text: string | undefined }[] = [];
   const cwd = makeTempCwd();
@@ -223,9 +221,7 @@ function makeCtx(
       ...(opts.sessionId
         ? { getHeader: () => ({ type: "header", id: opts.sessionId }) }
         : {}),
-      ...(opts.sessionName
-        ? { getSessionName: () => opts.sessionName }
-        : {}),
+      ...(opts.sessionName ? { getSessionName: () => opts.sessionName } : {}),
     };
   }
   return { ctx, notifications, cwd, statusCalls };
@@ -324,7 +320,12 @@ describe("ralph-loop registration and guards", () => {
     // The tool_call guard blocks the tool in a subagent env too (the child
     // process must never be able to end a round of the parent's loop).
     const blocked = events["tool_call"](
-      { type: "tool_call", toolCallId: "c1", toolName: "ralphRoundDone", input: {} },
+      {
+        type: "tool_call",
+        toolCallId: "c1",
+        toolName: "ralphRoundDone",
+        input: {},
+      },
       ctx,
     );
     expect(blocked).toMatchObject({ block: true });
@@ -336,7 +337,12 @@ describe("ralph-loop registration and guards", () => {
     const { ctx } = makeCtx({ sessionId: "s-idle" });
 
     const blocked = events["tool_call"](
-      { type: "tool_call", toolCallId: "c1", toolName: "ralphRoundDone", input: {} },
+      {
+        type: "tool_call",
+        toolCallId: "c1",
+        toolName: "ralphRoundDone",
+        input: {},
+      },
       ctx,
     );
     expect(blocked).toMatchObject({ block: true });
@@ -344,7 +350,13 @@ describe("ralph-loop registration and guards", () => {
       /no active ralph run/,
     );
 
-    const res = await tools["ralphRoundDone"].execute("c2", {}, undefined, undefined, ctx);
+    const res = await tools["ralphRoundDone"].execute(
+      "c2",
+      {},
+      undefined,
+      undefined,
+      ctx,
+    );
     expect(res.content[0].text).toMatch(/no active in-session ralph run/);
     expect(res.terminate).toBeUndefined();
   });
@@ -359,7 +371,10 @@ describe("in-session start", () => {
     const { handlers, userMessages, pi } = await makePi();
     const { ctx, statusCalls } = makeCtx({ sessionId: "s-1" });
 
-    await handlers["ralph-research"]("What caused the outage? --max-rounds 3", ctx);
+    await handlers["ralph-research"](
+      "What caused the outage? --max-rounds 3",
+      ctx,
+    );
 
     // Exactly ONE user message (the start contract) — no follow-up yet.
     expect(userMessages).toHaveLength(1);
@@ -399,8 +414,12 @@ describe("in-session start", () => {
     expect(name.length).toBeLessThanOrEqual(120);
 
     // Footer status set (not cleared yet).
-    expect(statusCalls.some((s) => s.key === "ralph" && s.text !== undefined)).toBe(true);
-    expect(statusCalls.some((s) => s.key === "ralph" && s.text === undefined)).toBe(false);
+    expect(
+      statusCalls.some((s) => s.key === "ralph" && s.text !== undefined),
+    ).toBe(true);
+    expect(
+      statusCalls.some((s) => s.key === "ralph" && s.text === undefined),
+    ).toBe(false);
   });
 
   it("never clobbers an existing session name", async () => {
@@ -422,7 +441,8 @@ describe("verdict pipeline (in-session)", () => {
       stdout: "all tests pass",
       stderr: "",
     });
-    runnerState.output["RALPH-SUMMARIZER"] = "## Final report\nEverything works.";
+    runnerState.output["RALPH-SUMMARIZER"] =
+      "## Final report\nEverything works.";
     const { handlers, tools, userMessages, pi } = await makePi();
     const { ctx, statusCalls } = makeCtx({ sessionId: "s-3" });
 
@@ -445,10 +465,16 @@ describe("verdict pipeline (in-session)", () => {
     // The verify command ran once, through pi.exec with the timeout.
     expect(execState.calls).toHaveLength(1);
     expect(execState.calls[0].args).toEqual(["-c", "npm test"]);
-    expect((execState.calls[0].options as { timeout?: number }).timeout).toBe(120_000);
+    expect((execState.calls[0].options as { timeout?: number }).timeout).toBe(
+      120_000,
+    );
     // Verify-only: the evaluator is never spawned; the summarizer is.
-    expect(runnerState.calls.filter((c) => c.agent === "RALPH-EVALUATOR")).toHaveLength(0);
-    const summarizerCalls = runnerState.calls.filter((c) => c.agent === "RALPH-SUMMARIZER");
+    expect(
+      runnerState.calls.filter((c) => c.agent === "RALPH-EVALUATOR"),
+    ).toHaveLength(0);
+    const summarizerCalls = runnerState.calls.filter(
+      (c) => c.agent === "RALPH-SUMMARIZER",
+    );
     expect(summarizerCalls).toHaveLength(1);
     // The success follow-up carries the (fenced) report.
     const last = userMessages[userMessages.length - 1];
@@ -462,7 +488,10 @@ describe("verdict pipeline (in-session)", () => {
     expect(lastEntry.phase).toBe("end");
     expect(lastEntry.status).toBe("ok");
     expect(readRunState(run!.dir, run!.runId)?.status).toBe("ok");
-    expect(statusCalls[statusCalls.length - 1]).toEqual({ key: "ralph", text: undefined });
+    expect(statusCalls[statusCalls.length - 1]).toEqual({
+      key: "ralph",
+      text: undefined,
+    });
   });
 
   it("judge loop: evaluator fails rounds 1-2, passes round 3 — 3 evaluator calls, terminal on pass", async () => {
@@ -476,22 +505,44 @@ describe("verdict pipeline (in-session)", () => {
 
     await handlers["ralph-implement"]("build the feature", ctx);
 
-    const r1 = await tools["ralphRoundDone"].execute("c1", { note: "round 1 work" }, undefined, undefined, ctx);
+    const r1 = await tools["ralphRoundDone"].execute(
+      "c1",
+      { note: "round 1 work" },
+      undefined,
+      undefined,
+      ctx,
+    );
     expect(r1.terminate).toBe(true);
     expect(r1.content[0].text).toContain("FAIL");
     expect(r1.content[0].text).toContain("not done yet");
     // The next-round follow-up is queued (the loop restarts on it).
     expect(userMessages[userMessages.length - 1]).toContain("round 2 of 10");
 
-    const r2 = await tools["ralphRoundDone"].execute("c2", { note: "round 2 work" }, undefined, undefined, ctx);
+    const r2 = await tools["ralphRoundDone"].execute(
+      "c2",
+      { note: "round 2 work" },
+      undefined,
+      undefined,
+      ctx,
+    );
     expect(r2.content[0].text).toContain("still missing tests");
     expect(userMessages[userMessages.length - 1]).toContain("round 3 of 10");
 
-    const r3 = await tools["ralphRoundDone"].execute("c3", { note: "round 3 work" }, undefined, undefined, ctx);
+    const r3 = await tools["ralphRoundDone"].execute(
+      "c3",
+      { note: "round 3 work" },
+      undefined,
+      undefined,
+      ctx,
+    );
     expect(r3.content[0].text).toContain("PASS — target met");
 
-    expect(runnerState.calls.filter((c) => c.agent === "RALPH-EVALUATOR")).toHaveLength(3);
-    expect(runnerState.calls.filter((c) => c.agent === "RALPH-SUMMARIZER")).toHaveLength(1);
+    expect(
+      runnerState.calls.filter((c) => c.agent === "RALPH-EVALUATOR"),
+    ).toHaveLength(3);
+    expect(
+      runnerState.calls.filter((c) => c.agent === "RALPH-SUMMARIZER"),
+    ).toHaveLength(1);
     expect(userMessages[userMessages.length - 1]).toContain("run COMPLETE");
 
     // Ledger: start, round-2, round-3, end(ok).
@@ -511,13 +562,23 @@ describe("verdict pipeline (in-session)", () => {
     await handlers["ralph-research"]("deep topic", ctx);
     await tools["ralphRoundDone"].execute("c1", {}, undefined, undefined, ctx);
     await tools["ralphRoundDone"].execute("c2", {}, undefined, undefined, ctx);
-    const r3 = await tools["ralphRoundDone"].execute("c3", {}, undefined, undefined, ctx);
+    const r3 = await tools["ralphRoundDone"].execute(
+      "c3",
+      {},
+      undefined,
+      undefined,
+      ctx,
+    );
 
     // Strikes 1-2 continue (the loop is still alive), the 3rd is terminal.
-    expect(runnerState.calls.filter((c) => c.agent === "RALPH-EVALUATOR")).toHaveLength(3);
+    expect(
+      runnerState.calls.filter((c) => c.agent === "RALPH-EVALUATOR"),
+    ).toHaveLength(3);
     expect(r3.content[0].text).toMatch(/INCONCLUSIVE|stopped/i);
     expect(userMessages[userMessages.length - 1]).toContain("run STOPPED");
-    expect(userMessages[userMessages.length - 1]).toMatch(/evaluator failed 3 times in a row/);
+    expect(userMessages[userMessages.length - 1]).toMatch(
+      /evaluator failed 3 times in a row/,
+    );
     expect(
       notifications.some(
         (n) => n.level === "warning" && /strike 3 of 3/.test(n.text),
@@ -543,7 +604,15 @@ describe("error cascade (in-session)", () => {
     const errorTurn = (msg = "LLM exploded") =>
       turnEnd({ message: { stopReason: "error", errorMessage: msg } }, ctx);
     const limitTurn = () =>
-      turnEnd({ message: { stopReason: "error", errorMessage: "maximum output token limit reached" } }, ctx);
+      turnEnd(
+        {
+          message: {
+            stopReason: "error",
+            errorMessage: "maximum output token limit reached",
+          },
+        },
+        ctx,
+      );
 
     const nudges = () =>
       userMessages.filter((m) => m.startsWith("harness intervention:"));
@@ -569,8 +638,14 @@ describe("error cascade (in-session)", () => {
     expect(last?.phase).toBe("end");
     expect(last?.status).toBe("failed");
     expect(userMessages[userMessages.length - 1]).toContain("run STOPPED");
-    expect(userMessages[userMessages.length - 1]).toMatch(/6 consecutive LLM error turns/);
-    expect(notifications.some((n) => n.level === "warning" && /run stopped/.test(n.text))).toBe(true);
+    expect(userMessages[userMessages.length - 1]).toMatch(
+      /6 consecutive LLM error turns/,
+    );
+    expect(
+      notifications.some(
+        (n) => n.level === "warning" && /run stopped/.test(n.text),
+      ),
+    ).toBe(true);
     // No further error turns are handled (the run is detached).
     errorTurn();
     expect(nudges()).toHaveLength(5);
@@ -622,7 +697,9 @@ describe("error cascade (in-session)", () => {
     const last = ledgerEntries(pi).at(-1);
     expect(last?.phase).toBe("end");
     expect(last?.status).toBe("failed");
-    expect(userMessages[userMessages.length - 1]).toContain("the user aborted the run");
+    expect(userMessages[userMessages.length - 1]).toContain(
+      "the user aborted the run",
+    );
   });
 });
 
@@ -637,15 +714,31 @@ describe("terminal stops", () => {
     const { ctx } = makeCtx({ sessionId: "s-9" });
 
     await handlers["ralph-implement"]("task --max-rounds 2", ctx);
-    const r1 = await tools["ralphRoundDone"].execute("c1", { note: "w1" }, undefined, undefined, ctx);
+    const r1 = await tools["ralphRoundDone"].execute(
+      "c1",
+      { note: "w1" },
+      undefined,
+      undefined,
+      ctx,
+    );
     expect(r1.content[0].text).toContain("FAIL");
-    const r2 = await tools["ralphRoundDone"].execute("c2", { note: "w2" }, undefined, undefined, ctx);
+    const r2 = await tools["ralphRoundDone"].execute(
+      "c2",
+      { note: "w2" },
+      undefined,
+      undefined,
+      ctx,
+    );
     expect(r2.content[0].text).toContain("FAIL");
 
     // Terminal failed (max rounds) — the summarizer runs ONLY on pass.
-    expect(runnerState.calls.filter((c) => c.agent === "RALPH-SUMMARIZER")).toHaveLength(0);
+    expect(
+      runnerState.calls.filter((c) => c.agent === "RALPH-SUMMARIZER"),
+    ).toHaveLength(0);
     expect(userMessages[userMessages.length - 1]).toContain("run STOPPED");
-    expect(userMessages[userMessages.length - 1]).toContain("max rounds (2) reached");
+    expect(userMessages[userMessages.length - 1]).toContain(
+      "max rounds (2) reached",
+    );
     const last = ledgerEntries(pi).at(-1);
     expect(last?.phase).toBe("end");
     expect(last?.status).toBe("failed");
@@ -660,7 +753,9 @@ describe("terminal stops", () => {
     await handlers["ralph-stop"]("", ctx);
 
     expect(userMessages[userMessages.length - 1]).toContain("run STOPPED");
-    expect(userMessages[userMessages.length - 1]).toContain("/ralph-stop (user request)");
+    expect(userMessages[userMessages.length - 1]).toContain(
+      "/ralph-stop (user request)",
+    );
     const last = ledgerEntries(pi).at(-1);
     expect(last?.phase).toBe("end");
     expect(last?.status).toBe("failed");
@@ -670,7 +765,9 @@ describe("terminal stops", () => {
     await handlers["ralph-stop"]("", ctx);
     expect(userMessages).toHaveLength(before);
     expect(
-      notifications.some((n) => n.level === "info" && /no active ralph run/.test(n.text)),
+      notifications.some(
+        (n) => n.level === "info" && /no active ralph run/.test(n.text),
+      ),
     ).toBe(true);
   });
 });
@@ -751,8 +848,16 @@ describe("contract text", () => {
     const { getActiveRalphRun } = await runModule();
     const run = getActiveRalphRun(ctx.sessionManager);
     expect(run).toBeDefined();
-    await tools["ralphRoundDone"].execute("c1", { note: "w" }, undefined, undefined, ctx);
-    const evalCall = runnerState.calls.find((c) => c.agent === "RALPH-EVALUATOR");
+    await tools["ralphRoundDone"].execute(
+      "c1",
+      { note: "w" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const evalCall = runnerState.calls.find(
+      (c) => c.agent === "RALPH-EVALUATOR",
+    );
     expect(evalCall?.task).toContain(`nonce="${run!.nonce}"`);
     void pi;
   });
@@ -771,7 +876,13 @@ describe("ledger crash recovery", () => {
     await handlers["ralph-implement"]("crash me --max-rounds 5", ctx);
     // Round 1 fails → the round-2 start entry is recorded. Then the
     // process "crashes": no end entry ever lands.
-    await tools["ralphRoundDone"].execute("c1", { note: "w1" }, undefined, undefined, ctx);
+    await tools["ralphRoundDone"].execute(
+      "c1",
+      { note: "w1" },
+      undefined,
+      undefined,
+      ctx,
+    );
 
     const branch = asBranch(ledgerEntries(pi));
     expect(ledgerEntries(pi).map((e) => e.phase)).toEqual(["start", "round-2"]);
@@ -836,7 +947,9 @@ describe("fresh mode", () => {
 
     await waitForRunEnd(ctx);
 
-    const workerCalls = runnerState.calls.filter((c) => c.agent === "EXECUTION");
+    const workerCalls = runnerState.calls.filter(
+      (c) => c.agent === "EXECUTION",
+    );
     expect(workerCalls).toHaveLength(3);
     // The fixed spawn contract (same shape the pipelines assert).
     for (const call of workerCalls) {
@@ -844,7 +957,9 @@ describe("fresh mode", () => {
       expect(call.runOpts.parentDepth).toBe(0);
       expect(call.runOpts.preventCycles).toBe(true);
     }
-    expect(runnerState.calls.filter((c) => c.agent === "RALPH-SUMMARIZER")).toHaveLength(1);
+    expect(
+      runnerState.calls.filter((c) => c.agent === "RALPH-SUMMARIZER"),
+    ).toHaveLength(1);
     // Exactly ONE user message for the whole run: the final success report.
     expect(userMessages).toHaveLength(1);
     expect(userMessages[userMessages.length - 1]).toContain("run COMPLETE");
@@ -882,11 +997,15 @@ describe("fresh mode", () => {
     await handlers["ralph-implement"]("flaky task --fresh", ctx);
     await waitForRunEnd(ctx);
 
-    const workerCalls = runnerState.calls.filter((c) => c.agent === "EXECUTION");
+    const workerCalls = runnerState.calls.filter(
+      (c) => c.agent === "EXECUTION",
+    );
     expect(workerCalls).toHaveLength(9);
     // The clean round was judged (the evaluator ran exactly once — the
     // failed spawns never reach the verdict).
-    expect(runnerState.calls.filter((c) => c.agent === "RALPH-EVALUATOR")).toHaveLength(1);
+    expect(
+      runnerState.calls.filter((c) => c.agent === "RALPH-EVALUATOR"),
+    ).toHaveLength(1);
     // Terminal: the 6th CONSECUTIVE failure (the counter restarted after
     // the clean round), not the 7th total failure.
     expect(userMessages[userMessages.length - 1]).toContain("run STOPPED");
@@ -923,9 +1042,13 @@ describe("fresh mode", () => {
     });
     await waitForRunEnd(ctx);
 
-    expect(runnerState.calls.filter((c) => c.agent === "EXECUTION")).toHaveLength(1);
+    expect(
+      runnerState.calls.filter((c) => c.agent === "EXECUTION"),
+    ).toHaveLength(1);
     expect(userMessages[userMessages.length - 1]).toContain("run STOPPED");
-    expect(userMessages[userMessages.length - 1]).toContain("/ralph-stop (user request)");
+    expect(userMessages[userMessages.length - 1]).toContain(
+      "/ralph-stop (user request)",
+    );
     const last = ledgerEntries(pi).at(-1);
     expect(last?.phase).toBe("end");
     expect(last?.status).toBe("failed");

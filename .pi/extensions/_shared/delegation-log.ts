@@ -920,8 +920,10 @@ const RECOVERY_ARGS_PREVIEW_MAX = 60;
  * carry-over): argument-less commands restart bare; deep-plan / focused
  * review embed the original argument (previewed — a truncated preview is
  * still recognizable, and the primary recovery path is the resume, which
- * never needs the argument typed). Runs recorded before resume support
- * lack the argument — the placeholder says to re-enter it.
+ * never needs the argument typed); deslop maps its recorded scope
+ * ("changes" | "project") back to the command that reproduces it. Runs
+ * recorded before resume support lack the argument — the placeholder says
+ * to re-enter it.
  */
 export function freshRestartCommand(
   command: string,
@@ -936,6 +938,12 @@ export function freshRestartCommand(
         ? arg
         : arg.slice(0, RECOVERY_ARGS_PREVIEW_MAX) + "…";
     return `/${command} "${preview}"`;
+  }
+  // The deslop scope is recorded in commandArgs; map it back to the command
+  // that reproduces it (an unknown/missing value fails safe to the
+  // change-scoped run, like the /pipeline-resume handler).
+  if (command === "deslop") {
+    return commandArgs === "project" ? "/deslop-project" : "/deslop";
   }
   return `/${command}`;
 }

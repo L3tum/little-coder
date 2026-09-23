@@ -62,9 +62,9 @@ export interface ParsedRalphArgs {
  * flag (joined with single spaces), so multi-word values work:
  *   /ralph-implement fix the parser --verify npm test --max-rounds 5
  */
-export function parseRalphArgs(args: string):
-  | ParsedRalphArgs
-  | { error: string } {
+export function parseRalphArgs(
+  args: string,
+): ParsedRalphArgs | { error: string } {
   const tokens = args.trim().split(/\s+/).filter(Boolean);
   const out: ParsedRalphArgs = { question: "", fresh: false };
   const questionTokens: string[] = [];
@@ -172,9 +172,11 @@ function armRalphRun(
   });
   // Name the session (identifiable in /resume) ONLY when still unnamed —
   // never clobber an existing name (the pipeline convention).
-  const sessionManager = ctx.sessionManager as {
-    getSessionName?: () => string | undefined;
-  } | undefined;
+  const sessionManager = ctx.sessionManager as
+    | {
+        getSessionName?: () => string | undefined;
+      }
+    | undefined;
   const currentName = sessionManager?.getSessionName?.();
   if (!currentName) {
     try {
@@ -228,7 +230,10 @@ export default function ralphLoopExtension(pi: ExtensionAPI): void {
     handler: async (_args, ctx) => {
       const run = getActiveRalphRun(ctx.sessionManager);
       if (!run) {
-        ctx.ui?.notify?.("ralph-loop: no active ralph run in this session.", "info");
+        ctx.ui?.notify?.(
+          "ralph-loop: no active ralph run in this session.",
+          "info",
+        );
         return;
       }
       stopRalphRun(pi, ctx, run, "/ralph-stop (user request)");
@@ -283,12 +288,7 @@ export default function ralphLoopExtension(pi: ExtensionAPI): void {
         }
       }
       try {
-        const { resultText } = await handleRoundDone(
-          pi,
-          ctx,
-          run,
-          params.note,
-        );
+        const { resultText } = await handleRoundDone(pi, ctx, run, params.note);
         return {
           content: [{ type: "text", text: resultText }],
           details: { ok: true },

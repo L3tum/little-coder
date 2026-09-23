@@ -811,7 +811,10 @@ describe("readUserWaitTools", () => {
     join(process.env.PI_CODING_AGENT_DIR!, "settings.json");
 
   it("defaults to ask_user + plannotator_submit_plan when the setting is missing", () => {
-    expect(readUserWaitTools()).toEqual(["ask_user", "plannotator_submit_plan"]);
+    expect(readUserWaitTools()).toEqual([
+      "ask_user",
+      "plannotator_submit_plan",
+    ]);
   });
 
   it("returns a valid list as-is (trimmed)", () => {
@@ -836,7 +839,9 @@ describe("readUserWaitTools", () => {
     writeRaw(
       settingsPath(),
       JSON.stringify({
-        little_coder: { concurrency_user_wait_tools: ["ask_user", 42, "  ", null] },
+        little_coder: {
+          concurrency_user_wait_tools: ["ask_user", 42, "  ", null],
+        },
       }),
     );
     expect(readUserWaitTools()).toEqual(["ask_user"]);
@@ -858,13 +863,19 @@ describe("readUserWaitTools", () => {
         settingsPath(),
         JSON.stringify({ little_coder: { concurrency_user_wait_tools: bad } }),
       );
-      expect(readUserWaitTools()).toEqual(["ask_user", "plannotator_submit_plan"]);
+      expect(readUserWaitTools()).toEqual([
+        "ask_user",
+        "plannotator_submit_plan",
+      ]);
     }
   });
 
   it("falls back to the default on a malformed settings file", () => {
     writeRaw(settingsPath(), "{not-json");
-    expect(readUserWaitTools()).toEqual(["ask_user", "plannotator_submit_plan"]);
+    expect(readUserWaitTools()).toEqual([
+      "ask_user",
+      "plannotator_submit_plan",
+    ]);
   });
 });
 

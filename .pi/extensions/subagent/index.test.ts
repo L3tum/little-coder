@@ -369,9 +369,7 @@ describe("subagent parameter and runtime guard helpers", () => {
       __subagentTest.getCycleViolations(new Set(["research"]), ["RESEARCH"]),
     ).toEqual(["research"]);
     expect(
-      __subagentTest.getCycleViolations(new Set(["Research"]), [
-        "research",
-      ]),
+      __subagentTest.getCycleViolations(new Set(["Research"]), ["research"]),
     ).toEqual(["Research"]);
     expect(
       __subagentTest.getCycleViolations(new Set(["PLAN"]), ["plan"]),
@@ -1707,9 +1705,9 @@ describe("/subagent command (manual launch)", () => {
     const { ctx, notifications } = makeCommandCtx();
     await commands["subagent"].handler("research look into the cache bug", ctx);
     // No "Unknown agent" warning — the run went through.
-    expect(
-      notifications.some((n) => n.text.includes("Unknown agent")),
-    ).toBe(false);
+    expect(notifications.some((n) => n.text.includes("Unknown agent"))).toBe(
+      false,
+    );
     expect(mockRunAgentState.calls).toHaveLength(1);
     // The command resolves the case variant and runs the canonical name.
     expect(mockRunAgentState.calls[0].agentName).toBe("RESEARCH");

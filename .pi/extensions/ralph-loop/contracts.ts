@@ -42,7 +42,10 @@ export function untrustedBlock(
 /** Cap threaded child output (mirrors the pipeline's 8 KB convention). */
 export const RALPH_THREAD_TAIL_CHARS = 8000;
 
-export function tailText(text: string, chars = RALPH_THREAD_TAIL_CHARS): string {
+export function tailText(
+  text: string,
+  chars = RALPH_THREAD_TAIL_CHARS,
+): string {
   const trimmed = text.trimEnd();
   if (trimmed.length <= chars) return trimmed;
   return `…[truncated ${trimmed.length - chars} chars]…\n${trimmed.slice(
@@ -70,14 +73,19 @@ export function startContractMessage(
     progressPath: string;
   },
 ): string {
-  const kind = command === "ralph-research" ? "RESEARCH question" : "IMPLEMENT task";
+  const kind =
+    command === "ralph-research" ? "RESEARCH question" : "IMPLEMENT task";
   const lines = [
     `RALPH LOOP START — /${command}`,
     `${kind}: ${question}`,
     `Rounds: up to ${opts.maxRounds}.`,
   ];
-  if (opts.verify) lines.push(`Verify: after each round the harness runs \`${opts.verify}\` (exit 0 required).`);
-  if (opts.target) lines.push(`Target (the evaluator judges against this): ${opts.target}`);
+  if (opts.verify)
+    lines.push(
+      `Verify: after each round the harness runs \`${opts.verify}\` (exit 0 required).`,
+    );
+  if (opts.target)
+    lines.push(`Target (the evaluator judges against this): ${opts.target}`);
   if (!opts.verify && !opts.target) {
     lines.push(
       "Verdict: after each round an independent read-only evaluator judges whether the work is complete.",
@@ -204,17 +212,15 @@ export function errorNudgeMessage(
  * The RALPH-EVALUATOR task: the target + the round's evidence. The verify
  * output and the round report are child/harness-derived text → fenced.
  */
-export function evaluatorTask(
-  opts: {
-    nonce: string;
-    command: RalphCommand;
-    question: string;
-    target?: string;
-    verifyOutput?: string;
-    roundReport: string;
-    verifyLabel?: string;
-  },
-): string {
+export function evaluatorTask(opts: {
+  nonce: string;
+  command: RalphCommand;
+  question: string;
+  target?: string;
+  verifyOutput?: string;
+  roundReport: string;
+  verifyLabel?: string;
+}): string {
   const target =
     opts.target ??
     (opts.command === "ralph-research"
@@ -231,11 +237,7 @@ export function evaluatorTask(
   if (opts.verifyOutput !== undefined) {
     lines.push(
       `The harness ran the verify command \`${opts.verifyLabel ?? "verify"}\` (exit code 0 — a non-zero exit would have failed the round WITHOUT you):`,
-      untrustedBlock(
-        "verify-output",
-        tailText(opts.verifyOutput),
-        opts.nonce,
-      ),
+      untrustedBlock("verify-output", tailText(opts.verifyOutput), opts.nonce),
       "",
     );
   }
@@ -244,24 +246,22 @@ export function evaluatorTask(
     untrustedBlock("round-report", tailText(opts.roundReport), opts.nonce),
     "",
     "You may additionally inspect the repository read-only to check the claims.",
-    "Respond with exactly one JSON object: {\"verdict\":\"pass\"|\"fail\",\"reason\":\"...\",\"evidence\":\"...\"}.",
+    'Respond with exactly one JSON object: {"verdict":"pass"|"fail","reason":"...","evidence":"..."}.',
   );
   return lines.join("\n");
 }
 
 /** The RALPH-SUMMARIZER task. */
-export function summarizerTask(
-  opts: {
-    nonce: string;
-    command: RalphCommand;
-    question: string;
-    round: number;
-    maxRounds: number;
-    progressTail: string;
-    verifyOutput?: string;
-    verifyLabel?: string;
-  },
-): string {
+export function summarizerTask(opts: {
+  nonce: string;
+  command: RalphCommand;
+  question: string;
+  round: number;
+  maxRounds: number;
+  progressTail: string;
+  verifyOutput?: string;
+  verifyLabel?: string;
+}): string {
   const lines = [
     `Write the final report of a COMPLETED ralph loop run (the harness's verdict pipeline confirmed the target in round ${opts.round} of ${opts.maxRounds}).`,
     "",
@@ -272,17 +272,17 @@ export function summarizerTask(
   if (opts.verifyOutput !== undefined) {
     lines.push(
       `Final verify command output (exit code 0):`,
-      untrustedBlock(
-        "verify-output",
-        tailText(opts.verifyOutput),
-        opts.nonce,
-      ),
+      untrustedBlock("verify-output", tailText(opts.verifyOutput), opts.nonce),
       "",
     );
   }
   lines.push(
     "Progress file (all rounds — the durable rolling memory):",
-    untrustedBlock("progress-file", tailText(opts.progressTail, 24000), opts.nonce),
+    untrustedBlock(
+      "progress-file",
+      tailText(opts.progressTail, 24000),
+      opts.nonce,
+    ),
     "",
     "Write the report as described in your system prompt (markdown, under ~150 lines).",
   );
@@ -295,19 +295,17 @@ export function summarizerTask(
  * so they never see the ralphRoundDone tool — the harness parses the
  * trailer instead.
  */
-export function freshWorkerTask(
-  opts: {
-    nonce: string;
-    command: RalphCommand;
-    question: string;
-    round: number;
-    maxRounds: number;
-    target?: string;
-    verify?: string;
-    progressTail: string;
-    previousVerdicts: string;
-  },
-): string {
+export function freshWorkerTask(opts: {
+  nonce: string;
+  command: RalphCommand;
+  question: string;
+  round: number;
+  maxRounds: number;
+  target?: string;
+  verify?: string;
+  progressTail: string;
+  previousVerdicts: string;
+}): string {
   const lines = [
     opts.command === "ralph-research"
       ? `Research question (ralph round ${opts.round} of ${opts.maxRounds}): ${opts.question}`
@@ -315,13 +313,20 @@ export function freshWorkerTask(
     "",
   ];
   if (opts.target) lines.push(`Target: ${opts.target}`);
-  if (opts.verify) lines.push(`Verify command the harness will run after your round: \`${opts.verify}\` (it must exit 0).`);
+  if (opts.verify)
+    lines.push(
+      `Verify command the harness will run after your round: \`${opts.verify}\` (it must exit 0).`,
+    );
   lines.push(
     "Previous round verdicts (harness-judged):",
     opts.previousVerdicts || "(this is round 1)",
     "",
     "Progress file so far (durable rolling memory — the last portion):",
-    untrustedBlock("progress-file", tailText(opts.progressTail) || "(empty — this is round 1)", opts.nonce),
+    untrustedBlock(
+      "progress-file",
+      tailText(opts.progressTail) || "(empty — this is round 1)",
+      opts.nonce,
+    ),
     "",
     opts.command === "ralph-research"
       ? "Do this round's research work with your read-only tools. Do NOT modify files."

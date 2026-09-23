@@ -77,7 +77,10 @@ beforeEach(() => {
   isSlotBorrowedMock.mockReset();
   isSlotBorrowedMock.mockReturnValue(false);
   readUserWaitToolsMock.mockReset();
-  readUserWaitToolsMock.mockReturnValue(["ask_user", "plannotator_submit_plan"]);
+  readUserWaitToolsMock.mockReturnValue([
+    "ask_user",
+    "plannotator_submit_plan",
+  ]);
   // Slot state lives inside the extension closure, and each test constructs
   // a FRESH pi mock + fresh extension instance via setup(), so no module-
   // level reset is needed — state is isolated per test.
@@ -469,7 +472,10 @@ describe("concurrency extension: user-wait slot release / re-acquire", () => {
     await before({}, makeCtx());
     await toolStart({ toolCallId: "call-1", toolName: "ask_user" }, makeCtx());
     expect(releaseMock).not.toHaveBeenCalled(); // default list not active
-    await toolStart({ toolCallId: "call-2", toolName: "my_review_tool" }, makeCtx());
+    await toolStart(
+      { toolCallId: "call-2", toolName: "my_review_tool" },
+      makeCtx(),
+    );
     expect(releaseMock).toHaveBeenCalledTimes(1);
     expect(releaseMock).toHaveBeenCalledWith("session-slot");
     await settled({});

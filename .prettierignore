@@ -25,7 +25,8 @@ benchmarks/gaia_logs/
 benchmarks/archived_contaminated_runs/
 benchmarks/repro_logs/
 
-# Auto-generated plan artifacts (also gitignored).
+# Auto-generated plan artifacts (also gitignored): generated plans embed
+# verbatim repository content and must not be reformatted by the gate.
 plans/archive/
 plans/deep-plan-*.md
 plans/deslop-*.md

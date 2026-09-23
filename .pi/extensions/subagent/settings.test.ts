@@ -54,7 +54,9 @@ describe("subagentModel key matching", () => {
   });
 
   it("returns undefined for a name with no matching key at all", () => {
-    expect(subagentModel("WRITER", { research: "named-model" })).toBeUndefined();
+    expect(
+      subagentModel("WRITER", { research: "named-model" }),
+    ).toBeUndefined();
   });
 });
 

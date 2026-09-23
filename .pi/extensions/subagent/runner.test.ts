@@ -11,6 +11,7 @@ import {
   resolveTaskArg,
   runAgent,
   sleepAbortable,
+  spawnTranscriptStartAttempt,
   SUBAGENT_MAX_ATTEMPTS,
   SUBAGENT_RETRY_BASE_BACKOFF_MS,
   SUBAGENT_RETRY_JITTER,
@@ -1136,6 +1137,42 @@ describe("transcriptRetryPath", () => {
   });
 });
 
+describe("spawnTranscriptStartAttempt", () => {
+  // Real temp dirs: the helper's contract is about what is ACTUALLY on
+  // disk — a cross-run re-spawn (e.g. /pipeline-resume) scans the sidecar
+  // paths the crashed run's attempts already wrote.
+  let tmp: string;
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-startattempt-"));
+  });
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const base = () => path.join(tmp, "run-1-PLAN.jsonl");
+  const attemptPath = (n: number) =>
+    n === 1 ? base() : transcriptRetryPath(base(), n);
+
+  it("returns 1 when the base sidecar is free (fresh run — unchanged behavior)", () => {
+    expect(spawnTranscriptStartAttempt(base())).toBe(1);
+  });
+
+  it("returns 2 when the base sidecar already exists (the crashed run's attempt-1 transcript)", () => {
+    fs.writeFileSync(base(), '{"type":"header"}\n');
+    expect(spawnTranscriptStartAttempt(base())).toBe(2);
+  });
+
+  it("advances past EVERY existing sidecar (a dead run's base + its own -r2/-r3 retries)", () => {
+    for (const n of [1, 2, 3]) fs.writeFileSync(attemptPath(n), "{}\n");
+    expect(spawnTranscriptStartAttempt(base())).toBe(4);
+  });
+
+  it("returns the first FREE suffix after a contiguous existing prefix", () => {
+    fs.writeFileSync(attemptPath(1), "{}\n");
+    fs.writeFileSync(attemptPath(2), "{}\n");
+    expect(spawnTranscriptStartAttempt(base())).toBe(3);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // runAgent transcript sidecar (spawn mode): the caller-owned file must
 // survive the runner's finally-cleanup while the *TmpDir locals are still
@@ -1274,6 +1311,110 @@ describe("runAgent transcript sidecar (spawn mode)", () => {
     }
   });
 
+  it("cross-run re-spawn: an EXISTING base sidecar (the crashed run's transcript) is never --session-ed — the child gets a FRESH -r2 path", async () => {
+    // /pipeline-resume re-runs a failed phase through a NEW runAgent call:
+    // attemptNo resets to 1, but the ledger's base sidecar path is
+    // deterministic per run+phase, and the dead attempt already wrote its
+    // transcript at the base. --session-ing that existing file would make
+    // the child RESUME the dead attempt's transcript as its context
+    // (duplicated task, poisoned context). The runner must start at the
+    // first free -r<N> suffix instead.
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-sidecar-"));
+    const sidecar = path.join(tmp, "sess", "SIDECAR-AGENT-run.jsonl");
+    fs.mkdirSync(path.dirname(sidecar), { recursive: true });
+    fs.writeFileSync(sidecar, '{"type":"header"}\n'); // the dead attempt
+    try {
+      const result = await runAgent({
+        ...baseOpts,
+        agents: [testAgent],
+        agentName: "SIDECAR-AGENT",
+        task: "short task",
+        transcriptPath: sidecar,
+      });
+      expect(result.exitCode).toBe(0);
+      const fresh = `${sidecar.slice(0, -".jsonl".length)}-r2.jsonl`;
+      const args = startedSubprocesses[0].args;
+      const i = args.indexOf("--session");
+      expect(args[i + 1]).toBe(fresh); // NOT the existing base
+      expect(result.transcriptPath).toBe(fresh);
+      // The dead attempt's transcript is retained, untouched.
+      expect(fs.readFileSync(sidecar, "utf-8")).toBe('{"type":"header"}\n');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("cross-run re-spawn advances past EVERY existing sidecar (a dead run's base + its own -r2 retry)", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-sidecar-"));
+    const sidecar = path.join(tmp, "sess", "SIDECAR-AGENT-run.jsonl");
+    fs.mkdirSync(path.dirname(sidecar), { recursive: true });
+    fs.writeFileSync(sidecar, "{}\n");
+    fs.writeFileSync(`${sidecar.slice(0, -".jsonl".length)}-r2.jsonl`, "{}\n");
+    try {
+      const result = await runAgent({
+        ...baseOpts,
+        agents: [testAgent],
+        agentName: "SIDECAR-AGENT",
+        task: "short task",
+        transcriptPath: sidecar,
+      });
+      expect(result.exitCode).toBe(0);
+      const fresh = `${sidecar.slice(0, -".jsonl".length)}-r3.jsonl`;
+      const args = startedSubprocesses[0].args;
+      const i = args.indexOf("--session");
+      expect(args[i + 1]).toBe(fresh);
+      expect(result.transcriptPath).toBe(fresh);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fork mode is exempt: an EXISTING fork source session is --session-ed as-is (even next to an existing spawn sidecar)", async () => {
+    // The cross-run fresh-path advancement applies to a SPAWN child's own
+    // sidecar only. A fork child's --session IS the fork source transcript
+    // (resumed as context BY DESIGN) — and that path always exists at
+    // spawn time (runAgent just wrote the snapshot). Even with a
+    // pre-existing spawn sidecar that WOULD trigger the advancement in
+    // spawn mode, fork mode must pass the fork snapshot path unchanged.
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-sidecar-"));
+    const existingSidecar = path.join(tmp, "sess", "SIDECAR-AGENT-run.jsonl");
+    fs.mkdirSync(path.dirname(existingSidecar), { recursive: true });
+    fs.writeFileSync(existingSidecar, '{"type":"header"}\n');
+    let sessionArgAtSpawn: string | undefined;
+    let sessionArgExistedAtSpawn: boolean | undefined;
+    spawnMockState.behavior = (child) => {
+      const args = startedSubprocesses[startedSubprocesses.length - 1].args;
+      const i = args.indexOf("--session");
+      sessionArgAtSpawn = args[i + 1];
+      sessionArgExistedAtSpawn = fs.existsSync(sessionArgAtSpawn);
+      queueMicrotask(() => child.emit("close", 0, null));
+    };
+    try {
+      const result = await runAgent({
+        ...baseOpts,
+        agents: [testAgent],
+        agentName: "SIDECAR-AGENT",
+        task: "short task",
+        delegationMode: "fork",
+        forkSessionSnapshotJsonl: '{"type":"header","id":"fork-src"}\n',
+        transcriptPath: existingSidecar,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(sessionArgAtSpawn).toBeTruthy();
+      // The fork snapshot (a fresh temp file), NOT the existing sidecar
+      // and NOT an advanced -r<N> sidecar path.
+      expect(sessionArgAtSpawn).not.toBe(existingSidecar);
+      expect(sessionArgAtSpawn ?? "").not.toContain("-r2.jsonl");
+      // ...and it EXISTED at spawn time — exactly the existing-path resume
+      // the spawn-sidecar advancement forbids, which fork mode keeps on
+      // purpose.
+      expect(sessionArgExistedAtSpawn).toBe(true);
+    } finally {
+      spawnMockState.behavior = undefined;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("no transcriptPath -> --no-session and no result.transcriptPath (default spawn behavior)", async () => {
     const result = await runAgent({
       ...baseOpts,
@@ -1287,14 +1428,23 @@ describe("runAgent transcript sidecar (spawn mode)", () => {
   });
 
   it("finally-cleanup: the sidecar file survives while the task temp dir is still removed", async () => {
-    // The (mock) child writes nothing, so the sidecar file is pre-created to
-    // stand in for the child's partial transcript; the runner must NOT delete
-    // it (it is caller-owned, not a *TmpDir local), while the @file task temp
-    // dir (the oversized task guarantees one is created) must still be cleaned.
+    // The mock child writes one header line to its OWN --session path
+    // (standing in for the child's partial transcript). The pre-created-
+    // base trick is no longer available: the runner now advances past an
+    // existing base sidecar, so a pre-created file would land the child on
+    // the -r2 path instead. The runner must NOT delete the child-written
+    // sidecar (it is caller-owned, not a *TmpDir local), while the @file
+    // task temp dir (the oversized task guarantees one is created) must
+    // still be cleaned.
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-sidecar-"));
     const sidecar = path.join(tmp, "sess", "SIDECAR-AGENT-run.jsonl");
     fs.mkdirSync(path.dirname(sidecar), { recursive: true });
-    fs.writeFileSync(sidecar, '{"type":"header"}\n');
+    spawnMockState.behavior = (child) => {
+      const args = startedSubprocesses[startedSubprocesses.length - 1].args;
+      const i = args.indexOf("--session");
+      fs.writeFileSync(args[i + 1], '{"type":"header"}\n');
+      queueMicrotask(() => child.emit("close", 0, null));
+    };
     const before = new Set(
       fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("pi-subagent-")),
     );
@@ -1317,6 +1467,7 @@ describe("runAgent transcript sidecar (spawn mode)", () => {
         .filter((n) => n.startsWith("pi-subagent-"));
       for (const d of after) expect(before.has(d)).toBe(true);
     } finally {
+      spawnMockState.behavior = undefined;
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

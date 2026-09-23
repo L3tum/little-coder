@@ -53,8 +53,10 @@ cache/
 # Deliberately NOT the whole plans/ directory: user-authored plan files there
 # must stay trackable. Three artifact families exist: the deep-plan spec
 # (plans/deep-plan-<ts>-<hex>.md, plus legacy research/spec intermediates that
-# all match deep-plan-*), the deslop fix plan (plans/deslop-<ts>-<hex>.md),
-# and the legacy themed-review synthesis output.
+# all match deep-plan-*), the deslop fix plan (plans/deslop-plan-<ts>-<hex>.md,
+# matched by the deslop-* glob), and the legacy themed-review synthesis
+# output. Generated plans embed verbatim repository content, so they must
+# never be committed.
 plans/deep-plan-*.md
 plans/deslop-*.md
 plans/review-synthesis-*.md

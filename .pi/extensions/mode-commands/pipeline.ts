@@ -1,15 +1,16 @@
 /**
- * Programmatic pipeline machinery shared by /review, /review-project, and
- * /deep-plan.
+ * Programmatic pipeline machinery shared by /review, /review-quick,
+ * /review-focused, /review-project, /deep-plan, and /deslop
+ * (/deslop-project shares runDeslopPipeline with /deslop).
  *
  * Extracted from index.ts (the command registrations) because the pipelines
  * are a distinct concern from the command surface: everything in here takes
  * explicit parameters, registers no commands, and is directly unit-testable.
- * The three commands execute their multi-step pipelines DIRECTLY from the
- * command handler (runAgent → isolated pi process) instead of nudging the
- * main agent through the steps one by one, and hand the main agent a single
- * finished result. Spawn-mode children see no parent transcript, so each
- * phase's output is threaded into the next phase's task string (bounded by
+ * The commands execute their multi-step pipelines DIRECTLY from the command
+ * handler (runAgent → isolated pi process) instead of nudging the main agent
+ * through the steps one by one, and hand the main agent a single finished
+ * result. Spawn-mode children see no parent transcript, so each phase's
+ * output is threaded into the next phase's task string (bounded by
  * truncateForThreading).
  */
 
@@ -144,7 +145,85 @@ export function sessionHasMessages(
   );
 }
 
-// ---------------------------------------------------------------------------// Delivery timing: poll interval + total window per message (ms). The env
+// ---------------------------------------------------------------------------
+// Plannotator plan-phase handshake (shared by /deep-plan and /deslop)
+// ---------------------------------------------------------------------------
+
+/**
+ * The plannotator plan-mode handshake, shared by the /deep-plan and /deslop
+ * pipelines. A pipeline enters plannotator's planning phase (which registers
+ * plannotator_submit_plan) only AFTER the pipeline is known to be runnable
+ * — entering is a side effect — and must LEAVE that phase again on every
+ * failure path (a run that failed has no plan to submit; leaving is a no-op
+ * when plannotator is not active — its handlePlanMode ignores an exit while
+ * the phase is idle).
+ *
+ * The returned handle owns the two state flags the failure paths need:
+ * - `entered()` — true only when a listener answered the enter request (the
+ *   fallback-timeout path means plannotator is not active, nothing to exit).
+ * - `markFailed()` — set by every failure path so a LATE enter response
+ *   (arriving after the fallback timeout already resolved and the failure
+ *   path already issued its exit) can self-heal: plannotator would enter the
+ *   planning phase NOW, after our exit — leave it again.
+ *
+ * `label` only prefixes the request ids (`<label>-<ms>-<mode>`) so two
+ * pipelines in the same session stay distinguishable in logs.
+ */
+export function createPlannotatorPlanPhase(
+  pi: ExtensionAPI,
+  label: string,
+): {
+  enter: () => Promise<void>;
+  exit: () => Promise<void>;
+  entered: () => boolean;
+  markFailed: () => void;
+} {
+  let entered = false;
+  let failed = false;
+  const planMode = async (mode: "enter" | "exit") => {
+    try {
+      const { PLANNOTATOR_REQUEST_CHANNEL, PLANNOTATOR_TIMEOUT_MS } =
+        await import("@plannotator/pi-extension/plannotator-events");
+      const requestId = `${label}-${Date.now()}-${mode}`;
+      await new Promise<void>((resolve) => {
+        // Fallback timeout in case no listener exists; cleared when
+        // respond() fires (or if emit throws) so the timer doesn't
+        // outlive the handler.
+        const fallback = setTimeout(resolve, PLANNOTATOR_TIMEOUT_MS);
+        try {
+          pi.events.emit(PLANNOTATOR_REQUEST_CHANNEL, {
+            requestId,
+            action: "plan-mode",
+            payload: { mode },
+            respond(_resp: unknown) {
+              if (mode === "enter") {
+                entered = true;
+                if (failed) void planMode("exit");
+              }
+              clearTimeout(fallback);
+              resolve();
+            },
+          });
+        } catch (err) {
+          clearTimeout(fallback);
+          throw err;
+        }
+      });
+    } catch {
+      // Plannotator not installed or not active — no-op
+    }
+  };
+  return {
+    enter: () => planMode("enter"),
+    exit: () => planMode("exit"),
+    entered: () => entered,
+    markFailed: () => {
+      failed = true;
+    },
+  };
+}
+
+// Delivery timing: poll interval + total window per message (ms). The env
 // overrides exist for tests only (the handler module is re-imported fresh
 // per test, so process env is the only cross-instance knob); production
 // leaves them unset — poll every 250 ms, 90 s total window per message.
@@ -1573,60 +1652,21 @@ export async function runDeepPlanPipeline(
       commandArgs: ledgerCommandArgs,
     });
 
-  // Whether plannotator's planning phase is actually entered (true only
-  // when a listener answered the plan-mode request — the fallback timeout
-  // path means plannotator is not active and there is nothing to exit).
-  let plannotatorEntered = false;
-  // Set by every failure path after the enter attempt, so a LATE enter
-  // response (arriving after the fallback timeout already resolved and the
-  // failure path already issued its exit) can self-heal: plannotator would
-  // enter the planning phase NOW, after our exit — leave it again. (Safe:
-  // plannotator's handlePlanMode ignores an exit while the phase is idle.)
-  let plannotatorFailed = false;
-  const plannotatorPlanMode = async (mode: "enter" | "exit") => {
-    try {
-      const { PLANNOTATOR_REQUEST_CHANNEL, PLANNOTATOR_TIMEOUT_MS } =
-        await import("@plannotator/pi-extension/plannotator-events");
-      const requestId = `deep-plan-${Date.now()}-${mode}`;
-      await new Promise<void>((resolve) => {
-        // Fallback timeout in case no listener exists; cleared when
-        // respond() fires (or if emit throws) so the timer doesn't
-        // outlive the handler.
-        const fallback = setTimeout(resolve, PLANNOTATOR_TIMEOUT_MS);
-        try {
-          pi.events.emit(PLANNOTATOR_REQUEST_CHANNEL, {
-            requestId,
-            action: "plan-mode",
-            payload: { mode },
-            respond(_resp: unknown) {
-              if (mode === "enter") {
-                plannotatorEntered = true;
-                if (plannotatorFailed) void plannotatorPlanMode("exit");
-              }
-              clearTimeout(fallback);
-              resolve();
-            },
-          });
-        } catch (err) {
-          clearTimeout(fallback);
-          throw err;
-        }
-      });
-    } catch {
-      // Plannotator not installed or not active — no-op
-    }
-  };
+  // The plannotator plan-phase handshake (shared with /deslop — see
+  // createPlannotatorPlanPhase): enter after the gates, exit on every failure
+  // path, self-heal a late enter response.
+  const plannotator = createPlannotatorPlanPhase(pi, "deep-plan");
 
   // Any phase failure after the planning phase is entered leaves the
   // session in plannotator's planning phase with no spec to submit, so
   // leave it again on every failure return (a no-op when plannotator is
-  // not active — the fallback-timeout path never set plannotatorEntered).
+  // not active — the fallback-timeout path never marks it entered).
   const phaseFailed = async (phase: string, error?: string) => {
     // Terminal run-state (idempotent — the backstop's own finish is a no-op
     // once this has finalized the run).
     ledger.finish("failed", { phase, error });
-    plannotatorFailed = true;
-    if (plannotatorEntered) await plannotatorPlanMode("exit");
+    plannotator.markFailed();
+    if (plannotator.entered()) await plannotator.exit();
     ctx.ui?.notify?.(
       [
         `Deep plan ${phase} failed: ${error ?? "unknown error"}`,
@@ -1656,7 +1696,7 @@ export async function runDeepPlanPipeline(
   // built-in catalog check passed above). If the plannotator extension is
   // not active this is a harmless no-op — the agent will still work, just
   // without the interactive review gate.
-  await plannotatorPlanMode("enter");
+  await plannotator.enter();
 
   const phaseAgents = new Map(pipelineAgents.map((a) => [a.name, a]));
   const researchAgent = phaseAgents.get("RESEARCH")!;
@@ -1923,10 +1963,10 @@ export async function runDeepPlanPipeline(
   } catch (err) {
     // Backstop: an unexpected throw is a pipeline failure, not a crash of
     // the host's command dispatcher (and plannotator must be left).
-    plannotatorFailed = true;
-    if (plannotatorEntered) {
+    plannotator.markFailed();
+    if (plannotator.entered()) {
       try {
-        await plannotatorPlanMode("exit");
+        await plannotator.exit();
       } catch {
         /* best-effort */
       }
@@ -2072,57 +2112,18 @@ export async function runDeslopPipeline(
       commandArgs: ledgerCommandArgs,
     });
 
-  // Whether plannotator's planning phase is actually entered (true only
-  // when a listener answered the plan-mode request — the fallback timeout
-  // path means plannotator is not active and there is nothing to exit).
-  let plannotatorEntered = false;
-  // Set by every failure path after the enter attempt, so a LATE enter
-  // response (arriving after the fallback timeout already resolved and the
-  // failure path already issued its exit) can self-heal: plannotator would
-  // enter the planning phase NOW, after our exit — leave it again. (Safe:
-  // plannotator's handlePlanMode ignores an exit while the phase is idle.)
-  let plannotatorFailed = false;
-  const plannotatorPlanMode = async (mode: "enter" | "exit") => {
-    try {
-      const { PLANNOTATOR_REQUEST_CHANNEL, PLANNOTATOR_TIMEOUT_MS } =
-        await import("@plannotator/pi-extension/plannotator-events");
-      const requestId = `deslop-${Date.now()}-${mode}`;
-      await new Promise<void>((resolve) => {
-        // Fallback timeout in case no listener exists; cleared when
-        // respond() fires (or if emit throws) so the timer doesn't
-        // outlive the handler.
-        const fallback = setTimeout(resolve, PLANNOTATOR_TIMEOUT_MS);
-        try {
-          pi.events.emit(PLANNOTATOR_REQUEST_CHANNEL, {
-            requestId,
-            action: "plan-mode",
-            payload: { mode },
-            respond(_resp: unknown) {
-              if (mode === "enter") {
-                plannotatorEntered = true;
-                if (plannotatorFailed) void plannotatorPlanMode("exit");
-              }
-              clearTimeout(fallback);
-              resolve();
-            },
-          });
-        } catch (err) {
-          clearTimeout(fallback);
-          throw err;
-        }
-      });
-    } catch {
-      // Plannotator not installed or not active — no-op
-    }
-  };
+  // The plannotator plan-phase handshake (shared with /deep-plan — see
+  // createPlannotatorPlanPhase): enter after the gates, exit on every failure
+  // path, self-heal a late enter response.
+  const plannotator = createPlannotatorPlanPhase(pi, "deslop");
 
   // Any phase failure after the planning phase is entered leaves the session
   // in plannotator's planning phase with no plan to submit, so leave it again
   // on every failure return (a no-op when plannotator is not active).
   const phaseFailed = async (phase: string, error?: string) => {
     ledger.finish("failed", { phase, error });
-    plannotatorFailed = true;
-    if (plannotatorEntered) await plannotatorPlanMode("exit");
+    plannotator.markFailed();
+    if (plannotator.entered()) await plannotator.exit();
     ctx.ui?.notify?.(
       [
         `Deslop ${phase} failed: ${error ?? "unknown error"}`,
@@ -2149,7 +2150,7 @@ export async function runDeslopPipeline(
   // Entering the planning phase registers plannotator_submit_plan — only now
   // that the pipeline is known to be runnable. If the plannotator extension
   // is not active this is a harmless no-op.
-  await plannotatorPlanMode("enter");
+  await plannotator.enter();
 
   const phaseAgents = new Map(pipelineAgents.map((a) => [a.name, a]));
   const slopAgent = phaseAgents.get("REVIEW-SLOP")!;
@@ -2207,8 +2208,8 @@ export async function runDeslopPipeline(
         `No slop found in ${scopeText} — nothing to clean up.`,
         "info",
       );
-      plannotatorFailed = true;
-      if (plannotatorEntered) await plannotatorPlanMode("exit");
+      plannotator.markFailed();
+      if (plannotator.entered()) await plannotator.exit();
       ledger.finish("ok");
       return;
     }
@@ -2251,10 +2252,14 @@ export async function runDeslopPipeline(
     // The main agent never edits project files during the pipeline.
     const planDir = join(cwd, "plans");
     // Collision-safe name: Date.now() plus a short random suffix (same naming
-    // as deep-plan). Still matches latestPlan's `plan.*\.md` glob.
+    // as deep-plan); the deslop-plan- family keeps it out of user-authored
+    // plan name space and matches .gitignore/.prettierignore's
+    // plans/deslop-*.md (generated plans embed verbatim repository content —
+    // they must never be committed or caught by the format gate). Still
+    // matches latestPlan's `plan.*\.md` glob.
     const planPath = join(
       planDir,
-      `deslop-${Date.now()}-${randomBytes(3).toString("hex")}.md`,
+      `deslop-plan-${Date.now()}-${randomBytes(3).toString("hex")}.md`,
     );
     try {
       mkdirSync(planDir, { recursive: true });
@@ -2307,10 +2312,10 @@ export async function runDeslopPipeline(
   } catch (err) {
     // Backstop: an unexpected throw is a pipeline failure, not a crash of the
     // host's command dispatcher (and plannotator must be left).
-    plannotatorFailed = true;
-    if (plannotatorEntered) {
+    plannotator.markFailed();
+    if (plannotator.entered()) {
       try {
-        await plannotatorPlanMode("exit");
+        await plannotator.exit();
       } catch {
         /* best-effort */
       }

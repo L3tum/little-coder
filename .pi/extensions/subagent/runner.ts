@@ -305,6 +305,32 @@ export function transcriptRetryPath(base: string, attempt: number): string {
     : base + suffix;
 }
 
+/**
+ * Starting attempt number for a SPAWN child's transcript sidecar: the first
+ * N whose sidecar path (N = 1 → the base, N ≥ 2 → transcriptRetryPath)
+ * does NOT already exist on disk.
+ *
+ * WHY: attemptNo resets to 1 per runAgent call, but a caller's sidecar base
+ * path can be deterministic across calls (the pipeline ledger's
+ * phaseTranscriptPath is per run+phase), so a cross-run re-spawn — e.g.
+ * /pipeline-resume re-running a phase the crashed run's first attempt
+ * already wrote a transcript for — would otherwise --session an EXISTING
+ * file, and pi RESUMES an existing session path as the child's context
+ * (the dead attempt's transcript: duplicated task, poisoned context).
+ * 1 when the base is free (the common case — fresh runs are unchanged).
+ * Fork mode never scans: its --session is the fork source transcript,
+ * resumed as context by design.
+ */
+export function spawnTranscriptStartAttempt(base: string): number {
+  let attempt = 1;
+  while (
+    fs.existsSync(attempt === 1 ? base : transcriptRetryPath(base, attempt))
+  ) {
+    attempt += 1;
+  }
+  return attempt;
+}
+
 export function buildPiArgs(
   agent: AgentConfig,
   systemPromptPath: string | null,
@@ -391,9 +417,14 @@ export interface RunAgentOptions {
    * transcript there. A transient-retry respawn (attempt N ≥ 2) uses
    * `<path>-r<N>.jsonl` instead — the retried child must start a FRESH
    * session, never continue the dead attempt's partial transcript (it
-   * would re-read the failed turn as context). The LAST attempt's actual
-   * path is returned in `SingleResult.transcriptPath`. runAgent never
-   * deletes this file (caller-owned sidecar, not a `*TmpDir` local).
+   * would re-read the failed turn as context). The SAME fresh-session rule
+   * holds across run boundaries: a LATER runAgent call given the same base
+   * path (a cross-run re-spawn, e.g. /pipeline-resume of a failed phase)
+   * starts at the first `-r<N>` suffix that is free on disk
+   * (spawnTranscriptStartAttempt), so a child never --sessions a transcript
+   * an earlier call wrote. The LAST attempt's actual path is returned in
+   * `SingleResult.transcriptPath`. runAgent never deletes this file
+   * (caller-owned sidecar, not a `*TmpDir` local).
    */
   transcriptPath?: string;
   /** Current delegation depth of the caller process. */
@@ -769,7 +800,20 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
   // SingleResult.transcriptPath; earlier attempt files are left in place
   // (retained like pi's own session files — the delegations dir is safe to
   // delete manually).
-  let attemptNo = 0;
+  //
+  // A cross-run re-spawn (e.g. /pipeline-resume of a failed phase) calls
+  // runAgent fresh, so attemptNo would reset to 1 — but the sidecar base
+  // path is deterministic per run+phase, and the crashed attempt's
+  // transcript is usually already on disk at the base. Starting the counter
+  // past any existing sidecar (spawnTranscriptStartAttempt) keeps the
+  // fresh-session invariant across run boundaries: every attempt of THIS
+  // call gets a path no earlier attempt ever wrote. Spawn mode only — a
+  // fork child's --session IS the fork source transcript, resumed as
+  // context by design.
+  let attemptNo =
+    delegationMode === "spawn" && transcriptPath
+      ? spawnTranscriptStartAttempt(transcriptPath) - 1
+      : 0;
   const runSingleAttempt = async (): Promise<SingleResult> => {
     attemptNo += 1;
     const attemptTranscriptPath =

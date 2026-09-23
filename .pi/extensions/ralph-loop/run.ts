@@ -115,7 +115,10 @@ export const RALPH_VERIFY_TIMEOUT_MS = 120_000;
 export const RALPH_PROGRESS_TAIL_CHARS = 8000;
 
 export function ralphSpawnTimeoutMs(): number {
-  return readTimeoutEnv("LITTLE_CODER_RALPH_SPAWN_TIMEOUT_MS", RALPH_SPAWN_TIMEOUT_MS);
+  return readTimeoutEnv(
+    "LITTLE_CODER_RALPH_SPAWN_TIMEOUT_MS",
+    RALPH_SPAWN_TIMEOUT_MS,
+  );
 }
 export function ralphRoundSpawnTimeoutMs(): number {
   return readTimeoutEnv(
@@ -279,7 +282,10 @@ export function appendProgress(run: RalphRun, section: string): void {
 /** The last RALPH_PROGRESS_TAIL_CHARS of the progress file. */
 export function progressTail(run: RalphRun): string {
   try {
-    return tailText(readFileSync(run.progressPath, "utf-8"), RALPH_PROGRESS_TAIL_CHARS);
+    return tailText(
+      readFileSync(run.progressPath, "utf-8"),
+      RALPH_PROGRESS_TAIL_CHARS,
+    );
   } catch {
     return "";
   }
@@ -373,7 +379,10 @@ export async function spawnRalphAgent(
   agentName: string,
   task: string,
   timeoutMs: number,
-): Promise<{ outcome: ReturnType<typeof toPhaseOutcome>; result: SingleResult }> {
+): Promise<{
+  outcome: ReturnType<typeof toPhaseOutcome>;
+  result: SingleResult;
+}> {
   const agent = findAgent(agentName);
   const depth = resolveDelegationDepthConfig(pi);
   if (!agent) {
@@ -406,7 +415,9 @@ export async function spawnRalphAgent(
     timeout = setTimeout(
       () =>
         child.abort(
-          new Error(`${agentName} exceeded the ${timeoutMs} ms ralph spawn budget`),
+          new Error(
+            `${agentName} exceeded the ${timeoutMs} ms ralph spawn budget`,
+          ),
         ),
       timeoutMs,
     );
@@ -466,7 +477,10 @@ export async function runVerify(
       cwd: process.cwd(),
       signal: run.controller.signal,
     });
-    const output = tailText(`${res.stdout}\n${res.stderr}`, RALPH_PROGRESS_TAIL_CHARS);
+    const output = tailText(
+      `${res.stdout}\n${res.stderr}`,
+      RALPH_PROGRESS_TAIL_CHARS,
+    );
     return { ok: res.code === 0, output };
   } catch (err) {
     // pi.exec rejecting (spawn failure / host error) is a non-zero gate.
@@ -522,19 +536,16 @@ export async function judgeRound(
   return runEvaluator(run, pi, ctx, roundReport, undefined);
 }
 
-export function parseEvaluatorJson(text: string):
-  | { verdict: string; reason: string; evidence: string }
-  | undefined {
+export function parseEvaluatorJson(
+  text: string,
+): { verdict: string; reason: string; evidence: string } | undefined {
   try {
     const parsed: unknown = JSON.parse(text.trim());
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return undefined;
     }
     const obj = parsed as Record<string, unknown>;
-    if (
-      typeof obj.verdict !== "string" ||
-      typeof obj.reason !== "string"
-    ) {
+    if (typeof obj.verdict !== "string" || typeof obj.reason !== "string") {
       return undefined;
     }
     return {
@@ -593,9 +604,19 @@ async function runEvaluator(
   }
   run.judgeStrikes = 0;
   if (parsed.verdict === "pass") {
-    return { kind: "pass", via: "judge", reason: parsed.reason, evidence: parsed.evidence };
+    return {
+      kind: "pass",
+      via: "judge",
+      reason: parsed.reason,
+      evidence: parsed.evidence,
+    };
   }
-  return { kind: "fail", via: "judge", reason: parsed.reason, evidence: parsed.evidence };
+  return {
+    kind: "fail",
+    via: "judge",
+    reason: parsed.reason,
+    evidence: parsed.evidence,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -636,7 +657,10 @@ export interface RalphStartOptions {
   fresh: boolean;
 }
 
-export function clampMaxRounds(raw: number | undefined, ctx?: ExtensionContext): number {
+export function clampMaxRounds(
+  raw: number | undefined,
+  ctx?: ExtensionContext,
+): number {
   if (raw === undefined) return RALPH_DEFAULT_MAX_ROUNDS;
   let n = Math.floor(raw);
   if (!Number.isFinite(n) || n < 1) n = 1;
@@ -650,7 +674,10 @@ export function clampMaxRounds(raw: number | undefined, ctx?: ExtensionContext):
   return n;
 }
 
-export function makeRalphLabel(command: RalphCommand, question: string): string {
+export function makeRalphLabel(
+  command: RalphCommand,
+  question: string,
+): string {
   const preview = question.replace(/\s+/g, " ").trim().slice(0, 48);
   return `${command}: ${preview}`;
 }
@@ -829,7 +856,11 @@ export async function handleRoundDone(
   if (run.stopRequested) {
     return {
       outcome: {
-        verdict: { kind: "fail", reason: "run stopped while judging", via: "judge" },
+        verdict: {
+          kind: "fail",
+          reason: "run stopped while judging",
+          via: "judge",
+        },
         judgedRound: run.round,
         terminal: true,
         terminalStatus: "failed",
@@ -934,7 +965,10 @@ export function handleRalphTurnEnd(
 ): void {
   const run = getActiveRalphRun(ctx.sessionManager);
   if (!run || run.fresh) return; // fresh mode: no in-session turns to police
-  const message = event.message as { stopReason?: string; errorMessage?: string };
+  const message = event.message as {
+    stopReason?: string;
+    errorMessage?: string;
+  };
   if (message.stopReason === "aborted") {
     stopRalphRun(pi, ctx, run, "the user aborted the run");
     return;
@@ -1006,7 +1040,11 @@ export function stopRalphRun(
   endRunLedger(pi, run, "failed", reason);
   clearRalphStatus(ctx);
   detachRun(run);
-  sendFollowUp(pi, ctx, wrapUpMessage(reason, run.round, run.maxRounds, run.command));
+  sendFollowUp(
+    pi,
+    ctx,
+    wrapUpMessage(reason, run.round, run.maxRounds, run.command),
+  );
   ctx.ui?.notify?.(`ralph-loop: run stopped — ${reason}`, "warning");
 }
 
@@ -1019,7 +1057,8 @@ export async function runFreshLoop(
   ctx: ExtensionContext,
   run: RalphRun,
 ): Promise<void> {
-  const workerName = run.command === "ralph-research" ? "RESEARCH" : "EXECUTION";
+  const workerName =
+    run.command === "ralph-research" ? "RESEARCH" : "EXECUTION";
   const verdicts: string[] = [];
   try {
     while (run.round <= run.maxRounds && !run.stopRequested) {
@@ -1116,12 +1155,7 @@ export async function runFreshLoop(
     if (!run.stopRequested && run.round > run.maxRounds) {
       // The loop fell off the end (a fail on the final round already
       // returned terminal via applyVerdict, so this is belt-and-braces).
-      stopRalphRun(
-        pi,
-        ctx,
-        run,
-        `max rounds (${run.maxRounds}) reached`,
-      );
+      stopRalphRun(pi, ctx, run, `max rounds (${run.maxRounds}) reached`);
     }
   } finally {
     clearRalphStatus(ctx);

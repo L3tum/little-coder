@@ -269,7 +269,8 @@ export function subagentModel(
   // canonical agents ("research" → RESEARCH).
   const m = models ?? getSubagentModels();
   return (
-    pickModelEntry(entryForKey(m, agent)) ?? pickModelEntry(entryForKey(m, "all"))
+    pickModelEntry(entryForKey(m, agent)) ??
+    pickModelEntry(entryForKey(m, "all"))
   );
 }
 
