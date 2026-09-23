@@ -8,8 +8,8 @@ import { harnessIntervention } from "../_shared/intervention.ts";
 // pi's built-in `read` returns up to ~2000 lines in a single tool result
 // — for a small model that one result can blow past the remaining budget, evict
 // earlier conversation, and wreck the run. That's exactly the class of failure
-// the harness-intervention layer exists to catch (cf. thinking-budget cap,
-// write-guard redirect, turn-cap).
+// the harness-intervention layer exists to catch (cf. write-guard redirect,
+// turn-cap).
 //
 // When a read result would push context usage past the window, we replace it
 // with only the file's first HEAD_LINES lines plus a message telling the model
@@ -38,8 +38,7 @@ export const FALLBACK_FRACTION = 0.5;
 // the model headroom to act on the 30 lines.
 export const RESERVE = 0;
 
-/** chars→tokens estimate. Same 3.5 ratio as thinking-budget's charsToTokens /
- *  local/context_manager.estimate_tokens. */
+/** chars→tokens estimate. Same 3.5 ratio as local/context_manager.estimate_tokens. */
 export function estimateTokens(chars: number): number {
   return Math.ceil(chars / 3.5);
 }

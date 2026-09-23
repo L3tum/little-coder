@@ -77,6 +77,7 @@ All notable changes to little-coder are documented here. The format follows [Kee
 
 ### Removed
 
+- **Removed the `thinking-budget` extension** (and its dead plumbing: the profile `thinking_budget` field, `littleCoder.thinkingBudget`, and the `LITTLE_CODER_THINKING_BUDGET` env var). Superseded by explicit per-profile `max_tokens` applied on the inference engine. The client-side thinking-token guard was unreliable in practice: its abort→nudge recovery only completes in a live TUI, so headless subagent children (the runner's `-p` processes) died on the aborted turn with `Request was aborted` / stopReason `aborted` — which the runner deliberately never retries (aborts usually ARE user intent) — and those client-aborted streams are what the inference gateway logged as 502s: the 502s were the symptom, not the cause. Every aborted subagent transcript in the recent incident carried the exact footprint (thinking flipped off, nudge persisted, zero events after); 39/39 aborted children matched it. A child's thinking level is the user's explicit choice (`subagent_thinking` settings), and the turn cap still backstops runaway children.
 - Removed the `memory-context` extension and stale memory docs/references. Reflection skills and breadcrumbs replace that workflow.
 - Removed `@observal/pi-insights` from package dependencies and external package loading now that the extension is vendored.
 

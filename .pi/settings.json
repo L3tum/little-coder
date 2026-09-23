@@ -9,7 +9,6 @@
   "little_coder": {
     "default_model_profile": {
       "max_tokens": 16384,
-      "thinking_budget": 16384,
       "skill_token_budget": 300,
       "knowledge_token_budget": 200,
       "system_prompt_budget": 0,
@@ -18,18 +17,15 @@
     "model_profiles": {
       "llamacpp/qwen3.6-27b": {
         "max_tokens": 16384,
-        "thinking_budget": 16384,
         "skill_token_budget": 300,
         "knowledge_token_budget": 200,
         "temperature": 0.3,
         "benchmark_overrides": {
           "terminal_bench": {
-            "thinking_budget": 3000,
             "temperature": 0.2,
             "max_turns": 40
           },
           "gaia": {
-            "thinking_budget": 2000,
             "temperature": 0.4,
             "max_turns": 40,
             "context_limit": 65536
@@ -38,18 +34,15 @@
       },
       "llamacpp/qwen3.6-35b-a3b": {
         "max_tokens": 16384,
-        "thinking_budget": 16384,
         "skill_token_budget": 300,
         "knowledge_token_budget": 200,
         "temperature": 0.3,
         "benchmark_overrides": {
           "terminal_bench": {
-            "thinking_budget": 3000,
             "temperature": 0.2,
             "max_turns": 40
           },
           "gaia": {
-            "thinking_budget": 2000,
             "temperature": 0.4,
             "max_turns": 40,
             "context_limit": 65536
@@ -58,21 +51,18 @@
       },
       "llamacpp/qwen3.5-9b": {
         "max_tokens": 16384,
-        "thinking_budget": 16384,
         "skill_token_budget": 300,
         "knowledge_token_budget": 200,
         "temperature": 0.3
       },
       "ollama/qwen3.5": {
         "max_tokens": 16384,
-        "thinking_budget": 16384,
         "skill_token_budget": 300,
         "knowledge_token_budget": 200,
         "temperature": 0.3
       },
       "lmstudio/local-model": {
         "max_tokens": 16384,
-        "thinking_budget": 16384,
         "skill_token_budget": 300,
         "knowledge_token_budget": 200,
         "temperature": 0.3

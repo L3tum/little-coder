@@ -28,9 +28,9 @@ const settingsPath = join(here, "..", "..", "settings.json");
 describe("benchmark-profiles resolution against real settings.json", () => {
   const settings = JSON.parse(readFileSync(settingsPath, "utf-8")).little_coder;
 
-  it("resolves base profile for llamacpp/qwen3.6-35b-a3b (budget bumped to 16384)", () => {
+  it("resolves base profile for llamacpp/qwen3.6-35b-a3b (max_tokens bumped to 16384)", () => {
     const p = resolveProfileFrom(settings, "llamacpp/qwen3.6-35b-a3b");
-    expect(p.thinking_budget).toBe(16384);
+    expect(p.max_tokens).toBe(16384);
     // base profiles no longer hardcode context_limit — it derives from the
     // model's live registered window at runtime (see resolveContextLimit).
     expect(p.context_limit).toBeUndefined();
@@ -43,7 +43,6 @@ describe("benchmark-profiles resolution against real settings.json", () => {
       "llamacpp/qwen3.6-35b-a3b",
       "terminal_bench",
     );
-    expect(p.thinking_budget).toBe(3000); // benchmark override kept
     expect(p.temperature).toBe(0.2);
     expect(p.max_turns).toBe(40);
     expect(p.context_limit).toBeUndefined(); // no override → live model window
@@ -51,7 +50,6 @@ describe("benchmark-profiles resolution against real settings.json", () => {
 
   it("applies gaia overrides", () => {
     const p = resolveProfileFrom(settings, "llamacpp/qwen3.6-35b-a3b", "gaia");
-    expect(p.thinking_budget).toBe(2000);
     expect(p.temperature).toBe(0.4);
     expect(p.max_turns).toBe(40);
     expect(p.context_limit).toBe(65536);
@@ -59,7 +57,7 @@ describe("benchmark-profiles resolution against real settings.json", () => {
 
   it("unknown model falls back to default_model_profile (also 16384)", () => {
     const p = resolveProfileFrom(settings, "fake-provider/fake-model");
-    expect(p.thinking_budget).toBe(16384);
+    expect(p.max_tokens).toBe(16384);
     expect(p.context_limit).toBeUndefined();
   });
 
@@ -69,15 +67,13 @@ describe("benchmark-profiles resolution against real settings.json", () => {
       "llamacpp/qwen3.6-35b-a3b",
       "totally_made_up",
     );
-    expect(p.thinking_budget).toBe(16384);
+    expect(p.max_tokens).toBe(16384);
     expect(p.max_turns).toBeUndefined();
   });
 
-  it("every shipped per-model profile carries the 16384 budget", () => {
+  it("every shipped per-model profile carries the 16384 max_tokens", () => {
     for (const key of Object.keys(settings.model_profiles)) {
-      expect(resolveProfileFrom(settings, key).thinking_budget, key).toBe(
-        16384,
-      );
+      expect(resolveProfileFrom(settings, key).max_tokens, key).toBe(16384);
     }
   });
 });
@@ -87,9 +83,9 @@ describe("separator-insensitive model-key matching (issue #8 quirk)", () => {
   // matched the hyphenated profile key, so per-model profiles were silently
   // skipped and everything fell back to default.
   const settings = {
-    default_model_profile: { thinking_budget: 16384 },
+    default_model_profile: { max_tokens: 16384 },
     model_profiles: {
-      "llamacpp/qwen3.6-35b-a3b": { thinking_budget: 1234, temperature: 0.3 },
+      "llamacpp/qwen3.6-35b-a3b": { max_tokens: 1234, temperature: 0.3 },
     },
   };
 
@@ -101,22 +97,22 @@ describe("separator-insensitive model-key matching (issue #8 quirk)", () => {
 
   it("matches a colon runtime id to a hyphenated profile key", () => {
     const p = resolveProfileFrom(settings, "llamacpp/qwen3.6:35b-a3b");
-    expect(p.thinking_budget).toBe(1234); // per-model profile, NOT the default
+    expect(p.max_tokens).toBe(1234); // per-model profile, NOT the default
   });
 
   it("still matches the exact hyphenated id", () => {
     expect(
-      resolveProfileFrom(settings, "llamacpp/qwen3.6-35b-a3b").thinking_budget,
+      resolveProfileFrom(settings, "llamacpp/qwen3.6-35b-a3b").max_tokens,
     ).toBe(1234);
   });
 
   it("matches via prefix when the runtime id has a tag suffix", () => {
     const p = resolveProfileFrom(settings, "llamacpp/qwen3.6:35b-a3b:Q4_K_M");
-    expect(p.thinking_budget).toBe(1234);
+    expect(p.max_tokens).toBe(1234);
   });
 
   it("an unrelated model still falls back to default", () => {
-    expect(resolveProfileFrom(settings, "ollama/llama3").thinking_budget).toBe(
+    expect(resolveProfileFrom(settings, "ollama/llama3").max_tokens).toBe(
       16384,
     );
   });
@@ -213,7 +209,7 @@ describe("project-scope settings resolve (regression: per-repo profiles)", () =>
       JSON.stringify({
         little_coder: {
           model_profiles: {
-            "llamacpp/qwen3.6-35b-a3b": { thinking_budget: 7777 },
+            "llamacpp/qwen3.6-35b-a3b": { max_turns: 7777 },
           },
         },
       }),
@@ -244,7 +240,7 @@ describe("project-scope settings resolve (regression: per-repo profiles)", () =>
       sessionManager: { getCwd: () => cwd },
     };
     for (const h of handlers["before_agent_start"] ?? []) h(event, ctx);
-    expect(event.systemPromptOptions.littleCoder.thinkingBudget).toBe(7777);
+    expect(event.systemPromptOptions.littleCoder.maxTurns).toBe(7777);
   });
 });
 
@@ -271,7 +267,7 @@ describe("resolve memo (factory closure, freshness-keyed)", () => {
       JSON.stringify({
         little_coder: {
           model_profiles: {
-            "llamacpp/qwen3.6-35b-a3b": { thinking_budget: 7777 },
+            "llamacpp/qwen3.6-35b-a3b": { max_turns: 7777 },
           },
         },
       }),
@@ -308,11 +304,11 @@ describe("resolve memo (factory closure, freshness-keyed)", () => {
     const ctx: any = { model, sessionManager: { getCwd: () => cwd } };
     const e1: any = { systemPromptOptions: {} };
     fireOnce(handlers, ctx, e1);
-    expect(e1.systemPromptOptions.littleCoder.thinkingBudget).toBe(7777);
+    expect(e1.systemPromptOptions.littleCoder.maxTurns).toBe(7777);
     // Second turn, no file changes: memo hit — same value, no per-turn drift.
     const e2: any = { systemPromptOptions: {} };
     fireOnce(handlers, ctx, e2);
-    expect(e2.systemPromptOptions.littleCoder.thinkingBudget).toBe(7777);
+    expect(e2.systemPromptOptions.littleCoder.maxTurns).toBe(7777);
   });
 
   it("invalidation: rewriting the agent-dir settings.json re-resolves on the next turn", () => {
@@ -322,7 +318,7 @@ describe("resolve memo (factory closure, freshness-keyed)", () => {
     const ctx: any = { model, sessionManager: { getCwd: () => cwd } };
     const e1: any = { systemPromptOptions: {} };
     fireOnce(handlers, ctx, e1);
-    expect(e1.systemPromptOptions.littleCoder.thinkingBudget).toBe(7777);
+    expect(e1.systemPromptOptions.littleCoder.maxTurns).toBe(7777);
 
     // Flip defaultProjectTrust in the AGENT-DIR settings (a file the memo key
     // must track): the project scope drops out of the merge on re-resolve.
@@ -332,7 +328,7 @@ describe("resolve memo (factory closure, freshness-keyed)", () => {
     );
     const e2: any = { systemPromptOptions: {} };
     fireOnce(handlers, ctx, e2);
-    expect(e2.systemPromptOptions.littleCoder.thinkingBudget).not.toBe(7777);
+    expect(e2.systemPromptOptions.littleCoder.maxTurns).not.toBe(7777);
 
     // Flipping back restores the project value (memo invalidates again).
     writeFileSync(
@@ -341,7 +337,7 @@ describe("resolve memo (factory closure, freshness-keyed)", () => {
     );
     const e3: any = { systemPromptOptions: {} };
     fireOnce(handlers, ctx, e3);
-    expect(e3.systemPromptOptions.littleCoder.thinkingBudget).toBe(7777);
+    expect(e3.systemPromptOptions.littleCoder.maxTurns).toBe(7777);
   });
 });
 
@@ -363,7 +359,7 @@ describe("resolve memo tracks trust.json freshness", () => {
       JSON.stringify({
         little_coder: {
           model_profiles: {
-            "llamacpp/qwen3.6-35b-a3b": { thinking_budget: 7777 },
+            "llamacpp/qwen3.6-35b-a3b": { max_turns: 7777 },
           },
         },
       }),
@@ -396,7 +392,7 @@ describe("resolve memo tracks trust.json freshness", () => {
     // Turn 1: no trust.json => untrusted => project profile dropped.
     const e1: any = { systemPromptOptions: {} };
     for (const h of handlers["before_agent_start"] ?? []) h(e1, ctx);
-    expect(e1.systemPromptOptions.littleCoder.thinkingBudget).not.toBe(7777);
+    expect(e1.systemPromptOptions.littleCoder.maxTurns).not.toBe(7777);
 
     // Mid-session /trust: grant this repo. Force a distinct mtime so the
     // freshness key changes even on coarse-granularity filesystems.
@@ -409,7 +405,7 @@ describe("resolve memo tracks trust.json freshness", () => {
     // the project-scope trust gate re-evaluates => project profile applies.
     const e2: any = { systemPromptOptions: {} };
     for (const h of handlers["before_agent_start"] ?? []) h(e2, ctx);
-    expect(e2.systemPromptOptions.littleCoder.thinkingBudget).toBe(7777);
+    expect(e2.systemPromptOptions.littleCoder.maxTurns).toBe(7777);
   });
 });
 
@@ -609,9 +605,7 @@ describe("project-scope model profiles are trust-gated (M#)", () => {
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
   const prevPkgRoot = process.env.LITTLE_CODER_PKG_ROOT;
 
-  function fireBudget(
-    opts: { trust?: boolean; always?: boolean } = {},
-  ): number {
+  function fireProbe(opts: { trust?: boolean; always?: boolean } = {}): number {
     if (opts.trust)
       writeFileSync(
         join(agentDir, "trust.json"),
@@ -625,7 +619,7 @@ describe("project-scope model profiles are trust-gated (M#)", () => {
         little_coder: {
           // Global scope: the fallback when the project scope is gated out.
           model_profiles: {
-            "llamacpp/qwen3.6-35b-a3b": { thinking_budget: 5555 },
+            "llamacpp/qwen3.6-35b-a3b": { max_turns: 5555 },
           },
         },
       }),
@@ -635,7 +629,7 @@ describe("project-scope model profiles are trust-gated (M#)", () => {
       JSON.stringify({
         little_coder: {
           model_profiles: {
-            "llamacpp/qwen3.6-35b-a3b": { thinking_budget: 7777 },
+            "llamacpp/qwen3.6-35b-a3b": { max_turns: 7777 },
           },
         },
       }),
@@ -653,7 +647,7 @@ describe("project-scope model profiles are trust-gated (M#)", () => {
       sessionManager: { getCwd: () => cwd },
     };
     for (const h of handlers["before_agent_start"] ?? []) h(event, ctx);
-    return event.systemPromptOptions.littleCoder.thinkingBudget;
+    return event.systemPromptOptions.littleCoder.maxTurns;
   }
 
   beforeAll(() => {
@@ -673,22 +667,22 @@ describe("project-scope model profiles are trust-gated (M#)", () => {
   });
 
   it("M1: untrusted project profiles are ignored (falls back to global)", () => {
-    expect(fireBudget()).toBe(5555); // global, NOT the project's 7777
+    expect(fireProbe()).toBe(5555); // global, NOT the project's 7777
   });
 
   it("M2: trusted project profiles are honored", () => {
-    expect(fireBudget({ trust: true })).toBe(7777);
+    expect(fireProbe({ trust: true })).toBe(7777);
   });
 
   it("M4: defaultProjectTrust 'always' + project profile -> honored (no trust.json)", () => {
-    expect(fireBudget({ always: true })).toBe(7777);
+    expect(fireProbe({ always: true })).toBe(7777);
   });
 
   it("M3: global-scope profiles are honored for an untrusted project", () => {
     // M1's assertion already shows the global value winning; make it
     // explicit: with no project settings at all the global still applies.
     rmSync(join(cwd, ".pi", "settings.json"), { force: true });
-    expect(fireBudget()).toBe(5555);
+    expect(fireProbe()).toBe(5555);
   });
 });
 

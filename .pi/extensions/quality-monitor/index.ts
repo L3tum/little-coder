@@ -71,7 +71,7 @@ export default function (pi: ExtensionAPI) {
     if (!message) return;
 
     // Skip turns that were interrupted/aborted — by the user pressing ESC OR by
-    // a harness abort (thinking-budget, turn-cap). Their content is
+    // a harness abort (turn-cap). Their content is
     // legitimately partial/empty, so assessing them spuriously fires
     // `empty_response`. A `length` stop is also an interruption: the model hit
     // its max output tokens, often with an empty or 1-token reply; steering

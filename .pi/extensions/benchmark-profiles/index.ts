@@ -17,8 +17,8 @@ import { fileFreshnessKey } from "../_shared/freshness.mjs";
 // .pi/settings.json), applies the matching per-model profile (plus
 // benchmark_overrides when LITTLE_CODER_BENCHMARK=terminal_bench|gaia is set),
 // and publishes the resolved values on event.systemPromptOptions.littleCoder
-// so the other extensions (skill-inject, knowledge-inject, thinking-budget,
-// turn-cap) read them from a single source of truth.
+// so the other extensions (skill-inject, knowledge-inject, turn-cap) read
+// them from a single source of truth.
 //
 // Context budget: `contextLimit` is NOT a hardcoded settings value — it
 // follows the model's live registered window (ctx.model.contextWindow, the
@@ -30,7 +30,6 @@ import { fileFreshnessKey } from "../_shared/freshness.mjs";
 interface ModelProfile {
   context_limit?: number;
   max_tokens?: number;
-  thinking_budget?: number;
   skill_token_budget?: number;
   knowledge_token_budget?: number;
   system_prompt_budget?: number;
@@ -50,7 +49,7 @@ interface LittleCoderSettings {
 // with hyphens (`llamacpp/qwen3.6-35b-a3b`) matches a runtime model id that uses
 // a colon (`llamacpp/qwen3.6:35b-a3b`) and vice-versa. Without this the prefix
 // match silently fails and EVERY model falls back to default_model_profile —
-// per-model thinking_budget / context_limit / temperature are skipped (the
+// per-model context_limit / temperature are skipped (the
 // quirk surfaced in issue #8's reproduction). Dots (`qwen3.6`) are preserved.
 export function normKey(s: string): string {
   return s.replace(/:/g, "-");
@@ -215,7 +214,6 @@ function toLittleCoderOptions(p: ModelProfile): Record<string, unknown> {
   const out: Record<string, unknown> = {
     contextLimit: p.context_limit,
     maxTokens: p.max_tokens,
-    thinkingBudget: p.thinking_budget,
     skillTokenBudget: p.skill_token_budget,
     knowledgeTokenBudget: p.knowledge_token_budget,
     systemPromptBudget: p.system_prompt_budget,

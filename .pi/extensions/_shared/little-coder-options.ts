@@ -7,7 +7,6 @@
 export interface LittleCoderOptions {
   contextLimit?: number;
   maxTokens?: number;
-  thinkingBudget?: number;
   skillTokenBudget?: number;
   knowledgeTokenBudget?: number;
   systemPromptBudget?: number;
