@@ -37,9 +37,11 @@ export default tseslint.config(
       // Allow console (used in extensions for logging)
       "no-console": "off",
       // TypeScript-specific overrides
-      // Note: no-explicit-any and ban-ts-comment remain as warn due to
-      // 300+ pre-existing violations across the codebase. They will be
-      // enforced as error once existing violations are addressed.
+      // no-explicit-any stays warn: 283 pre-existing violations make up the
+      // bulk of the 285-warning lint budget (see package.json / CI); the
+      // budget is ratcheted down as they are fixed, never up. ban-ts-comment
+      // currently fires zero but stays warn for the same ratchet reason.
+      // Both become error once existing violations are addressed.
       "@typescript-eslint/no-unused-vars": [
         "error",
         { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },

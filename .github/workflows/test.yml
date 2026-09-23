@@ -48,12 +48,12 @@ jobs:
       - name: Prettier (format check)
         run: npm run format:check
 
-      # Gate hard errors; pre-existing `any`/style warning debt (298) is
+      # Gate hard errors; pre-existing `any`/style warning debt (285) is
       # allowed, but any NEW warning past the budget fails the build. The
       # budget equals the current baseline exactly (no drift room): ratchet it
       # down as warnings are fixed, never up.
       - name: Lint
-        run: npm run lint -- --max-warnings 298
+        run: npm run lint -- --max-warnings 285
 
       - name: Run web-UI child E2E
         run: node scripts/webui-child-e2e.mjs
@@ -82,3 +82,9 @@ jobs:
 
       - name: Run typecheck
         run: npm run typecheck
+
+      # Second typecheck tier: the JSDoc-checked .mjs modules (tsconfig.checkjs.json:
+      # _shared + webui — incl. the multi-process slot manager). It was red on
+      # committed code and absent from CI; it is enforced now.
+      - name: Run checkJs typecheck
+        run: npm run typecheck:checkjs

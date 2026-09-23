@@ -2,7 +2,7 @@
   "providers": {
     "llamacpp": {
       "api": "openai-completions",
-      "baseUrl": "https://ollama.mortimer.website",
+      "baseUrl": "http://127.0.0.1:8080/v1",
       "apiKey": "LLAMACPP_API_KEY",
       "models": [
         {

@@ -353,7 +353,7 @@ export function pidAlive(pid) {
 
 /**
  * Drop dead/malformed slot entries. @param {unknown} slots
- * @returns {Array<{slotId: string, pid: number, startedAt: string}>}
+ * @returns {Array<{slotId: string, pid: number, startedAt: string, borrowedBy?: number}>}
  */
 function reapDeadSlots(slots) {
   if (!Array.isArray(slots)) return [];
@@ -465,14 +465,14 @@ export async function borrowSlot(slotId, borrowerPid) {
       if (slot && !slot.borrowedBy) {
         slot.borrowedBy = borrowerPid;
         doc.slots = slots;
-        return true;
+        return;
       }
       // No borrow (unknown/released/already-borrowed slot): still persist a
       // reap of dead-pid entries so a borrow against a dead owner clears the
       // stale entry; otherwise no-op (leave mtime untouched).
       if (slots.length !== originalSlots.length) {
         doc.slots = slots;
-        return true;
+        return;
       }
       return false;
     });
@@ -533,7 +533,7 @@ export async function unborrowSlot(slotId, borrowerPid) {
       if (!slot || slot.borrowedBy !== borrowerPid) return false;
       delete slot.borrowedBy;
       doc.slots = slots;
-      return true;
+      return;
     });
   } catch {
     // fail-safe: an unborrow must never throw (the reaper is the backstop)
@@ -568,7 +568,7 @@ export async function recordDegradedRun(reason) {
         });
       }
       doc.degraded = degraded;
-      return true;
+      return;
     });
   } catch {
     // fail-safe: marking must never throw

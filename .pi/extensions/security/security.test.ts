@@ -52,6 +52,55 @@ describe("security extension", () => {
       expect(result.block).toBe(true);
       expect(result.reason).toContain("no UI");
     });
+
+    it("blocks find . -delete and prompts user when UI is available", async () => {
+      confirmMock.mockResolvedValue(false);
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "bash", input: { command: "find . -delete" } },
+        ctx,
+      );
+      expect(result.block).toBe(true);
+      expect(ctx.ui.confirm).toHaveBeenCalled();
+    });
+
+    it("blocks find . -delete without prompt when no UI", async () => {
+      const noUiCtx = { hasUI: false };
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "bash", input: { command: "find . -delete" } },
+        noUiCtx,
+      );
+      expect(result.block).toBe(true);
+      expect(result.reason).toContain("no UI");
+    });
+
+    it("blocks uppercase rm -R and prompts user when UI is available", async () => {
+      confirmMock.mockResolvedValue(false);
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "bash", input: { command: "rm -R /tmp/data" } },
+        ctx,
+      );
+      expect(result.block).toBe(true);
+      expect(ctx.ui.confirm).toHaveBeenCalled();
+    });
+
+    it("does not block non-destructive find or non-recursive rm", async () => {
+      const handler = handlers.get("tool_call")[0];
+      const benign = [
+        'find . -name "*.ts" -ls',
+        "find /tmp -okdir",
+        "rm file.txt",
+      ];
+      for (const command of benign) {
+        const result = await handler(
+          { toolName: "bash", input: { command } },
+          ctx,
+        );
+        expect(result, command).toBeUndefined();
+      }
+    });
   });
 
   describe("bash redirect to protected paths", () => {

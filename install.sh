@@ -7,6 +7,9 @@ set -euo pipefail
 say() { printf '\033[1;36m[little-coder]\033[0m %s\n' "$*"; }
 err() { printf '\033[1;31m[little-coder]\033[0m %s\n' "$*" >&2; }
 
+# Pinned to a release tag so the one-liner and any branch-ref npm update never pull an unreviewed main-branch merge; bump to the newest release tag (GitHub Releases page) to upgrade.
+PINNED_RELEASE="v1.8.1"
+
 # 1. node + npm present?
 if ! command -v node >/dev/null 2>&1; then
   err "Node.js not found. Install Node 22.19+ from https://nodejs.org or via nvm: 'nvm install 22'."
@@ -31,14 +34,14 @@ say "Node $NODE_V detected."
 
 # 3. install
 say "Installing little-coder fork globally from GitHub..."
-if npm install -g github:L3tum/little-coder; then
+if npm install -g "github:L3tum/little-coder#${PINNED_RELEASE}"; then
   say "Installed."
   say "Run:    cd ~/your-project && little-coder --model llamacpp/qwen3.6-35b-a3b"
   say "Models: little-coder --list-models"
 else
   err "Install failed."
   err "If it was a permissions error (EACCES), one of these usually fixes it:"
-  err "  sudo npm install -g github:L3tum/little-coder"
+  err "  sudo npm install -g \"github:L3tum/little-coder#${PINNED_RELEASE}\""
   err "  or configure a user-writable npm prefix:"
   err "  https://docs.npmjs.com/resolving-eacces-permissions-errors-when-installing-packages-globally"
   exit 1

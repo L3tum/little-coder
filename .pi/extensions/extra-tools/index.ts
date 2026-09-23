@@ -179,12 +179,16 @@ export default function (pi: ExtensionAPI) {
         }
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 30_000);
-        const res = await fetch(u, {
-          headers: { "User-Agent": "little-coder/0.1" },
-          redirect: "follow",
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
+        let res: Response;
+        try {
+          res = await fetch(u, {
+            headers: { "User-Agent": "little-coder/0.1" },
+            redirect: "follow",
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
         if (!res.ok) {
           return {
             content: [
@@ -198,7 +202,25 @@ export default function (pi: ExtensionAPI) {
           };
         }
         const ct = res.headers.get("content-type") || "";
-        let text = await res.text();
+        let text = "";
+        if (res.body) {
+          const reader = res.body.getReader();
+          const dec = new TextDecoder("utf-8");
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            text += dec.decode(value, { stream: true });
+            // ~32K chars of raw input bounds worst-case memory; the 25K-char
+            // result cap below is unchanged.
+            if (text.length >= 32_000) {
+              await reader.cancel();
+              break;
+            }
+          }
+          text += dec.decode();
+        } else {
+          text = (await res.text()).slice(0, 32_000);
+        }
         if (ct.includes("html")) {
           text = text.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "");
           text = text.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "");
@@ -393,12 +415,16 @@ export default function (pi: ExtensionAPI) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 30_000);
         const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-        const res = await fetch(url, {
-          headers: { "User-Agent": "Mozilla/5.0 (compatible)" },
-          redirect: "follow",
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
+        let res: Response;
+        try {
+          res = await fetch(url, {
+            headers: { "User-Agent": "Mozilla/5.0 (compatible)" },
+            redirect: "follow",
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
         const body = await res.text();
         const titleRe =
           /class="result__title"[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g;

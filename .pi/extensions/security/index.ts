@@ -10,7 +10,11 @@ import * as path from "node:path";
  */
 export default function (pi: ExtensionAPI) {
   const dangerousCommands = [
-    { pattern: /\brm\s+(-[^\s]*r|--recursive)/, desc: "recursive delete" },
+    { pattern: /\brm\s+(-[^\s]*[rR]|--recursive)/, desc: "recursive delete" },
+    {
+      pattern: /\bfind\s+[^;&|]*-\s*(?:delete|ok|exec(?:dir)?)\b/,
+      desc: "find destructive (-delete/-ok/-exec)",
+    },
     { pattern: /\bsudo\b/, desc: "sudo command" },
     { pattern: /\b(chmod|chown)\b.*777/, desc: "dangerous permissions" },
     { pattern: /\bmkfs\b/, desc: "filesystem format" },

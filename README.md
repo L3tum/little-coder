@@ -31,20 +31,22 @@ If you've never used pi, it's useful to skim [pi.dev](https://pi.dev) first.
 One-line install (Node.js 22.19+ required):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/L3tum/little-coder/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/L3tum/little-coder/v1.8.1/install.sh | bash
 ```
 
 Or with npm directly from this fork:
 
 ```bash
-npm install -g github:L3tum/little-coder
+npm install -g "github:L3tum/little-coder#v1.8.1"
 ```
 
 Or with [bun](https://bun.sh):
 
 ```bash
-bun add -g github:L3tum/little-coder
+bun add -g "github:L3tum/little-coder#v1.8.1"
 ```
+
+The commands above are pinned to release tag `v1.8.1` so a one-liner never pulls an unreviewed main-branch merge; to upgrade, bump the tag in the command (see the repo's [Releases page](https://github.com/L3tum/little-coder/releases)).
 
 That's the whole install. No clone, no `npm install` in a workspace, no PATH fiddling. `little-coder` is now on your PATH and works from any directory.
 
@@ -156,7 +158,7 @@ Example — switch the llama.cpp port and bump `qwen3.6-35b-a3b` to a 150K conte
 
 Then verify with `little-coder --list-models` — you should see your overridden entry.
 
-`LLAMACPP_BASE_URL`, `OLLAMA_BASE_URL`, and `LMSTUDIO_BASE_URL` env vars still beat both files for those three providers.
+`LLAMACPP_BASE_URL`, `OLLAMA_BASE_URL`, and `LMSTUDIO_BASE_URL` env vars still beat both files for those three providers. A remote host can be set via the provider's `baseUrl` in `models.json` (or a user override file).
 
 `.pi/settings.json` is a separate concern: it controls per-model **profiles** (context_limit, temperature, max_tokens, benchmark_overrides) referenced by the `<provider>/<id>` key. Profiles don't register or describe models — they only tune how little-coder runs against models that are already registered. A profile's `max_tokens` is applied to the outgoing request (capped by the model's registered context window); `max_tokens: 0` disables the output cap **on local servers** (llama.cpp/ollama/lmstudio — the server clamps to the remaining context). On a remote provider `max_tokens: 0` simply omits the cap (the model catalog default applies — remote APIs reject the unlimited sentinel). Profiles resolve from the package default, your per-user `~/.pi/agent/settings.json`, and the per-repo `.pi/settings.json` (repo wins). A profile's `max_tokens` caps TOTAL output tokens — unlike the removed `thinking_budget` field, it does not separately cap the reasoning stream: there is no thinking-specific guard anymore.
 
