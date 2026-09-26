@@ -29,6 +29,7 @@ import subagentExtension from "./index.ts";
 import {
   settingsPath,
   getMaxConcurrency,
+  getMaxPipelineConcurrency,
   getQueueMaxWaitMs,
   MAX_QUEUE_MAX_WAIT_MS,
 } from "./settings.ts";
@@ -808,6 +809,142 @@ describe("/max-concurrency command", () => {
       "info",
     );
     expect(getMaxConcurrency()).toBe(101);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /max-pipeline-concurrency command — same harness as /max-concurrency.
+// Caps the programmatic pipelines' own fan-out (the /review-style themed
+// reviews' 7 reviewers, the deep-plan dual review) — per-pipeline, floor 1
+// (sequential phases), distinct from the machine-wide slot-pool cap.
+// ---------------------------------------------------------------------------
+describe("/max-pipeline-concurrency command", () => {
+  const origAgentDir = process.env.PI_CODING_AGENT_DIR;
+  let testHome: string;
+
+  beforeEach(() => {
+    testHome = mkdtempSync(join(tmpdir(), "lc-max-pipeline-concurrency-"));
+    process.env.PI_CODING_AGENT_DIR = join(testHome, "user-config");
+    __subagentTest.__resetSettingsCache();
+  });
+
+  afterEach(() => {
+    if (origAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = origAgentDir;
+    rmSync(testHome, { recursive: true, force: true });
+    __subagentTest.__resetSettingsCache();
+  });
+
+  /** Register the extension on a mock pi and return the command defs. */
+  function register(): Record<
+    string,
+    {
+      description: string;
+      handler: (args: unknown, ctx: unknown) => Promise<void>;
+    }
+  > {
+    const { pi } = createMockPi();
+    const commands: Record<
+      string,
+      {
+        description: string;
+        handler: (args: unknown, ctx: unknown) => Promise<void>;
+      }
+    > = {};
+    (pi as unknown as Record<string, unknown>).registerFlag = vi.fn();
+    (pi as unknown as Record<string, unknown>).registerCommand = vi.fn(
+      (
+        name: string,
+        def: {
+          description: string;
+          handler: (args: unknown, ctx: unknown) => Promise<void>;
+        },
+      ) => {
+        commands[name] = def;
+      },
+    );
+    (pi as unknown as Record<string, unknown>).registerTool = vi.fn();
+    (pi as unknown as Record<string, unknown>).getFlag = vi.fn(() => undefined);
+    subagentExtension(pi as never);
+    return commands;
+  }
+
+  it("is registered even at subagent level off", () => {
+    const commands = register();
+    expect(commands["max-pipeline-concurrency"]).toBeTruthy();
+  });
+
+  it("reports the default (4) with no arg when unset", async () => {
+    const cmd = register()["max-pipeline-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler(undefined, { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      "Pipeline fan-out is 4 (the default).",
+      "info",
+    );
+  });
+
+  it("reports a saved value", async () => {
+    const sp = settingsPath();
+    mkdirSync(join(sp, ".."), { recursive: true });
+    writeFileSync(
+      sp,
+      JSON.stringify({ little_coder: { max_pipeline_concurrency: 2 } }),
+    );
+    const cmd = register()["max-pipeline-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler("", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith("Pipeline fan-out is 2.", "info");
+  });
+
+  it("sets a positive int and notifies with the saved path", async () => {
+    const cmd = register()["max-pipeline-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler("3", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      `Pipeline fan-out set to 3 (saved to ${settingsPath()}, active for new pipeline runs now).`,
+      "info",
+    );
+    expect(getMaxPipelineConcurrency()).toBe(3);
+  });
+
+  it("rejects non-positive / non-integer args with the usage warning (no write)", async () => {
+    const cmd = register()["max-pipeline-concurrency"];
+    for (const arg of ["0", "-1", "abc", "1.5", "+2"]) {
+      const notify = vi.fn();
+      await cmd.handler(arg, { ui: { notify } });
+      expect(notify, `arg=${arg}`).toHaveBeenCalledWith(
+        "Usage: /max-pipeline-concurrency <n>",
+        "warning",
+      );
+    }
+    expect(existsSync(settingsPath())).toBe(false);
+  });
+
+  it("accepts the floor value 1 (sequential fan-out)", async () => {
+    const cmd = register()["max-pipeline-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler("1", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      `Pipeline fan-out set to 1 (saved to ${settingsPath()}, active for new pipeline runs now).`,
+      "info",
+    );
+    expect(getMaxPipelineConcurrency()).toBe(1);
+  });
+
+  it("warns (but still sets) when n > 7 (largest current fan-out)", async () => {
+    const cmd = register()["max-pipeline-concurrency"];
+    const notify = vi.fn();
+    await cmd.handler("8", { ui: { notify } });
+    expect(notify).toHaveBeenCalledWith(
+      "Note: the largest current pipeline fan-out is 7 (themed reviews) — values above that never bind.",
+      "warning",
+    );
+    expect(notify).toHaveBeenCalledWith(
+      `Pipeline fan-out set to 8 (saved to ${settingsPath()}, active for new pipeline runs now).`,
+      "info",
+    );
+    expect(getMaxPipelineConcurrency()).toBe(8);
   });
 });
 

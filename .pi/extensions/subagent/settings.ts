@@ -79,6 +79,18 @@ export interface LittleCoderSettings {
   /** Global machine-wide cap on concurrent pi instances (default 8). */
   max_concurrency?: number;
   /**
+   * Cap on how many phases of a single programmatic pipeline run in
+   * parallel (/max-pipeline-concurrency): the /review-style themed reviews
+   * start at most this many of their 7 reviewers, and the deep-plan dual
+   * plan review is clamped to it as well. Re-read by
+   * mode-commands/pipeline.ts at the start of EVERY parallel phase group
+   * (each fan-out); missing/invalid → the default 4 (same as the subagent
+   * tool's parallel-task ceiling).
+   * Distinct from max_concurrency: that one is the machine-wide slot-pool
+   * cap, this one only limits one pipeline's own fan-out.
+   */
+  max_pipeline_concurrency?: number;
+  /**
    * Bounded queue wait (ms) before a queued request degrades to running
    * WITHOUT a slot (uncounted). Read by _shared/concurrency.mjs
    * readQueueMaxWaitMs() (its own reader, same file + namespace — keep in
@@ -92,6 +104,13 @@ export interface LittleCoderSettings {
 
 /** Default global max concurrency (matches _shared/concurrency.mjs). */
 export const DEFAULT_MAX_CONCURRENCY = 8;
+/**
+ * Default pipeline fan-out cap (matches runner.ts
+ * DEFAULT_SUBAGENT_CONCURRENCY — the ceiling the subagent tool's OWN
+ * parallel tasks keep using — so the two surfaces start at the same value
+ * and diverge only when the user configures the pipeline explicitly).
+ */
+export const DEFAULT_PIPELINE_CONCURRENCY = 4;
 /** Default bounded queue wait (ms; matches _shared/concurrency.mjs). */
 export const DEFAULT_QUEUE_MAX_WAIT_MS = 10 * 60 * 1000;
 /** Cap for the queue wait (ms; matches _shared/concurrency.mjs). */
@@ -209,6 +228,37 @@ export async function setMaxConcurrency(
 ): Promise<SettingsWriteResult> {
   return mutateLittleCoderSettings((lc) => {
     lc.max_concurrency = value;
+  });
+}
+
+/**
+ * Read `little_coder.max_pipeline_concurrency` (cap on how many phases of
+ * one programmatic pipeline fan out in parallel). Cross-reference:
+ * mode-commands/pipeline.ts calls getMaxPipelineConcurrency() at the start
+ * of EVERY parallel phase group (each fan-out — the same live-edit
+ * convention as readUserWaitTools: a mid-run edit applies to the next
+ * fan-out, which may belong to a pipeline already running). Invalid /
+ * non-positive → default 4; a fractional value ≥ 1 is floored to an
+ * integer.
+ *
+ * Unlike max_concurrency the floor here is 1: a fan-out of 1 simply runs a
+ * pipeline's phases sequentially — no self-deadlock concern (each phase
+ * still acquires its own slot from the machine-wide pool, and the running
+ * session holds its own).
+ */
+export function getMaxPipelineConcurrency(): number {
+  const raw = readSettings().little_coder?.max_pipeline_concurrency;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
+    return Math.floor(raw);
+  }
+  return DEFAULT_PIPELINE_CONCURRENCY;
+}
+
+export async function setMaxPipelineConcurrency(
+  value: number,
+): Promise<SettingsWriteResult> {
+  return mutateLittleCoderSettings((lc) => {
+    lc.max_pipeline_concurrency = value;
   });
 }
 

@@ -2229,10 +2229,12 @@ describe("deep-plan plannotator plan-mode lifecycle", () => {
 
 describe("pipeline fan-out bounding", () => {
   // The /review pipeline runs 7 themed reviewers through ONE mapConcurrent
-  // fan-out; the mock records the concurrency arg it receives. The cap is the
-  // SAME constant the subagent tool uses by default (runner.js
-  // DEFAULT_SUBAGENT_CONCURRENCY) — deliberately NOT an env knob, since each
-  // slot is a full pi process.
+  // fan-out; the mock records the concurrency arg it receives. The cap is
+  // the user's `little_coder.max_pipeline_concurrency` setting
+  // (/max-pipeline-concurrency), defaulting to the SAME constant the
+  // subagent tool uses by default (runner.ts DEFAULT_SUBAGENT_CONCURRENCY) —
+  // each slot is a full pi process, so the default stays conservative and
+  // the setting is the only way to widen (or narrow) the fan-out.
   const seedThemeOutputs = () => {
     for (const n of [
       "REVIEW-SECURITY",
@@ -2257,6 +2259,44 @@ describe("pipeline fan-out bounding", () => {
       await import("../subagent/runner.js");
     expect(runnerState.lastConcurrency).toBe(DEFAULT_SUBAGENT_CONCURRENCY);
     expect(runnerState.lastConcurrency).toBeLessThanOrEqual(7); // bounded
+  });
+
+  it("honors a configured max_pipeline_concurrency for the themed fan-out", async () => {
+    seedThemeOutputs();
+    // Drive the settings file via PI_CODING_AGENT_DIR (cross-platform),
+    // like the subagent_level gate test: settingsPath() honors it directly.
+    const agentDir = makeTempCwd();
+    vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+    fs.writeFileSync(
+      join(agentDir, "settings.json"),
+      JSON.stringify({ little_coder: { max_pipeline_concurrency: 2 } }),
+    );
+    __resetSettingsCache();
+    const { handlers } = await makePi();
+    const { ctx } = makeCtx();
+    await handlers["review"](undefined, ctx);
+    expect(runnerState.lastConcurrency).toBe(2);
+  });
+
+  it("clamps the deep-plan dual review to a sub-2 cap (1 = sequential)", async () => {
+    runnerState.output["RESEARCH"] = "RESEARCH-OUT";
+    runnerState.output["COMPOSE"] = "DRAFT-AND-FINAL-OUT";
+    runnerState.output["REVIEW-PLAN"] = "REVIEW-PLAN-OUT";
+    runnerState.output["REVIEW-PLAN-PONYTAIL"] = "PONNYTAIL-OUT";
+    const agentDir = makeTempCwd();
+    vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+    fs.writeFileSync(
+      join(agentDir, "settings.json"),
+      JSON.stringify({ little_coder: { max_pipeline_concurrency: 1 } }),
+    );
+    __resetSettingsCache();
+    const { handlers } = await makePi();
+    const { ctx } = makeCtx();
+    await handlers["deep-plan"]("some feature", ctx);
+    // The dual plan review is the deep-plan pipeline's ONLY mapConcurrent
+    // call — it must receive the configured cap (mapConcurrent itself then
+    // clamps it to the 2-item count; 1 runs the reviewers sequentially).
+    expect(runnerState.lastConcurrency).toBe(1);
   });
 });
 

@@ -29,10 +29,14 @@ export {
 // project/user agents must go through the subagent tool's trust flow).
 export { builtInLittleCoderAgents, type AgentConfig } from "./agents.js";
 
-// User settings: per-agent model/thinking overrides + the subagent_level gate.
+// User settings: per-agent model/thinking overrides + the subagent_level gate
+// + the pipeline fan-out cap (getMaxPipelineConcurrency — read by
+// mode-commands/pipeline.ts at the start of each parallel phase group).
 export {
   applySubagentOverrides,
   getSubagentLevel,
+  getMaxPipelineConcurrency,
+  DEFAULT_PIPELINE_CONCURRENCY,
   type SubagentLevel,
 } from "./settings.js";
 

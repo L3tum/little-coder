@@ -48,6 +48,9 @@ import {
   setSubagentLevel,
   getMaxConcurrency,
   setMaxConcurrency,
+  getMaxPipelineConcurrency,
+  setMaxPipelineConcurrency,
+  DEFAULT_PIPELINE_CONCURRENCY,
   getQueueMaxWaitMs,
   setQueueMaxWaitMs,
   DEFAULT_QUEUE_MAX_WAIT_MS,
@@ -856,6 +859,50 @@ Use --spawn from a parent session, or re-run with the subagent tool (preventCycl
         ctx,
         await setMaxConcurrency(n),
         `Max concurrency set to ${n} (saved to ${settingsPath()}, active for new requests now).`,
+      );
+    },
+  });
+
+  // Registered next to /max-concurrency (outside the canUseSubagentTool
+  // gate): the knob caps the programmatic pipelines' own fan-out (/review-
+  // style themed reviews, the deep-plan dual review) — per-pipeline, and
+  // independent of the machine-wide slot-pool cap above.
+  pi.registerCommand("max-pipeline-concurrency", {
+    description:
+      "Show or set the pipeline fan-out cap (max parallel phases per pipeline run): /max-pipeline-concurrency [n]",
+    handler: async (args, ctx) => {
+      const raw = String(args ?? "").trim();
+      if (!raw) {
+        const current = getMaxPipelineConcurrency();
+        ctx.ui?.notify?.(
+          `Pipeline fan-out is ${current}${
+            current === DEFAULT_PIPELINE_CONCURRENCY ? " (the default)" : ""
+          }.`,
+          "info",
+        );
+        return;
+      }
+      const n = Number.parseInt(raw, 10);
+      if (!Number.isInteger(n) || n <= 0 || String(n) !== raw) {
+        ctx.ui?.notify?.("Usage: /max-pipeline-concurrency <n>", "warning");
+        return;
+      }
+      // Floor is 1 (a fan-out of 1 runs a pipeline's phases sequentially —
+      // unlike /max-concurrency there is no self-deadlock at 1: each phase
+      // still acquires its own slot from the machine-wide pool).
+      if (n > 7) {
+        // No current pipeline fans out more than 7 phases (the themed
+        // reviews) — a larger value is still stored (a future pipeline with
+        // a wider fan-out would honor it) but can never bind today.
+        ctx.ui?.notify?.(
+          "Note: the largest current pipeline fan-out is 7 (themed reviews) — values above that never bind.",
+          "warning",
+        );
+      }
+      notifySettingsResult(
+        ctx,
+        await setMaxPipelineConcurrency(n),
+        `Pipeline fan-out set to ${n} (saved to ${settingsPath()}, active for new pipeline runs now).`,
       );
     },
   });
