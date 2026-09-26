@@ -1,5 +1,11 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  rmSync,
+  readFileSync,
+} from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,10 +35,7 @@ type ToolHandler = (
   ctx: Record<string, unknown>,
 ) => unknown;
 
-type SettledHandler = (
-  event: unknown,
-  ctx: Record<string, unknown>,
-) => unknown;
+type SettledHandler = (event: unknown, ctx: Record<string, unknown>) => unknown;
 
 interface MockChild {
   on: ReturnType<typeof vi.fn>;
@@ -51,7 +54,7 @@ function lastChild(): MockChild {
   return children[children.length - 1];
 }
 
-function errorListenerOf(child: MockChild): (() => void) {
+function errorListenerOf(child: MockChild): () => void {
   const call = child.on.mock.calls.find(([event]) => event === "error");
   expect(call?.[1]).toBeTypeOf("function");
   return call![1] as () => void;
@@ -70,7 +73,8 @@ function defaultCommandFor(cue: AudioCluesCue): string {
     attentionCommand: undefined,
     doneCommand: undefined,
   });
-  if (cmd === null) throw new Error(`no default command for ${process.platform}`);
+  if (cmd === null)
+    throw new Error(`no default command for ${process.platform}`);
   return cmd;
 }
 
@@ -95,10 +99,7 @@ function setup() {
       name: string,
       options: {
         description?: string;
-        handler: (
-          args: string,
-          ctx: Record<string, unknown>,
-        ) => Promise<void>;
+        handler: (args: string, ctx: Record<string, unknown>) => Promise<void>;
       },
     ) => {
       commands.push({ name, ...options });
@@ -378,11 +379,10 @@ describe("settings", () => {
     const { settled } = setup();
     await settled({}, makeCtx());
     expect(spawnMock).toHaveBeenCalledTimes(1);
-    expect(spawnMock).toHaveBeenCalledWith(
-      "my-player",
-      ["--tone", "done"],
-      { detached: true, stdio: "ignore" },
-    );
+    expect(spawnMock).toHaveBeenCalledWith("my-player", ["--tone", "done"], {
+      detached: true,
+      stdio: "ignore",
+    });
   });
 
   it("ignores a PROJECT-scope audio_clues override in an untrusted repo", async () => {
@@ -409,7 +409,8 @@ describe("override precedence", () => {
     writeJson(join(agentDir, "settings.json"), {
       little_coder: {
         audio_clues: {
-          attention_command: "play -n --buffer 0.1 /usr/share/sounds/misc/bell.wav",
+          attention_command:
+            "play -n --buffer 0.1 /usr/share/sounds/misc/bell.wav",
           done_command: "my-player --tone done",
         },
       },
@@ -425,11 +426,10 @@ describe("override precedence", () => {
     spawnMock.mockClear();
     await settled({}, makeCtx());
     expect(spawnMock).toHaveBeenCalledTimes(1);
-    expect(spawnMock).toHaveBeenCalledWith(
-      "my-player",
-      ["--tone", "done"],
-      { detached: true, stdio: "ignore" },
-    );
+    expect(spawnMock).toHaveBeenCalledWith("my-player", ["--tone", "done"], {
+      detached: true,
+      stdio: "ignore",
+    });
   });
 });
 
@@ -472,14 +472,12 @@ describe("clue command", () => {
     return ctx.ui as { notify: ReturnType<typeof vi.fn> };
   }
 
-  function notifyCalls(ui: { notify: ReturnType<typeof vi.fn> }): Array<[
-    string,
-    "info" | "warning" | "error" | undefined,
-  ]> {
-    return ui.notify.mock.calls as Array<[
-      string,
-      "info" | "warning" | "error" | undefined,
-    ]>;
+  function notifyCalls(ui: {
+    notify: ReturnType<typeof vi.fn>;
+  }): Array<[string, "info" | "warning" | "error" | undefined]> {
+    return ui.notify.mock.calls as Array<
+      [string, "info" | "warning" | "error" | undefined]
+    >;
   }
 
   it("no args → status line with the effective flag and both resolved commands", async () => {
@@ -545,11 +543,10 @@ describe("clue command", () => {
     );
     await settled({}, makeCtx());
     expect(spawnMock).toHaveBeenCalledTimes(1);
-    expect(spawnMock).toHaveBeenCalledWith(
-      "my-player",
-      ["--tone", "done"],
-      { detached: true, stdio: "ignore" },
-    );
+    expect(spawnMock).toHaveBeenCalledWith("my-player", ["--tone", "done"], {
+      detached: true,
+      stdio: "ignore",
+    });
   });
 
   it("test → plays attention then done, honoring overrides but IGNORING enabled:false", async () => {
@@ -567,18 +564,14 @@ describe("clue command", () => {
     expect(type).toBe("info");
     expect(message).toContain("currently off");
     expect(spawnMock).toHaveBeenCalledTimes(2);
-    expect(spawnMock).toHaveBeenNthCalledWith(
-      1,
-      "att-player",
-      ["-a"],
-      { detached: true, stdio: "ignore" },
-    );
-    expect(spawnMock).toHaveBeenNthCalledWith(
-      2,
-      "done-player",
-      ["-d"],
-      { detached: true, stdio: "ignore" },
-    );
+    expect(spawnMock).toHaveBeenNthCalledWith(1, "att-player", ["-a"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    expect(spawnMock).toHaveBeenNthCalledWith(2, "done-player", ["-d"], {
+      detached: true,
+      stdio: "ignore",
+    });
   });
 
   it("test in rpc mode (headless web-UI child): no host-side audio, warning shown", async () => {
@@ -597,7 +590,9 @@ describe("clue command", () => {
     expect(message).toContain("usage: /clue [on|off|test]");
     expect(spawnMock).not.toHaveBeenCalled();
     // the global settings file must not have been created
-    expect(() => readFileSync(join(agentDir, "settings.json"), "utf-8")).toThrow();
+    expect(() =>
+      readFileSync(join(agentDir, "settings.json"), "utf-8"),
+    ).toThrow();
   });
 
   it("case-insensitive: OFF behaves like off", async () => {
@@ -675,7 +670,10 @@ describe("linux synthesis fallback", () => {
     expect(doneFile.startsWith(tmpdir())).toBe(true);
     const readMagic = (p: string) => {
       const b = readFileSync(p);
-      return { riff: b.subarray(0, 4).toString("ascii"), wave: b.subarray(8, 12).toString("ascii") };
+      return {
+        riff: b.subarray(0, 4).toString("ascii"),
+        wave: b.subarray(8, 12).toString("ascii"),
+      };
     };
     expect(readMagic(attentionFile)).toEqual({ riff: "RIFF", wave: "WAVE" });
     expect(readMagic(doneFile)).toEqual({ riff: "RIFF", wave: "WAVE" });
@@ -694,20 +692,27 @@ describe("linux synthesis fallback", () => {
       `paplay ${linuxSoundFile("done")}`,
     );
     expect(
-      resolveCueCommand("attention", { ...NO_OVERRIDE, attentionCommand: "my-att" }, "linux"),
+      resolveCueCommand(
+        "attention",
+        { ...NO_OVERRIDE, attentionCommand: "my-att" },
+        "linux",
+      ),
     ).toBe("my-att");
   });
 
-  it.skipIf(process.platform !== "linux")("end-to-end: agent_settled spawns paplay with the resolvable file", async () => {
-    const { settled } = setup();
-    await settled({}, makeCtx());
-    expect(spawnMock).toHaveBeenCalledTimes(1);
-    expect(spawnMock).toHaveBeenCalledWith(
-      "paplay",
-      [linuxSoundFile("done")],
-      { detached: true, stdio: "ignore" },
-    );
-  });
+  it.skipIf(process.platform !== "linux")(
+    "end-to-end: agent_settled spawns paplay with the resolvable file",
+    async () => {
+      const { settled } = setup();
+      await settled({}, makeCtx());
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(spawnMock).toHaveBeenCalledWith(
+        "paplay",
+        [linuxSoundFile("done")],
+        { detached: true, stdio: "ignore" },
+      );
+    },
+  );
 });
 
 // ── BEL fallback (no command resolvable for the platform) ─────────────────

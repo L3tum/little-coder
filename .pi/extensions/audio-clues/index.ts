@@ -96,7 +96,10 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { readUserWaitTools } from "../_shared/concurrency.mjs";
 import {
   resolveKey,
@@ -221,8 +224,7 @@ function writeToneWav(path: string, notes: SynthNote[]): void {
     const n = Math.floor((sampleRate * note.ms) / 1000);
     for (let i = 0; i < n; i++) {
       const t = i / sampleRate;
-      const env =
-        Math.min(1, i / attack) * Math.min(1, (n - i) / release);
+      const env = Math.min(1, i / attack) * Math.min(1, (n - i) / release);
       const s = Math.sin(2 * Math.PI * note.freq * t) * env * 0.5;
       buf.writeInt16LE(Math.round(s * 32767), off);
       off += 2;
@@ -330,9 +332,8 @@ export function resolveCueCommand(
   // resolve the file at runtime (synthesize when missing) instead of
   // pointing paplay at a file that may not exist.
   if (platform === "linux") return linuxDefaultCommand(cue);
-  const table = DEFAULT_CUE_COMMANDS[
-    platform as keyof typeof DEFAULT_CUE_COMMANDS
-  ];
+  const table =
+    DEFAULT_CUE_COMMANDS[platform as keyof typeof DEFAULT_CUE_COMMANDS];
   return table ? table[cue] : null;
 }
 
@@ -468,7 +469,9 @@ export default function (pi: ExtensionAPI) {
       ) => {
         ctx.ui?.notify?.(message, type);
       };
-      const sub = String(args ?? "").trim().toLowerCase();
+      const sub = String(args ?? "")
+        .trim()
+        .toLowerCase();
       try {
         if (sub === "") {
           notify(describeAudioClues(ctx.cwd));
