@@ -1,7 +1,14 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 
 interface ToolCallEvent {
   toolName?: string;
@@ -17,6 +24,11 @@ interface ToolCallEvent {
 // MAX_TRACKED_SESSIONS sessions are kept (Map insertion order) — the
 // oldest-inserted is evicted first, never the current session.
 const MAX_TRACKED_SESSIONS = 10;
+
+// Backups are capped: checkpointing a multi-GB file synchronously (and
+// keeping a private copy of it) is not worth it — big blobs are not what
+// this safety net is for.
+const MAX_BACKUP_BYTES = 5 * 1024 * 1024; // 5 MiB
 let currentSessionId = "default";
 
 const tracked = new Map<string, Set<string>>(); // sessionId -> absolute paths
@@ -37,12 +49,17 @@ export const __checkpointTest = {
 
 function checkpointDir(sessionId: string): string {
   const dir = join(homedir(), ".little-coder", "checkpoints", sessionId);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
 
-function safeName(filePath: string): string {
-  return filePath.replace(/[^A-Za-z0-9._-]/g, "_").slice(-200);
+export function safeName(filePath: string): string {
+  const sanitized = filePath.replace(/[^A-Za-z0-9._-]/g, "_");
+  // 8-char prefix hash: the sanitized tail alone can collide for files in
+  // different directories that share the last 200 path chars — the old
+  // tail-only name silently overwrote the older backup.
+  const hash = createHash("sha256").update(filePath).digest("hex").slice(0, 8);
+  return `${hash}_${sanitized.slice(-200)}`;
 }
 
 function backupIfNeeded(sessionId: string, filePath: string): void {
@@ -64,16 +81,21 @@ function backupIfNeeded(sessionId: string, filePath: string): void {
   session.add(filePath);
   try {
     if (existsSync(filePath)) {
+      // Size check before reading — a huge file must not be pulled into
+      // memory (or checkpointed) just to be skipped.
+      if (statSync(filePath).size > MAX_BACKUP_BYTES) return;
       const content = readFileSync(filePath);
       writeFileSync(
         join(checkpointDir(sessionId), safeName(filePath)),
         content,
+        { mode: 0o600 },
       );
     } else {
       // Sentinel: file didn't exist before modification
       writeFileSync(
         join(checkpointDir(sessionId), safeName(filePath) + ".absent"),
         "",
+        { mode: 0o600 },
       );
     }
   } catch {

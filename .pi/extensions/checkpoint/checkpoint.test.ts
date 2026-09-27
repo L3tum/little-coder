@@ -1,20 +1,17 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
   mkdtempSync,
+  mkdirSync,
   writeFileSync,
   rmSync,
   existsSync,
   readFileSync,
+  statSync,
 } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
-import checkpoint, { __checkpointTest } from "../checkpoint/index.ts";
+import checkpoint, { __checkpointTest, safeName } from "../checkpoint/index.ts";
 import { createMockPi } from "../_shared/test-mock";
-
-// Re-export safeName pattern from checkpoint/index.ts (same transformation)
-function safeName(filePath: string): string {
-  return filePath.replace(/[^A-Za-z0-9._-]/g, "_").slice(-200);
-}
 
 describe("checkpoint extension", () => {
   let tmpDir: string;
@@ -217,5 +214,85 @@ describe("checkpoint extension", () => {
       safeName(cur),
     );
     expect(readFileSync(checkpointFile, "utf-8")).toBe("cur-original");
+  });
+
+  it("writes backups 0600 (pre-edit content may contain secrets)", async () => {
+    const testFile = join(tmpDir, "secret.txt");
+    writeFileSync(testFile, "api_key=abc123");
+
+    await handlers.session_start[0]({}, {
+      sessionManager: { getSessionFile: () => "/tmp/session-0600.md" },
+    } as any);
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: testFile },
+    });
+
+    const checkpointFile = join(
+      homedir(),
+      ".little-coder",
+      "checkpoints",
+      "session-0600.md",
+      safeName(testFile),
+    );
+    expect(existsSync(checkpointFile)).toBe(true);
+    expect(statSync(checkpointFile).mode & 0o777).toBe(0o600);
+  });
+
+  it("disambiguates files whose paths share the last 200 chars (no silent overwrite)", async () => {
+    // Both paths sanitize to the same 200-char tail; only the hash prefix
+    // separates them — the old tail-only name made the second backup
+    // silently clobber the first.
+    const longSuffix = "x".repeat(210) + "/file.txt";
+    const a = join(tmpDir, "A" + longSuffix);
+    const b = join(tmpDir, "B" + longSuffix);
+    mkdirSync(join(a, ".."), { recursive: true });
+    mkdirSync(join(b, ".."), { recursive: true });
+    writeFileSync(a, "content-A");
+    writeFileSync(b, "content-B");
+
+    await handlers.session_start[0]({}, {
+      sessionManager: { getSessionFile: () => "/tmp/session-collide.md" },
+    } as any);
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: a },
+    });
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: b },
+    });
+
+    const dir = join(
+      homedir(),
+      ".little-coder",
+      "checkpoints",
+      "session-collide.md",
+    );
+    expect(safeName(a)).not.toBe(safeName(b));
+    expect(readFileSync(join(dir, safeName(a)), "utf-8")).toBe("content-A");
+    expect(readFileSync(join(dir, safeName(b)), "utf-8")).toBe("content-B");
+  });
+
+  it("skips files over the 5 MiB backup cap", async () => {
+    const bigFile = join(tmpDir, "big.bin");
+    writeFileSync(bigFile, Buffer.alloc(5 * 1024 * 1024 + 1));
+
+    await handlers.session_start[0]({}, {
+      sessionManager: { getSessionFile: () => "/tmp/session-big.md" },
+    } as any);
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: bigFile },
+    });
+
+    const checkpointFile = join(
+      homedir(),
+      ".little-coder",
+      "checkpoints",
+      "session-big.md",
+      safeName(bigFile),
+    );
+    expect(existsSync(checkpointFile)).toBe(false);
   });
 });
