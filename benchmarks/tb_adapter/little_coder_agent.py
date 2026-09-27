@@ -269,7 +269,7 @@ class LittleCoderAgent(BaseAgent):
                         preview = (tc.get("result_text", "") or "")[:400]
                         log_fh.write(f"<< {preview}\n")
                     # Extension notifications: per-turn evidence of
-                    # skill-inject / knowledge-inject / thinking-budget /
+                    # skill-inject / thinking-budget /
                     # quality-monitor / turn-cap firing. Structured as one
                     # line per event so tb_status.sh can grep/aggregate.
                     notes = rpc.notifications() if hasattr(rpc, "notifications") else []

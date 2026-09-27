@@ -134,7 +134,7 @@ def count_notes_matching(pattern):
     return tasks_hit, events
 
 skill_tasks, skill_events = count_notes_matching("skill-inject: +")
-knowledge_tasks, knowledge_events = count_notes_matching("knowledge-inject: +")
+refs_tasks, refs_events = count_notes_matching(" refs [")
 thinking_tasks, thinking_events = count_notes_matching("thinking-budget:")
 quality_tasks, quality_events = count_notes_matching("quality-monitor:")
 turn_cap_tasks, _ = count_notes_matching("turn-cap:")
@@ -189,7 +189,7 @@ if tool_name_counts:
 
 if any_notes_captured:
     print(f"skill-inject     : {skill_events} fires across {skill_tasks}/{len(completed_tasks)} tasks")
-    print(f"knowledge-inject : {knowledge_events} fires across {knowledge_tasks}/{len(completed_tasks)} tasks")
+    print(f"skill-inject refs: {refs_events} fires across {refs_tasks}/{len(completed_tasks)} tasks")
     print(f"thinking-budget  : {thinking_events} fires across {thinking_tasks}/{len(completed_tasks)} tasks")
     print(f"quality-monitor  : {quality_events} corrections across {quality_tasks}/{len(completed_tasks)} tasks")
     print(f"output-parser    : {parser_events} text-tool rescues across {parser_tasks}/{len(completed_tasks)} tasks")
