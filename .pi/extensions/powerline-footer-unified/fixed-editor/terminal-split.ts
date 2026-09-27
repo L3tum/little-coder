@@ -1,11 +1,34 @@
 import {
   isKeyRelease,
   matchesKey,
+  type TUI,
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { matchesConfiguredShortcut } from "../shortcuts.ts";
 import type { FixedEditorClusterRender } from "./cluster.ts";
+
+// The fixed-editor compositor monkey-patches TUI internals that the public
+// TUI interface does not declare (doRender/compositeLineAt) and reads
+// cursor/viewport internals. Declaring the surface explicitly makes that
+// implementation dependency concrete (replaces the old `tui: any`).
+interface TuiCompositorSurface {
+  addInputListener: TUI["addInputListener"];
+  hasOverlay(): boolean;
+  requestRender(force?: boolean): void;
+  doRender?: () => void;
+  render?: (width: number) => string[];
+  compositeLineAt?: (
+    baseLine: string,
+    overlayLine: string,
+    startCol: number,
+    overlayWidth: number,
+    totalWidth: number,
+  ) => string;
+  hardwareCursorRow?: number;
+  cursorRow?: number;
+  previousViewportTop?: number;
+}
 
 export interface TerminalLike {
   columns: number;
@@ -20,7 +43,7 @@ interface KeyboardScrollShortcuts {
 }
 
 interface TerminalSplitCompositorOptions {
-  tui: any;
+  tui: TuiCompositorSurface;
   terminal: TerminalLike;
   renderCluster: (
     width: number,
@@ -355,7 +378,7 @@ export function buildFixedClusterPaint(
 }
 
 export class TerminalSplitCompositor {
-  private readonly tui: any;
+  private readonly tui: TuiCompositorSurface;
   private readonly terminal: TerminalLike;
   private readonly renderCluster: (
     width: number,

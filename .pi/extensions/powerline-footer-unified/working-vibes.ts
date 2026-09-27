@@ -5,9 +5,10 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { complete } from "@earendil-works/pi-ai/compat";
 import type { Context as AiContext } from "@earendil-works/pi-ai";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { existsSync, readFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { homedir } from "node:os";
+import { atomicWriteText, updateSettingsFile } from "../_shared/settings-write.mjs";
 
 type VibeMode = "generate" | "file";
 
@@ -113,49 +114,22 @@ function readSettingsForLoad(): Record<string, unknown> {
   }
 }
 
-function readSettingsForWrite(scope: string): Record<string, unknown> | null {
-  const settingsPath = getSettingsPath();
-
-  if (!existsSync(settingsPath)) {
-    return {};
-  }
-
-  try {
-    const parsed = JSON.parse(readFileSync(settingsPath, "utf-8"));
-    if (!isRecord(parsed)) {
-      console.debug(
-        `[working-vibes] Refusing to write ${scope}: settings at ${settingsPath} is not an object`,
-      );
-      return null;
-    }
-
-    return parsed;
-  } catch (error) {
-    console.debug(
-      `[working-vibes] Failed to parse settings while writing ${scope} at ${settingsPath}:`,
-      error,
-    );
-    return null;
-  }
-}
-
-function persistSettings(
-  settings: Record<string, unknown>,
+async function persistSettings(
+  mutate: (settings: Record<string, unknown>) => void,
   scope: string,
-): boolean {
+): Promise<boolean> {
   const settingsPath = getSettingsPath();
-
-  try {
-    mkdirSync(dirname(settingsPath), { recursive: true });
-    writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n");
-    return true;
-  } catch (error) {
+  // Locked read-modify-write through the shared settings writer (atomic
+  // temp + rename, settings-dir lock, malformed-file refusal) — the raw
+  // writeFileSync bypassed all of that (review Sec L3).
+  const result = await updateSettingsFile(settingsPath, mutate);
+  if (!result.ok) {
     console.debug(
-      `[working-vibes] Failed to persist ${scope} to ${settingsPath}:`,
-      error,
+      `[working-vibes] Failed to persist ${scope} to ${settingsPath}: ${result.error}`,
     );
     return false;
   }
+  return true;
 }
 
 function loadConfig(): VibeConfig {
@@ -204,34 +178,30 @@ function loadConfig(): VibeConfig {
   };
 }
 
-function saveConfig(): boolean {
-  const settings = readSettingsForWrite("workingVibe");
-  if (!settings) {
-    return false;
-  }
-
-  if (config.theme === null) {
-    delete settings.workingVibe;
-  } else {
-    settings.workingVibe = config.theme;
-  }
-
-  return persistSettings(settings, "workingVibe");
+async function saveConfig(): Promise<boolean> {
+  return persistSettings(
+    (settings) => {
+      if (config.theme === null) {
+        delete settings.workingVibe;
+      } else {
+        settings.workingVibe = config.theme;
+      }
+    },
+    "workingVibe",
+  );
 }
 
-function saveModelConfig(): boolean {
-  const settings = readSettingsForWrite("workingVibeModel");
-  if (!settings) {
-    return false;
-  }
-
-  if (config.modelSpec === DEFAULT_MODEL) {
-    delete settings.workingVibeModel;
-  } else {
-    settings.workingVibeModel = config.modelSpec;
-  }
-
-  return persistSettings(settings, "workingVibeModel");
+async function saveModelConfig(): Promise<boolean> {
+  return persistSettings(
+    (settings) => {
+      if (config.modelSpec === DEFAULT_MODEL) {
+        delete settings.workingVibeModel;
+      } else {
+        settings.workingVibeModel = config.modelSpec;
+      }
+    },
+    "workingVibeModel",
+  );
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -287,7 +257,7 @@ function saveVibesToFile(theme: string, vibes: string[]): void {
     mkdirSync(vibesDir, { recursive: true });
   }
 
-  writeFileSync(filePath, vibes.join("\n"));
+  atomicWriteText(filePath, vibes.join("\n"));
 }
 
 // Mulberry32 PRNG - fast, deterministic, good distribution
@@ -528,7 +498,7 @@ export function getVibeTheme(): string | null {
   return config.theme;
 }
 
-export function setVibeTheme(theme: string | null): boolean {
+export function setVibeTheme(theme: string | null): Promise<boolean> {
   config = { ...config, theme };
   recentVibes = []; // Clear recent vibes on theme change
   return saveConfig();
@@ -538,7 +508,7 @@ export function getVibeModel(): string {
   return config.modelSpec;
 }
 
-export function setVibeModel(modelSpec: string): boolean {
+export function setVibeModel(modelSpec: string): Promise<boolean> {
   config = { ...config, modelSpec };
   return saveModelConfig();
 }
@@ -618,24 +588,22 @@ export function getVibeMode(): VibeMode {
   return config.mode;
 }
 
-export function setVibeMode(mode: VibeMode): boolean {
+export function setVibeMode(mode: VibeMode): Promise<boolean> {
   config = { ...config, mode };
   return saveModeConfig();
 }
 
-function saveModeConfig(): boolean {
-  const settings = readSettingsForWrite("workingVibeMode");
-  if (!settings) {
-    return false;
-  }
-
-  if (config.mode === "generate") {
-    delete settings.workingVibeMode;
-  } else {
-    settings.workingVibeMode = config.mode;
-  }
-
-  return persistSettings(settings, "workingVibeMode");
+async function saveModeConfig(): Promise<boolean> {
+  return persistSettings(
+    (settings) => {
+      if (config.mode === "generate") {
+        delete settings.workingVibeMode;
+      } else {
+        settings.workingVibeMode = config.mode;
+      }
+    },
+    "workingVibeMode",
+  );
 }
 
 export function hasVibeFile(theme: string): boolean {

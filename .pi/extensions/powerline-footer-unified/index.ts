@@ -1,6 +1,8 @@
 import {
   copyToClipboard,
   type ExtensionAPI,
+  type ExtensionContext,
+  type KeybindingsManager,
   type ReadonlyFooterDataProvider,
   type Theme,
 } from "@earendil-works/pi-coding-agent";
@@ -10,6 +12,7 @@ import {
   matchesKey,
   type AutocompleteProvider,
   type SelectItem,
+  type TUI,
   SelectList,
   truncateToWidth,
   TUI_KEYBINDINGS,
@@ -17,13 +20,13 @@ import {
 } from "@earendil-works/pi-tui";
 import {
   readFileSync,
-  writeFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
+import { atomicWriteJson, updateSettingsFile } from "../_shared/settings-write.mjs";
 
 import type {
   ColorScheme,
@@ -79,7 +82,7 @@ import {
   parseUsageSnapshot,
   requestCodexUsage,
   type UsageSnapshot,
-} from "../../../node_modules/pi-better-openai/src/usage.ts";
+} from "./vendor/pi-better-openai/usage.ts";
 import {
   renderFixedEditorCluster,
   type FixedEditorClusterRender,
@@ -111,6 +114,15 @@ import {
   getVibeFileCount,
   generateVibesBatch,
 } from "./working-vibes.ts";
+
+// little-coder augments pi's ExtensionContext at runtime with a settings
+// manager (compaction settings, …) that pi's published types do not declare.
+// Every ctx in this extension is a pi ExtensionContext plus that addition.
+type PowerlineCtx = ExtensionContext & {
+  settingsManager?: {
+    getCompactionSettings?: () => { enabled?: boolean } | undefined;
+  };
+};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Configuration
@@ -364,7 +376,7 @@ function isSessionAssistantMessage(value: unknown): value is AssistantMessage {
   );
 }
 
-function isOpenAISubscriptionModel(ctx: any): boolean {
+function isOpenAISubscriptionModel(ctx: PowerlineCtx): boolean {
   if (
     !ctx.model ||
     (ctx.model.provider !== "openai" && ctx.model.provider !== "openai-codex")
@@ -757,7 +769,7 @@ function persistStashHistory(history: string[]): void {
 
   try {
     mkdirSync(dirname(stashHistoryPath), { recursive: true });
-    writeFileSync(stashHistoryPath, JSON.stringify(payload, null, 2) + "\n");
+    atomicWriteJson(stashHistoryPath, payload);
   } catch (error) {
     console.debug(
       `[powerline-footer] Failed to persist stash history to ${stashHistoryPath}:`,
@@ -773,17 +785,17 @@ function readSettings(cwd: string = process.cwd()): Record<string, unknown> {
   );
 }
 
-function writePowerlineSetting(
+async function writePowerlineSetting(
   cwd: string,
   update: (existingPowerlineSetting: unknown) => unknown,
-): boolean {
+): Promise<boolean> {
   const globalSettingsPath = getSettingsPath();
   const projectSettingsPath = getProjectSettingsPath(cwd);
   const globalSettings = readWritableSettingsFile(globalSettingsPath);
   const projectSettings = readWritableSettingsFile(projectSettingsPath);
 
   if (globalSettings === null || projectSettings === null) {
-    return false;
+    return Promise.resolve(false);
   }
 
   const writeToProject = Object.prototype.hasOwnProperty.call(
@@ -793,27 +805,28 @@ function writePowerlineSetting(
   const settingsPath = writeToProject
     ? projectSettingsPath
     : globalSettingsPath;
-  const settings = writeToProject ? projectSettings : globalSettings;
 
-  settings.powerline = update(settings.powerline);
-
-  try {
-    mkdirSync(dirname(settingsPath), { recursive: true });
-    writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n");
-    return true;
-  } catch (error) {
+  // Locked read-modify-write through the shared settings writer (atomic
+  // temp + rename, settings-dir lock, malformed-file refusal) — the raw
+  // writeFileSync bypassed all of that (review Sec L3). The target-file
+  // decision above stays a best-effort pre-read; the RMW itself is safe.
+  const result = await updateSettingsFile(settingsPath, (settings) => {
+    settings.powerline = update(settings.powerline);
+  });
+  if (!result.ok) {
     console.debug(
       `[powerline-footer] Failed to persist powerline setting to ${settingsPath}:`,
-      error,
+      result.error,
     );
     return false;
   }
+  return true;
 }
 
 function writePowerlinePresetSetting(
   preset: StatusLinePreset,
   cwd: string = process.cwd(),
-): boolean {
+): Promise<boolean> {
   return writePowerlineSetting(cwd, (existingPowerlineSetting) =>
     nextPowerlineSettingWithPreset(existingPowerlineSetting, preset),
   );
@@ -823,7 +836,7 @@ function writePowerlineOptionSetting(
   cwd: string,
   updates: Partial<Pick<PowerlineConfig, "mouseScroll" | "fixedEditor">>,
   currentPreset: StatusLinePreset,
-): boolean {
+): Promise<boolean> {
   return writePowerlineSetting(cwd, (existingPowerlineSetting) =>
     nextPowerlineSettingWithOptions(
       existingPowerlineSetting,
@@ -855,7 +868,7 @@ function hasNonWhitespaceText(text: string): boolean {
   return text.trim().length > 0;
 }
 
-function getCurrentEditorText(ctx: any, editor: any): string {
+function getCurrentEditorText(ctx: PowerlineCtx, editor: any): string {
   return editor?.getExpandedText?.() ?? ctx.ui.getEditorText();
 }
 
@@ -1201,7 +1214,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   let enabled = true;
   let sessionStartTime = Date.now();
   let sessionGeneration = 0;
-  let currentCtx: any = null;
+  let currentCtx: PowerlineCtx | null = null;
   let footerDataRef: ReadonlyFooterDataProvider | null = null;
   let getThinkingLevelFn: (() => string) | null = null;
   let currentThinkingLevel: string | null = null;
@@ -1217,7 +1230,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   let openaiUsageTimer: NodeJS.Timeout | undefined;
   let openaiUsageAbortController: AbortController | undefined;
   let isStreaming = false;
-  let tuiRef: any = null;
+  let tuiRef: TUI | null = null;
   let restoreFooterStatusRepaintHook: (() => void) | null = null;
   let fixedEditorCompositor: TerminalSplitCompositor | null = null;
   let fixedStatusContainer: any = null;
@@ -1249,11 +1262,64 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   let forceNextLayoutRecompute = false;
   let lastEditorInputAt = 0;
 
+  // Incremental session usage scan (consumed by buildSegmentContext): the
+  // footer used to re-walk the ENTIRE session branch on every layout
+  // recompute (every 250 ms idle / 1 s streaming — the most frequent
+  // non-cached work in the product). Now only the tail appended since the
+  // last scan is walked. A full rescan happens when the branch shrinks or
+  // is replaced (compaction, branch rollback, session switch) — detected
+  // by reference identity of the boundary event, which also catches pi
+  // rebuilding the branch array with fresh object copies.
+  type SessionUsageScan = {
+    count: number;
+    lastEvent: unknown;
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    cost: number;
+    lastAssistant: AssistantMessage | undefined;
+    thinkingLevel: string | null;
+  };
+  const createEmptyUsageScan = (): SessionUsageScan => ({
+    count: 0,
+    lastEvent: null,
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: 0,
+    lastAssistant: undefined,
+    thinkingLevel: null,
+  });
+  let usageScan = createEmptyUsageScan();
+
+  const applyUsageScanEvent = (
+    scan: SessionUsageScan,
+    e: Record<string, unknown>,
+  ): void => {
+    if (
+      e.type === "thinking_level_change" &&
+      typeof e.thinkingLevel === "string"
+    ) {
+      scan.thinkingLevel = e.thinkingLevel;
+    }
+    if (e.type !== "message" || !isSessionAssistantMessage(e.message)) return;
+    const m = e.message;
+    if (m.stopReason === "error" || m.stopReason === "aborted") return;
+    scan.input += m.usage.input;
+    scan.output += m.usage.output;
+    scan.cacheRead += m.usage.cacheRead;
+    scan.cacheWrite += m.usage.cacheWrite;
+    scan.cost += m.usage.cost.total;
+    if (getUsageTokenTotal(m.usage) > 0) scan.lastAssistant = m;
+  };
+
   const getShellPath = () => process.env.SHELL || "/bin/sh";
   const getShellCwd = () =>
     bashSession?.state.cwd ?? currentCtx?.cwd ?? process.cwd();
   const welcomeDismissScheduler = createWelcomeDismissScheduler({
-    dismiss: (ctx: unknown) => dismissWelcome(ctx),
+    dismiss: (ctx: PowerlineCtx) => dismissWelcome(ctx),
     getGeneration: () => sessionGeneration,
     isEnabled: () => enabled,
   });
@@ -1301,7 +1367,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     statusRenderScheduler.schedule(0);
   };
 
-  const refreshOpenAIUsage = async (ctx: any, modelId = ctx.model?.id) => {
+  const refreshOpenAIUsage = async (ctx: PowerlineCtx, modelId = ctx.model?.id) => {
     if (!isOpenAISubscriptionModel(ctx)) {
       openaiUsageSnapshot = undefined;
       requestImmediateStatusRender();
@@ -1326,7 +1392,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     }
   };
 
-  const startOpenAIUsageTimer = (ctx: any) => {
+  const startOpenAIUsageTimer = (ctx: PowerlineCtx) => {
     if (openaiUsageTimer) clearInterval(openaiUsageTimer);
     openaiUsageTimer = setInterval(
       () => void refreshOpenAIUsage(ctx),
@@ -1418,7 +1484,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     return bashSession;
   };
 
-  const runShellCommand = async (command: string, ctx: any): Promise<void> => {
+  const runShellCommand = async (command: string, ctx: PowerlineCtx): Promise<void> => {
     try {
       const session = await ensureBashSession();
       await session.runCommand(command);
@@ -1429,7 +1495,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     }
   };
 
-  const setBashModeActive = async (value: boolean, ctx: any): Promise<void> => {
+  const setBashModeActive = async (value: boolean, ctx: PowerlineCtx): Promise<void> => {
     if (value === bashModeActive) return;
     if (!value && bashSession?.state.running) {
       ctx.ui.notify(
@@ -1475,7 +1541,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   }
 
   async function showSelectOverlay(
-    ctx: any,
+    ctx: PowerlineCtx,
     title: string,
     hint: string,
     items: SelectItem[],
@@ -1483,9 +1549,9 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   ): Promise<SelectItem | null> {
     return ctx.ui.custom(
       (
-        tui: any,
+        tui: TUI,
         theme: Theme,
-        _keybindings: any,
+        _keybindings: KeybindingsManager,
         done: (result: SelectItem | null) => void,
       ) => {
         const selectList = new SelectList(
@@ -1531,10 +1597,8 @@ export default function powerlineFooter(pi: ExtensionAPI) {
       },
       {
         overlay: true,
-        overlayOptions: () => ({
-          verticalAlign: "center",
-          horizontalAlign: "center",
-        }),
+        // Default anchor is "center" — the old verticalAlign/horizontalAlign
+        // overlayOptions are no longer part of pi-tui's OverlayOptions.
       },
     ) as Promise<SelectItem | null>;
   }
@@ -1794,7 +1858,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   });
 
   // Helper to extract recent agent response text (skipping thinking blocks)
-  function getRecentAgentContext(ctx: any): string | undefined {
+  function getRecentAgentContext(ctx: PowerlineCtx): string | undefined {
     const sessionEvents = ctx.sessionManager?.getBranch?.() ?? [];
 
     // Find the most recent assistant message
@@ -1819,7 +1883,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     return undefined;
   }
 
-  function dismissWelcome(ctx: any) {
+  function dismissWelcome(ctx: PowerlineCtx) {
     welcomeDismissScheduler.cancel();
 
     if (dismissWelcomeOverlay) {
@@ -1835,7 +1899,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     }
   }
 
-  function scheduleDismissWelcome(ctx: any) {
+  function scheduleDismissWelcome(ctx: PowerlineCtx) {
     if (
       !dismissWelcomeOverlay &&
       welcomeOverlayShouldDismiss &&
@@ -1855,7 +1919,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   }
 
   function copyTextToClipboard(
-    ctx: any,
+    ctx: PowerlineCtx,
     text: string,
     successMessage?: string,
   ): void {
@@ -1865,7 +1929,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     }
   }
 
-  function getEditorTextForClipboard(ctx: any): string | null {
+  function getEditorTextForClipboard(ctx: PowerlineCtx): string | null {
     const text = getCurrentEditorText(ctx, currentEditor);
     if (hasNonWhitespaceText(text)) {
       return text;
@@ -1876,7 +1940,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   }
 
   async function selectStashedPromptFromHistory(
-    ctx: any,
+    ctx: PowerlineCtx,
   ): Promise<string | null> {
     const historyItems = [...stashedPromptHistory];
     const items: SelectItem[] = historyItems.map((entry, index) => ({
@@ -1898,7 +1962,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   }
 
   async function selectProjectPromptFromHistory(
-    ctx: any,
+    ctx: PowerlineCtx,
     prompts: string[],
   ): Promise<string | null> {
     const items: SelectItem[] = prompts.map((entry, index) => ({
@@ -1920,7 +1984,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   }
 
   async function selectPromptHistorySource(
-    ctx: any,
+    ctx: PowerlineCtx,
     stashCount: number,
     projectPromptCount: number,
   ): Promise<"stash" | "project" | null> {
@@ -1963,7 +2027,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   }
 
   async function insertSelectedPromptHistoryEntry(
-    ctx: any,
+    ctx: PowerlineCtx,
     selected: string,
   ): Promise<void> {
     const currentText = getCurrentEditorText(ctx, currentEditor);
@@ -2050,7 +2114,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   }
 
   function runPowerlineShortcut(
-    ctx: any,
+    ctx: PowerlineCtx,
     action: PowerlineShortcutAction,
   ): void {
     if (action.kind === "stashHistory") {
@@ -2087,7 +2151,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     jumpToChatMessage(ctx, action.action.role, action.action.direction);
   }
 
-  function stashOrRestoreEditorText(ctx: any): void {
+  function stashOrRestoreEditorText(ctx: PowerlineCtx): void {
     const rawText = getCurrentEditorText(ctx, currentEditor);
     const hasStash = stashedEditorText !== null;
 
@@ -2097,7 +2161,9 @@ export default function powerlineFooter(pi: ExtensionAPI) {
         return;
       }
 
-      ctx.ui.setEditorText(stashedEditorText);
+      // hasStash ⇒ stashedEditorText !== null (no async gap between the
+      // check above and this write).
+      ctx.ui.setEditorText(stashedEditorText!);
       stashedEditorText = null;
       ctx.ui.setStatus("stash", undefined);
       ctx.ui.notify("Stash restored", "info");
@@ -2111,7 +2177,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     ctx.ui.notify(hasStash ? "Stash updated" : "Text stashed", "info");
   }
 
-  async function openStashHistory(ctx: any): Promise<void> {
+  async function openStashHistory(ctx: PowerlineCtx): Promise<void> {
     let projectPrompts: string[] = [];
 
     try {
@@ -2239,7 +2305,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
         }
 
         if (
-          writePowerlineOptionSetting(
+          await writePowerlineOptionSetting(
             ctx.cwd,
             { mouseScroll: config.mouseScroll },
             config.preset,
@@ -2270,7 +2336,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
         }
 
         if (
-          writePowerlineOptionSetting(
+          await writePowerlineOptionSetting(
             ctx.cwd,
             { fixedEditor: config.fixedEditor },
             config.preset,
@@ -2297,7 +2363,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           setupCustomEditor(ctx);
         }
 
-        if (writePowerlinePresetSetting(preset, ctx.cwd)) {
+        if (await writePowerlinePresetSetting(preset, ctx.cwd)) {
           ctx.ui.notify(`Preset set to: ${preset}`, "info");
         } else {
           ctx.ui.notify(
@@ -2468,7 +2534,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           );
           return;
         }
-        const persisted = setVibeModel(modelSpec);
+        const persisted = await setVibeModel(modelSpec);
         if (persisted) {
           ctx.ui.notify(`Vibe model set to: ${modelSpec}`, "info");
         } else {
@@ -2500,7 +2566,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           );
           return;
         }
-        const persisted = setVibeMode(newMode);
+        const persisted = await setVibeMode(newMode);
         if (persisted) {
           ctx.ui.notify(`Vibe mode set to: ${newMode}`, "info");
         } else {
@@ -2542,7 +2608,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
       // /vibe off - disable
       if (subcommand === "off") {
-        const persisted = setVibeTheme(null);
+        const persisted = await setVibeTheme(null);
         if (persisted) {
           ctx.ui.notify("Vibe disabled", "info");
         } else {
@@ -2556,7 +2622,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
       // /vibe <theme> - set theme (preserve original casing)
       const theme = args.trim();
-      const persisted = setVibeTheme(theme);
+      const persisted = await setVibeTheme(theme);
       const mode = getVibeMode();
       if (mode === "file" && !hasVibeFile(theme)) {
         const suffix = persisted ? "" : " (not persisted; check settings.json)";
@@ -2575,50 +2641,35 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     },
   });
 
-  function buildSegmentContext(ctx: any, theme: Theme): SegmentContext {
+  function buildSegmentContext(ctx: PowerlineCtx, theme: Theme): SegmentContext {
     const presetDef = getPreset(config.preset);
     const colors: ColorScheme = presetDef.colors ?? getDefaultColors();
 
-    // Build usage stats and get thinking level from session
-    let input = 0,
-      output = 0,
-      cacheRead = 0,
-      cacheWrite = 0,
-      cost = 0;
-    let lastAssistant: AssistantMessage | undefined;
-    let thinkingLevelFromSession: string | null = null;
-
+    // Build usage stats and get thinking level from session — incrementally:
+    // walk only the branch tail appended since the last scan; full rescan
+    // when the branch shrinks or its boundary event was replaced.
     const sessionEvents = ctx.sessionManager?.getBranch?.() ?? [];
-    for (const e of sessionEvents) {
-      if (!isRecord(e)) {
-        continue;
-      }
-
-      // Check for thinking level change entries
-      if (
-        e.type === "thinking_level_change" &&
-        typeof e.thinkingLevel === "string"
-      ) {
-        thinkingLevelFromSession = e.thinkingLevel;
-      }
-
-      if (e.type !== "message" || !isSessionAssistantMessage(e.message)) {
-        continue;
-      }
-
-      const m = e.message;
-      if (m.stopReason === "error" || m.stopReason === "aborted") {
-        continue;
-      }
-      input += m.usage.input;
-      output += m.usage.output;
-      cacheRead += m.usage.cacheRead;
-      cacheWrite += m.usage.cacheWrite;
-      cost += m.usage.cost.total;
-      if (getUsageTokenTotal(m.usage) > 0) {
-        lastAssistant = m;
-      }
+    const eventCount = sessionEvents.length;
+    const needsFullRescan =
+      eventCount === 0 ||
+      eventCount < usageScan.count ||
+      (usageScan.count > 0 &&
+        sessionEvents[usageScan.count - 1] !== usageScan.lastEvent);
+    if (needsFullRescan) usageScan = createEmptyUsageScan();
+    for (let i = usageScan.count; i < eventCount; i++) {
+      const e = sessionEvents[i];
+      if (isRecord(e)) applyUsageScanEvent(usageScan, e);
     }
+    usageScan.count = eventCount;
+    usageScan.lastEvent = eventCount > 0 ? sessionEvents[eventCount - 1] : null;
+
+    let input = usageScan.input,
+      output = usageScan.output,
+      cacheRead = usageScan.cacheRead,
+      cacheWrite = usageScan.cacheWrite,
+      cost = usageScan.cost;
+    const lastAssistant = usageScan.lastAssistant;
+    const thinkingLevelFromSession = usageScan.thinkingLevel;
 
     // Add subagent usage (from child processes) to the totals
     if (subagentUsage) {
@@ -2705,6 +2756,10 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     width: number,
     theme: Theme,
   ): { topContent: string; secondaryContent: string } {
+    if (!currentCtx) {
+      return { topContent: "", secondaryContent: "" };
+    }
+
     const now = Date.now();
     const cacheTtl = isStreaming
       ? STREAMING_LAYOUT_CACHE_TTL_MS
@@ -2859,7 +2914,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   }
 
   function findContainerWithChild(
-    tui: any,
+    tui: TUI,
     child: any,
   ): { container: any; index: number } | null {
     const children = Array.isArray(tui?.children) ? tui.children : [];
@@ -2873,7 +2928,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     return { container: children[index], index };
   }
 
-  function installFixedEditorCompositor(ctx: any, tui: any) {
+  function installFixedEditorCompositor(ctx: PowerlineCtx, tui: TUI) {
     teardownFixedEditorCompositor();
 
     if (!ctx.hasUI || !config.fixedEditor) return;
@@ -3050,7 +3105,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   }
 
   function jumpToChatMessage(
-    ctx: any,
+    ctx: PowerlineCtx,
     role: ChatJumpRole,
     direction: ChatJumpDirection,
   ): void {
@@ -3078,7 +3133,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     }
   }
 
-  function jumpChatToBottom(ctx: any): void {
+  function jumpChatToBottom(ctx: PowerlineCtx): void {
     if (!fixedEditorCompositor) {
       ctx.ui.notify(
         "Chat bottom jump requires /powerline fixed-editor on",
@@ -3094,7 +3149,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     fixedEditorCompositor?.jumpToRootBottom();
   }
 
-  function installPowerlineWidgets(ctx: any) {
+  function installPowerlineWidgets(ctx: PowerlineCtx) {
     ctx.ui.setWidget(
       "powerline-status",
       () => ({
@@ -3111,7 +3166,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
     ctx.ui.setWidget(
       "powerline-top",
-      (_tui: any, theme: Theme) => ({
+      (_tui: TUI, theme: Theme) => ({
         dispose() {},
         invalidate() {
           resetLayoutCache();
@@ -3125,7 +3180,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
     ctx.ui.setWidget(
       "powerline-secondary",
-      (_tui: any, theme: Theme) => ({
+      (_tui: TUI, theme: Theme) => ({
         dispose() {},
         invalidate() {
           resetLayoutCache();
@@ -3139,7 +3194,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
     ctx.ui.setWidget(
       "powerline-bash-transcript",
-      (_tui: any, theme: Theme) => ({
+      (_tui: TUI, theme: Theme) => ({
         dispose() {},
         invalidate() {},
         render(width: number): string[] {
@@ -3162,7 +3217,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     );
   }
 
-  function setupCustomEditor(ctx: any) {
+  function setupCustomEditor(ctx: PowerlineCtx) {
     snapshotPromptHistory(currentEditor);
     if (!enabled) {
       return;
@@ -3203,7 +3258,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
     let autocompleteFixed = false;
 
-    const editorFactory = (tui: any, editorTheme: any, keybindings: any) => {
+    const editorFactory = (tui: TUI, editorTheme: any, keybindings: KeybindingsManager) => {
       const editor = new BashModeEditor(tui, editorTheme, keybindings, {
         keybindings,
         isBashModeActive: () => bashModeActive,
@@ -3393,7 +3448,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     ctx.ui.setEditorComponent(editorFactory);
 
     ctx.ui.setFooter(
-      (tui: any, _theme: Theme, footerData: ReadonlyFooterDataProvider) => {
+      (tui: TUI, _theme: Theme, footerData: ReadonlyFooterDataProvider) => {
         footerDataRef = footerData;
         tuiRef = tui;
         installFooterStatusRepaintHook(footerData);
@@ -3424,7 +3479,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     }
   }
 
-  function setupWelcomeHeader(ctx: any) {
+  function setupWelcomeHeader(ctx: PowerlineCtx) {
     const modelName = ctx.model?.name || ctx.model?.id || "No model";
     const providerName = ctx.model?.provider || "Unknown";
     const loadedCounts = discoverLoadedCounts();
@@ -3450,7 +3505,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     });
   }
 
-  function setupWelcomeOverlay(ctx: any) {
+  function setupWelcomeOverlay(ctx: PowerlineCtx) {
     const modelName = ctx.model?.name || ctx.model?.id || "No model";
     const providerName = ctx.model?.provider || "Unknown";
     const loadedCounts = discoverLoadedCounts();
@@ -3488,9 +3543,9 @@ export default function powerlineFooter(pi: ExtensionAPI) {
       ctx.ui
         .custom(
           (
-            tui: any,
+            tui: TUI,
             _theme: any,
-            _keybindings: any,
+            _keybindings: KeybindingsManager,
             done: (result: void) => void,
           ) => {
             const welcome = new WelcomeComponent(
@@ -3540,10 +3595,8 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           },
           {
             overlay: true,
-            overlayOptions: () => ({
-              verticalAlign: "center",
-              horizontalAlign: "center",
-            }),
+            // Default anchor is "center" — the old verticalAlign/horizontalAlign
+            // overlayOptions are no longer part of pi-tui's OverlayOptions.
           },
         )
         .catch((error: unknown) => {
