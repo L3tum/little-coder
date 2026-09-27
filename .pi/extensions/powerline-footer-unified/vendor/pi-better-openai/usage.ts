@@ -58,9 +58,15 @@ function getResetClockFormatters(now: Date, reset: Date): ResetClockFormatters {
   let formatters = resetClockFormatters.get(timeZoneKey);
   if (!formatters) {
     formatters = {
-      time: new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }),
+      time: new Intl.DateTimeFormat(undefined, {
+        hour: "numeric",
+        minute: "2-digit",
+      }),
       weekday: new Intl.DateTimeFormat(undefined, { weekday: "short" }),
-      date: new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric" }),
+      date: new Intl.DateTimeFormat(undefined, {
+        month: "numeric",
+        day: "numeric",
+      }),
     };
     resetClockFormatters.set(timeZoneKey, formatters);
     while (resetClockFormatters.size > RESET_CLOCK_FORMATTER_CACHE_LIMIT) {
@@ -109,7 +115,11 @@ function formatResetClock(
   const currentDate = new Date(now);
   const formatters = getResetClockFormatters(currentDate, resetDate);
   const time = formatters.time.format(resetDate);
-  if (!options?.includeDate && resetDate.toDateString() === currentDate.toDateString()) return time;
+  if (
+    !options?.includeDate &&
+    resetDate.toDateString() === currentDate.toDateString()
+  )
+    return time;
   const weekday = formatters.weekday.format(resetDate);
   if (!options?.includeDate) return `${weekday} ${time}`;
   const date = formatters.date.format(resetDate);
@@ -147,32 +157,35 @@ export async function requestCodexUsage(
     },
     signal: requestSignal,
   });
-  if (!response.ok) throw new Error(`Codex usage request failed (${response.status})`);
+  if (!response.ok)
+    throw new Error(`Codex usage request failed (${response.status})`);
   return (await response.json()) as CodexUsageResponse;
 }
 
 function normalizeRateLimitBucket(value: unknown): RateLimitBucket | null {
   const record = asObject(value);
   if (!record) return null;
-  if (
-    !(
-      "primary_window" in record ||
-      "secondary_window" in record ||
-      "limit_reached" in record ||
-      "allowed" in record
-    )
-  )
+  if (!(
+    "primary_window" in record ||
+    "secondary_window" in record ||
+    "limit_reached" in record ||
+    "allowed" in record
+  ))
     return null;
   return record as RateLimitBucket;
 }
 
-function extractSparkRateLimitFromEntry(value: unknown): RateLimitBucket | null {
+function extractSparkRateLimitFromEntry(
+  value: unknown,
+): RateLimitBucket | null {
   const record = asObject(value);
   if (!record || record.limit_name !== SPARK_LIMIT_NAME) return null;
   return normalizeRateLimitBucket(record.rate_limit);
 }
 
-function findSparkRateLimitBucket(data: CodexUsageResponse): RateLimitBucket | null {
+function findSparkRateLimitBucket(
+  data: CodexUsageResponse,
+): RateLimitBucket | null {
   const additional = data.additional_rate_limits;
   if (Array.isArray(additional)) {
     for (const entry of additional) {
@@ -191,15 +204,21 @@ function findSparkRateLimitBucket(data: CodexUsageResponse): RateLimitBucket | n
   return null;
 }
 
-function getResetSeconds(window: UsageWindow | null | undefined, now: number): number | null {
+function getResetSeconds(
+  window: UsageWindow | null | undefined,
+  now: number,
+): number | null {
   if (
     typeof window?.reset_after_seconds === "number" &&
     Number.isFinite(window.reset_after_seconds)
   )
     return window.reset_after_seconds;
-  if (typeof window?.reset_at !== "number" || !Number.isFinite(window.reset_at)) return null;
+  if (typeof window?.reset_at !== "number" || !Number.isFinite(window.reset_at))
+    return null;
   const resetAtSeconds =
-    window.reset_at > 100_000_000_000 ? window.reset_at / 1000 : window.reset_at;
+    window.reset_at > 100_000_000_000
+      ? window.reset_at / 1000
+      : window.reset_at;
   return Math.max(0, resetAtSeconds - now / 1000);
 }
 
@@ -215,13 +234,18 @@ export function parseUsageSnapshot(
   const scope = usageScopeForModel(modelId);
   const bucket =
     scope === "spark"
-      ? (findSparkRateLimitBucket(data) ?? normalizeRateLimitBucket(data.rate_limit))
+      ? (findSparkRateLimitBucket(data) ??
+        normalizeRateLimitBucket(data.rate_limit))
       : normalizeRateLimitBucket(data.rate_limit);
   return {
     capturedAt: now,
     scope,
-    fiveHourLeftPercent: usedToLeftPercent(bucket?.primary_window?.used_percent),
-    sevenDayLeftPercent: usedToLeftPercent(bucket?.secondary_window?.used_percent),
+    fiveHourLeftPercent: usedToLeftPercent(
+      bucket?.primary_window?.used_percent,
+    ),
+    sevenDayLeftPercent: usedToLeftPercent(
+      bucket?.secondary_window?.used_percent,
+    ),
     fiveHourResetInSeconds: getResetSeconds(bucket?.primary_window, now),
     sevenDayResetInSeconds: getResetSeconds(bucket?.secondary_window, now),
     isLimited: bucket?.limit_reached === true || bucket?.allowed === false,
@@ -245,13 +269,21 @@ export function formatUsageSnapshot(
     ? [
         formatCompactReset(
           "5h",
-          remainingResetSeconds(snapshot.fiveHourResetInSeconds, snapshot.capturedAt, now),
+          remainingResetSeconds(
+            snapshot.fiveHourResetInSeconds,
+            snapshot.capturedAt,
+            now,
+          ),
           undefined,
           now,
         ),
         formatCompactReset(
           "7d",
-          remainingResetSeconds(snapshot.sevenDayResetInSeconds, snapshot.capturedAt, now),
+          remainingResetSeconds(
+            snapshot.sevenDayResetInSeconds,
+            snapshot.capturedAt,
+            now,
+          ),
           { includeDate: true },
           now,
         ),

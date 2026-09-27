@@ -5,11 +5,11 @@ powerline footer stops importing `node_modules` source internals directly
 (review Arch #4 — a package update would silently shift these files under
 the extension's feet):
 
-| File | Upstream source |
-| --- | --- |
-| `paths.ts` | `src/paths.ts` |
+| File            | Upstream source     |
+| --------------- | ------------------- |
+| `paths.ts`      | `src/paths.ts`      |
 | `codex-auth.ts` | `src/codex-auth.ts` |
-| `usage.ts` | `src/usage.ts` |
+| `usage.ts`      | `src/usage.ts`      |
 
 Only `parseUsageSnapshot`, `requestCodexUsage`, and `UsageSnapshot` are
 consumed (by `index.ts`); the rest of the chain (`getCodexCredentials`,

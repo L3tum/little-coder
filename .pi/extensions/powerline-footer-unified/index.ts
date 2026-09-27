@@ -23,10 +23,15 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
+  statSync,
 } from "node:fs";
+import { tailWindowEntries } from "../_shared/entry-stream.mjs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
-import { atomicWriteJson, updateSettingsFile } from "../_shared/settings-write.mjs";
+import {
+  atomicWriteJson,
+  updateSettingsFile,
+} from "../_shared/settings-write.mjs";
 
 import type {
   ColorScheme,
@@ -176,6 +181,10 @@ type PowerlineShortcutAction =
 
 const STASH_HISTORY_LIMIT = 12;
 const PROJECT_PROMPT_HISTORY_LIMIT = 50;
+
+// Per-session-file tail window when collecting recent project prompts
+// (50 prompts x generous line size; bounds memory on multi-MB sessions).
+const PROMPT_TAIL_BYTES = 1024 * 1024; // 1 MiB
 const STASH_PREVIEW_WIDTH = 72;
 const DEFAULT_SHORTCUTS: PowerlineShortcuts = {
   stashHistory: "ctrl+alt+h",
@@ -636,29 +645,20 @@ function readRecentProjectPrompts(cwd: string, limit: number): string[] {
 
   for (const fileName of fileNames) {
     const filePath = join(sessionsPath, fileName);
-    const lines = readFileSync(filePath, "utf-8").split("\n");
+    let st;
+    try {
+      st = statSync(filePath);
+    } catch {
+      continue;
+    }
+    // Only the tail window of each session file is relevant to "recent
+    // prompts" — a multi-MB session file must not be loaded into memory
+    // just to list a handful of recent user messages.
+    const entries = tailWindowEntries(filePath, st.size, PROMPT_TAIL_BYTES);
+    if (!entries) continue;
 
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-      if (
-        !line ||
-        !line.includes('"type":"message"') ||
-        !line.includes('"role":"user"')
-      ) {
-        continue;
-      }
-
-      let entry: unknown;
-      try {
-        entry = JSON.parse(line);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        throw new Error(
-          `Failed to parse session file ${filePath}: ${message}`,
-          { cause: error },
-        );
-      }
-
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
       if (
         !isRecord(entry) ||
         entry.type !== "message" ||
@@ -1367,7 +1367,10 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     statusRenderScheduler.schedule(0);
   };
 
-  const refreshOpenAIUsage = async (ctx: PowerlineCtx, modelId = ctx.model?.id) => {
+  const refreshOpenAIUsage = async (
+    ctx: PowerlineCtx,
+    modelId = ctx.model?.id,
+  ) => {
     if (!isOpenAISubscriptionModel(ctx)) {
       openaiUsageSnapshot = undefined;
       requestImmediateStatusRender();
@@ -1484,7 +1487,10 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     return bashSession;
   };
 
-  const runShellCommand = async (command: string, ctx: PowerlineCtx): Promise<void> => {
+  const runShellCommand = async (
+    command: string,
+    ctx: PowerlineCtx,
+  ): Promise<void> => {
     try {
       const session = await ensureBashSession();
       await session.runCommand(command);
@@ -1495,7 +1501,10 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     }
   };
 
-  const setBashModeActive = async (value: boolean, ctx: PowerlineCtx): Promise<void> => {
+  const setBashModeActive = async (
+    value: boolean,
+    ctx: PowerlineCtx,
+  ): Promise<void> => {
     if (value === bashModeActive) return;
     if (!value && bashSession?.state.running) {
       ctx.ui.notify(
@@ -2641,7 +2650,10 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     },
   });
 
-  function buildSegmentContext(ctx: PowerlineCtx, theme: Theme): SegmentContext {
+  function buildSegmentContext(
+    ctx: PowerlineCtx,
+    theme: Theme,
+  ): SegmentContext {
     const presetDef = getPreset(config.preset);
     const colors: ColorScheme = presetDef.colors ?? getDefaultColors();
 
@@ -3258,7 +3270,11 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
     let autocompleteFixed = false;
 
-    const editorFactory = (tui: TUI, editorTheme: any, keybindings: KeybindingsManager) => {
+    const editorFactory = (
+      tui: TUI,
+      editorTheme: any,
+      keybindings: KeybindingsManager,
+    ) => {
       const editor = new BashModeEditor(tui, editorTheme, keybindings, {
         keybindings,
         isBashModeActive: () => bashModeActive,

@@ -19,9 +19,13 @@ export type CodexCredentialsWithSource = CodexCredentials & {
   source: "modelRegistry" | "authFile";
 };
 
-function waitForSignal<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+function waitForSignal<T>(
+  operation: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   if (!signal) return operation;
-  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Operation was aborted."));
+  if (signal.aborted)
+    return Promise.reject(signal.reason ?? new Error("Operation was aborted."));
 
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
@@ -62,7 +66,9 @@ export function extractAccountIdFromJwt(token: string): string | undefined {
     const auth = parsed["https://api.openai.com/auth"];
     if (!isRecord(auth)) return undefined;
     const accountId = auth.chatgpt_account_id;
-    return typeof accountId === "string" && accountId.trim() ? accountId.trim() : undefined;
+    return typeof accountId === "string" && accountId.trim()
+      ? accountId.trim()
+      : undefined;
   } catch {
     return undefined;
   }
@@ -113,7 +119,8 @@ export function readCodexAuth(): CodexCredentials | undefined {
     >;
     const entry = auth["openai-codex"];
     if (entry?.type !== "oauth") return undefined;
-    if (typeof entry.expires === "number" && Date.now() >= entry.expires) return undefined;
+    if (typeof entry.expires === "number" && Date.now() >= entry.expires)
+      return undefined;
     const accessToken = entry.access?.trim();
     const accountId = (entry.accountId ?? entry.account_id)?.trim();
     return accessToken && accountId ? { accessToken, accountId } : undefined;
@@ -126,8 +133,10 @@ export async function getCodexCredentials(
   ctx?: Pick<ExtensionContext, "modelRegistry">,
   signal?: AbortSignal,
 ): Promise<CodexCredentialsWithSource | undefined> {
-  if (signal?.aborted) throw signal.reason ?? new Error("Operation was aborted.");
-  const registryRequest = ctx?.modelRegistry?.getApiKeyForProvider("openai-codex");
+  if (signal?.aborted)
+    throw signal.reason ?? new Error("Operation was aborted.");
+  const registryRequest =
+    ctx?.modelRegistry?.getApiKeyForProvider("openai-codex");
   const registryToken = registryRequest
     ? await waitForSignal(
         registryRequest.catch(() => undefined),
@@ -135,7 +144,8 @@ export async function getCodexCredentials(
       )
     : undefined;
   const registryCredentials = parseCodexRegistryCredentials(registryToken);
-  if (registryCredentials) return { ...registryCredentials, source: "modelRegistry" };
+  if (registryCredentials)
+    return { ...registryCredentials, source: "modelRegistry" };
   const auth = readCodexAuth();
   return auth ? { ...auth, source: "authFile" } : undefined;
 }

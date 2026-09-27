@@ -72,11 +72,12 @@ function runGit(args: string[], timeoutMs = 200): Promise<string | null> {
 
     let stdout = "";
     let resolved = false;
+    let timeoutId: NodeJS.Timeout | null = null;
 
     const finish = (result: string | null) => {
       if (resolved) return;
       resolved = true;
-      clearTimeout(timeoutId);
+      if (timeoutId) clearTimeout(timeoutId);
       resolve(result);
     };
 
@@ -92,7 +93,7 @@ function runGit(args: string[], timeoutMs = 200): Promise<string | null> {
       finish(null);
     });
 
-    const timeoutId = setTimeout(() => {
+    timeoutId = setTimeout(() => {
       proc.kill();
       finish(null);
     }, timeoutMs);

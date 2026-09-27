@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createRenderScheduler, type RenderScheduler } from "./render-scheduler.ts";
+import {
+  createRenderScheduler,
+  type RenderScheduler,
+} from "./render-scheduler.ts";
 
 // The footer re-render path (index.ts) funnels every status invalidation
 // through this scheduler, so its coalescing/cancel semantics gate how often

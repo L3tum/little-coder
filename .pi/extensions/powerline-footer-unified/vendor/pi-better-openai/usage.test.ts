@@ -63,18 +63,12 @@ describe("parseUsageSnapshot (default scope)", () => {
 
   it("flags isLimited on limit_reached or allowed=false", () => {
     expect(
-      parseUsageSnapshot(
-        { rate_limit: { limit_reached: true } },
-        "m",
-        NOW,
-      ).isLimited,
+      parseUsageSnapshot({ rate_limit: { limit_reached: true } }, "m", NOW)
+        .isLimited,
     ).toBe(true);
     expect(
-      parseUsageSnapshot(
-        { rate_limit: { allowed: false } },
-        "m",
-        NOW,
-      ).isLimited,
+      parseUsageSnapshot({ rate_limit: { allowed: false } }, "m", NOW)
+        .isLimited,
     ).toBe(true);
     expect(
       parseUsageSnapshot(
@@ -116,7 +110,10 @@ describe("parseUsageSnapshot (spark scope)", () => {
             secondary_window: { used_percent: 50 },
           },
         },
-        { limit_name: "other", rate_limit: { primary_window: { used_percent: 99 } } },
+        {
+          limit_name: "other",
+          rate_limit: { primary_window: { used_percent: 99 } },
+        },
       ],
     };
     const s = parseUsageSnapshot(data, "gpt-5.3-codex-spark", NOW);

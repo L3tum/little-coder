@@ -8,7 +8,10 @@ import type { Context as AiContext } from "@earendil-works/pi-ai";
 import { existsSync, readFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { atomicWriteText, updateSettingsFile } from "../_shared/settings-write.mjs";
+import {
+  atomicWriteText,
+  updateSettingsFile,
+} from "../_shared/settings-write.mjs";
 
 type VibeMode = "generate" | "file";
 
@@ -179,29 +182,23 @@ function loadConfig(): VibeConfig {
 }
 
 async function saveConfig(): Promise<boolean> {
-  return persistSettings(
-    (settings) => {
-      if (config.theme === null) {
-        delete settings.workingVibe;
-      } else {
-        settings.workingVibe = config.theme;
-      }
-    },
-    "workingVibe",
-  );
+  return persistSettings((settings) => {
+    if (config.theme === null) {
+      delete settings.workingVibe;
+    } else {
+      settings.workingVibe = config.theme;
+    }
+  }, "workingVibe");
 }
 
 async function saveModelConfig(): Promise<boolean> {
-  return persistSettings(
-    (settings) => {
-      if (config.modelSpec === DEFAULT_MODEL) {
-        delete settings.workingVibeModel;
-      } else {
-        settings.workingVibeModel = config.modelSpec;
-      }
-    },
-    "workingVibeModel",
-  );
+  return persistSettings((settings) => {
+    if (config.modelSpec === DEFAULT_MODEL) {
+      delete settings.workingVibeModel;
+    } else {
+      settings.workingVibeModel = config.modelSpec;
+    }
+  }, "workingVibeModel");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -594,16 +591,13 @@ export function setVibeMode(mode: VibeMode): Promise<boolean> {
 }
 
 async function saveModeConfig(): Promise<boolean> {
-  return persistSettings(
-    (settings) => {
-      if (config.mode === "generate") {
-        delete settings.workingVibeMode;
-      } else {
-        settings.workingVibeMode = config.mode;
-      }
-    },
-    "workingVibeMode",
-  );
+  return persistSettings((settings) => {
+    if (config.mode === "generate") {
+      delete settings.workingVibeMode;
+    } else {
+      settings.workingVibeMode = config.mode;
+    }
+  }, "workingVibeMode");
 }
 
 export function hasVibeFile(theme: string): boolean {
