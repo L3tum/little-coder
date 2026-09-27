@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { existsSync, readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { globFiles, renderGlobOutcome } from "./glob.ts";
@@ -47,6 +47,37 @@ function browserToolDescriptions(): string[] {
     }
   }
   return out;
+}
+
+// Read at most ~charLimit characters from a file WITHOUT loading the whole
+// file into memory (findRead used to readFileSync the entire file and only
+// then slice — a 500 MB log meant a 500 MB allocation for a 4 KB answer).
+// charLimit is in UTF-16 code units; 4 bytes is the UTF-8 worst case per
+// unit, so byteCap always covers the requested window.
+async function readBounded(
+  abs: string,
+  charLimit: number,
+): Promise<{ text: string; truncated: boolean }> {
+  if (charLimit <= 0) {
+    return { text: (await readFile(abs)).toString("utf-8"), truncated: false };
+  }
+  const byteCap = charLimit * 4;
+  const fh = await open(abs, "r");
+  try {
+    const buf = Buffer.alloc(byteCap);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    let text = buf.subarray(0, bytesRead).toString("utf-8");
+    const truncated = bytesRead >= byteCap;
+    if (truncated) {
+      // A byte boundary can split a multi-byte char, leaving a trailing
+      // U+FFFD — drop it so the window ends on clean text.
+      if (text.endsWith("\uFFFD")) text = text.slice(0, -1);
+      text = text.slice(0, charLimit);
+    }
+    return { text, truncated };
+  } finally {
+    await fh.close();
+  }
 }
 
 function renderToolsListing(pi: ExtensionAPI): string {
@@ -345,12 +376,11 @@ export default function (pi: ExtensionAPI) {
                 return `--- ${abs} ---\n[File not found]`;
               }
               try {
-                const buf = await readFile(abs);
-                let text = buf.toString("utf-8");
-                if (charLimit > 0 && text.length > charLimit) {
-                  text = text.slice(0, charLimit);
-                  truncated.push(rel);
-                }
+                const { text, truncated: wasTruncated } = await readBounded(
+                  abs,
+                  charLimit,
+                );
+                if (wasTruncated) truncated.push(rel);
                 return `--- ${abs} ---\n${text}`;
               } catch (e) {
                 return `--- ${abs} ---\n[Error reading: ${(e as Error).message}]`;

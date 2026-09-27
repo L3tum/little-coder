@@ -53,4 +53,37 @@ describe("findRead tool", () => {
     expect(text).toContain("findRead invocation:");
     expect(text).toContain("No files matched");
   });
+
+  it("truncates a large file to maxCharacters (bounded read)", async () => {
+    // A file far larger than the char limit: findRead must return only the
+    // first `maxCharacters` chars (and flag truncation) — the bounded read
+    // means we never allocate the whole file.
+    const bigPath = join(dir, "big.txt");
+    writeFileSync(bigPath, "A".repeat(1_000_000));
+    const tool = registeredTool("findRead");
+    const result = await tool.execute("id", {
+      pattern: "big.txt",
+      path: dir,
+      maxFiles: 1,
+      maxCharacters: 1000,
+    });
+    const text = result.content[0].text;
+    expect(text).toContain("[Truncated to 1000 characters: big.txt]");
+    // Exactly the requested window of A's, no more.
+    const window = text.split("---")[2] ?? "";
+    expect((window.match(/A/g) || []).length).toBe(1000);
+  });
+
+  it("returns the whole file when it fits under maxCharacters", async () => {
+    const tool = registeredTool("findRead");
+    const result = await tool.execute("id", {
+      pattern: "a.txt",
+      path: join(dir, "src"),
+      maxFiles: 1,
+      maxCharacters: 10_000,
+    });
+    const text = result.content[0].text;
+    expect(text).toContain("hello world");
+    expect(text).not.toContain("[Truncated");
+  });
 });
