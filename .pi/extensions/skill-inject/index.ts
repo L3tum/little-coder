@@ -255,7 +255,7 @@ export function predictTools(
   return predicted;
 }
 
-function scoreEntry(userText: string, e: SkillEntry): number {
+export function scoreEntry(userText: string, e: SkillEntry): number {
   if (e.keywords.length === 0) return 0;
   const textLower = userText.toLowerCase();
   const words = new Set(textLower.split(/\s+/).filter(Boolean));
