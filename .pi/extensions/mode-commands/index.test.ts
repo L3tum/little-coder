@@ -5,7 +5,10 @@ import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetSettingsCache } from "../subagent/settings.js";
 import { createRunLedger, parseDeslopFindingsCount } from "./pipeline.js";
-import { modeUserMessage, STATIC_QUICK_REVIEW_PROMPT } from "./mode-prompts.js";
+import {
+  modeUserMessage,
+  STATIC_QUICK_REVIEW_PROMPT,
+} from "../_shared/mode-prompts.js";
 import {
   readRunState,
   writeRunState,

@@ -9,6 +9,10 @@ export default tseslint.config(
   {
     ignores: [
       "node_modules/**",
+      // Archived code (see archive/README.md) — inactive, not linted,
+      // not typechecked, not tested. Remove the ignore when restoring a
+      // package from the archive.
+      "archive/**",
       ".pi/extensions/powerline-footer-unified/package.json",
       "site/**",
       "vendor/**",

@@ -5,10 +5,10 @@
  *
  * The two extensions are otherwise kept independent; the mode-commands side
  * imports subagent logic ONLY through this barrel, so the boundary is one
- * reviewable list instead of scattered deep imports. The reverse edge
- * (agents.ts → mode-commands/mode-prompts.ts for prompt text) is deliberate
- * too: prompts are data, and agents.ts is the single source of truth for
- * them.
+ * reviewable list instead of scattered deep imports. The subagent side has
+ * NO import edge into mode-commands: the shared prompt text lives in the
+ * _shared leaf (../_shared/mode-prompts.js, imported by BOTH extensions),
+ * which is what keeps the dependency graph acyclic at package level.
  *
  * Adding a name here is a deliberate API decision — it means the subagent
  * extension's internal surface now has to stay stable for a second consumer.

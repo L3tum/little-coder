@@ -101,6 +101,66 @@ describe("security extension", () => {
         expect(result, command).toBeUndefined();
       }
     });
+
+    it("blocks sed substitution with the 'e' flag and prompts when UI is available", async () => {
+      confirmMock.mockResolvedValue(false);
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "bash", input: { command: "sed 's/foo/bar/e' file.txt" } },
+        ctx,
+      );
+      expect(result.block).toBe(true);
+      expect(ctx.ui.confirm).toHaveBeenCalled();
+    });
+
+    it("blocks sed -i with the 'e' flag without prompt when no UI", async () => {
+      const noUiCtx = { hasUI: false };
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        {
+          toolName: "bash",
+          input: { command: "sed -i 's/old/new/e' config.ini" },
+        },
+        noUiCtx,
+      );
+      expect(result.block).toBe(true);
+      expect(result.reason).toContain("no UI");
+    });
+
+    it("blocks the 'e' flag in combined flag lists (ec) and alternate delimiters", async () => {
+      confirmMock.mockResolvedValue(false);
+      const handler = handlers.get("tool_call")[0];
+      for (const command of [
+        "sed 's/a/b/ec' file.txt",
+        "sed 's|a|b|e' file.txt",
+      ]) {
+        confirmMock.mockClear();
+        const result = await handler(
+          { toolName: "bash", input: { command } },
+          ctx,
+        );
+        expect(result.block, command).toBe(true);
+        expect(ctx.ui.confirm, command).toHaveBeenCalled();
+      }
+    });
+
+    it("does not block plain sed substitutions without the 'e' flag", async () => {
+      const handler = handlers.get("tool_call")[0];
+      const benign = [
+        "sed 's/foo/bar/g' file.txt",
+        "sed 's/foo/bar/' file.txt",
+        "sed 's/foo/bee/' file.txt",
+        "sed -n '10p' file.txt",
+        "sed 's/a/b/2' file.txt",
+      ];
+      for (const command of benign) {
+        const result = await handler(
+          { toolName: "bash", input: { command } },
+          ctx,
+        );
+        expect(result, command).toBeUndefined();
+      }
+    });
   });
 
   describe("bash redirect to protected paths", () => {

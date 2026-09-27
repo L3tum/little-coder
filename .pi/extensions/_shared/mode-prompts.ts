@@ -1,3 +1,10 @@
+/**
+ * Mode prompts — shared prompt TEXT for the /mode commands (mode-commands)
+ * and the built-in agent catalog (subagent/agents.ts). Lives in the _shared
+ * leaf so BOTH extensions import it without a package-level import cycle
+ * (mode-commands already imports the subagent barrel; a subagent →
+ * mode-commands edge would close the loop).
+ */
 import { planningModePrompt } from "../plan-mode/planning-prompt.js";
 
 export type ModeName =

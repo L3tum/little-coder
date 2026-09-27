@@ -17,7 +17,7 @@ import {
   STATIC_REVIEW_PROJECT_PROMPT,
   STATIC_REVIEW_PROMPT,
   modeUserMessage,
-} from "./mode-prompts.js";
+} from "../_shared/mode-prompts.js";
 import {
   ensureDelivered,
   runDeepPlanPipeline,

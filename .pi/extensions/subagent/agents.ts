@@ -19,7 +19,7 @@ import {
   modePrompt,
   themedReviewPrompts,
   themedProjectReviewPrompts,
-} from "../mode-commands/mode-prompts.js";
+} from "../_shared/mode-prompts.js";
 
 export type AgentScope = "user" | "project" | "both";
 

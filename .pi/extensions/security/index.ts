@@ -21,6 +21,17 @@ export default function (pi: ExtensionAPI) {
     { pattern: /\bdd\b.*\bof=\/dev\//, desc: "raw device write" },
     { pattern: />\s*\/dev\/sd[a-z]/, desc: "raw device overwrite" },
     { pattern: /\bkill\s+-9\s+-1\b/, desc: "kill all processes" },
+    {
+      // GNU sed's `e` flag on a substitution executes the replacement text as
+      // a shell command (sed 's/pat/repl/e' file) — a command-execution
+      // vector that the permission-gate's `sed ` safe prefix would otherwise
+      // auto-approve. The s command is s<delim>pat<delim>repl<delim>flags; the
+      // backreference keeps the delimiter consistent (/, |, #, …). BSD sed
+      // (macOS default) has no `e` flag, so there this is a conservative
+      // prompt for a harmless command.
+      pattern: /\bsed\b[^;&|`$<>]*\bs(.)[^\s;|]*\1[^\s;|]*\1[^\s;&|]*e[^\s;|]*/,
+      desc: "sed substitution with the 'e' flag (executes replacement as shell command)",
+    },
     { pattern: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;/, desc: "fork bomb" },
     {
       pattern: /\bgit\s+clean\s+[^;&|]*-[^;&|]*[df]/,

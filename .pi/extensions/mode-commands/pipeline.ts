@@ -56,7 +56,7 @@ import {
   STATIC_QUICK_REVIEW_PROMPT,
   STATIC_REVIEW_PROJECT_PROMPT,
   STATIC_REVIEW_PROMPT,
-} from "./mode-prompts.js";
+} from "../_shared/mode-prompts.js";
 import {
   activityLine,
   createPipelineProgress,

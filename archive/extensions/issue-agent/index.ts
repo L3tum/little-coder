@@ -13,7 +13,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { modePrompt } from "../mode-commands/mode-prompts.js";
+import { modePrompt } from "../_shared/mode-prompts.js";
 import type { AgentConfig } from "../subagent/agents.js";
 import { runAgent as runSubagentProcess } from "../subagent/runner.js";
 import { getFinalOutput } from "../subagent/types.js";
