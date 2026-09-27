@@ -27,7 +27,7 @@ Extensions live under `.pi/extensions/<name>/index.ts` and export a pi setup fun
 
 Important extension groups:
 
-- **Prompt/context shaping**: `skill-inject`, `knowledge-inject`, `tool-gating`.
+- **Prompt/context shaping**: `skill-inject` (includes knowledge injection), `tool-gating`.
 - **Safety and permissions**: `write-guard`, `read-guard`, `permission-gate`, `security`, `filter-read`.
 - **Developer tools**: `extra-tools`, `lsp`, `codebase-memory-direct`, `evidence`, `evidence-compact`, `browser`, `browser-extract-retention`, `edit-custom`, `bash-cwd`.
 - **Agent workflows**: `issue-agent`, `subagent`, `plan-mode`, `mode-commands`, `reflect-skills`, `breadcrumbs`, `clear-command`.

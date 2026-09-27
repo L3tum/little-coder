@@ -17,7 +17,7 @@ import { fileFreshnessKey } from "../_shared/freshness.mjs";
 // .pi/settings.json), applies the matching per-model profile (plus
 // benchmark_overrides when LITTLE_CODER_BENCHMARK=terminal_bench|gaia is set),
 // and publishes the resolved values on event.systemPromptOptions.littleCoder
-// so the other extensions (skill-inject, knowledge-inject, turn-cap) read
+// so the other extensions (skill-inject, turn-cap) read
 // them from a single source of truth.
 //
 // Context budget: `contextLimit` is NOT a hardcoded settings value — it

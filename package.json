@@ -72,7 +72,8 @@
     "pi-powerline-footer": "^0.17.1",
     "playwright": "^1.59.1",
     "proper-lockfile": "^4.1.2",
-    "vscode-languageserver-protocol": "^3.17.5"
+    "vscode-languageserver-protocol": "^3.17.5",
+    "wsl-utils": "^0.3.1"
   },
   "devDependencies": {
     "@vitest/coverage-v8": "^2.1.9",
