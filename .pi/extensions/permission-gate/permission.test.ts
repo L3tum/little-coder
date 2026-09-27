@@ -195,11 +195,15 @@ describe("isSafeBash", () => {
     expect(isSafeBash("ls && rm -rf .")).toBe(false);
     expect(isSafeBash("ls || rm -rf /")).toBe(false);
     expect(isSafeBash("rm -rf / || ls")).toBe(false);
-    expect(isSafeBash("grep foo ; ls")).toBe(false);
+    expect(isSafeBash("git status; rm -rf /")).toBe(false);
+    expect(isSafeBash("ls ;")).toBe(false);
+    expect(isSafeBash("ls;;")).toBe(false);
+    expect(isSafeBash("git status; $(rm x)")).toBe(false);
     expect(isSafeBash("ls |")).toBe(false);
     expect(isSafeBash('grep "$(ls)" file.txt')).toBe(false);
     // escaped metacharacters do not smuggle operators through
     expect(isSafeBash("find . -exec rm {} \\;")).toBe(false);
+    expect(isSafeBash("echo a\\;b")).toBe(false);
   });
   it("allows cd chains only when the remainder is safe (with cwd)", () => {
     const cwd = "/home/me/proj";
@@ -248,8 +252,18 @@ describe("scanBashSegments", () => {
       "head -5",
     ]);
   });
+  it("splits on top-level ; outside quotes", () => {
+    expect(scanBashSegments("ls ; rm -rf /")).toEqual(["ls", "rm -rf /"]);
+    expect(scanBashSegments("git status; git diff")).toEqual([
+      "git status",
+      "git diff",
+    ]);
+    // `;` inside quotes is literal, not a separator
+    expect(scanBashSegments("grep -n 'a;b' file.txt")).toEqual([
+      "grep -n a;b file.txt",
+    ]);
+  });
   it("rejects control operators outside quotes", () => {
-    expect(scanBashSegments("ls ; rm -rf /")).toBeNull();
     expect(scanBashSegments("ls |")).toBeNull();
     expect(scanBashSegments("grep foo & echo hi")).toBeNull();
     expect(scanBashSegments('echo "$(ls)"')).toBeNull();
@@ -278,7 +292,8 @@ describe("bashBlockReason", () => {
     );
   });
   it("names the forbidden shell operator instead of the first token", () => {
-    expect(bashBlockReason("ls ; rm -rf /")).toContain('";"');
+    // `;` chains now name the unsafe segment, not the operator
+    expect(bashBlockReason("ls ; rm -rf /")).toContain("rm -rf /");
     expect(bashBlockReason("grep $(ls) x")).toContain('"$"');
     expect(bashBlockReason("ls > out.txt")).toContain('">"');
     expect(bashBlockReason("ls & echo hi")).toContain('"&"');

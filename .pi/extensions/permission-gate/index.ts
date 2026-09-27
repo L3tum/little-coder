@@ -859,7 +859,7 @@ function isSafePrefixCommand(
 
 /**
  * Detailed result of scanning a bash command for shell control operators.
- * - `segments`: the command split on top-level `&&`, `||`, and `|`
+ * - `segments`: the command split on top-level `;`, `&&`, `||`, and `|`
  * - `forbidden`: a disallowed shell operator appeared outside quotes
  * - `malformed`: a segment would be empty (e.g. `ls |`)
  */
@@ -869,17 +869,19 @@ export type BashSegmentScan =
   | { kind: "malformed" };
 
 /**
- * Scan a command for top-level `&&`, `||`, and `|` separators that appear
- * OUTSIDE quoted strings, so `grep -E "a|b" file`, `grep 'a&&b' file`, and
- * `grep foo | head -20` are all understood correctly.
+ * Scan a command for top-level `;`, `&&`, `||`, and `|` separators that
+ * appear OUTSIDE quoted strings, so `grep -E "a|b" file`, `grep 'a&&b' file`,
+ * `grep foo | head -20`, and `git status; git diff` are all understood
+ * correctly.
  *
- * `||` is treated like `&&`: it only runs the segments that are listed, and
- * each segment is still checked against the safe prefix list, so
- * `cargo clippy 2>&1 | grep -i supply || echo none` is as safe as the
- * equivalent `&&`/`|` chain.
+ * `;` and `||` are treated like `&&`: `;` runs each listed segment in order,
+ * `||` only runs the segments that are listed, and every segment is still
+ * checked against the safe prefix list, so `git status; git diff` and
+ * `cargo clippy 2>&1 | grep -i supply || echo none` are as safe as the
+ * equivalent `&&`/`|` chains.
  *
- * Forbidden outside quotes: `;`, bare `&` (backgrounding), backtick, `$`,
- * `<`, `>`, newline — and `$`/backtick inside double quotes (command
+ * Forbidden outside quotes: bare `&` (backgrounding), backtick, `$`, `<`,
+ * `>`, newline — and `$`/backtick inside double quotes (command
  * substitution). Characters inside single quotes are always literal.
  */
 function scanBashSegmentsDetailed(command: string): BashSegmentScan {
@@ -951,6 +953,14 @@ function scanBashSegmentsDetailed(command: string): BashSegmentScan {
       i += 1;
       continue;
     }
+    if (ch === ";") {
+      // `;` is a sequential separator, exactly like `&&`: every resulting
+      // segment is still checked against the safe prefix list, so
+      // `git status; git diff` is as safe as `git status && git diff`.
+      // Trailing/doubled `;` yields an empty segment → "malformed".
+      flush();
+      continue;
+    }
     if (ch === "|") {
       // Both `|` (pipeline) and `||` (short-circuit) split segments; every
       // resulting segment is still checked against the safe prefix list.
@@ -970,9 +980,9 @@ function scanBashSegmentsDetailed(command: string): BashSegmentScan {
 }
 
 /**
- * Split a command into top-level `&&`/`||`/`|` segments, or return null when
- * a forbidden shell control operator appears outside quotes or a segment
- * would be empty (e.g. `ls |`).
+ * Split a command into top-level `;`/`&&`/`||`/`|` segments, or return null
+ * when a forbidden shell control operator appears outside quotes or a
+ * segment would be empty (e.g. `ls |`).
  */
 export function scanBashSegments(command: string): string[] | null {
   const result = scanBashSegmentsDetailed(command);

@@ -12,13 +12,15 @@ describe("cd-chain + || regression (war-of-dots)", () => {
     expect(isSafeBash(cmd, undefined, cwd)).toBe(true);
     expect(bashBlockReason(cmd, undefined, cwd)).toBeNull();
   });
-  it("names the forbidden operator instead of the first token", () => {
+  it("names the unsafe segment when a ; chain contains a destructive command", () => {
+    // `;` is a segment separator now, so the block reason names the unsafe
+    // segment ("rm -rf /") rather than blaming the first token ("cd").
     const r = bashBlockReason(
       "cd /home/tom/workspace/war-of-dots && cargo clippy 2>&1 | grep -i supply ; rm -rf /",
       undefined,
       cwd,
     );
-    expect(r).toContain('";"');
-    expect(r).not.toContain('"cargo"');
+    expect(r).toContain("rm -rf /");
+    expect(r).not.toContain('"cd"');
   });
 });
