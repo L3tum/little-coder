@@ -228,8 +228,46 @@ describe("concurrency extension: session slot gate", () => {
     const ctx = makeCtx();
     await before({}, ctx);
     const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running)…`;
-    expect(ctx.ui.notify).toHaveBeenCalledWith(line, "info");
+    // the first notice is prominent (a dim info line is easy to miss)
+    expect(ctx.ui.notify).toHaveBeenCalledWith(line, "warning");
     expect(ctx.ui.setWorkingMessage).toHaveBeenCalledWith(line);
+    // the "queued" working message is cleared once the slot is acquired —
+    // no stale "queued" line for the rest of the run
+    expect(ctx.ui.setWorkingMessage).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it("re-notices while the pool stays full stay dim (no warning spam)", async () => {
+    acquireMock.mockImplementation(async (opts) => {
+      opts?.onWait?.(8, 8);
+      opts?.onWait?.(8, 8);
+      return { ok: true, slotId: "session-slot" };
+    });
+    const { before } = setup();
+    const ctx = makeCtx();
+    await before({}, ctx);
+    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running)…`;
+    // warning lines pile up in the TUI (no in-place merge), so only the
+    // FIRST notice of a wait is a Warning line; re-notices are dim status
+    // lines that the TUI merges in place
+    expect(ctx.ui.notify).toHaveBeenCalledTimes(2);
+    expect(ctx.ui.notify).toHaveBeenNthCalledWith(1, line, "warning");
+    expect(ctx.ui.notify).toHaveBeenNthCalledWith(2, line, "info");
+  });
+
+  it("clears the queued working message when the acquire degrades too", async () => {
+    acquireMock.mockImplementation(async (opts) => {
+      opts?.onWait?.(8, 8);
+      return {
+        ok: true,
+        slotId: null,
+        degraded: true,
+        reason: "queue-timeout",
+      };
+    });
+    const { before } = setup();
+    const ctx = makeCtx();
+    await before({}, ctx);
+    expect(ctx.ui.setWorkingMessage).toHaveBeenLastCalledWith(undefined);
   });
 
   it("a no-UI context does not crash while waiting", async () => {
@@ -572,8 +610,11 @@ describe("concurrency extension: user-wait slot release / re-acquire", () => {
     const ctx = makeCtx();
     await toolEnd({ toolCallId: "call-1", toolName: "ask_user" }, ctx);
     const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running)…`;
-    expect(ctx.ui.notify).toHaveBeenCalledWith(line, "info");
+    // a fresh wait is a fresh prominent notice (the warned flag is per-wait)
+    expect(ctx.ui.notify).toHaveBeenCalledWith(line, "warning");
     expect(ctx.ui.setWorkingMessage).toHaveBeenCalledWith(line);
+    // …and cleared again once the re-acquire wins the slot (mid-stream)
+    expect(ctx.ui.setWorkingMessage).toHaveBeenLastCalledWith(undefined);
   });
 
   it("a no-UI context survives the release and the re-acquire", async () => {

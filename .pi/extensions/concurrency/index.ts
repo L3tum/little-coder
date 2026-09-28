@@ -146,15 +146,33 @@ export default function (pi: ExtensionAPI) {
    * The shared "queued, waiting for a free slot" notice (throttled by
    * acquireSlot itself): identical wording for the initial acquire and the
    * user-wait re-acquire, so a user cannot tell them apart — both mean
-   * "this session is held back by the cap".
+   * "this session is held back by the cap". The FIRST notice of a wait is a
+   * prominent `Warning:` line — a dim info line is easy to miss (it scrolls
+   * past unnoticed); re-notices while the pool stays full stay dim, because
+   * the TUI merges consecutive dim status lines in place, whereas warning
+   * lines would pile up a new colored line on every 5 s re-notify.
    */
   function queueWaitNotice(ctx: ExtensionContext) {
+    let warned = false;
     return (count: number, max: number): void => {
       if (!ctx.hasUI) return;
       const line = `Max concurrency (${max}) reached — queued, waiting for a free slot (${count}/${max} running)…`;
-      ctx.ui.notify(line, "info");
+      ctx.ui.notify(line, warned ? "info" : "warning");
+      warned = true;
       ctx.ui.setWorkingMessage(line);
     };
+  }
+
+  /**
+   * Clear the "queued" working message once the slot wait ends (slot
+   * acquired, degraded to run-anyway, or aborted). The working indicator
+   * only renders while the run is streaming: a message set during the
+   * pre-stream queue wait would otherwise keep showing the stale "queued"
+   * line for the whole run, and after a user-wait re-acquire it would stay
+   * visible mid-stream — so every acquire resolution clears it.
+   */
+  function clearQueueWorkingMessage(ctx: ExtensionContext): void {
+    if (ctx.hasUI) ctx.ui.setWorkingMessage(undefined);
   }
 
   pi.on("before_agent_start", async (_event, ctx) => {
@@ -183,6 +201,9 @@ export default function (pi: ExtensionAPI) {
       signal: ctx.signal,
       onWait: queueWaitNotice(ctx),
     });
+    // The queue wait is over (slot, degraded, or aborted): drop the
+    // "queued" working message so the run never shows it once started.
+    clearQueueWorkingMessage(ctx);
     if (result.slotId === null) {
       // aborted or degraded — nothing held, but the marker still goes on
       // the stack so THIS run's agent_settled pops a no-op instead of a
@@ -285,6 +306,9 @@ export default function (pi: ExtensionAPI) {
       signal: ctx.signal,
       onWait: queueWaitNotice(ctx),
     });
+    // The re-acquire wait is over (slot, degraded, or aborted): drop the
+    // "queued" working message so the run never keeps showing it.
+    clearQueueWorkingMessage(ctx);
     // The run may have settled WHILE we queued (an abort landed mid-wait):
     // the marker is popped — drop what we just took (nobody would release it).
     if (!heldSlots.includes(marker)) {

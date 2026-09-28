@@ -35,7 +35,8 @@ export default function (pi: ExtensionAPI) {
       // a filename glued to the closing quote). BSD sed (macOS default) has
       // no `e` flag, so there this is a conservative prompt for a harmless
       // command.
-      pattern: /\bsed\b[^;&|`$<>]*\bs([^\w\s;&])[^\s;|]*\1[^\s;|]*\1[a-z]*e[a-z]*/,
+      pattern:
+        /\bsed\b[^;&|`$<>]*\bs([^\w\s;&])[^\s;|]*\1[^\s;|]*\1[a-z]*e[a-z]*/,
       desc: "sed substitution with the 'e' flag (executes replacement as shell command)",
     },
     { pattern: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;/, desc: "fork bomb" },
