@@ -72,6 +72,7 @@ function defaultCommandFor(cue: AudioCluesCue): string {
     enabled: true,
     attentionCommand: undefined,
     doneCommand: undefined,
+    bell: "both",
   });
   if (cmd === null)
     throw new Error(`no default command for ${process.platform}`);
@@ -168,6 +169,13 @@ beforeEach(() => {
   // subagent markers must be UNSET unless a test sets them
   delete process.env.LITTLE_CODER_SUBAGENT;
   delete process.env.PI_SUBAGENT_DEPTH;
+  // deterministic TUI environment: not a TTY unless a test says otherwise
+  // (with the default bell: "only", non-TTY falls back to the player, so
+  // the spawn assertions below are stable across environments)
+  Object.defineProperty(process.stdout, "isTTY", {
+    value: false,
+    configurable: true,
+  });
   children.length = 0;
   spawnMock.mockReset();
   spawnMock.mockImplementation(() => freshChild());
@@ -486,20 +494,22 @@ describe("clue command", () => {
     expect(type).toBe("info");
     const lines = message.split("\n");
     expect(lines[0]).toBe("audio clues: on");
-    expect(lines[1]).toMatch(/^  attention: /);
-    expect(lines[2]).toMatch(/^  done: /);
+    expect(lines[1]).toBe("  bell: terminal bell only (no audio)");
+    expect(lines[2]).toMatch(/^  attention: /);
+    expect(lines[3]).toMatch(/^  done: /);
     const noOverride = {
       enabled: true,
       attentionCommand: undefined,
       doneCommand: undefined,
+      bell: "both",
     };
     const attention = resolveCueCommand("attention", noOverride);
     const done = resolveCueCommand("done", noOverride);
     if (attention !== null && done !== null) {
-      expect(lines[1]).toContain(attention);
-      expect(lines[2]).toContain(done);
+      expect(lines[2]).toContain(attention);
+      expect(lines[3]).toContain(done);
     } else {
-      expect(lines[1]).toContain("(no player — BEL bell)");
+      expect(lines[2]).toContain("(no player — BEL bell)");
     }
     expect(spawnMock).not.toHaveBeenCalled();
   });
@@ -646,6 +656,7 @@ describe("linux synthesis fallback", () => {
     enabled: true,
     attentionCommand: undefined,
     doneCommand: undefined,
+    bell: "both",
   };
 
   it("prefers the freedesktop file when it exists (any platform, injected baseFiles)", () => {
@@ -713,6 +724,133 @@ describe("linux synthesis fallback", () => {
       );
     },
   );
+});
+
+// ── bell mode (BEL vs. audio) ──────────────────────────────────────────────
+
+describe("bell mode (BEL vs. audio)", () => {
+  it("default (no config): the BEL only, no player (TUI + TTY)", async () => {
+    const { settled } = setup();
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    Object.defineProperty(process.stdout, "isTTY", {
+      value: true,
+      configurable: true,
+    });
+    await settled({}, makeCtx());
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(writeSpy).toHaveBeenCalledWith("\x07");
+    writeSpy.mockRestore();
+  });
+
+  it('"both": the player plays AND a BEL is written (TUI + TTY)', async () => {
+    writeJson(join(agentDir, "settings.json"), {
+      little_coder: { audio_clues: { bell: "both" } },
+    });
+    const { settled } = setup();
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    Object.defineProperty(process.stdout, "isTTY", {
+      value: true,
+      configurable: true,
+    });
+    await settled({}, makeCtx());
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(writeSpy).toHaveBeenCalledWith("\x07");
+    writeSpy.mockRestore();
+  });
+
+  it('"only": the BEL replaces the player (no spawn, BEL written)', async () => {
+    writeJson(join(agentDir, "settings.json"), {
+      little_coder: { audio_clues: { bell: "only" } },
+    });
+    const { settled } = setup();
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    Object.defineProperty(process.stdout, "isTTY", {
+      value: true,
+      configurable: true,
+    });
+    await settled({}, makeCtx());
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(writeSpy).toHaveBeenCalledWith("\x07");
+    writeSpy.mockRestore();
+  });
+
+  it('"only" without a TTY falls back to the player (no BEL)', async () => {
+    writeJson(join(agentDir, "settings.json"), {
+      little_coder: { audio_clues: { bell: "only" } },
+    });
+    const { settled } = setup();
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    Object.defineProperty(process.stdout, "isTTY", {
+      value: false,
+      configurable: true,
+    });
+    await settled({}, makeCtx());
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(writeSpy).not.toHaveBeenCalled();
+    writeSpy.mockRestore();
+  });
+
+  it('"off": the player plays, no BEL', async () => {
+    writeJson(join(agentDir, "settings.json"), {
+      little_coder: { audio_clues: { bell: "off" } },
+    });
+    const { settled } = setup();
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    Object.defineProperty(process.stdout, "isTTY", {
+      value: true,
+      configurable: true,
+    });
+    await settled({}, makeCtx());
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(writeSpy).not.toHaveBeenCalled();
+    writeSpy.mockRestore();
+  });
+
+  it('"only" in a headless mode plays nothing (no spawn, no BEL)', async () => {
+    writeJson(join(agentDir, "settings.json"), {
+      little_coder: { audio_clues: { bell: "only" } },
+    });
+    const { settled } = setup();
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    Object.defineProperty(process.stdout, "isTTY", {
+      value: true,
+      configurable: true,
+    });
+    await settled({}, makeCtx({ mode: "rpc" }));
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(writeSpy).not.toHaveBeenCalled();
+    writeSpy.mockRestore();
+  });
+
+  it('an invalid bell value falls back to the default ("only")', async () => {
+    writeJson(join(agentDir, "settings.json"), {
+      little_coder: { audio_clues: { bell: "yes" } },
+    });
+    const { settled } = setup();
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    Object.defineProperty(process.stdout, "isTTY", {
+      value: true,
+      configurable: true,
+    });
+    await settled({}, makeCtx());
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(writeSpy).toHaveBeenCalledWith("\x07");
+    writeSpy.mockRestore();
+  });
 });
 
 // ── BEL fallback (no command resolvable for the platform) ─────────────────

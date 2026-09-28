@@ -52,8 +52,17 @@
 //       when it exists, else a tone WAV synthesized once per process into
 //       a mkdtemp dir under os.tmpdir (linuxSoundFile) — keeping the
 //       default audible on minimal boxes instead of failing silently;
-//   (3) null → BEL fallback: `\x07` written to process.stdout, only when
-//       ctx.mode === "tui" AND process.stdout.isTTY.
+//   (3) null → no audio.
+// The terminal bell (BEL, \x07) and the audio player are coordinated by the
+// `bell` setting ("both" | "only" | "off", default "only"):
+//   "both" — the player plays AND BEL is written alongside it;
+//   "only" — BEL REPLACES the player (default): the host terminal's visual
+//            indicator (e.g. Windows Terminal's tab bell icon) is driven by
+//            BEL, not by audio, so this gives the cue without our own tone;
+//   "off"  — audio only, no BEL.
+// BEL is written only when ctx.mode === "tui" AND process.stdout.isTTY;
+// with "only", a TUI whose stdout is not a TTY falls back to the player.
+// (Headless modes never play anything, as ever.)
 // Command strings are tokenized on whitespace (split /\s+/) — NO shell is
 // involved (the win32 default spawns powershell directly), so a quoted
 // argument containing spaces is not representable in a *_command override.
@@ -61,7 +70,8 @@
 // Settings: one key, `little_coder.audio_clues`, an object:
 //   { enabled?: boolean (default true),
 //     attention_command?: string,
-//     done_command?: string }
+//     done_command?: string,
+//     bell?: "both" | "only" | "off" (default "only") }
 // read on EVERY event (unmemoized, like the other concurrency readers) via
 // the established trust-gated pattern (bash-cwd's resolveBashMaxBytes):
 //   resolveLittleCoderSettings(cwd)
@@ -110,16 +120,27 @@ import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 
 export type AudioCluesCue = "attention" | "done";
 
+/**
+ * How the terminal bell (BEL) relates to the audio player:
+ * - "both": the player plays AND BEL is written alongside it;
+ * - "only": BEL replaces the player (visual indicator, no tone of our own) —
+ *   the default;
+ * - "off":  audio only, no BEL.
+ */
+export type AudioCluesBell = "both" | "only" | "off";
+
 export interface AudioCluesSettings {
   enabled: boolean;
   attentionCommand: string | undefined;
   doneCommand: string | undefined;
+  bell: AudioCluesBell;
 }
 
 const DEFAULT_AUDIO_CLUES: AudioCluesSettings = {
   enabled: true,
   attentionCommand: undefined,
   doneCommand: undefined,
+  bell: "only",
 };
 
 /**
@@ -308,12 +329,16 @@ export function readAudioCluesSettings(cwd: string): AudioCluesSettings {
       typeof obj.done_command === "string" && obj.done_command.trim().length > 0
         ? obj.done_command
         : undefined,
+    bell:
+      obj.bell === "both" || obj.bell === "only" || obj.bell === "off"
+        ? obj.bell
+        : "only",
   };
 }
 
 /**
  * Resolve the command for one cue: (1) the settings override, (2) the
- * per-OS default table, (3) null (→ BEL fallback in playCue).
+ * per-OS default table, (3) null (→ BEL only, in playCue).
  * `platform` defaults to process.platform (overridable for tests).
  * @param {AudioCluesCue} cue
  * @param {AudioCluesSettings} settings
@@ -338,8 +363,14 @@ export function resolveCueCommand(
 }
 
 /**
- * Play one cue, fire-and-forget: detached spawn + unref + swallowed
- * `error` event (never throws); the BEL fallback when no command resolves.
+ * Play one cue, fire-and-forget, coordinated by the `bell` setting:
+ * - "both" — detached spawn (unref, swallowed `error` event) AND the
+ *   terminal bell (BEL) written alongside the audio;
+ * - "only" — BEL only (it replaces the player when it can be delivered —
+ *   the host terminal's visual indicator is driven by BEL, not by audio);
+ *   a TUI whose stdout is not a TTY falls back to the player;
+ * - "off"  — player only, no BEL.
+ * BEL is written only in TUI mode with a TTY stdout. Never throws.
  * @param {AudioCluesCue} cue
  * @param {AudioCluesSettings} settings
  * @param {Pick<ExtensionContext, "mode">} ctx
@@ -349,25 +380,32 @@ export function playCue(
   settings: AudioCluesSettings,
   ctx: Pick<ExtensionContext, "mode">,
 ): void {
-  const command = resolveCueCommand(cue, settings);
-  if (command === null) {
-    // No player for this platform: BEL, and only into a real TUI terminal.
-    if (ctx.mode === "tui" && process.stdout.isTTY) {
-      process.stdout.write("\x07");
+  if (ctx.mode !== "tui") return; // invariant: TUI only (see header)
+  const isTTY = process.stdout.isTTY === true;
+  const bellDeliverable = isTTY && settings.bell !== "off";
+  // "only" prefers the terminal bell over the player — the player is the
+  // fallback for TUIs without a TTY, never played alongside the bell.
+  const playerWanted = !(settings.bell === "only" && isTTY);
+  if (playerWanted) {
+    const command = resolveCueCommand(cue, settings);
+    if (command !== null) {
+      const parts = command.split(/\s+/).filter((p) => p.length > 0);
+      if (parts.length > 0) {
+        const child = spawn(parts[0], parts.slice(1), {
+          detached: true,
+          stdio: "ignore",
+        });
+        child.on("error", () => {
+          // spawn failure (ENOENT: missing player / bad sound path) — silent
+          // no-op by design (see header).
+        });
+        child.unref();
+      }
     }
-    return;
   }
-  const parts = command.split(/\s+/).filter((p) => p.length > 0);
-  if (parts.length === 0) return;
-  const child = spawn(parts[0], parts.slice(1), {
-    detached: true,
-    stdio: "ignore",
-  });
-  child.on("error", () => {
-    // spawn failure (ENOENT: missing player / bad sound path) — silent
-    // no-op by design (see header).
-  });
-  child.unref();
+  if (bellDeliverable) {
+    process.stdout.write("\x07");
+  }
 }
 
 /**
@@ -397,6 +435,13 @@ export function describeAudioClues(cwd: string, platform?: string): string {
   const s = readAudioCluesSettings(cwd);
   return [
     `audio clues: ${s.enabled ? "on" : "off"}`,
+    `  bell: ${
+      s.bell === "only"
+        ? "terminal bell only (no audio)"
+        : s.bell === "off"
+          ? "audio only (no terminal bell)"
+          : "audio + terminal bell"
+    }`,
     `  attention: ${cueDisplay("attention", s, platform)}`,
     `  done: ${cueDisplay("done", s, platform)}`,
   ].join("\n");
