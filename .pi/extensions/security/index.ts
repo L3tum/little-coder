@@ -26,10 +26,16 @@ export default function (pi: ExtensionAPI) {
       // a shell command (sed 's/pat/repl/e' file) — a command-execution
       // vector that the permission-gate's `sed ` safe prefix would otherwise
       // auto-approve. The s command is s<delim>pat<delim>repl<delim>flags; the
-      // backreference keeps the delimiter consistent (/, |, #, …). BSD sed
-      // (macOS default) has no `e` flag, so there this is a conservative
-      // prompt for a harmless command.
-      pattern: /\bsed\b[^;&|`$<>]*\bs(.)[^\s;|]*\1[^\s;|]*\1[^\s;&|]*e[^\s;|]*/,
+      // backreference keeps the delimiter consistent (/, |, #, …). Two
+      // constraints keep this from false-positiving on ordinary commands:
+      // the delimiter must be a non-word char (a letter delimiter would let
+      // `sed -n '1600,1720p' src/server/delta.rs` match, with `r` "delimiting"
+      // inside the path), and the `e` must sit in the flag run directly after
+      // the third delimiter, not anywhere later in the token (e.g. an `e` in
+      // a filename glued to the closing quote). BSD sed (macOS default) has
+      // no `e` flag, so there this is a conservative prompt for a harmless
+      // command.
+      pattern: /\bsed\b[^;&|`$<>]*\bs([^\w\s;&])[^\s;|]*\1[^\s;|]*\1[a-z]*e[a-z]*/,
       desc: "sed substitution with the 'e' flag (executes replacement as shell command)",
     },
     { pattern: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;/, desc: "fork bomb" },

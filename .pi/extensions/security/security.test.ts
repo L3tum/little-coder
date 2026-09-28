@@ -161,6 +161,26 @@ describe("security extension", () => {
         expect(result, command).toBeUndefined();
       }
     });
+
+    it("does not false-positive on sed -n when 'e' appears elsewhere in the command", async () => {
+      const handler = handlers.get("tool_call")[0];
+      const benign = [
+        // regression: letter chars in the path were parsed as a fake
+        // s<delim>pat<delim>repl<delim> with an 'e' flag
+        "cd /home/tom/workspace/war-of-dots && sed -n '1600,1720p' src/server/delta.rs",
+        "echo 'blah' | sed -n",
+        // regression: 'e' inside a filename glued to the closing quote
+        "sed -n 's/a/b/g'file.txt",
+        "sed 's/a/b/'extra",
+      ];
+      for (const command of benign) {
+        const result = await handler(
+          { toolName: "bash", input: { command } },
+          ctx,
+        );
+        expect(result, command).toBeUndefined();
+      }
+    });
   });
 
   describe("bash redirect to protected paths", () => {
