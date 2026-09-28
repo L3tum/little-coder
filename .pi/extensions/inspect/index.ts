@@ -508,6 +508,13 @@ function setupRequestWatcher(): void {
       }
       void handleRequestFile(full);
     });
+    // A ref'd FSWatcher pins the Node event loop forever. Every pi process
+    // loads this extension — including transient print-mode subagent
+    // children (`--mode json -p`), which must EXIT after agent_settled.
+    // An unref'd watcher still fires while the process is alive (the
+    // interactive session has other ref'd handles) but cannot keep a
+    // print-mode child alive after its work is done.
+    reqWatcher.unref();
   } catch (e: any) {
     console.warn(`pi-inspect: request watcher failed: ${e?.message ?? e}`);
   }

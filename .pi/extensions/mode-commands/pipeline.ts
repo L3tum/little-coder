@@ -62,7 +62,7 @@ import {
   createPipelineProgress,
   type PipelineProgress,
   type ProgressWidgetFactory,
-} from "./pipeline-progress.js";
+} from "../_shared/pipeline-progress.js";
 
 // Minimal ctx surface the pipeline helpers touch (the full command context
 // carries more). `ui` members are guarded at every call site, so headless and

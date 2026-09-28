@@ -26,6 +26,10 @@ import {
   type DelegationEntryData,
 } from "../_shared/delegation-log.js";
 import {
+  activityLine,
+  createPipelineProgress,
+} from "../_shared/pipeline-progress.js";
+import {
   type AgentConfig,
   discoverAgents,
   discoverAgentsWithStarter,
@@ -759,6 +763,21 @@ Use --spawn from a parent session, or re-run with the subagent tool (preventCycl
 
       const makeDetails = makeDetailsFactory(projectAgentsDir, delegationMode);
       ctx.ui?.setWorkingMessage?.(`Running ${agent.name}...`);
+      // Explicit start confirmation: while the session is streaming, the
+      // "Running X..." working message is NOT rendered (the streaming status
+      // owns the footer), so without this the command looks dead — the run
+      // is happening, but the user sees nothing until it finishes.
+      ctx.ui?.notify?.(
+        `Subagent ${agent.name} started — output will be relayed when it finishes.`,
+        "info",
+      );
+      // Live progress panel (the same one the pipelines use): the command
+      // path has no in-flight tool rendering, so stream a one-row activity
+      // view (status icon + elapsed + "currently doing") above the editor
+      // while the child runs. No-ops on headless/test ctxs without
+      // ui.setWidget; dispose() runs on EVERY exit path below.
+      const progress = createPipelineProgress(ctx, agent.name, [agent.name]);
+      progress.start(agent.name);
       try {
         const result = await performSingleRun(
           agent.name,
@@ -770,16 +789,21 @@ Use --spawn from a parent session, or re-run with the subagent tool (preventCycl
           ctx.cwd,
           ctx.sessionManager,
           ctx.signal,
-          undefined,
+          (partial) => {
+            const r = partial?.details?.results?.[0];
+            if (r) progress.activity(agent.name, activityLine(r));
+          },
           makeDetails,
         );
         if (isResultError(result)) {
+          progress.finish(agent.name, false, getResultSummaryText(result));
           ctx.ui?.notify?.(
             `Subagent ${agent.name} failed: ${getResultSummaryText(result)}`,
             "error",
           );
           return;
         }
+        progress.finish(agent.name, true);
         const output = getFinalOutput(result.messages).trim();
         if (!output) {
           ctx.ui?.notify?.(
@@ -789,10 +813,22 @@ Use --spawn from a parent session, or re-run with the subagent tool (preventCycl
           return;
         }
         const usageLine = formatUsage(result.usage, result.model);
-        ctx.ui?.notify?.(
-          `Subagent ${agent.name} finished${usageLine ? ` (${usageLine})` : ""} — relaying its output.`,
-          "info",
-        );
+        // The relay is delivered as a follow-up USER message. When the
+        // session is mid-turn that message is QUEUED (invisible except for
+        // a dim "Follow-up: …" line) until the current turn ends — say so
+        // explicitly, otherwise the finished run looks like it produced
+        // nothing. Unknown state (no isIdle) → idle wording.
+        if ((ctx.isIdle?.() ?? true) === true) {
+          ctx.ui?.notify?.(
+            `Subagent ${agent.name} finished${usageLine ? ` (${usageLine})` : ""} — relaying its output.`,
+            "info",
+          );
+        } else {
+          ctx.ui?.notify?.(
+            `Subagent ${agent.name} finished${usageLine ? ` (${usageLine})` : ""} — its output is QUEUED and will be presented when the current turn ends.`,
+            "info",
+          );
+        }
         // The output is delivered as a follow-up USER message (there is no
         // in-flight tool call on the command path), so it is framed as data
         // first: the user-message channel is where the main agent looks for
@@ -803,6 +839,11 @@ Use --spawn from a parent session, or re-run with the subagent tool (preventCycl
           deliverAs: "followUp",
         });
       } catch (err) {
+        progress.finish(
+          agent.name,
+          false,
+          err instanceof Error ? err.message : String(err),
+        );
         ctx.ui?.notify?.(
           `Subagent ${agent.name} run failed: ${
             err instanceof Error ? err.message : String(err)
@@ -810,6 +851,7 @@ Use --spawn from a parent session, or re-run with the subagent tool (preventCycl
           "error",
         );
       } finally {
+        progress.dispose();
         ctx.ui?.setWorkingMessage?.(undefined);
       }
     },

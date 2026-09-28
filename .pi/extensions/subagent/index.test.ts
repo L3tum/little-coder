@@ -1751,6 +1751,7 @@ describe("/subagent command (manual launch)", () => {
     const ctx: any = {
       cwd: tmp,
       hasUI: true,
+      isIdle: () => true,
       ui: {
         notify: (text: string, level?: string) =>
           notifications.push({ text, level }),
@@ -1920,6 +1921,98 @@ describe("/subagent command (manual launch)", () => {
     expect(msg).toContain("RESEARCH");
     expect(msg).toContain("SUBAGENT-OUT");
     expect(opts).toEqual({ deliverAs: "followUp" });
+    expect(
+      notifications.some(
+        (n) => n.level === "info" && /RESEARCH finished/.test(n.text),
+      ),
+    ).toBe(true);
+  });
+
+  it("streams a live progress panel while the child runs (start → activity → finish → dispose)", async () => {
+    // Capture the onUpdate the command path passes to runAgent so the test
+    // can simulate streaming partials mid-run.
+    let capturedOnUpdate: ((partial: unknown) => void) | undefined;
+    mockRunAgentState.behavior = async (opts) => {
+      capturedOnUpdate = opts.onUpdate;
+      // Simulate two streaming partials (a tool call in flight, then text).
+      capturedOnUpdate?.({
+        details: {
+          results: [{ messages: [{ role: "assistant", content: [] }] }],
+        },
+      });
+      capturedOnUpdate?.({
+        details: {
+          results: [
+            {
+              messages: [
+                {
+                  role: "assistant",
+                  content: [
+                    {
+                      type: "toolCall",
+                      name: "read",
+                      arguments: { file_path: "src/cache.ts" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      });
+      // Render the live factory WHILE the phase is still "running" — the
+      // activity line is cleared by finish(), so the running-state render is
+      // the one that must carry it. The factory reads live phase state, so
+      // even the initially-set factory shows the current activity.
+      const factory = widgetCalls
+        .slice()
+        .reverse()
+        .find((c) => typeof c[1] === "function")?.[1] as
+        | ((tui: unknown, theme: any) => { render(w: number): string[] })
+        | undefined;
+      if (factory)
+        renderedWhileRunning.push(
+          factory(null, {
+            fg: (_c: string, t: string) => t,
+            bold: (t: string) => t,
+          })
+            .render(200)
+            .join("\n"),
+        );
+      return {
+        ...result(opts.agentName, 0),
+        messages: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "SUBAGENT-OUT" }],
+          },
+        ],
+      };
+    };
+    const { commands } = await makeSubagent();
+    const { ctx, notifications } = makeCommandCtx();
+    const widgetCalls: (string | undefined)[][] = [];
+    const renderedWhileRunning: string[] = [];
+    ctx.ui.setWidget = (key: string, content?: unknown, options?: unknown) => {
+      widgetCalls.push([key, content as unknown, options as unknown] as any);
+    };
+    await commands["subagent"].handler("RESEARCH look into the cache bug", ctx);
+
+    // The panel was created (a widget factory was set under a per-run key)…
+    expect(widgetCalls.length).toBeGreaterThanOrEqual(2);
+    const keys = new Set(widgetCalls.map((c) => c[0]));
+    expect(keys.size).toBe(1); // one run → one widget key
+    // …and cleared on dispose (final call for that key is undefined).
+    const key = [...keys][0];
+    const lastForKey = [...widgetCalls].reverse().find((c) => c[0] === key);
+    expect(lastForKey?.[1]).toBeUndefined();
+    // A running-state render carried the streamed activity line.
+    expect(
+      renderedWhileRunning.some(
+        (s) => s.includes("read src/cache.ts") || s.includes("writing…"),
+      ),
+    ).toBe(true);
+    // The run itself still relayed its output.
     expect(
       notifications.some(
         (n) => n.level === "info" && /RESEARCH finished/.test(n.text),

@@ -1,19 +1,26 @@
 /**
- * Live progress panel for the programmatic pipelines (/review,
- * /review-project, /deep-plan).
+ * Live progress panel for programmatic subagent runs: the pipelines
+ * (/review, /review-project, /deep-plan, …) AND the /subagent command
+ * path (a single-phase panel).
  *
  * The subagent TOOL streams live output because pi re-renders an in-flight
- * tool call on every onUpdate. The pipelines run from COMMAND handlers, which
- * have no in-flight tool rendering — without this panel a 7-phase run is
- * silent apart from a footer status line. This module closes that gap with a
- * live widget above the editor (ctx.ui.setWidget, keyed so it updates in
- * place): one row per phase with a status icon, elapsed time, and a one-line
- * "currently doing" tail derived from the phase's streaming output — the
- * same per-phase signal the subagent tool renders, without the session
- * pollution that streaming user messages would cause.
+ * tool call on every onUpdate. Runs from COMMAND handlers have no in-flight
+ * tool rendering — without this panel a run is silent apart from a footer
+ * status line. This module closes that gap with a live widget above the
+ * editor (ctx.ui.setWidget, keyed so it updates in place): one row per
+ * phase with a status icon, elapsed time, and a one-line "currently doing"
+ * tail derived from the phase's streaming output — the same per-phase
+ * signal the subagent tool renders, without the session pollution that
+ * streaming user messages would cause.
+ *
+ * Lives in _shared (not mode-commands) because TWO extensions consume it:
+ * mode-commands/pipeline.ts (multi-phase panels) and subagent/index.ts
+ * (the /subagent command's single-phase panel). Its only dependency is the
+ * subagent public API (getLastDisplayItem/getFinalOutput for the activity
+ * line), so the graph stays acyclic: neither consumer imports the other.
  *
  * Headless/test contexts without a ui.setWidget are no-ops (every UI call is
- * guarded), so the pipelines behave exactly as before there.
+ * guarded), so runs behave exactly as before there.
  */
 
 import { randomBytes } from "node:crypto";
