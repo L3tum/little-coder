@@ -288,7 +288,7 @@ export function createCommandHandlers(
         const text = deps.stash.getEditorTextForClipboard(ctx);
         if (!text) return;
 
-        deps.stash.copyTextToClipboard(ctx, text, "Copied editor text");
+        await deps.stash.copyTextToClipboard(ctx, text, "Copied editor text");
       },
     });
 
@@ -300,9 +300,16 @@ export function createCommandHandlers(
         const text = deps.stash.getEditorTextForClipboard(ctx);
         if (!text) return;
 
-        deps.stash.copyTextToClipboard(ctx, text);
-        ctx.ui.setEditorText("");
-        ctx.ui.notify("Cut editor text", "info");
+        const ok = await deps.stash.copyTextToClipboard(ctx, text);
+        if (ok) {
+          ctx.ui.setEditorText("");
+          ctx.ui.notify("Cut editor text", "info");
+        } else {
+          ctx.ui.notify(
+            "Cut failed: clipboard copy did not land — editor text kept",
+            "warning",
+          );
+        }
       },
     });
 

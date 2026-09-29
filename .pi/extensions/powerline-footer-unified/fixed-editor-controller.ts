@@ -37,7 +37,7 @@ export interface FixedEditorControllerDeps {
     ctx: PowerlineCtx,
     text: string,
     successMessage?: string,
-  ): void;
+  ): Promise<boolean>;
   renderers: LineRenderers;
 }
 

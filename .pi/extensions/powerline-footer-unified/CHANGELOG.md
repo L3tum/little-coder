@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Copy no longer freezes the TUI** — Copying text (drag-select release, right-click, editor copy/cut) no longer blocks the UI when system clipboard tools hang. `xclip`/`xsel`/`wl-copy` are now probed asynchronously with a 1 s timeout and killed when they stall, instead of blocking the event loop for up to 10 s per copy. Copies fall back to OSC 52 and re-probe local tools every 15 s instead of caching a failed backend.
+- **Cut keeps editor text when the copy fails** — The editor is only cleared after the clipboard write has landed; a failed cut shows a warning and keeps the text.
+
+### Changed
+
+- **Remote (SSH) session copies** — Over SSH, the selection is now delivered to the local terminal via OSC 52 instead of writing the remote host's clipboard.
+
 ## [0.5.4] - 2026-05-10
 
 ### Fixed

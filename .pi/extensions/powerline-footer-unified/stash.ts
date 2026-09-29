@@ -1,4 +1,4 @@
-import { copyToClipboard, type Theme } from "@earendil-works/pi-coding-agent";
+import { type Theme } from "@earendil-works/pi-coding-agent";
 import {
   KeybindingsManager,
   SelectList,
@@ -8,6 +8,7 @@ import {
   isKeyRelease,
   matchesKey,
 } from "@earendil-works/pi-tui";
+import { copyClipboardText } from "./clipboard.ts";
 import {
   buildStashPreview,
   getCurrentEditorText,
@@ -133,7 +134,7 @@ export interface StashController {
     ctx: PowerlineCtx,
     text: string,
     successMessage?: string,
-  ): void;
+  ): Promise<boolean>;
   getEditorTextForClipboard(ctx: PowerlineCtx): string | null;
   selectStashedPromptFromHistory(ctx: PowerlineCtx): Promise<string | null>;
   selectProjectPromptFromHistory(
@@ -173,15 +174,19 @@ export function createStashController(
     persistStashHistory(state.stashedPromptHistory);
   }
 
-  function copyTextToClipboard(
+  async function copyTextToClipboard(
     ctx: PowerlineCtx,
     text: string,
     successMessage?: string,
-  ): void {
-    copyToClipboard(text);
-    if (successMessage) {
+  ): Promise<boolean> {
+    // Non-blocking: the vendored copyToClipboard used execSync for the X11
+    // tools and could freeze the TUI for up to 10 s when they hung.
+    // See clipboard.ts.
+    const ok = await copyClipboardText(text).catch(() => false);
+    if (ok && successMessage) {
       ctx.ui.notify(successMessage, "info");
     }
+    return ok;
   }
 
   function getEditorTextForClipboard(ctx: PowerlineCtx): string | null {
@@ -369,7 +374,10 @@ export function createStashController(
       const text = getEditorTextForClipboard(ctx);
       if (!text) return;
 
-      copyTextToClipboard(
+      // Fire-and-forget: the success toast inside copyTextToClipboard is now
+      // gated on the copy actually landing; cut keeps clearing the editor
+      // unconditionally, as before.
+      void copyTextToClipboard(
         ctx,
         text,
         action.kind === "copyEditor" ? "Copied editor text" : undefined,
