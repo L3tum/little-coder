@@ -97,12 +97,14 @@ export type PipelineCtx = {
   isIdle?: () => boolean;
   /**
    * Host pending-message count (steering + queued follow-ups). ensureDelivered
-   * uses only the TRUE direction: a genuinely queued follow-up shows up here
-   * until it is consumed, so "busy host + pending present" is a safe
-   * "queued, will land at the next turn boundary" accept. The FALSE direction
-   * is deliberately NOT used — a queued message is spliced from this count
-   * at message_start, before it is appended to the branch at message_end,
-   * so "busy + no pending" is ambiguous (mid-delivery vs. rejected send).
+   * uses only the TRUE direction, and it is now the FIRST check at a window
+   * expiry — before the idle verdict: a genuinely queued follow-up shows up
+   * here until it is consumed, so "pending present" (idle or busy) is a
+   * safe "queued, will land at the next turn boundary" accept — re-firing in
+   * that state risks a duplicate. The FALSE direction is deliberately NOT
+   * used as an accept: a queued message is spliced from this count at
+   * message_start, before it is appended to the branch at message_end, so
+   * "busy + no pending" is ambiguous (mid-delivery vs. rejected send).
    * Optional: minimal test ctxs omit it (delivery then degrades to the
    * idle-wait rule only).
    */
@@ -254,6 +256,24 @@ function sleep(ms: number): Promise<void> {
  * when it starts delivering it, so this is the acceptance signal for a
  * sendUserMessage({deliverAs: "followUp"}) call.
  *
+ * RECENCY CUTOFF (`sinceMs`, epoch ms): a confirmation is only meaningful
+ * for an entry the host TIMESTAMPED at-or-after the send — entries created
+ * earlier belong to an earlier delivery of the same text. This matters for
+ * static texts: the mode message is byte-identical across re-runs of the
+ * same command in one session, so without the cutoff a re-run would
+ * "confirm" against the PREVIOUS run's mode entry — instantly, before the
+ * fresh send even lands — and the pipeline would send the report in the
+ * same tick as the mode message (observed: both messages stamped to the
+ * same millisecond, the report then queued behind the mode's turn).
+ * The cutoff is the first send's Date.now(), so a RE-FIRE's own entry
+ * (stamped later) also counts as the confirmation for that text.
+ * Hosts/fixtures that stamp no timestamp on entries carry no recency
+ * info — untimestamped entries are always counted (a cutoff must never
+ * turn a confirmable host into a non-confirming one).
+ * Epsilon: the host stamps message.timestamp = Date.now() AFTER our
+ * sinceMs (captured before sendUserMessage), so entries stamped up to
+ * 50 ms earlier still count.
+ *
  * EXACT-TEXT DEPENDENCY (do not "fix" without re-checking both sides):
  * sendUserMessage passes expandPromptTemplates: false, so the stored text is
  * byte-identical to what was sent — UNLESS an installed extension registers
@@ -268,14 +288,29 @@ function sleep(ms: number): Promise<void> {
 export function branchHasUserMessage(
   sessionManager: PipelineCtx["sessionManager"],
   text: string,
+  sinceMs?: number,
 ): boolean {
   const branch = sessionManager?.getBranch?.() ?? [];
   for (const entry of branch) {
     if (!entry || typeof entry !== "object") continue;
-    const e = entry as { type?: unknown; message?: unknown };
+    const e = entry as {
+      type?: unknown;
+      timestamp?: unknown;
+      message?: unknown;
+    };
     if (e.type !== "message") continue;
-    const m = e.message as { role?: unknown; content?: unknown } | undefined;
+    const m = e.message as
+      { role?: unknown; content?: unknown; timestamp?: unknown } | undefined;
     if (!m || m.role !== "user") continue;
+    if (sinceMs !== undefined) {
+      // Skip entries stamped clearly before this send: they are a
+      // previous delivery of the same text, not an acceptance of this one.
+      const msgTs = Number(m.timestamp);
+      const entryTs =
+        typeof e.timestamp === "string" ? Date.parse(e.timestamp) : NaN;
+      const ts = Number.isFinite(msgTs) ? msgTs : entryTs;
+      if (Number.isFinite(ts) && ts < sinceMs - 50) continue;
+    }
     const t =
       typeof m.content === "string"
         ? m.content
@@ -316,18 +351,29 @@ export function branchHasUserMessage(
  * compaction window is LOST with no observable error. isIdle() is false in
  * both cases (it excludes compaction too), so "busy" alone cannot tell them
  * apart. The disambiguation:
- * - Host IDLE + unconfirmed  → the send was never accepted (a run raced in
- *   during preflight, or it was rejected) → re-fire once.
- * - Host BUSY + hasPendingMessages() true → a message is genuinely in the
- *   host's queue (ours, or the user's) and lands at the next turn boundary
- *   → accept (re-firing would duplicate). Fast path: no extra wait.
- * - Host BUSY otherwise → wait (bounded by one more window) for the host to
- *   go idle while STILL confirming every poll: a queued message is appended
- *   to the branch before the host returns to idle, so "still missing after
- *   idle" is a RELIABLE loss → re-fire; "still missing but the host never
- *   went idle within the bound" → accept as queued (a genuinely long run;
- *   the message lands at its end — re-firing now would duplicate). Total
- *   time is bounded (≤ 2 windows per attempt, 2 attempts).
+ * - A NON-EMPTY host queue (hasPendingMessages() true) → the host is holding
+ *   a message (ours — spliced from the queue only at message_start, or the
+ *   user's). Accept as queued, whatever isIdle says: re-firing now risks a
+ *   duplicate presentation of the same text, and the host's own queue
+ *   delivers what it holds at the next turn boundary. This check is
+ *   DELIBERATELY BEFORE the idle verdict — observed in the wild: a host that
+ *   went idle with a queued follow-up still undelivered for minutes; the
+ *   old idle-first order read that anomaly as "lost" and re-fired, so the
+ *   user saw the same report twice (once per copy, back to back).
+ * - Host IDLE + empty/unknown queue + unconfirmed → the send was never
+ *   accepted (a run raced in during preflight, or it was rejected) → re-fire
+ *   once.
+ * - Host BUSY + empty/unknown queue → wait (bounded by one more window)
+ *   for the host to go idle while STILL confirming every poll (and still
+ *   re-checking the queue — a message appearing in it mid-wait is an
+ *   accept): a queued message is appended to the branch before the host
+ *   returns to idle, so "still missing after idle" is a RELIABLE loss →
+ *   re-fire; "still missing but the host never went idle within the bound"
+ *   → a DEFINITIVELY empty queue means the send was rejected (compaction
+ *   longer than both windows) → lost → re-fire; an unknown queue (no
+ *   pending-count API) is accepted as queued (a genuinely long run ahead —
+ *   re-firing would duplicate). Total time is bounded (≤ 2 windows per
+ *   attempt, 2 attempts).
  * If the re-fire also cannot be confirmed, notify and return false: the
  * caller still proceeds (for a lost MODE message the user can re-run the
  * mode command; the report must not be held hostage).
@@ -339,8 +385,18 @@ export async function ensureDelivered(
   label: string,
 ): Promise<boolean> {
   const canConfirm = typeof ctx.sessionManager?.getBranch === "function";
+  /**
+   * Epoch ms of the FIRST send: the recency cutoff for confirmation. The
+   * branch may hold an EARLIER delivery of this exact text (a re-run of the
+   * same command in the same session — the mode message is static text);
+   * only entries stamped at-or-after this send count as THIS send's
+   * acceptance (branchHasUserMessage's sinceMs). A re-fire is stamped
+   * later, so its entry also confirms this call.
+   */
+  let sentAt = 0;
   const send = (): void => {
     try {
+      if (!sentAt) sentAt = Date.now();
       // Fire-and-forget at the extension level: the host wrapper attaches
       // its own .catch and surfaces a rejection as an extension error —
       // so a send REJECTED by a compaction-in-progress is lost SILENTLY
@@ -365,23 +421,31 @@ export async function ensureDelivered(
     if (!canConfirm) return "landed"; // fire-and-forget fallback (minimal ctxs)
     const deadline = Date.now() + deliveryTotalMs();
     for (;;) {
-      if (branchHasUserMessage(ctx.sessionManager, text)) return "landed";
+      if (branchHasUserMessage(ctx.sessionManager, text, sentAt))
+        return "landed";
       if (Date.now() >= deadline) break;
       await sleep(deliveryPollMs());
     }
-    // Window expired, unconfirmed.
-    if (ctx.isIdle?.() ?? true) return "lost"; // idle + missing → not accepted.
-    // Busy host with a queued message: it lands at the next turn boundary —
-    // accept without waiting (re-firing would duplicate).
+    // Window expired, unconfirmed. A non-empty host queue is checked FIRST
+    // (before the idle verdict): the host is holding a message — ours or
+    // the user's — and re-firing would risk a duplicate; the host's own
+    // queue delivers it at the next turn boundary. (An idle host WITH a
+    // pending message is a host anomaly, not a loss — see the doc.)
     if (ctx.hasPendingMessages?.() === true) return "queued";
-    // Busy, queue state unknown or empty: wait (bounded) for the host to go
-    // idle while still confirming every poll — a queued message is appended
-    // to the branch before the host returns to idle, so "still missing
-    // after idle" is a reliable loss, and "never went idle" means a long
-    // run behind which the message is queued.
+    // Idle + empty/unknown queue: the send was never accepted — re-fire.
+    if (ctx.isIdle?.() ?? true) return "lost";
+    // Busy, queue empty or unknown: wait (bounded) for the host to go
+    // idle while still confirming every poll — a queued message is
+    // appended to the branch before the host returns to idle, so "still
+    // missing after idle" is a reliable loss, and "never went idle" means
+    // a long run behind which the message is queued.
     const idleDeadline = Date.now() + deliveryTotalMs();
     for (;;) {
-      if (branchHasUserMessage(ctx.sessionManager, text)) return "landed";
+      if (branchHasUserMessage(ctx.sessionManager, text, sentAt))
+        return "landed";
+      // A message entered the queue mid-wait (ours, accepted late, or the
+      // user's): accept — re-firing would risk a duplicate.
+      if (ctx.hasPendingMessages?.() === true) return "queued";
       if (ctx.isIdle?.() ?? true) return "lost";
       if (Date.now() >= idleDeadline) break;
       await sleep(deliveryPollMs());

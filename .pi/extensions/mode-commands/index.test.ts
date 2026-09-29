@@ -2833,6 +2833,117 @@ describe("pipeline helpers (direct unit tests)", () => {
     expect(out.split(closeTag).length).toBe(2);
   });
 
+  it("branchHasUserMessage: without a cutoff, any same-text user entry counts (unchanged)", async () => {
+    const { branchHasUserMessage } = await import("./pipeline.ts");
+    const sm = {
+      getBranch: () => [
+        {
+          type: "message",
+          message: { role: "user", content: [{ type: "text", text: "T" }] },
+        },
+      ],
+    };
+    expect(branchHasUserMessage(sm, "T")).toBe(true);
+    expect(branchHasUserMessage(sm, "OTHER")).toBe(false);
+    expect(branchHasUserMessage({} as never, "T")).toBe(false);
+  });
+
+  it("branchHasUserMessage: with a cutoff, an earlier delivery of the same text does not confirm", async () => {
+    // Regression (double-delivered review report): the mode message is static
+    // text — a re-run of /review-quick in the same session holds a PREVIOUS
+    // run's mode entry on the branch. Without the recency cutoff the fresh
+    // send "confirms" against that stale entry instantly (before it even
+    // lands), and the report is sent in the same tick as the mode message.
+    const { branchHasUserMessage } = await import("./pipeline.ts");
+    const now = Date.now();
+    const sm = {
+      getBranch: () => [
+        {
+          type: "message",
+          message: {
+            role: "user",
+            content: [{ type: "text", text: "T" }],
+            timestamp: now - 600_000, // previous delivery, 10 min ago
+          },
+        },
+        {
+          type: "message",
+          message: { role: "assistant", content: "..." },
+        },
+      ],
+    };
+    // The fresh send was made at `now`: the stale entry is excluded...
+    expect(branchHasUserMessage(sm, "T", now)).toBe(false);
+    // ...but a message stamped at/after the send counts (the fresh entry,
+    // or a re-fire stamped later).
+    const fresh = {
+      getBranch: () => [
+        ...(sm.getBranch() as unknown[]),
+        {
+          type: "message",
+          message: {
+            role: "user",
+            content: [{ type: "text", text: "T" }],
+            timestamp: now + 170, // appended by the host after the send
+          },
+        },
+      ],
+    };
+    expect(branchHasUserMessage(fresh, "T", now)).toBe(true);
+  });
+
+  it("branchHasUserMessage: the cutoff tolerates host-side stamp skew and untimestamped entries", async () => {
+    const { branchHasUserMessage } = await import("./pipeline.ts");
+    const now = Date.now();
+    // Host stamp up to 50 ms EARLIER than our Date.now() still counts
+    // (the host stamps after we capture sinceMs — same or later in
+    // practice; the epsilon guards ordering jitter the other way).
+    const skews = [
+      {
+        name: "49 ms early (within epsilon)",
+        ts: now - 49,
+        expected: true,
+      },
+      {
+        name: "51 ms early (outside epsilon)",
+        ts: now - 51,
+        expected: false,
+      },
+    ];
+    for (const { name, ts, expected } of skews) {
+      const sm = {
+        getBranch: () => [
+          {
+            type: "message",
+            message: { role: "user", content: "T", timestamp: ts },
+          },
+        ],
+      };
+      expect(branchHasUserMessage(sm, "T", now), name).toBe(expected);
+    }
+    // Entries the host does not stamp carry no recency info: they are
+    // always counted (a cutoff must never turn a confirmable host into a
+    // non-confirming one).
+    const untimestamped = {
+      getBranch: () => [
+        { type: "message", message: { role: "user", content: "T" } },
+      ],
+    };
+    expect(branchHasUserMessage(untimestamped, "T", now)).toBe(true);
+    // Entry-level ISO timestamp fallback (hosts that stamp the entry but
+    // not the message).
+    const entryStamped = {
+      getBranch: () => [
+        {
+          type: "message",
+          timestamp: new Date(now - 600_000).toISOString(),
+          message: { role: "user", content: [{ type: "text", text: "T" }] },
+        },
+      ],
+    };
+    expect(branchHasUserMessage(entryStamped, "T", now)).toBe(false);
+  });
+
   it("childPipelineController: parent abort propagates down; child abort (watchdog) stays local", async () => {
     const { createPipelineController, childPipelineController } =
       await import("./pipeline.ts");
@@ -3455,6 +3566,126 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     ctx.isIdle = () => false; // a user run is active throughout
     await handlers["review-quick"](undefined, ctx);
 
+    expect(userMessages).toHaveLength(2);
+    expect(userMessages[0]).toBe(modeText);
+    expect(userMessages[1]).toContain("QUICK-REPORT");
+    expect(notifications.some((n) => n.level === "error")).toBe(false);
+  });
+
+  // Recency cutoff (observed in the wild): a re-run of the same command in
+  // the same session holds the PREVIOUS run's mode entry on the branch —
+  // byte-identical text. Confirmation must not match that stale entry:
+  // doing so "confirms" the fresh mode send instantly (before it lands),
+  // and the report is fired in the same tick as the mode message (both
+  // stamped to the same millisecond in the incident transcript).
+  it("a previous run's identical mode entry does not confirm the fresh send (recency cutoff)", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const modeText = modeUserMessage(
+      "review-quick",
+      STATIC_QUICK_REVIEW_PROMPT,
+    );
+    // A host that stamps its user entries with the host-side send
+    // timestamp (like the real host: message.timestamp = Date.now()).
+    const branch: unknown[] = [];
+    const sends: { text: string; branchLen: number }[] = [];
+    let firstDelivery = true;
+    const stampedHost = {
+      branch,
+      sends,
+      deliver: (text: string) => {
+        sends.push({ text, branchLen: branch.length });
+        const append = () =>
+          branch.push({
+            type: "message",
+            message: {
+              role: "user",
+              content: [{ type: "text", text }],
+              timestamp: Date.now(),
+            },
+          });
+        // The fresh mode send lands 10 ms out (queued behind an active
+        // turn) — the confirmation must come from THIS entry, not from
+        // the seeded stale one.
+        const delay = firstDelivery ? 10 : 0;
+        firstDelivery = false;
+        if (delay > 0) setTimeout(append, delay);
+        else append();
+      },
+    };
+    // The previous run's mode entry: identical text, 10 minutes ago.
+    branch.push(
+      {
+        type: "message",
+        message: {
+          role: "user",
+          content: [{ type: "text", text: modeText }],
+          timestamp: Date.now() - 600_000,
+        },
+      },
+      { type: "message", message: { role: "assistant", content: "..." } },
+    );
+    const { handlers } = await makePi({ host: stampedHost as HostSim });
+    const { ctx, notifications } = makeCtx({ host: stampedHost as HostSim });
+    await handlers["review-quick"](undefined, ctx);
+
+    expect(sends).toHaveLength(2);
+    expect(sends[0].text).toBe(modeText);
+    expect(sends[1].text).toContain("QUICK-REPORT");
+    // At the report's send, the FRESH mode entry is on the branch (branch
+    // grew since the mode's send). Without the recency cutoff the stale
+    // entry confirms instantly and this equality holds (same-tick send).
+    expect(sends[1].branchLen).toBeGreaterThan(sends[0].branchLen);
+    expect(notifications.some((n) => n.level === "error")).toBe(false);
+  });
+
+  // Verdict order (observed in the wild): a host went IDLE with a queued
+  // follow-up still undelivered for minutes (a host anomaly — its queue
+  // drain stalled). The old idle-first verdict read that as "lost" and
+  // re-fired; both copies then landed back to back and the model itself
+  // flagged the duplicate ("That's a duplicate delivery of the same
+  // report"). A non-empty host queue must be accepted, whatever isIdle
+  // says — re-firing in that state is what duplicates the report.
+  it("an idle host WITH a pending message is accepted (no re-fire, no duplicate, no error)", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const modeText = modeUserMessage(
+      "review-quick",
+      STATIC_QUICK_REVIEW_PROMPT,
+    );
+    // The host accepts every send into its queue (pending), holds each
+    // message far outside the delivery window (a stalled drain), and
+    // reports IDLE the whole time (the anomaly).
+    const branch: unknown[] = [];
+    const sends: { text: string; branchLen: number }[] = [];
+    let pending = 0;
+    const stalledHost = {
+      branch,
+      sends,
+      deliver: (text: string) => {
+        sends.push({ text, branchLen: branch.length });
+        pending++;
+        setTimeout(() => {
+          pending--;
+          branch.push({
+            type: "message",
+            message: { role: "user", content: [{ type: "text", text }] },
+          });
+        }, 300); // window is 100 ms (env stubbed above)
+      },
+      isIdle: () => true,
+      hasPendingMessages: () => pending > 0,
+    };
+    seedMidSession(stalledHost);
+    const { handlers, userMessages } = await makePi({
+      host: stalledHost as HostSim,
+    });
+    const { ctx, notifications } = makeCtx({ host: stalledHost as HostSim });
+    ctx.isIdle = stalledHost.isIdle;
+    ctx.hasPendingMessages = stalledHost.hasPendingMessages;
+    await handlers["review-quick"](undefined, ctx);
+
+    // The queue says "held", not "lost": exactly one mode send (no
+    // re-fire) and exactly one report — no duplicate delivery.
+    expect(sends.filter((s) => s.text === modeText)).toHaveLength(1);
     expect(userMessages).toHaveLength(2);
     expect(userMessages[0]).toBe(modeText);
     expect(userMessages[1]).toContain("QUICK-REPORT");
