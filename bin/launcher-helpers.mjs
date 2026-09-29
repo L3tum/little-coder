@@ -48,11 +48,7 @@ export function shouldAppendSystemPrompt(systemPromptPath, appendPromptPath) {
 
 export function discoverBundledExtensionArgs(
   extDir,
-  {
-    issueAgentSubagent = false,
-    subagentMode = false,
-    resolveExtensionEntry = (p) => p,
-  } = {},
+  { subagentMode = false, resolveExtensionEntry = (p) => p } = {},
 ) {
   const extArgs = [];
   if (!existsSync(extDir)) return extArgs;
@@ -66,11 +62,7 @@ export function discoverBundledExtensionArgs(
     try {
       if (statSync(subdir).isDirectory() && existsSync(idx)) {
         const resolved = resolveExtensionEntry(idx);
-        if (
-          (subagentMode || issueAgentSubagent) &&
-          isBrandingExtensionPath(resolved)
-        )
-          continue;
+        if (subagentMode && isBrandingExtensionPath(resolved)) continue;
         extArgs.push("--extension", resolved);
       }
     } catch {

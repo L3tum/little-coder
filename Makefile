@@ -24,6 +24,13 @@ format-check:
 lint:
 	npm run lint
 
+# Python lint (ruff, config in ruff.toml). Named lint-py, not lint:python:
+# a colon in a make target name is parsed as target "lint" with
+# prerequisite "python" (same reason as test-py).
+.PHONY: lint-py
+lint-py:
+	npm run lint:python
+
 # ── Type Checking ───────────────────────────────────────────────────────────
 
 .PHONY: typecheck
@@ -63,7 +70,8 @@ help:
 	@echo "  all          Run format, lint, typecheck, and test"
 	@echo "  format/fmt   Format code with Prettier"
 	@echo "  format-check Check formatting without writing (the CI gate)"
-	@echo "  lint         Lint with ESLint (ratchet: --max-warnings=285)"
+	@echo "  lint         Lint with ESLint (ratchet: --max-warnings=203)"
+	@echo "  lint-py      Lint Python with Ruff (ruff.toml)"
 	@echo "  typecheck    TypeScript type checking"
 	@echo "  test         Run vitest tests"
 	@echo "  test-py      Run Python benchmark tests (optional)"

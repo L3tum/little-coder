@@ -2,6 +2,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import {
   resolve,
@@ -40,6 +41,12 @@ export { canonicalRepoKey, isProjectTrustedFailClosed };
 // high-blast-radius commands (rm -rf, force-pushes, package publishes,
 // credential access) — not to re-prompt for every build or test. Removing
 // an entry here is a UX-vs-blast-radius policy decision: make it knowingly.
+//
+// `env` was REMOVED from this list (deliberately): unlike the enumerated
+// entries, bare `env` wraps ANY command ("env curl …", "env npx …"), so it
+// would evade the per-command restrictions (curl is restricted to
+// -I/--head, npx to `npx skills`, …) — an arbitrary-command-execution
+// bypass of the gate. `printenv` (read-only, wraps nothing) stays.
 const BUILTIN_SAFE_PREFIXES: readonly string[] = [
   // Read-only commands
   "ls",
@@ -53,7 +60,6 @@ const BUILTIN_SAFE_PREFIXES: readonly string[] = [
   "date",
   "which",
   "type",
-  "env",
   "printenv",
   "uname",
   "whoami",
@@ -91,6 +97,9 @@ const BUILTIN_SAFE_PREFIXES: readonly string[] = [
   "rg ",
   "ag ",
   "fd ",
+  // sed is "transform-only" in name only: `sed -i` performs in-place edits
+  // and passes the label — accepted because in-place edits of repo files
+  // are within the model's normal edit trust domain (see BUGS F2).
   "sed ",
   // Interpreters
   "python ",
@@ -1118,9 +1127,27 @@ export function resolveWorkspacePath(inputPath: string, cwd: string): string {
   return resolve(cwd, inputPath);
 }
 
+/**
+ * True when `target` is `root` itself or inside it. Symlink-resolving: both
+ * paths are realpath'ed, so a symlink inside the workspace that points
+ * OUTSIDE does not count as within-workspace. When realpath fails (e.g.
+ * the target does not exist yet — a new-file write), fall back to the
+ * lexical comparison of the resolved paths.
+ */
 export function isWithinWorkspace(root: string, target: string): boolean {
-  const rel = relative(resolve(root), resolve(target));
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  const lexicalRoot = resolve(root);
+  const lexicalTarget = resolve(target);
+  const within = (r: string, t: string) => {
+    const rel = relative(r, t);
+    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  };
+  try {
+    return within(realpathSync(lexicalRoot), realpathSync(lexicalTarget));
+  } catch {
+    // A missing path (not-yet-existing write target) makes realpathSync
+    // throw — the lexical comparison keeps new-file writes working.
+    return within(lexicalRoot, lexicalTarget);
+  }
 }
 
 export function hasParentTraversal(value: string): boolean {

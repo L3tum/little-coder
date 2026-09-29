@@ -56,6 +56,9 @@ export function addPiResources(args, flag, baseDir, resources) {
   for (const resource of resources) {
     if (typeof resource !== "string" || resource.length === 0) continue;
     const requestedPath = resolve(baseDir, resource);
+    // Directory-entry resolution (index.ts/package.json main/...) is only
+    // meaningful for --extension: a future --prompt-template/--theme caller
+    // must receive the exact file path it asked for, not a resolved entry.
     const resolvedPath =
       flag === "--extension"
         ? resolveExtensionEntry(requestedPath)
@@ -98,8 +101,6 @@ export function bundledPackageArgs(pkgJson, opts = {}) {
     if (!manifest || typeof manifest !== "object") continue;
     const depRoot = dirname(pkgJsonPath);
     addPiResources(args, "--extension", depRoot, manifest.extensions);
-    addPiResources(args, "--prompt-template", depRoot, manifest.prompts);
-    addPiResources(args, "--theme", depRoot, manifest.themes);
   }
 
   return args;

@@ -6,13 +6,12 @@ but internally spawns `pi --mode rpc` for benchmark runs.
 """
 from __future__ import annotations
 
+import base64
 import os
 import re
 import sys
 import uuid
-import base64
 from pathlib import Path
-from typing import Any
 
 from terminal_bench.agents.base_agent import AgentResult, BaseAgent
 from terminal_bench.agents.failure_mode import FailureMode
@@ -21,7 +20,6 @@ from terminal_bench.terminal.tmux_session import TmuxSession
 # benchmarks/ isn't a package; make imports work when TB points at this file
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from rpc_client import PiRpc  # noqa: E402
-
 
 DEFAULT_ALLOWED_TOOLS = ["bash"]
 DEFAULT_MODEL = "llamacpp/qwen3.6-35b-a3b"
@@ -231,7 +229,6 @@ class LittleCoderAgent(BaseAgent):
         failure = FailureMode.NONE
         text_out = ""
         total_in, total_out = 0, 0
-        turns = 0
 
         log_fh = None
         if logging_dir is not None:
@@ -261,7 +258,6 @@ class LittleCoderAgent(BaseAgent):
             ) as rpc:
                 result = rpc.prompt_and_collect(prompt, timeout=3600)
                 text_out = result.assistant_text
-                turns = result.turn_count
                 if log_fh:
                     log_fh.write(f"=== assistant text ===\n{text_out}\n\n")
                     for tc in result.tool_calls:

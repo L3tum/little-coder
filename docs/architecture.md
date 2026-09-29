@@ -33,7 +33,7 @@ Important extension groups:
 - **Agent workflows**: `issue-agent`, `subagent`, `plan-mode`, `mode-commands`, `reflect-skills`, `breadcrumbs`, `clear-command`.
 - **UI/monitoring**: `powerline-footer-unified`, `usage-dashboard`, `quality-monitor`, `finalize-warn`, `inspect`, `branding`, `checkpoint`, `benchmark-profiles`, `llama-cpp-provider`.
 
-Shared utilities that are used by multiple extensions belong under `.pi/extensions/_shared` or a focused extension-local module.
+Shared utilities that are used by multiple extensions belong under `.pi/extensions/_shared` or a focused extension-local module. Monitoring note: `_shared` now has bidirectional edges (documented, acyclic); watch for further upward coupling.
 
 ## Issue-agent and subagents
 
@@ -57,7 +57,7 @@ Benchmark integration lives under `benchmarks/`.
 
 ## Postinstall patches
 
-`scripts/patch-extension-notifications.mjs` patches selected third-party extension files under `node_modules` after install. This is intentionally covered by tests because upstream package updates can invalidate exact text replacements.
+`scripts/patch-extension-notifications.mjs` patches selected third-party extension files under `node_modules` after install. This is intentionally covered by tests because upstream package updates can invalidate exact text replacements. Long-term plan: upstream the plannotator patch changes; until then the text-match patches are a maintenance hotspot — re-verify them on every dependency bump (postinstall now warns explicitly when a stub is applied or a patch's expected pattern is missing).
 
 When dependencies are updated, run:
 

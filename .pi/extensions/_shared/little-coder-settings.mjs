@@ -23,6 +23,29 @@
 // improvement — this also dissolves the per-extension stale-memo trap:
 // each importer's jiti instance no longer caches).
 //
+// CANONICAL GLOBAL PRECEDENCE (single implementation, see the "GLOBAL
+// settings document" section below): the typed getters
+// (readGlobalSettingsDoc / getMaxConcurrency / getQueueMaxWaitMs /
+// getUserWaitTools) read ONLY the global file —
+// `$PI_CODING_AGENT_DIR/settings.json` or `~/.pi/agent/settings.json` —
+// with NO project (<cwd>/.pi/settings.json) scope, NO pkg-shipped scope and
+// NO trust gate. That matches the semantics every former local reader
+// (concurrency.mjs, skill-inject, subagent/settings.ts) always had for
+// these machine-wide / user-wide values; a per-repo override of
+// `max_concurrency` never existed, so nothing changes. The project → global
+// → pkg merge (resolveLittleCoderSettings / resolveKey) is a DIFFERENT, also
+// canonical, precedence for the namespace consumers (benchmark-profiles,
+// token-limit-guard, …) and is unaffected.
+//
+// Reconciliation note (2024 settings-read consolidation): the former local
+// readers diverged only in plumbing, never in values — skill-inject fell
+// back to `{}` on a missing/malformed file while concurrency.mjs fell back
+// to `null` (reconciled here: readGlobalSettingsDoc returns `null`; each
+// caller keeps its own fallback shape at its boundary), and
+// subagent/settings.ts cached on mtime-only while the others cached on
+// mtime+size (reconciled here: the shared `fileFreshnessKey`, strictly more
+// sensitive — same file, same defaults, same PI_CODING_AGENT_DIR handling).
+//
 // This dir intentionally has no `index.ts`, so the launcher's extension
 // auto-discovery skips it — it is a library imported by the real extensions.
 // No pi runtime imports here: unit-testable and cheap under jiti.
@@ -44,6 +67,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fileFreshnessKey } from "./freshness.mjs";
 import { updateSettingsFile } from "./settings-write.mjs";
 
 /**
@@ -179,6 +203,182 @@ export function resolveLittleCoderSettings(cwd) {
   const g = resolved.global ? resolved.global[key] : undefined;
   if (g !== undefined) return g;
   return resolved.pkg ? resolved.pkg[key] : undefined;
+}
+
+// ── GLOBAL settings document: the single freshness-cached reader ───────────
+// One cached read of the global settings.json document, shared by every
+// subsystem that needs a raw machine-wide / user-wide value (the typed
+// getters below, and any future importer). It replaced three independent
+// local readers that each kept their own cache of the SAME file:
+//   - concurrency.mjs's readGlobalSettingsDoc (mtime+size key, path-keyed,
+//     successful reads cached only);
+//   - skill-inject's readSettings (same keying, `{}` fallback);
+//   - subagent/settings.ts's readSettings (mtime-only key — the weakest;
+//     superseded by the mtime+size fileFreshnessKey).
+// Caching rules (unchanged from the strongest former reader):
+//   - path-keyed Map, so a PI_CODING_AGENT_DIR change between calls is a
+//     miss (never a cross-env stale hit);
+//   - key is `${mtimeMs}:${size}` via one lstat (fileFreshnessKey) — a live
+//     settings edit (the shared locked writer rewrites the file) changes the
+//     key, so the next read re-parses automatically;
+//   - ONLY successful reads are cached: a missing or malformed file returns
+//     null without caching (re-stat per call, so a fixed file is picked up);
+//   - the parsed document is returned VERBATIM (a non-object root like an
+//     array is still "successfully parsed"); shape checks live in the
+//     callers (the typed getters below, skill-inject's `{}` fallback).
+// The document is cached by reference: callers must not MUTATE it (the
+// former skill-inject reader did `s.little_coder ??= {}` on a cache miss —
+// that only ever ADDED an empty namespace, which no getter reads, so it is
+// observationally inert; new callers should treat the doc as read-only).
+
+const globalSettingsDocCache = new Map();
+
+/**
+ * Read + parse the global settings.json document
+ * (`$PI_CODING_AGENT_DIR/settings.json` or `~/.pi/agent/settings.json`),
+ * freshness-cached (see the section note above).
+ * @returns {unknown} the parsed JSON document (any root type), or null when
+ *   the file is missing or malformed (never throws; failures are never
+ *   cached).
+ */
+export function readGlobalSettingsDoc() {
+  const path = join(getAgentDir(), "settings.json");
+  const key = fileFreshnessKey(path);
+  if (key !== null) {
+    const hit = globalSettingsDocCache.get(path);
+    if (hit && hit.key === key) return hit.doc;
+  }
+  try {
+    const doc = JSON.parse(readFileSync(path, "utf-8"));
+    if (key !== null) globalSettingsDocCache.set(path, { key, doc });
+    return doc;
+  } catch {
+    return null; // missing / malformed — never cached (re-stat per call)
+  }
+}
+
+/**
+ * Test helper: drop the global-settings freshness cache so the next
+ * read re-reads disk (the freshness key normally invalidates on any real
+ * write; this is for tests that rewrite a file with identical mtime+size).
+ */
+export function clearGlobalSettingsDocCache() {
+  globalSettingsDocCache.clear();
+}
+
+// ── typed getters for machine-wide / user-wide settings ─────────────────────
+// The ONE implementation of each value (former duplicates: concurrency.mjs
+// readMaxConcurrency/readQueueMaxWaitMs/readUserWaitTools and
+// subagent/settings.ts getMaxConcurrency/getQueueMaxWaitMs — identical
+// defaults/fallbacks, now a single code path). Precedence: global file only
+// (see the CANONICAL GLOBAL PRECEDENCE note in the header). Every getter is
+// fail-safe: missing/malformed file or invalid value → the documented
+// default; none of them ever throws.
+
+/**
+ * Extract the `little_coder` namespace from a raw settings document.
+ * @param {unknown} doc
+ * @returns {Record<string, unknown> | undefined} undefined for a missing /
+ *   non-object document or a non-object `little_coder` value.
+ */
+function globalLittleCoder(doc) {
+  const ns =
+    doc && typeof doc === "object" && !Array.isArray(doc)
+      ? doc.little_coder
+      : undefined;
+  return ns && typeof ns === "object" && !Array.isArray(ns)
+    ? /** @type {Record<string, unknown>} */ (ns)
+    : undefined;
+}
+
+/** Default cap when `little_coder.max_concurrency` is missing/invalid/non-positive. */
+export const DEFAULT_MAX_CONCURRENCY = 8;
+/**
+ * Bounded queue wait (ms) — the DEFAULT when the optional
+ * `little_coder.concurrency_queue_max_wait_ms` setting is missing/invalid.
+ * Must stay finite: the bound is the nested-delegation deadlock breaker
+ * (no "wait forever").
+ */
+export const DEFAULT_QUEUE_MAX_WAIT_MS = 10 * 60 * 1000;
+/**
+ * Hard cap on the bounded queue wait (ms): 1 hour. The setting is clamped to
+ * this value so an absurdly large user setting still honors the
+ * "no wait-forever" guarantee.
+ */
+export const MAX_QUEUE_WAIT_MS = 60 * 60 * 1000;
+/**
+ * Default "user-wait" tool names: tool calls that block until a HUMAN
+ * responds (an interactive question, or a plan review in the browser). While
+ * a top-level session is blocked on such a call it does no work, so the
+ * concurrency extension releases the session's slot and re-acquires it when
+ * the call returns.
+ */
+export const DEFAULT_USER_WAIT_TOOLS = ["ask_user", "plannotator_submit_plan"];
+
+/**
+ * Read `little_coder.max_concurrency` (global machine-wide cap on
+ * concurrent pi instances) from the global settings file (freshness-cached
+ * document — see readGlobalSettingsDoc). A finite number ≥ 1 is floored to
+ * an integer; invalid / non-object / non-positive → DEFAULT_MAX_CONCURRENCY
+ * (8 — never 0, never "unlimited"). Never throws.
+ * @returns {number}
+ */
+export function getMaxConcurrency() {
+  const value = globalLittleCoder(readGlobalSettingsDoc())?.max_concurrency;
+  if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
+    return Math.floor(value);
+  }
+  return DEFAULT_MAX_CONCURRENCY;
+}
+
+/**
+ * Read `little_coder.concurrency_queue_max_wait_ms` (bounded queue wait, ms)
+ * from the global settings file (freshness-cached document). A finite number
+ * ≥ 1 is floored to an integer millisecond count and clamped to
+ * MAX_QUEUE_WAIT_MS (1 hour, never larger); missing / invalid /
+ * non-positive → DEFAULT_QUEUE_MAX_WAIT_MS (10 min). There is deliberately
+ * no "wait forever" value — the bound is the nested-delegation deadlock
+ * breaker. Re-read on every call so a live settings edit takes effect for
+ * the NEXT wait (the edit changes the file's freshness key → cache miss).
+ * Never throws.
+ * @returns {number}
+ */
+export function getQueueMaxWaitMs() {
+  const value = globalLittleCoder(
+    readGlobalSettingsDoc(),
+  )?.concurrency_queue_max_wait_ms;
+  if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
+    return Math.min(Math.floor(value), MAX_QUEUE_WAIT_MS);
+  }
+  return DEFAULT_QUEUE_MAX_WAIT_MS;
+}
+
+/**
+ * Read `little_coder.concurrency_user_wait_tools` from the global settings
+ * file (freshness-cached document): an array of trimmed, non-empty
+ * tool-name strings. Any array value is honored as the user's explicit
+ * choice — entries that are non-strings or blank are dropped, so an
+ * all-invalid array becomes `[]` (feature disabled); only missing / null /
+ * NON-array values / read failure fall back to DEFAULT_USER_WAIT_TOOLS.
+ * Re-read on every call so a live settings edit applies to the NEXT
+ * user-wait tool call (the edit changes the file's freshness key → cache
+ * miss). Never throws.
+ * @returns {string[]}
+ */
+export function getUserWaitTools() {
+  const value = globalLittleCoder(
+    readGlobalSettingsDoc(),
+  )?.concurrency_user_wait_tools;
+  if (Array.isArray(value)) {
+    // An explicit array is the user's choice: an empty array = feature
+    // disabled; invalid entries (non-strings, blank) are dropped, so an
+    // all-invalid array also filters down to [] (same effect). Only a
+    // NON-array value falls back to the default list.
+    return value
+      .filter((t) => typeof t === "string" && t.trim().length > 0)
+      .map((t) => t.trim());
+  }
+  return DEFAULT_USER_WAIT_TOOLS;
 }
 
 // ── writing the GLOBAL settings file ────────────────────────────────────────

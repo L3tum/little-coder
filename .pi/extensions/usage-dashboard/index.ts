@@ -24,15 +24,16 @@ import {
   truncateToWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { listSessionFilesAsync } from "../_shared/session-files.mjs";
 
 // =============================================================================
 // Types
 // =============================================================================
 
-interface TokenStats {
+export interface TokenStats {
   total: number;
   input: number;
   output: number;
@@ -40,36 +41,36 @@ interface TokenStats {
   cacheWrite: number;
 }
 
-interface BaseStats {
+export interface BaseStats {
   messages: number;
   cost: number;
   tokens: TokenStats;
 }
 
-interface ModelStats extends BaseStats {
+export interface ModelStats extends BaseStats {
   sessions: Set<string>;
 }
 
-interface ProviderStats extends BaseStats {
+export interface ProviderStats extends BaseStats {
   sessions: Set<string>;
   models: Map<string, ModelStats>;
 }
 
-interface TotalStats extends BaseStats {
+export interface TotalStats extends BaseStats {
   sessions: number;
 }
 
-interface Insight {
+export interface Insight {
   percent: number; // 0-100
   headline: string;
   advice: string;
 }
 
-interface PeriodInsights {
+export interface PeriodInsights {
   insights: Insight[];
 }
 
-interface RawMessage {
+export interface RawMessage {
   sessionId: string;
   timestamp: number;
   cost: number;
@@ -78,50 +79,50 @@ interface RawMessage {
   cacheWrite: number;
 }
 
-interface PeriodRawData {
+export interface PeriodRawData {
   messages: RawMessage[];
   sessionCosts: Map<string, number>;
 }
 
-interface GlobalSessionSpan {
+export interface GlobalSessionSpan {
   startMs: number;
   endMs: number;
 }
 
-interface TimeFilteredStats {
+export interface TimeFilteredStats {
   providers: Map<string, ProviderStats>;
   totals: TotalStats;
   insights: PeriodInsights;
 }
 
-interface UsageData {
+export interface UsageData {
   today: TimeFilteredStats;
   thisWeek: TimeFilteredStats;
   lastWeek: TimeFilteredStats;
   allTime: TimeFilteredStats;
 }
 
-type TabName = "today" | "thisWeek" | "lastWeek" | "allTime";
+export type TabName = "today" | "thisWeek" | "lastWeek" | "allTime";
 type ViewMode = "table" | "insights";
 
 // =============================================================================
 // Column Configuration
 // =============================================================================
 
-interface DataColumn {
+export interface DataColumn {
   label: string;
   width: number;
   dimmed?: boolean;
   getValue: (stats: BaseStats & { sessions: Set<string> | number }) => string;
 }
 
-interface TableLayoutCandidate {
+export interface TableLayoutCandidate {
   columns: DataColumn[];
   minNameWidth: number;
   compact?: boolean;
 }
 
-interface TableLayout {
+export interface TableLayout {
   columns: DataColumn[];
   nameWidth: number;
   tableWidth: number;
@@ -209,42 +210,20 @@ const TABLE_LAYOUTS: TableLayoutCandidate[] = [
 // Data Collection
 // =============================================================================
 
-function getSessionsDir(): string {
+async function getAllSessionFiles(signal?: AbortSignal): Promise<string[]> {
   // Replicate Pi's logic: respect PI_CODING_AGENT_DIR env var
   const agentDir =
     process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-  return join(agentDir, "sessions");
+  // Shared listing primitive (recursive *.jsonl walk, fail-soft); the
+  // lexicographic sort stays local.
+  const files = await listSessionFilesAsync(agentDir, {
+    recursive: true,
+    signal,
+  });
+  return files.map((f) => f.path).sort();
 }
 
-async function collectSessionFilesRecursively(
-  dir: string,
-  files: string[],
-  signal?: AbortSignal,
-): Promise<void> {
-  try {
-    const entries = await readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (signal?.aborted) return;
-      const entryPath = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await collectSessionFilesRecursively(entryPath, files, signal);
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        files.push(entryPath);
-      }
-    }
-  } catch {
-    // Skip directories we can't read
-  }
-}
-
-async function getAllSessionFiles(signal?: AbortSignal): Promise<string[]> {
-  const files: string[] = [];
-  await collectSessionFilesRecursively(getSessionsDir(), files, signal);
-  files.sort();
-  return files;
-}
-
-interface SessionMessage {
+export interface SessionMessage {
   provider: string;
   model: string;
   cost: number;
@@ -255,12 +234,12 @@ interface SessionMessage {
   timestamp: number;
 }
 
-interface ParsedSessionFile {
+export interface ParsedSessionFile {
   sessionId: string;
   messages: SessionMessage[];
 }
 
-async function parseSessionFile(
+export async function parseSessionFile(
   filePath: string,
   seenHashes: Set<string>,
   signal?: AbortSignal,
@@ -331,7 +310,7 @@ async function parseSessionFile(
 }
 
 // Helper to accumulate stats into a target
-function accumulateStats(
+export function accumulateStats(
   target: BaseStats,
   cost: number,
   tokens: {
@@ -351,15 +330,15 @@ function accumulateStats(
   target.tokens.cacheWrite += tokens.cacheWrite;
 }
 
-function emptyTokens(): TokenStats {
+export function emptyTokens(): TokenStats {
   return { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 }
 
-function emptyModelStats(): ModelStats {
+export function emptyModelStats(): ModelStats {
   return { sessions: new Set(), messages: 0, cost: 0, tokens: emptyTokens() };
 }
 
-function emptyProviderStats(): ProviderStats {
+export function emptyProviderStats(): ProviderStats {
   return {
     sessions: new Set(),
     messages: 0,
@@ -369,7 +348,7 @@ function emptyProviderStats(): ProviderStats {
   };
 }
 
-function emptyTimeFilteredStats(): TimeFilteredStats {
+export function emptyTimeFilteredStats(): TimeFilteredStats {
   return {
     providers: new Map(),
     totals: { sessions: 0, messages: 0, cost: 0, tokens: emptyTokens() },
@@ -377,11 +356,11 @@ function emptyTimeFilteredStats(): TimeFilteredStats {
   };
 }
 
-function emptyPeriodRawData(): PeriodRawData {
+export function emptyPeriodRawData(): PeriodRawData {
   return { messages: [], sessionCosts: new Map() };
 }
 
-function emptyUsageData(): UsageData {
+export function emptyUsageData(): UsageData {
   return {
     today: emptyTimeFilteredStats(),
     thisWeek: emptyTimeFilteredStats(),
@@ -390,7 +369,7 @@ function emptyUsageData(): UsageData {
   };
 }
 
-function getPeriodsForTimestamp(
+export function getPeriodsForTimestamp(
   timestamp: number,
   todayMs: number,
   weekStartMs: number,
@@ -406,7 +385,7 @@ function getPeriodsForTimestamp(
   return periods;
 }
 
-function addMessagesToUsageData(
+export function addMessagesToUsageData(
   data: UsageData,
   sessionId: string,
   messages: SessionMessage[],
@@ -502,7 +481,7 @@ function addMessagesToUsageData(
   if (sessionContributed.allTime) data.allTime.totals.sessions++;
 }
 
-async function collectUsageData(
+export async function collectUsageData(
   signal?: AbortSignal,
 ): Promise<UsageData | null> {
   const startOfToday = new Date();
@@ -590,7 +569,7 @@ const MIN_PERCENT_TO_SHOW = 1;
  * Long-running-session classification is passed in from a global pass so that a
  * session's real lifetime is used rather than the slice visible inside this period.
  */
-function computeInsights(
+export function computeInsights(
   raw: PeriodRawData,
   longSessionIds: Set<string>,
 ): PeriodInsights {
@@ -687,7 +666,9 @@ function computeInsights(
  * otherwise they would collapse into a single synthetic instant and inflate the
  * parallel count on older or incomplete logs.
  */
-function computeParallelCostWeight(messages: RawMessage[]): number | null {
+export function computeParallelCostWeight(
+  messages: RawMessage[],
+): number | null {
   const timed = messages.filter((m) => m.timestamp > 0);
   if (timed.length < MIN_MESSAGES_FOR_PARALLEL_INSIGHT) return null;
   const distinctSessions = new Set(timed.map((m) => m.sessionId));
@@ -730,13 +711,13 @@ function computeParallelCostWeight(messages: RawMessage[]): number | null {
   return parallelCost;
 }
 
-function formatThresholdTokens(n: number): string {
+export function formatThresholdTokens(n: number): string {
   if (n >= 1_000_000) return `${n / 1_000_000}M`;
   if (n >= 1_000) return `${n / 1_000}k`;
   return String(n);
 }
 
-function formatInsightPercent(p: number): string {
+export function formatInsightPercent(p: number): string {
   if (p >= 10) return `${Math.round(p)}%`;
   return `${Math.round(p * 10) / 10}%`;
 }
@@ -745,7 +726,7 @@ function formatInsightPercent(p: number): string {
 // Formatting Helpers
 // =============================================================================
 
-function formatCost(cost: number): string {
+export function formatCost(cost: number): string {
   if (cost === 0) return "-";
   if (cost < 0.01) return `$${cost.toFixed(4)}`;
   if (cost < 1) return `$${cost.toFixed(2)}`;
@@ -754,7 +735,7 @@ function formatCost(cost: number): string {
   return `$${Math.round(cost)}`;
 }
 
-function formatTokens(count: number): string {
+export function formatTokens(count: number): string {
   if (count === 0) return "-";
   if (count < 1000) return count.toString();
   if (count < 10000) return `${(count / 1000).toFixed(1)}k`;
@@ -763,28 +744,28 @@ function formatTokens(count: number): string {
   return `${Math.round(count / 1000000)}M`;
 }
 
-function formatNumber(n: number): string {
+export function formatNumber(n: number): string {
   if (n === 0) return "-";
   return n.toLocaleString();
 }
 
-function padLeft(s: string, len: number): string {
+export function padLeft(s: string, len: number): string {
   const vis = visibleWidth(s);
   if (vis >= len) return s;
   return " ".repeat(len - vis) + s;
 }
 
-function padRight(s: string, len: number): string {
+export function padRight(s: string, len: number): string {
   const vis = visibleWidth(s);
   if (vis >= len) return s;
   return s + " ".repeat(len - vis);
 }
 
-function sumColumnWidths(columns: DataColumn[]): number {
+export function sumColumnWidths(columns: DataColumn[]): number {
   return columns.reduce((sum, col) => sum + col.width, 0);
 }
 
-function fitCell(
+export function fitCell(
   s: string,
   len: number,
   align: "left" | "right" = "left",
@@ -794,18 +775,18 @@ function fitCell(
   return align === "right" ? padLeft(truncated, len) : padRight(truncated, len);
 }
 
-function clampLines(lines: string[], width: number): string[] {
+export function clampLines(lines: string[], width: number): string[] {
   return lines.map((line) => truncateToWidth(line, Math.max(width, 0)));
 }
 
-function pickFittingText(width: number, variants: string[]): string {
+export function pickFittingText(width: number, variants: string[]): string {
   for (const variant of variants) {
     if (visibleWidth(variant) <= width) return variant;
   }
   return variants[variants.length - 1] || "";
 }
 
-function getTableLayout(width: number): TableLayout {
+export function getTableLayout(width: number): TableLayout {
   const safeWidth = Math.max(width, 0);
 
   for (const candidate of TABLE_LAYOUTS) {
@@ -851,7 +832,7 @@ const TAB_LABELS: Record<TabName, string> = {
 
 const TAB_ORDER: TabName[] = ["today", "thisWeek", "lastWeek", "allTime"];
 
-class UsageComponent {
+export class UsageComponent {
   private activeTab: TabName = "allTime";
   private viewMode: ViewMode = "table";
   private data: UsageData;

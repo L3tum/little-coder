@@ -11,8 +11,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PIL import Image
-from PIL import ImageDraw
+from PIL import Image, ImageDraw
 
 ATLAS = {"columns": 8, "rows": 9, "cell_width": 192, "cell_height": 208}
 ATLAS["width"] = ATLAS["columns"] * ATLAS["cell_width"]

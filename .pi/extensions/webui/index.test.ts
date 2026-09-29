@@ -41,12 +41,33 @@ const settingMock = vi.hoisted(() => ({
   real: null as null | (() => boolean),
   fn: null as null | ReturnType<typeof vi.fn>,
 }));
+// Pass-through spy on registerMember — the LAST step of a web-child tick
+// (index.ts calls the module's exported registerMember). `done` counts
+// RESOLVED calls: by then the tick's finally (tickRunning = false) has run,
+// so `done` is a deterministic "tick finished" signal a fixed sleep cannot
+// give. (Spying updateWebUiState instead would never fire: registerMember
+// calls it via the module's INTERNAL binding, which vi.mock doesn't reach.)
+const stateSpy = vi.hoisted(() => ({
+  fn: null as null | ReturnType<typeof vi.fn>,
+  done: 0,
+}));
 vi.mock("../_shared/webui-state.mjs", async (importOriginal) => {
   const actual =
     (await importOriginal()) as typeof import("../_shared/webui-state.mjs");
   settingMock.real = actual.readWebUiSetting;
   settingMock.fn = vi.fn(actual.readWebUiSetting);
-  return { ...actual, readWebUiSetting: settingMock.fn };
+  stateSpy.fn = vi.fn(
+    async (...args: Parameters<typeof actual.registerMember>) => {
+      const r = await actual.registerMember(...args);
+      stateSpy.done += 1;
+      return r;
+    },
+  );
+  return {
+    ...actual,
+    readWebUiSetting: settingMock.fn,
+    registerMember: stateSpy.fn,
+  };
 });
 
 import { startWebUiServer } from "./server.mjs";
@@ -54,6 +75,7 @@ import {
   queueOp,
   registerMember,
   webUiStatePath,
+  getWebUiUrl,
   MAX_OWNER_AGE_MS,
   OWNER_RENEWAL_EVERY_TICKS,
   OWNER_RENEWAL_THRESHOLD_MS,
@@ -115,6 +137,22 @@ async function until(
       throw new Error(`timed out waiting for ${what}`);
     await new Promise((r) => setTimeout(r, 25));
   }
+}
+
+/** Fixed beat for spacing/time-window assertions only (never an async-state settle). */
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Poll until registerMember has RESOLVED at least `minDone` times
+ *  (a web-child tick's last step). `stateSpy.done` is incremented in the
+ *  spy wrapper AFTER the real registerMember settles — by then the tick's
+ *  finally (tickRunning = false) has run. (mock.calls/mock.results count
+ *  IN-FLIGHT async calls, which would let the next kick race tickRunning.) */
+async function untilTickDone(
+  minDone: number,
+  timeoutMs = 2000,
+  what = "tick completion",
+): Promise<void> {
+  await until(() => stateSpy.done >= minDone, timeoutMs, what);
 }
 
 interface TestCtx {
@@ -210,6 +248,10 @@ beforeEach(() => {
   delete process.env.WEBUI_PORT;
   startMock.mockReset();
   startMock.mockResolvedValue({ port: 0, close: vi.fn() });
+  if (stateSpy.fn) {
+    stateSpy.fn.mockClear();
+    stateSpy.done = 0;
+  }
 });
 
 afterEach(() => {
@@ -297,7 +339,9 @@ describe("webui extension factory", () => {
     const { handlers, piAsFactoryArg } = makeMockPi();
     extensionFactory(piAsFactoryArg);
     await fireSessionStart(handlers, makeSessionCtx());
-    await new Promise((r) => setTimeout(r, 150));
+    // The handler is fully awaited above; a short beat keeps the negative
+    // assertion from racing a stray late timer without depending on it.
+    await sleep(10);
     expect(existsSync(webUiStatePath())).toBe(false);
     expect(startMock).not.toHaveBeenCalled();
     await fireSessionShutdown(handlers);
@@ -397,7 +441,7 @@ describe("webui extension factory", () => {
     }
     tickSpy.mockRestore();
     expect(tickFn).toBeDefined();
-    await new Promise((r) => setTimeout(r, 50)); // let tick #1 fully settle
+    await sleep(10); // let tick #1 fully settle (the busy notify was its last step)
     tickFn!();
     await until(() => busyCalls().length >= 2, 3000, "second squatter notify");
     expect(busyCalls().length).toBeGreaterThanOrEqual(2);
@@ -416,10 +460,15 @@ describe("webui extension factory", () => {
     const { handlers, piAsFactoryArg } = makeMockPi();
     extensionFactory(piAsFactoryArg);
     await fireSessionStart(handlers, makeSessionCtx());
-    // Let the session_start kick run to completion (interval is 5 s away).
-    await new Promise((r) => setTimeout(r, 400));
     // The guard re-read the setting (top + pre-claim — claimOwnerIfWinner
-    // does not read it) …
+    // does not read it). The pre-claim re-read is the stale tick's last
+    // step, so once it has happened the tick has fully backed off (the
+    // fixed 400 ms settle raced this under load).
+    await until(
+      () => settingMock.fn!.mock.calls.length >= 2,
+      3000,
+      "pre-claim setting re-read",
+    );
     expect(settingMock.fn!.mock.calls.length).toBeGreaterThanOrEqual(2);
     // … and the stale tick backed off: no claim, no bind, no owner.
     expect(startMock).not.toHaveBeenCalled();
@@ -435,6 +484,32 @@ describe("webui extension factory", () => {
     const doc = JSON.parse(readFileSync(settingsPath(), "utf-8"));
     expect(doc.little_coder.web_ui).toBe(true);
     await until(() => startMock.mock.calls.length >= 1, 3000, "server start");
+    await fireSessionShutdown(handlers);
+  });
+
+  it("/web-ui on: no password → prominent OPEN warning with exact URL + red set-a-password line (Security M1)", async () => {
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    const notify = vi.fn();
+    await commands["web-ui"].handler("on", makeSessionCtx({ notify }) as never);
+    const messages = notify.mock.calls.map((c) => String(c[0]));
+    // The open (default) state must surface a prominent, multi-line warning:
+    // exact URL with port on line one, an explicit set-a-password
+    // instruction in red (\x1b[31m) on line two.
+    expect(messages).toContain(
+      `warning: ${getWebUiUrl()} is OPEN — no password set. This ` +
+        `loopback dashboard is a local control plane: ANY user or ` +
+        `process on this machine can read session transcripts, ` +
+        `prompt/steer/abort agents, and spawn children.\n` +
+        `\x1b[31mSet a password: /web-ui-password <password>\x1b[0m`,
+    );
+    // And it is typed as a warning, not a plain info note.
+    const warningCall = notify.mock.calls.find((c) =>
+      String(c[0]).includes("is OPEN — no password set"),
+    );
+    expect(warningCall).toBeDefined();
+    expect(warningCall![1]).toBe("warning");
     await fireSessionShutdown(handlers);
   });
 
@@ -659,7 +734,9 @@ describe("webui extension factory", () => {
     const { handlers, piAsFactoryArg } = makeMockPi();
     extensionFactory(piAsFactoryArg);
     await fireSessionStart(handlers, makeSessionCtx({ mode: "json" }));
-    await new Promise((r) => setTimeout(r, 150));
+    // The handler is fully awaited above; a short beat keeps the negative
+    // assertion from racing a stray late timer without depending on it.
+    await sleep(10);
     const st = readState();
     expect(st?.members ?? []).toEqual([]);
     await fireSessionShutdown(handlers);
@@ -735,10 +812,15 @@ describe("webui extension factory", () => {
     expect(tickFn).toBeDefined();
     // Ticks #2-#5: within the grace window — still alive (a brief
     // ownerless fleet is NOT an orphan).
+    // Tick #1's registerMember (updateWebUiState) has RESOLVED → the tick's
+    // finally has run → the manual kicks below can't be swallowed by the
+    // tickRunning guard (a fixed sleep raced this under load).
+    await untilTickDone(1, 2000, "tick #1 done");
     for (let i = 0; i < 4; i++) {
       tickFn!();
-      // Settle so the next kick isn't swallowed by the tickRunning guard.
-      await new Promise((r) => setTimeout(r, 150));
+      // Settle on the tick's LAST step (registerMember → updateWebUiState)
+      // so the next kick isn't swallowed by the tickRunning guard.
+      await untilTickDone(i + 2, 2000, `tick #${i + 2} settled`);
       expect(shutdown).not.toHaveBeenCalled();
     }
     // Tick #6 (6 consecutive mismatches = one full staleness window) →
@@ -800,11 +882,17 @@ describe("webui extension factory", () => {
     }
     tickSpy.mockRestore();
     expect(tickFn).toBeDefined();
+    // Tick #1's registerMember (updateWebUiState) has RESOLVED → the tick's
+    // finally has run → the manual kicks below can't be swallowed by the
+    // tickRunning guard (a fixed sleep raced this under load).
+    await untilTickDone(1, 2000, "tick #1 done");
     for (let i = 0; i < 6; i++) {
       tickFn!(); // ticks #2-#7
-      await new Promise((r) => setTimeout(r, 150)); // settle
+      // Settle on the tick's LAST step (registerMember → updateWebUiState)
+      // instead of a fixed sleep that raced the tickRunning guard.
+      await untilTickDone(i + 2, 2000, `tick #${i + 2} settled`);
     }
-    await new Promise((r) => setTimeout(r, 150));
+    await sleep(10);
     expect(shutdown).not.toHaveBeenCalled();
     owner.kill("SIGKILL");
     await fireSessionShutdown(handlers);
@@ -1174,8 +1262,10 @@ describe("webui extension factory", () => {
       expect(rpcMocks.close).toHaveBeenCalled();
     } else {
       // non-quit (in-process replacement OR malformed): no latch, no
-      // stopAll — the server stays up for the new session.
-      await new Promise((r) => setTimeout(r, 200)); // settle window
+      // stopAll — the server stays up for the new session. The handler is
+      // fully awaited above; a short beat keeps the negative assertion
+      // from racing a stray late timer without depending on it.
+      await sleep(10); // settle window
       expect(firstHandle.close).not.toHaveBeenCalled();
       expect(rpcMocks.close).not.toHaveBeenCalled();
       // Tear down cleanly (fresh factory per case; quit latches).

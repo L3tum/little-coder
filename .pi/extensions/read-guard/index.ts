@@ -1,5 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { harnessIntervention } from "../_shared/intervention.ts";
+import { estimateTokens } from "../_shared/token-estimate.ts";
+
+// Re-exported for read-guard's importers/tests (existing import path):
+// the canonical implementation lives in _shared/token-estimate.ts.
+export { estimateTokens };
 
 // Harness intervention: trim a `read` result that would overflow the context window.
 //
@@ -37,11 +42,6 @@ export const FALLBACK_FRACTION = 0.5;
 // 0 = trim only on literal overflow; raise it to trim slightly earlier and leave
 // the model headroom to act on the 30 lines.
 export const RESERVE = 0;
-
-/** chars→tokens estimate. Same 3.5 ratio as local/context_manager.estimate_tokens. */
-export function estimateTokens(chars: number): number {
-  return Math.ceil(chars / 3.5);
-}
 
 /** First `n` lines of `text`, preserving pi's `cat -n` line-number prefixes so
  *  the model keeps a real structural view. Safe when text has fewer than n. */

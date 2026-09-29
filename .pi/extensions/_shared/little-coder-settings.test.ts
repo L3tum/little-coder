@@ -7,6 +7,7 @@ import {
   readFileSync,
   existsSync,
   statSync,
+  utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +20,15 @@ import {
   resolveKey,
   resolveLittleCoderSettings,
   updateGlobalSettings,
+  readGlobalSettingsDoc,
+  clearGlobalSettingsDocCache,
+  getMaxConcurrency,
+  getQueueMaxWaitMs,
+  getUserWaitTools,
+  DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_QUEUE_MAX_WAIT_MS,
+  MAX_QUEUE_WAIT_MS,
+  DEFAULT_USER_WAIT_TOOLS,
 } from "./little-coder-settings.mjs";
 
 const tmpRoots: string[] = [];
@@ -321,6 +331,222 @@ describe("updateGlobalSettings", () => {
 describe("mergeNamespaces", () => {
   it("handles all-null scopes", () => {
     expect(mergeNamespaces(null, null, null)).toEqual({});
+  });
+});
+
+describe("readGlobalSettingsDoc (shared freshness-cached reader)", () => {
+  const settingsPath = () => join(getAgentDir(), "settings.json");
+
+  it("returns null for a missing file", () => {
+    expect(readGlobalSettingsDoc()).toBeNull();
+  });
+
+  it("returns the parsed document verbatim", () => {
+    writeJson(settingsPath(), {
+      a: 1,
+      little_coder: { max_concurrency: 4 },
+    });
+    expect(readGlobalSettingsDoc()).toEqual({
+      a: 1,
+      little_coder: { max_concurrency: 4 },
+    });
+  });
+
+  it("returns null for a malformed file (and never caches the failure)", () => {
+    writeRaw(settingsPath(), "{not-json");
+    expect(readGlobalSettingsDoc()).toBeNull();
+    // A fixed file is picked up on the next read (the failed read was not
+    // cached — the freshness key changed, and failures are never stored).
+    writeJson(settingsPath(), { a: 2 });
+    expect(readGlobalSettingsDoc()).toEqual({ a: 2 });
+  });
+
+  it("serves a cached document until the file's mtime/size changes", () => {
+    // Pin mtimes to fixed INTEGER-epoch seconds: a mtimeMs/1000 → utimesSync
+    // round-trip loses ~1 µs of floating-point precision, which would change
+    // the mtimeMs key and turn a guaranteed hit into a re-read.
+    const T = 1700000000;
+    writeJson(settingsPath(), { v: 1 });
+    utimesSync(settingsPath(), T, T);
+    const first = readGlobalSettingsDoc();
+    expect(first).toEqual({ v: 1 });
+    // Same bytes re-written with the SAME pinned mtime → the mtime+size key
+    // is byte-identical → a GUARANTEED cache hit (deterministic even when
+    // the two writes land in the same millisecond — or not).
+    writeJson(settingsPath(), { v: 1 });
+    utimesSync(settingsPath(), T, T);
+    expect(readGlobalSettingsDoc()).toBe(first); // same cached reference
+    // A live edit changes the key (different size here) → the next read
+    // re-parses.
+    writeJson(settingsPath(), { v: 2, extra: true });
+    expect(readGlobalSettingsDoc()).toEqual({ v: 2, extra: true });
+  });
+
+  it("is path-keyed: a PI_CODING_AGENT_DIR change is always a miss", () => {
+    writeJson(settingsPath(), { which: "a" });
+    expect(readGlobalSettingsDoc()).toEqual({ which: "a" });
+    const other = mkTmp("agent-b");
+    process.env.PI_CODING_AGENT_DIR = other;
+    expect(readGlobalSettingsDoc()).toBeNull(); // fresh path → no stale hit
+  });
+
+  it("clearGlobalSettingsDocCache forces a re-read", () => {
+    writeJson(settingsPath(), { v: 1 });
+    expect(readGlobalSettingsDoc()).toEqual({ v: 1 });
+    clearGlobalSettingsDocCache();
+    expect(readGlobalSettingsDoc()).toEqual({ v: 1 }); // re-read from disk
+  });
+});
+
+describe("getMaxConcurrency (canonical max_concurrency reader)", () => {
+  const settingsPath = () => join(getAgentDir(), "settings.json");
+
+  it("defaults to 8 when the settings file is missing", () => {
+    expect(getMaxConcurrency()).toBe(DEFAULT_MAX_CONCURRENCY);
+    expect(getMaxConcurrency()).toBe(8);
+  });
+
+  it("returns a valid positive integer", () => {
+    writeJson(settingsPath(), { little_coder: { max_concurrency: 3 } });
+    expect(getMaxConcurrency()).toBe(3);
+  });
+
+  it("falls back to the default for invalid values", () => {
+    for (const bad of [0, -1, "eight", null, "3"]) {
+      writeJson(settingsPath(), { little_coder: { max_concurrency: bad } });
+      expect(getMaxConcurrency()).toBe(DEFAULT_MAX_CONCURRENCY);
+    }
+  });
+
+  it("ignores non-object settings roots and a non-object little_coder", () => {
+    writeRaw(settingsPath(), "[1, 2]");
+    expect(getMaxConcurrency()).toBe(DEFAULT_MAX_CONCURRENCY);
+    writeJson(settingsPath(), { little_coder: "oops" });
+    expect(getMaxConcurrency()).toBe(DEFAULT_MAX_CONCURRENCY);
+    writeRaw(settingsPath(), "{not json");
+    expect(getMaxConcurrency()).toBe(DEFAULT_MAX_CONCURRENCY);
+  });
+
+  it("floors a fractional value >= 1", () => {
+    writeJson(settingsPath(), { little_coder: { max_concurrency: 7.9 } });
+    expect(getMaxConcurrency()).toBe(7);
+  });
+
+  it("re-reads on a live settings edit (freshness cache invalidates)", () => {
+    // The two documents have the SAME size, so only an mtime change can
+    // invalidate the freshness key: pin explicit integer-second mtimes so
+    // the "later edit" is deterministic (no same-millisecond flake).
+    const p = settingsPath();
+    writeJson(p, { little_coder: { max_concurrency: 2 } });
+    utimesSync(p, 1700000000, 1700000000);
+    expect(getMaxConcurrency()).toBe(2);
+    writeJson(p, { little_coder: { max_concurrency: 6 } });
+    utimesSync(p, 1700000010, 1700000010);
+    expect(getMaxConcurrency()).toBe(6);
+  });
+});
+
+describe("getQueueMaxWaitMs (canonical queue-wait reader)", () => {
+  const settingsPath = () => join(getAgentDir(), "settings.json");
+
+  it("defaults to the 10-minute constant when the setting is missing", () => {
+    expect(getQueueMaxWaitMs()).toBe(DEFAULT_QUEUE_MAX_WAIT_MS);
+    expect(getQueueMaxWaitMs()).toBe(10 * 60 * 1000);
+  });
+
+  it("returns a valid positive value in ms", () => {
+    writeJson(settingsPath(), {
+      little_coder: { concurrency_queue_max_wait_ms: 2500 },
+    });
+    expect(getQueueMaxWaitMs()).toBe(2500);
+  });
+
+  it("floors a fractional value", () => {
+    writeJson(settingsPath(), {
+      little_coder: { concurrency_queue_max_wait_ms: 2500.9 },
+    });
+    expect(getQueueMaxWaitMs()).toBe(2500);
+  });
+
+  it("falls back to the default for invalid / non-positive values", () => {
+    for (const bad of [0, -1, "ten", null, "2500", Infinity]) {
+      writeJson(settingsPath(), {
+        little_coder: { concurrency_queue_max_wait_ms: bad },
+      });
+      expect(getQueueMaxWaitMs()).toBe(DEFAULT_QUEUE_MAX_WAIT_MS);
+    }
+  });
+
+  it("clamps an oversized value to MAX_QUEUE_WAIT_MS (1 hour)", () => {
+    writeJson(settingsPath(), {
+      little_coder: { concurrency_queue_max_wait_ms: 1e18 },
+    });
+    expect(getQueueMaxWaitMs()).toBe(MAX_QUEUE_WAIT_MS);
+  });
+
+  it("returns a valid mid value below the cap as-is", () => {
+    writeJson(settingsPath(), {
+      little_coder: { concurrency_queue_max_wait_ms: 5 * 60 * 1000 },
+    });
+    expect(getQueueMaxWaitMs()).toBe(5 * 60 * 1000);
+  });
+});
+
+describe("getUserWaitTools (canonical user-wait tools reader)", () => {
+  const settingsPath = () => join(getAgentDir(), "settings.json");
+
+  it("defaults to ask_user + plannotator_submit_plan when the setting is missing", () => {
+    expect(getUserWaitTools()).toEqual(["ask_user", "plannotator_submit_plan"]);
+    expect(getUserWaitTools()).toEqual(DEFAULT_USER_WAIT_TOOLS);
+  });
+
+  it("returns a valid list as-is (trimmed)", () => {
+    writeJson(settingsPath(), {
+      little_coder: { concurrency_user_wait_tools: [" ask_user ", "myTool"] },
+    });
+    expect(getUserWaitTools()).toEqual(["ask_user", "myTool"]);
+  });
+
+  it("honors an EXPLICIT empty array (feature disabled)", () => {
+    writeJson(settingsPath(), {
+      little_coder: { concurrency_user_wait_tools: [] },
+    });
+    expect(getUserWaitTools()).toEqual([]);
+  });
+
+  it("drops invalid entries (non-strings, blank strings)", () => {
+    writeJson(settingsPath(), {
+      little_coder: {
+        concurrency_user_wait_tools: ["ask_user", 42, "  ", null],
+      },
+    });
+    expect(getUserWaitTools()).toEqual(["ask_user"]);
+  });
+
+  it("returns [] (feature disabled) when ALL entries are invalid", () => {
+    writeJson(settingsPath(), {
+      little_coder: {
+        concurrency_user_wait_tools: [42, null, "  "],
+      },
+    });
+    expect(getUserWaitTools()).toEqual([]);
+  });
+
+  it("falls back to the default for non-array values", () => {
+    for (const bad of ["ask_user", 42, null, { ask_user: true }]) {
+      writeJson(settingsPath(), {
+        little_coder: { concurrency_user_wait_tools: bad },
+      });
+      expect(getUserWaitTools()).toEqual([
+        "ask_user",
+        "plannotator_submit_plan",
+      ]);
+    }
+  });
+
+  it("falls back to the default on a malformed settings file", () => {
+    writeRaw(settingsPath(), "{not-json");
+    expect(getUserWaitTools()).toEqual(["ask_user", "plannotator_submit_plan"]);
   });
 });
 

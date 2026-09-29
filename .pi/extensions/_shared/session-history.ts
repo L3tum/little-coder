@@ -1,8 +1,9 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { fileFreshnessKey } from "./freshness.mjs";
+import { listSessionFiles } from "./session-files.mjs";
 
 export interface SessionTurn {
   role: string;
@@ -26,17 +27,11 @@ export function agentDir(): string {
   return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
 
-function walkJsonl(dir: string, out: string[] = []): string[] {
-  if (!existsSync(dir)) return out;
-  for (const name of readdirSync(dir).sort()) {
-    const path = join(dir, name);
-    try {
-      const st = statSync(path);
-      if (st.isDirectory()) walkJsonl(path, out);
-      else if (name.endsWith(".jsonl")) out.push(path);
-    } catch {}
-  }
-  return out;
+function walkJsonl(agentDir: string): string[] {
+  // Shared listing primitive (sorted-name DFS, *.jsonl filter, fail-soft);
+  // the parse/sort post-processing below stays local. Takes the AGENT dir —
+  // the primitive appends `/sessions` itself.
+  return listSessionFiles(agentDir, { recursive: true }).map((f) => f.path);
 }
 
 function eventText(obj: any): string {
@@ -174,8 +169,7 @@ export async function parseSessionFileAsync(
 }
 
 export function discoverSessions(base = agentDir()): SessionOutline[] {
-  const dir = join(base, "sessions");
-  return walkJsonl(dir)
+  return walkJsonl(base)
     .map(cachedParseSessionFile)
     .filter((x): x is SessionOutline => !!x)
     .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
@@ -184,8 +178,7 @@ export function discoverSessions(base = agentDir()): SessionOutline[] {
 export async function discoverSessionsAsync(
   base = agentDir(),
 ): Promise<SessionOutline[]> {
-  const dir = join(base, "sessions");
-  const paths = walkJsonl(dir);
+  const paths = walkJsonl(base);
   const results = await Promise.all(
     paths.map((p) => cachedParseSessionFileAsync(p)),
   );

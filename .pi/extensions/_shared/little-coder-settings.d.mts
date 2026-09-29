@@ -31,6 +31,24 @@ export interface LittleCoderNamespace {
   bash_allow?: unknown;
   /** false disables token-limit auto-continue (see token-limit-guard). */
   token_limit_auto_continue?: unknown;
+  /**
+   * Global machine-wide cap on concurrent pi instances (default 8 — see
+   * getMaxConcurrency). Read from the GLOBAL file only.
+   */
+  max_concurrency?: unknown;
+  /**
+   * Bounded queue wait in ms before a queued request degrades to running
+   * uncounted (default 10 min, clamped to 1 hour — see getQueueMaxWaitMs).
+   * Read from the GLOBAL file only.
+   */
+  concurrency_queue_max_wait_ms?: unknown;
+  /**
+   * Array of tool names that block on human feedback; while blocked the
+   * concurrency extension releases the session's slot (default
+   * ["ask_user", "plannotator_submit_plan"] — see getUserWaitTools). Read
+   * from the GLOBAL file only.
+   */
+  concurrency_user_wait_tools?: unknown;
   [key: string]: unknown;
 }
 
@@ -107,6 +125,56 @@ export function resolveKey(
   key: string,
   trusted: boolean,
 ): unknown;
+
+// ── GLOBAL settings document: the single freshness-cached reader ──────────
+// The typed getters below read ONLY the global file
+// ($PI_CODING_AGENT_DIR/settings.json or ~/.pi/agent/settings.json) — no
+// project/pkg scope, no trust gate (see the .mjs header's CANONICAL GLOBAL
+// PRECEDENCE note). They are the single implementation of the values the
+// former local readers (concurrency.mjs, skill-inject, subagent/settings.ts)
+// each re-derived; every getter is fail-safe (default on missing/malformed
+// file or invalid value) and never throws.
+
+/** Default cap when `little_coder.max_concurrency` is missing/invalid/non-positive. */
+export const DEFAULT_MAX_CONCURRENCY: number;
+/** Bounded queue wait default (ms) — 10 minutes; must stay finite. */
+export const DEFAULT_QUEUE_MAX_WAIT_MS: number;
+/** Hard cap on the bounded queue wait (ms) — 1 hour. */
+export const MAX_QUEUE_WAIT_MS: number;
+/** Default user-wait tool names (["ask_user", "plannotator_submit_plan"]). */
+export const DEFAULT_USER_WAIT_TOOLS: string[];
+
+/**
+ * Read + parse the global settings.json document, freshness-cached
+ * (path-keyed `${mtimeMs}:${size}` key; only successful reads cached; a
+ * missing/malformed file returns null and is never cached). The parsed
+ * document is returned verbatim (any JSON root type) — shape checks live in
+ * the callers. Treat the returned object as read-only (cached by reference).
+ */
+export function readGlobalSettingsDoc(): Record<string, unknown> | null;
+
+/** Test helper: drop the global-settings freshness cache. */
+export function clearGlobalSettingsDocCache(): void;
+
+/**
+ * `little_coder.max_concurrency` (global machine-wide cap): finite number ≥
+ * 1 floored to an integer; invalid/non-positive → DEFAULT_MAX_CONCURRENCY (8).
+ */
+export function getMaxConcurrency(): number;
+
+/**
+ * `little_coder.concurrency_queue_max_wait_ms` (ms): finite number ≥ 1
+ * floored and clamped to MAX_QUEUE_WAIT_MS; missing/invalid →
+ * DEFAULT_QUEUE_MAX_WAIT_MS (10 min).
+ */
+export function getQueueMaxWaitMs(): number;
+
+/**
+ * `little_coder.concurrency_user_wait_tools`: an array of trimmed, non-empty
+ * tool-name strings (an explicit empty/all-invalid array → [], feature
+ * disabled); non-array/missing → DEFAULT_USER_WAIT_TOOLS.
+ */
+export function getUserWaitTools(): string[];
 
 export interface SettingsUpdateResult {
   ok: boolean;

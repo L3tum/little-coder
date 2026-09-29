@@ -256,8 +256,16 @@ function buildForkSessionSnapshotJsonl(
   if (!header || typeof header !== "object") return null;
 
   const branchEntries = sessionManager.getBranch();
-  const lines = [JSON.stringify(header)];
-  for (const entry of branchEntries) lines.push(JSON.stringify(entry));
+  const lines: string[] = [JSON.stringify(header)];
+  for (const entry of branchEntries) {
+    // Branch entries can be undefined/null (partial in-memory sessions) —
+    // JSON.stringify(undefined) yields the JS value `undefined`, which the
+    // join below would render as a literal `undefined` JSONL line. Skip
+    // entries that do not serialize to a JSON string.
+    if (entry === null || entry === undefined) continue;
+    const line = JSON.stringify(entry);
+    if (typeof line === "string") lines.push(line);
+  }
   return `${lines.join("\n")}\n`;
 }
 

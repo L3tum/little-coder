@@ -13,6 +13,11 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseSkillFile } from "./frontmatter.ts";
+import {
+  getAgentDir,
+  readGlobalSettingsDoc,
+} from "../_shared/little-coder-settings.mjs";
+import { estimateTokens } from "../_shared/token-estimate.ts";
 import { updateSettingsFile } from "../_shared/settings-write.mjs";
 
 export interface SkillEntry {
@@ -95,14 +100,20 @@ function userSkillsRoot(): string {
 }
 
 function settingsPath(): string {
-  return join(homedir(), ".pi", "agent", "settings.json");
+  // Same $PI_CODING_AGENT_DIR convention as the launcher, _shared, subagent
+  // and permission-gate: getAgentDir() honors the env var (with `~`
+  // expansion), falling back to ~/.pi/agent when unset.
+  return join(getAgentDir(), "settings.json");
 }
+// Single shared freshness-cached reader (path-keyed mtime/size key, only
+// successful reads cached — see _shared/little-coder-settings.mjs
+// readGlobalSettingsDoc). It replaced this module's former local
+// settingsDocCache (identical keying) so all extensions share ONE cache of
+// the same file. The `{}` fallback on a missing/malformed file is kept at
+// THIS boundary: the shared reader returns null, and `{}` is what the
+// littleCoderSettings()/persistedBudget() callers have always seen.
 function readSettings(): any {
-  try {
-    return JSON.parse(readFileSync(settingsPath(), "utf-8"));
-  } catch {
-    return {};
-  }
+  return readGlobalSettingsDoc() ?? {};
 }
 async function writeSettings(
   settings: any,
@@ -363,9 +374,10 @@ function buildBlock(tools: SkillEntry[], refs: SkillEntry[]): string {
   return out;
 }
 
-function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 3.5);
-}
+// Canonical chars→tokens estimate — the single shared implementation
+// (_shared/token-estimate.ts, the same 3.5 chars/token ratio read-guard
+// used to own). Replaces the former local copy, which was semantically
+// identical (Math.ceil(text.length / 3.5) vs Math.ceil(chars / 3.5)).
 
 function explicitSkillPrompt(skill: SkillEntry): string {
   const title = skill.targetTool ?? skill.name;
@@ -647,7 +659,7 @@ export default function (pi: ExtensionAPI) {
     );
     const basePrompt = event.systemPrompt ?? "";
     const contextLimit: number = opts.contextLimit ?? 8192;
-    if (estimateTokens(basePrompt) > contextLimit * 0.4) {
+    if (estimateTokens(basePrompt.length) > contextLimit * 0.4) {
       try {
         ctx.ui?.notify?.(
           `skill-inject: base prompt exceeds 40% context limit (${contextLimit}); skipping skill injection this turn`,
@@ -695,7 +707,7 @@ export default function (pi: ExtensionAPI) {
         : { selected: [], skippedBudget: [], suppressedRecent: [] };
     const tools = toolSelection.selected;
     const researchTask = looksLikeResearchTask(prompt);
-    const contextTokens = estimateTokens(basePrompt);
+    const contextTokens = estimateTokens(basePrompt.length);
     const shouldWarnLong =
       (contextTokens > contextLimit * 0.75 || userTurn >= 16) &&
       userTurn - longConversationLastWarnTurn >= 6;

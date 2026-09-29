@@ -14,15 +14,14 @@ import os
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from pathlib import Path
-from unittest.mock import patch, MagicMock, PropertyMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from rpc_client import PiRpc, _extension_paths, REPO_ROOT, TB_SHELL_PREFIX, PromptResult  # noqa: E402
+from rpc_client import REPO_ROOT, TB_SHELL_PREFIX, PiRpc, _extension_paths  # noqa: E402
 
 PI_BIN = REPO_ROOT / "node_modules" / ".bin" / "pi"
 
@@ -362,7 +361,7 @@ def test_close_kills_on_timeout():
 
 
 def test_context_manager_calls_close():
-    with patch.object(PiRpc, "__init__", return_value=None) as mock_init:
+    with patch.object(PiRpc, "__init__", return_value=None):
         rpc = PiRpc.__new__(PiRpc)
         rpc._closed = False
         rpc._proc = MagicMock()

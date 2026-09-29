@@ -112,8 +112,18 @@ export function registerWebUiCommands(
             "info",
           );
           if (storedHash === null) {
+            // Security M1: the open (no-password) state is the DEFAULT, so
+            // this warning must be prominent: the exact URL with port plus
+            // an explicit red set-a-password line. The TUI renders notify()
+            // text through an ANSI-capable text component (ink Text + chalk
+            // theme — see showWarning in pi-coding-agent interactive mode),
+            // so \x1b[31m red is honored.
             say(
-              "warning: the dashboard on 127.0.0.1 is a local control plane — ANY user or process on this machine can read session transcripts, prompt/steer/abort agents, and spawn children. On a shared machine set a password: /web-ui-password <password>",
+              `warning: ${getWebUiUrl()} is OPEN — no password set. This ` +
+                `loopback dashboard is a local control plane: ANY user or ` +
+                `process on this machine can read session transcripts, ` +
+                `prompt/steer/abort agents, and spawn children.\n` +
+                `\x1b[31mSet a password: /web-ui-password <password>\x1b[0m`,
               "warning",
             );
           } else if (!passwordValid) {

@@ -1068,6 +1068,67 @@ describe("runAgent streaming update coalescing", () => {
     await new Promise((r) => setTimeout(r, 350));
     expect(updates).toHaveLength(0);
   });
+
+  it("accumulates a multi-chunk stderr stream as the exact concatenated text", async () => {
+    // The stderr field is built from a chunk array + single join (the old
+    // `+=` per chunk was O(n²)): a multi-chunk stream must end up as the
+    // EXACT concatenation — no loss, no duplication.
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        child.stderr.emit("data", Buffer.from("part one — "));
+        child.stderr.emit("data", Buffer.from("part two — "));
+        child.stderr.emit("data", Buffer.from("part three\n"));
+        child.emit("close", 1, null);
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toBe("part one — part two — part three\n");
+  });
+
+  it("appends the signal line with a newline separator when stderr already has content", async () => {
+    // The close-by-signal append site keeps the old
+    // `(stderr.trim() ? "\n" : "")` prefix semantics on the joined text.
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        child.stderr.emit("data", Buffer.from("output before kill\n"));
+        child.emit("close", null, "SIGTERM");
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(143);
+    expect(result.stderr).toBe(
+      "output before kill\n\nProcess killed by signal SIGTERM.",
+    );
+  });
+
+  it("appends the signal line WITHOUT a leading newline when stderr is empty", async () => {
+    // …and the same prefix logic on the empty side (no "\n" prepended when
+    // the joined text trims to nothing).
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        child.emit("close", null, "SIGTERM");
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(143);
+    expect(result.stderr).toBe("Process killed by signal SIGTERM.");
+  });
 });
 
 // ---------------------------------------------------------------------------

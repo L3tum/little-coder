@@ -860,6 +860,9 @@ export function applyPostinstallPatches(
     if (current === stub.content) continue; // already patched
     try {
       writeFileSync(file, stub.content);
+      console.warn(
+        `[postinstall] stubbed ${stub.path.join("/")} — provider file disabled/stubbed by little-coder postinstall (${stub.name})`,
+      );
       console.log(`[postinstall] applied file stub: ${stub.name}`);
     } catch (e) {
       failed.push({ name: stub.name, error: e });
@@ -875,6 +878,14 @@ export function applyPostinstallPatches(
     try {
       next = applyTextPatch(current, patch);
     } catch (e) {
+      if (String(e.message).includes("expected text not found")) {
+        // Upstream reformatted the file: the patch is skipped (failures are
+        // collected, not thrown) — surface that explicitly instead of
+        // letting it ride silently inside the FATAL block.
+        console.warn(
+          `[postinstall] patch skipped: pattern not found in ${patch.path.join("/")} — upstream may have changed; verify behavior (patch: ${patch.name})`,
+        );
+      }
       console.warn(`postinstall patch failed: ${e.message}`);
       failed.push({ name: patch.name, error: e });
       continue;

@@ -198,6 +198,22 @@ export interface RalphRun {
 }
 
 const activeRuns = new Map<string, RalphRun>();
+/**
+ * Monotonic per-process sequence for activeRuns keys. The session key alone
+ * is NOT unique by construction: in-memory sessions all resolve to
+ * "in-memory", so two such sessions in one process would collide on the
+ * same key — the second start would clobber the first run's entry, and the
+ * first run's later detach would then evict the SECOND run (making it
+ * un-stoppable via /ralph-stop). The sequence makes every key unique by
+ * construction; lookups match on the run's sessionKey instead.
+ */
+let activeRunSeq = 0;
+
+/** Collision-proof activeRuns key: session key + unique sequence. */
+function activeRunKey(sessionKey: string): string {
+  activeRunSeq += 1;
+  return `${sessionKey}#${activeRunSeq}`;
+}
 
 /** Session key for module state (header id, or a stable in-memory key). */
 export function ralphSessionKey(
@@ -214,7 +230,15 @@ export function ralphSessionKey(
 export function getActiveRalphRun(
   sessionManager?: { getHeader?: () => unknown } | null,
 ): RalphRun | undefined {
-  return activeRuns.get(ralphSessionKey(sessionManager));
+  const key = ralphSessionKey(sessionManager);
+  // Newest-first: when (pathologically) several runs share a session key,
+  // the last started one wins — the same winner the old single-key Map
+  // returned after its overwrite. The map is tiny (one entry per active
+  // run), so a scan is the price of a collision-proof key.
+  for (const run of [...activeRuns.values()].reverse()) {
+    if (run.sessionKey === key) return run;
+  }
+  return undefined;
 }
 
 /** Test helper: drop module state between runs. */
@@ -720,7 +744,7 @@ export function startRalphRun(
   run.progressPath = progressPathFor(dir, run.runId, sessionKey);
   ensureProgressFile(run);
   appendLedgerEntry(pi, run, "start", "running");
-  activeRuns.set(sessionKey, run);
+  activeRuns.set(activeRunKey(sessionKey), run);
   setRalphStatus(ctx, run);
   return run;
 }
@@ -738,7 +762,15 @@ export function clearRalphStatus(ctx: ExtensionContext): void {
 }
 
 function detachRun(run: RalphRun): void {
-  activeRuns.delete(run.sessionKey);
+  // Identity-based removal: the map key is a collision-proof sequence key
+  // (see activeRunKey), so detach by the run object, not the session key —
+  // a shared session key must never evict a DIFFERENT run's entry.
+  for (const [key, r] of activeRuns) {
+    if (r === run) {
+      activeRuns.delete(key);
+      return;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

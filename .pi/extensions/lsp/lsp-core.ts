@@ -7,7 +7,9 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { createHash } from "node:crypto";
 import { pathToFileURL, fileURLToPath } from "node:url";
+import { fileFreshnessKey } from "../_shared/freshness.mjs";
 import {
   createMessageConnection,
   StreamMessageReader,
@@ -93,11 +95,22 @@ interface OpenFile {
   lastAccess: number;
 }
 
+/**
+ * Per-(client, file) sync cache entry: what the server last received and the
+ * on-disk freshness key that was valid when it was sent. Used to skip the
+ * full file re-read + full-content didChange on unchanged query ops.
+ */
+interface SyncedFile {
+  freshnessKey: string | null;
+  contentHash: string;
+}
+
 interface LSPClient {
   connection: MessageConnection;
   process: ChildProcessWithoutNullStreams;
   diagnostics: Map<string, Diagnostic[]>;
   openFiles: Map<string, OpenFile>;
+  synced: Map<string, SyncedFile>;
   listeners: Map<string, Array<() => void>>;
   stderr: string[];
   capabilities?: any;
@@ -706,11 +719,12 @@ export async function shutdownManager(): Promise<void> {
  * diagnostics map can no longer outlive the openFiles entry.
  */
 export function forgetClosedFile(
-  client: Pick<LSPClient, "openFiles" | "diagnostics">,
+  client: Pick<LSPClient, "openFiles" | "diagnostics" | "synced">,
   absPath: string,
 ): void {
   client.openFiles.delete(absPath);
   client.diagnostics.delete(absPath);
+  client.synced.delete(absPath);
 }
 
 // LSP Manager
@@ -809,6 +823,7 @@ export class LSPManager {
         process: handle.process,
         diagnostics: new Map(),
         openFiles: new Map(),
+        synced: new Map(),
         listeners: new Map(),
         stderr,
         root,
@@ -968,6 +983,12 @@ export class LSPManager {
     }
   }
 
+  /** sha256 of file content; equality with the last-synced hash means an
+   * mtime/size-only touch that did not change what the server holds. */
+  private static hashContent(content: string): string {
+    return createHash("sha256").update(content).digest("hex");
+  }
+
   private explainNoLsp(absPath: string): string {
     const ext = path.extname(absPath);
 
@@ -1056,15 +1077,49 @@ export class LSPManager {
     absPath: string,
     uri: string,
     langId: string,
-    content: string,
+    content: string | null,
     evict = true,
+    freshnessKey: string | null = null,
   ) {
     const now = Date.now();
+    const contentHash =
+      content === null ? null : LSPManager.hashContent(content);
     for (const client of clients) {
       if (client.closed) continue;
       const state = client.openFiles.get(absPath);
+      const synced = client.synced.get(absPath);
       try {
+        if (
+          content === null ||
+          (state &&
+            freshnessKey !== null &&
+            synced?.freshnessKey === freshnessKey)
+        ) {
+          // Unchanged since this client's last sync (or the caller verified
+          // every client is synced): the server already holds the current
+          // content. Skip didChange/didSave entirely; only bump activity so
+          // idle-eviction/LRU does not close the file out from under us.
+          if (state)
+            client.openFiles.set(absPath, {
+              version: state.version,
+              lastAccess: now,
+            });
+          continue;
+        }
         if (state) {
+          if (synced && synced.contentHash === contentHash) {
+            // Freshness key moved (e.g. mtime touch) but content is
+            // byte-identical: refresh the cached key, send nothing.
+            client.openFiles.set(absPath, {
+              version: state.version,
+              lastAccess: now,
+            });
+            client.synced.set(absPath, {
+              freshnessKey,
+              contentHash: synced.contentHash,
+            });
+            continue;
+          }
           const v = state.version + 1;
           client.openFiles.set(absPath, { version: v, lastAccess: now });
           void client.connection
@@ -1095,6 +1150,8 @@ export class LSPManager {
             .catch(() => {});
           if (evict) this.evictLRU(client);
         }
+        if (contentHash !== null)
+          client.synced.set(absPath, { freshnessKey, contentHash });
         // Send didSave to trigger analysis (important for TypeScript)
         void client.connection
           .sendNotification(DidSaveTextDocumentNotification.type, {
@@ -1110,6 +1167,24 @@ export class LSPManager {
     const absPath = this.resolve(filePath);
     const clients = await this.getClientsForFile(absPath);
     if (!clients.length) return null;
+    const freshnessKey = fileFreshnessKey(absPath);
+    if (freshnessKey === null) return null;
+    // Every client already synced this exact on-disk version: the servers
+    // hold the current content, so no re-read and no didChange is needed.
+    // `content: null` is the "fully synced" sentinel consumed by
+    // openOrUpdate (activity bump only).
+    if (
+      clients.every((c) => c.synced.get(absPath)?.freshnessKey === freshnessKey)
+    ) {
+      return {
+        clients,
+        absPath,
+        uri: pathToFileURL(absPath).href,
+        langId: this.langId(absPath),
+        content: null,
+        freshnessKey,
+      };
+    }
     const content = this.readFile(absPath);
     if (content === null) return null;
     return {
@@ -1118,6 +1193,7 @@ export class LSPManager {
       uri: pathToFileURL(absPath).href,
       langId: this.langId(absPath),
       content,
+      freshnessKey,
     };
   }
 
@@ -1276,6 +1352,27 @@ export class LSPManager {
       };
     }
 
+    const freshnessKey = fileFreshnessKey(absPath);
+    // Unchanged on disk since every client last synced, and diagnostics are
+    // already cached: the servers hold the current content. Return the cached
+    // diagnostics without re-reading the file or re-syncing (no didChange/
+    // didSave, no diagnostics wait).
+    if (
+      freshnessKey !== null &&
+      clients.every(
+        (c) =>
+          c.synced.get(absPath)?.freshnessKey === freshnessKey &&
+          c.diagnostics.has(absPath),
+      )
+    ) {
+      const diags: Diagnostic[] = [];
+      for (const c of clients) {
+        const d = c.diagnostics.get(absPath);
+        if (d) diags.push(...d);
+      }
+      return { diagnostics: diags, receivedResponse: true };
+    }
+
     const content = this.readFile(absPath);
     if (content === null) {
       return {
@@ -1293,7 +1390,15 @@ export class LSPManager {
     const waits = clients.map((c) =>
       this.waitForDiagnostics(c, absPath, timeoutMs, isNew),
     );
-    await this.openOrUpdate(clients, absPath, uri, langId, content);
+    await this.openOrUpdate(
+      clients,
+      absPath,
+      uri,
+      langId,
+      content,
+      true,
+      freshnessKey,
+    );
     const results = await Promise.all(waits);
 
     let responded = results.some((r) => r);
@@ -1365,6 +1470,26 @@ export class LSPManager {
         continue;
       }
 
+      const freshnessKey = fileFreshnessKey(absPath);
+      // Unchanged since every client last synced with cached diagnostics:
+      // reuse them without re-reading or re-syncing this file.
+      if (
+        freshnessKey !== null &&
+        clients.every(
+          (c) =>
+            c.synced.get(absPath)?.freshnessKey === freshnessKey &&
+            c.diagnostics.has(absPath),
+        )
+      ) {
+        const diags: Diagnostic[] = [];
+        for (const c of clients) {
+          const d = c.diagnostics.get(absPath);
+          if (d) diags.push(...d);
+        }
+        results.push({ file: absPath, diagnostics: diags, status: "ok" });
+        continue;
+      }
+
       const content = this.readFile(absPath);
       if (content === null) {
         results.push({
@@ -1390,7 +1515,15 @@ export class LSPManager {
       const waits = clients.map((c) =>
         this.waitForDiagnostics(c, absPath, timeoutMs, isNew),
       );
-      await this.openOrUpdate(clients, absPath, uri, langId, content, false);
+      await this.openOrUpdate(
+        clients,
+        absPath,
+        uri,
+        langId,
+        content,
+        false,
+        freshnessKey,
+      );
       const waitResults = await Promise.all(waits);
 
       const diags: Diagnostic[] = [];
@@ -1445,7 +1578,15 @@ export class LSPManager {
   ): Promise<Location[]> {
     const l = await this.loadFile(fp);
     if (!l) return [];
-    await this.openOrUpdate(l.clients, l.absPath, l.uri, l.langId, l.content);
+    await this.openOrUpdate(
+      l.clients,
+      l.absPath,
+      l.uri,
+      l.langId,
+      l.content,
+      true,
+      l.freshnessKey,
+    );
     const pos = this.toPos(line, col);
     const results = await Promise.all(
       l.clients.map(async (c) => {
@@ -1472,7 +1613,15 @@ export class LSPManager {
   ): Promise<Location[]> {
     const l = await this.loadFile(fp);
     if (!l) return [];
-    await this.openOrUpdate(l.clients, l.absPath, l.uri, l.langId, l.content);
+    await this.openOrUpdate(
+      l.clients,
+      l.absPath,
+      l.uri,
+      l.langId,
+      l.content,
+      true,
+      l.freshnessKey,
+    );
     const pos = this.toPos(line, col);
     const results = await Promise.all(
       l.clients.map(async (c) => {
@@ -1496,7 +1645,15 @@ export class LSPManager {
   async getHover(fp: string, line: number, col: number): Promise<Hover | null> {
     const l = await this.loadFile(fp);
     if (!l) return null;
-    await this.openOrUpdate(l.clients, l.absPath, l.uri, l.langId, l.content);
+    await this.openOrUpdate(
+      l.clients,
+      l.absPath,
+      l.uri,
+      l.langId,
+      l.content,
+      true,
+      l.freshnessKey,
+    );
     const pos = this.toPos(line, col);
     for (const c of l.clients) {
       if (c.closed) continue;
@@ -1518,7 +1675,15 @@ export class LSPManager {
   ): Promise<SignatureHelp | null> {
     const l = await this.loadFile(fp);
     if (!l) return null;
-    await this.openOrUpdate(l.clients, l.absPath, l.uri, l.langId, l.content);
+    await this.openOrUpdate(
+      l.clients,
+      l.absPath,
+      l.uri,
+      l.langId,
+      l.content,
+      true,
+      l.freshnessKey,
+    );
     const pos = this.toPos(line, col);
     for (const c of l.clients) {
       if (c.closed) continue;
@@ -1536,7 +1701,15 @@ export class LSPManager {
   async getDocumentSymbols(fp: string): Promise<DocumentSymbol[]> {
     const l = await this.loadFile(fp);
     if (!l) return [];
-    await this.openOrUpdate(l.clients, l.absPath, l.uri, l.langId, l.content);
+    await this.openOrUpdate(
+      l.clients,
+      l.absPath,
+      l.uri,
+      l.langId,
+      l.content,
+      true,
+      l.freshnessKey,
+    );
     const results = await Promise.all(
       l.clients.map(async (c) => {
         if (c.closed) return [];
@@ -1562,7 +1735,15 @@ export class LSPManager {
   ): Promise<WorkspaceEdit | null> {
     const l = await this.loadFile(fp);
     if (!l) return null;
-    await this.openOrUpdate(l.clients, l.absPath, l.uri, l.langId, l.content);
+    await this.openOrUpdate(
+      l.clients,
+      l.absPath,
+      l.uri,
+      l.langId,
+      l.content,
+      true,
+      l.freshnessKey,
+    );
     const pos = this.toPos(line, col);
     for (const c of l.clients) {
       if (c.closed) continue;
@@ -1587,7 +1768,15 @@ export class LSPManager {
   ): Promise<(CodeAction | Command)[]> {
     const l = await this.loadFile(fp);
     if (!l) return [];
-    await this.openOrUpdate(l.clients, l.absPath, l.uri, l.langId, l.content);
+    await this.openOrUpdate(
+      l.clients,
+      l.absPath,
+      l.uri,
+      l.langId,
+      l.content,
+      true,
+      l.freshnessKey,
+    );
 
     const start = this.toPos(startLine, startCol);
     const end = this.toPos(endLine ?? startLine, endCol ?? startCol);

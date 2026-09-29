@@ -19,6 +19,23 @@ let dir: string;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Poll a predicate until true or timeout.
+ *  Used for POSITIVE async-state settles (an entry was delivered); the
+ *  short fixed sleeps that remain are time-window assertions (outliving a
+ *  poll pass / proving no duplicate) where a fixed beat is inherent. */
+async function until(
+  pred: () => boolean,
+  timeoutMs = 2000,
+  what = "condition",
+): Promise<void> {
+  const start = Date.now();
+  while (!pred()) {
+    if (Date.now() - start > timeoutMs)
+      throw new Error(`timed out waiting for ${what}`);
+    await sleep(25);
+  }
+}
+
 function entry(id: string, extra: Record<string, unknown> = {}) {
   return { type: "message", id, ...extra };
 }
@@ -53,9 +70,9 @@ describe("createSessionTailers", () => {
       expect(ready).toBe(true);
       expect(history).toEqual([entry("e1")]);
       appendFileSync(f, line(entry("e2", { message: { role: "assistant" } })));
-      await sleep(120);
+      await until(() => got.length === 1, 2000, "live entry e2");
       expect(got).toEqual([entry("e2", { message: { role: "assistant" } })]);
-      await sleep(120); // no duplicate on later poll passes
+      await sleep(120); // no duplicate on later poll passes (time window)
       expect(got.length).toBe(1);
     } finally {
       t.close();
@@ -141,14 +158,18 @@ describe("createSessionTailers", () => {
       expect(r.history).toEqual([]);
       await sleep(80);
       writeFileSync(f, line(entry("first")));
-      await sleep(150);
+      await until(
+        () => got.length === 1,
+        2000,
+        "first entry on file appearance",
+      );
       expect(got).toEqual([entry("first")]); // appearance is live
       const r2 = t.tail(14, f);
       expect(r2.ready).toBe(true);
       expect(r2.history).toEqual([entry("first")]);
       // subsequent appends keep streaming
       appendFileSync(f, line(entry("second")));
-      await sleep(150);
+      await until(() => got.length === 2, 2000, "second live entry");
       expect(got).toEqual([entry("first"), entry("second")]);
     } finally {
       t.close();
@@ -175,7 +196,7 @@ describe("createSessionTailers", () => {
       t.sync([{ pid: 15, sessionFile: fb2 }]); // missing → pending
       await sleep(80);
       writeFileSync(fb2, line(entry("c1")));
-      await sleep(150);
+      await until(() => got.length === 1, 2000, "c1 entry");
       expect(got).toEqual([entry("c1")]);
     } finally {
       t.close();
@@ -195,7 +216,7 @@ describe("createSessionTailers", () => {
       t.sync([{ pid: 16, sessionFile: f }]); // still missing → pending
       await sleep(80);
       writeFileSync(f, line(entry("m1")));
-      await sleep(150);
+      await until(() => got.length === 1, 2000, "m1 entry");
       expect(got).toEqual([entry("m1")]);
     } finally {
       t.close();
@@ -235,7 +256,7 @@ describe("createSessionTailers", () => {
       t.tail(18, f);
       await sleep(80);
       writeFileSync(f, line(entry("new1"))); // shrink
-      await sleep(150);
+      await until(() => got.length === 1, 2000, "new1 entry");
       expect(got).toEqual([entry("new1")]);
     } finally {
       t.close();
@@ -273,11 +294,15 @@ describe("createSessionTailers", () => {
       writeFileSync(f, shrunk);
       expect(shrunk.length).toBe(M * L);
       expect(M * L).toBeGreaterThan(WINDOW);
-      await sleep(150);
       // Exactly the bounded tail window is re-emitted: a strict suffix of
       // the compacted entries, consecutive, ending at the last entry — the
       // whole file was NOT read/re-emitted.
       const expectedCount = Math.floor(WINDOW / L);
+      await until(
+        () => got.length === expectedCount,
+        2000,
+        "bounded window re-emit",
+      );
       const firstIdx = M - expectedCount; // = 88: window misses the head
       const ids = got.map((e) => (e as { id: string }).id);
       expect(ids).toEqual(
@@ -297,7 +322,11 @@ describe("createSessionTailers", () => {
       );
       // Live tailing resumes from EOF after the shrink: only the new entry
       appendFileSync(f, l("new9999"));
-      await sleep(150);
+      await until(
+        () => got.length === expectedCount + 1,
+        2000,
+        "new9999 entry",
+      );
       expect(got.length).toBe(expectedCount + 1);
       expect(got[expectedCount]).toEqual(entry("new9999", { payload }));
     } finally {
@@ -318,7 +347,7 @@ describe("createSessionTailers", () => {
       appendFileSync(f, "not json at all\n");
       appendFileSync(f, '"just a string"\n');
       appendFileSync(f, line(entry("ok1")));
-      await sleep(150);
+      await until(() => got.length === 1, 2000, "ok1 entry");
       expect(got).toEqual([entry("ok1")]);
     } finally {
       t.close();
@@ -357,7 +386,7 @@ describe("createSessionTailers", () => {
       expect(t.tailedPids()).toEqual([22]);
       appendFileSync(fa, line(entry("x")));
       appendFileSync(fb, line(entry("y")));
-      await sleep(150);
+      await until(() => got.length === 1, 2000, "untail survivor entry");
       expect(got).toEqual([{ pid: 22 }]);
     } finally {
       t.close();
@@ -392,7 +421,7 @@ describe("createSessionTailers", () => {
       // live tailing after bounded init: only the new entry is emitted,
       // no re-emission of the window entries
       appendFileSync(f, line(entry("e300", { payload: "x".repeat(180) })));
-      await sleep(200);
+      await until(() => got.length === 1, 2000, "e300 entry");
       expect(got).toEqual([entry("e300", { payload: "x".repeat(180) })]);
     } finally {
       t.close();
@@ -417,7 +446,7 @@ describe("createSessionTailers", () => {
       const r = t.tail(24, f);
       expect(r.ready).toBe(false);
       writeFileSync(f, raw); // file appears ALREADY large (> tail window)
-      await sleep(200);
+      await until(() => got.length > 0, 2000, "in-window entries");
       const ids = got.map((e) => (e as { id: string }).id);
       expect(ids.length).toBeGreaterThan(0);
       // the emitted entries are a strict suffix of the file's entries:
@@ -530,7 +559,11 @@ describe("createSessionTailers", () => {
       // change depending on the fs; mtime bump guarantees detection).
       const now = new Date(Date.now() + 1000);
       utimesSync(f, now, now);
-      await sleep(150);
+      await until(
+        () => got.some((e) => (e as { id: string }).id === "S8-MARKER"),
+        2000,
+        "S8-MARKER entry",
+      );
       // The marker must be observed (windowed re-read happened).
       const ids = got.map((e) => (e as { id: string }).id);
       expect(ids).toContain("S8-MARKER");
@@ -562,7 +595,7 @@ describe("createSessionTailers", () => {
       );
       // live tailing continues from EOF
       appendFileSync(f, line(entry("s100")));
-      await sleep(200);
+      await until(() => got.length === 1, 2000, "s100 entry");
       expect(got).toEqual([entry("s100")]);
     } finally {
       t.close();
@@ -636,7 +669,7 @@ describe("createSessionTailers — instance token (recycled-pid defense)", () =>
       // Same token, different file → normal re-key (TUI /new behavior).
       t.tail(11, f2, "tok-A");
       appendFileSync(f2, line(entry("own2")));
-      await sleep(120);
+      await until(() => got.length === 1, 2000, "own2 entry");
       expect(got.map((e) => (e as { id: string }).id)).toEqual(["own2"]);
       got.length = 0;
       // Different token → the old tailer is stopped; a fresh one starts on
@@ -644,7 +677,7 @@ describe("createSessionTailers — instance token (recycled-pid defense)", () =>
       t.tail(11, f2, "tok-B");
       appendFileSync(f1, line(entry("old-live")));
       appendFileSync(f2, line(entry("new-live")));
-      await sleep(120);
+      await until(() => got.length === 1, 2000, "new-live entry");
       expect(got.map((e) => (e as { id: string }).id)).toEqual(["new-live"]);
       expect(t.tailedPids()).toEqual([11]);
     } finally {

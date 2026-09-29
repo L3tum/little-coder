@@ -67,41 +67,31 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { freemem } from "node:os";
-import { getAgentDir } from "./little-coder-settings.mjs";
+import {
+  DEFAULT_MAX_CONCURRENCY,
+  getAgentDir,
+  getMaxConcurrency,
+  getQueueMaxWaitMs,
+  getUserWaitTools,
+} from "./little-coder-settings.mjs";
 import { updateSettingsFile } from "./settings-write.mjs";
+import { fileFreshnessKey } from "./freshness.mjs";
 
-/** Default cap when the setting is missing/invalid/non-positive. */
-export const DEFAULT_MAX_CONCURRENCY = 8;
+// The settings values + defaults the slot manager reads now live in the
+// canonical shared settings module (little-coder-settings.mjs — the single
+// implementation, see its "typed getters" section). Re-exported under these
+// names so existing importers (concurrency/index.ts, subagent/index.ts, the
+// tests) keep working unchanged.
+export {
+  DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_QUEUE_MAX_WAIT_MS as DEFAULT_MAX_WAIT_MS,
+  MAX_QUEUE_WAIT_MS,
+  DEFAULT_USER_WAIT_TOOLS,
+} from "./little-coder-settings.mjs";
 /** State file name (sibling of settings.json in the agent dir). */
 export const CONCURRENCY_STATE_FILE = "little-coder-concurrency.json";
 /** Poll interval (ms) between slot-wait retries while the pool is full. */
 export const DEFAULT_SLOT_WAIT_MS = 500;
-/**
- * Bounded queue wait (ms) — the DEFAULT when the optional
- * `little_coder.concurrency_queue_max_wait_ms` setting is missing/invalid.
- * After this long of unsuccessful polling, acquire degrades to "run anyway"
- * (no slot held) rather than waiting forever. This breaks the
- * nested-delegation deadlock (a slot-holder whose nested child also needs a
- * slot) and bounds the worst case under saturation — consistent with the
- * fail-safe philosophy that a concurrency failure must never hang a
- * session/subagent. The degraded outcome is MARKED in the state file
- * (recordDegradedRun) so the fleet view can flag the uncounted run.
- */
-export const DEFAULT_MAX_WAIT_MS = 10 * 60 * 1000;
-/**
- * Hard cap on the bounded queue wait (ms): 1 hour. The
- * `concurrency_queue_max_wait_ms` setting is clamped to this value so an
- * absurdly large user setting still honors the "no wait-forever" guarantee.
- */
-export const MAX_QUEUE_WAIT_MS = 60 * 60 * 1000;
-/**
- * Settings key overriding the bounded queue wait (ms): a positive number is
- * used as-is (a small value makes over-admission happen earlier under
- * saturation; 0/invalid falls back to DEFAULT_MAX_WAIT_MS). The value is
- * clamped to MAX_QUEUE_WAIT_MS (1 hour). There is no "wait forever" mode —
- * the bound is the nested-deadlock breaker and must stay finite.
- */
-export const QUEUE_MAX_WAIT_SETTING_KEY = "concurrency_queue_max_wait_ms";
 /**
  * Env var carrying the LENDABLE slot id to a subagent child: set to the
  * slot the parent holds (its session slot or its own acquired slot) so the
@@ -118,14 +108,13 @@ export const SUBAGENT_SLOT_ENV = "LITTLE_CODER_SLOT_ID";
  */
 export const NOTIFY_THROTTLE_MS = 5000;
 /**
- * Default "user-wait" tool names: tool calls that block until a HUMAN
- * responds (an interactive question, or a plan review in the browser). While
- * a top-level session is blocked on such a call it does no work, so the
- * concurrency extension releases the session's slot and re-acquires it (with
- * the same bounded queue wait) when the call returns — see
- * .pi/extensions/concurrency/index.ts (tool_execution_start/end handlers).
+ * Settings key overriding the bounded queue wait (ms): a positive number is
+ * used as-is (a small value makes over-admission happen earlier under
+ * saturation; 0/invalid falls back to DEFAULT_MAX_WAIT_MS). The value is
+ * clamped to MAX_QUEUE_WAIT_MS (1 hour). There is no "wait forever" mode —
+ * the bound is the nested-deadlock breaker and must stay finite.
  */
-export const DEFAULT_USER_WAIT_TOOLS = ["ask_user", "plannotator_submit_plan"];
+export const QUEUE_MAX_WAIT_SETTING_KEY = "concurrency_queue_max_wait_ms";
 /**
  * Settings key overriding the user-wait tool list: an array of tool-name
  * strings. An EXPLICIT empty array is honored as-is (the slot release is
@@ -158,11 +147,12 @@ export function concurrencyStatePath() {
 /**
  * Read `little_coder.max_concurrency` from the GLOBAL settings file.
  *
- * Cross-reference: subagent/settings.ts getMaxConcurrency() reads the SAME
- * file + key (its settingsPath() resolves PI_CODING_AGENT_DIR/~/.pi/agent
- * identically) — keep the two readers in sync. This reader is the one the
- * wait loop uses, so a live /max-concurrency bump unblocks queued waiters on
- * their next poll.
+ * Thin wrapper over the canonical shared getter
+ * (little-coder-settings.mjs `getMaxConcurrency()` — the SINGLE reader; the
+ * former local readGlobalSettingsDoc + cache here was merged into it in the
+ * settings-read consolidation, so there is nothing left to "keep in sync").
+ * This reader is the one the wait loop uses, so a live /max-concurrency bump
+ * unblocks queued waiters on their next poll.
  *
  * Clamped: invalid / non-object / non-positive → the default 8 (never 0,
  * never "unlimited"); a fractional value ≥ 1 is floored to an integer.
@@ -170,99 +160,44 @@ export function concurrencyStatePath() {
  * @returns {number}
  */
 export function readMaxConcurrency() {
-  try {
-    const raw = JSON.parse(
-      readFileSync(join(getAgentDir(), "settings.json"), "utf-8"),
-    );
-    const ns =
-      raw && typeof raw === "object" && !Array.isArray(raw)
-        ? raw.little_coder
-        : undefined;
-    const value =
-      ns && typeof ns === "object" && !Array.isArray(ns)
-        ? ns.max_concurrency
-        : undefined;
-    if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
-      return Math.floor(value);
-    }
-  } catch {
-    // missing file / malformed JSON / unreadable → default
-  }
-  return DEFAULT_MAX_CONCURRENCY;
+  return getMaxConcurrency();
 }
 
 /**
  * Read `little_coder.concurrency_queue_max_wait_ms` from the GLOBAL settings
- * file: a finite value ≥ 1 is floored to an integer millisecond count and
- * clamped to MAX_QUEUE_WAIT_MS (1 hour, never larger); missing / invalid /
+ * file. Thin wrapper over the canonical shared getter
+ * (little-coder-settings.mjs `getQueueMaxWaitMs()` — the SINGLE reader):
+ * a finite value ≥ 1 is floored to an integer millisecond count and clamped
+ * to MAX_QUEUE_WAIT_MS (1 hour, never larger); missing / invalid /
  * non-positive → DEFAULT_MAX_WAIT_MS. Never throws.
  *
- * Re-read on every acquireSlot call (like readMaxConcurrency in the wait
- * loop) so a live settings edit takes effect for the NEXT wait, not just
- * the next process start. There is deliberately no "wait forever" value —
- * the bound is the nested-delegation deadlock breaker.
+ * Read on every acquireSlot call (like readMaxConcurrency in the wait loop)
+ * so a live settings edit takes effect for the NEXT wait, not just the next
+ * process start (the edit changes the file's freshness key → cache miss).
+ * There is deliberately no "wait forever" value — the bound is the
+ * nested-delegation deadlock breaker.
  * @returns {number}
  */
 export function readQueueMaxWaitMs() {
-  try {
-    const raw = JSON.parse(
-      readFileSync(join(getAgentDir(), "settings.json"), "utf-8"),
-    );
-    const ns =
-      raw && typeof raw === "object" && !Array.isArray(raw)
-        ? raw.little_coder
-        : undefined;
-    const value =
-      ns && typeof ns === "object" && !Array.isArray(ns)
-        ? ns[QUEUE_MAX_WAIT_SETTING_KEY]
-        : undefined;
-    if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
-      return Math.min(Math.floor(value), MAX_QUEUE_WAIT_MS);
-    }
-  } catch {
-    // missing file / malformed JSON / unreadable → default
-  }
-  return DEFAULT_MAX_WAIT_MS;
+  return getQueueMaxWaitMs();
 }
 
 /**
  * Read `little_coder.concurrency_user_wait_tools` from the GLOBAL settings
- * file: an array of trimmed, non-empty tool-name strings. Any array value
- * is honored as the user's explicit choice — entries that are non-strings or
- * blank are dropped, so an all-invalid array becomes `[]` (feature
- * disabled); only missing / null / NON-array values / read failure fall
- * back to DEFAULT_USER_WAIT_TOOLS. Re-read on every call (like
- * readMaxConcurrency in the wait loop) so a live settings edit applies to
- * the NEXT user-wait tool call, not just the next process start.
- * Never throws.
+ * file. Thin wrapper over the canonical shared getter
+ * (little-coder-settings.mjs `getUserWaitTools()` — the SINGLE reader): an
+ * array of trimmed, non-empty tool-name strings. Any array value is honored
+ * as the user's explicit choice — entries that are non-strings or blank are
+ * dropped, so an all-invalid array becomes `[]` (feature disabled); only
+ * missing / null / NON-array values / read failure fall back to
+ * DEFAULT_USER_WAIT_TOOLS. Re-read on every call (like readMaxConcurrency in
+ * the wait loop) so a live settings edit applies to the NEXT user-wait tool
+ * call, not just the next process start (the edit changes the file's
+ * freshness key → cache miss). Never throws.
  * @returns {string[]}
  */
 export function readUserWaitTools() {
-  try {
-    const raw = JSON.parse(
-      readFileSync(join(getAgentDir(), "settings.json"), "utf-8"),
-    );
-    const ns =
-      raw && typeof raw === "object" && !Array.isArray(raw)
-        ? raw.little_coder
-        : undefined;
-    const value =
-      ns && typeof ns === "object" && !Array.isArray(ns)
-        ? ns[USER_WAIT_TOOLS_SETTING_KEY]
-        : undefined;
-    if (Array.isArray(value)) {
-      // An explicit array is the user's choice: an empty array = feature
-      // disabled; invalid entries (non-strings, blank) are dropped, so an
-      // all-invalid array also filters down to [] (same effect). Only a
-      // NON-array value falls back to the default list.
-      return value
-        .filter((t) => typeof t === "string" && t.trim().length > 0)
-        .map((t) => t.trim());
-    }
-  } catch {
-    // missing file / malformed JSON / unreadable → default
-  }
-  return DEFAULT_USER_WAIT_TOOLS;
+  return getUserWaitTools();
 }
 
 /**
@@ -625,6 +560,20 @@ export function degradedPids() {
  * disables the throttle. Tests use a tiny `waitMs` + `notifyThrottleMs: 0` to
  * keep polling fast without notice spam.
  *
+ * TICK I/O: while the pool is full, a tick's locked read-modify-write is a
+ * NO-OP WRITE (the mutate reaps but returns false — mtime untouched), so the
+ * process's own ticks never change the state file. Each tick therefore
+ * first checks the state file's freshness key (one lstat): if it is
+ * UNCHANGED since the last RMW tick, the pool is byte-identical to the one
+ * that was just found full and the locked RMW is skipped entirely (nothing
+ * else changed, so there is nothing to re-read; any writer — an external
+ * releaseSlot / borrowSlot / acquire, or our own write — changes the key and
+ * re-arms the RMW). The RAM-aware cap is still re-checked on those gated
+ * ticks (cheap: freemem + the freshness-cached settings read): if it grew
+ * enough to free a slot, the tick falls through to the locked RMW so the
+ * admission decision stays under the lock as always. Slot counts, state
+ * file contents and the bounded-wait timeout are unchanged.
+ *
  * @param {{onWait?: (count: number, max: number) => void, signal?: AbortSignal, waitMs?: number, maxWaitMs?: number, notifyThrottleMs?: number}} [opts]
  *   `onWait(count, max)` is called (throttled) while full; `waitMs` overrides
  *   the poll interval; `maxWaitMs` the queue-wait bound; `notifyThrottleMs`
@@ -650,6 +599,12 @@ export async function acquireSlot(opts = {}) {
   let lastCount = -1;
   let lastNotifyAt = 0;
   const slotId = randomBytes(8).toString("hex");
+  // Tick-gate state (see the TICK I/O note in the docstring): the state
+  // file's freshness key as of the last tick that actually ran the locked
+  // RMW, plus the REAPED slot count seen there. While both are unchanged
+  // the next tick is a guaranteed no-op and skips the RMW.
+  let lastStateKey = null;
+  let lastFullCount = 0;
 
   for (;;) {
     if (signal?.aborted) {
@@ -668,63 +623,88 @@ export async function acquireSlot(opts = {}) {
     }
     let count = 0;
     let max = DEFAULT_MAX_CONCURRENCY;
+    const statePath = concurrencyStatePath();
+    // TICK GATE: skip the locked RMW when the state file is unchanged (same
+    // mtime + size) since the last RMW tick — the pool is full at the same
+    // count and there is nothing to re-read. The first tick always RMWs
+    // (lastFullCount is 0); a missing file (null key) never matches a
+    // previous real key, so it RMWs too.
+    let rmw = true;
+    if (lastFullCount > 0 && fileFreshnessKey(statePath) === lastStateKey) {
+      max = effectiveMaxConcurrency(readMaxConcurrency());
+      count = lastFullCount;
+      // Cap grew (more free RAM / a live settings bump) → the pool may no
+      // longer be full: fall through to the locked RMW as usual.
+      rmw = count < max;
+    }
     let res;
-    try {
-      // The whole read-reap-check-register runs under the shared settings
-      // lock (atomic across processes). mutate returns false when the pool
-      // is full → no write, mtime untouched.
-      res = await updateSettingsFile(concurrencyStatePath(), (doc) => {
-        const slots = reapDeadSlots(doc.slots);
-        max = effectiveMaxConcurrency(readMaxConcurrency());
-        if (slots.length >= max) {
-          count = slots.length;
-          return false;
-        }
-        slots.push({
-          slotId,
-          pid: process.pid,
-          startedAt: new Date().toISOString(),
+    if (rmw) {
+      try {
+        // The whole read-reap-check-register runs under the shared settings
+        // lock (atomic across processes). mutate returns false when the pool
+        // is full → no write, mtime untouched.
+        res = await updateSettingsFile(statePath, (doc) => {
+          const slots = reapDeadSlots(doc.slots);
+          max = effectiveMaxConcurrency(readMaxConcurrency());
+          if (slots.length >= max) {
+            count = slots.length;
+            return false;
+          }
+          slots.push({
+            slotId,
+            pid: process.pid,
+            startedAt: new Date().toISOString(),
+          });
+          // A successful acquire un-marks THIS process's degraded record in the
+          // same locked write (it now holds a real slot again, not uncounted).
+          doc.degraded = (
+            Array.isArray(doc.degraded) ? doc.degraded : []
+          ).filter(
+            (d) => !(d && typeof d === "object" && d.pid === process.pid),
+          );
+          doc.slots = slots;
         });
-        // A successful acquire un-marks THIS process's degraded record in the
-        // same locked write (it now holds a real slot again, not uncounted).
-        doc.degraded = (Array.isArray(doc.degraded) ? doc.degraded : []).filter(
-          (d) => !(d && typeof d === "object" && d.pid === process.pid),
-        );
-        doc.slots = slots;
-      });
-    } catch {
-      // updateSettingsFile never rejects, but never let the wait loop die.
-      await recordDegradedRun("state-error");
-      return {
-        ok: true,
-        slotId: null,
-        degraded: true,
-        reason: "state-error",
-      };
+      } catch {
+        // updateSettingsFile never rejects, but never let the wait loop die.
+        await recordDegradedRun("state-error");
+        return {
+          ok: true,
+          slotId: null,
+          degraded: true,
+          reason: "state-error",
+        };
+      }
+      if (!res.ok) {
+        await recordDegradedRun("state-error");
+        return {
+          ok: true,
+          slotId: null,
+          degraded: true,
+          reason: "state-error",
+        };
+      }
+      const slots =
+        res.value && Array.isArray(res.value.slots) ? res.value.slots : [];
+      if (slots.some((s) => s && s.slotId === slotId)) {
+        ownedSlotIds.add(slotId);
+        return { ok: true, slotId };
+      }
+      // Pool full (mutate was a no-op): remember the REAPED count and the
+      // post-tick freshness key for the next tick's gate. The display count
+      // comes from a REAPED view: for a full-pool no-op the returned
+      // document can still hold dead (unreaped) entries, which would inflate
+      // the "N running" notice. The admission decision inside the locked
+      // mutate already uses the reaped list and is unchanged. (A no-op write
+      // leaves mtime untouched, so the post-tick key equals the pre-tick
+      // key — the gate arms on the NEXT tick; our own successful writes
+      // change the key and re-arm it the same way.)
+      count = reapDeadSlots(slots).length;
+      lastStateKey = fileFreshnessKey(statePath);
+      lastFullCount = count;
     }
-    if (!res.ok) {
-      await recordDegradedRun("state-error");
-      return {
-        ok: true,
-        slotId: null,
-        degraded: true,
-        reason: "state-error",
-      };
-    }
-    const slots =
-      res.value && Array.isArray(res.value.slots) ? res.value.slots : [];
-    if (slots.some((s) => s && s.slotId === slotId)) {
-      ownedSlotIds.add(slotId);
-      return { ok: true, slotId };
-    }
-    // Pool full (mutate was a no-op): throttled notice, poll, re-read max,
-    // retry (or degrade once maxWaitMs elapses, checked at the top of the loop).
-    // Display count comes from a REAPED view: for a full-pool no-op the
-    // returned document can still hold dead (unreaped) entries, which would
-    // inflate the "N running" notice. The admission decision inside the
-    // locked mutate already uses the reaped list and is unchanged.
-    const displaySlots = reapDeadSlots(slots);
-    count = displaySlots.length;
+    // Pool full this tick (or an unchanged full pool from the last tick):
+    // throttled notice, poll, retry (or degrade once maxWaitMs elapses,
+    // checked at the top of the loop).
     if (onWait) {
       const now = Date.now();
       if (count !== lastCount || now - lastNotifyAt >= notifyThrottleMs) {

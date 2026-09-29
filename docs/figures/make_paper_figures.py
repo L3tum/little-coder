@@ -11,11 +11,13 @@ Output:
     docs/figures/figure5_time_economics.png
 """
 from __future__ import annotations
-from pathlib import Path
+
 import json
 import math
-import numpy as np
+from pathlib import Path
+
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib import rcParams
 
 # ── Style ────────────────────────────────────────────────────────────────────
@@ -91,10 +93,10 @@ def fig1():
     clean_ax(ax)
 
     # LC bar with SEM whiskers
-    bar_lc = ax.bar(0, mean_pct, color=ACCENT, width=0.55, edgecolor="none",
-                    yerr=mean_sem, capsize=6, error_kw={"linewidth": 1.8, "color": TEXT})
+    ax.bar(0, mean_pct, color=ACCENT, width=0.55, edgecolor="none",
+           yerr=mean_sem, capsize=6, error_kw={"linewidth": 1.8, "color": TEXT})
     # Aider bar — no whiskers (single run)
-    bar_ai = ax.bar(1, aider_pct, color=BASELINE, width=0.55, edgecolor="none")
+    ax.bar(1, aider_pct, color=BASELINE, width=0.55, edgecolor="none")
 
     ax.set_xticks([0, 1])
     ax.set_xticklabels(["little-coder\n(mean ± SEM)", "Aider"])
@@ -244,12 +246,12 @@ def fig4():
         p1_sems.append(sem([p1_r1, p1_r2]))
         total_sems.append(sem([tot_r1, tot_r2]))
 
-    bars1 = ax.bar(x - w/2, p1_means, w, color=ACCENT_LIGHT, edgecolor="none",
-                   yerr=p1_sems, capsize=4, error_kw={"linewidth": 1.2, "color": TEXT},
-                   label="First attempt only")
-    bars2 = ax.bar(x + w/2, total_means, w, color=ACCENT, edgecolor="none",
-                   yerr=total_sems, capsize=4, error_kw={"linewidth": 1.2, "color": TEXT},
-                   label="Total (with retry)")
+    ax.bar(x - w/2, p1_means, w, color=ACCENT_LIGHT, edgecolor="none",
+           yerr=p1_sems, capsize=4, error_kw={"linewidth": 1.2, "color": TEXT},
+           label="First attempt only")
+    ax.bar(x + w/2, total_means, w, color=ACCENT, edgecolor="none",
+           yerr=total_sems, capsize=4, error_kw={"linewidth": 1.2, "color": TEXT},
+           label="Total (with retry)")
 
     for i, (p1, tot) in enumerate(zip(p1_means, total_means)):
         delta = tot - p1

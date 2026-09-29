@@ -14,9 +14,14 @@
  * those writers into lost updates and clobbered a malformed file).
  */
 
-import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import {
+  getAgentDir,
+  readGlobalSettingsDoc,
+  clearGlobalSettingsDocCache,
+  getMaxConcurrency as sharedGetMaxConcurrency,
+  getQueueMaxWaitMs as sharedGetQueueMaxWaitMs,
+} from "../_shared/little-coder-settings.mjs";
 import { updateSettingsFile } from "../_shared/settings-write.mjs";
 import type { AgentConfig } from "./agents.js";
 
@@ -34,36 +39,38 @@ export const LEVELS: SubagentLevel[] = [
 ];
 
 export function settingsPath(): string {
-  // Honor PI_CODING_AGENT_DIR (same convention as _shared/little-coder-settings.mjs
-  // getAgentDir, bin/little-coder.mjs step 8, and agents.ts getUserAgentsDir):
-  // the env var points at the agent DIRECTORY, and the settings file is
-  // <agentDir>/settings.json. `~`/`~/x` expand against $HOME.
-  const env = process.env.PI_CODING_AGENT_DIR;
-  let agentDir: string;
-  if (env && env.trim().length > 0) {
-    const trimmed = env.trim();
-    if (trimmed === "~") {
-      agentDir = os.homedir();
-    } else if (trimmed.startsWith("~/")) {
-      agentDir = path.join(os.homedir(), trimmed.slice(2));
-    } else {
-      agentDir = path.resolve(trimmed);
-    }
-  } else {
-    agentDir = path.join(os.homedir(), ".pi", "agent");
-  }
-  return path.join(agentDir, "settings.json");
+  // Honor PI_CODING_AGENT_DIR via the single shared resolver
+  // (_shared/little-coder-settings.mjs getAgentDir — same convention as
+  // bin/little-coder.mjs step 8 and agents.ts getUserAgentsDir): the env var
+  // points at the agent DIRECTORY (with `~`/`~/x` expansion), and the
+  // settings file is <agentDir>/settings.json.
+  return path.join(getAgentDir(), "settings.json");
 }
 
-/** Cached settings payload keyed by file mtime to avoid redundant disk reads.
- *  The key includes the resolved path so PI_CODING_AGENT_DIR changes (or
- *  tests that redirect HOME) invalidate the cache. */
-let settingsCache: { data: unknown; mtimeMs: number; path: string } | null =
-  null;
+/**
+ * Read the global settings document (`$PI_CODING_AGENT_DIR/settings.json` or
+ * `~/.pi/agent/settings.json`) through the SINGLE shared freshness-cached
+ * reader (_shared/little-coder-settings.mjs readGlobalSettingsDoc —
+ * path-keyed mtime/size key, successful reads only; it replaced this
+ * module's former mtime-only cache, which was strictly less sensitive).
+ * A non-object JSON root (null, a string, an array) is not settings:
+ * handing it back would crash `s.little_coder ??= {}` / `.little_coder`
+ * downstream, so fall back to an empty object. Anything object-shaped is
+ * returned as-is — unknown keys and schema drift are contained by the
+ * typeof/LEVELS guards in the getters. Never throws.
+ */
+export function readSettings(): PiSettings {
+  const doc = readGlobalSettingsDoc();
+  return doc !== null && typeof doc === "object" && !Array.isArray(doc)
+    ? (doc as PiSettings)
+    : ({} as PiSettings);
+}
 
-/** Test helper: drop the mtime-keyed cache so the next read re-reads disk. */
+/** Test helper: drop the shared freshness cache so the next read re-reads
+ *  disk (the freshness key normally invalidates on any real write; this is
+ *  for tests that rewrite a file with identical mtime+size). */
 export function __resetSettingsCache(): void {
-  settingsCache = null;
+  clearGlobalSettingsDocCache();
 }
 
 /**
@@ -93,17 +100,19 @@ export interface LittleCoderSettings {
   /**
    * Bounded queue wait (ms) before a queued request degrades to running
    * WITHOUT a slot (uncounted). Read by _shared/concurrency.mjs
-   * readQueueMaxWaitMs() (its own reader, same file + namespace — keep in
-   * sync); missing/invalid → the 10-minute default. Must stay finite: the
-   * bound is the nested-delegation deadlock breaker (no "wait forever");
-   * capped at 1 hour.
+   * readQueueMaxWaitMs() and by getQueueMaxWaitMs() below — BOTH thin
+   * wrappers over the single canonical reader
+   * (_shared/little-coder-settings.mjs getQueueMaxWaitMs()), so there is
+   * nothing to keep in sync. Missing/invalid → the 10-minute default. Must
+   * stay finite: the bound is the nested-delegation deadlock breaker (no
+   * "wait forever"); capped at 1 hour.
    */
   concurrency_queue_max_wait_ms?: number;
   [key: string]: unknown;
 }
 
-/** Default global max concurrency (matches _shared/concurrency.mjs). */
-export const DEFAULT_MAX_CONCURRENCY = 8;
+/** Default global max concurrency (single source: _shared/little-coder-settings.mjs). */
+export { DEFAULT_MAX_CONCURRENCY } from "../_shared/little-coder-settings.mjs";
 /**
  * Default pipeline fan-out cap (matches runner.ts
  * DEFAULT_SUBAGENT_CONCURRENCY — the ceiling the subagent tool's OWN
@@ -111,10 +120,10 @@ export const DEFAULT_MAX_CONCURRENCY = 8;
  * and diverge only when the user configures the pipeline explicitly).
  */
 export const DEFAULT_PIPELINE_CONCURRENCY = 4;
-/** Default bounded queue wait (ms; matches _shared/concurrency.mjs). */
-export const DEFAULT_QUEUE_MAX_WAIT_MS = 10 * 60 * 1000;
-/** Cap for the queue wait (ms; matches _shared/concurrency.mjs). */
-export const MAX_QUEUE_MAX_WAIT_MS = 60 * 60 * 1000;
+/** Default bounded queue wait (ms; single source: _shared/little-coder-settings.mjs). */
+export { DEFAULT_QUEUE_MAX_WAIT_MS } from "../_shared/little-coder-settings.mjs";
+/** Cap for the queue wait (ms; single source: _shared/little-coder-settings.mjs). */
+export { MAX_QUEUE_WAIT_MS as MAX_QUEUE_MAX_WAIT_MS } from "../_shared/little-coder-settings.mjs";
 
 export interface PiSettings {
   little_coder?: LittleCoderSettings;
@@ -125,34 +134,6 @@ export interface PiSettings {
 export type PiSettingsWithLC = PiSettings & {
   little_coder: LittleCoderSettings;
 };
-
-export function readSettings(): PiSettings {
-  const sp = settingsPath();
-  try {
-    const st = fs.statSync(sp);
-    if (
-      settingsCache &&
-      st.mtimeMs === settingsCache.mtimeMs &&
-      sp === settingsCache.path
-    ) {
-      return settingsCache.data as PiSettings;
-    }
-    const raw: unknown = JSON.parse(fs.readFileSync(sp, "utf-8"));
-    // A non-object JSON root (null, a string, an array) is not settings:
-    // handing it back would crash `s.little_coder ??= {}` / `.little_coder`
-    // downstream, so fall back to an empty object. Anything object-shaped is
-    // returned as-is — unknown keys and schema drift are contained by the
-    // typeof/LEVELS guards in the getters.
-    const data =
-      raw !== null && typeof raw === "object" && !Array.isArray(raw)
-        ? (raw as PiSettings)
-        : ({} as PiSettings);
-    settingsCache = { data, mtimeMs: st.mtimeMs, path: sp };
-    return data;
-  } catch {
-    return {};
-  }
-}
 
 /** Result of a little-coder settings write (mirrors the shared writer). */
 export type SettingsWriteResult = { ok: true } | { ok: false; error: string };
@@ -184,9 +165,11 @@ export async function mutateLittleCoderSettings(
     mutate(lc);
     doc.little_coder = lc;
   });
-  // Invalidate cache so the next read picks up fresh data (a skipped no-op
-  // write leaves disk unchanged; invalidating is harmless).
-  settingsCache = null;
+  // Invalidate the shared freshness cache so the next read picks up fresh
+  // data (a skipped no-op write leaves disk unchanged — the freshness key
+  // would then be a hit; invalidating is harmless and matches the old
+  // mtime-cache behavior).
+  clearGlobalSettingsDocCache();
   return res.ok
     ? { ok: true }
     : { ok: false, error: res.error ?? "unknown settings write error" };
@@ -205,10 +188,12 @@ export function getSubagentLevel(): SubagentLevel {
 
 /**
  * Read `little_coder.max_concurrency` (global machine-wide cap on
- * concurrent pi instances). Cross-reference: _shared/concurrency.mjs
- * readMaxConcurrency() reads the SAME settingsPath() file + key — keep the
- * two readers in sync. Invalid / non-positive → default 8; a fractional
- * value ≥ 1 is floored to an integer.
+ * concurrent pi instances). Thin wrapper over the canonical shared getter
+ * (_shared/little-coder-settings.mjs `getMaxConcurrency()` — the SINGLE
+ * reader; _shared/concurrency.mjs readMaxConcurrency() wraps the same
+ * getter, so there is nothing left to "keep in sync"). Invalid /
+ * non-positive → default 8; a fractional value ≥ 1 is floored to an
+ * integer.
  *
  * Note: the slot pool (concurrency.mjs) applies a RAM-aware EFFECTIVE cap
  * (effectiveMaxConcurrency: free-memory budget per slot, floor 2) that can
@@ -216,11 +201,7 @@ export function getSubagentLevel(): SubagentLevel {
  * cap when it binds.
  */
 export function getMaxConcurrency(): number {
-  const raw = readSettings().little_coder?.max_concurrency;
-  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
-    return Math.floor(raw);
-  }
-  return DEFAULT_MAX_CONCURRENCY;
+  return sharedGetMaxConcurrency();
 }
 
 export async function setMaxConcurrency(
@@ -264,17 +245,15 @@ export async function setMaxPipelineConcurrency(
 
 /**
  * Read `little_coder.concurrency_queue_max_wait_ms` (bounded queue wait,
- * ms). Cross-reference: _shared/concurrency.mjs readQueueMaxWaitMs() reads
- * the SAME settingsPath() file + key — keep the two readers in sync
- * (invalid / non-positive → DEFAULT_QUEUE_MAX_WAIT_MS; clamped to
- * MAX_QUEUE_MAX_WAIT_MS; the shared reader also clamps).
+ * ms). Thin wrapper over the canonical shared getter
+ * (_shared/little-coder-settings.mjs `getQueueMaxWaitMs()` — the SINGLE
+ * reader; _shared/concurrency.mjs readQueueMaxWaitMs() wraps the same
+ * getter, so there is nothing left to "keep in sync"). Invalid /
+ * non-positive → DEFAULT_QUEUE_MAX_WAIT_MS; clamped to
+ * MAX_QUEUE_MAX_WAIT_MS.
  */
 export function getQueueMaxWaitMs(): number {
-  const raw = readSettings().little_coder?.concurrency_queue_max_wait_ms;
-  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
-    return Math.min(Math.floor(raw), MAX_QUEUE_MAX_WAIT_MS);
-  }
-  return DEFAULT_QUEUE_MAX_WAIT_MS;
+  return sharedGetQueueMaxWaitMs();
 }
 
 export async function setQueueMaxWaitMs(
@@ -397,9 +376,9 @@ function asRecord(value: unknown): Record<string, unknown> {
  * without leaking the raw per-agent lookups.
  *
  * Reads the settings file ONCE for the whole list (callers may pass an
- * already-read PiSettings as `settings`): readSettings() stats the file on
- * every call (the mtime cache skips the read, not the stat), and a 7-agent
- * pipeline fan-out would otherwise pay a blocking stat per agent. The pick
+ * already-read PiSettings as `settings`): readSettings() pays one lstat per
+ * call (the shared freshness cache skips the read, not the stat), and a
+ * 7-agent pipeline fan-out would otherwise pay a blocking stat per agent. The pick
  * logic is the SAME subagentModel/subagentThinking precedence the
  * single-agent command paths (/subagent-model, /subagent-thinking) use, so
  * the two surfaces cannot drift.

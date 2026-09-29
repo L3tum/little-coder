@@ -48,12 +48,17 @@ jobs:
       - name: Prettier (format check)
         run: npm run format:check
 
-      # Gate hard errors; pre-existing `any`/style warning debt (285) is
+      # Gate hard errors; pre-existing `any`/style warning debt (203) is
       # allowed, but any NEW warning past the budget fails the build. The
       # budget equals the current baseline exactly (no drift room): ratchet it
       # down as warnings are fixed, never up.
       - name: Lint
-        run: npm run lint -- --max-warnings 285
+        run: npm run lint -- --max-warnings 203
+
+      # Python lint gate (ruff, config in ruff.toml): benchmarks/, skills/,
+      # docs/figures/. Gated alongside the JS lint above.
+      - name: Lint Python
+        run: npm run lint:python
 
       - name: Run web-UI child E2E
         run: node scripts/webui-child-e2e.mjs

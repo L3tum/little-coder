@@ -1,6 +1,7 @@
 import { readdirSync, existsSync, statSync, readFileSync } from "node:fs";
-import { join, basename } from "node:path";
+import { join, basename, dirname } from "node:path";
 import { homedir as osHomedir } from "node:os";
+import { listSessionFiles } from "../_shared/session-files.mjs";
 import type { Component } from "@earendil-works/pi-tui";
 import {
   truncateToWidth as tuiTruncateToWidth,
@@ -596,47 +597,23 @@ export function discoverLoadedCounts(): LoadedCounts {
 export function getRecentSessions(maxCount: number = 3): RecentSession[] {
   const homeDir = process.env.HOME || process.env.USERPROFILE || osHomedir();
 
-  const sessionsDirs = [
-    join(homeDir, ".pi", "agent", "sessions"),
-    join(homeDir, ".pi", "sessions"),
+  // Shared listing primitive over both roots: the canonical agent dir
+  // (`<home>/.pi/agent`) plus the legacy top-level `~/.pi/sessions` (whose
+  // "agent dir" is `~/.pi`). Recursive *.jsonl walk, fail-soft.
+  const files = [
+    ...listSessionFiles(join(homeDir, ".pi", "agent"), { recursive: true }),
+    ...listSessionFiles(join(homeDir, ".pi"), { recursive: true }),
   ];
 
-  const sessions: { name: string; mtime: number }[] = [];
-
-  function scanDir(dir: string) {
-    if (!existsSync(dir)) return;
-    try {
-      const entries = readdirSync(dir);
-      for (const entry of entries) {
-        const entryPath = join(dir, entry);
-        try {
-          const stats = statSync(entryPath);
-          if (stats.isDirectory()) {
-            scanDir(entryPath);
-          } else if (entry.endsWith(".jsonl")) {
-            const parentName = basename(dir);
-            let projectName = parentName;
-            if (parentName.startsWith("--")) {
-              const parts = parentName.split("-").filter((p) => p);
-              projectName = parts[parts.length - 1] || parentName;
-            }
-            sessions.push({ name: projectName, mtime: stats.mtimeMs });
-          }
-        } catch (error) {
-          logDiscoveryError(
-            `Failed to inspect session entry ${entryPath}`,
-            error,
-          );
-        }
-      }
-    } catch (error) {
-      logDiscoveryError(`Failed to scan sessions dir ${dir}`, error);
+  const sessions: { name: string; mtime: number }[] = files.map((f) => {
+    const parentName = f.cwdKey ?? basename(dirname(f.path));
+    let projectName = parentName;
+    if (parentName.startsWith("--")) {
+      const parts = parentName.split("-").filter((p) => p);
+      projectName = parts[parts.length - 1] || parentName;
     }
-  }
-
-  for (const sessionsDir of sessionsDirs) {
-    scanDir(sessionsDir);
-  }
+    return { name: projectName, mtime: f.mtimeMs };
+  });
 
   if (sessions.length === 0) return [];
 

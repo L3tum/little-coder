@@ -864,6 +864,24 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     );
     let wasAborted = false;
 
+    // Stderr is accumulated in a chunk array and joined ONCE after the
+    // child exits: `attemptResult.stderr += chunk.toString()` was O(n²) on
+    // long stderr (every append re-copied the whole string). No code reads
+    // attemptResult.stderr mid-stream — every reader (normalizeCompletedResult,
+    // isTransientRemoteFailure, the retry-note append, the delegation ledger
+    // preview) runs after the close — so the field is materialized only at
+    // finalization (below, right after the exit-code assignment).
+    const stderrChunks: string[] = [];
+    // The close/error append sites keep the old
+    // `(stderr.trim() ? "\n" : "")` prefix semantics — evaluated on the
+    // joined text (one O(n) join; these paths run at most twice, never per
+    // chunk).
+    const appendStderr = (text: string): void => {
+      const current = stderrChunks.length > 0 ? stderrChunks.join("") : "";
+      stderrChunks.length = 0;
+      stderrChunks.push(current + (current.trim() ? "\n" : "") + text);
+    };
+
     const exitCode = await new Promise<number>((resolve) => {
       const nextDepth = Math.max(0, Math.floor(parentDepth)) + 1;
       const propagatedMaxDepth = Math.max(0, Math.floor(maxDepth));
@@ -984,7 +1002,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       };
 
       const onStderrData = (chunk: Buffer) => {
-        attemptResult.stderr += chunk.toString();
+        stderrChunks.push(chunk.toString());
       };
 
       proc.stdout!.on("data", onStdoutData);
@@ -995,9 +1013,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
         if (buffer.trim()) flushBufferedLines(buffer);
         if (signal) {
           const signalNumber = SIGNAL_MAP[signal] ?? 0;
-          attemptResult.stderr +=
-            (attemptResult.stderr.trim() ? "\n" : "") +
-            `Process killed by signal ${signal}.`;
+          appendStderr(`Process killed by signal ${signal}.`);
           finish(128 + signalNumber);
         } else {
           finish(code ?? 0);
@@ -1005,8 +1021,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       });
 
       proc.on("error", (err) => {
-        attemptResult.stderr +=
-          (attemptResult.stderr.trim() ? "\n" : "") + err.message;
+        appendStderr(err.message);
         finish(1);
       });
 
@@ -1022,6 +1037,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       }
     });
 
+    attemptResult.stderr = stderrChunks.join("");
     attemptResult.exitCode = exitCode;
     const normalized = normalizeCompletedResult(
       attemptResult,

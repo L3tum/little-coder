@@ -19,3 +19,8 @@ consumed (by `index.ts`); the rest of the chain (`getCodexCredentials`,
 `node_modules/pi-better-openai/src/`, apply the upstream changes here, and
 keep `usage.test.ts` green (it pins the parse behavior the footer relies
 on). The header comment in each file records the sync date.
+
+**Re-sync obligation:** when the bundled `pi-better-openai` dependency is
+bumped, this vendored copy MUST be re-synced (or the divergence explicitly
+documented here) — the `package.json` version and this copy must not drift
+silently apart.

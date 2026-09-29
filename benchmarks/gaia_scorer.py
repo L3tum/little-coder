@@ -12,7 +12,6 @@ import re
 import string
 import unicodedata
 
-
 _ARTICLES = {"a", "an", "the"}
 _NUMBER_RE = re.compile(r"[-+]?\d*\.?\d+")
 

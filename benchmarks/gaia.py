@@ -43,8 +43,8 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gaia_scorer import extract_final_answer, score  # noqa: E402
 from rpc_client import PiRpc  # noqa: E402
-from gaia_scorer import score, extract_final_answer  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUNS_ROOT = Path(__file__).parent / "gaia_runs"

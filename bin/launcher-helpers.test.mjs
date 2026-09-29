@@ -117,26 +117,6 @@ describe("launcher helpers", () => {
     expect(result.status).toBe(0);
   });
 
-  // ---- issueAgentSubagent mode ----
-
-  it("issueAgentSubagent=true skips branding even without subagentMode", () => {
-    const tmp = mkdtempSync(join(tmpdir(), "lc-launcher-test-"));
-    try {
-      const extDir = join(tmp, ".pi", "extensions");
-      makeExt(extDir, "branding");
-      makeExt(extDir, "issue-agent");
-
-      const args = discoverBundledExtensionArgs(extDir, {
-        subagentMode: false,
-        issueAgentSubagent: true,
-      });
-      expect(args.join("\n")).not.toContain("branding/index.ts");
-      expect(args.join("\n")).toContain("issue-agent/index.ts");
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
   // ---- discoverBundledExtensionArgs edge cases ----
 
   it("returns empty array for empty directory", () => {

@@ -239,27 +239,11 @@ describe("addPiResources", () => {
     try {
       const dir = join(tmp, "base");
       mkdirSync(dir, { recursive: true });
-      const promptFile = join(dir, "prompt.txt");
-      writeFileSync(promptFile, "hello");
+      const extFile = join(dir, "ext.js");
+      writeFileSync(extFile, "export default {}");
       const args = [];
-      addPiResources(args, "--prompt-template", dir, ["prompt.txt"]);
-      expect(args).toEqual(["--prompt-template", promptFile]);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("does not call resolveExtensionEntry for non-extension flags", () => {
-    const tmp = mkdtempSync(join(tmpdir(), "lc-res-test-"));
-    try {
-      const dir = join(tmp, "base");
-      mkdirSync(dir, { recursive: true });
-      const themeFile = join(dir, "theme.json");
-      writeFileSync(themeFile, "{}");
-      const args = [];
-      // For --theme, it should NOT use resolveExtensionEntry
-      addPiResources(args, "--theme", dir, ["theme.json"]);
-      expect(args).toEqual(["--theme", themeFile]);
+      addPiResources(args, "--extension", dir, ["ext.js"]);
+      expect(args).toEqual(["--extension", extFile]);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -314,42 +298,34 @@ describe("bundledPackageArgs", () => {
     expect(args.join("/")).toContain("my-ext-pkg");
   });
 
-  it("discovers prompts from bundled package", () => {
+  it("does not forward prompt-template/theme resources, only extensions", () => {
     const tmp = mkdtempSync(join(tmpdir(), "lc-pkg-test-"));
     setPkgRoot(tmp);
-    const pkgDir = join(tmp, "node_modules", "my-prompt-pkg");
+    const pkgDir = join(tmp, "node_modules", "my-res-pkg");
     mkdirSync(join(pkgDir, "prompts"), { recursive: true });
-    writeFileSync(
-      join(pkgDir, "package.json"),
-      JSON.stringify({
-        name: "my-prompt-pkg",
-        pi: { prompts: ["prompts/system.md"] },
-      }),
-    );
-    writeFileSync(join(pkgDir, "prompts", "system.md"), "# System");
-    const args = bundledPackageArgs({
-      littleCoder: { packages: ["my-prompt-pkg"] },
-    });
-    expect(args).toContain("--prompt-template");
-  });
-
-  it("discovers themes from bundled package", () => {
-    const tmp = mkdtempSync(join(tmpdir(), "lc-pkg-test-"));
-    setPkgRoot(tmp);
-    const pkgDir = join(tmp, "node_modules", "my-theme-pkg");
     mkdirSync(join(pkgDir, "themes"), { recursive: true });
     writeFileSync(
       join(pkgDir, "package.json"),
       JSON.stringify({
-        name: "my-theme-pkg",
-        pi: { themes: ["themes/dark.json"] },
+        name: "my-res-pkg",
+        pi: {
+          extensions: ["./index.js"],
+          prompts: ["prompts/system.md"],
+          themes: ["themes/dark.json"],
+        },
       }),
     );
+    writeFileSync(join(pkgDir, "index.js"), "export default {}");
+    writeFileSync(join(pkgDir, "prompts", "system.md"), "# System");
     writeFileSync(join(pkgDir, "themes", "dark.json"), "{}");
     const args = bundledPackageArgs({
-      littleCoder: { packages: ["my-theme-pkg"] },
+      littleCoder: { packages: ["my-res-pkg"] },
     });
-    expect(args).toContain("--theme");
+    // No bundled dep ships prompts or themes, so the launcher only
+    // forwards --extension; prompt-template/theme are never forwarded.
+    expect(args.join(" ")).not.toContain("--prompt-template");
+    expect(args.join(" ")).not.toContain("--theme");
+    expect(args).toContain("--extension");
   });
 
   it("skips packages with no pi manifest", () => {

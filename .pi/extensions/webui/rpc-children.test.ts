@@ -114,6 +114,9 @@ async function until(pred: () => boolean, timeoutMs = 5000, what = "cond") {
   }
 }
 
+/** Fixed beat for spacing/time-window assertions only (never an async-state settle). */
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
 /** Spawn a process that exits immediately; resolve its (now dead) pid. */
 async function deadPid(): Promise<number> {
   const c = spawn(process.execPath, ["-e", "process.exit(0)"], {
@@ -427,8 +430,9 @@ describe("rpc child manager", () => {
       expect(ok).toBe(true);
       // Wait past the (150 ms) timeout: the child must have received
       // EXACTLY ONE extension_ui_response for ext-1 (the answer, not a
-      // follow-up auto-cancel).
-      await new Promise((r) => setTimeout(r, 400));
+      // follow-up auto-cancel). Time-window assertion: must outlive the
+      // auto-cancel timer, so a fixed beat is inherent here.
+      await sleep(400);
       const responses = readFileSync(log, "utf8")
         .split("\n")
         .filter(Boolean)
@@ -468,8 +472,9 @@ describe("rpc child manager", () => {
         5000,
         "child exit",
       );
-      // Wait well past the (100 ms) timeout before checking the stdin log.
-      await new Promise((r) => setTimeout(r, 300));
+      // Wait well past the (100 ms) timeout before checking the stdin log
+      // (time-window assertion: must outlive the auto-cancel timer).
+      await sleep(300);
       if (existsSync(log)) {
         expect(readFileSync(log, "utf8")).not.toContain(
           "extension_ui_response",
@@ -703,8 +708,9 @@ describe("rpc child manager", () => {
       // be reachable, and no junk line reaches the child's stdin.
       const ok = mgr.respondExtension(id, "no-such-req", { value: "x" });
       expect(ok).toBe(false);
-      // Give the fake a beat to flush whatever it received.
-      await new Promise((r) => setTimeout(r, 300));
+      // Give the fake a beat to flush whatever it received (nothing: the
+      // unknown-reqId path writes no stdin at all, synchronously).
+      await sleep(10);
       const lines = existsSync(log)
         ? readFileSync(log, "utf8")
             .split("\n")
@@ -774,7 +780,9 @@ describe("rpc child manager", () => {
       // Second expiry → exactly ONE more cancelled line (total 2, not 3):
       // a doubled/stale timer would push it to 3.
       await until(() => cancelCount() === 2, 2000, "second auto-cancel");
-      await new Promise((r) => setTimeout(r, 150)); // settle window
+      // Settle window: must outlive the (50 ms) auto-cancel timer so a
+      // stale/doubled timer — if one existed — would already have fired.
+      await sleep(150);
       expect(cancelCount()).toBe(2);
       expect(mgr.pendingExtRequests(id)).toHaveLength(0);
       await mgr.closeChild(id);

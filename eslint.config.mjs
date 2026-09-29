@@ -41,8 +41,8 @@ export default tseslint.config(
       // Allow console (used in extensions for logging)
       "no-console": "off",
       // TypeScript-specific overrides
-      // no-explicit-any stays warn: 283 pre-existing violations make up the
-      // bulk of the 285-warning lint budget (see package.json / CI); the
+      // no-explicit-any stays warn: 201 pre-existing violations make up the
+      // bulk of the 203-warning lint budget (see package.json / CI); the
       // budget is ratcheted down as they are fixed, never up. ban-ts-comment
       // currently fires zero but stays warn for the same ratchet reason.
       // Both become error once existing violations are addressed.

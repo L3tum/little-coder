@@ -1,0 +1,15 @@
+# Ruff config for the repo's Python (benchmarks/, skills/, docs/figures/).
+#
+# Minimal gate: pyflakes (F) + import sorting (I). No formatter is run —
+# the repo has no Python formatting gate, so only lint rules are selected.
+#
+# Gated via `npm run lint:python` (see package.json) and the CI "Lint
+# Python" step in .github/workflows/test.yml.
+target-version = "py312" # CI runs Python 3.12 (.github/workflows/test.yml)
+line-length = 100 # repo norm: most lines sit at/under ~100 chars
+
+# .venv-test is a local pytest venv; it is NOT in ruff's default exclude list.
+extend-exclude = [".venv-test"]
+
+[lint]
+select = ["F", "I"]

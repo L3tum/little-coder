@@ -428,6 +428,46 @@ describe("in-session start", () => {
     await handlers["ralph-implement"]("fix it", ctx);
     expect(pi.setSessionName).not.toHaveBeenCalled();
   });
+
+  it("two consecutive in-memory runs get distinct keys: stopping the first keeps the second active", async () => {
+    // In-memory sessions all resolve to the session key "in-memory" — a
+    // key that is NOT unique by construction. The activeRuns map keys must
+    // therefore be collision-proof (session key + monotonic sequence):
+    // starting a second run must not clobber the first run's entry, and
+    // stopping the first must not evict the SECOND run (which would make
+    // it un-stoppable via /ralph-stop).
+    const { pi } = await makePi();
+    const { ctx: ctx1 } = makeCtx(); // in-memory (no header id)
+    const { ctx: ctx2 } = makeCtx(); // in-memory (no header id)
+    const { startRalphRun, getActiveRalphRun, stopRalphRun } =
+      await runModule();
+
+    const run1 = startRalphRun(pi, ctx1, "ralph-research", "question one", {
+      maxRounds: 5,
+      fresh: false,
+    });
+    const run2 = startRalphRun(pi, ctx2, "ralph-research", "question two", {
+      maxRounds: 5,
+      fresh: false,
+    });
+    expect(run1).not.toBe(run2);
+
+    // Both runs are tracked: the active-run lookup resolves each one.
+    expect(getActiveRalphRun(ctx1.sessionManager)).toBeDefined();
+    expect(getActiveRalphRun(ctx2.sessionManager)).toBeDefined();
+
+    // Stop the FIRST run: its detach must remove only ITS entry — the
+    // second run (same session key, different run) must survive.
+    stopRalphRun(pi, ctx1, run1, "test stop");
+    expect(run1.stopRequested).toBe(true);
+    expect(run2.stopRequested).toBe(false);
+    expect(getActiveRalphRun(ctx2.sessionManager)).toBe(run2);
+
+    // …and the second run is stoppable in turn (its entry is intact).
+    stopRalphRun(pi, ctx2, run2, "test stop 2");
+    expect(run2.stopRequested).toBe(true);
+    expect(getActiveRalphRun(ctx2.sessionManager)).toBeUndefined();
+  });
 });
 
 // ---------------------------------------------------------------------------

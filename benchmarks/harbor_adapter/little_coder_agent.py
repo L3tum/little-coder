@@ -59,7 +59,6 @@ from harbor.models.agent.context import AgentContext
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from rpc_client import PiRpc  # noqa: E402
 
-
 DEFAULT_ALLOWED_TOOLS = ["bash"]
 DEFAULT_MODEL = "llamacpp/qwen3.6-35b-a3b"
 
@@ -156,7 +155,7 @@ class _HarborShellProxy:
 
     def reset(self) -> str:
         self.cwd = "/app"
-        return f"shell reset (cwd → /app)"
+        return "shell reset (cwd → /app)"
 
 
 class LittleCoderAgent(BaseAgent):

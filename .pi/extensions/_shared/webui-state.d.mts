@@ -1,11 +1,28 @@
 // Type declarations for webui-state.mjs (the shared fleet web-UI state +
-// election core). Sibling `.d.mts` next to the `.mjs`: under the repo's
+// election FACADE). Sibling `.d.mts` next to the `.mjs`: under the repo's
 // `moduleResolution: "bundler"`, a `../_shared/webui-state.mjs` import from
 // TS resolves to this declaration (TS maps `.mjs` → `.d.mts`).
 //
-// The module itself is plain dependency-light ESM (node:fs + proper-lockfile
-// transitively via settings-write.mjs) so jiti-loaded TS extensions can
-// import it with these types.
+// SPLIT (behavior unchanged): webui-state.mjs is now a thin facade that
+// re-exports the ENTIRE public API below from focused submodules, each
+// with its own sibling `.d.mts`:
+//
+//   webui-state-core.d.mts — state file (path, locked RMW, normalization,
+//                            reaping) + the shared state-file types
+//   webui-owner.d.mts      — owner election + renewal cadence
+//   webui-members.d.mts    — member entries + ops queue
+//   webui-tokens.d.mts     — instance-token rules (internal, NOT re-exported
+//                            by the facade)
+//   webui-sessions.d.mts   — session-file listing/scanning
+//   webui-dir-policy.d.mts — spawn whitelist / dir allowlist
+//   webui-password.d.mts   — password credential-record validation + readers
+//
+// This consolidated declaration covers the facade API exactly (same
+// names, same signatures as before the split) so importers of
+// webui-state.mjs need zero changes. The module itself is plain
+// dependency-light ESM (node:fs + proper-lockfile transitively via
+// settings-write.mjs) so jiti-loaded TS extensions can import it with
+// these types.
 
 /**
  * DEFAULT loopback port for the fleet web-UI (overridable — see

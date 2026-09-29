@@ -323,6 +323,28 @@ describe("subagent parameter and runtime guard helpers", () => {
     ).toBeNull();
   });
 
+  it("skips undefined/null branch entries so no snapshot line is literal 'undefined' (BUGS F5)", () => {
+    const snapshot = __subagentTest.buildForkSessionSnapshotJsonl({
+      getHeader: () => ({ type: "header", id: "s2" }),
+      getBranch: () => [
+        { role: "user", content: "hello" },
+        undefined,
+        null,
+        { role: "assistant", content: "world" },
+      ],
+    });
+    expect(snapshot).toBe(
+      '{"type":"header","id":"s2"}\n{"role":"user","content":"hello"}\n{"role":"assistant","content":"world"}\n',
+    );
+    const lines = (snapshot as string)
+      .split("\n")
+      .filter((line) => line.length > 0);
+    expect(lines.some((line) => line.includes("undefined"))).toBe(false);
+    for (const line of lines) {
+      expect(() => JSON.parse(line)).not.toThrow();
+    }
+  });
+
   it("parses depth, boolean, stack, and argv guard options", () => {
     expect(__subagentTest.parseNonNegativeInt("0")).toBe(0);
     expect(__subagentTest.parseNonNegativeInt(" 12 ")).toBe(12);

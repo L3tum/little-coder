@@ -1,0 +1,209 @@
+// Shared state-file core for the little-coder fleet web-UI: the
+// `little-coder-webui.json` document — read, normalize, and locked
+// read-modify-write.
+//
+// Extracted from webui-state.mjs (split — behavior unchanged).
+//
+// One state file — `<agentDir>/little-coder-webui.json` (sibling of
+// settings.json), a JSON OBJECT root:
+//
+//   {
+//     "v":       1,   // schema version; unknown FUTURE versions are
+//                     // rejected by normalizeState (treated as unusable)
+//     "owner":   { "pid": N, "startedAt": 1794357600000, "claimedAt": "iso",
+//                  "renewedAt"?: N, "token"?: "uuid" } | null,
+//     "members": [
+//       { "pid": N, "startedAt": N, "cwd": "/abs", "sessionFile": "…jsonl"|null,
+//         "sessionName": "…"|null, "mode": "tui"|"web-rpc", "parentPid"?: N,
+//         "webChildId"?: N, "token"?: "uuid",
+//         "ops": [ { "id": "uuid", "op": "send"|"abort"|"compact",
+//                    "text"?: "…", "deliverAs"?: "steer"|"followUp" } ] }
+//     ]
+//   }
+//
+// Design (see plans/webui-implementation-plan-v2.md):
+//   - Every read-reap-claim cycle runs under the shared proper-lockfile
+//     writer (updateSettingsFile — same protocol as concurrency.mjs), so two
+//     processes cannot both claim the last ownership: the owner tie-break
+//     (oldest startedAt, then lower pid) is decided inside ONE locked read.
+//   - No heartbeats: dead pids are reaped via pidAlive() (imported from
+//     concurrency.mjs) on every locked write pass; read paths filter
+//     pidAlive for display. Accepted risk (pid reuse within the window) is
+//     the same as concurrency.mjs.
+//   - Ownership is NEVER released on shutdown — death-driven reaping is the
+//     successor path (a /quit owner's entry is reaped by the next tick of
+//     any survivor, ≤ ~5-10 s).
+//
+// Plain dependency-light ESM (node:fs + proper-lockfile transitively via
+// settings-write.mjs): importable both from jiti-loaded TS extensions
+// (types in the sibling webui-state-core.d.mts) and from plain-.mjs
+// scripts.
+//
+// LOCATION: _shared/ must stay under .pi/extensions/ so jiti-loaded TS
+// extensions can import it (same constraint as settings-write.mjs).
+
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { getAgentDir } from "./little-coder-settings.mjs";
+import { updateSettingsFile } from "./settings-write.mjs";
+import { pidAlive } from "./concurrency.mjs";
+
+/** State file name (sibling of settings.json in the agent dir). */
+export const WEBUI_STATE_FILE = "little-coder-webui.json";
+
+/**
+ * Max age of an owner entry's `renewedAt` stamp before it is treated as
+ * dead (stale) and re-claimable, regardless of pid liveness. See
+ * normalizeState's staleness note: the 5 s owner tick renews via assertOwner
+ * so 30 s = 6 ticks of slack. (The renewal WRITE cadence —
+ * OWNER_RENEWAL_EVERY_TICKS / OWNER_RENEWAL_THRESHOLD_MS — lives in
+ * webui-owner.mjs.)
+ */
+export const MAX_OWNER_AGE_MS = 30_000;
+
+/**
+ * Path of the shared web-UI state file:
+ * `$PI_CODING_AGENT_DIR/little-coder-webui.json` or
+ * `~/.pi/agent/little-coder-webui.json`.
+ * @returns {string}
+ */
+export function webUiStatePath() {
+  return join(getAgentDir(), WEBUI_STATE_FILE);
+}
+
+/**
+ * Read-modify-write the web-UI state file under the shared lock. Thin
+ * delegate over updateSettingsFile (see that file for the protocol).
+ * `mutate` receives the parsed document ({} when missing) and may modify it
+ * in place; returning `false` skips the write. Never rejects.
+ * @param {(doc: Record<string, unknown>) => (false | void)} mutate
+ * @param {{staleMs?: number, maxRetries?: number, retryDelayMs?: number}} [opts]
+ * @returns {Promise<{ok: boolean, path: string, value?: Record<string, unknown>, error?: string}>}
+ */
+export function updateWebUiState(mutate, opts) {
+  // Version-skew guard (A3): the raw doc is inspected inside the SAME locked
+  // read that mutate runs in (before mutate is called), so the refusal is
+  // race-free and the file is left BYTE-IDENTICAL (mutate never runs and the
+  // false return skips the write). Without this, `normalizeState(doc) ?? {}`
+  // in every writer would normalize a newer-version file to empty and WIPED
+  // its owner + members within one 5 s tick.
+  let versionError;
+  const res = updateSettingsFile(
+    webUiStatePath(),
+    (doc) => {
+      if (
+        doc &&
+        typeof doc === "object" &&
+        !Array.isArray(doc) &&
+        doc.v !== undefined &&
+        doc.v !== 1
+      ) {
+        versionError = `state file version ${JSON.stringify(doc.v)} is newer than this little-coder supports — refusing to write`;
+        return false; // refuse: no mutate, no write
+      }
+      return mutate(doc);
+    },
+    opts,
+  );
+  return Promise.resolve(res).then((r) =>
+    versionError ? { ok: false, path: r.path, error: versionError } : r,
+  );
+}
+
+/**
+ * Normalize a raw parsed document into the expected shape (defensive: the
+ * file may have been hand-edited or left by a crashed writer). Never throws.
+ * @param {{v?: number, owner?: {pid?: number, startedAt?: number, claimedAt?: string, renewedAt?: number, token?: string} | null, members?: Array<Record<string, unknown>>} | null} raw
+ * @returns {{owner: {pid: number, startedAt: number, claimedAt: string, renewedAt?: number, token?: string} | null, members: Array<Record<string, unknown>>} | null}
+ *   null when the file is missing/malformed/unusable.
+ */
+export function normalizeState(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  // Unknown future schema version: refuse to misread a layout we do not
+  // understand (missing/malformed → null, same as a broken file).
+  if (raw.v !== undefined && raw.v !== 1) return null;
+  const ownerRaw = raw.owner;
+  // A stale owner (not renewed within MAX_OWNER_AGE_MS — e.g. its pid was
+  // reused by an unrelated process, or its extension is wedged) is treated
+  // as dead and re-claimable; the 5 s owner tick renews via assertOwner, so
+  // 30 s = 6 ticks of slack. A missing `renewedAt` (file written before
+  // this change) is treated as fresh for back-compat.
+  const ownerRenewed =
+    !ownerRaw || typeof ownerRaw !== "object" || Array.isArray(ownerRaw)
+      ? false
+      : ownerRaw.renewedAt === undefined ||
+        (typeof ownerRaw.renewedAt === "number" &&
+          Date.now() - ownerRaw.renewedAt <= MAX_OWNER_AGE_MS);
+  /** @type {{pid: number, startedAt: number, claimedAt: string, renewedAt?: number, token?: string} | null} */
+  const owner =
+    ownerRaw &&
+    typeof ownerRaw === "object" &&
+    !Array.isArray(ownerRaw) &&
+    pidAlive(ownerRaw.pid) &&
+    ownerRenewed
+      ? {
+          pid: ownerRaw.pid,
+          startedAt:
+            typeof ownerRaw.startedAt === "number" ? ownerRaw.startedAt : 0,
+          claimedAt:
+            typeof ownerRaw.claimedAt === "string" ? ownerRaw.claimedAt : "",
+        }
+      : null;
+  // The normalized owner keeps renewedAt when present (assertOwner bumps it
+  // and commits it back; commitState passes state.owner through verbatim).
+  if (owner && ownerRaw && typeof ownerRaw.renewedAt === "number") {
+    owner.renewedAt = ownerRaw.renewedAt;
+  }
+  // The normalized owner keeps the instance token when present (claims
+  // write it; the assertOwner takeover path re-stamps it — see the header
+  // comment). Legacy owner entries (pre-token) normalize without one.
+  if (owner && ownerRaw && typeof ownerRaw.token === "string") {
+    owner.token = ownerRaw.token;
+  }
+  const members = Array.isArray(raw.members)
+    ? raw.members.filter(
+        (m) =>
+          m && typeof m === "object" && !Array.isArray(m) && pidAlive(m.pid),
+      )
+    : [];
+  return { owner, members };
+}
+
+/**
+ * Did reaping (dead owner / dead + malformed members) change the document
+ * vs the raw file? No-claim write paths use this to persist a reaped file
+ * (dead rows would otherwise linger forever). Call BEFORE overwriting
+ * doc.owner/doc.members with the normalized values.
+ * @param {Record<string, unknown>} doc raw document
+ * @param {{owner: {pid: number, startedAt: number, claimedAt: string} | null, members: Array<Record<string, unknown>>}} state normalized state
+ * @returns {boolean}
+ */
+export function reapChanged(doc, state) {
+  return (
+    (Array.isArray(doc.members) ? doc.members.length : 0) !==
+      state.members.length || Boolean(doc.owner) !== Boolean(state.owner)
+  );
+}
+
+/** Write the normalized state back with the schema version. */
+export function commitState(doc, state) {
+  doc.v = 1;
+  doc.owner = state.owner;
+  doc.members = state.members;
+}
+
+/**
+ * Read the state file (no lock, no write). Missing/malformed → null.
+ * NOTE: entries are filtered to LIVE pids (display semantics) — do not use
+ * this for election decisions (claimOwnerIfWinner re-reads under the lock).
+ * @returns {{owner: {pid: number, startedAt: number, claimedAt: string} | null, members: Array<Record<string, unknown>>} | null}
+ */
+export function readWebUiState() {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(webUiStatePath(), "utf-8"));
+  } catch {
+    return null;
+  }
+  return normalizeState(raw);
+}

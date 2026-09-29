@@ -1,4 +1,15 @@
-import { describe, expect, it, beforeEach, afterAll, vi } from "vitest";
+import {
+  describe,
+  expect,
+  it,
+  beforeEach,
+  afterEach,
+  afterAll,
+  vi,
+} from "vitest";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 vi.mock("../_shared/concurrency.mjs", () => ({
   acquireSlot: vi.fn(),
@@ -9,6 +20,45 @@ vi.mock("../_shared/concurrency.mjs", () => ({
   readUserWaitTools: vi.fn(() => ["ask_user", "plannotator_submit_plan"]),
   DEFAULT_MAX_WAIT_MS: 10 * 60 * 1000,
 }));
+
+// Locked-writer seam for the REAL slot-wait loop tests below: the whole
+// suite keeps the mocked concurrency.mjs (handler tests), but the last
+// describe drives the actual acquireSlot tick logic and counts how often
+// it performs a locked read-modify-write of the state file.
+vi.mock("../_shared/settings-write.mjs", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../_shared/settings-write.mjs")>();
+  return {
+    ...actual,
+    updateSettingsFile: vi.fn(actual.updateSettingsFile),
+  };
+});
+
+// os.freemem seam: the RAM-aware cap must not make the real-loop tests
+// depend on the host machine's free memory (a low-RAM box would clamp the
+// effective cap below the test's configured max). The real implementation
+// is the default; the real-loop tests override it with a generous value.
+vi.mock("node:os", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:os")>();
+  return { ...actual, freemem: vi.fn(actual.freemem) };
+});
+
+// readFileSync seam: counts the real settings.json reads of the
+// freshness-cached readers in the last describe (the node:fs namespace is
+// not spy-able in-place, so a module mock with the real implementation as
+// the default is the seam — same pattern as runner.test.ts).
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+});
+
+import { updateSettingsFile } from "../_shared/settings-write.mjs";
+import { freemem } from "node:os";
+import { readFileSync as readFileSyncSpy } from "node:fs";
+
+const rmwMock = vi.mocked(updateSettingsFile);
+const freememMock = vi.mocked(freemem);
+const readFileSyncMock = vi.mocked(readFileSyncSpy);
 
 import extension from "./index.ts";
 import {
@@ -705,5 +755,164 @@ describe("concurrency extension: user-wait slot release / re-acquire", () => {
     // a phantom late end must not re-acquire
     await toolEnd({ toolCallId: "call-1", toolName: "ask_user" }, makeCtx());
     expect(acquireMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Slot-wait tick I/O — the REAL _shared/concurrency.mjs loop.
+//
+// The handler tests above mock the whole module; these drive the actual
+// 500 ms tick logic of acquireSlot against a temp agent dir and a spied
+// locked writer, proving the saturation fix:
+//   (a) the per-tick settings.json reads are freshness-cached (one lstat on
+//       a hit, not a readFileSync + JSON.parse);
+//   (b) the per-tick LOCKED state-file read-modify-write is skipped entirely
+//       while the state file's freshness key is unchanged (nothing else
+//       changed → nothing to re-read), and re-arms on any external change.
+// ---------------------------------------------------------------------------
+
+describe("concurrency slot-wait loop: tick I/O (real acquireSlot)", () => {
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  let agentDir: string;
+
+  const statePath = () => join(agentDir, "little-coder-concurrency.json");
+  const settingsPath = () => join(agentDir, "settings.json");
+
+  function writeSettings(maxConcurrency: number): void {
+    writeFileSync(
+      settingsPath(),
+      JSON.stringify({ little_coder: { max_concurrency: maxConcurrency } }),
+    );
+  }
+
+  /** N live (this-process) slot entries → a full pool of size N. */
+  function writeFullPool(size: number): void {
+    writeFileSync(
+      statePath(),
+      JSON.stringify({
+        slots: Array.from({ length: size }, (_, i) => ({
+          slotId: `slot-${i}`,
+          pid: process.pid, // live: the reaper keeps own-pid entries
+          startedAt: new Date().toISOString(),
+        })),
+        degraded: [],
+      }),
+    );
+  }
+
+  beforeEach(() => {
+    agentDir = mkdtempSync(join(tmpdir(), "lc-conc-tick-"));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    rmwMock.mockClear();
+    // Generous free memory: the RAM-aware cap equals the configured max
+    // (host RAM must not leak into the admission math under test).
+    freememMock.mockImplementation(() => 64 * 1024 * 1024 * 1024);
+  });
+
+  afterEach(() => {
+    rmSync(agentDir, { recursive: true, force: true });
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    freememMock.mockReset();
+  });
+
+  it("a saturated tick loop performs ONE locked RMW, then polls without touching the state file", async () => {
+    const { acquireSlot } = await vi.importActual<
+      typeof import("../_shared/concurrency.mjs")
+    >("../_shared/concurrency.mjs");
+    writeSettings(2);
+    writeFullPool(2); // full: no free slot
+    const result = await acquireSlot({
+      waitMs: 5,
+      maxWaitMs: 300,
+      notifyThrottleMs: 0,
+    });
+    // Timeout semantics preserved: the bounded wait degrades to run-anyway
+    // and the degrade is MARKED in the state file.
+    expect(result).toEqual({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "queue-timeout",
+    });
+    // Locked RMW count: exactly the FIRST tick (full pool → no-op write)
+    // plus the final degraded-run record — the ~60 intermediate ticks
+    // (unchanged freshness key) must not re-read the state file.
+    expect(rmwMock).toHaveBeenCalledTimes(2);
+    // The state file is unchanged apart from the degrade mark.
+    const doc = JSON.parse(readFileSync(statePath(), "utf-8"));
+    expect(doc.slots).toHaveLength(2);
+    expect(doc.degraded).toEqual([
+      expect.objectContaining({ pid: process.pid, reason: "queue-timeout" }),
+    ]);
+  });
+
+  it("caches the settings read: a stable settings file is read once, not per tick", async () => {
+    const { acquireSlot } = await vi.importActual<
+      typeof import("../_shared/concurrency.mjs")
+    >("../_shared/concurrency.mjs");
+    writeSettings(2);
+    writeFullPool(2);
+    readFileSyncMock.mockClear();
+    await acquireSlot({ waitMs: 5, maxWaitMs: 120, notifyThrottleMs: 0 });
+    // settings.json is read EXACTLY ONCE (the first tick's cache miss):
+    // every later tick serves the cached document (the freshness key is
+    // stable, so no readFileSync + JSON.parse per 500 ms tick).
+    const settingsReads = readFileSyncMock.mock.calls.filter((c) =>
+      String(c[0]).endsWith("settings.json"),
+    );
+    expect(settingsReads).toHaveLength(1);
+  });
+
+  it("picks up an external slot release on the next tick", async () => {
+    const { acquireSlot } = await vi.importActual<
+      typeof import("../_shared/concurrency.mjs")
+    >("../_shared/concurrency.mjs");
+    writeSettings(2);
+    writeFullPool(2);
+    const pending = acquireSlot({
+      waitMs: 5,
+      maxWaitMs: 5000,
+      notifyThrottleMs: 0,
+    });
+    // Let a few GATED ticks pass (no RMW — the file is unchanged).
+    await new Promise((r) => setTimeout(r, 50));
+    // An external writer frees one slot (a sibling's releaseSlot).
+    writeFullPool(1);
+    const result = await pending;
+    expect(result.ok).toBe(true);
+    expect(typeof result.slotId).toBe("string");
+    // The next tick re-read (freshness key changed) and acquired under the
+    // lock: the file now holds the surviving slot + our new one.
+    const doc = JSON.parse(readFileSync(statePath(), "utf-8"));
+    expect(doc.slots).toHaveLength(2);
+    expect(
+      doc.slots.some((s: { slotId?: string }) => s.slotId === result.slotId),
+    ).toBe(true);
+  });
+
+  it("a live settings bump (state file untouched) unblocks the wait on the next tick", async () => {
+    const { acquireSlot } = await vi.importActual<
+      typeof import("../_shared/concurrency.mjs")
+    >("../_shared/concurrency.mjs");
+    writeSettings(2);
+    writeFullPool(2);
+    const pending = acquireSlot({
+      waitMs: 5,
+      maxWaitMs: 5000,
+      notifyThrottleMs: 0,
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    // Bump the cap WITHOUT touching the state file: the freshness-cached
+    // settings read must see the new mtime/size (cache miss) and re-parse,
+    // so the gated tick falls through to the locked RMW and acquires.
+    writeSettings(3);
+    const result = await pending;
+    expect(typeof result.slotId).toBe("string");
+    const doc = JSON.parse(readFileSync(statePath(), "utf-8"));
+    expect(doc.slots).toHaveLength(3);
+    expect(
+      doc.slots.some((s: { slotId?: string }) => s.slotId === result.slotId),
+    ).toBe(true);
   });
 });
