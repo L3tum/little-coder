@@ -47,6 +47,30 @@ Shared utilities that are used by multiple extensions belong under `.pi/extensio
 
 The issue-agent uses labels as its durable state machine. Global in-process variables are used only for the currently running queue loop and active work item.
 
+### Subagent system-prompt composition
+
+Children are fresh pi processes, so the runner rebuilds each child's system
+prompt from CLI args (pi never restores a parent's system prompt on session
+resume). The composition mirrors the parent launcher (`bin/little-coder.mjs`):
+
+- **base**: the parent's `--system-prompt` (bundled AGENTS.md) is proxied to
+  every child verbatim.
+- **project AGENTS.md** (`resolveChildAgentsMdPath`): the child keeps the
+  PARENT's AGENTS.md while it works in the parent's cwd (same project — the
+  same file, so a fork continues the parent's project context), and gets its
+  OWN `<cwd>/AGENTS.md` in a different cwd. Both go through the launcher's
+  `shouldAppendSystemPrompt` dedupe (file exists and resolves to a different
+  file than the base; symlink-aware, so running from the package root does
+  not load the bundled AGENTS.md twice).
+- **per-agent prompt**: spawn children get it via
+  `--append-system-prompt` (after the project AGENTS.md, the parent's order).
+  Fork children use the "alternative" prompt mode: the system prompt is NOT
+  rewritten — the agent prompt is folded into the task USER message
+  (`foldAgentPromptIntoTask`), positioned between the forked parent context
+  and the task text. The parent's own `--append-system-prompt` flags are
+  intentionally neither proxied nor captured; the runner composes each child's
+  appends itself.
+
 ## Benchmarks
 
 Benchmark integration lives under `benchmarks/`.

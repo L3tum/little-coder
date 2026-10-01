@@ -16,6 +16,11 @@ import {
   SUBAGENT_SLOT_ENV,
 } from "../_shared/concurrency.mjs";
 import { createTrailingThrottle } from "../_shared/throttle.mjs";
+// Same base-vs-project AGENTS.md guard the top-level launcher applies when it
+// composes the parent's argv (bin/little-coder.mjs): children must get the
+// project AGENTS.md with the SAME behaviour the parent process had, so both
+// run this exact check instead of duplicating it.
+import { shouldAppendSystemPrompt } from "../../../bin/launcher-helpers.mjs";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -224,21 +229,23 @@ export function writeForkSessionToTempFile(
 }
 
 /**
- * Write a large task to a 0600 temp file so it can be passed to the child via
- * an `@file` reference instead of as one oversized argv element. Content is the
- * full `Task: ...` string, so the inlined prompt matches the inline path apart
- * from the `<file>` wrapper the CLI adds around the read content.
+ * Write a large task message to a 0600 temp file so it can be passed to the
+ * child via an `@file` reference instead of as one oversized argv element.
+ * Content is the FULL task message text (identical to what the inline path
+ * puts on argv, e.g. `Task: ...` or the fork-mode folded prompt), so the
+ * child sees exactly the inline-format content apart from the `<file>`
+ * wrapper the CLI adds around the read content.
  */
 export function writeTaskToTempFile(
   agentName: string,
-  task: string,
+  message: string,
 ): { dir: string; filePath: string } {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-"));
   const safeName = agentName.replace(/[^\w.-]+/g, "_");
   const rand = randomBytes(4).toString("hex");
   const filePath = path.join(tmpDir, `task-${safeName}-${rand}.md`);
   try {
-    fs.writeFileSync(filePath, `Task: ${task}`, {
+    fs.writeFileSync(filePath, message, {
       encoding: "utf-8",
       mode: 0o600,
     });
@@ -253,26 +260,50 @@ export function writeTaskToTempFile(
 }
 
 /**
- * Decide how the task reaches the child: inline `Task: <task>` argv element
+ * Compose the task user message the child receives.
+ *
+ * Spawn mode (agentPrompt undefined): the plain `Task: <task>` message —
+ * the per-agent prompt rides on --append-system-prompt instead.
+ *
+ * Fork mode (agentPrompt set) — the "alternative" prompt mode: the forked
+ * child continues the PARENT's conversation, so its system prompt must NOT
+ * be rewritten with the agent prompt. The prompt is injected as normal
+ * message content instead, positioned between the forked parent context
+ * and the task itself.
+ */
+export function foldAgentPromptIntoTask(
+  task: string,
+  agentPrompt?: string | null,
+): string {
+  if (!agentPrompt || !agentPrompt.trim()) return `Task: ${task}`;
+  return `${agentPrompt.trim()}\n\n---\n\nTask: ${task}`;
+}
+
+/**
+ * Decide how the task reaches the child: inline task message argv element
  * while under TASK_INLINE_MAX_BYTES, otherwise a 0600 temp file referenced as
- * `@<file>`. Extracted as a pure-ish function so the routing decision is
+ * `@<file>`. `agentPrompt` (fork mode) is folded into the message FIRST, so
+ * the routing decision measures the full message that will actually be sent.
+ * Extracted as a pure-ish function so the routing decision is
  * unit-testable without spawning; `dir` is the temp dir to clean up (null for
  * the inline path).
  */
 export function resolveTaskArg(
   agentName: string,
   task: string,
+  agentPrompt?: string | null,
 ): { dir: string | null; arg: string } {
+  const message = foldAgentPromptIntoTask(task, agentPrompt ?? null);
   // Measure in UTF-8 BYTES, not code units: multibyte tasks (CJK, emoji) can
   // be up to 4x longer in bytes than in JS string length, and the E2BIG/argv
   // budget is a byte budget. Buffer.byteLength measures without encoding the
   // string, so there is no fast-path to avoid. A code-unit check would inline
   // a 60K-char CJK task (180 KB bytes) and hit E2BIG anyway.
-  if (Buffer.byteLength(task, "utf8") > TASK_INLINE_MAX_BYTES) {
-    const tmp = writeTaskToTempFile(agentName, task);
+  if (Buffer.byteLength(message, "utf8") > TASK_INLINE_MAX_BYTES) {
+    const tmp = writeTaskToTempFile(agentName, message);
     return { dir: tmp.dir, arg: `@${tmp.filePath}` };
   }
-  return { dir: null, arg: `Task: ${task}` };
+  return { dir: null, arg: message };
 }
 
 function cleanupTempDir(dir: string | null): void {
@@ -331,6 +362,56 @@ export function spawnTranscriptStartAttempt(base: string): number {
   return attempt;
 }
 
+/** Realpath-equal path comparison with a resolve() fallback for missing paths. */
+function samePath(a: string, b: string): boolean {
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return path.resolve(a) === path.resolve(b);
+  }
+}
+
+/**
+ * Which project's `<cwd>/AGENTS.md` (if any) a child gets appended to its
+ * system prompt, and if so which file. A subagent gets the PARENT's
+ * AGENTS.md when it works in the same cwd as the parent, and its OWN
+ * AGENTS.md otherwise. A same cwd means the same file, so this is "the
+ * child's <cwd>/AGENTS.md" — spelled by the parent's cwd while they match.
+ * Mirrors the top-level launcher (bin/little-coder.mjs) so children see the
+ * project AGENTS.md with the SAME behaviour as the parent process:
+ *
+ * - SAME cwd as the parent (realpath-equal): the parent's AGENTS.md (the
+ *   same file) — appended iff the parent's launcher appended it too, i.e.
+ *   it exists and is a different file from the base system prompt (the same
+ *   symlink-aware dedupe; e.g. running from the package root where bundled
+ *   AGENTS.md == cwd AGENTS.md must not be loaded twice).
+ * - DIFFERENT cwd: the child's own AGENTS.md (same dedupe guard).
+ */
+export function resolveChildAgentsMdPath(opts: {
+  childCwd: string;
+  parentCwd: string;
+  baseSystemPromptPath?: string;
+}): string | null {
+  const { childCwd, parentCwd, baseSystemPromptPath } = opts;
+  // statSync/existsSync can throw on a delete-race or unusual FS failure:
+  // runAgent's contract is "returns a SingleResult even on failure", and
+  // this call runs BEFORE the prep try/catch — so degrade to "no project
+  // AGENTS.md" (the child still gets the proxied base prompt) instead of
+  // rejecting.
+  try {
+    const candidate = samePath(parentCwd, childCwd)
+      ? path.join(parentCwd, "AGENTS.md")
+      : path.join(childCwd, "AGENTS.md");
+    if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+      return null;
+    }
+    if (!shouldAppendSystemPrompt(baseSystemPromptPath, candidate)) return null;
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
 export function buildPiArgs(
   agent: AgentConfig,
   systemPromptPath: string | null,
@@ -338,6 +419,7 @@ export function buildPiArgs(
   delegationMode: DelegationMode,
   forkSessionPath: string | null,
   transcriptPath: string | null = null,
+  agentsMdPath: string | null = null,
 ): string[] {
   const args: string[] = [
     "--mode",
@@ -378,7 +460,14 @@ export function buildPiArgs(
     }
   }
 
-  if (systemPromptPath) args.push("--append-system-prompt", systemPromptPath);
+  if (agentsMdPath) args.push("--append-system-prompt", agentsMdPath);
+  // Fork mode: the child continues the parent's conversation, so its system
+  // prompt is NOT rewritten with the per-agent prompt — the prompt was
+  // folded into the task message (foldAgentPromptIntoTask) instead. Spawn
+  // children still get it as a system-prompt append.
+  if (systemPromptPath && delegationMode !== "fork") {
+    args.push("--append-system-prompt", systemPromptPath);
+  }
   args.push(taskArg);
   return args;
 }
@@ -619,6 +708,16 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     );
   }
 
+  // The child's project AGENTS.md (see resolveChildAgentsMdPath): the
+  // PARENT's AGENTS.md (same file) while the child works in the parent's
+  // cwd, otherwise the child's own — with the launcher's dedupe guard in
+  // both cases, mirroring the parent process's behaviour.
+  const childAgentsMdPath = resolveChildAgentsMdPath({
+    childCwd: taskCwd ?? cwd,
+    parentCwd: process.cwd(),
+    baseSystemPromptPath: inheritedCliArgs.fallbackSystemPrompt,
+  });
+
   // Write support files (system prompt, fork session snapshot, oversized task)
   // to temp files. A failure here (ENOSPC etc.) must NOT throw out of
   // runAgent — the documented contract is "returns a SingleResult even on
@@ -636,7 +735,11 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
   let forkSessionShared = false;
   try {
     const effectivePrompt = systemPromptOverride ?? agent.systemPrompt;
-    if (effectivePrompt.trim()) {
+    if (effectivePrompt.trim() && delegationMode === "spawn") {
+      // Spawn children carry the agent prompt on --append-system-prompt.
+      // Fork children must NOT rewrite the system prompt (the fork continues
+      // the parent's conversation) — the prompt is folded into the task
+      // message below (resolveTaskArg) instead.
       const tmp = writePromptToTempFile(agent.name, effectivePrompt);
       promptTmpDir = tmp.dir;
       promptTmpPath = tmp.filePath;
@@ -660,8 +763,14 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
 
     // Route very large tasks through a temp file + @file reference (see
     // TASK_INLINE_MAX_BYTES) so they never become a single oversized argv
-    // element.
-    const resolvedTask = resolveTaskArg(agent.name, task);
+    // element. Fork mode folds the agent prompt into the task message (the
+    // "alternative" prompt mode — a normal message between the forked parent
+    // context and the task, not a system-prompt rewrite).
+    const resolvedTask = resolveTaskArg(
+      agent.name,
+      task,
+      delegationMode === "fork" ? effectivePrompt : undefined,
+    );
     taskTmpDir = resolvedTask.dir;
     taskArg = resolvedTask.arg;
   } catch (err) {
@@ -861,6 +970,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       delegationMode,
       forkSessionTmpPath,
       attemptTranscriptPath ?? null,
+      childAgentsMdPath,
     );
     let wasAborted = false;
 

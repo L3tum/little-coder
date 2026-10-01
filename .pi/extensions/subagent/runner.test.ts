@@ -6,8 +6,10 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import {
   buildPiArgs,
+  foldAgentPromptIntoTask,
   isTransientRemoteFailure,
   mapConcurrent,
+  resolveChildAgentsMdPath,
   resolveTaskArg,
   runAgent,
   sleepAbortable,
@@ -151,15 +153,17 @@ describe("resolveTaskArg routing", () => {
     expect(arg).toBe("Task: short task");
   });
 
-  it("routes an ASCII task exactly at the threshold inline", () => {
-    const task = "a".repeat(TASK_INLINE_MAX_BYTES);
+  it("routes inline when the FULL message is exactly at the threshold", () => {
+    // Routing keys on the full message that goes on argv (`Task: ` prefix
+    // included), so the largest inline TASK body is threshold - 6.
+    const task = "a".repeat(TASK_INLINE_MAX_BYTES - 6);
     const { dir, arg } = resolveTaskArg("TEST-AGENT", task);
     expect(dir).toBeNull();
     expect(arg).toBe(`Task: ${task}`);
   });
 
-  it("routes an ASCII task one byte over the threshold to a temp file", () => {
-    const task = "a".repeat(TASK_INLINE_MAX_BYTES + 1);
+  it("routes to a temp file when the FULL message is one byte over the threshold", () => {
+    const task = "a".repeat(TASK_INLINE_MAX_BYTES - 5);
     const { dir, arg } = resolveTaskArg("TEST-AGENT", task);
     try {
       expect(dir).not.toBeNull();
@@ -214,22 +218,85 @@ describe("resolveTaskArg routing", () => {
 });
 
 // ---------------------------------------------------------------------------
+// foldAgentPromptIntoTask — the fork-mode "alternative" prompt mode: the
+// agent's prompt goes into the task USER MESSAGE (between the forked parent
+// context and the task), not into a --append-system-prompt system rewrite.
+// ---------------------------------------------------------------------------
+describe("foldAgentPromptIntoTask", () => {
+  it("no prompt (spawn path) -> plain 'Task: <task>'", () => {
+    expect(foldAgentPromptIntoTask("do the thing")).toBe("Task: do the thing");
+    expect(foldAgentPromptIntoTask("do the thing", null)).toBe(
+      "Task: do the thing",
+    );
+    expect(foldAgentPromptIntoTask("do the thing", "   ")).toBe(
+      "Task: do the thing",
+    );
+  });
+
+  it("fork prompt is placed between the (implicit) parent context and the task", () => {
+    expect(
+      foldAgentPromptIntoTask("do the thing", "## EXECUTION\nBe pragmatic."),
+    ).toBe("## EXECUTION\nBe pragmatic.\n\n---\n\nTask: do the thing");
+  });
+
+  it("trims the prompt's surrounding whitespace", () => {
+    expect(foldAgentPromptIntoTask("t", "\n## ROLE\n\n")).toBe(
+      "## ROLE\n\n---\n\nTask: t",
+    );
+  });
+});
+
+describe("resolveTaskArg — fork-mode folded prompt routing", () => {
+  it("folds the prompt for fork mode and stays inline when under the byte budget", () => {
+    const { dir, arg } = resolveTaskArg(
+      "TEST-AGENT",
+      "short task",
+      "## ROLE\nact",
+    );
+    expect(dir).toBeNull();
+    expect(arg).toBe("## ROLE\nact\n\n---\n\nTask: short task");
+  });
+
+  it("a small task with a LARGE fork prompt routes to a temp file (budget measured on the folded message)", () => {
+    const prompt = "p".repeat(TASK_INLINE_MAX_BYTES); // alone already over budget
+    const { dir, arg } = resolveTaskArg("TEST-AGENT", "short task", prompt);
+    try {
+      expect(dir).not.toBeNull();
+      expect(arg.startsWith("@")).toBe(true);
+      const content = fs.readFileSync(arg.slice(1), "utf-8");
+      expect(content).toBe(`${prompt}\n\n---\n\nTask: short task`);
+    } finally {
+      if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("spawn mode (no prompt arg) is unchanged: budget still measured on the full message", () => {
+    const task = "a".repeat(TASK_INLINE_MAX_BYTES - 6);
+    expect(resolveTaskArg("TEST-AGENT", task).arg).toBe(`Task: ${task}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // writeTaskToTempFile — file layout, permissions, name sanitization
 // ---------------------------------------------------------------------------
 
 describe("writeTaskToTempFile", () => {
-  it("creates a 0600 file with Task: prefix in a 0700 mkdtemp dir", () => {
+  it("creates a 0600 file with the exact task message in a 0700 mkdtemp dir", () => {
     const agent = "TEST-AGENT";
     const task = "some task content";
-    const { dir, filePath } = writeTaskToTempFile(agent, task);
+    // The caller passes the FULL task message (what the inline path would put
+    // on argv, `Task: <task>`), so the @file content matches it exactly.
+    const message = `Task: ${task}`;
+    const { dir, filePath } = writeTaskToTempFile(agent, message);
     try {
       expect(dir).toContain("pi-subagent-");
       expect(filePath).toContain("task-TEST-AGENT-");
       expect(filePath.endsWith(".md")).toBe(true);
 
-      // File content includes the "Task: " prefix (matches the inline format)
+      // File content is the full task message, verbatim (matches the inline
+      // format byte-for-byte).
       const content = fs.readFileSync(filePath, "utf-8");
-      expect(content).toBe(`Task: ${task}`);
+      expect(content).toBe(message);
 
       // Mode bits are ignored on win32, so these assertions are POSIX-only.
       if (process.platform !== "win32") {
@@ -671,6 +738,164 @@ describe("runAgent failure paths", () => {
     } finally {
       fsMockState.failSubagentTaskWrites = false;
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runAgent — child system-prompt composition (END-TO-END argv assertions):
+//   AGENTS.md (both modes): the child keeps the PARENT's AGENTS.md while it
+//          works in the parent's cwd (same project), and gets its own
+//          <childCwd>/AGENTS.md in a different cwd — the launcher's dedupe
+//          guard applies in both cases.
+//   spawn: AGENTS.md (if any) is appended BEFORE the per-agent prompt.
+//   fork:  NO --append-system-prompt for the agent prompt (folded into the
+//          task message instead — the "alternative" prompt mode).
+// ---------------------------------------------------------------------------
+describe("runAgent child system-prompt composition", () => {
+  let tmp: string;
+  const agentWithPrompt = {
+    name: "PROMPT-AGENT",
+    description: "test",
+    systemPrompt: "## PROMPT ROLE\nact fast",
+    source: "user" as const,
+    filePath: "/tmp/prompt-agent.md",
+  };
+  const baseOpts = {
+    cwd: process.cwd(),
+    delegationMode: "spawn" as const,
+    parentDepth: 0,
+    parentAgentStack: [] as string[],
+    maxDepth: 3,
+    preventCycles: true,
+    makeDetails: (results: SingleResult[]) => ({
+      mode: "single" as const,
+      delegationMode: "spawn" as const,
+      projectAgentsDir: null,
+      results,
+    }),
+  };
+  const appendsOf = (args: string[]): string[] => {
+    const out: string[] = [];
+    for (let i = 0; i < args.length - 1; i++) {
+      if (args[i] === "--append-system-prompt") out.push(args[i + 1]);
+    }
+    return out;
+  };
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-childsysprompt-"));
+    startedSubprocesses.length = 0;
+    acquireSlotMock.mockReset();
+    acquireSlotMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
+    releaseSlotMock.mockReset();
+    releaseSlotMock.mockResolvedValue(undefined);
+    getProcessSlotIdMock.mockReset();
+    getProcessSlotIdMock.mockReturnValue(null);
+    borrowSlotMock.mockReset();
+    borrowSlotMock.mockResolvedValue({ ok: true, borrowed: false });
+    unborrowSlotMock.mockReset();
+  });
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("spawn: child cwd with an AGENTS.md gets it appended BEFORE the per-agent prompt", async () => {
+    const childCwd = path.join(tmp, "child-proj");
+    fs.mkdirSync(childCwd);
+    fs.writeFileSync(path.join(childCwd, "AGENTS.md"), "project rules\n");
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [agentWithPrompt],
+      agentName: "PROMPT-AGENT",
+      task: "short task",
+      taskCwd: childCwd,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(startedSubprocesses).toHaveLength(1);
+    const appends = appendsOf(startedSubprocesses[0].args);
+    // [child AGENTS.md, agent prompt] — the launcher's parent order.
+    expect(appends[0]).toBe(path.join(childCwd, "AGENTS.md"));
+    expect(appends).toHaveLength(2);
+    // The task message is plain in spawn mode (prompt is on the system prompt).
+    expect(
+      startedSubprocesses[0].args[startedSubprocesses[0].args.length - 1],
+    ).toBe("Task: short task");
+  });
+
+  it("spawn: child cwd without an AGENTS.md gets none (no phantom project context)", async () => {
+    const childCwd = path.join(tmp, "bare-child");
+    fs.mkdirSync(childCwd);
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [agentWithPrompt],
+      agentName: "PROMPT-AGENT",
+      task: "short task",
+      taskCwd: childCwd,
+    });
+    expect(result.exitCode).toBe(0);
+    const appends = appendsOf(startedSubprocesses[0].args);
+    // Only the per-agent prompt — the missing AGENTS.md is not invented.
+    expect(appends).toHaveLength(1);
+    expect(appends[0]).toContain("PROMPT-AGENT"); // the prompt temp file
+  });
+
+  it("fork in the SAME cwd: the PARENT's AGENTS.md is appended (same project), agent prompt folded into the task message", async () => {
+    // taskCwd unset -> childCwd = cwd = process.cwd() = parent cwd (the repo
+    // root, which HAS an AGENTS.md). Same project -> the child keeps the
+    // parent's AGENTS.md in its (rebuilt) system prompt.
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [agentWithPrompt],
+      agentName: "PROMPT-AGENT",
+      task: "follow up on the last finding",
+      delegationMode: "fork",
+      forkSessionSnapshotJsonl: '{"type":"header","sessionId":"test"}\n',
+    });
+    expect(result.exitCode).toBe(0);
+    expect(startedSubprocesses).toHaveLength(1);
+    const args = startedSubprocesses[0].args;
+    // The only --append-system-prompt is the parent's project AGENTS.md.
+    const appends: string[] = [];
+    for (let i = 0; i < args.length - 1; i++) {
+      if (args[i] === "--append-system-prompt") appends.push(args[i + 1]);
+    }
+    expect(appends).toEqual([path.join(process.cwd(), "AGENTS.md")]);
+    // No per-agent system-prompt rewrite: the agent prompt rides the task
+    // message, between the forked context and the task.
+    expect(args).not.toContain("PROMPT-AGENT.md");
+    // The fork snapshot session is still loaded.
+    const i = args.indexOf("--session");
+    expect(i).toBeGreaterThan(-1);
+    expect(args[i + 1]).toMatch(/fork-PROMPT-AGENT\.jsonl$/);
+    // The agent prompt rides the task message, between context and task.
+    expect(args[args.length - 1]).toBe(
+      "## PROMPT ROLE\nact fast\n\n---\n\nTask: follow up on the last finding",
+    );
+  });
+
+  it("fork in a DIFFERENT cwd: that cwd's AGENTS.md IS appended, agent prompt still folded into the task", async () => {
+    const otherCwd = path.join(tmp, "other-proj");
+    fs.mkdirSync(otherCwd);
+    fs.writeFileSync(path.join(otherCwd, "AGENTS.md"), "other rules\n");
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [agentWithPrompt],
+      agentName: "PROMPT-AGENT",
+      task: "do it over here",
+      delegationMode: "fork",
+      taskCwd: otherCwd,
+      forkSessionSnapshotJsonl: '{"type":"header","sessionId":"test"}\n',
+    });
+    expect(result.exitCode).toBe(0);
+    const args = startedSubprocesses[0].args;
+    const appends = appendsOf(args);
+    expect(appends).toEqual([path.join(otherCwd, "AGENTS.md")]);
+    expect(args[args.length - 1]).toBe(
+      "## PROMPT ROLE\nact fast\n\n---\n\nTask: do it over here",
+    );
   });
 });
 
@@ -1184,6 +1409,253 @@ describe("buildPiArgs", () => {
     const i = args.indexOf("--session");
     expect(args[i + 1]).toBe("/tmp/fork-session.jsonl");
     expect(args).not.toContain("/tmp/transcript.jsonl");
+  });
+
+  // --- system-prompt appends: project AGENTS.md + per-agent prompt ---------
+
+  it("spawn mode: project AGENTS.md is appended BEFORE the per-agent prompt (parent order)", () => {
+    const args = buildPiArgs(
+      agent,
+      "/tmp/agent-prompt.md",
+      "Task: t",
+      "spawn",
+      null,
+      null,
+      "/proj/AGENTS.md",
+    );
+    const appends: string[] = [];
+    for (let i = 0; i < args.length - 1; i++) {
+      if (args[i] === "--append-system-prompt") appends.push(args[i + 1]);
+    }
+    expect(appends).toEqual(["/proj/AGENTS.md", "/tmp/agent-prompt.md"]);
+  });
+
+  it("spawn mode without a project AGENTS.md: only the per-agent prompt is appended", () => {
+    const args = buildPiArgs(
+      agent,
+      "/tmp/agent-prompt.md",
+      "Task: t",
+      "spawn",
+      null,
+      null,
+      null,
+    );
+    const i = args.indexOf("--append-system-prompt");
+    expect(i).toBeGreaterThan(-1);
+    expect(args[i + 1]).toBe("/tmp/agent-prompt.md");
+    expect(args).not.toContain("/proj/AGENTS.md");
+  });
+
+  it("fork mode: the per-agent prompt is NOT appended (folded into the task message) — no system-prompt rewrite", () => {
+    const args = buildPiArgs(
+      agent,
+      "/tmp/agent-prompt.md",
+      "## ROLE\n\n---\n\nTask: t",
+      "fork",
+      "/tmp/fork-session.jsonl",
+      null,
+      null,
+    );
+    expect(args).not.toContain("--append-system-prompt");
+    expect(args).not.toContain("/tmp/agent-prompt.md");
+    // The folded prompt rides on the task message instead.
+    expect(args[args.length - 1]).toBe("## ROLE\n\n---\n\nTask: t");
+  });
+
+  it("fork mode: the PARENT's AGENTS.md (same cwd) IS appended, agent prompt still folded — no per-agent system-prompt rewrite", () => {
+    const args = buildPiArgs(
+      agent,
+      "/tmp/agent-prompt.md",
+      "## ROLE\n\n---\n\nTask: t",
+      "fork",
+      "/tmp/fork-session.jsonl",
+      null,
+      "/proj/AGENTS.md",
+    );
+    const i = args.indexOf("--append-system-prompt");
+    expect(i).toBeGreaterThan(-1);
+    expect(args[i + 1]).toBe("/proj/AGENTS.md");
+    expect(args).not.toContain("/tmp/agent-prompt.md");
+    expect(args[args.length - 1]).toBe("## ROLE\n\n---\n\nTask: t");
+  });
+
+  it("fork mode in a DIFFERENT cwd: the child project's own AGENTS.md IS appended (instead of the parent's)", () => {
+    const args = buildPiArgs(
+      agent,
+      "/tmp/agent-prompt.md",
+      "## ROLE\n\n---\n\nTask: t",
+      "fork",
+      "/tmp/fork-session.jsonl",
+      null,
+      "/other/AGENTS.md",
+    );
+    const i = args.indexOf("--append-system-prompt");
+    expect(i).toBeGreaterThan(-1);
+    expect(args[i + 1]).toBe("/other/AGENTS.md");
+    expect(args).not.toContain("/tmp/agent-prompt.md");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// resolveChildAgentsMdPath — <cwd>/AGENTS.md injection with the SAME
+// behaviour as the parent process (launcher's base-vs-project dedupe).
+// ---------------------------------------------------------------------------
+describe("resolveChildAgentsMdPath", () => {
+  let tmp: string;
+  let basePromptFile: string;
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-agentsmd-"));
+    basePromptFile = path.join(tmp, "bundled-AGENTS.md");
+    fs.writeFileSync(basePromptFile, "base prompt\n");
+  });
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const mkCwd = (name: string, agentsMd?: string) => {
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir);
+    if (agentsMd !== undefined) {
+      fs.writeFileSync(path.join(dir, "AGENTS.md"), agentsMd);
+    }
+    return dir;
+  };
+
+  it("spawns-style child in a different cwd: appends the child cwd's AGENTS.md when it exists and differs from the base", () => {
+    const cwd = mkCwd("child", "project rules\n");
+    expect(
+      resolveChildAgentsMdPath({
+        childCwd: cwd,
+        parentCwd: tmp,
+        baseSystemPromptPath: basePromptFile,
+      }),
+    ).toBe(path.join(cwd, "AGENTS.md"));
+  });
+
+  it("null when the child cwd has no AGENTS.md", () => {
+    const cwd = mkCwd("empty-child");
+    expect(
+      resolveChildAgentsMdPath({
+        childCwd: cwd,
+        parentCwd: tmp,
+        baseSystemPromptPath: basePromptFile,
+      }),
+    ).toBeNull();
+  });
+
+  it("null when AGENTS.md is a symlink to the base file (same dedupe as the launcher)", () => {
+    const cwd = mkCwd("linked-child", "project rules\n");
+    fs.rmSync(path.join(cwd, "AGENTS.md"));
+    fs.symlinkSync(basePromptFile, path.join(cwd, "AGENTS.md"));
+    expect(
+      resolveChildAgentsMdPath({
+        childCwd: cwd,
+        parentCwd: tmp,
+        baseSystemPromptPath: basePromptFile,
+      }),
+    ).toBeNull();
+  });
+
+  it("appends when no base is known (a bare-pi parent — nothing to dedupe against)", () => {
+    const cwd = mkCwd("child-nobase", "project rules\n");
+    expect(
+      resolveChildAgentsMdPath({
+        childCwd: cwd,
+        parentCwd: tmp,
+      }),
+    ).toBe(path.join(cwd, "AGENTS.md"));
+  });
+
+  it("null when the candidate is a directory, not a file", () => {
+    const cwd = path.join(tmp, "dir-child");
+    fs.mkdirSync(cwd);
+    fs.mkdirSync(path.join(cwd, "AGENTS.md")); // a directory named AGENTS.md
+    expect(
+      resolveChildAgentsMdPath({
+        childCwd: cwd,
+        parentCwd: tmp,
+        baseSystemPromptPath: basePromptFile,
+      }),
+    ).toBeNull();
+  });
+
+  it("degrades to null when stat throws (delete-race) instead of rejecting out of runAgent", () => {
+    const cwd = mkCwd("racy", "project rules\n");
+    const spy = vi.spyOn(fs, "statSync").mockImplementation(() => {
+      throw new Error("EIO: simulated delete-race");
+    });
+    try {
+      expect(
+        resolveChildAgentsMdPath({
+          childCwd: cwd,
+          parentCwd: tmp,
+          baseSystemPromptPath: basePromptFile,
+        }),
+      ).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("SAME cwd as the parent: the PARENT's AGENTS.md is used (the same file)", () => {
+    // The repo root itself has an AGENTS.md — same-cwd children (fork or
+    // spawn) must still get it: they work on the parent's project.
+    const same = process.cwd();
+    expect(
+      resolveChildAgentsMdPath({
+        childCwd: same,
+        parentCwd: same,
+        baseSystemPromptPath: basePromptFile,
+      }),
+    ).toBe(path.join(same, "AGENTS.md"));
+  });
+
+  it("SAME cwd spelled differently (realpath-equal): still the parent's AGENTS.md, parent spelling", () => {
+    const same = process.cwd();
+    expect(
+      resolveChildAgentsMdPath({
+        childCwd: path.join(same, "subdir", ".."),
+        parentCwd: same,
+        baseSystemPromptPath: basePromptFile,
+      }),
+    ).toBe(path.join(same, "AGENTS.md"));
+  });
+
+  it("SAME cwd where AGENTS.md IS the base file: null (the launcher's dedupe, no double-load)", () => {
+    // Package-root case: the child's AGENTS.md resolves to the base
+    // system-prompt file itself — the parent never appended it, so neither
+    // should the child.
+    const root = mkCwd("root", "base prompt\n");
+    fs.rmSync(path.join(root, "AGENTS.md"));
+    fs.symlinkSync(basePromptFile, path.join(root, "AGENTS.md"));
+    expect(
+      resolveChildAgentsMdPath({
+        childCwd: root,
+        parentCwd: root,
+        baseSystemPromptPath: basePromptFile,
+      }),
+    ).toBeNull();
+  });
+
+  it("DIFFERENT cwd: that cwd's AGENTS.md IS injected (different project)", () => {
+    const other = mkCwd("other-project", "other project rules\n");
+    expect(
+      resolveChildAgentsMdPath({
+        childCwd: other,
+        parentCwd: process.cwd(),
+        baseSystemPromptPath: basePromptFile,
+      }),
+    ).toBe(path.join(other, "AGENTS.md"));
+  });
+
+  it("different cwd with no AGENTS.md: null", () => {
+    const other = mkCwd("other-empty");
+    expect(
+      resolveChildAgentsMdPath({
+        childCwd: other,
+        parentCwd: process.cwd(),
+        baseSystemPromptPath: basePromptFile,
+      }),
+    ).toBeNull();
   });
 });
 

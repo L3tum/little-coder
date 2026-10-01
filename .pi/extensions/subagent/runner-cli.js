@@ -44,6 +44,12 @@ function resolvePathArg(value, options = {}) {
  * - extensionArgs: forwarded with path resolution
  * - alwaysProxy: forwarded verbatim to every child
  * - fallbackModel/thinking/tools: used only when the agent file does not set them
+ * - fallbackSystemPrompt: the parent's --system-prompt value (last occurrence
+ *   wins, matching pi's parse semantics). Captured so the subagent runner can
+ *   apply the SAME base-vs-project AGENTS.md dedupe the top-level launcher
+ *   uses (bin/little-coder.mjs). --append-system-prompt is intentionally NOT
+ *   captured/proxied: the runner composes each child's appends itself (the
+ *   child's project AGENTS.md + the per-agent prompt, per delegation mode).
  */
 export function parseInheritedCliArgs(argv) {
   const extensionArgs = [];
@@ -52,6 +58,7 @@ export function parseInheritedCliArgs(argv) {
   let fallbackThinking;
   let fallbackTools;
   let fallbackNoTools = false;
+  let fallbackSystemPrompt;
 
   let i = 2; // skip executable + script name
   while (i < argv.length) {
@@ -160,6 +167,12 @@ export function parseInheritedCliArgs(argv) {
     ) {
       const [value, skip] = getValue();
       if (value !== undefined) alwaysProxy.push(flagName, value);
+      if (flagName === "--system-prompt" && value !== undefined) {
+        // pi keeps the LAST --system-prompt occurrence, so the dedupe base
+        // must be the last one too (an earlier push stays proxied; pi there
+        // applies last-wins as well).
+        fallbackSystemPrompt = value;
+      }
       i += skip;
       continue;
     }
@@ -229,5 +242,6 @@ export function parseInheritedCliArgs(argv) {
     fallbackThinking,
     fallbackTools,
     fallbackNoTools,
+    fallbackSystemPrompt,
   };
 }
