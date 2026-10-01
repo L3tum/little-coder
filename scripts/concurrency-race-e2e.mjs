@@ -1,57 +1,53 @@
 #!/usr/bin/env node
 /**
- * E2E regression test for the concurrency extension's fire-and-forget race
- * (the "stale slots pinning the cap" bug — see CHANGELOG, Unreleased/Fixed).
- *
- * The mode-commands pipeline tail delivers report + mode messages as two
+ * E2E regression test for the concurrency extension's fire-and-forget tail
+ * (the mode-commands pipeline delivers report + mode messages as two
  * sendUserMessage(…, { deliverAs: "followUp" }) calls issued microseconds
- * apart. Both can pass pi's prompt() isStreaming check before the first run
- * starts, so two before_agent_start events interleave and both acquire a
- * slot. The loser's agent.prompt() then throws ("Agent is already
- * processing") and settles first, the winner settles last. Before the fix
- * the extension's single currentSlotId cell was clobbered by the second
- * acquire and the winner's slot leaked into little-coder-concurrency.json
- * forever (the reaper only reaps dead pids, and the owner session keeps
- * running).
+ * apart).
+ *
+ * HISTORY: this test originally caught the "stale slots pinning the cap"
+ * bug — both messages could pass pi's prompt() isStreaming check before the
+ * first run started, so two before_agent_start events raced and BOTH acquired
+ * a slot; the loser's agent.prompt() then threw ("Agent is already
+ * processing"), and the pre-fix LIFO marker cell desync so the winner's slot
+ * leaked forever.
+ *
+ * As of the preflight-cancel work (see plans/concurrency-queue-cancel-
+preflight.md) the race is GONE BY DESIGN: AgentSession.prompt() now gates on
+ * a pending-preflight marker, so the second message joins the VISIBLE
+ * followUp queue instead of starting a second racing preflight. The agent
+ * loop consumes that followUp at the next turn boundary — so BOTH messages
+ * run inside ONE agent run under ONE slot, and the run settles exactly once.
+ *
+ * The dead model endpoint (port 9) is still what makes the test
+ * deterministic: the run's LLM calls (A's turn + B's followUp turn + the
+ * error-retry cycles) fail instantly and retry, so the run (and its slot)
+ * stays alive for a long, observable window (~25–35 s), then settles on its
+ * own when pi-ai's retry budget exhausts (a genuine settle — no abort or
+ * kill needed).
  *
  * This script drives a REAL pi process (rpc mode) that loads the REAL
  * concurrency extension + REAL slot manager + REAL state file — the seam the
- * unit tests mock away — and asserts the race leaves ZERO slots behind.
+ * unit tests mock away.
  *
- * Hermetic: temp agent dir, no session files, no extensions beyond the three
- * under test, and a DEAD model endpoint (port 9) so no network is touched.
- * The dead endpoint is what makes the test deterministic:
- *   - the winner run's LLM calls fail instantly and retry, so the run (and
- *     its slot) stays alive for a long, observable window, then settles on
- *     its own when pi-ai's retry budget exhausts (a genuine settle — no
- *     abort or kill needed);
- *   - the 2-slot window is seconds wide (the losing run holds its slot
- *     through its own error-retry loop before its deferred throw settles
- *     it), so the race is observable at 200 ms state polling.
+ * Assertions (new semantics):
+ *   S1  the extension ran (at least one slot appeared for this pid) and the
+ *       second message did NOT start a second racing preflight: the state
+ *       file NEVER held two simultaneous slots for this pid (two would mean
+ *       the preflight gate regressed — the pre-fix bug).
+ *   S2  after the (single) settle + grace, the state file holds ZERO slots
+ *       for the pid (the original leak assertion — guards LIFO settle
+ *       correctness: the one marker pushed must be the one popped).
+ *   S3  BOTH fire-and-forget messages were delivered into the session
+ *       transcript (get_messages contains the report AND the mode message)
+ *       — the pre-fix loser's agent.prompt() threw and its message was lost.
  *
- * Expected event shape (verified empirically; the real-model variant races
- * the same way with a ~25 ms 2-slot window):
- *   two before_agent_start acquires (the race — 2 slots appear in the state
- *   file ~20 ms apart) → both runs error-retry against the dead endpoint
- *   (in the real-model variant the loser instead throws immediately — both
- *   shapes are the same bug) → agent_settled ×2, the second-acquired run
- *   settling first → state file back to zero.
+ * Exit codes: 0 = pass (serialized, both delivered, no leak)
+ *             1 = FAIL (regression: racing preflight / leak / hang / lost
+ *                 message / protocol error)
  *
- * Assertions:
- *   A1  the race manifested: the state file simultaneously held TWO slots
- *       for this pid (two overlapping runs — the bug's precondition)
- *   A2  after BOTH agent_settleds + grace, the state file holds ZERO slots
- *       for the pid (pre-fix: exactly one — the winner's slot, never released)
- *
- * Exit codes: 0 = pass (race manifested, no leak)
- *             1 = FAIL (leak / hang / protocol error)
- *             2 = the race did NOT manifest (nothing to verify — if pi ever
- *                 makes prompt() flip its run-active flag synchronously this
- *                 test goes vacuous and should be retired)
- *
- * Run: npm run test:concurrency-race   (≈25 s typical)
- * CONCURRENCY_EXT=/path/ext  point at a specific extension build (e.g. the
- * pre-fix one, to prove the test catches the old bug).
+ * Run: npm run test:concurrency-race   (≈40 s typical)
+ * CONCURRENCY_EXT=/path/ext  point at a specific extension build.
  */
 
 import { spawn } from "node:child_process";
@@ -77,7 +73,7 @@ const CONCURRENCY_EXT =
   process.env.CONCURRENCY_EXT ?? join(REPO_ROOT, ".pi/extensions/concurrency");
 
 const READY_MS = Number(process.env.E2E_READY_MS ?? 6000);
-const SETTLE_TIMEOUT_MS = Number(process.env.E2E_SETTLE_TIMEOUT_MS ?? 45000);
+const SETTLE_TIMEOUT_MS = Number(process.env.E2E_SETTLE_TIMEOUT_MS ?? 90000);
 const GRACE_MS = Number(process.env.E2E_GRACE_MS ?? 3000);
 const POLL_MS = 200;
 
@@ -168,6 +164,9 @@ let buf = "";
 let agentSettleds = 0;
 let stderrTail = "";
 let childExited = false;
+const responses = new Map(); // id → response object
+const responseWaiters = new Map(); // id → (o) => void
+let nextId = 0;
 
 child.stdout.on("data", (d) => {
   buf += d.toString();
@@ -182,6 +181,14 @@ child.stdout.on("data", (d) => {
         // emits several per run); only agent_settled brackets a full run, so
         // it is the sole settle counter here.
         if (o.type === "agent_settled") agentSettleds++;
+        if (o.id !== undefined && o.type === "response") {
+          responses.set(o.id, o);
+          const w = responseWaiters.get(o.id);
+          if (w) {
+            responseWaiters.delete(o.id);
+            w(o);
+          }
+        }
       } catch {
         // non-JSON line — ignore
       }
@@ -201,6 +208,25 @@ function cleanup() {
   } catch {}
   rmSync(tmp, { recursive: true, force: true });
 }
+function send(type, payload = {}) {
+  const id = ++nextId;
+  child.stdin.write(JSON.stringify({ type, id, ...payload }) + "\n");
+  return id;
+}
+function waitForResponse(id, timeoutMs) {
+  return new Promise((res, rej) => {
+    const r = responses.get(id);
+    if (r) return res(r);
+    const t = setTimeout(() => {
+      responseWaiters.delete(id);
+      rej(new Error(`no response to ${id} within ${timeoutMs}ms`));
+    }, timeoutMs);
+    responseWaiters.set(id, (o) => {
+      clearTimeout(t);
+      res(o);
+    });
+  });
+}
 function fail(msg) {
   console.error(`\nFAIL: ${msg}`);
   try {
@@ -217,60 +243,90 @@ try {
   console.log(`pi ready (pid=${child.pid}); sending /repro`);
   const t0 = Date.now();
   child.stdin.write(
-    JSON.stringify({ type: "prompt", id: 1, message: "/repro" }) + "\n",
+    JSON.stringify({ type: "prompt", id: 0, message: "/repro" }) + "\n",
   );
 
-  // ── Phase A: wait for BOTH runs to settle, watching the state file for
-  // the race's signature: two simultaneous slots for this pid.
-  let raceManifested = false;
+  // ── Phase A: wait for the run to settle. The preflight gate must keep the
+  // two messages from racing: track the max simultaneous slots for this
+  // pid — two would mean the gate regressed (a second invisible preflight).
+  let sawSlot = false;
+  let maxSimultaneous = 0;
   let lastSig = "";
-  while (agentSettleds < 2) {
-    if (childExited) fail("pi process exited before both runs settled");
+  while (agentSettleds < 1) {
+    if (childExited) fail("pi process exited before the run settled");
     if (Date.now() - t0 > SETTLE_TIMEOUT_MS) {
-      fail(
-        `only ${agentSettleds} agent_settled within ${SETTLE_TIMEOUT_MS / 1000}s`,
-      );
+      fail(`no agent_settled within ${SETTLE_TIMEOUT_MS / 1000}s`);
     }
     const sig = JSON.stringify(mySlots(child.pid));
     if (sig !== lastSig) {
       lastSig = sig;
+      const n = mySlots(child.pid).length;
+      if (n > 0) sawSlot = true;
+      if (n > maxSimultaneous) maxSimultaneous = n;
       console.log(
         `  [t+${((Date.now() - t0) / 1000).toFixed(1)}s] slots: ${sig}`,
       );
-      if (mySlots(child.pid).length >= 2) raceManifested = true;
     }
     await sleep(POLL_MS);
   }
   console.log(
-    `both runs settled at t+${((Date.now() - t0) / 1000).toFixed(1)}s (race=${raceManifested})`,
+    `run settled at t+${((Date.now() - t0) / 1000).toFixed(1)}s ` +
+      `(max simultaneous slots: ${maxSimultaneous})`,
   );
 
-  if (!raceManifested) {
-    console.error(
-      "\nEXIT 2: the race did not manifest (never saw two simultaneous slots — " +
-        "the two messages serialized cleanly). Nothing to verify; see the " +
-        "script header for when this test goes vacuous.",
+  if (!sawSlot) {
+    fail(
+      "S1 FAIL: no slot ever appeared for this pid — the extension did not run (setup broken?)",
     );
-    cleanup();
-    process.exit(2);
   }
+  if (maxSimultaneous >= 2) {
+    fail(
+      `S1 FAIL: ${maxSimultaneous} simultaneous slots for pid ${child.pid} — ` +
+        `the preflight gate regressed (the second message started a second ` +
+        `invisible racing preflight instead of joining the followUp queue)`,
+    );
+  }
+  console.log("ok S1: serialized — one slot at a time");
 
-  // ── Phase B: the regression assertion — ZERO slots left behind.
-  // (Pre-fix: the phantom's settle released the SECOND slot and the winner's
-  // settle hit a null cell — the winner's slot stayed here forever.)
+  // ── S3: BOTH fire-and-forget messages reached the session transcript.
+  const idMsgs = send("get_messages");
+  const rMsgs = await waitForResponse(idMsgs, 10000);
+  if (!rMsgs.success) fail(`S3 FAIL: get_messages rejected: ${rMsgs.error}`);
+  const userTexts = (rMsgs.data?.messages ?? [])
+    .filter((m) => m.role === "user")
+    .map((m) =>
+      Array.isArray(m.content)
+        ? m.content.map((p) => p.text ?? "").join(" ")
+        : String(m.content ?? ""),
+    );
+  const joined = userTexts.join("\n");
+  if (!joined.includes("REPORT-REPRO") || !joined.includes("[MODE: repro]")) {
+    fail(
+      `S3 FAIL: a fire-and-forget message was LOST from the transcript ` +
+        `(pre-fix behavior — the loser's agent.prompt() threw and its message ` +
+        `never ran): user messages = ${JSON.stringify(userTexts)}`,
+    );
+  }
+  console.log(
+    "ok S3: both fire-and-forget messages delivered into the session",
+  );
+
+  // ── Phase B: the regression assertion — ZERO slots left behind (S2).
   const graceDeadline = Date.now() + GRACE_MS;
   for (;;) {
     const mine = mySlots(child.pid);
     if (mine.length === 0) break;
     if (Date.now() > graceDeadline) {
       fail(
-        `LEAK: ${mine.length} slot(s) still held for pid ${child.pid} after both settles: ${JSON.stringify(mine)}`,
+        `S2 FAIL (leak): ${mine.length} slot(s) still held for pid ${child.pid} after settle: ${JSON.stringify(mine)}`,
       );
     }
     await sleep(POLL_MS);
   }
-  console.log(`ok: no leftover slots for pid ${child.pid} after both settles`);
-  console.log("\nPASS: race manifested, both runs settled, state file clean");
+  console.log("ok S2: no leftover slots for pid after settle");
+  console.log(
+    "\nPASS: fire-and-forget tail serialized, both messages delivered, state file clean",
+  );
   cleanup();
   process.exit(0);
 } finally {

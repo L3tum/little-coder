@@ -156,7 +156,11 @@ export default function (pi: ExtensionAPI) {
     let warned = false;
     return (count: number, max: number): void => {
       if (!ctx.hasUI) return;
-      const line = `Max concurrency (${max}) reached — queued, waiting for a free slot (${count}/${max} running)…`;
+      // "Esc to cancel" — the preflight wait is abortable since the
+      // little-coder pi patch exposes the pending-prompt signal
+      // (TUI Esc cancels the queued prompt and restores its text to the
+      // editor; matches pi's own "Retrying … (esc to cancel)" indicator).
+      const line = `Max concurrency (${max}) reached — queued, waiting for a free slot (${count}/${max} running) — Esc to cancel`;
       ctx.ui.notify(line, warned ? "info" : "warning");
       warned = true;
       ctx.ui.setWorkingMessage(line);
@@ -205,7 +209,17 @@ export default function (pi: ExtensionAPI) {
     // "queued" working message so the run never shows it once started.
     clearQueueWorkingMessage(ctx);
     if (result.slotId === null) {
-      // aborted or degraded — nothing held, but the marker still goes on
+      if ("aborted" in result) {
+        // The preflight was CANCELLED while waiting for a slot (TUI Esc /
+        // session.abort() / ctx.abort() — the little-coder pi patch exposes
+        // the pending-prompt signal as ctx.signal). The run never starts, so
+        // NO agent_settled fires for this prompt: push NO marker — a pushed
+        // marker would desync the LIFO stack (a later run's settle would pop
+        // this phantom marker and its own slot would leak until process
+        // death / the 10-minute self-heal).
+        return;
+      }
+      // degraded — nothing held, but the marker still goes on
       // the stack so THIS run's agent_settled pops a no-op instead of a
       // sibling's slot
       heldSlots.push({ slotId: null, at: Date.now(), userWaitDepth: 0 });
@@ -221,6 +235,20 @@ export default function (pi: ExtensionAPI) {
             : "Concurrency queue wait ended without a slot — this session runs UNCOUNTED against the cap.";
         ctx.ui.notify(line, "warning");
       }
+      return;
+    }
+    // Micro-race hardening: the preflight may have been cancelled (TUI Esc /
+    // session.abort()) in the gap between this slot win and the bundle's
+    // handoff check. ctx.signal IS the pending-prompt controller's signal
+    // (there is no active run yet, so the little-coder pi patch resolves it
+    // to the preflight's) and `aborted` is monotonic, so an aborted signal
+    // here means the handoff WILL skip the run: no agent_settled will ever
+    // fire for it, so release what we just took and push NO marker (a
+    // pushed marker would leak this real slot until process death / the
+    // 10-minute self-heal). The residual window (abort landing after this
+    // check, before the handoff) is the same bounded, safe-direction case.
+    if (ctx.signal?.aborted) {
+      await releaseSlot(result.slotId);
       return;
     }
     heldSlots.push({ slotId: result.slotId, at: Date.now(), userWaitDepth: 0 });

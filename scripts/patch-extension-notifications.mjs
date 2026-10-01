@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -44,6 +44,67 @@ const FILE_STUBS = [
     content: `export const TurndownService = class {} as any;\nexport const htmlToMarkdown = function () {} as any;\nexport default {} as any;\n`,
   },
 ];
+
+/**
+ * Resolve the pi-coding-agent BUNDLE chunk that contains the runtime
+ * (AgentSession + InteractiveMode). The `pi` bin is `dist/bundle/cli.js`,
+ * which imports a version-hashed `dist/bundle/chunks/chunk-<HASH>.js`; the
+ * loose `dist/core/*.js` / `dist/modes/interactive/*.js` files are NOT the
+ * TUI runtime (and can diverge from the chunk build). Patching them would be
+ * dead code for the interactive mode.
+ *
+ * Returns the chunk path, or null when the package layout or the chunk shape
+ * has changed (the caller skips those patches with a warning). The anchor is
+ * a stable, characteristic code span of AgentSession (not a comment — the
+ * bundled build strips comments).
+ */
+export function resolvePiBundleChunk(root) {
+  const chunksDir = join(
+    root,
+    "node_modules",
+    "@earendil-works",
+    "pi-coding-agent",
+    "dist",
+    "bundle",
+    "chunks",
+  );
+  if (!existsSync(chunksDir)) return null;
+  // NOTE: the anchor must survive ALL of this patcher's chunk patches (the
+  // resolver re-runs on every postinstall, including already-patched trees —
+  // it must keep finding the chunk, or re-runs would skip every chunk patch).
+  const ANCHOR =
+    'new Error("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.")';
+  let found = null;
+  for (const name of readdirSync(chunksDir)) {
+    if (!name.endsWith(".js")) continue;
+    const file = join(chunksDir, name);
+    try {
+      if (readFileSync(file, "utf8").includes(ANCHOR)) {
+        // Ambiguous (chunk split across files) → treat as "not found" so
+        // patches are skipped + reported instead of patching the wrong file.
+        if (found) return null;
+        found = file;
+      }
+    } catch {
+      // unreadable entry — ignore
+    }
+  }
+  return found;
+}
+
+// Memo per root: the chunk is the same file for every chunk patch.
+const piBundleChunkCache = new Map(); // root → string | null
+
+/**
+ * Patch-entry `resolvePath(root)` → absolute file path, or null to skip.
+ * Used for the bundle-chunk patches (hashed chunk filename).
+ */
+function resolvePiBundleChunkFor(root) {
+  if (!piBundleChunkCache.has(root)) {
+    piBundleChunkCache.set(root, resolvePiBundleChunk(root));
+  }
+  return piBundleChunkCache.get(root);
+}
 
 export const PATCHES = [
   {
@@ -814,6 +875,214 @@ import { writeFileSync } from "fs";`,
       "little-coder: the bottom-of-screen task list is intentionally",
     ],
   },
+
+  // ---------------------------------------------------------------------
+  // pi-coding-agent BUNDLE chunk patches (the TUI/RPC runtime — the `pi` bin
+  // runs dist/bundle/cli.js → a version-hashed chunk; dist/core/*.js and
+  // dist/modes/interactive/*.js are NOT the runtime). Makes a prompt held in
+  // preflight (e.g. queued for a little-coder global concurrency slot) VISIBLE
+  // and CANCELABLE in the TUI: Esc cancels it (text back to the editor), a
+  // second submission queues visibly via steer, the working indicator shows
+  // the wait live, session.abort()/ctx.abort() abort it, and ctx.signal is
+  // the pending-prompt controller's signal (so the slot wait — and the
+  // mid-run user-wait re-acquire wait — are abortable).
+  // ---------------------------------------------------------------------
+  {
+    name: "pi bundle: AgentSession._pendingPrompt field",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `_bashAbortControllers=new Set;_pendingBashMessages=[];`,
+    newText: `_bashAbortControllers=new Set;_pendingBashMessages=[];/* little-coder: a submitted prompt still in preflight (not yet handed to the agent loop) — { controller, text } or void 0 */_pendingPrompt=void 0;`,
+  },
+  {
+    name: "pi bundle: prompt() declares the call-local pendingPrompt (stable controller ref across the cancel window)",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `preflightResult=options?.preflightResult,messages;try{`,
+    newText: `preflightResult=options?.preflightResult,messages,pendingPrompt;try{`,
+  },
+  {
+    name: "pi bundle: prompt() queues behind a pending preflight + installs the cancelable marker",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `,this.isStreaming){if(!options?.streamingBehavior)throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");options.streamingBehavior==="followUp"?await this._queueFollowUp(expandedText,currentImages):await this._queueSteer(expandedText,currentImages),preflightResult?.(!0);return}`,
+    newText: `,this.isStreaming||this._pendingPrompt!==void 0){/* little-coder: a prompt held in preflight (e.g. queued for a global concurrency slot) makes this a visible steering queue, never a second invisible racing preflight (the loser's agent.prompt() would throw and its message be lost/duplicated); pending defaults to steer */let behavior=options?.streamingBehavior??(this.isStreaming?void 0:"steer");if(!behavior)throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");behavior==="followUp"?await this._queueFollowUp(expandedText,currentImages):await this._queueSteer(expandedText,currentImages),preflightResult?.(!0);return}/* little-coder: pending-prompt marker — the preflight below (model validation, pre-send compaction check, before_agent_start handlers where the global concurrency slot wait happens) is now cancelable via cancelPendingPrompt()/session.abort(); cleared at handoff or on any early return/throw. The controller is ALSO captured in the call-local pendingPrompt (declared at the top of prompt()) — cancelPendingPrompt() clears the field (getters must go quiet) but the handoff still needs the controller to honor a cancel that landed while extension handlers were running */pendingPrompt=this._pendingPrompt={controller:new AbortController,text:expandedText};`,
+  },
+  {
+    name: "pi bundle: prompt() clears the marker on throw / honors a preflight cancel at handoff",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `catch(error){throw preflightResult?.(!1),error}messages&&(preflightResult?.(!0),await this._runAgentPrompt(messages))}`,
+    newText: `catch(error){throw this._pendingPrompt=void 0,preflightResult?.(!1),error}if(!messages){this._pendingPrompt=void 0;return}/* little-coder: handoff — clear the marker; a preflight cancel that landed while extension handlers were still running must not start the run (the prompt was never persisted). The controller comes from the call-local pendingPrompt (the field may already be cleared by cancelPendingPrompt) */let preflightController=pendingPrompt?.controller;this._pendingPrompt=void 0;if(preflightController?.signal.aborted){preflightResult?.(!1);return}preflightResult?.(!0);await this._runAgentPrompt(messages)}`,
+  },
+  {
+    name: "pi bundle: pendingMessageCount includes the pending prompt + isPromptPending/cancelPendingPrompt",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `get pendingMessageCount(){return this._steeringMessages.length+this._followUpMessages.length}getSteeringMessages()`,
+    newText: `get pendingMessageCount(){return this._steeringMessages.length+this._followUpMessages.length+(this._pendingPrompt!==void 0?1:0)}/* little-coder: a submitted prompt held in preflight (e.g. queued for a global concurrency slot) counts as a pending message — the host accepted it but has not delivered it yet */get isPromptPending(){return this._pendingPrompt!==void 0}/* little-coder: cancel a prompt still in preflight; the run never starts and the prompt is not persisted; returns the prompt text (so the TUI can restore it to the editor) or void 0 when nothing is pending */cancelPendingPrompt(){let pending=this._pendingPrompt;if(!pending)return void 0;this._pendingPrompt=void 0,pending.controller.abort();return pending.text}getSteeringMessages()`,
+  },
+  {
+    name: "pi bundle: session.abort() cancels a pending preflight",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `async abort(){this.abortRetry(),this.abortCompaction(),this.abortBranchSummary(),this.agent.abort(),await this.waitForIdle()}`,
+    newText: `async abort(){this.cancelPendingPrompt(),this.abortRetry(),this.abortCompaction(),this.abortBranchSummary(),this.agent.abort(),await this.waitForIdle()}`,
+  },
+  {
+    name: "pi bundle: dispose() cancels a pending preflight",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `dispose(){try{this.abortRetry(),this.abortCompaction(),this.abortBranchSummary(),this.abortBash()`,
+    newText: `dispose(){try{this.cancelPendingPrompt(),this.abortRetry(),this.abortCompaction(),this.abortBranchSummary(),this.abortBash()`,
+  },
+  {
+    name: "pi bundle: extension ctx.getSignal falls back to the pending-prompt signal",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `getSignal:()=>this.agent.signal,abort:()=>{`,
+    newText: `/* little-coder: while a prompt is held in preflight there is no active run (agent.signal is void 0) — expose the pending-prompt controller's signal instead, so an extension await (the global concurrency slot wait, the mid-run user-wait re-acquire wait) is abortable: ctx.abort() / TUI Esc / session.abort() all resolve it */getSignal:()=>this.agent.signal??this._pendingPrompt?.controller.signal,abort:()=>{`,
+  },
+  {
+    name: "pi bundle TUI: Esc cancels a pending preflight (restores its text)",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `this.defaultEditor.onEscape=()=>{if(this.session.isStreaming)this.restoreQueuedMessagesToEditor({abort:!0});else if(this.session.isBashRunning)`,
+    newText: `this.defaultEditor.onEscape=()=>{if(this.session.isStreaming)this.restoreQueuedMessagesToEditor({abort:!0});else if(this.session.isPromptPending)this.cancelPendingPromptUi();/* little-coder: a preflight-held prompt (e.g. queued for a global concurrency slot) — cancel it; its text (plus anything queued behind it) goes back to the editor */else if(this.session.isBashRunning)`,
+  },
+  {
+    name: "pi bundle TUI: extension abortHandler cancels a pending preflight",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `mode:"tui",abortHandler:()=>{this.restoreQueuedMessagesToEditor({abort:!0})},commandContextActions:{`,
+    newText: `mode:"tui",abortHandler:()=>{/* little-coder: a preflight-held prompt has no active run to abort — cancel it (text + queued messages restored to the editor) instead */if(this.cancelPendingPromptUi())return;this.restoreQueuedMessagesToEditor({abort:!0})},commandContextActions:{`,
+  },
+  {
+    name: "pi bundle TUI: shortcut-ctx abort cancels a pending preflight",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `signal:this.session.agent.signal,abort:()=>{this.restoreQueuedMessagesToEditor({abort:!0})},hasPendingMessages:`,
+    newText: `signal:this.session.agent.signal,abort:()=>{this.cancelPendingPromptUi()||this.restoreQueuedMessagesToEditor({abort:!0})},hasPendingMessages:`,
+  },
+  {
+    name: "pi bundle TUI: submit while a preflight is pending queues via steer (visible)",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `if(this.session.isStreaming){this.editor.addToHistory?.(text),this.editor.setText(""),await this.session.prompt(text,{streamingBehavior:"steer"})`,
+    newText: `if(this.session.isStreaming||this.session.isPromptPending){/* little-coder: a preflight-held prompt (e.g. queued for a global concurrency slot) queues visibly via steer instead of starting a second invisible preflight */this.editor.addToHistory?.(text),this.editor.setText(""),await this.session.prompt(text,{streamingBehavior:"steer"})`,
+  },
+  {
+    name: "pi bundle TUI: setWorkingMessage shows the working indicator live while a preflight is pending",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `setWorkingMessage:message=>{this.workingMessage=message,this.activeStatusIndicator?.kind==="working"&&this.activeStatusIndicator.setMessage(message??this.defaultWorkingMessage)}`,
+    newText: `setWorkingMessage:message=>{this.workingMessage=message,this.activeStatusIndicator?.kind==="working"&&this.activeStatusIndicator.setMessage(message??this.defaultWorkingMessage),/* little-coder: a preflight queue wait (global concurrency cap) happens before any turn starts, when the working indicator is not up yet — show it live so a held prompt is visible (and Esc-cancelable) instead of the TUI looking idle */message&&this.session.isPromptPending&&(this.activeStatusIndicator?.kind!=="working"&&this.showWorkingStatusIndicator(),this.ui.requestRender())}`,
+  },
+  {
+    name: "pi bundle TUI: cancelPendingPromptUi() — restore the cancelled prompt's text + queued messages to the editor",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `restoreQueuedMessagesToEditor(options){let{steering,followUp}=this.clearAllQueues()`,
+    newText: `/* little-coder: cancel a prompt held in preflight (e.g. queued for a global concurrency slot): its text — plus any steering/follow-up messages queued behind it — is restored to the editor; returns whether a pending prompt was cancelled. restoreQueuedMessagesToEditor early-returns (editor untouched) when nothing was queued, so restore the text directly in that case. */cancelPendingPromptUi(){let text=this.session.cancelPendingPrompt();if(text===void 0)return!1;let restored=this.restoreQueuedMessagesToEditor({currentText:text});if(restored===0&&text)this.editor.setText(text);return this.clearStatusIndicator(),this.showStatus("Cancelled queued message"),this.ui.requestRender(),!0}restoreQueuedMessagesToEditor(options){let{steering,followUp}=this.clearAllQueues()`,
+  },
 ];
 
 export function isPatchApplied(current, patch) {
@@ -839,7 +1108,7 @@ export function applyTextPatch(current, patch) {
  * not crash postinstall silently — instead every failure is reported.
  *
  * @param {string} [root]
- * @param {Array<{name: string, path: string[], oldText: string, newText: string, alreadyAppliedText?: string[]}>} [patches]
+ * @param {Array<{name: string, path: string[], oldText: string, newText: string, alreadyAppliedText?: string[], resolvePath?: (root: string) => string | null}>} [patches]
  * @param {Array<{name: string, path: string[], content: string}>} [fileStubs]
  * @returns {{ ok: boolean, failed: { name: string, error: Error }[] }}
  *   `ok` is true when every patch/stub applied (or was a no-op); `failed`
@@ -871,7 +1140,18 @@ export function applyPostinstallPatches(
 
   // Apply text patches
   for (const patch of patches) {
-    const file = join(root, ...patch.path);
+    const file = patch.resolvePath
+      ? patch.resolvePath(root)
+      : join(root, ...patch.path);
+    if (!file) {
+      // Dynamic target (e.g. the version-hashed pi bundle chunk) could not be
+      // resolved — the package layout changed upstream. Skip + report instead
+      // of patching a wrong file.
+      console.warn(
+        `[postinstall] patch skipped: target not found — upstream may have changed (patch: ${patch.name})`,
+      );
+      continue;
+    }
     if (!existsSync(file)) continue;
     const current = readFileSync(file, "utf8");
     let next;

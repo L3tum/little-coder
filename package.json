@@ -48,6 +48,7 @@
     "test:coverage": "vitest run --coverage",
     "test:py": "python3 -m pytest benchmarks/test_rpc_client.py -q",
     "test:concurrency-race": "node scripts/concurrency-race-e2e.mjs",
+    "test:concurrency-preflight-cancel": "node scripts/concurrency-preflight-cancel-e2e.mjs",
     "test:concurrency-cross-process": "node scripts/concurrency-cross-process-e2e.mjs",
     "typecheck": "tsc --noEmit",
     "typecheck:checkjs": "tsc -p tsconfig.checkjs.json",

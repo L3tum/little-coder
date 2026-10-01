@@ -261,12 +261,57 @@ describe("concurrency extension: session slot gate", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("an aborted acquire holds nothing", async () => {
-    acquireMock.mockResolvedValue({ ok: true, slotId: null, aborted: true });
+  it("an aborted acquire pushes NO marker (no agent_settled follows a cancelled preflight)", async () => {
+    acquireMock
+      .mockResolvedValueOnce({ ok: true, slotId: null, aborted: true })
+      .mockResolvedValueOnce({ ok: true, slotId: "late-slot" });
     const { before, settled } = setup();
+    const ctx = makeCtx();
+    // A preflight cancelled while waiting for a slot (TUI Esc /
+    // session.abort() → the pending-prompt signal → acquireSlot resolves
+    // `aborted`): the run never starts, so no agent_settled fires for it.
+    await before({}, ctx);
+    // The "queued" working message is cleared even on the abort path
+    expect(ctx.ui.setWorkingMessage).toHaveBeenLastCalledWith(undefined);
+    // A later run acquires for real: its settle must release ITS slot — a
+    // phantom marker from the cancelled preflight would swallow that
+    // settle's pop (slot leak until process death / the 10-min self-heal).
     await before({}, makeCtx());
     await settled({});
-    expect(releaseMock).not.toHaveBeenCalled();
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+    expect(releaseMock).toHaveBeenCalledWith("late-slot");
+    // Defensively: a stray settle (there is none for the cancelled
+    // preflight) is a no-op, not a release of the next run's slot.
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases a slot won after the preflight was cancelled (micro-race hardening)", async () => {
+    // The abort lands in the gap between the slot win and the bundle's
+    // handoff check: ctx.signal (the pending-prompt controller's signal)
+    // is already aborted when acquireSlot resolves with a real slot. The
+    // handoff observes the same monotonic signal and will skip the run, so
+    // no agent_settled will ever fire — the extension must release the
+    // just-won slot itself and push no marker (a marker would leak this
+    // REAL slot until process death / the 10-minute self-heal).
+    const controller = new AbortController();
+    acquireMock.mockImplementation(async () => {
+      controller.abort();
+      return { ok: true, slotId: "won-then-cancelled" };
+    });
+    const { before, settled } = setup();
+    await before({}, makeCtx({ signal: controller.signal }));
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+    expect(releaseMock).toHaveBeenCalledWith("won-then-cancelled");
+    // A later run's settle must release ITS own slot, and a stray settle
+    // (none fires for the cancelled preflight) must be a no-op.
+    acquireMock.mockResolvedValueOnce({ ok: true, slotId: "late-slot" });
+    await before({}, makeCtx());
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(2);
+    expect(releaseMock).toHaveBeenLastCalledWith("late-slot");
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(2);
   });
 
   it("fires the session-queued notice while waiting (hasUI)", async () => {
@@ -277,7 +322,7 @@ describe("concurrency extension: session slot gate", () => {
     const { before } = setup();
     const ctx = makeCtx();
     await before({}, ctx);
-    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running)…`;
+    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running) — Esc to cancel`;
     // the first notice is prominent (a dim info line is easy to miss)
     expect(ctx.ui.notify).toHaveBeenCalledWith(line, "warning");
     expect(ctx.ui.setWorkingMessage).toHaveBeenCalledWith(line);
@@ -295,7 +340,7 @@ describe("concurrency extension: session slot gate", () => {
     const { before } = setup();
     const ctx = makeCtx();
     await before({}, ctx);
-    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running)…`;
+    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running) — Esc to cancel`;
     // warning lines pile up in the TUI (no in-place merge), so only the
     // FIRST notice of a wait is a Warning line; re-notices are dim status
     // lines that the TUI merges in place
@@ -659,7 +704,7 @@ describe("concurrency extension: user-wait slot release / re-acquire", () => {
     });
     const ctx = makeCtx();
     await toolEnd({ toolCallId: "call-1", toolName: "ask_user" }, ctx);
-    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running)…`;
+    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running) — Esc to cancel`;
     // a fresh wait is a fresh prominent notice (the warned flag is per-wait)
     expect(ctx.ui.notify).toHaveBeenCalledWith(line, "warning");
     expect(ctx.ui.setWorkingMessage).toHaveBeenCalledWith(line);
