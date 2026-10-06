@@ -1,20 +1,28 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import {
+  chmodSync,
+  closeSync,
   mkdtempSync,
   mkdirSync,
   rmSync,
   writeFileSync,
   existsSync,
   readFileSync,
+  realpathSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import {
   createRpcChildManager,
+  evictDeadRecords,
   feedStdout,
+  MAX_CHILD_RECORDS,
+  openVerifiedCwdPath,
   STDOUT_BUF_MAX,
+  STDERR_TAIL_MAX,
   type RpcChildManager,
+  type RpcChildRecord,
 } from "./rpc-children.ts";
 import {
   sessionDirForCwd,
@@ -30,6 +38,18 @@ const argv = process.argv.slice(2);
 const si = argv.indexOf("--session");
 const sessionArg = si >= 0 ? argv[si + 1] : null;
 const sessionFile = sessionArg ?? join(process.cwd(), "fake-sess.jsonl");
+// A stderr trace BEFORE any protocol traffic: the spawn-failure post-mortem
+// test (FAKE_DIE + FAKE_STDERR_BYTES) asserts the manager surfaces it. The
+// write is synchronous and the exit immediate, so the child dies BEFORE the
+// get_state handshake resolves (FAKE_DIE's contract).
+if (process.env.FAKE_STDERR_BYTES)
+  process.stderr.write("e".repeat(Number(process.env.FAKE_STDERR_BYTES)));
+// The child's ACTUAL cwd: on Linux the manager spawns with
+// cwd /proc/self/fd/<n> — the kernel resolves it to the anchored dir, and
+// process.cwd() here is what the child really saw (the fd test asserts it
+// equals the real project dir, not the /proc path).
+if (process.env.FAKE_CWD_FILE)
+  writeFileSync(process.env.FAKE_CWD_FILE, process.cwd());
 if (process.env.FAKE_DIE) process.exit(1);
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
 let buf = "";
@@ -114,6 +134,24 @@ async function until(pred: () => boolean, timeoutMs = 5000, what = "cond") {
   }
 }
 
+/**
+ * Wait for a child's record to be marked "dead" and return it. Round-3
+ * HIGH 1: dead children are RETAINED in the manager's store (with
+ * exitCode/exitSignal/stderrTail) — tests that used to assert the record
+ * VANISHED after exit now assert it is present as a dead record.
+ */
+async function untilDead(
+  mgr: RpcChildManager,
+  id: number,
+): Promise<RpcChildRecord> {
+  await until(
+    () => mgr.listChildren().find((c) => c.id === id)?.status === "dead",
+    5000,
+    `child ${id} dead record retained`,
+  );
+  return mgr.listChildren().find((c) => c.id === id)!;
+}
+
 /** Fixed beat for spacing/time-window assertions only (never an async-state settle). */
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -174,11 +212,35 @@ describe("rpc child manager", () => {
       // a prompt round-trips through the child
       await mgr.prompt(id, "hello");
       await mgr.closeChild(id);
-      await until(
-        () => !mgr.listChildren().some((c) => c.id === id),
-        5000,
-        "child exit",
+      await untilDead(mgr, id);
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("spawns through the fd-anchored cwd: the child's ACTUAL cwd is the verified dir", async () => {
+    // On Linux the manager spawns with cwd /proc/self/fd/<n> (the
+    // TOCTOU anchor); the fake child writes its REAL process.cwd(), so
+    // this proves the kernel resolved the fd to the anchored directory —
+    // a path-swap after the verify could not redirect it. Off-Linux the
+    // manager falls back to the verified path and the assertion is the
+    // same directory (the fallback is the non-Linux contract).
+    const cwd = join(allowedRoot, "fd-proj"); // non-existent: mkdir -p path
+    const cwdFile = join(allowedRoot, "fd-proj-cwd.txt");
+    const mgr = makeManager({ env: { FAKE_CWD_FILE: cwdFile } });
+    try {
+      const { id, pid } = await mgr.spawnChild({ cwd });
+      expect(pid).toBeGreaterThan(0);
+      expect(existsSync(cwd)).toBe(true);
+      expect(readFileSync(cwdFile, "utf-8")).toBe(
+        process.platform === "linux" ? realpathSync(cwd) : cwd,
       );
+      // The record's cwd is the verified realpath (session-dir matching).
+      expect(mgr.listChildren().find((c) => c.id === id)?.cwd).toBe(
+        realpathSync(cwd),
+      );
+      await mgr.closeChild(id);
+      await untilDead(mgr, id);
     } finally {
       mgr.close();
     }
@@ -212,11 +274,7 @@ describe("rpc child manager", () => {
       });
       expect(sessionFile).toBe(goodFile);
       await mgr.closeChild(id);
-      await until(
-        () => !mgr.listChildren().some((c) => c.id === id),
-        5000,
-        "child exit",
-      );
+      await untilDead(mgr, id);
 
       await expect(
         mgr.resumeChild({ cwd, sessionFile: "/etc/passwd" }),
@@ -229,7 +287,10 @@ describe("rpc child manager", () => {
           sessionFile: join(sd, "no-such-session.jsonl"),
         }),
       ).rejects.toThrow(/does not exist/);
-      expect(mgr.listChildren()).toHaveLength(0);
+      // The one successful resume above exited cleanly — its record is
+      // retained as dead (diagnostics survive the exit).
+      expect(mgr.listChildren().every((c) => c.status === "dead")).toBe(true);
+      expect(mgr.listChildren()).toHaveLength(1);
     } finally {
       mgr.close();
     }
@@ -248,11 +309,7 @@ describe("rpc child manager", () => {
       });
       expect(mgr.listChildren().some((c) => c.id === id)).toBe(true);
       await mgr.closeChild(id);
-      await until(
-        () => !mgr.listChildren().some((c) => c.id === id),
-        5000,
-        "child exit",
-      );
+      await untilDead(mgr, id);
     } finally {
       mgr.close();
     }
@@ -277,11 +334,7 @@ describe("rpc child manager", () => {
       expect(ext.source).toBe("extension");
       expect(ext.drivable).toBe("control");
       await mgr.closeChild(id);
-      await until(
-        () => !mgr.listChildren().some((c) => c.id === id),
-        5000,
-        "child exit",
-      );
+      await untilDead(mgr, id);
     } finally {
       mgr.close();
     }
@@ -305,11 +358,7 @@ describe("rpc child manager", () => {
       expect(ok).toBe(true);
       await until(() => existsSync(ack), 5000, "extension ack");
       await mgr.closeChild(id);
-      await until(
-        () => !mgr.listChildren().some((c) => c.id === id),
-        5000,
-        "child exit",
-      );
+      await untilDead(mgr, id);
     } finally {
       mgr.close();
     }
@@ -361,7 +410,7 @@ describe("rpc child manager", () => {
       // The pending request was consumed (no stale resurfacing).
       expect(mgr.pendingExtRequests(id)).toHaveLength(0);
       await mgr.closeChild(id);
-      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+      await untilDead(mgr, id);
     } finally {
       mgr.close();
     }
@@ -404,7 +453,7 @@ describe("rpc child manager", () => {
       expect(mgr.pendingExtRequests(id)).toHaveLength(0);
       expect(mgr.listChildren().find((c) => c.id === id)!.pendingExt).toBe(0);
       await mgr.closeChild(id);
-      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+      await untilDead(mgr, id);
     } finally {
       mgr.close();
     }
@@ -443,7 +492,7 @@ describe("rpc child manager", () => {
       expect(responses[0].cancelled).toBeUndefined();
       expect(mgr.pendingExtRequests(id)).toHaveLength(0);
       await mgr.closeChild(id);
-      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+      await untilDead(mgr, id);
     } finally {
       mgr.close();
     }
@@ -467,11 +516,7 @@ describe("rpc child manager", () => {
       // Closing clears the request's timer — the child must never receive
       // an auto-cancel after it is being torn down.
       expect(mgr.closeChild(id)).toBe(true);
-      await until(
-        () => !mgr.listChildren().some((c) => c.id === id),
-        5000,
-        "child exit",
-      );
+      await untilDead(mgr, id);
       // Wait well past the (100 ms) timeout before checking the stdin log
       // (time-window assertion: must outlive the auto-cancel timer).
       await sleep(300);
@@ -502,25 +547,36 @@ describe("rpc child manager", () => {
       // for the grandchild-pid join (replaces the cwd-based join).
       expect(env.childId).toBe(String(rec.id));
       await mgr.closeChild(rec.id);
-      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+      await untilDead(mgr, rec.id);
     } finally {
       mgr.close();
     }
   });
 
-  it("rejects and cleans up when the child fails the get_state handshake", async () => {
+  it("retains the dead record when the child fails the get_state handshake", async () => {
     const cwd = join(allowedRoot, "proj");
     mkdirSync(cwd, { recursive: true });
-    const mgr = makeManager({ env: { FAKE_DIE: "1" } });
+    const mgr = makeManager({
+      env: { FAKE_DIE: "1", FAKE_STDERR_BYTES: "64" },
+    });
     try {
       await expect(mgr.spawnChild({ cwd })).rejects.toThrow(/failed to start/);
-      // the dead child must not linger as a tracked (starting) record
-      await until(
-        () => mgr.listChildren().length === 0,
+      // The failed child is RETAINED as a dead record (its exitCode +
+      // stderr tail are the only post-mortem — deleting it made the
+      // diagnostics inert in production). It must not linger as a
+      // tracked (starting) record either.
+      const [rec] = await until(
+        () =>
+          mgr.listChildren().filter((c) => c.status === "dead").length === 1,
         5000,
-        "cleanup of failed child",
-      );
-      expect(mgr.listChildren()).toHaveLength(0);
+        "dead record retained",
+      ).then(() => mgr.listChildren());
+      expect(rec.status).toBe("dead");
+      expect(rec.exited).toBe(true);
+      expect(rec.exitCode).toBe(1);
+      expect(rec.exitSignal).toBeNull();
+      expect(rec.deadAt).toBeTypeOf("number");
+      expect(rec.stderrTail).toMatch(/^e+$/);
     } finally {
       mgr.close();
     }
@@ -547,13 +603,13 @@ describe("rpc child manager", () => {
         "export_html sent",
       );
       await mgr.closeChild(id);
-      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+      await untilDead(mgr, id);
     } finally {
       mgr.close();
     }
   });
 
-  it("close() ends all children (EOF → exit) and drops them from the list", async () => {
+  it("close() ends all children (EOF → exit) and retains them as dead records", async () => {
     const cwd = join(allowedRoot, "proj");
     mkdirSync(cwd, { recursive: true });
     const mgr = makeManager();
@@ -562,10 +618,11 @@ describe("rpc child manager", () => {
     expect(mgr.listChildren()).toHaveLength(2);
     mgr.close();
     await until(
-      () => mgr.listChildren().length === 0,
+      () => mgr.listChildren().every((c) => c.status === "dead"),
       6000,
-      "all children exit",
+      "all children dead",
     );
+    expect(mgr.listChildren()).toHaveLength(2);
     void a;
     void b;
   });
@@ -601,12 +658,12 @@ describe("rpc child manager", () => {
       process.kill(pid, "SIGKILL");
       await until(() => grandExit !== null, 5000, "grandchild SIGTERM");
       expect(grandExit?.signal).toBe("SIGTERM");
-      // The crashed launcher is reaped from the manager.
-      await until(
-        () => !mgr.listChildren().some((c) => c.id === id),
-        5000,
-        "launcher exit",
-      );
+      // The crashed launcher is RETAINED as a dead record (the exit
+      // diagnostics survive the exit — the `children` op surfaces them).
+      await untilDead(mgr, id);
+      const deadRec = mgr.listChildren().find((c) => c.id === id)!;
+      expect(deadRec.exitSignal).toBe("SIGKILL");
+      expect(deadRec.exitCode).toBeNull();
     } finally {
       // Defensive: the manager already SIGTERM'd it; make sure nothing leaks.
       grand.kill("SIGKILL");
@@ -634,7 +691,15 @@ describe("rpc child manager", () => {
       expect(rb.runtimePid).toBeNull();
       await mgr.closeChild(a.id);
       await mgr.closeChild(b.id);
-      await until(() => mgr.listChildren().length === 0, 5000, "children exit");
+      await until(
+        () =>
+          [a.id, b.id].every(
+            (i) =>
+              mgr.listChildren().find((c) => c.id === i)?.status === "dead",
+          ),
+        5000,
+        "children dead",
+      );
     } finally {
       mgr.close();
     }
@@ -655,11 +720,7 @@ describe("rpc child manager", () => {
       const rec = mgr.listChildren().find((c) => c.id === id)!;
       expect(rec.runtimePid).toBeNull();
       await mgr.closeChild(id);
-      await until(
-        () => !mgr.listChildren().some((c) => c.id === id),
-        5000,
-        "child exit",
-      );
+      await untilDead(mgr, id);
     } finally {
       mgr.close();
     }
@@ -679,11 +740,7 @@ describe("rpc child manager", () => {
       const rec = mgr.listChildren().find((c) => c.id === id)!;
       expect(rec.runtimePid).toBe(p1);
       await mgr.closeChild(id);
-      await until(
-        () => !mgr.listChildren().some((c) => c.id === id),
-        5000,
-        "child exit",
-      );
+      await untilDead(mgr, id);
     } finally {
       mgr.close();
     }
@@ -727,7 +784,7 @@ describe("rpc child manager", () => {
       expect(mgr.respondExtension(id, "ext-1", { value: "a" })).toBe(true);
       expect(mgr.pendingExtRequests(id)).toHaveLength(0);
       await mgr.closeChild(id);
-      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+      await untilDead(mgr, id);
     } finally {
       mgr.close();
     }
@@ -786,7 +843,263 @@ describe("rpc child manager", () => {
       expect(cancelCount()).toBe(2);
       expect(mgr.pendingExtRequests(id)).toHaveLength(0);
       await mgr.closeChild(id);
-      await until(() => mgr.listChildren().length === 0, 5000, "child exit");
+      await untilDead(mgr, id);
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("dead-child diagnostics: onChildExit carries exitCode/exitSignal; stderrTail only on non-zero", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const exits: RpcChildRecord[] = [];
+    const mgr = makeManager({
+      onChildExit: (rec) => exits.push(rec),
+      env: { FAKE_STDERR_BYTES: "500" },
+    });
+    try {
+      // (a) KILLED launcher (SIGKILL): the record surfaces the full
+      // post-mortem — exitSignal "SIGKILL", exitCode null, exited true,
+      // and the stderr tail (non-zero kill → diagnostics included).
+      const a = await mgr.spawnChild({ cwd });
+      process.kill(a.pid, "SIGKILL");
+      await until(() => exits.length === 1, 5000, "crash exit");
+      expect(exits[0].exited).toBe(true);
+      expect(exits[0].exitCode).toBeNull();
+      expect(exits[0].exitSignal).toBe("SIGKILL");
+      expect(exits[0].stderrTail).toMatch(/^e+$/);
+
+      // (b) CLEAN exit (closeChild → EOF → exit 0): the stderr is launcher
+      // phase noise — the tail field stays ABSENT (keeps the payload
+      // small), exitCode 0, exitSignal null.
+      const b = await mgr.spawnChild({ cwd });
+      await mgr.closeChild(b.id);
+      await until(() => exits.length === 2, 5000, "clean exit");
+      expect(exits[1].exited).toBe(true);
+      expect(exits[1].exitCode).toBe(0);
+      expect(exits[1].exitSignal).toBeNull();
+      expect(exits[1].stderrTail).toBeUndefined();
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("dead records are RETAINED in listChildren with diagnostics", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const mgr = makeManager({ env: { FAKE_STDERR_BYTES: "300" } });
+    try {
+      // (a) A READY child killed externally (non-zero, stderr noise): the
+      // `children` op (listChildren) must surface the dead row with its
+      // post-mortem — before the fix the record was deleted on exit and
+      // the UI could never show "dead (code N)" + the stderr tail.
+      const a = await mgr.spawnChild({ cwd });
+      expect(a.pid).toBeGreaterThan(0);
+      process.kill(a.pid, "SIGKILL");
+      const deadA = await untilDead(mgr, a.id);
+      expect(deadA.status).toBe("dead");
+      expect(deadA.exited).toBe(true);
+      expect(deadA.exitCode).toBeNull();
+      expect(deadA.exitSignal).toBe("SIGKILL");
+      expect(deadA.deadAt).toBeTypeOf("number");
+      expect(deadA.stderrTail).toMatch(/^e+$/);
+      // The record is still there — the children op surfaces it.
+      expect(
+        mgr.listChildren().some((c) => c.id === a.id && c.status === "dead"),
+      ).toBe(true);
+
+      // (b) A clean close (EOF → exit 0): retained as dead with exitCode 0;
+      // the stderr is launcher noise, so the tail field stays absent.
+      const b = await mgr.spawnChild({ cwd });
+      await mgr.closeChild(b.id);
+      const deadB = await untilDead(mgr, b.id);
+      expect(deadB.exitCode).toBe(0);
+      expect(deadB.exitSignal).toBeNull();
+      expect(deadB.stderrTail).toBeUndefined();
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("evictDeadRecords: oldest dead first, live records never evicted", () => {
+    type Rec = {
+      id: number;
+      status: "starting" | "ready" | "closing" | "dead";
+      createdAt: number;
+      deadAt?: number;
+    };
+    const m = new Map<number, Rec>([
+      [1, { id: 1, status: "dead", createdAt: 100, deadAt: 300 }],
+      [2, { id: 2, status: "dead", createdAt: 200, deadAt: 500 }],
+      [3, { id: 3, status: "dead", createdAt: 300, deadAt: 100 }],
+      [4, { id: 4, status: "ready", createdAt: 400 }],
+      [5, { id: 5, status: "closing", createdAt: 500 }],
+    ]);
+    // Cap 3: evict until size <= 3 — the two OLDEST dead (by deadAt: 3,
+    // then 1) go; the live/closing records and the newest dead stay.
+    evictDeadRecords(m, 3);
+    expect(m.size).toBe(3);
+    expect(m.has(3)).toBe(false);
+    expect(m.has(1)).toBe(false);
+    expect(m.has(2)).toBe(true);
+    expect(m.has(4)).toBe(true); // ready — never evicted
+    expect(m.has(5)).toBe(true); // closing — never evicted
+    // Under the cap: no-op.
+    evictDeadRecords(m, 3);
+    expect(m.size).toBe(3);
+    // Cap 1 with only one dead: the live records keep the store above the
+    // cap — dead eviction alone cannot reach it (accepted: live wins).
+    const m2 = new Map<number, Rec>([
+      [1, { id: 1, status: "dead", createdAt: 1, deadAt: 1 }],
+      [2, { id: 2, status: "ready", createdAt: 2 }],
+    ]);
+    evictDeadRecords(m2, 1);
+    expect(m2.size).toBe(1);
+    expect(m2.has(2)).toBe(true);
+    // deadAt tie → createdAt breaks the ordering (oldest createdAt first).
+    const m3 = new Map<number, Rec>([
+      [1, { id: 1, status: "dead", createdAt: 10, deadAt: 5 }],
+      [2, { id: 2, status: "dead", createdAt: 20, deadAt: 5 }],
+      [3, { id: 3, status: "dead", createdAt: 30, deadAt: 5 }],
+    ]);
+    evictDeadRecords(m3, 1);
+    expect(m3.size).toBe(1);
+    expect(m3.has(3)).toBe(true);
+  });
+
+  it("the record store is capped: eviction keeps the store at the cap", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const mgr = makeManager({ maxRecords: 4 });
+    try {
+      // Five children, all killed: five dead records would exceed the
+      // cap of 4 — the OLDEST dead is evicted first (on each exit and on
+      // each new spawn), so the store never grows past the cap.
+      const kids = [];
+      for (let i = 0; i < 5; i++) {
+        const k = await mgr.spawnChild({ cwd });
+        kids.push(k);
+        // (While all five are LIVE the store may sit above the cap — live
+        // records are never evicted; the cap bounds retained post-mortems.)
+      }
+      // Kill one at a time (each death fully settled before the next) so
+      // the deadAt ordering is the spawn ordering — the eviction order is
+      // deterministic. The first death: 4 live + 1 dead = 5 > cap 4, and
+      // the just-died record is the ONLY dead — so it is evicted
+      // immediately (it vanishes from the store). Each later death slots
+      // in under the cap and is retained; after the 5th death the store
+      // holds exactly the 4 newest dead records.
+      for (let i = 0; i < kids.length; i++) {
+        process.kill(kids[i].pid, "SIGKILL");
+        if (i === 0) {
+          await until(
+            () => !mgr.listChildren().some((c) => c.id === kids[0].id),
+            5000,
+            "just-died record evicted (only dead, store over cap)",
+          );
+        } else {
+          await untilDead(mgr, kids[i].id);
+        }
+        expect(mgr.listChildren().length).toBeLessThanOrEqual(4);
+      }
+      // Cap holds: the 4 NEWEST dead records survive; a's post-mortem was
+      // evicted as the oldest dead.
+      expect(mgr.listChildren().length).toBe(4);
+      const ids = new Set(mgr.listChildren().map((r) => r.id));
+      expect(ids.has(kids[0].id)).toBe(false);
+      for (let i = 1; i < 5; i++) expect(ids.has(kids[i].id)).toBe(true);
+      // Default cap is MAX_CHILD_RECORDS (32).
+      expect(MAX_CHILD_RECORDS).toBe(32);
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("fd anchor fail-closed at the startChild caller: an unopenable verified dir blocks the spawn with a clear error", async () => {
+    if (process.platform !== "linux") return; // the fd anchor is Linux-only
+    const cwd = join(allowedRoot, "locked");
+    mkdirSync(cwd, { recursive: true });
+    const mgr = makeManager();
+    try {
+      // No permission bits at all: the owner (no CAP_DAC_OVERRIDE in a
+      // normal test run) cannot open the dir, so the fd anchor open fails
+      // AFTER ensureSpawnDir verified it.
+      chmodSync(cwd, 0);
+      try {
+        await expect(mgr.spawnChild({ cwd })).rejects.toThrow(
+          /fail-closed.*could not be opened for the fd anchor/,
+        );
+        // NO spawn happened: the child id is minted only after the open,
+        // so not even a dead record exists, and no process was started.
+        expect(mgr.listChildren()).toEqual([]);
+      } finally {
+        chmodSync(cwd, 0o755);
+      }
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("spawn failure surfaces the child's stderr tail in the error", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const mgr = makeManager({
+      env: { FAKE_DIE: "1", FAKE_STDERR_BYTES: "100" },
+    });
+    try {
+      // The child exits 1 at startup with ONLY a stderr trace — the
+      // spawn-rejection must carry it so the browser's dialog shows WHY.
+      await expect(mgr.spawnChild({ cwd })).rejects.toThrow(
+        /web-UI child failed to start: [^\n]*\nstderr: e+/,
+      );
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("stderr diagnostics are capped at 4 KB (rolling tail)", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const exits: RpcChildRecord[] = [];
+    const mgr = makeManager({
+      onChildExit: (rec) => exits.push(rec),
+      env: { FAKE_STDERR_BYTES: "8192" },
+    });
+    try {
+      const { pid } = await mgr.spawnChild({ cwd });
+      process.kill(pid, "SIGKILL");
+      await until(() => exits.length === 1, 5000, "exit");
+      // 8 KB written → exactly the 4 KB cap retained (the LAST 4 KB).
+      expect(exits[0].stderrTail).toHaveLength(STDERR_TAIL_MAX);
+      expect(exits[0].stderrTail).toMatch(/^e+$/);
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("spawn cwd: mkdir -p for a missing dir under the allowlist; clear error when mkdir is blocked", async () => {
+    const mgr = makeManager();
+    try {
+      // (a) Parent dir does not exist → the spawn creates it (mkdir -p)
+      // and boots normally.
+      const missing = join(allowedRoot, "brand-new", "proj");
+      expect(existsSync(missing)).toBe(false);
+      const { id } = await mgr.spawnChild({ cwd: missing });
+      expect(existsSync(missing)).toBe(true);
+      await mgr.closeChild(id);
+      await untilDead(mgr, id);
+      // (b) A regular FILE where a dir component must be created → a
+      // clear spawn error naming the cwd; no child is spawned.
+      const blockedParent = join(allowedRoot, "blocked-file");
+      writeFileSync(blockedParent, "not a dir");
+      const blocked = join(blockedParent, "proj");
+      await expect(mgr.spawnChild({ cwd: blocked })).rejects.toThrow(
+        /cannot create child cwd .*/,
+      );
+      // (a)'s child exited cleanly — retained as a dead record; (b) never
+      // spawned (no record for it).
+      expect(mgr.listChildren()).toHaveLength(1);
+      expect(mgr.listChildren()[0].status).toBe("dead");
     } finally {
       mgr.close();
     }
@@ -921,5 +1234,41 @@ describe("rpc child manager", () => {
     expect(c.outBuf.length).toBe(1_200_000);
     expect(kill).toHaveBeenCalledWith("SIGKILL");
     expect(reject).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("openVerifiedCwdPath (fd-anchored spawn cwd)", () => {
+  // The fd anchor is Linux-only (/proc/self/fd); off-Linux the manager
+  // falls back to the verified path, so the flag-enforcement assertions
+  // only apply where the anchor is used.
+  const isLinux = process.platform === "linux";
+
+  it("opens a verified dir and returns the /proc/self/fd path that resolves to it (Linux)", () => {
+    if (!isLinux) return;
+    const d = join(mkTmp("fd-dir"), "dir");
+    mkdirSync(d, { recursive: true });
+    const r = openVerifiedCwdPath(d);
+    expect(r).not.toBeNull();
+    try {
+      expect(r!.spawnCwd).toBe(`/proc/self/fd/${r!.fd}`);
+      // The fd is anchored to the EXACT opened dir — the kernel resolves
+      // the spawn cwd through it, so a post-open path swap can't redirect.
+      expect(realpathSync(r!.spawnCwd)).toBe(d);
+    } finally {
+      closeSync(r!.fd);
+    }
+  });
+
+  it("refuses a non-directory — O_DIRECTORY is enforced (a file throws) (Linux)", () => {
+    if (!isLinux) return;
+    const f = join(mkTmp("fd-file"), "a-file");
+    writeFileSync(f, "x");
+    expect(() => openVerifiedCwdPath(f)).toThrow();
+  });
+
+  it("returns null off-Linux (the caller falls back to the verified path)", () => {
+    if (isLinux) return;
+    const d = mkTmp("fd-nolinux");
+    expect(openVerifiedCwdPath(d)).toBeNull();
   });
 });

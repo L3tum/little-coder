@@ -1,28 +1,44 @@
-// little-coder fleet dashboard (P3: fleet + owner in-browser controls +
-// web-UI children with full drive + attached-TUI send/tail + slash palette).
+// little-coder fleet dashboard (CCTV wall + focus overlay + owner in-browser
+// controls + web-UI children with full drive + attached-TUI send/tail +
+// slash drop-down + subagent grouping).
 //
 // SSE gives free auto-reconnect on owner failover; on (re)connect we
-// re-POST `tail` for the open fleet member (a failed-over server starts with
-// an empty tail set) and re-poll the open web-UI child's entries. entry.id
-// de-dupe keeps both idempotent.
+// re-POST `tail` for every member the wall follows (a failed-over server
+// starts with an empty tail set) — entry.id de-dupe keeps it idempotent.
+//
+// Layout:
+//   • wall        → one live "screen" card per fleet member (mini transcript
+//                   from a per-pid tail buffer, auto-tailed).
+//   • topbar      → New session button + compact web-UI children table.
+//   • focus overlay→ full transcript + composer + controls for the clicked
+//                   member/child (Esc / back → wall).
+//   • subagents   → grouped under their parent card (⌁N sub badge); clicking
+//                   one opens its transcript nested inside the parent focus.
 //
 // Panes:
 //   • fleet member (owner)  → in-browser model/thinking/tools/compact/stop
-//                             controls + live tail + slash palette.
+//                             controls + live tail + slash drop-down.
 //   • fleet member (TUI)    → live tail + send composer (slash-refused).
+//   • fleet member (subagent) → transcript only (print mode, no ops poll).
 //   • web-UI child          → full control (prompt/steer/follow-up, stop,
 //                             compact, model/thinking, session ops) + slash
-//                             palette + extension-request prompts.
-const fleetBody = document.querySelector("#fleet tbody");
+//                             drop-down + extension-request prompts.
+const wall = document.getElementById("wall");
 const childrenBody = document.querySelector("#children tbody");
 const connBadge = document.getElementById("conn");
-const layout = document.getElementById("layout");
+const dirChips = document.getElementById("dirChips");
+const focusOverlay = document.getElementById("focusOverlay");
 const detailPane = document.getElementById("detailPane");
 const detailTitle = document.getElementById("detailTitle");
 const detailBadges = document.getElementById("detailBadges");
 const memberNotice = document.getElementById("memberNotice");
 const controlsEl = document.getElementById("controls");
-const slashEl = document.getElementById("slashPalette");
+const slashWrap = document.getElementById("slashWrap");
+const slashBtn = document.getElementById("slashBtn");
+const slashPanel = document.getElementById("slashPanel");
+const slashSearch = document.getElementById("slashSearch");
+const slashList = document.getElementById("slashList");
+const subagentListEl = document.getElementById("subagentList");
 const waitingNote = document.getElementById("waitingNote");
 const historyNote = document.getElementById("historyNote");
 const entriesEl = document.getElementById("entries");
@@ -42,29 +58,132 @@ const ATTACHED_NOTICE =
   "Attached terminal (TUI) — slash commands (/…) can't be sent from the web UI. Run them in that terminal.";
 const OWNER_NOTE =
   "This terminal owns the web UI. In-browser controls act on its session; prompt it in its terminal (or spawn a child below).";
+const WEBRPC_NOTE =
+  "Web-UI child (web-rpc) — transcript only; the TUI composer/controls don't apply. Drive it from the Web-UI children table below.";
 
 // ── state ──────────────────────────────────────────────────────────────────
-let lastSnapshot = null;
-let lastOwnerPid = null;
-let lastChildren = [];
-let allowedDirs = [];
-// openPane: null | {kind:"member", pid, member} | {kind:"child", id, child}
-let openPane = null;
-let seenIds = new Set();
-let childSince = null;
-let childIdlePolls = 0;
-let childSinceGuard = false;
-// Render key of the last built #extPrompt (see pollChildExt): the DOM is
-// rebuilt only when the rendered request actually changed, so a typed
-// free-text answer survives the 2.5 s poll. Reset whenever the pane is
-// torn down / re-opened (openPaneBase clears entriesEl).
-let extRenderedKey = "";
-let childPollMs = 2000;
-let childEntriesTimer = null;
-let childExtTimer = null;
+// ONE object for all mutable module state. The file used ~20 flat `let`
+// globals whose cross-loop invariants were held only by loop ordering +
+// comments; grouping them under `state` makes "what is mutable" one
+// glanceable block. DOM element refs and true constants (caps, keys)
+// deliberately stay module-level — they are not state.
+const state = {
+  // fleet snapshot (last fleet.update frame)
+  lastSnapshot: null,
+  lastOwnerPid: null,
+  // web-UI children table
+  lastChildren: [],
+  allowedDirs: [],
+  // render signature of the last built #children rows (no-op poll skip —
+  // see renderChildren; a rebuild also re-applies expanded stderr <details>)
+  childrenSig: "",
+  // focus overlay pane: null | {kind:"member", pid, member}
+  //               | {kind:"child", id, child}
+  openPane: null,
+  // Nested subagent focus: when a subagent (listed under its parent in the
+  // focused overlay) is opened, remember the parent pid so ← / Esc steps
+  // back to the parent screen (one level).
+  focusParentPid: null,
+  // child-pane transcript poll (cursor + adaptive cadence)
+  seenIds: new Set(),
+  childSince: null,
+  childIdlePolls: 0,
+  childSinceGuard: false,
+  // Render key of the last built #extPrompt (see pollChildExt): the DOM is
+  // rebuilt only when the rendered request actually changed, so a typed
+  // free-text answer survives the 2.5 s poll. Reset whenever the pane is
+  // torn down / re-opened (openPaneBase clears entriesEl).
+  extRenderedKey: "",
+  childPollMs: 2000,
+  childEntriesTimer: null,
+  childExtTimer: null,
+  // wall (CCTV): live tail buffer per member pid — drives each card's mini
+  // transcript. Filled by SSE `entry` frames and seeded from the `tail`
+  // op's history on first tail / reconnect. Capped per member (bounded
+  // memory).
+  tailBuf: new Map(), // pid -> [entry, …] (capped)
+  // pids we have POSTed `tail` for (bounded — see renderFleet hysteresis)
+  tailingPids: new Set(),
+  wallCards: new Map(), // pid -> card element
+  // Tail-cap ranking: pid -> most-recent SSE `entry` seq. Untailed
+  // members keep their last-known buffer (the card shows stale-but-real
+  // content).
+  wallActivity: new Map(), // pid -> last-activity seq
+  activitySeq: 0,
+  // Render signatures (no-op frame skip): pid -> last rendered card HTML
+  // signature (see cardSigOf); pid -> last rendered mini-line join (see
+  // renderMini); key-field join of the focused parent's subagent list
+  // (see renderSubagentList).
+  cardSig: new Map(),
+  miniSig: new Map(),
+  subListSig: "",
+  // SSE stream + one-shot ticket bookkeeping (see openSse). sseRetry* are
+  // the non-401 stream_ticket backoff (base 2500 ms, ×2, capped 30 s).
+  sse: null,
+  sseGen: 0,
+  sseRetryDelay: 0,
+  sseRetryTimer: null,
+  // slash drop-down palette (the filtered list for keyboard selection —
+  // state does not live on DOM nodes)
+  slashCommands: [],
+  slashTarget: null,
+  slashChildId: null,
+  slashIndex: -1,
+  slashItems: [],
+  // spawn/resume dialog: keystroke-debounced session picker (see
+  // loadResumeSessions — the seq guard drops out-of-order responses)
+  resumeSeq: 0,
+  resumeTimer: null,
+  // page-level one-shots
+  authPromptOpen: false,
+  toastTimer: null,
+  // trust-model banner (see updateTrustBanner): a 401 is positive proof the
+  // server HAS a password set, so it retires the banner for the tab's life.
+  auth401Seen: false,
+  // Dismissal is in-memory only (per tab, no storage): a reload re-shows
+  // the banner — the warning re-asserts itself on every fresh visit.
+  trustBannerDismissed: false,
+};
 // Hard cap on transcript <div class="entry"> nodes kept in the DOM (see
 // appendEntry trimming). Full history stays in the session file.
 const MAX_DOM_ENTRIES = 300;
+
+// ── wall (CCTV) caps ─────────────────────────────────────────────────────────
+// Live tail buffer cap per member pid (bounded memory).
+const TAIL_BUF_CAP = 200;
+
+/** Append an entry to a member's per-pid wall buffer (capped at
+ *  TAIL_BUF_CAP). De-dupes by entry id: a same-path session-file rewrite
+ *  re-sends tail frames the buffer already holds, and a raw push would
+ *  duplicate the line in the mini transcript. A re-sent id REPLACES the
+ *  earlier copy in place (the rewrite can carry updated content, e.g. a
+ *  completed assistant message) — order is preserved, nothing after it is
+ *  dropped. Id-less entries can't be de-duped and are appended as-is. */
+function pushTailEntry(pid, entry) {
+  let buf = state.tailBuf.get(pid);
+  if (!buf) {
+    buf = [];
+    state.tailBuf.set(pid, buf);
+  }
+  if (typeof entry?.id === "string") {
+    for (let i = buf.length - 1; i >= 0; i--) {
+      const e = buf[i];
+      if (typeof e?.id === "string" && e.id === entry.id) {
+        buf[i] = entry; // content update in place (rewrite re-send)
+        return;
+      }
+    }
+  }
+  buf.push(entry);
+  if (buf.length > TAIL_BUF_CAP) buf.splice(0, buf.length - TAIL_BUF_CAP);
+}
+// Wall cap on concurrent tails: the wall tails at most MAX_WALL_TAILS
+// members at once ("12 + focused pane" — the focused pane is exempt, so
+// up to 13 concurrent tails). Each concurrent tail is an SSE stream + a
+// server-side watcher, so the cap bounds both. Admission at the boundary
+// is hysteresis-gated (see computeTailSet).
+const MAX_WALL_TAILS = 12;
+const WALL_TAIL_HYSTERESIS = 2;
 
 // esc() comes from esc.js (loaded as a module script before this file —
 // see index.html): attribute-safe HTML escaping, unit-tested in esc.test.ts.
@@ -113,81 +232,422 @@ async function postOp(body) {
     } catch {
       /* storage unavailable — the prompt still shows */
     }
+    // A 401 is proof the server HAS a password set: the "not
+    // password-protected" banner can no longer be true for this tab.
+    state.auth401Seen = true;
+    updateTrustBanner();
     showAuthPrompt(out.error || "password required");
   }
   if (!res.ok && !out.ok) out.error = out.error || `HTTP ${res.status}`;
+  // Expose the HTTP status so callers can branch on it (the SSE ticket
+  // retry in openSse distinguishes 401 — the auth prompt owns recovery —
+  // from 429/5xx — which get a backoff retry). Additive: existing callers
+  // only read ok/error fields.
+  out.status = res.status;
   return out;
 }
 
-// ── fleet list ─────────────────────────────────────────────────────────────
+// ── trust-model banner (no-password dashboard) ────────────────────────────
+// The server exposes no "is a password set" op, so the client derives the
+// trust model from its own login flow:
+//   • stored password non-empty  → a password IS in use (login completed);
+//   • a 401 has been observed    → the server demands a password;
+//   • otherwise                  → no password set (login was skipped) and
+//     ANY local process can view sessions and spawn children → warn.
+// Dismissal is per-tab in-memory (state.trustBannerDismissed); a reload
+// re-shows the banner.
+const trustBanner = document.getElementById("trustBanner");
+document.getElementById("trustBannerClose").addEventListener("click", () => {
+  state.trustBannerDismissed = true;
+  updateTrustBanner();
+});
+function authInUse() {
+  return getAuthPassword() !== "" || state.auth401Seen;
+}
+function updateTrustBanner() {
+  trustBanner.classList.toggle(
+    "hidden",
+    authInUse() || state.trustBannerDismissed,
+  );
+}
+
+// Stable render-signature join: every no-op-diff site (card, mini, children
+// table, subagent list) builds its signature with this ONE helper so the
+// "what makes a frame a no-op" rule is uniform. Fields are stringified with
+// null/undefined → ""; \u0000 is the separator (it cannot appear in the
+// string fields these sites feed it). Call sites keep their own field lists.
+function sig(...fields) {
+  return fields.map((v) => String(v ?? "")).join("\u0000");
+}
+
+// ── wall (CCTV) ───────────────────────────────────────────────────────────
+// One live "screen" card per standalone fleet member. Subagent members
+// group under their parent card (⌁N sub badge) when the parent is in the
+// snapshot; a subagent whose parent is absent (or parentPid unresolvable)
+// degrades to a standalone card with a `subagent` badge.
+/** Wall lifecycle transition #1 — a member is GONE (left the snapshot /
+ *  died). ONE place per lifecycle transition: drop the card (if any), the
+ *  tail, the per-pid buffer, the render signatures, and the activity rank.
+ *  Tailed pids are untail'd (the server's tailer also drops dead pids, but
+ *  our POSTed tail set must not leak them). Idempotent — safe to call for
+ *  carded AND cardless (subagent) pids. */
+function reapWall(pid) {
+  const el = state.wallCards.get(pid);
+  if (el) {
+    el.remove();
+    state.wallCards.delete(pid);
+  }
+  state.tailBuf.delete(pid);
+  state.cardSig.delete(pid);
+  state.miniSig.delete(pid);
+  state.wallActivity.delete(pid);
+  if (state.tailingPids.delete(pid))
+    postOp({ op: "untail", pid }).catch(() => {});
+}
+
+/** Wall lifecycle transition #2 — cap eviction (tail-only, see the
+ *  hysteresis rule in renderFleet). The card and its last-known buffer
+ *  SURVIVE (the screen keeps its last mini transcript); only the live tail
+ *  and the activity rank go. */
+function retireWall(pid) {
+  state.wallActivity.delete(pid);
+  if (state.tailingPids.delete(pid))
+    postOp({ op: "untail", pid }).catch(() => {});
+}
+
+/** PURE wall tail-cap admission policy (no DOM, no state mutation) — the
+ *  single source of the tail-set rules, unit-tested directly:
+ *  1. a member that HAS a tail is never evicted by re-ranking alone — its
+ *     tail is surrendered only when it leaves the snapshot (reapWall) or
+ *     when a slot must be freed for a qualifying admission (LRU-first);
+ *  2. an UNTAILED member is admitted while a slot is free, or once it
+ *     ranks comfortably INSIDE the cap (rank < MAX_WALL_TAILS −
+ *     WALL_TAIL_HYSTERESIS). A member sitting AT the boundary does not
+ *     earn a tail on one lucky entry — without that gap, two members
+ *     trading the last slot flap untail→tail on every poll (one entry
+ *     jumps them to rank 0; the next member's entry jumps them back).
+ *  Consequence: a boundary pair converges in ≤1 admission per member,
+ *  then the tail set is stable across the oscillation (no POST churn, no
+ *  server-side watcher re-creation). The focused pane is EXEMPT: it
+ *  stays tailed even when the cap is full — up to MAX_WALL_TAILS + 1
+ *  concurrent tails ("12 + focused pane"). Untailed members keep their
+ *  last-known buffer (the card shows stale-but-real content).
+ *  @returns {Set<number>} the new tail set. */
+function computeTailSet(members, currentTails, activitySeq, focusedPid) {
+  // Ranked most-recently-active first; the sort is stable, so snapshot
+  // order breaks ties.
+  const ranked = members
+    .map((m) => ({ pid: m.pid, act: activitySeq.get(m.pid) || 0 }))
+    .sort((a, b) => b.act - a.act);
+  const next = new Set(currentTails);
+  // The focused pane must stay live even if it was never tailed:
+  // register it up front (openMember also tails; this covers the gap).
+  if (focusedPid !== null) next.add(focusedPid);
+  for (let i = 0; i < ranked.length; i++) {
+    const { pid } = ranked[i];
+    if (next.has(pid)) continue; // rule 1: never evicted by re-ranking
+    const freeSlot = next.size < MAX_WALL_TAILS;
+    const comfortable = i < MAX_WALL_TAILS - WALL_TAIL_HYSTERESIS;
+    if (!freeSlot && !comfortable) continue; // boundary member: no tail
+    if (!freeSlot) {
+      // Qualifying admission with the cap full: free ONE slot, LRU tailed
+      // member first (the focused pid is exempt — its pane must stay
+      // live). Ranked iterates best-first, so the last tailed pid seen
+      // is the LRU.
+      let victim = null;
+      for (const { pid: p } of ranked) {
+        if (next.has(p) && p !== focusedPid) victim = p;
+      }
+      if (victim === null) break; // only the focused pid is tailed
+      next.delete(victim);
+    }
+    next.add(pid);
+  }
+  return next;
+}
+
 function renderFleet(snap) {
-  lastOwnerPid = snap.owner ? snap.owner.pid : null;
-  const rows = (snap.members || []).map((m) => {
-    const isOwner =
-      lastOwnerPid !== null && snap.owner && snap.owner.pid === m.pid;
-    const cls =
-      (isOwner ? "owner " : "") + (isMemberOpen(m.pid) ? "selected" : "");
-    // Both flags at once (a degraded run WHILE the parent holds a slot —
-    // the common subagent-degrade case): show running PLUS the uncounted
-    // secondary marker, never just one of the two.
-    const state = m.slotHeld
-      ? '<span class="state-running">running</span>' +
-        (m.slotDegraded
-          ? ' <span class="state-degraded" title="concurrency degraded — a run started without a slot (uncounted against the cap)">⚠</span>'
-          : "")
-      : m.slotDegraded
-        ? '<span class="state-degraded" title="concurrency degraded — a run started without a slot (uncounted against the cap)">uncounted</span>'
-        : '<span class="state-idle">idle</span>';
-    const session = m.sessionName
-      ? esc(m.sessionName)
-      : m.sessionFile
-        ? esc(shortCwd(m.sessionFile))
-        : '<span class="muted">—</span>';
-    return `<tr class="${cls}" data-pid="${m.pid}">
-      <td>${esc(String(m.pid))}${isOwner ? ' <span class="badge owner">owner</span>' : ""}</td>
-      <td>${esc(shortCwd(m.cwd))}</td>
-      <td>${state}</td>
-      <td>${esc(m.mode || "")}</td>
-      <td>${session}</td>
-    </tr>`;
-  });
-  fleetBody.innerHTML = rows.length
-    ? rows.join("")
-    : '<tr class="muted"><td colspan="5">no members yet</td></tr>';
-  if (
-    isMemberOpen() &&
-    !(snap.members || []).some((m) => m.pid === openPane.pid)
-  ) {
+  state.lastOwnerPid = snap.owner ? snap.owner.pid : null;
+  const members = snap.members || [];
+  const memberPids = new Set(members.map((m) => m.pid));
+  // Subagent → parent grouping (parent must be a live member in this
+  // snap).
+  //
+  // ⚠ parentPid is DISPLAY-ONLY grouping data and is semantically
+  // OVERLOADED: for web-UI children it is the OWNER RUNTIME's pid, while
+  // for subagents it is the GRANDPARENT pid (subagent runtime → its
+  // launcher → the parent runtime, resolved best-effort server-side). The
+  // two meanings differ and the value can be stale — it must NEVER be used
+  // for liveness/kill decisions (no abort/quit/untail keyed off it).
+  const subByParent = new Map(); // parentPid -> [member]
+  const isGrouped = (m) =>
+    m.subagent && m.parentPid && memberPids.has(m.parentPid);
+  for (const m of members) {
+    if (isGrouped(m)) {
+      const arr = subByParent.get(m.parentPid) || [];
+      arr.push(m);
+      subByParent.set(m.parentPid, arr);
+    }
+  }
+  // Reap: members gone from the snapshot (card + tail + buffer +
+  // signatures in ONE place — see reapWall). This also reaps subagent
+  // tails: a grouped subagent has no card, so only the union of carded and
+  // tailed pids sees it.
+  for (const pid of [...state.wallCards.keys(), ...state.tailingPids]) {
+    if (!memberPids.has(pid)) reapWall(pid);
+  }
+  // One card per standalone member.
+  for (const m of members) {
+    if (isGrouped(m)) continue;
+    upsertCard(m, subByParent.get(m.pid) || []);
+  }
+  if (state.wallCards.size === 0) {
+    wall.innerHTML = '<div class="wall-empty muted">no members yet</div>';
+  }
+  // Auto-tail live members — BOUNDED (12 + focused pane; hysteresis at
+  // the boundary — see computeTailSet). Every concurrent tail is an SSE
+  // stream + a server-side watcher, so an unbounded fleet multiplies both.
+  const focusedPid = isMemberOpen() ? state.openPane.pid : null;
+  const desired = computeTailSet(
+    members,
+    state.tailingPids,
+    state.wallActivity,
+    focusedPid,
+  );
+  // Admit: pids the policy wants tailed that we are not tailing yet.
+  for (const pid of desired) {
+    if (!state.tailingPids.has(pid)) {
+      state.tailingPids.add(pid);
+      void postTail(pid, { forWall: true });
+    }
+  }
+  // Evict: pids we tail that the policy dropped (cap victim — the card
+  // and its last-known buffer survive; see retireWall).
+  for (const pid of [...state.tailingPids]) {
+    if (!desired.has(pid)) retireWall(pid);
+  }
+  renderDirChips();
+  if (isMemberOpen() && !memberPids.has(state.openPane.pid)) {
     closeDetail();
     return;
   }
 }
 
+function cardTitle(m) {
+  if (m.sessionName) return m.sessionName;
+  const base = (m.cwd || "")
+    .replace(/[\\/]+$/, "")
+    .split(/[\\/]/)
+    .filter(Boolean)
+    .pop();
+  return base || String(m.pid);
+}
+
+function upsertCard(m, subs) {
+  const isOwner = state.lastOwnerPid !== null && m.pid === state.lastOwnerPid;
+  let el = state.wallCards.get(m.pid);
+  if (!el) {
+    el = document.createElement("article");
+    el.className = "card";
+    el.dataset.pid = String(m.pid);
+    // Re-look up the member at click time (the closure's `m` goes stale
+    // on every fleet.update).
+    el.addEventListener("click", () => {
+      const cur = (state.lastSnapshot?.members || []).find(
+        (x) => x.pid === m.pid,
+      );
+      if (cur) openMember(cur);
+    });
+    wall.appendChild(el);
+    state.wallCards.set(m.pid, el);
+  }
+  const empty = wall.querySelector(".wall-empty");
+  if (empty) empty.remove();
+  // fleet.update runs at 1 Hz and most frames change nothing: diff the
+  // key fields (title/badges/state + mini lines) and skip both the
+  // innerHTML rebuild and the mini re-render when nothing rendered
+  // differently. (`.selected` is managed by openMember/closeDetail, so
+  // skipping the toggle on a no-op frame is safe.)
+  const sig = cardSigOf(m, subs, isOwner);
+  if (state.cardSig.get(m.pid) === sig) return;
+  state.cardSig.set(m.pid, sig);
+  const stateHtml = m.slotHeld
+    ? '<span class="state-running">running</span>'
+    : m.slotDegraded
+      ? '<span class="state-degraded" title="a run started without a slot (uncounted against the cap)">uncounted</span>'
+      : '<span class="state-idle">idle</span>';
+  const badges =
+    (isOwner ? '<span class="badge owner">owner</span>' : "") +
+    (m.subagent ? '<span class="badge subagent">subagent</span>' : "") +
+    (subs.length
+      ? `<span class="badge subcount" title="subagents running under this screen">⌁${subs.length} sub</span>`
+      : "");
+  el.innerHTML =
+    `<div class="card-head">` +
+    `<span class="card-title">${esc(cardTitle(m))}</span>` +
+    `<span class="card-pid muted">pid ${esc(String(m.pid))}</span>` +
+    `</div>` +
+    `<div class="card-badges">${badges}${stateHtml}</div>` +
+    `<div class="mini"></div>`;
+  el.classList.toggle("selected", isMemberOpen(m.pid));
+  // The innerHTML rebuild above wiped the .mini node: drop the cached mini
+  // signature so the renderMini below re-populates it (otherwise the no-op
+  // skip would leave a freshly rebuilt card with an empty mini).
+  state.miniSig.delete(m.pid);
+  renderMini(m.pid);
+}
+
+/** Signature of everything a card renders (title, badges, state, mini
+ *  lines) — the fleet.update no-op check (see upsertCard). */
+function cardSigOf(m, subs, isOwner) {
+  const stateHtml = m.slotHeld ? "r" : m.slotDegraded ? "d" : "i";
+  return sig(
+    cardTitle(m),
+    isOwner ? "o" : "",
+    m.subagent ? "s" : "",
+    subs.length,
+    stateHtml,
+    miniLines(m.pid).join("\u0000"),
+  );
+}
+
+/** Mini transcript lines: last ~6 buffered entries, one truncated line
+ *  each. Shared by renderMini (DOM) and cardSigOf (no-op diff). */
+function miniLines(pid) {
+  return (state.tailBuf.get(pid) || [])
+    .slice(-6)
+    .map((e) => {
+      if (!e || typeof e !== "object") return "";
+      if (e.type === "message" && e.message) {
+        const role = e.message.role;
+        const prefix =
+          role === "user" ? "you: " : role === "assistant" ? "› " : "";
+        return prefix + firstLine(contentText(e.message.content));
+      }
+      if (e.type === "model_change")
+        return "model: " + (e.model || e.modelId || "changed");
+      if (e.type === "thinking_level_change")
+        return "thinking: " + (e.thinkingLevel ?? "changed");
+      if (e.type === "compaction") return "— context compacted —";
+      if (e.type === "custom_message" && e.message)
+        return firstLine(contentText(e.message.content));
+      return "";
+    })
+    .filter(Boolean);
+}
+
+/** Render the card's mini transcript from the tail buffer. No-op frame
+ *  skip (same treatment as the card signature): the join of the rendered
+ *  lines is cached per pid — an entry frame that doesn't change the
+ *  visible mini (e.g. a non-message entry type) leaves the .line nodes
+ *  untouched, so node identity is stable across no-op frames. */
+function renderMini(pid) {
+  const el = state.wallCards.get(pid);
+  if (!el) return;
+  const mini = el.querySelector(".mini");
+  if (!mini) return;
+  const lines = miniLines(pid);
+  const sigStr = sig(...lines);
+  if (state.miniSig.get(pid) === sigStr) return;
+  state.miniSig.set(pid, sigStr);
+  mini.textContent = "";
+  if (!lines.length) {
+    const d = document.createElement("div");
+    d.className = "line muted";
+    d.textContent = "…";
+    mini.appendChild(d);
+    return;
+  }
+  for (const ln of lines) {
+    const d = document.createElement("div");
+    d.className = "line";
+    d.textContent = ln;
+    mini.appendChild(d);
+  }
+}
+
+/** First line of a (possibly multi-line) string, truncated for mini view. */
+function firstLine(s) {
+  if (!s) return "";
+  const i = s.indexOf("\n");
+  const one = i >= 0 ? s.slice(0, i) : s;
+  return one.length > 140 ? one.slice(0, 137) + "…" : one;
+}
+
+/** Fleet banner: allowlisted dirs as prefix chips (dir ↦ = everything
+ *  under it is spawnable). */
+function renderDirChips() {
+  dirChips.innerHTML = (state.allowedDirs || [])
+    .map(
+      (d) =>
+        `<span class="dir-chip" title="${esc(d)} — everything under it is a valid spawn dir">${esc(shortCwd(d))} ↦</span>`,
+    )
+    .join("");
+}
+
 function isMemberOpen(pid) {
   return (
-    openPane &&
-    openPane.kind === "member" &&
-    (pid === undefined || openPane.pid === pid)
+    state.openPane &&
+    state.openPane.kind === "member" &&
+    (pid === undefined || state.openPane.pid === pid)
   );
 }
 function isChildOpen(id) {
   return (
-    openPane &&
-    openPane.kind === "child" &&
-    (id === undefined || openPane.id === id)
+    state.openPane &&
+    state.openPane.kind === "child" &&
+    (id === undefined || state.openPane.id === id)
   );
 }
 
 function renderChildren(children) {
-  lastChildren = children || [];
-  const rows = lastChildren.map((c) => {
-    const cls = isChildOpen(c.id) ? "selected" : "";
-    const state =
-      c.status === "ready"
-        ? '<span class="state-running">ready</span>'
-        : c.status === "dead"
-          ? '<span class="state-idle">dead</span>'
-          : `<span class="muted">${esc(c.status)}</span>`;
+  state.lastChildren = children || [];
+  // No-op frame skip (same treatment the wall cards got): the 2.5 s
+  // children poll re-renders this table on every tick, and a rebuild would
+  // (a) cost an innerHTML swap and (b) COLLAPSE any expanded
+  // <details class="stderr-tail"> — the primary "why did the spawn die"
+  // surface. A signature over the key fields (plus the selected row) skips
+  // both when nothing rendered changed.
+  const sig = childrenSig(state.lastChildren);
+  if (sig === state.childrenSig) return;
+  // A REAL rebuild is about to happen: record which rows have their stderr
+  // <details> open so it can be re-applied after the innerHTML swap (rows
+  // are in lastChildren order, so row index == child index).
+  const openStderrIdx = [...childrenBody.querySelectorAll("tr")]
+    .map((tr, i) => (tr.querySelector("details.stderr-tail[open]") ? i : -1))
+    .filter((i) => i >= 0);
+  const rows = state.lastChildren.map((c) => {
+    // Dead children are NOT pane actions: the `dead-row` class drops the
+    // pointer + hover affordance (style.css), the click handler below
+    // refuses to open a pane for them, and the "dead (code N)" hint in the
+    // state cell is the visible explanation. data-child is kept on every
+    // row (row identity/diagnostics key on it).
+    const isDead = c.status === "dead";
+    const cls = isDead ? "dead-row" : isChildOpen(c.id) ? "selected" : "";
+    // Diagnostics (spawn-failure visibility): a dead child shows its exit
+    // code — or the signal when the owner recorded one (a signal kill has
+    // no code, e.g. SIGKILL from the orphan reaper). exitSignal is surfaced
+    // by the children op when present; older owners omit it → fall back to
+    // the code. An expandable stderr tail rides along when the owner
+    // captured one (non-zero exit with non-empty stderr — see
+    // rpc-children.ts).
+    let stateHtml;
+    if (c.status === "ready") {
+      stateHtml = '<span class="state-running">ready</span>';
+    } else if (isDead) {
+      const detail = c.exitSignal
+        ? ` (${esc(String(c.exitSignal))})`
+        : c.exitCode !== null && c.exitCode !== undefined
+          ? ` (code ${esc(String(c.exitCode))})`
+          : "";
+      stateHtml =
+        `<span class="state-idle">dead${detail}</span>` +
+        (c.stderrTail
+          ? `<details class="stderr-tail"><summary>stderr</summary><pre>${esc(c.stderrTail)}</pre></details>`
+          : "");
+    } else {
+      stateHtml = `<span class="muted">${esc(c.status)}</span>`;
+    }
     const pendingExt =
       c.pendingExt > 0
         ? ` <span class="badge">⏸ ${c.pendingExt} UI pending</span>`
@@ -198,31 +658,63 @@ function renderChildren(children) {
     return `<tr class="${cls}" data-child="${c.id}">
       <td>${esc(String(c.id))} <span class="muted">pid ${esc(String(c.pid))}</span></td>
       <td>${esc(shortCwd(c.cwd))}</td>
-      <td>${state}${pendingExt}</td>
+      <td>${stateHtml}${pendingExt}</td>
       <td>${session}</td>
     </tr>`;
   });
   childrenBody.innerHTML = rows.length
     ? rows.join("")
     : '<tr class="muted"><td colspan="4">no web-UI children yet</td></tr>';
-  if (isChildOpen() && !lastChildren.some((c) => c.id === openPane.id)) {
+  // Re-apply the expanded stderr <details> across the rebuild.
+  const trs = childrenBody.querySelectorAll("tr");
+  for (const i of openStderrIdx) {
+    const d = trs[i] && trs[i].querySelector("details.stderr-tail");
+    if (d) d.open = true;
+  }
+  state.childrenSig = sig;
+  if (
+    isChildOpen() &&
+    !state.lastChildren.some((c) => c.id === state.openPane.id)
+  ) {
     closeDetail();
   }
 }
 
-fleetBody.addEventListener("click", (e) => {
-  const tr = e.target.closest("tr[data-pid]");
-  if (!tr) return;
-  const m = (lastSnapshot?.members || []).find(
-    (x) => x.pid === Number(tr.dataset.pid),
+/** Signature of everything the children table renders (see
+ *  renderChildren no-op skip): the key fields of every row, plus the
+ *  selected child (its `selected` class is the one DOM state the table
+ *  carries that isn't in the data). */
+function childrenSig(children) {
+  return (
+    children
+      .map((c) =>
+        sig(
+          c.id,
+          c.pid,
+          c.cwd,
+          c.sessionFile,
+          c.status,
+          c.exitCode,
+          c.exitSignal,
+          c.stderrTail,
+          c.pendingExt,
+        ),
+      )
+      .join("\u0000") +
+    "|" +
+    (isChildOpen() ? String(state.openPane.id) : "")
   );
-  if (m) openMember(m);
-});
+}
+
 childrenBody.addEventListener("click", (e) => {
   const tr = e.target.closest("tr[data-child]");
   if (!tr) return;
-  const c = lastChildren.find((x) => x.id === Number(tr.dataset.child));
-  if (c) openChild(c);
+  const c = state.lastChildren.find((x) => x.id === Number(tr.dataset.child));
+  // Dead-child spawn guard: a dead child's runtime is gone — a pane could
+  // only show a frozen transcript, and its diagnostics (exit code +
+  // stderr tail) live in the table row itself. Refuse to open the pane.
+  if (!c || c.status === "dead") return;
+  openChild(c);
 });
 
 // ── detail pane: header ────────────────────────────────────────────────────
@@ -238,25 +730,29 @@ function renderDetailHeader(titleText, badgesHtml, notice, noticeClass) {
 }
 
 function openPaneBase() {
-  seenIds = new Set();
-  childSince = null;
-  childIdlePolls = 0;
-  childSinceGuard = false;
-  childPollMs = 2000;
-  extRenderedKey = "";
+  state.seenIds = new Set();
+  state.childSince = null;
+  state.childIdlePolls = 0;
+  state.childSinceGuard = false;
+  state.childPollMs = 2000;
+  state.extRenderedKey = "";
   detailPane.classList.remove("hidden");
-  layout.classList.add("split");
+  focusOverlay.classList.remove("hidden");
   entriesEl.innerHTML = "";
   historyNote.classList.add("hidden");
   waitingNote.classList.add("hidden");
   composerError.textContent = "";
   composerInput.value = "";
+  subagentListEl.classList.add("hidden");
+  subagentListEl.innerHTML = "";
+  state.subListSig = "";
 }
 function resetPaneSurfaces() {
   controlsEl.innerHTML = "";
   controlsEl.classList.add("hidden");
-  slashEl.innerHTML = "";
-  slashEl.classList.add("hidden");
+  slashWrap.classList.add("hidden");
+  slashPanel.classList.add("hidden");
+  state.slashCommands = [];
   composer.classList.add("hidden");
   composerMode.classList.add("hidden");
   stopChildTimers();
@@ -264,26 +760,45 @@ function resetPaneSurfaces() {
 
 function closeDetail() {
   stopChildTimers();
-  if (isMemberOpen())
-    postOp({ op: "untail", pid: openPane.pid }).catch(() => {});
-  openPane = null;
+  // Nested subagent focus: ← / Esc steps BACK to the parent screen first
+  // (one level of nesting), not all the way to the wall.
+  if (state.focusParentPid !== null && isMemberOpen()) {
+    const parent = (state.lastSnapshot?.members || []).find(
+      (x) => x.pid === state.focusParentPid,
+    );
+    if (parent) {
+      state.focusParentPid = null;
+      openMember(parent);
+      return;
+    }
+  }
+  state.focusParentPid = null;
+  // No untail here: the wall keeps its own tail set (bounded — see
+  // renderFleet; untail happens on member reap and cap eviction).
+  // Closing the focus overlay must not stop the card's live tail.
+  state.openPane = null;
   resetPaneSurfaces();
-  detailPane.classList.add("hidden");
-  layout.classList.remove("split");
+  focusOverlay.classList.add("hidden");
   document
-    .querySelectorAll("tr.selected")
+    .querySelectorAll(".card.selected")
     .forEach((t) => t.classList.remove("selected"));
 }
 
-// ── member pane (owner / tui) ──────────────────────────────────────────────
+// ── member pane (owner / tui / subagent) ─────────────────────────────────
 function openMember(m) {
   stopChildTimers();
-  openPane = { kind: "member", pid: m.pid, member: m };
+  // Nested subagent focus (set by the sub-row click before openMember)
+  // is preserved; any non-subagent focus starts a fresh top level.
+  if (!m.subagent) state.focusParentPid = null;
+  state.openPane = { kind: "member", pid: m.pid, member: m };
   openPaneBase();
   resetPaneSurfaces();
-  const isOwner = lastOwnerPid !== null && m.pid === lastOwnerPid;
+  const isOwner = state.lastOwnerPid !== null && m.pid === state.lastOwnerPid;
+  const isWebRpc = m.mode === "web-rpc";
   const parts = [];
   if (isOwner) parts.push('<span class="badge owner">owner</span>');
+  if (m.subagent) parts.push('<span class="badge subagent">subagent</span>');
+  if (isWebRpc) parts.push('<span class="badge child">web-rpc</span>');
   if (m.slotHeld) parts.push('<span class="badge running">running</span>');
   if (m.slotDegraded)
     parts.push(
@@ -293,21 +808,112 @@ function openMember(m) {
     parts.push('<span class="badge idle">idle</span>');
   if (m.sessionName)
     parts.push(`<span class="badge">${esc(m.sessionName)}</span>`);
+  const notice = isOwner
+    ? OWNER_NOTE
+    : m.subagent
+      ? "Subagent (print mode) — transcript only; it has no attached terminal and can't be driven from the web UI."
+      : isWebRpc
+        ? WEBRPC_NOTE
+        : ATTACHED_NOTICE;
   renderDetailHeader(
     `${m.pid} · ${shortCwd(m.cwd)}`,
     parts.join(" "),
-    isOwner ? OWNER_NOTE : ATTACHED_NOTICE,
+    notice,
     isOwner ? "owner" : "",
   );
-  void postTail(m.pid);
+  // The focused pane must stay live even if the tail cap evicted this
+  // member from the wall set: register it (renderFleet's cap pass keeps
+  // the focused pid in the desired set while the pane is open).
+  if (!state.tailingPids.has(m.pid)) state.tailingPids.add(m.pid);
+  void postTail(m.pid, { forWall: true });
+  renderSubagentList(m);
+  // Subagents: transcript only (print mode — no ops poll, no composer).
+  // Web-rpc children: transcript only too — their ops go through the
+  // child_* ops (Web-UI children table), and the TUI composer/controls
+  // would only resolve into the server's "web-rpc children use the
+  // child_* ops" 400s, so don't render them at all.
   if (isOwner) {
     renderOwnerControls();
     void loadOwnerSlash();
-  } else {
+  } else if (!m.subagent && !isWebRpc) {
     renderTuiControls(m.pid);
     composer.classList.remove("hidden");
     composerMode.classList.add("hidden");
   }
+  // Mark the wall card as focused.
+  document
+    .querySelectorAll(".card.selected")
+    .forEach((c) => c.classList.remove("selected"));
+  const card = state.wallCards.get(m.pid);
+  if (card) card.classList.add("selected");
+}
+
+/** Subagent sub-sessions under a focused parent member: each row opens
+ *  that subagent's transcript in the SAME overlay (nested focus, one
+ *  level — ← / Esc returns to the parent screen). */
+function renderSubagentList(m) {
+  // ⚠ parentPid is DISPLAY-ONLY grouping (and semantically overloaded —
+  // owner-runtime pid for web children, GRANDPARENT pid for subagents):
+  // safe to match for grouping, never for liveness/kill decisions (see the
+  // same warning at the renderFleet grouping site).
+  const subs = (state.lastSnapshot?.members || []).filter(
+    (x) => x.subagent && x.parentPid === m.pid,
+  );
+  if (!subs.length) {
+    state.subListSig = "";
+    subagentListEl.classList.add("hidden");
+    subagentListEl.innerHTML = "";
+    return;
+  }
+  // The SSE `entry` handler calls this on EVERY frame from any non-focused
+  // member, and most such frames don't change what the list shows (only a
+  // sub's last-entry preview, its name, or the sub set itself do). A cheap
+  // join-sig over those key fields skips the innerHTML rebuild on no-op
+  // frames — chosen over a ~250 ms debounce because it is exact (a real
+  // change renders immediately) and deterministic in tests.
+  const rows = subs.map((s) => {
+    const buf = state.tailBuf.get(s.pid) || [];
+    const last = buf[buf.length - 1];
+    const preview = last
+      ? firstLine(
+          contentText(
+            last.type === "message" && last.message ? last.message.content : "",
+          ),
+        )
+      : "";
+    return { s, preview };
+  });
+  const sigStr = rows
+    .map(({ s, preview }) => sig(s.pid, s.sessionName || "", preview))
+    .join("\u0000");
+  if (sigStr === state.subListSig) return;
+  state.subListSig = sigStr;
+  subagentListEl.innerHTML =
+    '<div class="ctl-title">Subagents (click to view)</div>' +
+    rows
+      .map(({ s, preview }) => {
+        return (
+          `<div class="sub-row" data-pid="${s.pid}" title="open this subagent's transcript">` +
+          `<span class="sub-name">${esc(s.sessionName || shortCwd(s.sessionFile) || String(s.pid))}</span>` +
+          `<span class="muted small">pid ${s.pid}</span>` +
+          (preview
+            ? `<span class="sub-preview muted">${esc(preview)}</span>`
+            : "") +
+          `</div>`
+        );
+      })
+      .join("");
+  subagentListEl.classList.remove("hidden");
+  subagentListEl.querySelectorAll(".sub-row").forEach((row) => {
+    row.addEventListener("click", () => {
+      const s = (state.lastSnapshot?.members || []).find(
+        (x) => x.pid === Number(row.dataset.pid),
+      );
+      if (!s) return;
+      state.focusParentPid = m.pid; // back returns to THIS parent screen
+      openMember(s);
+    });
+  });
 }
 
 // Minimal controls for an attached TUI member: stop the current turn + compact
@@ -332,9 +938,28 @@ function renderTuiControls(pid) {
   );
 }
 
-function postTail(pid) {
+function postTail(pid, opts = {}) {
   return postOp({ op: "tail", pid })
     .then((res) => {
+      // Wall buffer seed: on first tail / reconnect the history primes
+      // the mini transcript. Only when the buffer is empty (re-tails after
+      // a reconnect must not duplicate — live frames already appended).
+      if (
+        opts.forWall &&
+        res.ok &&
+        Array.isArray(res.history) &&
+        res.history.length
+      ) {
+        let buf = state.tailBuf.get(pid);
+        if (!buf) {
+          buf = [];
+          state.tailBuf.set(pid, buf);
+        }
+        if (buf.length === 0) {
+          for (const entry of res.history) pushTailEntry(pid, entry);
+          renderMini(pid);
+        }
+      }
       if (!isMemberOpen(pid)) return;
       if (!res.ok) {
         waitingNote.textContent = res.error || "could not tail this member";
@@ -504,8 +1129,10 @@ async function loadOwnerUsage() {
 function ownerAction(name) {
   if (name === "rename") {
     const cur =
-      openPane && openPane.member && openPane.member.sessionName
-        ? openPane.member.sessionName
+      state.openPane &&
+      state.openPane.member &&
+      state.openPane.member.sessionName
+        ? state.openPane.member.sessionName
         : "";
     const v = prompt("Rename session:", cur);
     if (v === null) return;
@@ -542,7 +1169,7 @@ async function loadOwnerSlash() {
 // Adaptive poll cadence for child entries: 2000 ms while active, 5000 ms
 // after 3 idle polls, 15000 ms after 8 (capped). A poll is idle when it
 // appended no new entries. The timer is cleared and re-set when the step
-// changes (childEntriesTimer is the shared timer var; childExtTimer — the
+// changes (state.childEntriesTimer is the shared timer var; state.childExtTimer — the
 // extension-request poll — is untouched).
 function childPollStep(idle) {
   if (idle >= 8) return 15000;
@@ -552,12 +1179,12 @@ function childPollStep(idle) {
 function onChildPollTick(id) {
   void pollChildEntries(id).then((added) => {
     if (!isChildOpen(id)) return;
-    childIdlePolls = added > 0 ? 0 : childIdlePolls + 1;
-    const step = childPollStep(childIdlePolls);
-    if (step === childPollMs) return;
-    childPollMs = step;
-    clearInterval(childEntriesTimer);
-    childEntriesTimer = setInterval(() => {
+    state.childIdlePolls = added > 0 ? 0 : state.childIdlePolls + 1;
+    const step = childPollStep(state.childIdlePolls);
+    if (step === state.childPollMs) return;
+    state.childPollMs = step;
+    clearInterval(state.childEntriesTimer);
+    state.childEntriesTimer = setInterval(() => {
       if (isChildOpen(id)) onChildPollTick(id);
     }, step);
   });
@@ -565,7 +1192,7 @@ function onChildPollTick(id) {
 
 function openChild(c) {
   stopChildTimers();
-  openPane = { kind: "child", id: c.id, child: c };
+  state.openPane = { kind: "child", id: c.id, child: c };
   openPaneBase();
   resetPaneSurfaces();
   renderDetailHeader(
@@ -579,37 +1206,37 @@ function openChild(c) {
   composerMode.classList.remove("hidden");
   void loadChildSlash(c.id);
   void pollChildEntries(c.id);
-  childEntriesTimer = setInterval(() => {
+  state.childEntriesTimer = setInterval(() => {
     if (isChildOpen(c.id)) onChildPollTick(c.id);
-  }, childPollMs);
-  childExtTimer = setInterval(() => {
+  }, state.childPollMs);
+  state.childExtTimer = setInterval(() => {
     if (isChildOpen(c.id)) void pollChildExt(c.id);
   }, 2500);
 }
 
 function stopChildTimers() {
-  if (childEntriesTimer) {
-    clearInterval(childEntriesTimer);
-    childEntriesTimer = null;
+  if (state.childEntriesTimer) {
+    clearInterval(state.childEntriesTimer);
+    state.childEntriesTimer = null;
   }
-  if (childExtTimer) {
-    clearInterval(childExtTimer);
-    childExtTimer = null;
+  if (state.childExtTimer) {
+    clearInterval(state.childExtTimer);
+    state.childExtTimer = null;
   }
 }
 
 async function pollChildEntries(id) {
   const body = { op: "child_get_entries", id };
-  if (childSince !== null) body.since = childSince;
+  if (state.childSince !== null) body.since = state.childSince;
   let res = await postOp(body);
-  if (!res.ok && childSince !== null) {
+  if (!res.ok && state.childSince !== null) {
     // `since` id no longer exists — the child session was reset (/new,
     // resume, …). Clear the pane and re-fetch the full transcript once.
     // (The ext prompt host dies with entriesEl — drop the render key too.)
     entriesEl.innerHTML = "";
-    seenIds = new Set();
-    childSince = null;
-    extRenderedKey = "";
+    state.seenIds = new Set();
+    state.childSince = null;
+    state.extRenderedKey = "";
     if (!isChildOpen(id)) return 0;
     res = await postOp({ op: "child_get_entries", id });
   }
@@ -620,9 +1247,12 @@ async function pollChildEntries(id) {
     : data.entries || data.messages || [];
   let added = 0;
   if (Array.isArray(entries) && entries.length) {
-    if (childSinceGuard && entries.every((e) => typeof e.id !== "string")) {
+    if (
+      state.childSinceGuard &&
+      entries.every((e) => typeof e.id !== "string")
+    ) {
       // The FIRST id-less poll already appended this transcript and
-      // latched childSinceGuard; the cursor can never advance, so every
+      // latched state.childSinceGuard; the cursor can never advance, so every
       // later poll would just re-fetch the same window and duplicate each
       // node (id-only dedupe can't catch id-less entries). Append nothing
       // and report an honest 0 so the adaptive cadence can slow down.
@@ -632,18 +1262,18 @@ async function pollChildEntries(id) {
       if (appendEntry(entry, { fromHistory: false })) added++;
     const last = entries[entries.length - 1];
     if (typeof last.id === "string") {
-      childSince = last.id;
-      childSinceGuard = false;
+      state.childSince = last.id;
+      state.childSinceGuard = false;
     } else if (
-      !childSinceGuard &&
+      !state.childSinceGuard &&
       entries.every((e) => typeof e.id !== "string")
     ) {
       // No ids at all: the cursor can't advance, so a full fetch once
-      // (childSince = null) beats re-polling the same window forever.
+      // (state.childSince = null) beats re-polling the same window forever.
       // The guard stops the follow-up id-less polls from re-appending
       // (early return above); it clears on a cursor advance.
-      childSince = null;
-      childSinceGuard = true;
+      state.childSince = null;
+      state.childSinceGuard = true;
     }
   }
   scrollIfNearBottom(false);
@@ -760,10 +1390,10 @@ function childAction(id, name) {
       if (!r.ok) toast(r.error);
       else {
         entriesEl.innerHTML = "";
-        seenIds = new Set();
-        childSince = null;
-        childIdlePolls = 0;
-        childSinceGuard = false;
+        state.seenIds = new Set();
+        state.childSince = null;
+        state.childIdlePolls = 0;
+        state.childSinceGuard = false;
         toast("new session");
       }
     });
@@ -816,7 +1446,7 @@ async function pollChildExt(id) {
     (r.title || "") +
     "|" +
     (Array.isArray(r.options) ? r.options.join("\u0000") : "");
-  if (host && key === extRenderedKey) return;
+  if (host && key === state.extRenderedKey) return;
   if (!host) {
     const d = document.createElement("div");
     d.id = "extPrompt";
@@ -857,33 +1487,128 @@ async function pollChildExt(id) {
     });
   const cancel = document.getElementById("extCancel");
   if (cancel) cancel.addEventListener("click", () => h.remove());
-  extRenderedKey = key;
+  state.extRenderedKey = key;
   scrollIfNearBottom(true);
 }
 
-// ── slash palette ──────────────────────────────────────────────────────────
+// ── slash drop-down (collapsed: button → search + grouped list) ────────────
+// `control` entries are drivable from the web UI (handleSlash); `terminal`
+// entries are display-only (dimmed, not clickable — they run in the
+// member's terminal). Arrow keys + Enter select; Esc / outside click closes.
+
 function renderSlash(commands, target, childId) {
-  if (!commands.length) {
-    slashEl.classList.add("hidden");
+  state.slashCommands = commands || [];
+  state.slashTarget = target;
+  state.slashChildId = childId;
+  if (!state.slashCommands.length) {
+    slashWrap.classList.add("hidden");
     return;
   }
-  slashEl.innerHTML =
-    '<div class="slash-title">slash</div>' +
-    commands
-      .map(
-        (c) =>
-          `<button class="slash-btn${c.drivable === "terminal" ? " terminal" : ""}" data-cmd="${esc(c.name)}" title="${esc(c.description || "")}">/${esc(c.name)}</button>`,
-      )
-      .join("");
-  slashEl.classList.remove("hidden");
-  slashEl
-    .querySelectorAll("button[data-cmd]")
-    .forEach((b) =>
-      b.addEventListener("click", () =>
-        handleSlash(b.dataset.cmd, target, childId),
-      ),
-    );
+  slashWrap.classList.remove("hidden");
+  closeSlashPanel();
 }
+
+function renderSlashList() {
+  const q = slashSearch.value.trim().toLowerCase();
+  const filtered = state.slashCommands.filter(
+    (c) =>
+      !q ||
+      c.name.toLowerCase().includes(q) ||
+      (c.description || "").toLowerCase().includes(q),
+  );
+  const items = [
+    ...filtered
+      .filter((c) => c.drivable !== "terminal")
+      .map((c) => ({ c, kind: "control" })),
+    ...filtered
+      .filter((c) => c.drivable === "terminal")
+      .map((c) => ({ c, kind: "terminal" })),
+  ];
+  state.slashIndex = items.length ? 0 : -1;
+  slashList.innerHTML = items.length
+    ? items
+        .map(
+          ({ c, kind }, i) =>
+            `<div class="slash-item${kind === "terminal" ? " terminal" : ""}${i === state.slashIndex ? " active" : ""}" data-i="${i}">` +
+            `<span class="slash-name">/${esc(c.name)}</span>` +
+            `<span class="slash-desc muted">${esc(c.description || (kind === "terminal" ? "use the terminal" : ""))}</span>` +
+            `</div>`,
+        )
+        .join("")
+    : '<div class="muted small slash-pad">no matching commands</div>';
+  // Stow the filtered list for keyboard selection.
+  state.slashItems = items;
+  slashList.querySelectorAll(".slash-item").forEach((el) => {
+    const i = Number(el.dataset.i);
+    el.addEventListener("click", () => chooseSlash(i));
+    el.addEventListener("mousemove", () => setSlashIndex(i));
+  });
+}
+
+function setSlashIndex(i) {
+  const items = state.slashItems;
+  if (!items.length || i < 0 || i >= items.length) return;
+  state.slashIndex = i;
+  slashList
+    .querySelectorAll(".slash-item")
+    .forEach((el) => el.classList.toggle("active", Number(el.dataset.i) === i));
+  const active = slashList.querySelector(".slash-item.active");
+  if (active) active.scrollIntoView({ block: "nearest" });
+}
+
+function chooseSlash(i) {
+  const items = state.slashItems;
+  const it = items[i];
+  if (!it) return;
+  if (it.kind === "terminal") {
+    toast(`/${it.c.name} is terminal-only — run it in that member's terminal`);
+    return;
+  }
+  closeSlashPanel();
+  handleSlash(it.c.name, state.slashTarget, state.slashChildId);
+}
+
+function openSlashPanel() {
+  if (!state.slashCommands.length) return;
+  slashPanel.classList.remove("hidden");
+  slashSearch.value = "";
+  renderSlashList();
+  slashSearch.focus();
+}
+
+function closeSlashPanel() {
+  slashPanel.classList.add("hidden");
+}
+
+slashBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (slashPanel.classList.contains("hidden")) openSlashPanel();
+  else closeSlashPanel();
+});
+slashSearch.addEventListener("input", renderSlashList);
+slashSearch.addEventListener("keydown", (e) => {
+  const items = state.slashItems;
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    setSlashIndex(Math.min(state.slashIndex + 1, items.length - 1));
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    setSlashIndex(Math.max(state.slashIndex - 1, 0));
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    chooseSlash(state.slashIndex);
+  } else if (e.key === "Escape") {
+    e.stopPropagation();
+    closeSlashPanel();
+  }
+});
+document.addEventListener("click", (e) => {
+  if (
+    !slashPanel.classList.contains("hidden") &&
+    !e.target.closest("#slashWrap")
+  )
+    closeSlashPanel();
+});
 
 function handleSlash(name, target, childId) {
   if (target === "owner") {
@@ -935,20 +1660,23 @@ function handleSlash(name, target, childId) {
 
 // ── composer (tui member send / child prompt-steer-followup) ───────────────
 function submitComposer() {
-  if (!openPane) return;
+  if (!state.openPane) return;
   const text = composerInput.value;
   if (!text.trim()) return;
   composerError.textContent = "";
   sendBtn.disabled = true;
   let p;
-  if (openPane.kind === "member") {
+  if (state.openPane.kind === "member") {
     if (text.trimStart().startsWith("/")) {
       composerError.textContent = ATTACHED_NOTICE;
       sendBtn.disabled = false;
       return;
     }
-    p = postOp({ op: "send", pid: openPane.pid, text });
+    p = postOp({ op: "send", pid: state.openPane.pid, text });
   } else {
+    // Hoisted: the select is read once per submit, so the mode and the op
+    // it selects can never disagree (a change between two reads would
+    // have split the branch).
     const mode = composerModeSelect.value;
     const op =
       mode === "steer"
@@ -956,7 +1684,7 @@ function submitComposer() {
         : mode === "followUp"
           ? "child_follow_up"
           : "child_prompt";
-    p = postOp({ op, id: openPane.id, message: text });
+    p = postOp({ op, id: state.openPane.id, message: text });
   }
   p.then((res) => {
     if (res.ok) composerInput.value = "";
@@ -980,12 +1708,14 @@ composerInput.addEventListener("keydown", (e) => {
 // ── spawn / resume dialog ──────────────────────────────────────────────────
 const spawnDialog = document.getElementById("spawnDialog");
 const spawnDir = document.getElementById("spawnDir");
+const spawnDirCustom = document.getElementById("spawnDirCustom");
 const spawnModel = document.getElementById("spawnModel");
 const spawnThinking = document.getElementById("spawnThinking");
 const spawnPrompt = document.getElementById("spawnPrompt");
 const spawnResume = document.getElementById("spawnResume");
 const resumeSession = document.getElementById("resumeSession");
 const spawnError = document.getElementById("spawnError");
+const spawnBtn = document.getElementById("spawnBtn");
 
 document
   .getElementById("newSessionBtn")
@@ -996,18 +1726,25 @@ document
 spawnDialog.addEventListener("click", (e) => {
   if (e.target === spawnDialog) closeSpawnDialog();
 });
-document.getElementById("spawnBtn").addEventListener("click", doSpawn);
+spawnBtn.addEventListener("click", doSpawn);
 
 async function openSpawnDialog() {
   spawnError.textContent = "";
   spawnPrompt.value = "";
   spawnThinking.value = "";
+  spawnDirCustom.value = "";
   const dirs = await postOp({ op: "dirs" });
-  allowedDirs = dirs.ok ? dirs.dirs || [] : [];
-  spawnDir.innerHTML = allowedDirs.length
+  state.allowedDirs = dirs.ok ? dirs.dirs || [] : [];
+  // Allowlist entries are PREFIXES: the label says so (anything under the
+  // entry is spawnable), and the free-text input below accepts ANY subdir
+  // (created at spawn if missing — see rpc-children.ts startChild).
+  spawnDir.innerHTML = state.allowedDirs.length
     ? `<option value="">—</option>` +
-      allowedDirs
-        .map((d) => `<option value="${esc(d)}">${esc(d)}</option>`)
+      state.allowedDirs
+        .map(
+          (d) =>
+            `<option value="${esc(d)}">${esc(d)} (and everything under it)</option>`,
+        )
         .join("")
     : '<option value="">(none allowed)</option>';
   const models = await postOp({ op: "owner_models" });
@@ -1032,15 +1769,53 @@ function closeSpawnDialog() {
   spawnDialog.classList.add("hidden");
 }
 
-spawnDir.addEventListener("change", loadResumeSessions);
+/** The effective spawn dir: the typed path wins over the select. */
+function effectiveSpawnDir() {
+  return spawnDirCustom.value.trim() || spawnDir.value;
+}
+
+// The two controls are mutually exclusive: typing deselects the select;
+// picking a select entry clears the typed path. Both re-load the resume
+// picker for the effective cwd (debounced — see loadResumeSessionsSoon).
+spawnDir.addEventListener("change", () => {
+  spawnDirCustom.value = "";
+  loadResumeSessionsSoon();
+});
+spawnDirCustom.addEventListener("input", () => {
+  if (spawnDirCustom.value.trim()) spawnDir.value = "";
+  loadResumeSessionsSoon();
+});
+
+// Keystroke debounce + out-of-order guard for the resume picker: the
+// free-text dir input fires per keystroke, and each fire POSTs `sessions`
+// for the current prefix. A STALE response for a shorter prefix must not
+// clobber the newer list, so (a) a ~150 ms debounce coalesces the
+// keystroke burst (imperceptible; the select `change` rides the same path
+// for one code path) and (b) a sequence counter (state.resumeSeq) drops
+// any response that a newer request superseded. openSpawnDialog calls
+// loadResumeSessions() directly (fresh dialog — load immediately, and the
+// seq bump also cancels any pending debounced load from a prior session).
+const RESUME_DEBOUNCE_MS = 150;
+function loadResumeSessionsSoon() {
+  state.resumeSeq++; // supersede any in-flight response
+  if (state.resumeTimer) clearTimeout(state.resumeTimer);
+  state.resumeTimer = setTimeout(() => {
+    state.resumeTimer = null;
+    void loadResumeSessions();
+  }, RESUME_DEBOUNCE_MS);
+}
 async function loadResumeSessions() {
-  const cwd = spawnDir.value;
+  const seq = ++state.resumeSeq;
+  const cwd = effectiveSpawnDir();
   resumeSession.innerHTML = '<option value="">—</option>';
   if (!cwd) {
     spawnResume.classList.add("hidden");
     return;
   }
   const res = await postOp({ op: "sessions", cwd });
+  // Out-of-order guard: a newer request fired while this one was in
+  // flight — its response owns the picker, not this stale one.
+  if (seq !== state.resumeSeq) return;
   const sessions = res.ok ? res.sessions || [] : [];
   if (!sessions.length) {
     spawnResume.classList.add("hidden");
@@ -1058,9 +1833,9 @@ async function loadResumeSessions() {
 }
 
 async function doSpawn() {
-  const cwd = spawnDir.value;
+  const cwd = effectiveSpawnDir();
   if (!cwd) {
-    spawnError.textContent = "choose a directory";
+    spawnError.textContent = "choose or type a directory";
     return;
   }
   const resume = resumeSession.value;
@@ -1095,7 +1870,7 @@ async function doSpawn() {
   closeSpawnDialog();
   const id = res.id;
   await refreshChildren();
-  const c = lastChildren.find((x) => x.id === id) || {
+  const c = state.lastChildren.find((x) => x.id === id) || {
     id,
     pid: res.pid,
     cwd,
@@ -1104,7 +1879,21 @@ async function doSpawn() {
   };
   setTimeout(() => {
     refreshChildren().then(() => {
-      const fresh = lastChildren.find((x) => x.id === id);
+      const fresh = state.lastChildren.find((x) => x.id === id);
+      // Dead-child spawn guard (same rule as the row-click path): the
+      // child can die inside this ~400 ms refresh window. A pane for it
+      // would only show a frozen transcript; its diagnostics (exit code +
+      // stderr tail) live in the table row, so surface the row's dead
+      // hint instead of opening the pane.
+      if (fresh && fresh.status === "dead") {
+        const detail = fresh.exitSignal
+          ? ` (${fresh.exitSignal})`
+          : fresh.exitCode !== null && fresh.exitCode !== undefined
+            ? ` (code ${fresh.exitCode})`
+            : "";
+        toast(`child ${id} is dead${detail} — see its table row`);
+        return;
+      }
       if (fresh || c) openChild(fresh || c);
     });
   }, 400);
@@ -1116,7 +1905,7 @@ function refreshChildren() {
     .then((res) => {
       if (res.ok) renderChildren(res.children);
       if (res.ok && Array.isArray(res.allowedDirs))
-        allowedDirs = res.allowedDirs;
+        state.allowedDirs = res.allowedDirs;
     })
     .catch(() => {});
 }
@@ -1131,7 +1920,7 @@ function refreshChildren() {
 // while hidden, because the poll is the only thing keeping state fresh (and
 // re-establishing it) — that is exactly the fallback we must not break.
 function sseConnected() {
-  return !!sse && sse.readyState === EventSource.OPEN;
+  return !!state.sse && state.sse.readyState === EventSource.OPEN;
 }
 setInterval(() => {
   if (document.hidden && sseConnected()) return; // SSE delivering — skip
@@ -1177,10 +1966,14 @@ function appendEntry(entry, opts = {}) {
   // the child poll loop to detect idle polls); false on dedupe/no-op.
   if (!entry || typeof entry !== "object") return false;
   if (typeof entry.id === "string") {
-    if (seenIds.has(entry.id)) return false;
-    seenIds.add(entry.id);
+    if (state.seenIds.has(entry.id)) return false;
+    state.seenIds.add(entry.id);
   }
   const el = document.createElement("div");
+  // The id rides on the element so the DOM trim below can keep
+  // state.seenIds bounded: a long-lived pane otherwise accumulates every
+  // entry id ever shown (the Set is never trimmed anywhere else).
+  if (typeof entry.id === "string") el.setAttribute("data-entry-id", entry.id);
   const before =
     entriesEl.scrollHeight - entriesEl.scrollTop - entriesEl.clientHeight;
   el.className = "entry";
@@ -1211,6 +2004,8 @@ function appendEntry(entry, opts = {}) {
         (c) => !c.hasAttribute("data-trim-note"),
       );
       if (!victim) break;
+      const victimId = victim.getAttribute("data-entry-id");
+      if (victimId) state.seenIds.delete(victimId);
       victim.remove();
       removedAny = true;
     }
@@ -1276,10 +2071,9 @@ function renderMessage(el, msg) {
 }
 
 // ── password prompt (page-level, above everything) ─────────────────────────
-let authPromptOpen = false;
 function showAuthPrompt(message) {
-  if (authPromptOpen) return; // one prompt at a time (re-entrant 401s)
-  authPromptOpen = true;
+  if (state.authPromptOpen) return; // one prompt at a time (re-entrant 401s)
+  state.authPromptOpen = true;
   const overlay = document.createElement("div");
   overlay.id = "authOverlay";
   overlay.className = "auth-overlay";
@@ -1316,9 +2110,9 @@ function showAuthPrompt(message) {
       return;
     }
     btn.disabled = true;
-    setTimeout(() => {
-      btn.disabled = false;
-    }, 1500);
+    // No backoff timer here: location.reload() makes the button's state
+    // moot, and the finally below re-enables it if the navigation doesn't
+    // happen (the only realistic case: a re-entrant 401 before reload).
     try {
       // Store the RAW password (not a digest) — the server re-derives the
       // PBKDF2 digest server-side from it over the loopback connection.
@@ -1343,7 +2137,6 @@ function showAuthPrompt(message) {
 }
 
 // ── toast ──────────────────────────────────────────────────────────────────
-let toastTimer = null;
 function toast(msg) {
   let t = document.getElementById("toast");
   if (!t) {
@@ -1354,8 +2147,8 @@ function toast(msg) {
   }
   t.textContent = msg;
   t.classList.remove("hidden");
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add("hidden"), 3500);
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => t.classList.add("hidden"), 3500);
 }
 
 // ── SSE ────────────────────────────────────────────────────────────────────
@@ -1364,50 +2157,91 @@ function markConnected() {
   connBadge.classList.add("ok");
 }
 
+// One-shot ticket mint backoff (non-401 failures only — see openSse):
+// base 2500 ms, ×2 per consecutive failure, capped at 30 s. A pending
+// timer is superseded by any newer openSse() call (the gen counter makes
+// stale callbacks no-ops), so at most one retry is in flight.
+const SSE_TICKET_RETRY_BASE = 2500;
+const SSE_TICKET_RETRY_MAX = 30000;
+function scheduleSseTicketRetry() {
+  const delay = state.sseRetryDelay || SSE_TICKET_RETRY_BASE;
+  state.sseRetryDelay = Math.min(delay * 2, SSE_TICKET_RETRY_MAX);
+  if (state.sseRetryTimer) clearTimeout(state.sseRetryTimer);
+  state.sseRetryTimer = setTimeout(() => {
+    state.sseRetryTimer = null;
+    void openSse();
+  }, delay);
+}
+
 // Client-managed EventSource: the server issues one-shot short-lived tickets
 // (a NEW ticket is required for EVERY EventSource connection, including
 // reconnects), so EventSource's built-in auto-retry (which would reuse the
 // same, already-consumed ticket URL) must NOT be relied upon. openSse()
 // mints a fresh ticket via postOp (which already sends the stored
 // X-Web-UI-Password header and routes 401 → showAuthPrompt), creates the
-// EventSource, and stores it in the module-level `sse`. The generation
-// counter (sseGen) ensures a stale EventSource's handlers never act after a
+// EventSource, and stores it in the module-level `state.sse`. The generation
+// counter (state.sseGen) ensures a stale EventSource's handlers never act after a
 // newer connection supersedes it.
-let sse = null;
-let sseGen = 0;
-
 function openSse() {
-  const gen = ++sseGen;
+  const gen = ++state.sseGen;
   postOp({ op: "stream_ticket" })
     .then((res) => {
-      if (gen !== sseGen) return; // superseded by a newer openSse call
+      if (gen !== state.sseGen) return; // superseded by a newer openSse call
       const ticket = res && res.ticket;
       if (!res.ok || !ticket) {
-        // 401 → postOp already surfaced the auth prompt; don't spin — the
-        // password submit does location.reload(), which re-opens the SSE.
+        if (res && res.status === 401) {
+          // 401 → postOp already surfaced the auth prompt; don't spin —
+          // the password submit does location.reload(), which re-opens the
+          // SSE. (Recovery is the re-login path, not a retry.)
+          return;
+        }
+        // NON-401 ticket failure (429 ticket cap, 500, …): without a
+        // retry here the EventSource stays dead FOREVER (no stream → wall
+        // freezes). Schedule a backoff retry — base 2500 ms (the same beat
+        // as the server-unreachable path below), doubling per consecutive
+        // failure, capped at 30 s; reset to the base on a successful open.
+        connBadge.textContent = "reconnecting…";
+        connBadge.classList.remove("ok");
+        scheduleSseTicketRetry();
         return;
       }
-      if (sse && sse.readyState !== EventSource.CLOSED) sse.close();
+      if (state.sse && state.sse.readyState !== EventSource.CLOSED)
+        state.sse.close();
       const es = new EventSource(
         "/events?ticket=" + encodeURIComponent(ticket),
       );
-      sse = es;
+      state.sse = es;
       es.addEventListener("open", () => {
-        if (gen !== sseGen) return;
+        if (gen !== state.sseGen) return;
+        // Connected: any ticket-failure backoff is spent.
+        state.sseRetryDelay = 0;
+        if (state.sseRetryTimer) {
+          clearTimeout(state.sseRetryTimer);
+          state.sseRetryTimer = null;
+        }
         markConnected();
         void refreshChildren();
-        if (isMemberOpen()) void postTail(openPane.pid);
+        // The failed-over server starts with an EMPTY tail set: re-POST
+        // tail for EVERY member the wall follows (idempotent — the server
+        // dedupes and the client buffer is only seeded when empty).
+        for (const pid of [...state.tailingPids])
+          void postTail(pid, { forWall: true });
       });
       es.addEventListener("fleet.update", (e) => {
-        if (gen !== sseGen) return;
+        if (gen !== state.sseGen) return;
         try {
-          lastSnapshot = JSON.parse(e.data);
-          renderFleet(lastSnapshot);
+          state.lastSnapshot = JSON.parse(e.data);
+          renderFleet(state.lastSnapshot);
           if (isMemberOpen()) {
-            const m = (lastSnapshot.members || []).find(
-              (x) => x.pid === openPane.pid,
+            const m = (state.lastSnapshot.members || []).find(
+              (x) => x.pid === state.openPane.pid,
             );
-            if (m) openPane.member = m;
+            if (m) {
+              state.openPane.member = m;
+              // Keep the focused parent's subagent sub-list fresh
+              // (subagents appear/disappear as their pids come and go).
+              if (!m.subagent) renderSubagentList(m);
+            }
           }
         } catch {
           /* ignore malformed frames */
@@ -1415,20 +2249,42 @@ function openSse() {
         markConnected();
       });
       es.addEventListener("entry", (e) => {
-        if (gen !== sseGen) return;
+        if (gen !== state.sseGen) return;
         let data;
         try {
           data = JSON.parse(e.data);
         } catch {
           return;
         }
-        if (isMemberOpen(data && data.pid)) {
+        if (!data || typeof data.pid !== "number") return;
+        // Malformed frame (no entry payload): never push into the capped
+        // wall buffer.
+        if (!data.entry) return;
+        // Wall buffer (capped + id-de-duped per member) → drives the mini
+        // transcripts.
+        pushTailEntry(data.pid, data.entry);
+        // Most-recently-active bump (drives the tail-cap ranking in
+        // renderFleet).
+        state.wallActivity.set(data.pid, ++state.activitySeq);
+        if (state.wallCards.has(data.pid)) renderMini(data.pid);
+        // Subagent sub-list preview (focused parent pane) refreshes too.
+        // (renderSubagentList no-ops via its signature when nothing
+        // rendered changed.)
+        if (
+          isMemberOpen() &&
+          !state.openPane.member.subagent &&
+          data.pid !== state.openPane.pid &&
+          !subagentListEl.classList.contains("hidden")
+        ) {
+          renderSubagentList(state.openPane.member);
+        }
+        if (isMemberOpen(data.pid)) {
           waitingNote.classList.add("hidden");
           appendEntry(data.entry, { fromHistory: false });
         }
       });
       es.onerror = (e) => {
-        if (gen !== sseGen) return; // superseded — do nothing
+        if (gen !== state.sseGen) return; // superseded — do nothing
         if (e && e.data) {
           // Server-sent error frame (not a disconnect)
           try {
@@ -1454,10 +2310,40 @@ function openSse() {
       // already says "reconnecting…"; retry on the next beat so the stream
       // comes back when the server does (the old built-in auto-retry used
       // to provide this for free).
-      if (gen === sseGen) setTimeout(openSse, 2500);
+      if (gen === state.sseGen) setTimeout(openSse, 2500);
     });
 }
 void openSse();
 
 // initial children fetch
 void refreshChildren();
+
+// Trust-model banner: show on a fresh tab when no password is in use
+// (a later 401 or a stored password retires it — see updateTrustBanner).
+updateTrustBanner();
+
+// ── global keys ──────────────────────────────────────────────────────────
+// Esc closes the topmost layer: spawn dialog → slash panel → focus overlay
+// (which itself steps back to the parent screen on nested subagent focus).
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!spawnDialog.classList.contains("hidden")) {
+    closeSpawnDialog();
+    return;
+  }
+  if (!slashPanel.classList.contains("hidden")) {
+    closeSlashPanel();
+    return;
+  }
+  if (!focusOverlay.classList.contains("hidden")) {
+    closeDetail();
+  }
+});
+
+// Test hooks: the test harness evals this classic script with
+// `new Function(src)()`, so top-level names never reach the test's global
+// scope. The pure policy + signature helper are exposed on window so the
+// unit tests can exercise them directly (in the browser these assignments
+// are inert — nothing else reads them).
+window.computeTailSet = computeTailSet;
+window.sig = sig;

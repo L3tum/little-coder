@@ -8,6 +8,13 @@
 //   close  → end the child's stdin (pi's RPC mode treats EOF as a graceful
 //            shutdown) + a kill fallback.
 //
+// Dead-child diagnostics: when a child exits (crash, kill, clean close) its
+// record is RETAINED in the manager's map with status "dead" + exitCode /
+// exitSignal / stderrTail, so the `children` op (and the browser's dead-row
+// UI) can surface WHY it died. The store is capped at MAX_CHILD_RECORDS:
+// when over the cap the OLDEST dead record is evicted first; live records
+// are never evicted. A new spawn and every exit run the eviction pass.
+//
 // The conversation of a live child is rendered through the SAME session tailer
 // as terminal members (the child self-registers as a web-rpc member reporting
 // its sessionFile) — RPC message events are NOT separately relayed here in v1.
@@ -16,10 +23,17 @@
 // file and never imports the (jiti-only) extension runtime.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  openSync,
+  realpathSync,
+} from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  ensureSpawnDir,
   expandHome,
   isAllowedDir,
   sessionDirForCwd,
@@ -62,10 +76,46 @@ export interface RpcChildRecord {
   status: ChildStatus;
   createdAt: number;
   /**
+   * Epoch ms when the child was marked dead. Dead records are RETAINED in
+   * the manager's store (see MAX_CHILD_RECORDS) so the `children` op can
+   * surface their diagnostics (exitCode/exitSignal/stderrTail) — this
+   * timestamp is the eviction ordering key (oldest dead evicted first).
+   */
+  deadAt?: number;
+  /**
    * Count of unanswered extension_ui_requests (B8) — the browser shows a
    * badge for children whose UI dialog has no pending answer.
    */
   pendingExt: number;
+  /**
+   * Exit code of the child's launcher process (only when dead). null on a
+   * dead record means the process NEVER ran — a spawn failure (ENOENT on
+   * the launcher, no pid, failed handshake): the `error` event marks the
+   * record dead without an `exit` event, so both codes stay null. The
+   * browser's dead-row UI renders that as a bare "dead" row (no code
+   * suffix); the stderr tail still carries the post-mortem when present.
+   */
+  exitCode?: number | null;
+  /**
+   * True once the child process has exited (only when dead). A spawn
+   * failure is also "dead" (see exitCode) — with null exit diagnostics.
+   */
+  exited?: boolean;
+  /**
+   * Rolling stderr tail (last ~4 KB) — only included when the child is
+   * dead, the exit was non-zero (a signal kill counts), AND the tail is
+   * non-empty. A clean exit's stderr is just launcher phase marks (noise),
+   * and keeping the field absent keeps the `children` payload small.
+   */
+  stderrTail?: string;
+  /**
+   * Termination signal of the child's launcher process ("SIGKILL" from the
+   * stdout-flood cap / kill escalation, "SIGTERM" from close, …). null when
+   * the child exited with a code (only when dead). Completes the exit
+   * diagnostics alongside exitCode — the browser's dead-row UI can show
+   * "killed by SIGKILL (stdout flood)" instead of a bare null.
+   */
+  exitSignal?: NodeJS.Signals | null;
 }
 
 /** `get_state` response data (subset used here). */
@@ -114,6 +164,52 @@ export interface ExtRequestEntry {
  */
 const EXT_REQUEST_TIMEOUT_MS = 300_000;
 
+/**
+ * Cap on the child record store (live + dead). A dead child's diagnostics
+ * must SURVIVE its exit so the `children` op can show the "dead (code N)"
+ * row with its stderr tail — but a spawn storm must not grow the store
+ * without bound. When the cap is hit, the OLDEST dead record is evicted
+ * first; live records are never evicted. A new spawn and every exit run
+ * the eviction pass (see evictDeadRecords).
+ */
+export const MAX_CHILD_RECORDS = 32;
+
+/**
+ * Evict dead child records until `children.size <= max`, oldest first
+ * (by deadAt, then createdAt, then id). LIVE records (starting/ready/
+ * closing) are never evicted — the cap only bounds retained post-mortems.
+ * Pure: mutates the map in place; no timers, no fs. Exported so the
+ * eviction order is unit-testable without spawning real children.
+ * @param children the manager's id → child map
+ * @param max the store cap (MAX_CHILD_RECORDS by default)
+ */
+export function evictDeadRecords(
+  children: Map<
+    number,
+    {
+      id: number;
+      status: ChildStatus;
+      createdAt: number;
+      deadAt?: number | null;
+    }
+  >,
+  max: number,
+): void {
+  if (children.size <= max) return;
+  const dead = [...children.values()]
+    .filter((c) => c.status === "dead")
+    .sort(
+      (a, b) =>
+        (a.deadAt ?? 0) - (b.deadAt ?? 0) ||
+        a.createdAt - b.createdAt ||
+        a.id - b.id,
+    );
+  for (const c of dead) {
+    if (children.size <= max) return;
+    children.delete(c.id);
+  }
+}
+
 export interface RpcChildManagerOpts {
   listAllowedDirs?: () => string[];
   /**
@@ -135,6 +231,12 @@ export interface RpcChildManagerOpts {
    * Default EXT_REQUEST_TIMEOUT_MS (5 min). Inject smaller values in tests.
    */
   extRequestTimeoutMs?: number;
+  /**
+   * Record-store cap (live + dead). Default MAX_CHILD_RECORDS (32); the
+   * oldest dead record is evicted first when the cap is hit (live records
+   * are never evicted). Inject smaller values in tests.
+   */
+  maxRecords?: number;
   onChildExit?: (rec: RpcChildRecord) => void;
   /**
    * The owner's per-process instance token. Passed to spawned children via
@@ -157,6 +259,8 @@ interface Child {
   sessionFile: string | null;
   status: ChildStatus;
   createdAt: number;
+  /** Epoch ms when marked dead (null while alive); eviction ordering key. */
+  deadAt: number | null;
   cmdSeq: number;
   pending: Map<
     string,
@@ -175,6 +279,16 @@ interface Child {
   extRequestTimeoutMs: number;
   /** B8: writes the auto-cancel line (closed/dead-aware, manager-provided). */
   onExtRequestCancel: (reqId: string) => void;
+  /**
+   * Rolling stderr tail (last ~STDERR_TAIL_MAX chars). A per-chunk UTF-8
+   * decode can in theory mangle a multibyte sequence split across chunk
+   * boundaries — acceptable for a diagnostic tail.
+   */
+  stderrBuf: string;
+  /** Exit code of the child's launcher process (null while alive). */
+  exitCode: number | null;
+  /** Termination signal (null when the child exited with a code). */
+  exitSignal: NodeJS.Signals | null;
 }
 
 export interface RpcChildManager {
@@ -254,6 +368,14 @@ export interface RpcChildManager {
  * buffer exceeds this cap.
  */
 export const STDOUT_BUF_MAX = 1_048_576;
+
+/**
+ * Rolling per-child stderr tail kept for post-mortem diagnostics (~4 KB).
+ * A spawn failure is otherwise invisible — pi RPC exits 1 at startup on
+ * extension load errors / an unresolvable model, and the child's stderr is
+ * the only trace. Capped: a chatty launcher must not grow the owner.
+ */
+export const STDERR_TAIL_MAX = 4096;
 
 /**
  * The slice of a Child that the stdout path (feedStdout / handleStdoutLine /
@@ -416,6 +538,41 @@ export function feedStdout(c: ChildStdoutState, chunk: Buffer | string): void {
   }
 }
 
+/**
+ * Anchor a verified spawn dir to an fd and return the `/proc/self/fd/<n>`
+ * path to use as the spawn's `cwd` (Linux) — or `null` on platforms
+ * without `/proc/self` (the caller then falls back to the verified path
+ * itself; the project is Linux-focused and procfs-based, so the fd anchor
+ * is the norm, not the exception).
+ *
+ * SECURITY: the allowlist check + post-mkdir re-verify and the
+ * spawn are two separate kernel operations; an attacker with write access
+ * to a parent dir can swap a path component in between (TOCTOU). Opening
+ * the verified dir with `O_RDONLY|O_DIRECTORY|O_NOFOLLOW` and spawning
+ * with `cwd: /proc/self/fd/<n>` makes the kernel resolve the child's cwd
+ * to the EXACT directory we opened — a swap after the open cannot redirect
+ * it. `O_DIRECTORY` guarantees the fd is a directory (a file → ENOTDIR) and
+ * `O_NOFOLLOW` refuses a symlink at the final component. `ensured.path`
+ * is already a realpath, so the open targets a real directory.
+ *
+ * @param {string} verifiedPath a directory that passed `ensureSpawnDir`
+ * @returns {{fd: number, spawnCwd: string} | null} the open fd (the caller
+ *   MUST close it, after the spawn has run) + the `/proc/self/fd` path, or
+ *   `null` on non-Linux.
+ * @throws {Error} when the open fails — the caller must fail closed (no
+ *   spawn) rather than fall back to the plain path.
+ */
+export function openVerifiedCwdPath(
+  verifiedPath: string,
+): { fd: number; spawnCwd: string } | null {
+  if (process.platform !== "linux") return null;
+  const fd = openSync(
+    verifiedPath,
+    fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW,
+  );
+  return { fd, spawnCwd: `/proc/self/fd/${fd}` };
+}
+
 export function createRpcChildManager(
   opts: RpcChildManagerOpts = {},
 ): RpcChildManager {
@@ -427,6 +584,12 @@ export function createRpcChildManager(
   const commandTimeoutMs = opts.commandTimeoutMs ?? 60_000;
   const extRequestTimeoutMs =
     opts.extRequestTimeoutMs ?? EXT_REQUEST_TIMEOUT_MS;
+  const maxRecords =
+    typeof opts.maxRecords === "number" &&
+    Number.isFinite(opts.maxRecords) &&
+    opts.maxRecords > 0
+      ? Math.floor(opts.maxRecords)
+      : MAX_CHILD_RECORDS;
 
   const children = new Map<number, Child>();
   let nextId = 1;
@@ -503,7 +666,7 @@ export function createRpcChildManager(
   }
 
   function record(c: Child): RpcChildRecord {
-    return {
+    const rec: RpcChildRecord = {
       id: c.id,
       pid: c.pid,
       runtimePid: c.runtimePid,
@@ -511,9 +674,26 @@ export function createRpcChildManager(
       sessionFile: c.sessionFile,
       status: c.status,
       createdAt: c.createdAt,
+      ...(c.deadAt !== null ? { deadAt: c.deadAt } : {}),
       /** B8: unanswered extension_ui_requests (browser badge). */
       pendingExt: c.extRequests.size,
     };
+    // Diagnostics (spawn-failure visibility): only a DEAD child carries
+    // exit info, and stderrTail only when non-empty AND the exit was
+    // non-zero (a signal kill counts; a clean exit's stderr is just
+    // launcher phase marks — noise, and the field stays absent to keep
+    // the children payload small).
+    if (c.status === "dead") {
+      rec.exitCode = c.exitCode;
+      rec.exitSignal = c.exitSignal;
+      rec.exited = true;
+      const nonZero = c.exitCode !== 0;
+      const tail = c.stderrBuf.trimEnd();
+      if (nonZero && tail.length > 0) {
+        rec.stderrTail = tail.slice(-STDERR_TAIL_MAX);
+      }
+    }
+    return rec;
   }
 
   /**
@@ -544,20 +724,33 @@ export function createRpcChildManager(
     c.proc.stdin?.on("error", () => {
       // Broken pipe (child died) — the exit handler owns the lifecycle.
     });
-    c.proc.stderr?.on("data", () => {
-      // stderr is diagnostics (launcher phase marks, etc.) — not the JSONL
-      // protocol stream; keep it out of the child's data path.
+    c.proc.stderr?.on("data", (d: Buffer) => {
+      // stderr is diagnostics (launcher phase marks, pi startup errors) —
+      // not the JSONL protocol stream. Keep a rolling ~4 KB tail: a spawn
+      // failure (pi RPC exits 1 at startup on extension load errors / an
+      // unresolvable model) leaves ONLY this stderr as a trace, and the
+      // tail is what the spawn-timeout error + listChildren surface.
+      c.stderrBuf += d.toString("utf-8");
+      if (c.stderrBuf.length > STDERR_TAIL_MAX) {
+        c.stderrBuf = c.stderrBuf.slice(-STDERR_TAIL_MAX);
+      }
     });
     c.proc.on("error", (err) => {
       if (c.status !== "dead") {
         c.status = "dead";
+        c.deadAt = Date.now();
         rejectAllPending(c, new Error(`child spawn failed: ${err.message}`));
       }
-      children.delete(c.id);
+      // Retain the record (dead) — a spawn failure is a crash too, and its
+      // stderr tail is the only post-mortem; the cap evicts oldest dead first.
+      evictDeadRecords(children, maxRecords);
     });
     c.proc.on("exit", (code, signal) => {
+      c.exitCode = code;
+      c.exitSignal = signal;
       if (c.status !== "dead") {
         c.status = "dead";
+        c.deadAt = Date.now();
         rejectAllPending(
           c,
           new Error(`child exited (code=${code} signal=${signal})`),
@@ -599,7 +792,11 @@ export function createRpcChildManager(
         }, 3000);
         rt.unref?.();
       }
-      children.delete(c.id);
+      // RETAIN the record as dead (with exitCode/exitSignal/stderrTail)
+      // so the `children` op can surface the post-mortem — deleting it
+      // here made dead-child diagnostics inert in production. The store
+      // is bounded: evict the oldest dead record when over the cap.
+      evictDeadRecords(children, maxRecords);
     });
   }
 
@@ -651,6 +848,43 @@ export function createRpcChildManager(
     cwd: string,
     extraArgs: string[],
   ): Promise<{ id: number; pid: number; sessionFile: string | null }> {
+    // Allow check + mkdir -p + post-mkdir realpath RE-VERIFICATION in ONE
+    // place (ensureSpawnDir, _shared/webui-dir-policy.mjs): "create only
+    // after the allow check" is enforced by the policy module, not by
+    // caller ordering across modules, and the post-mkdir re-verify closes
+    // the check→create TOCTOU (a symlink swap in that window would resolve
+    // outside the allowlist → refused). The requireAllowedCwd call in
+    // spawnChild/resumeChild is the pre-spawn gate (clear error message);
+    // ensureSpawnDir re-checks the same rules immediately before creating.
+    const ensured = ensureSpawnDir(cwd, allowedDirs());
+    // `=== false` (not `!ok`): the checkjs tier runs with strictNullChecks
+    // off, where negation does NOT narrow a boolean-literal discriminant.
+    if (ensured.ok === false) throw new Error(ensured.error);
+    // SECURITY: anchor the spawn cwd to an fd (see openVerifiedCwdPath
+    // for the TOCTOU rationale). Fail CLOSED on open failure — no
+    // fallback to the plain path: a dir we verified but cannot open is
+    // exactly the state an attacker wants, so no spawn. (The helper
+    // returns null only on non-Linux, where the verified path is used
+    // as-is; on Linux it THROWS on open failure.)
+    let fdCwd: { fd: number; spawnCwd: string } | null = null;
+    try {
+      fdCwd = openVerifiedCwdPath(ensured.path);
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `spawn refused (fail-closed): verified dir ${ensured.path} could not be opened for the fd anchor: ${why}`,
+      );
+    }
+    const spawnCwd = fdCwd !== null ? fdCwd.spawnCwd : ensured.path;
+    const closeCwdFd = (): void => {
+      if (fdCwd !== null) {
+        try {
+          closeSync(fdCwd.fd);
+        } catch {
+          // Already closed — nothing to do.
+        }
+      }
+    };
     // The child id is minted BEFORE spawn: it is passed to the child via
     // LITTLE_CODER_WEB_CHILD_ID so the fleet join (noteRuntimePid) can use
     // it (B6).
@@ -659,7 +893,7 @@ export function createRpcChildManager(
       execPath,
       [launcherPath, "--mode", "rpc", ...extraArgs],
       {
-        cwd,
+        cwd: spawnCwd,
         stdio: ["pipe", "pipe", "pipe"],
         env: {
           ...process.env,
@@ -690,7 +924,10 @@ export function createRpcChildManager(
       proc,
       pid: proc.pid ?? -1,
       runtimePid: null,
-      cwd,
+      // The VERIFIED realpath (what the kernel anchored the cwd to), not
+      // the raw candidate — sessionDirForCwd/requireChildSessionFile must
+      // match the child's actual cwd.
+      cwd: ensured.path,
       sessionFile: null,
       status: "starting",
       createdAt: Date.now(),
@@ -702,8 +939,15 @@ export function createRpcChildManager(
       exitNotified: false,
       extRequestTimeoutMs,
       onExtRequestCancel: (reqId) => writeExtCancel(c, reqId),
+      stderrBuf: "",
+      exitCode: null,
+      exitSignal: null,
+      deadAt: null,
     };
     children.set(c.id, c);
+    // A new spawn triggers a dead-record eviction pass: the store is capped
+    // (MAX_CHILD_RECORDS), oldest dead first, live records never evicted.
+    evictDeadRecords(children, maxRecords);
     wireChild(c);
 
     // Wait for pid (spawn is async); capture sessionFile via get_state.
@@ -735,9 +979,28 @@ export function createRpcChildManager(
       } catch {
         // already gone
       }
-      children.delete(c.id);
+      // Retain the record as dead: its exitCode/stderr tail are the ONLY
+      // post-mortem for a startup crash (the `children` op shows the row);
+      // the exit handler (or the pending one) finalizes status/diagnostics,
+      // and the cap evicts the oldest dead first.
+      evictDeadRecords(children, maxRecords);
       const reason = err instanceof Error ? err.message : String(err);
-      throw new Error(`web-UI child failed to start: ${reason}`);
+      // The child's stderr (launch phase marks, pi startup errors — an
+      // extension load failure or an unresolvable model exits 1 with ONLY
+      // a stderr trace) is the only post-mortem available: include the
+      // tail in the error so the browser's spawn dialog can show WHY the
+      // spawn died.
+      const tail = c.stderrBuf.trim();
+      throw new Error(
+        tail
+          ? `web-UI child failed to start: ${reason}\nstderr: ${tail.slice(-STDERR_TAIL_MAX)}`
+          : `web-UI child failed to start: ${reason}`,
+      );
+    } finally {
+      // The fd is only needed while the spawn is in flight (the kernel
+      // resolves /proc/self/fd/<n> at exec time) — close it on every
+      // path so a spawn storm can't leak fds.
+      closeCwdFd();
     }
   }
   async function spawnChild(raw: SpawnChildOpts) {

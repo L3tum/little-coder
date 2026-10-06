@@ -39,7 +39,7 @@ export function sanitizeToken(v) {
  * including BOTH absent (legacy pre-token entries: a missing token is
  * accepted, any concrete one is rejected; a token-bearing entry accepts
  * only its exact token, never a missing one). Never throws.
- * @param {Record<string, unknown>} member a member entry
+ * @param {{token?: unknown}} member a member entry (only `token` is read)
  * @param {string | undefined} passed the token presented by the caller
  * @returns {boolean}
  */

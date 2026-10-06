@@ -37,6 +37,7 @@ import {
   removeMember,
 } from "../_shared/webui-state.mjs";
 import { pidAlive } from "../_shared/concurrency.mjs";
+import { subagentParentPid } from "../_shared/webui-parent-pid.mjs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -106,10 +107,14 @@ async function healthCheck(port: number, ownerPid: number): Promise<boolean> {
 }
 
 export default function (pi: ExtensionAPI) {
-  // Subagent spawns are exempted: no member entry, no election, no server.
-  if (isSubagent()) return;
-
   const webChild = isWebChild();
+  // Subagent processes are NOT exempted any more: they register as fleet
+  // members (so the dashboard can show them) but keep their real mode
+  // ("print") — owner election only considers mode "tui" members (see
+  // claimOwnerIfWinner), and the tick guard below stops them before the
+  // ops poll / server / owner paths. webChild and subagent are mutually
+  // exclusive spawn paths; webChild wins if both were ever set.
+  const subagent = !webChild && isSubagent();
   const childOwnerPid = webChild ? webChildOwnerPid() : undefined;
   const childOwnerToken = webChild ? webChildOwnerToken() : undefined;
 
@@ -181,16 +186,37 @@ export default function (pi: ExtensionAPI) {
     // include it only when it parses to a positive integer (the owner uses
     // it to correlate manager children ↔ grandchild pids unambiguously).
     const wcid = Number(process.env.LITTLE_CODER_WEB_CHILD_ID ?? 0);
+    // Hoisted (finding 8): the old spread called subagentParentPid() TWICE
+    // per myMemberFields() (condition + value). The helper memoizes, so
+    // this was only wasted calls — but the single call is the point of the
+    // memo, and the double call made that invisible at the call site.
+    const parentPid = subagent ? subagentParentPid() : undefined;
     return {
       pid: process.pid,
       startedAt: STARTED_AT,
       cwd: retainedCtx?.cwd ?? process.cwd(),
-      mode: (webChild ? "web-rpc" : "tui") as "tui" | "web-rpc",
+      // Subagent members register as "print" UNCONDITIONALLY: the real
+      // subagent runner hardcodes `--mode json` (subagent tool runner), so
+      // a non-print subagent mode must NOT be coerced to "tui" — "tui"
+      // would make them owner-election candidates. Election filters on
+      // mode === "tui", so "print" is display-only (findings 1+2).
+      mode: webChild ? "web-rpc" : subagent ? "print" : "tui",
       // Per-process instance token (see MY_MEMBER_TOKEN): persists in the
       // member entry; a same-pid re-registration under a foreign token
       // (recycled pid) replaces the entry wholesale instead of merging.
       token: MY_MEMBER_TOKEN,
       ...(childOwnerPid ? { parentPid: childOwnerPid } : {}),
+      // Subagent: flag for the UI's grouping + best-effort grandparent pid
+      // (parent pi runtime — the direct parent is the launcher wrapper).
+      // Omitted when unresolvable (non-Linux / procfs unavailable): the UI
+      // then shows the subagent as a standalone card. Memoized in the
+      // helper — the grandparent pid is constant for this process's life.
+      ...(subagent
+        ? {
+            subagent: true,
+            ...(parentPid !== undefined ? { parentPid } : {}),
+          }
+        : {}),
       ...(Number.isInteger(wcid) && wcid > 0 ? { webChildId: wcid } : {}),
       ...(sessionFile ? { sessionFile } : {}),
       ...(sessionName ? { sessionName } : {}),
@@ -214,15 +240,18 @@ export default function (pi: ExtensionAPI) {
       if (webChild && childOwnerPid !== undefined && !pidAlive(childOwnerPid)) {
         ownerMismatchStreak = 0; // the fast path takes over
         notify(
-          "web-UI: owner process is gone — shutting down this web-UI child",
+          "web-UI: owner process is gone — exiting this web-UI child",
           "warning",
         );
-        try {
-          retainedCtx?.shutdown();
-        } catch {
-          // best-effort — the child is going away anyway
-        }
-        return;
+        // In pi RPC mode ctx.shutdown() NEVER exits the process without
+        // further RPC traffic — the child would linger as a zombie holding
+        // its concurrency slot. A hard exit is the reliable terminal path.
+        // (Finding 8: nothing runs after exit() — in particular no
+        // removeMember — so this child's member entry stays in the state
+        // file. That is BY DESIGN: dead-pid reaping self-heals it on the
+        // next live member's registerMember (≤ one 5 s tick), and an
+        // unclean half-write after a terminal exit would be worse.)
+        process.exit(0);
       }
       // Slow path: the owner pid is ALIVE but the state file no longer
       // records it as owner. pidAlive alone can't tell "the real owner
@@ -254,15 +283,12 @@ export default function (pi: ExtensionAPI) {
           ownerMismatchStreak += 1;
           if (ownerMismatchStreak >= OWNER_MISMATCH_GRACE) {
             notify(
-              "web-UI: recorded owner is stale (pid reuse suspected) — shutting down this web-UI child",
+              "web-UI: recorded owner is stale (pid reuse suspected) — exiting this web-UI child",
               "warning",
             );
-            try {
-              retainedCtx?.shutdown();
-            } catch {
-              // best-effort — the child is going away anyway
-            }
-            return;
+            // Hard exit — same reason as the fast path above: in RPC mode
+            // ctx.shutdown() does not terminate the process.
+            process.exit(0);
           }
         }
       }
@@ -272,10 +298,18 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      // Enabled: keep my membership fresh (TUI and web children alike).
+      // Enabled: keep my membership fresh (TUI, web children, subagents).
       await registerMember(myMemberFields());
 
-      if (webChild || mode !== "tui") return; // children: refresh only
+      // INVARIANT (finding 1 — the old guard was a no-op for subagents):
+      // web children, subagents, and non-tui members ONLY refresh
+      // membership above — they NEVER run the ops poll, the HTTP server,
+      // or the owner election below. The old form `webChild ||
+      // (mode !== "tui" && !subagent)` let a non-print subagent fall
+      // through to claimOwnerIfWinner (PoC-confirmed: a subagent won the
+      // owner slot). Owner election's mode === "tui" filter is the
+      // backstop, but a subagent must not even reach the election path.
+      if (webChild || subagent || mode !== "tui") return;
       if (!opsTimer) {
         opsTimer = setInterval(() => void opsPoll(), OPS_POLL_MS);
         opsTimer.unref?.();
@@ -544,7 +578,10 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_event, ctx) => {
     retainedCtx = ctx;
     mode = ctx.mode;
-    if (ctx.mode !== "tui" && !webChild) return; // json/print: no presence
+    // json: no presence. tui + web children + subagents register (a
+    // subagent's "print" mode passes so it appears in the fleet; the tick
+    // guard keeps it out of the ops poll / server / owner paths).
+    if (ctx.mode !== "tui" && !webChild && !subagent) return;
     ensureTick();
     void tick(); // immediate first pass (register + election ≤ 1 tick)
   });
@@ -595,5 +632,10 @@ export default function (pi: ExtensionAPI) {
       notify(message, type);
     };
 
-  registerWebUiCommands(pi, { note, tick, stopAll, whitelist });
+  // Subagents keep the fleet handlers (member registration + cleanup) but
+  // register NO commands: a print-mode subagent has no user typing in it,
+  // and /web-ui* there would be pure noise.
+  if (!subagent) {
+    registerWebUiCommands(pi, { note, tick, stopAll, whitelist });
+  }
 }

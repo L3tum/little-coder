@@ -284,7 +284,10 @@ export function clearGlobalSettingsDocCache() {
 function globalLittleCoder(doc) {
   const ns =
     doc && typeof doc === "object" && !Array.isArray(doc)
-      ? doc.little_coder
+      ? // doc is a parsed JSON object here; the namespace key is read
+        // through a record view (targeted cast — the shape is runtime-
+        // validated by the typeof/Array.isArray guards above).
+        /** @type {Record<string, unknown>} */ (doc).little_coder
       : undefined;
   return ns && typeof ns === "object" && !Array.isArray(ns)
     ? /** @type {Record<string, unknown>} */ (ns)

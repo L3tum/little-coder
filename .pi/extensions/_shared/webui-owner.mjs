@@ -101,9 +101,13 @@ export async function claimOwnerIfWinner(myPid, myStartedAt, myToken, opts) {
       commitState(doc, state);
       return changed ? undefined : false;
     }
+    // Tie-break candidates: only pid + startedAt matter. The synthetic
+    // entry below is NOT a full member record — it exists so an
+    // unregistered owner process can still win the election.
+    /** @type {Array<{pid: number, startedAt: number}>} */
     const candidates = state.members.filter((m) => m.mode === "tui");
     if (!candidates.some((m) => m.pid === myPid)) {
-      candidates.push({ pid: myPid, startedAt: myStartedAt, mode: "tui" });
+      candidates.push({ pid: myPid, startedAt: myStartedAt });
     }
     if (candidates.length === 0) {
       reason = "not-winner";

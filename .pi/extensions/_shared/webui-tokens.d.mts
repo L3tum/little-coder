@@ -16,6 +16,6 @@ export function sanitizeToken(v: unknown): string | undefined;
  * token; a token-bearing entry accepts only its exact token).
  */
 export function memberTokenMatches(
-  member: Record<string, unknown>,
+  member: { token?: unknown },
   passed: string | undefined,
 ): boolean;

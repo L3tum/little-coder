@@ -10,6 +10,12 @@
 // LITTLE_CODER_WEB_CHILD / LITTLE_CODER_OWNER_PID spawn env (index.ts only
 // registers web children when those are set).
 //
+// Owner-kill orphan check (finding 17b) is NOT exercised here: in this
+// hermetic setup the "owner" is this script's own process — killing it
+// kills the test. The orphan path (owner dead → child hard-exits) is
+// unit-tested in .pi/extensions/webui/index.test.ts with a stubbed
+// process.exit.
+//
 // Exit 0 = PASS, 1 = FAIL.
 
 // Global wall-clock bound for the whole run: even if every per-section
@@ -17,8 +23,9 @@
 // the run must never exceed this — the alarm below forces a FAIL + exit.
 const GLOBAL_WALL_CLOCK_MS = 120_000;
 
-import { rmSync, mkdirSync } from "node:fs";
-import { fileURLToPath, dirname, join } from "node:path";
+import { rmSync, existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import {
   armAlarm,
@@ -71,8 +78,9 @@ async function runE2E(createRpcChildManager, readMembers) {
 
   const tmp = freshTmpDir("lc-webui-child-e2e-");
   const allowed = join(tmp, "allowed");
-  const proj = join(allowed, "proj");
-  mkdirSync(proj, { recursive: true });
+  // A NON-EXISTENT project dir under the allowlist: the spawn must
+  // mkdir -p it (finding 17a — the review's only untested e2e path).
+  const proj = join(allowed, "brand-new", "proj");
 
   // Undefined values drop the vars from the child's env (child_process), so
   // the child's webui extension is NOT subagent-exempt and state lands in the
@@ -90,12 +98,15 @@ async function runE2E(createRpcChildManager, readMembers) {
   });
 
   try {
-    // 1. spawn a real child in an allowed dir → resolves on ready (get_state).
+    // 1. spawn a real child in a (missing, allowed) dir → resolves on
+    //    ready (get_state) and the dir now EXISTS (mkdir -p ran).
     const t0 = Date.now();
     const { id, pid, sessionFile } = await mgr.spawnChild({ cwd: proj });
     log(`child ready in ${Date.now() - t0}ms (id=${id} pid=${pid})`);
     if (pid > 0) pass("child booted and reached ready");
     else fail("child not ready");
+    if (existsSync(proj)) pass("spawn created the missing cwd (mkdir -p)");
+    else fail("spawn did not create the missing cwd: " + proj);
     if (sessionFile && sessionFile.endsWith(".jsonl"))
       pass("sessionFile captured: " + sessionFile);
     else fail("no sessionFile: " + sessionFile);

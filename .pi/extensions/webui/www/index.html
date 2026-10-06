@@ -7,58 +7,64 @@
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
+    <div id="trustBanner" class="hidden">
+      <span>
+        Dashboard is not password-protected — any local process on this machine
+        can view sessions and spawn children.
+      </span>
+      <button id="trustBannerClose" type="button" aria-label="dismiss">
+        ×
+      </button>
+    </div>
     <header>
       <h1>little-coder <span class="muted">fleet</span></h1>
+      <div id="dirChips" class="dirChips"></div>
       <span id="conn" class="badge">connecting…</span>
     </header>
-    <main id="layout">
-      <section id="fleetPane">
-        <div class="fleetActions">
-          <button id="newSessionBtn">+ New session</button>
-        </div>
-        <h2 class="pane-h">Fleet members</h2>
-        <table id="fleet">
-          <thead>
-            <tr>
-              <th>member</th>
-              <th>cwd</th>
-              <th>state</th>
-              <th>mode</th>
-              <th>session</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr id="empty">
-              <td colspan="5" class="muted">waiting for fleet data…</td>
-            </tr>
-          </tbody>
-        </table>
-        <h2 class="pane-h">Web-UI children</h2>
-        <table id="children">
-          <thead>
-            <tr>
-              <th>child</th>
-              <th>cwd</th>
-              <th>state</th>
-              <th>session</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr id="childrenEmpty">
-              <td colspan="4" class="muted">no web-UI children yet</td>
-            </tr>
-          </tbody>
-        </table>
-      </section>
-      <section id="detailPane" class="hidden">
+    <div id="topbar">
+      <button id="newSessionBtn">+ New session</button>
+      <span class="pane-h">Web-UI children</span>
+      <table id="children">
+        <thead>
+          <tr>
+            <th>child</th>
+            <th>cwd</th>
+            <th>state</th>
+            <th>session</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr id="childrenEmpty">
+            <td colspan="4" class="muted">no web-UI children yet</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <main id="wall" aria-label="fleet wall">
+      <div class="wall-empty muted">waiting for fleet data…</div>
+    </main>
+    <div id="focusOverlay" class="hidden">
+      <section id="detailPane">
         <div id="detailHeader">
-          <a href="#" id="closeDetail" title="back to fleet">←</a>
+          <a href="#" id="closeDetail" title="back to wall (Esc)">←</a>
           <span id="detailTitle" class="detail-title"></span>
           <span id="detailBadges"></span>
         </div>
         <div id="memberNotice" class="notice hidden"></div>
+        <div id="subagentList" class="hidden"></div>
         <div id="controls" class="controls hidden"></div>
-        <div id="slashPalette" class="slash hidden"></div>
+        <div id="slashWrap" class="slashWrap hidden">
+          <button id="slashBtn" type="button">Slash ▾</button>
+          <div id="slashPanel" class="hidden">
+            <input
+              id="slashSearch"
+              type="text"
+              placeholder="filter commands…"
+              autocomplete="off"
+            />
+            <div id="slashList"></div>
+          </div>
+        </div>
         <div id="waitingNote" class="muted small hidden"></div>
         <div id="historyNote" class="muted small hidden"></div>
         <div id="entries"></div>
@@ -84,7 +90,7 @@
           </div>
         </div>
       </section>
-    </main>
+    </div>
     <div id="spawnDialog" class="dialog-backdrop hidden">
       <div class="dialog">
         <h2>New session</h2>
@@ -93,6 +99,12 @@
           <select id="spawnDir">
             <option value="">—</option>
           </select>
+          <input
+            id="spawnDirCustom"
+            type="text"
+            placeholder="…or type any directory under an allowed dir (created if missing)"
+            autocomplete="off"
+          />
         </label>
         <label
           >Model

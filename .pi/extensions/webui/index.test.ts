@@ -70,6 +70,26 @@ vi.mock("../_shared/webui-state.mjs", async (importOriginal) => {
   };
 });
 
+// subagentParentPid is wrapped so the /proc-read-failure case is
+// exercisable deterministically (finding 10): a subagent whose grandparent
+// pid is unresolvable must register WITHOUT a parentPid key (the UI then
+// degrades to a standalone subagent-badged card). Every other test gets
+// the real function passed through untouched.
+const parentPidMock = vi.hoisted(() => ({
+  real: null as null | (() => number | undefined),
+  fn: null as null | ReturnType<typeof vi.fn>,
+}));
+vi.mock("../_shared/webui-parent-pid.mjs", async (importOriginal) => {
+  const actual =
+    (await importOriginal()) as typeof import("../_shared/webui-parent-pid.mjs");
+  parentPidMock.real = actual.subagentParentPid;
+  parentPidMock.fn = vi.fn(actual.subagentParentPid);
+  return {
+    ...actual,
+    subagentParentPid: () => parentPidMock.fn!(),
+  };
+});
+
 import { startWebUiServer } from "./server.mjs";
 import {
   queueOp,
@@ -155,8 +175,25 @@ async function untilTickDone(
   await until(() => stateSpy.done >= minDone, timeoutMs, what);
 }
 
+/**
+ * Stub process.exit for the HARD-EXIT orphan paths: in pi RPC mode
+ * ctx.shutdown() never terminates the process, so the extension exits via
+ * process.exit — the call records ARE the termination assertion. Shared:
+ * the two orphan tests used to each carry their own copy of this ~9-line
+ * scaffolding (finding 10).
+ */
+function stubProcessExit(): { calls: number[]; restore: () => void } {
+  const calls: number[] = [];
+  const spy = vi.spyOn(process, "exit").mockImplementation(((
+    code?: number | string | null | undefined,
+  ) => {
+    calls.push(Number(code ?? 0));
+  }) as never);
+  return { calls, restore: () => spy.mockRestore() };
+}
+
 interface TestCtx {
-  mode?: "tui" | "rpc" | "json";
+  mode?: "tui" | "rpc" | "json" | "print";
   cwd?: string;
   sessionFile?: string;
   sessionName?: string;
@@ -235,6 +272,12 @@ beforeEach(() => {
     settingMock.fn.mockReset();
     settingMock.fn.mockImplementation(settingMock.real);
   }
+  // Same for the subagentParentPid pass-through (the unresolvable-grandparent
+  // test installs a one-off fake).
+  if (parentPidMock.fn && parentPidMock.real) {
+    parentPidMock.fn.mockReset();
+    parentPidMock.fn.mockImplementation(parentPidMock.real);
+  }
   // Hermeticity: when `npm test` runs INSIDE a little-coder session,
   // PI_SUBAGENT_DEPTH is set and the extension's isSubagent() guard would
   // short-circuit every test. Force the extension to run as a top-level
@@ -274,13 +317,104 @@ afterEach(() => {
 });
 
 describe("webui extension factory", () => {
-  it("is inert in subagent mode (no events, no commands)", () => {
+  it("subagent: registers fleet membership (flagged) but no commands", async () => {
+    enableWebUi();
     process.env.LITTLE_CODER_SUBAGENT = "1";
     const { pi, handlers, commands, piAsFactoryArg } = makeMockPi();
     extensionFactory(piAsFactoryArg);
-    expect(Object.keys(handlers)).toEqual([]);
+    // Fleet handlers stay (member registration + cleanup), commands don't
+    // (a print-mode subagent has no user typing in it).
+    expect(Object.keys(handlers).sort()).toEqual([
+      "session_shutdown",
+      "session_start",
+    ]);
     expect(Object.keys(commands)).toEqual([]);
+    await fireSessionStart(
+      handlers,
+      makeSessionCtx({ mode: "print", sessionFile: "/s/sub.jsonl" }),
+    );
+    await until(() => {
+      const st = readState();
+      return (
+        st?.members as Array<{ pid: number; subagent?: boolean }> | undefined
+      )?.some((m) => m.pid === process.pid && m.subagent === true);
+    });
     void pi;
+    await fireSessionShutdown(handlers);
+  });
+
+  it("subagent with an unresolvable grandparent pid: registers flagged, WITHOUT a parentPid key (finding 10)", async () => {
+    enableWebUi();
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    // /proc read failure (non-Linux / launcher gone / malformed stat) →
+    // subagentParentPid() returns undefined → the field is OMITTED (the UI
+    // degrades to a standalone subagent-badged card), never a fake pid.
+    parentPidMock.fn!.mockReturnValue(undefined);
+    const { pi, handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(
+      handlers,
+      makeSessionCtx({ mode: "print", sessionFile: "/s/sub.jsonl" }),
+    );
+    await until(() => {
+      const st = readState();
+      return (
+        st?.members as Array<{ pid: number; subagent?: boolean }> | undefined
+      )?.some((m) => m.pid === process.pid && m.subagent === true);
+    });
+    const st = readState()!;
+    const member = (st.members as Array<Record<string, unknown>>).find(
+      (m) => m.pid === process.pid,
+    );
+    expect(member?.subagent).toBe(true);
+    expect("parentPid" in (member ?? {})).toBe(false);
+    void pi;
+    await fireSessionShutdown(handlers);
+  });
+
+  it("subagent in NON-print mode (json — the real runner's mode): registers as print + subagent, NEVER reaches the owner path", async () => {
+    enableWebUi();
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    const { pi, handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    // No commands (a subagent has no user typing in it), same as the
+    // print-mode subagent above.
+    expect(Object.keys(commands)).toEqual([]);
+    // The real subagent runner hardcodes `--mode json` (subagent tool
+    // runner.ts), so a json-mode subagent is the production shape: it must
+    // register as a fleet member …
+    await fireSessionStart(
+      handlers,
+      makeSessionCtx({ mode: "json", sessionFile: "/s/sub.jsonl" }),
+    );
+    await until(
+      () => {
+        const s = readState();
+        return (
+          (s?.members as Array<{ pid: number }> | undefined)?.some(
+            (m) => m.pid === process.pid,
+          ) ?? false
+        );
+      },
+      3000,
+      "subagent member registration",
+    );
+    const st = readState()!;
+    const member = (st!.members as Array<Record<string, unknown>>).find(
+      (m) => m.pid === process.pid,
+    );
+    // … UNCONDITIONALLY as "print" (finding 2: a "tui" coercion here would
+    // make the subagent an owner-election candidate) + flagged …
+    expect(member?.mode).toBe("print");
+    expect(member?.subagent).toBe(true);
+    // … and the tick guard keeps it OUT of the owner path (finding 1: the
+    // old `webChild || (mode !== "tui" && !subagent)` guard was a no-op for
+    // subagents — PoC-confirmed a subagent won the owner slot). No owner
+    // claim, no server, no ops poll.
+    expect(st!.owner ?? null).toBeNull();
+    expect(startMock).not.toHaveBeenCalled();
+    void pi;
+    await fireSessionShutdown(handlers);
   });
 
   it("registers members + claims ownership when enabled (TUI)", async () => {
@@ -758,17 +892,20 @@ describe("webui extension factory", () => {
     });
     process.env.LITTLE_CODER_OWNER_PID = String(deadPid);
     const ctx = makeSessionCtx({ mode: "rpc" });
-    const shutdown = ctx.shutdown as ReturnType<typeof vi.fn>;
     const { handlers, piAsFactoryArg } = makeMockPi();
+    // The orphan path is a HARD exit (ctx.shutdown() never terminates an
+    // RPC process) — stub process.exit and assert the call.
+    const { calls: exitCalls, restore: restoreExit } = stubProcessExit();
     extensionFactory(piAsFactoryArg);
     await fireSessionStart(handlers, ctx);
-    // The orphaned child shuts itself down on the immediate first tick.
-    await until(() => shutdown.mock.calls.length > 0, 2000, "shutdown call");
-    expect(shutdown).toHaveBeenCalled();
+    // The orphaned child exits for real on the immediate first tick.
+    await until(() => exitCalls.length > 0, 2000, "process.exit(0) call");
+    expect(exitCalls[0]).toBe(0);
     // …and never registered a member entry.
     const st = readState();
     expect(st?.members ?? []).toEqual([]);
     expect(startMock).not.toHaveBeenCalled();
+    restoreExit();
     await fireSessionShutdown(handlers);
   });
 
@@ -787,8 +924,10 @@ describe("webui extension factory", () => {
     process.env.LITTLE_CODER_OWNER_PID = String(reused.pid);
     writeState({ owner: null, members: [] });
     const ctx = makeSessionCtx({ mode: "rpc" });
-    const shutdown = ctx.shutdown as ReturnType<typeof vi.fn>;
     const { handlers, piAsFactoryArg } = makeMockPi();
+    // The orphan path is a HARD exit (ctx.shutdown() never terminates an
+    // RPC process) — stub process.exit and assert the call.
+    const { calls: exitCalls, restore: restoreExit } = stubProcessExit();
     extensionFactory(piAsFactoryArg);
     const tickSpy = vi.spyOn(globalThis, "setInterval");
     await fireSessionStart(handlers, ctx); // tick #1 (streak 1)
@@ -821,17 +960,18 @@ describe("webui extension factory", () => {
       // Settle on the tick's LAST step (registerMember → updateWebUiState)
       // so the next kick isn't swallowed by the tickRunning guard.
       await untilTickDone(i + 2, 2000, `tick #${i + 2} settled`);
-      expect(shutdown).not.toHaveBeenCalled();
+      expect(exitCalls).toEqual([]);
     }
     // Tick #6 (6 consecutive mismatches = one full staleness window) →
-    // notify + shutdown.
+    // notify + hard exit.
     tickFn!();
     await until(
-      () => shutdown.mock.calls.length > 0,
+      () => exitCalls.length > 0,
       2000,
-      "shutdown (stale owner)",
+      "process.exit(0) (stale owner)",
     );
-    expect(shutdown).toHaveBeenCalled();
+    expect(exitCalls[0]).toBe(0);
+    restoreExit();
     reused.kill("SIGKILL");
     await fireSessionShutdown(handlers);
   });

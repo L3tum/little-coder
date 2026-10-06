@@ -1,37 +1,30 @@
 // Fleet bridge — session tailers (P2, live conversation view).
 //
-// Per fleet member, the owner tails that member's sessionFile and re-emits
-// new complete entries. Design (plans/webui-implementation-plan-v2.md §3.5):
-//   - Keyed by the fleet entry's sessionFile path; a changed path re-keys the
-//     tailer (covers TUI /new, /resume).
-//   - fs.watch on the file PLUS a fallback mtime/size poll (watch is
-//     unreliable on some filesystems); on change, read from the last byte
-//     offset.
-//   - Unflushed partial-line buffer; each complete \n-terminated line is
-//     parsed and emitted exactly once. (Steady-state session writes are
-//     single-line appendFileSync.)
-//   - On tail(): if the file exists, the reply carries the LAST `historyLimit`
-//     (200) entries as bounded history and live entries continue from EOF.
-//     The initial read is bounded to the last `tailBytes` (default 512 KB)
-//     of the file — a multi-GB session file is never read whole.
-//     If the file does not exist yet (fresh TUI sessions are buffered in
-//     memory until the first assistant flush), the tailer waits; when the
-//     file appears, its entries are emitted LIVE (that first flush must show
-//     in the open pane — the accepted "blank until first flush" caveat).
-//   - A re-keyed tailer (path changed) pointing at a file that already has
-//     entries goes quiet (history semantics, no flood); a re-keyed tailer
-//     pointing at a still-missing file behaves like a fresh pending one.
-//   - INSTANCE TOKEN: the tailer CAPTURES the member's token at start (and
-//     on every re-POST). Within one process's life the member entry's token
-//     never changes, so a sync pass or re-POST seeing a DIFFERENT token at
-//     the same pid means the pid was recycled — the tailer STOPS (it is
-//     never re-keyed/retargeted at the new process's session file; the
-//     pane's browser must re-POST tail to re-arm). Legacy token-less
-//     members match token-less tailers (both null).
-//   - Truncation/rewrite of the same path (size < offset) re-reads and
-//     re-emits ONLY the bounded tail window — the same bounded-read
-//     discipline as the initial read (a multi-GB file is never read whole on
-//     any code path). In-window entries are deduped client-side by entry id.
+// Per fleet member, the owner tails that member's sessionFile and
+// re-emits new complete entries (design: plans/webui-implementation-plan-v2.md
+// §3.5). Key invariants:
+//   - Keyed by the member's sessionFile path; a changed path re-keys the
+//     tailer (TUI /new, /resume). A re-keyed tailer pointing at a file
+//     that ALREADY has entries goes quiet (history semantics, no flood);
+//     one pointing at a missing file behaves like a fresh pending one.
+//   - fs.watch PLUS a fallback mtime/size poll; on change, read from the
+//     last byte offset; unflushed partial lines buffer until \n.
+//   - Bounded reads only: the initial history read is capped to the last
+//     `tailBytes` (default 512 KB) of the file, and a truncation/rewrite
+//     (size < offset) re-reads ONLY that bounded tail window — a
+//     multi-GB session file is never read whole on any code path.
+//     In-window re-emitted entries are deduped client-side by entry id.
+//   - History = the LAST `historyLimit` (200) entries; live entries
+//     continue from EOF. A file that appears late (fresh TUI sessions
+//     buffer in memory until the first assistant flush) is emitted LIVE
+//     when it appears (the accepted "blank until first flush" caveat).
+//   - INSTANCE TOKEN: the tailer captures the member's token at start (and
+//     on every re-POST). Within one process's life the entry's token never
+//     changes, so a sync pass or re-POST seeing a DIFFERENT token at the
+//     same pid means the pid was recycled — the tailer STOPS (never
+//     re-keyed/retargeted at the new process's session file; the pane's
+//     browser must re-POST tail to re-arm). Legacy token-less members
+//     match token-less tailers (both null).
 //
 // The byte-level machinery (bounded tail-window read, per-file offset +
 // partial-line buffer, shrink/rewrite classification, capped append read)
@@ -39,8 +32,8 @@
 // tailer state (history, pending, instance token) and the watch/poll loop.
 //
 // Plain ESM: importable from server.mjs (jiti-loaded extension) and from
-// tests. Never throws out of the watch/poll callbacks — a bad read must not
-// kill the tail loop.
+// tests. Never throws out of the watch/poll callbacks — a bad read must
+// not kill the tail loop.
 
 import { statSync, watch } from "node:fs";
 import { createByteTail, tailWindowEntries } from "../_shared/entry-stream.mjs";

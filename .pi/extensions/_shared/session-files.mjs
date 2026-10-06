@@ -71,7 +71,7 @@ function fileInfo(path, name, st) {
  * ignores subdirectories.
  * @param {string} dir
  * @param {boolean} recursive
- * @param {AbortSignal} [signal]
+ * @param {AbortSignal | undefined} signal
  * @param {Array<{path: string, name: string, size: number, mtimeMs: number, cwdKey?: string}>} out
  */
 function listDirSync(dir, recursive, signal, out) {
@@ -125,7 +125,7 @@ export function listSessionFiles(agentDir, opts = {}) {
  * webui resume-picker path must not block the owner event loop).
  * @param {string} dir
  * @param {boolean} recursive
- * @param {AbortSignal} [signal]
+ * @param {AbortSignal | undefined} signal
  * @param {Array<{path: string, name: string, size: number, mtimeMs: number, cwdKey?: string}>} out
  */
 async function listDirAsync(dir, recursive, signal, out) {

@@ -28,6 +28,21 @@ header {
   gap: 12px;
   padding: 14px 20px 8px;
 }
+.dirChips {
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+.dir-chip {
+  background: #1d2a36;
+  border: 1px solid #26313c;
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 1px 10px;
+  cursor: default;
+}
 h1 {
   font-size: 18px;
   margin: 0;
@@ -53,17 +68,164 @@ main {
 .hidden {
   display: none !important;
 }
-#layout {
-  display: block;
+
+/* ── trust-model banner (no-password dashboard) ──
+   Thin warn-colored strip above the header; shown by app.js only when
+   no password is in use (see updateTrustBanner), × dismisses for the
+   tab's lifetime. */
+#trustBanner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #3a3222;
+  border-bottom: 1px solid var(--warn);
+  padding: 5px 20px;
+  font-size: 13px;
 }
-#layout.split {
+#trustBanner button {
+  margin-left: auto;
+  flex: none;
+  background: none;
+  border: none;
+  color: var(--warn);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 6px;
+}
+#trustBanner button:hover {
+  color: var(--fg);
+}
+
+/* ── CCTV wall ── */
+#wall {
   display: grid;
-  grid-template-columns: minmax(340px, 2fr) minmax(380px, 3fr);
-  gap: 20px;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 14px;
   align-items: start;
 }
-#fleetPane {
+.wall-empty {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: 40px 0;
+}
+.card {
+  border: 1px solid #1d242c;
+  border-radius: 8px;
+  background: #131a20;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.card:hover {
+  border-color: #2b3d4d;
+}
+.card.selected {
+  border-color: var(--accent);
+}
+.card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 10px 4px;
+}
+.card-title {
+  font-weight: bold;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card-pid {
+  margin-left: auto;
+  flex: none;
+  font-size: 12px;
+}
+.card-badges {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 0 10px 6px;
+  font-size: 12px;
+}
+.card-badges .badge {
+  margin-left: 0;
+}
+.badge.subagent {
+  background: #3a2a44;
+  color: #c99be0;
+}
+.badge.subcount {
+  background: #22303c;
+  color: var(--accent);
+}
+.mini {
+  border-top: 1px solid #1d242c;
+  background: #0c0f12;
+  height: 132px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.mini .line {
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── topbar (New session + compact children table) ── */
+#topbar {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 0 20px 6px;
+}
+#topbar .pane-h {
+  margin: 0 0 4px;
+  align-self: center;
+}
+#topbar #children {
+  flex: 1;
   min-width: 0;
+}
+#topbar th,
+#topbar td {
+  padding: 3px 8px;
+  font-size: 12px;
+}
+.stderr-tail {
+  margin-top: 4px;
+}
+.stderr-tail summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+}
+.stderr-tail pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #0c0f12;
+  border: 1px solid #1d242c;
+  border-radius: 4px;
+  padding: 6px 8px;
+  margin: 4px 0 0;
+  font-size: 12px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+/* ── focus overlay (full-viewport screen above the wall) ── */
+#focusOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: var(--bg);
+  padding: 14px 20px;
+  overflow-y: auto;
 }
 #detailPane {
   border: 1px solid #1d242c;
@@ -71,9 +233,36 @@ main {
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  max-height: calc(100vh - 90px);
-  position: sticky;
-  top: 12px;
+  height: calc(100vh - 28px);
+}
+/* subagent sub-sessions (inside a focused parent screen) */
+#subagentList .ctl-title {
+  margin-bottom: 6px;
+}
+.sub-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  background: #0c0f12;
+  border: 1px solid #1d242c;
+  border-radius: 6px;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  cursor: pointer;
+}
+.sub-row:hover {
+  border-color: #2b3d4d;
+}
+.sub-name {
+  font-size: 13px;
+}
+.sub-preview {
+  margin-left: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 50%;
+  font-size: 12px;
 }
 #detailHeader {
   display: flex;
@@ -240,12 +429,11 @@ table {
   border-collapse: collapse;
   width: 100%;
 }
-#fleet tbody tr[data-pid] {
-  cursor: pointer;
-}
-#fleet tbody tr[data-pid]:hover td {
-  background: #151b21;
-}
+/* NOTE: the old layout's #fleet table is gone (the wall is now #wall with
+   <article class="card"> screens); the former `#fleet tbody tr[data-pid]` /
+   `tr.owner td` / `tr.dead td` rules were dead with it and are gone;
+   `tr.selected td` below is still live — the web-UI children table marks
+   its open row `selected`. */
 tr.selected td {
   background: #1a2733;
 }
@@ -262,9 +450,6 @@ th {
   font-weight: normal;
   font-size: 12px;
 }
-tr.owner td {
-  color: var(--accent);
-}
 .state-running {
   color: var(--ok);
 }
@@ -275,10 +460,6 @@ tr.owner td {
   color: var(--danger);
   font-style: italic;
 }
-tr.dead td {
-  color: var(--muted);
-  text-decoration: line-through;
-}
 a {
   color: inherit;
   text-decoration: none;
@@ -288,9 +469,6 @@ a:hover {
 }
 
 /* ── P3: fleet actions + children list ── */
-.fleetActions {
-  margin-bottom: 10px;
-}
 #newSessionBtn {
   background: #274156;
   color: var(--fg);
@@ -299,6 +477,7 @@ a:hover {
   padding: 7px 14px;
   font: inherit;
   cursor: pointer;
+  flex: none;
 }
 #newSessionBtn:hover {
   background: #335470;
@@ -309,16 +488,22 @@ a:hover {
   font-weight: normal;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  margin: 16px 0 6px;
-}
-#children {
-  margin-top: 0;
 }
 #children tbody tr[data-child] {
   cursor: pointer;
 }
 #children tbody tr[data-child]:hover td {
   background: #151b21;
+}
+/* Dead children: the row is NOT a pane action — it keeps its data-child
+   attr (row identity + click routing) but the click handler in app.js
+   refuses dead rows, so drop the pointer + hover affordance here. The
+   "dead (code N)" hint in the state cell is the visible explanation. */
+#children tbody tr.dead-row {
+  cursor: not-allowed;
+}
+#children tbody tr.dead-row:hover td {
+  background: transparent;
 }
 .badge.child {
   background: #3a2a44;
@@ -414,35 +599,87 @@ button.mini {
   gap: 4px;
 }
 
-/* ── P3: slash palette ── */
-.slash {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  align-items: center;
+/* ── P3: slash drop-down ── */
+.slashWrap {
+  position: relative;
+  display: inline-block;
   margin-bottom: 8px;
 }
-.slash-title {
-  font-size: 11px;
-  color: var(--muted);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  margin-right: 4px;
-}
-.slash-btn {
-  background: #1d242c;
+#slashBtn {
+  background: #22303c;
   color: var(--accent);
   border: 1px solid #26313c;
   border-radius: 5px;
-  padding: 3px 9px;
+  padding: 4px 12px;
+  font: inherit;
   font-size: 13px;
   cursor: pointer;
 }
-.slash-btn:hover {
-  background: #26333f;
+#slashBtn:hover {
+  background: #2b3d4d;
 }
-.slash-btn.terminal {
+#slashPanel {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  width: min(420px, 72vw);
+  max-height: 320px;
+  overflow-y: auto;
+  background: #151b21;
+  border: 1px solid #26313c;
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  z-index: 70;
+  padding: 6px;
+}
+#slashSearch {
+  width: 100%;
+  background: #0c0f12;
+  color: var(--fg);
+  border: 1px solid #26313c;
+  border-radius: 5px;
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+#slashSearch:focus {
+  /* A border-color change alone is a weak focus indicator (low contrast
+     against the dark panel): the box-shadow ring makes it visible. */
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(108, 178, 255, 0.4);
+}
+.slash-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.slash-item.active {
+  background: #274156;
+}
+.slash-item.terminal {
+  opacity: 0.55;
+  cursor: default;
+}
+.slash-name {
+  color: var(--accent);
+  font-size: 13px;
+}
+.slash-item.terminal .slash-name {
   color: var(--muted);
+}
+.slash-desc {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.slash-pad {
+  padding: 8px;
 }
 
 /* ── P3: extension-request prompt ── */

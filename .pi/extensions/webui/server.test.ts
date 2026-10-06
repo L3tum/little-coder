@@ -609,6 +609,157 @@ describe("startWebUiServer", () => {
     }
   });
 
+  it("tail: a late re-attach after member close replays the frozen session file", async () => {
+    const sessionFile = join(
+      process.env.PI_CODING_AGENT_DIR!,
+      "sess-dead.jsonl",
+    );
+    const memberPid = await spawnLiveDummy();
+    writeState({
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+      members: [
+        {
+          pid: memberPid,
+          startedAt: 1,
+          cwd: "/proj",
+          mode: "tui",
+          ops: [],
+          sessionFile,
+        },
+      ],
+    });
+    writeFileSync(
+      sessionFile,
+      [
+        JSON.stringify({ type: "message", id: "d1" }),
+        JSON.stringify({ type: "message", id: "d2" }),
+      ].join("\n") + "\n",
+    );
+    const handle = await startWebUiServer({ port: 0, pollMs: 50 });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const post = async (body: unknown) => {
+        const res = await fetch(`${base}/api/ops`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return { status: res.status, body: await res.json() };
+      };
+      // Attach while live: bounded history + a live tailer.
+      const t1 = await post({ op: "tail", pid: memberPid });
+      expect(t1.status).toBe(200);
+      expect(t1.body.ok).toBe(true);
+      expect(t1.body.history).toEqual([
+        { type: "message", id: "d1" },
+        { type: "message", id: "d2" },
+      ]);
+      expect(t1.body.tailed).toEqual([memberPid]);
+      // The member dies (its entry lingers in the RAW state file until
+      // dead-pid reaping). Wait until the live snapshot drops it, then let
+      // the server's SNAPSHOT_FRESH_MS (250 ms) freshness cache expire so
+      // the next ops request rebuilds a FRESH snapshot (a stale one would
+      // still show the member as live and take the live-tail path).
+      process.kill(memberPid, "SIGKILL");
+      const start = Date.now();
+      while (buildFleetSnapshot().members.some((m) => m.pid === memberPid)) {
+        if (Date.now() - start > 5000) throw new Error("member not reaped");
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 300));
+      // Late re-attach: 200 with the transcript REPLAYED from the frozen
+      // file (bounded to the last ≤512 KB window / last 200 entries) —
+      // no live tailer is started for the dead pid.
+      const t2 = await post({ op: "tail", pid: memberPid });
+      expect(t2.status).toBe(200);
+      expect(t2.body.ok).toBe(true);
+      expect(t2.body.ready).toBe(true);
+      expect(t2.body.history).toEqual([
+        { type: "message", id: "d1" },
+        { type: "message", id: "d2" },
+      ]);
+      expect(t2.body.historyLimit).toBe(200);
+      expect(t2.body.tailed).toEqual([]);
+      // A pid with NO raw entry at all is still a 400.
+      const t3 = await post({ op: "tail", pid: 999999 });
+      expect(t3.status).toBe(400);
+      expect(t3.body.ok).toBe(false);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("tail: late re-attach on a >512 KB session file replays only the bounded window", async () => {
+    const sessionFile = join(
+      process.env.PI_CODING_AGENT_DIR!,
+      "sess-dead-big.jsonl",
+    );
+    const memberPid = await spawnLiveDummy();
+    writeState({
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+      members: [
+        {
+          pid: memberPid,
+          startedAt: 1,
+          cwd: "/proj",
+          mode: "tui",
+          ops: [],
+          sessionFile,
+        },
+      ],
+    });
+    // ~600 KB of JSONL lines (> TAIL_REPLAY_BYTES = 512 KB) with unique
+    // ids, so the READ WINDOW can be verified: if the replay read the
+    // whole file, entry d1 would be reachable; with the bound, the oldest
+    // lines are outside the window.
+    const lines: string[] = [];
+    for (let i = 1; i <= 600; i++) {
+      lines.push(
+        JSON.stringify({ type: "message", id: `d${i}`, pad: "x".repeat(1000) }),
+      );
+    }
+    writeFileSync(sessionFile, lines.join("\n") + "\n");
+    const handle = await startWebUiServer({ port: 0, pollMs: 50 });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const post = async (body: unknown) => {
+        const res = await fetch(`${base}/api/ops`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return { status: res.status, body: await res.json() };
+      };
+      // Live attach: bounded history, last entry d600.
+      const t1 = await post({ op: "tail", pid: memberPid });
+      expect(t1.status).toBe(200);
+      expect(t1.body.history).toHaveLength(200);
+      expect(t1.body.history[199].id).toBe("d600");
+      // The member dies; wait until the live snapshot drops it, then let
+      // the server's snapshot freshness cache expire (same flow as the
+      // 2-line replay test).
+      process.kill(memberPid, "SIGKILL");
+      const start = Date.now();
+      while (buildFleetSnapshot().members.some((m) => m.pid === memberPid)) {
+        if (Date.now() - start > 5000) throw new Error("member not reaped");
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 300));
+      // Late re-attach: the replay reads only the last ≤512 KB, so for a
+      // 600 KB file the window STARTS WELL AFTER line 1 — the oldest ids
+      // are unreachable even though the transcript is "complete" on disk.
+      const t2 = await post({ op: "tail", pid: memberPid });
+      expect(t2.status).toBe(200);
+      expect(t2.body.history).toHaveLength(200);
+      expect(t2.body.history[199].id).toBe("d600");
+      const firstNum = Number(String(t2.body.history[0].id).slice(1));
+      expect(firstNum).toBeGreaterThan(400);
+      expect(t2.body.tailed).toEqual([]); // no live tailer for a dead pid
+    } finally {
+      handle.close();
+    }
+  });
+
   it("SSE: tail streams live session entries; untail stops them", async () => {
     const sessionFile = join(process.env.PI_CODING_AGENT_DIR!, "live.jsonl");
     writeState({
@@ -693,6 +844,89 @@ describe("startWebUiServer", () => {
     }
   });
 
+  it("SSE: a re-POST tail (re-attach) reuses the running tailer — no duplicate stream", async () => {
+    const sessionFile = join(
+      process.env.PI_CODING_AGENT_DIR!,
+      "sess-reattach.jsonl",
+    );
+    writeState({
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+      members: [
+        {
+          pid: process.pid,
+          startedAt: 1,
+          cwd: "/proj",
+          mode: "tui",
+          ops: [],
+          sessionFile,
+        },
+      ],
+    });
+    writeFileSync(
+      sessionFile,
+      JSON.stringify({ type: "message", id: "r1" }) + "\n",
+    );
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 40,
+      tailPollMs: 40,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      let res!: {
+        statusCode?: number;
+        on: (ev: string, cb: (...a: unknown[]) => void) => void;
+        destroy: () => void;
+      };
+      await new Promise<void>((resolve, reject) => {
+        sseConnect(handle.port, (r) => {
+          res = r;
+          if (r.statusCode !== 200)
+            reject(new Error(`bad status ${r.statusCode}`));
+          else resolve();
+        });
+        setTimeout(() => reject(new Error("connect timeout")), 2000);
+      });
+      // Skip the initial fleet.update frame.
+      await sseRead(res);
+      const postTail = () =>
+        fetch(`${base}/api/ops`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ op: "tail", pid: process.pid }),
+        });
+      // First attach starts the tailer.
+      const t1 = await postTail();
+      expect(t1.status).toBe(200);
+      // Re-attach (e.g. browser reconnect after failover): same pid and
+      // member — the RUNNING tailer must be reused, never a second one
+      // (two tailers on one file would double-emit every entry).
+      const t2 = await postTail();
+      expect(t2.status).toBe(200);
+      const b2 = (await t2.json()) as {
+        history: Array<Record<string, unknown>>;
+        tailed: number[];
+      };
+      expect(b2.tailed).toEqual([process.pid]);
+      // The re-attach reply carries the same bounded history (no reset).
+      expect(b2.history).toEqual([{ type: "message", id: "r1" }]);
+      // Append → the entry arrives EXACTLY ONCE.
+      appendFileSync(
+        sessionFile,
+        JSON.stringify({ type: "message", id: "r2" }) + "\n",
+      );
+      const frame = await sseReadEvent(res, "entry", 3000);
+      expect(frame).toContain('"id":"r2"');
+      // No second r2 frame from a duplicate tailer: the next read (several
+      // poll passes of tailPollMs=40) must not contain it again.
+      const silence = await sseReadTimeout(res, 400);
+      expect(silence.includes('"id":"r2"')).toBe(false);
+      res.destroy();
+    } finally {
+      handle.close();
+    }
+  });
+
   it("rejects the start promise on EADDRINUSE (injectable createServer)", async () => {
     // A "createServer" that emits EADDRINUSE right after listen starts —
     // the caller (index.ts) must treat this as "not claiming".
@@ -733,10 +967,26 @@ describe("startWebUiServer", () => {
           mode: "tui",
           ops: [],
         },
+        // Subagent passthrough: the snapshot carries the
+        // grouping fields verbatim so the UI can nest the subagent under
+        // its parent's screen. (LIVE pid — the snapshot filters dead pids.)
+        {
+          pid: await spawnLiveDummy(),
+          startedAt: 1,
+          cwd: "/b",
+          mode: "print",
+          subagent: true,
+          parentPid: process.pid,
+          ops: [],
+        },
       ],
     });
     let snap = buildFleetSnapshot();
     expect(snap.members[0].slotHeld).toBe(false);
+    const sub = snap.members.find((m) => m.subagent === true);
+    expect(sub?.subagent).toBe(true);
+    expect(sub?.parentPid).toBe(process.pid);
+    expect(sub?.mode).toBe("print");
     writeFileSync(
       concPath,
       JSON.stringify({
@@ -973,8 +1223,10 @@ describe("same-origin guard (CSRF) + hardening", () => {
             : { op, pid: rpcMemberPid },
         );
         expect(r.status, op).toBe(400);
+        // Finding 6: accurate for BOTH non-TUI shapes (this test is the
+        // web-rpc one; the subagent/print one is tested below).
         expect((r.body as { error?: string }).error, op).toBe(
-          "web-rpc members are driven via the child_* ops",
+          "only attached TUI members can be driven via the web-UI ops queue (web-rpc children use the child_* ops; subagents have no ops path)",
         );
       }
       expect(enqueued.length).toBe(0);
@@ -1014,6 +1266,56 @@ describe("same-origin guard (CSRF) + hardening", () => {
       ]);
     } finally {
       handle2.close();
+    }
+  });
+
+  it("refuses send/abort/compact for print (subagent) members — the owner-election guard is not the only backstop", async () => {
+    const enqueued: Array<Record<string, unknown>> = [];
+    const enqueueOp = async (pid: number, op: Record<string, unknown>) => {
+      enqueued.push({ pid, ...op });
+      return { ok: true };
+    };
+    // A live, NON-owner subagent member (mode "print", flagged) — the
+    // server-side refusal is the second line of defense: even if a
+    // subagent ever reached the owner path (the original PoC), the web UI
+    // could not queue ops into it.
+    const printMemberPid = await spawnLiveDummy();
+    writeState({
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+      members: [
+        {
+          pid: printMemberPid,
+          startedAt: 1,
+          cwd: "/proj",
+          mode: "print",
+          subagent: true,
+          ops: [],
+        },
+      ],
+    });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      enqueueOp,
+    });
+    try {
+      for (const op of ["send", "abort", "compact"] as const) {
+        const r = await postOpsRaw(
+          handle.port,
+          op === "send"
+            ? { op, pid: printMemberPid, text: "x" }
+            : { op, pid: printMemberPid },
+        );
+        expect(r.status, op).toBe(400);
+        // Accurate for BOTH non-TUI shapes: web-rpc children
+        // have the child_* ops; subagents have no ops path at all.
+        expect((r.body as { error?: string }).error, op).toBe(
+          "only attached TUI members can be driven via the web-UI ops queue (web-rpc children use the child_* ops; subagents have no ops path)",
+        );
+      }
+      expect(enqueued.length).toBe(0);
+    } finally {
+      handle.close();
     }
   });
 
@@ -1917,8 +2219,17 @@ describe("P3 owner controls + RPC child ops", () => {
     const calls: Array<unknown[]> = [];
     const rec: Array<Record<string, unknown>> = [];
     let n = 0;
+    // Test hook: make the NEXT spawnChild reject (the spawn-failure error
+    // path — the success path only creates "ready" records).
+    let failSpawnMessage: string | null = null;
     return {
       calls,
+      setFailSpawn(message: string | null) {
+        failSpawnMessage = message;
+      },
+      // Exposed so a test can push a DEAD child record (with a stderrTail)
+      // directly — the spawnChild path only creates "ready" records.
+      rec,
       listChildren: () =>
         rec.map((r) => ({
           id: r.id,
@@ -1927,6 +2238,9 @@ describe("P3 owner controls + RPC child ops", () => {
           sessionFile: r.sessionFile,
           status: r.status,
           createdAt: 1,
+          // Pass the rolling stderr tail through:
+          // the server must sanitize it before surfacing.
+          ...(r.stderrTail !== undefined ? { stderrTail: r.stderrTail } : {}),
         })),
       listAllowedDirs: () => allowed,
       listSessions: (cwd: string) => {
@@ -1935,6 +2249,11 @@ describe("P3 owner controls + RPC child ops", () => {
       },
       spawnChild: async (o: Record<string, unknown>) => {
         calls.push(["spawnChild", o]);
+        if (failSpawnMessage !== null) {
+          const msg = failSpawnMessage;
+          failSpawnMessage = null; // one-shot
+          throw new Error(msg);
+        }
         const id = ++n;
         rec.push({
           id,
@@ -2207,6 +2526,111 @@ describe("P3 owner controls + RPC child ops", () => {
     }
   });
 
+  it("children op: the stderrTail is sanitized before surfacing (paths masked, newlines collapsed)", async () => {
+    writeState(ownerState(process.pid));
+    const oc = fakeOwnerControls();
+    const mgr = fakeRpcMgr();
+    // A dead child whose rolling stderr tail carries arbitrary child
+    // output: a path-like token (the child's crash trace naming its cwd)
+    // + control whitespace + a >4 KB run (the manager already caps the
+    // tail — the server must MASK, not re-truncate).
+    const rawTail =
+      "fatal: cannot open /allowed/proj/secrets/api-key.txt\n" +
+      "line2\twith\ttabs\r\n" +
+      "x".repeat(5000);
+    mgr.rec.push({
+      id: 77,
+      pid: 4242,
+      cwd: "/allowed/proj",
+      sessionFile: null,
+      status: "dead",
+      stderrTail: rawTail,
+    });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      ownerControls: oc as never,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const ch = await postOps(base, { op: "children" });
+      expect(ch.status).toBe(200);
+      const child = (ch.body.children as Array<Record<string, unknown>>).find(
+        (c) => c.id === 77,
+      );
+      expect(child).toBeDefined();
+      // The path token is masked (the same contract as every other
+      // server-emitted error string)…
+      expect(child!.stderrTail).not.toContain("/allowed/proj/secrets");
+      expect(child!.stderrTail).toContain("<path>");
+      // …control whitespace is collapsed…
+      expect(child!.stderrTail).toContain("line2 with tabs");
+      // …including NEWLINES: the tail is surfaced as one line (the
+      // sanitizer's whitespace collapse is intentional, not accidental).
+      expect(child!.stderrTail).not.toMatch(/\n|\r|\t/);
+      // …and the tail is NOT truncated beyond the manager's own cap
+      // (sanitized with its own length as the cap: mask, don't cut).
+      expect(child!.stderrTail).toBe(
+        "fatal: cannot open <path> line2 with tabs " + "x".repeat(5000),
+      );
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("child_spawn failure: the path-specific 2000-char error cap preserves the stderr tail (the generic 300 would cut it)", async () => {
+    writeState(ownerState(process.pid));
+    const oc = fakeOwnerControls();
+    const mgr = fakeRpcMgr();
+    // The manager's failure shape (rpc-children.ts): a prefix + the
+    // child's stderr tail. The tail alone is 2500 chars — under the
+    // GENERIC 300-char cap the diagnostic would be cut to ~200 usable
+    // chars, which is what made spawn failures undiagnosable. Layout
+    // constraints (the mask, not the cap, is what they test):
+    //  - the path token comes BEFORE the long run — a run of segment
+    //    chars directly after a path is masked as a spaced path
+    //    continuation, and the run must land before the 2000 cut so
+    //    the cap is proven, not just the mask.
+    const rawMsg =
+      "web-UI child failed to start: spawn /allowed EACCES\n" +
+      "stderr: fatal: cannot open /allowed/proj/secrets/key.txt: " +
+      "Permission denied (errno 13) " +
+      "y".repeat(2500);
+    mgr.setFailSpawn(rawMsg);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      ownerControls: oc as never,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const r = await postOps(base, {
+        op: "child_spawn",
+        cwd: "/allowed",
+        initialPrompt: "hi",
+      });
+      expect(r.status).toBe(400);
+      expect(r.body.ok).toBe(false);
+      const err = String(r.body.error);
+      // The 2000-char cap is in effect: the error is truncated AT 2000
+      // (a regression to the generic 300 would yield length 300) …
+      expect(err.length).toBe(2000);
+      // …the stderr tail content reaches the cap …
+      expect(err.endsWith("y".repeat(50))).toBe(true);
+      // …path tokens in the child's stderr stay masked …
+      expect(err).not.toContain("/allowed/proj");
+      expect(err).toContain("<path>");
+      // …and the manager's prefix survives.
+      expect(err).toContain("web-UI child failed to start");
+    } finally {
+      handle.close();
+    }
+  });
+
   it("child_ext_response: validates reqId/response BEFORE the manager (S2)", async () => {
     writeState(ownerState(process.pid));
     const oc = fakeOwnerControls();
@@ -2278,6 +2702,142 @@ describe("P3 owner controls + RPC child ops", () => {
     }
   });
 
+  it("add_dir/remove_dir: the usageError names the missing key — per-key messages, not generic", async () => {
+    writeState(ownerState(process.pid));
+    const oc = fakeOwnerControls();
+    const mgr = fakeRpcMgr();
+    const addCalls: string[] = [];
+    const removeCalls: string[] = [];
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      ownerControls: oc as never,
+      rpcMgr: mgr as never,
+      addAllowedDir: async (dir: string) => {
+        addCalls.push(dir);
+        return { ok: true };
+      },
+      removeAllowedDir: async (dir: string) => {
+        removeCalls.push(dir);
+        return { ok: true };
+      },
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    const dirMsg =
+      "dir: a spawn directory under an allowed dir is required (see /web-ui-dirs list)";
+    try {
+      // Missing dir → 400 with the PER-KEY message (the old code answered
+      // `path: a filesystem path is required` — the generic key).
+      const r1 = await postOps(base, { op: "add_dir" });
+      expect(r1.status).toBe(400);
+      expect(r1.body).toEqual({ ok: false, error: dirMsg });
+      // Whitespace-only dir → same per-key message.
+      const r2 = await postOps(base, { op: "add_dir", dir: "   " });
+      expect(r2.status).toBe(400);
+      expect(r2.body).toEqual({ ok: false, error: dirMsg });
+      const r3 = await postOps(base, { op: "remove_dir", dir: "" });
+      expect(r3.status).toBe(400);
+      expect(r3.body).toEqual({ ok: false, error: dirMsg });
+      // Nothing leaked to the callbacks.
+      expect(addCalls).toEqual([]);
+      expect(removeCalls).toEqual([]);
+      // A VALID dir still reaches the callbacks (behavior preserved).
+      const okAdd = await postOps(base, { op: "add_dir", dir: "/x" });
+      expect(okAdd.status).toBe(200);
+      const okRm = await postOps(base, { op: "remove_dir", dir: "/x" });
+      expect(okRm.status).toBe(200);
+      expect(addCalls).toEqual(["/x"]);
+      expect(removeCalls).toEqual(["/x"]);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("add_dir: over-broad roots (/ , /home) refused without a dashboard password, allowed with one", async () => {
+    writeState(ownerState(process.pid));
+    const oc = fakeOwnerControls();
+    const mgr = fakeRpcMgr();
+    // A v2 credential record for "pw-9z" (same shape the password tests use).
+    const SALT = "cd".repeat(32);
+    const record = {
+      v: 2,
+      salt: SALT,
+      iter: 100_000,
+      hash: pbkdf2Sync(
+        "pw-9z",
+        Buffer.from(SALT, "hex"),
+        100_000,
+        32,
+        "sha256",
+      ).toString("hex"),
+    };
+    const addCalls: string[] = [];
+    const addAllowedDir = async (dir: string) => {
+      addCalls.push(dir);
+      return { ok: true };
+    };
+    const mk = (opts: Record<string, unknown> = {}) =>
+      startWebUiServer({
+        port: 0,
+        pollMs: 60_000,
+        ownerPid: process.pid,
+        ownerControls: oc as never,
+        rpcMgr: mgr as never,
+        addAllowedDir,
+        ...opts,
+      });
+    const post = async (
+      port: number,
+      body: unknown,
+      headers: Record<string, string> = {},
+    ) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/ops`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, body: await res.json() };
+    };
+
+    // No password set: / and /home subsume other users' home dirs —
+    // refused with a clear explanation; nothing reaches the callback.
+    const h1 = await mk();
+    try {
+      for (const d of ["/", "/home", "/home/"]) {
+        const r = await post(h1.port, { op: "add_dir", dir: d });
+        expect(r.status).toBe(400);
+        expect(r.body.error).toMatch(/password/);
+      }
+      expect(addCalls).toEqual([]);
+      // A specific user's OWN dir is fine without a password.
+      const ok = await post(h1.port, { op: "add_dir", dir: "/home/tom" });
+      expect(ok.status).toBe(200);
+      expect(addCalls).toEqual(["/home/tom"]);
+    } finally {
+      h1.close();
+    }
+
+    // Password set: the owner explicitly chose the broad scope — allowed
+    // (the authenticated request carries the password header).
+    const h2 = await mk({ getPasswordHash: () => record });
+    try {
+      for (const d of ["/", "/home"]) {
+        const r = await post(
+          h2.port,
+          { op: "add_dir", dir: d },
+          {
+            "X-Web-UI-Password": "pw-9z",
+          },
+        );
+        expect(r.status).toBe(200);
+      }
+    } finally {
+      h2.close();
+    }
+    expect(addCalls).toEqual(["/home/tom", "/", "/home"]);
+  });
+
   it("returns 400 when the control surface / manager is not wired", async () => {
     writeState(ownerState(process.pid));
     const handle = await startWebUiServer({
@@ -2327,6 +2887,14 @@ describe("sanitizeErrorMessage (S11)", () => {
     expect(sanitizeErrorMessage("failed to write state.json")).toBe(
       "failed to write state.json",
     );
+  });
+
+  it("caps at maxLen (default 300; the spawn path passes 2000)", () => {
+    // Pins BOTH branches of the safeOp errorMaxLen wiring: a regression
+    // that drops the spawn path's 2000 (or the default 300) changes the
+    // length here or in the child_spawn failure test above.
+    expect(sanitizeErrorMessage("z".repeat(500))).toHaveLength(300);
+    expect(sanitizeErrorMessage("z".repeat(500), 2000)).toHaveLength(500);
   });
 
   it("L5: masks a spaced path as one unit (no fragment leaks)", () => {

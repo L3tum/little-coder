@@ -148,6 +148,79 @@ describe("member upsert / refresh / remove / reap", () => {
       readMembers().find((m) => m.pid === process.pid)?.webChildId,
     ).toBeUndefined();
   });
+
+  it("subagent members: mode 'print' + subagent flag persist; merge keeps startedAt, foreign token replaces (finding 13)", async () => {
+    // (a) A subagent registers with its REAL mode ("print") + the flag +
+    // the grandparent pid: all three persist verbatim.
+    await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/me",
+      mode: "print",
+      subagent: true,
+      parentPid: 4242,
+      token: "mine",
+    });
+    let m = (readStateRaw().members as Array<Record<string, unknown>>)[0];
+    expect(m.mode).toBe("print");
+    expect(m.subagent).toBe(true);
+    expect(m.parentPid).toBe(4242);
+
+    // (b) Same-token re-registration (the 5 s tick) with identical fields
+    // + subagent: the flag stays, startedAt is PRESERVED (tie-break never
+    // changes mid-life).
+    await registerMember({
+      pid: process.pid,
+      startedAt: 9_999,
+      cwd: "/me",
+      mode: "print",
+      subagent: true,
+      parentPid: 4242,
+      token: "mine",
+      sessionFile: "/s/2.jsonl",
+    });
+    m = (readStateRaw().members as Array<Record<string, unknown>>)[0];
+    expect(m.startedAt).toBe(1);
+    expect(m.subagent).toBe(true);
+    expect(m.sessionFile).toBe("/s/2.jsonl");
+
+    // (c) A NON-boolean subagent value ("yes") is dropped by sanitization.
+    process.env.PI_CODING_AGENT_DIR = mkTmp("agent-subagent-str");
+    await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/me",
+      mode: "print",
+      subagent: "yes" as never,
+    });
+    m = (readStateRaw().members as Array<Record<string, unknown>>)[0];
+    expect(m.subagent).toBeUndefined();
+
+    // (d) FOREIGN-token re-registration at the same pid (recycled pid)
+    // REPLACES the entry wholesale — the subagent flag does not leak over
+    // from the dead instance.
+    process.env.PI_CODING_AGENT_DIR = mkTmp("agent-subagent-foreign");
+    await registerMember({
+      pid: process.pid,
+      startedAt: 1,
+      cwd: "/old",
+      mode: "print",
+      subagent: true,
+      parentPid: 4242,
+      token: "dead-original",
+    });
+    await registerMember({
+      pid: process.pid,
+      startedAt: 5_000,
+      cwd: "/new",
+      mode: "tui",
+      token: "recycled",
+    });
+    m = (readStateRaw().members as Array<Record<string, unknown>>)[0];
+    expect(m.token).toBe("recycled");
+    expect(m.subagent).toBeUndefined();
+    expect(m.mode).toBe("tui");
+  });
 });
 
 describe("queueOp / popMyOps", () => {

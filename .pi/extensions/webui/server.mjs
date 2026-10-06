@@ -12,8 +12,11 @@
 //   GET  /            → www/index.html   (+ /app.js, /style.css)
 //   GET  /health      → { ok: true, ownerPid }   (owner self-check)
 //   GET  /events      → SSE: fleet.update {owner, members(+slotHeld)} —
-//                        immediate on connect, then ≤1 Hz coalesced
-//                        fan-out while the snapshot changes;
+//                        sent ONCE per client on connect, then ONLY when
+//                        the fleet snapshot actually CHANGES (the ≤1 Hz
+//                        poll compares against the last broadcast; an
+//                        unchanged tick sends NOTHING — consumers must
+//                        treat frames as events, not heartbeats);
 //                        entry {pid, entry} — live session entries for
 //                        tailed members (all SSE clients; single-user
 //                        loopback, the browser filters by the open pane)
@@ -45,12 +48,14 @@ import {
   isCredentialRecord, // shared v2 credential-record validator (webui-state.mjs; also used by commands.ts)
   queueOp,
   readWebUiState,
+  webUiStatePath,
 } from "../_shared/webui-state.mjs";
 import {
   concurrencyStatePath,
   degradedPids,
   pidAlive,
 } from "../_shared/concurrency.mjs";
+import { tailWindowEntries } from "../_shared/entry-stream.mjs";
 import { createSessionTailers } from "./fleet-bridge.mjs";
 
 const WWW_DIR = join(dirname(fileURLToPath(import.meta.url)), "www");
@@ -109,8 +114,15 @@ const STREAM_TICKETS_MAX = 1000;
  * non-ASCII (npm scoped `@scope/pkg+dep` deps, unicode dir names). Over-
  * masking an innocuous trailing word is safe (a sanitizer that masks too
  * much never leaks); under-masking is not, hence the whole-run mask.
+ *
+ * @param {string} msg the raw error message
+ * @param {number} [maxLen] optional length cap applied AFTER masking
+ *   (default 300). The plain error paths use the default; `safeOp` callers
+ *   pass 2000 for child spawn/resume (the stderr tail must fit), and the
+ *   `children` op passes the tail's own length (mask without extra
+ *   truncation — the manager already caps it at STDERR_TAIL_MAX).
  */
-export function sanitizeErrorMessage(msg) {
+export function sanitizeErrorMessage(msg, maxLen = 300) {
   return msg
     .replace(
       /(?:[A-Za-z]:)?(?:[\\/](?:[A-Za-z0-9._=@+\u00C0-\uFFFF-]+(?:[ \t]+[A-Za-z0-9._=@+\u00C0-\uFFFF-]+)*)){2,}/g,
@@ -118,7 +130,27 @@ export function sanitizeErrorMessage(msg) {
     )
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 300);
+    .slice(0, maxLen);
+}
+
+/**
+ * Per-key usage errors for ops with missing/blank arguments. Each key gets
+ * a message that names the FIELD and the fix (the old single template only
+ * made sense for the `path` key and rendered garbage — e.g.
+ * `` `<dir>` /web-ui-dirs add `<dir>` `` — for `dir`).
+ * @param {string} key argument name
+ */
+function usageError(key) {
+  switch (key) {
+    case "dir":
+      return new Error(
+        "dir: a spawn directory under an allowed dir is required (see /web-ui-dirs list)",
+      );
+    case "path":
+      return new Error("path: a filesystem path is required");
+    default:
+      return new Error(`${key}: this argument is required`);
+  }
 }
 
 // isCredentialRecord is the SHARED v2 credential-record validator, imported
@@ -247,6 +279,10 @@ export function buildFleetSnapshot() {
       sessionName: m.sessionName ?? null,
       mode: m.mode,
       parentPid: m.parentPid,
+      // Subagent flag (UI grouping under the parent's screen): pass
+      // through the stored boolean only (the store keeps it as literal
+      // true; absent for TUI/web-rpc members).
+      subagent: m.subagent === true,
       slotHeld: holding.has(m.pid),
       // Degraded-run marker: this process ran (or is running) at least one
       // request WITHOUT a slot (queue-wait timeout / state failure). The
@@ -281,6 +317,34 @@ function slotsHolding() {
 
 /** Bounded entry history the tail reply carries (plan §3.5). */
 export const TAIL_HISTORY_LIMIT = 200;
+/**
+ * Bounded read window for the ONE-SHOT dead-member replay (a late tail
+ * re-attach after the member closed) — mirrors fleet-bridge's 512 KB
+ * tail window: only the LAST ≤512 KB of the (frozen) session file is
+ * ever read, never the whole file.
+ */
+const TAIL_REPLAY_BYTES = 512 * 1024;
+
+/**
+ * The sessionFile of a RECENTLY DEAD fleet member (raw state read).
+ * readWebUiState() normalizes (reaps) dead pids out of the snapshot, so a
+ * late tail re-attach after child close must look at the RAW file: a
+ * closed member's entry lingers there until any live member's next tick
+ * reaps it. Returns null when no raw member entry with that pid carries
+ * a sessionFile. Never throws.
+ * @param {number} pid
+ * @returns {string | null}
+ */
+function deadMemberSessionFile(pid) {
+  try {
+    const raw = JSON.parse(readFileSync(webUiStatePath(), "utf-8"));
+    const members = Array.isArray(raw?.members) ? raw.members : [];
+    const m = members.find((x) => x && x.pid === pid);
+    return m && typeof m.sessionFile === "string" ? m.sessionFile : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * SSE connection tracked by the backpressure registry.
@@ -485,8 +549,13 @@ export function startWebUiServer(opts = {}) {
    * Run an owner-scoped op; `fn` returns a plain result object or throws.
    * "owner only" → 403; other errors → 400. Never lets a rejection escape
    * the async request handler.
+   * @param {import("node:http").ServerResponse} res
+   * @param {() => Promise<unknown> | unknown} fn
+   * @param {number} [errorMaxLen] cap for sanitizeErrorMessage when the op
+   *   rejects (default 300); child spawn/resume pass 2000 so the stderr
+   *   tail in a failed-spawn error survives the mask.
    */
-  async function safeOp(res, fn) {
+  async function safeOp(res, fn, errorMaxLen) {
     try {
       const out = await fn();
       sendJson(res, 200, {
@@ -497,7 +566,7 @@ export function startWebUiServer(opts = {}) {
       const msg = String(err && err.message ? err.message : err);
       sendJson(res, msg === "owner only" ? 403 : 400, {
         ok: false,
-        error: sanitizeErrorMessage(msg),
+        error: sanitizeErrorMessage(msg, errorMaxLen),
       });
     }
   }
@@ -876,11 +945,26 @@ export function startWebUiServer(opts = {}) {
     const snap = getFleetSnapshot();
     const childOp = CHILD_OPS[body.op];
     if (childOp) {
-      return safeOp(res, async () => {
-        requireOwner(snap);
-        requireMgr();
-        return await childOp(body, rpcMgr, snap);
-      });
+      // child_spawn / child_resume failures embed the child's stderr tail
+      // (the ONLY post-mortem for a launcher that dies at startup — see
+      // rpc-children.ts). The generic 300-char sanitize cap would cut that
+      // tail to ~200 usable chars (the "web-UI child failed to start: …
+      // stderr: …" prefix eats the rest), so the browser's spawn-failure
+      // dialog gets a path-specific larger cap; every other op keeps the
+      // default 300.
+      const errorMaxLen =
+        body.op === "child_spawn" || body.op === "child_resume"
+          ? 2000
+          : undefined;
+      return safeOp(
+        res,
+        async () => {
+          requireOwner(snap);
+          requireMgr();
+          return await childOp(body, rpcMgr, snap);
+        },
+        errorMaxLen,
+      );
     }
     switch (body.op) {
       case "tail":
@@ -902,6 +986,36 @@ export function startWebUiServer(opts = {}) {
         // (last 200 entries) when its session file already exists.
         const member = snap.members.find((m) => m.pid === pid);
         if (!member) {
+          // Late re-attach after child close: a closed member's entry
+          // lingers in the RAW state file until dead-pid reaping, and its
+          // transcript is frozen — answer with a one-shot bounded file
+          // replay (last ≤512 KB window, last 200 entries) instead of a
+          // 400, so the pane shows the final transcript. NO live tailer
+          // is started (the file will not grow; sync() would stop it
+          // anyway). A pid with no raw entry at all stays a 400.
+          const deadFile = deadMemberSessionFile(pid);
+          if (deadFile) {
+            let history = [];
+            try {
+              const st = statSync(deadFile);
+              const entries = tailWindowEntries(
+                deadFile,
+                st.size,
+                TAIL_REPLAY_BYTES,
+              );
+              history = (entries ?? []).slice(-TAIL_HISTORY_LIMIT);
+            } catch {
+              // file vanished in the meantime → empty history
+            }
+            sendJson(res, 200, {
+              ok: true,
+              history,
+              ready: true,
+              historyLimit: TAIL_HISTORY_LIMIT,
+              tailed: tailers.tailedPids(),
+            });
+            return;
+          }
           sendJson(res, 400, {
             ok: false,
             error: "pid is not a live fleet member",
@@ -971,12 +1085,14 @@ export function startWebUiServer(opts = {}) {
           });
           return;
         }
-        // web-rpc members never consume the ops queue (unbounded
-        // state-file growth) — drive them via the child_* ops.
+        // Non-TUI members never consume the ops queue (web-rpc: unbounded
+        // state-file growth — drive them via the child_* ops; print/
+        // subagent: no ops path at all).
         if (member.mode !== "tui") {
           sendJson(res, 400, {
             ok: false,
-            error: "web-rpc members are driven via the child_* ops",
+            error:
+              "only attached TUI members can be driven via the web-UI ops queue (web-rpc children use the child_* ops; subagents have no ops path)",
           });
           return;
         }
@@ -1029,11 +1145,13 @@ export function startWebUiServer(opts = {}) {
           });
           return;
         }
-        // web-rpc members never consume the ops queue — child_* ops only.
+        // Non-TUI members never consume the ops queue — child_* ops only
+        // (web-rpc) / no ops path (print subagents).
         if (member.mode !== "tui") {
           sendJson(res, 400, {
             ok: false,
-            error: "web-rpc members are driven via the child_* ops",
+            error:
+              "only attached TUI members can be driven via the web-UI ops queue (web-rpc children use the child_* ops; subagents have no ops path)",
           });
           return;
         }
@@ -1152,6 +1270,22 @@ export function startWebUiServer(opts = {}) {
           requireOwner(snap);
           requireMgr();
           if (!addAllowedDir) throw new Error("dir management unavailable");
+          if (typeof body.dir !== "string" || !body.dir.trim())
+            throw usageError("dir");
+          // Over-broad allow roots: with NO dashboard password the loopback
+          // API is open, so allowlisting `/` or `/home` would extend spawn
+          // access to OTHER users' home dirs — refuse those two roots
+          // unless a password is set (an explicit, authenticated owner
+          // choice authorizes the broad scope). A specific user dir
+          // (/home/<user>, ~) is unaffected: it is the owner's own space.
+          if (readPasswordHash() === null) {
+            const d = expandHome(body.dir.trim()).replace(/\/+$/, "") || "/";
+            if (d === "/" || d === "/home") {
+              throw new Error(
+                "refusing to allowlist / or /home without a dashboard password — that would subsume other users' home dirs; set one with /web-ui-password first (a specific dir like /home/<user> is fine without one)",
+              );
+            }
+          }
           const r = await addAllowedDir(body.dir);
           if (!r.ok) throw new Error(r.error);
           return { ok: true };
@@ -1161,6 +1295,8 @@ export function startWebUiServer(opts = {}) {
           requireOwner(snap);
           requireMgr();
           if (!removeAllowedDir) throw new Error("dir management unavailable");
+          if (typeof body.dir !== "string" || !body.dir.trim())
+            throw usageError("dir");
           const r = await removeAllowedDir(body.dir);
           if (!r.ok) throw new Error(r.error);
           return { ok: true };
@@ -1188,8 +1324,28 @@ export function startWebUiServer(opts = {}) {
         return safeOp(res, async () => {
           requireOwner(snap);
           requireMgr();
+          // SECURITY: the rolling stderrTail is arbitrary CHILD output —
+          // run it through the SAME sanitizeErrorMessage as the error
+          // paths before it is surfaced (path-like tokens → <path>).
+          // The sanitizer's whitespace collapse turns the tail's newlines
+          // into single spaces — INTENTIONAL (the browser renders the
+          // tail as one line; pinned by the children-op test). It is
+          // already length-capped at the manager (STDERR_TAIL_MAX), so
+          // sanitize with the tail's own length as the cap: mask, don't
+          // truncate.
+          const children = rpcMgr.listChildren().map((c) =>
+            typeof c.stderrTail === "string" && c.stderrTail.length > 0
+              ? {
+                  ...c,
+                  stderrTail: sanitizeErrorMessage(
+                    c.stderrTail,
+                    c.stderrTail.length,
+                  ),
+                }
+              : c,
+          );
           return {
-            children: rpcMgr.listChildren(),
+            children,
             allowedDirs: rpcMgr.listAllowedDirs(),
           };
         });
@@ -1331,6 +1487,9 @@ export function startWebUiServer(opts = {}) {
         } catch {
           // tailer sync must never kill the fan-out loop
         }
+        // CHANGE-ONLY fan-out: a frame goes out when the snapshot differs
+        // from the last one broadcast — never on every poll tick (clients
+        // treat frames as events, not heartbeats; see the /events header).
         const json = JSON.stringify(snap);
         if (json !== lastSnapshotJson) {
           lastSnapshotJson = json;

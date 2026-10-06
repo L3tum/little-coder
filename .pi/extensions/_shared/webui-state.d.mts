@@ -23,6 +23,20 @@
 // dependency-light ESM (node:fs + proper-lockfile transitively via
 // settings-write.mjs) so jiti-loaded TS extensions can import it with
 // these types.
+//
+// The shared state-file TYPES (WebUiOwnerEntry, WebUiMemberOp,
+// WebUiMemberEntry, WebUiMemberFields, WebUiState, WebUiLockOpts) are
+// RE-EXPORTED from webui-state-core.d.mts — the single source of truth —
+// so the facade and core declarations can never drift (a stale local copy
+// here once lacked "print" in the member mode union and broke typecheck).
+export type {
+  WebUiLockOpts,
+  WebUiMemberEntry,
+  WebUiMemberFields,
+  WebUiMemberOp,
+  WebUiOwnerEntry,
+  WebUiState,
+} from "./webui-state-core.mjs";
 
 /**
  * DEFAULT loopback port for the fleet web-UI (overridable — see
@@ -82,65 +96,6 @@ export const SESSIONS_LIST_MAX: number;
  * the fail-closed gate) and webui/commands.ts (/web-ui). Never throws.
  */
 export function isCredentialRecord(v: unknown): boolean;
-
-/** A live owner entry (dead owners normalize to null). */
-export interface WebUiOwnerEntry {
-  pid: number;
-  /** Process start time (ms epoch) — the owner tie-break key. */
-  startedAt: number;
-  /** ISO timestamp of the last claim/re-assert. */
-  claimedAt: string;
-  /** Epoch ms of the last owner-tick renewal (absent in pre-renewal files). */
-  renewedAt?: number;
-  /**
-   * Per-process instance token (absent in pre-token files): minted by the
-   * claiming process and re-stamped on the pid-recycling takeover path.
-   */
-  token?: string;
-}
-
-/** One op queued for a member by the owner (ops queue, §3.4a of the plan). */
-export interface WebUiMemberOp {
-  id: string;
-  op: string;
-  text?: string;
-  deliverAs?: "steer" | "followUp";
-}
-
-/** A fleet member entry in the state file. */
-export interface WebUiMemberEntry {
-  pid: number;
-  /** Process start time (ms epoch) — preserved across re-registration. */
-  startedAt: number;
-  cwd: string;
-  sessionFile: string | null;
-  sessionName: string | null;
-  mode: "tui" | "web-rpc";
-  parentPid?: number;
-  /** Unique RPC-child id (set by the child from LITTLE_CODER_WEB_CHILD_ID). */
-  webChildId?: number;
-  /**
-   * Per-process instance token (absent in pre-token entries): minted once
-   * per process at extension load and registered with it. Validated at op
-   * delivery (queueOp/popMyOps) and by the tailer sync; a same-pid
-   * re-registration under a FOREIGN token (pid recycling) REPLACES the
-   * entry wholesale under the lock, dropping its stale ops.
-   */
-  token?: string;
-  ops: WebUiMemberOp[];
-}
-
-/** Normalized state document. */
-export interface WebUiState {
-  owner: WebUiOwnerEntry | null;
-  members: WebUiMemberEntry[];
-}
-
-export interface WebUiLockOpts {
-  staleMs?: number;
-  maxRetries?: number;
-  retryDelayMs?: number;
-}
 
 /**
  * Path of the shared web-UI state file:
@@ -211,28 +166,9 @@ export function readWebUiStatus(): {
   url: string;
 };
 
-/** Fields accepted by registerMember. */
-export interface WebUiMemberFields {
-  pid: number;
-  startedAt: number;
-  cwd: string;
-  mode?: "tui" | "web-rpc";
-  parentPid?: number;
-  sessionFile?: string | null;
-  sessionName?: string | null;
-  /** Unique RPC-child id; kept only when a positive integer. */
-  webChildId?: number;
-  /**
-   * Per-process instance token (minted once per process); persisted in the
-   * member entry and used for delivery-time identity validation. Omit for
-   * legacy (token-less) entries — a token-less entry only ever matches a
-   * missing token.
-   */
-  token?: string;
-}
-
 /**
- * Upsert this process's member entry. A re-registration by the SAME pid
+ * Upsert this process's member entry (see the re-exported
+ * WebUiMemberFields). A re-registration by the SAME pid
  * preserves the original `startedAt` (owner tie-break never changes
  * mid-life) and a legacy token-less entry picks up the caller's token.
  * A same-pid re-registration under a FOREIGN token (pid recycling — the
@@ -366,12 +302,29 @@ export function popMyOps(
 export function expandHome(p: string): string;
 
 /**
- * Spawn-whitelist check (pure w.r.t. fs state, fail-closed): the candidate
- * must exist and, after realpath on BOTH sides, be equal to an allowed dir
- * or strictly inside one (`+ sep` blocks `~/projects` matching
- * `~/projects-evil`). Empty allowlist allows nothing. Never throws.
+ * Spawn-whitelist check (pure w.r.t. fs state, fail-closed): the candidate,
+ * after realpath (symlink resolution) on BOTH sides, must be equal to an
+ * allowed dir or strictly inside one. A NON-EXISTENT candidate (a new
+ * project dir the spawn will create) is accepted by resolving the NEAREST
+ * EXISTING ANCESTOR and re-attaching the missing tail; a candidate equal
+ * to a missing allowed root is allowed (the spawn will create it). Symlink
+ * components are resolved and their TARGETS re-checked (outside target or
+ * broken link → refused; hop-bounded). Empty allowlist allows nothing.
+ * Never throws.
  */
 export function isAllowedDir(candidate: string, allowedDirs: string[]): boolean;
+
+/**
+ * Spawn-dir preparation — the ONE place that enforces "create only after
+ * the allow check": allow check (fail-closed) → `mkdir -p` → post-mkdir
+ * `realpathSync` re-verification (a symlink swap between the check and the
+ * mkdir resolves outside the allowlist → refused). Never throws.
+ * @returns `path` is the realpath of the created/verified dir.
+ */
+export function ensureSpawnDir(
+  candidate: string,
+  allowedDirs: string[],
+): { ok: true; path: string } | { ok: false; error: string };
 
 /**
  * Pure replica of pi's cwd → session-dir encoding: `<agentDir>/sessions/

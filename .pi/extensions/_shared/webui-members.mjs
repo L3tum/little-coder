@@ -39,8 +39,8 @@ function sanitizeString(v, max = 8192) {
 
 /**
  * Validate the caller-supplied fields of a member entry.
- * @param {{pid?: unknown, startedAt?: unknown, cwd?: unknown, mode?: unknown, parentPid?: unknown, sessionFile?: unknown, sessionName?: unknown, webChildId?: unknown, token?: unknown}} fields
- * @returns {{ok: true, entry: Record<string, unknown>} | {ok: false, error: string}}
+ * @param {{pid?: unknown, startedAt?: unknown, cwd?: unknown, mode?: unknown, parentPid?: unknown, sessionFile?: unknown, sessionName?: unknown, webChildId?: unknown, token?: unknown, subagent?: unknown}} fields
+ * @returns {{ok: true, entry: import("./webui-state-core.mjs").WebUiMemberEntry} | {ok: false, error: string}}
  */
 function sanitizeMemberFields(fields) {
   if (
@@ -57,7 +57,14 @@ function sanitizeMemberFields(fields) {
   const cwd = sanitizeString(fields.cwd);
   if (cwd === null) return { ok: false, error: "member.cwd must be a string" };
   const mode =
-    fields.mode === "tui" || fields.mode === "web-rpc" ? fields.mode : "tui";
+    fields.mode === "tui" ||
+    fields.mode === "web-rpc" ||
+    fields.mode === "print"
+      ? // The guard above has validated the value as one of the three
+        // literals (checkjs does not narrow `unknown` via ===, hence the
+        // cast).
+        /** @type {"tui" | "web-rpc" | "print"} */ (fields.mode)
+      : "tui";
   const entry = {
     pid: fields.pid,
     startedAt,
@@ -83,6 +90,11 @@ function sanitizeMemberFields(fields) {
   ) {
     entry.webChildId = fields.webChildId;
   }
+  // Subagent flag (UI grouping under the parent's screen): kept only as
+  // the literal boolean true, dropped otherwise. Subagent members keep
+  // their real mode ("print") — owner election filters on mode "tui",
+  // so the flag is display-only and can never win the owner slot.
+  if (fields.subagent === true) entry.subagent = true;
   // Per-process instance token (see the header comment): kept only as a
   // non-empty string, dropped otherwise (legacy callers pass none).
   const token = sanitizeToken(fields.token);
@@ -100,7 +112,7 @@ function sanitizeMemberFields(fields) {
  * reset to the registering process's (inheriting the dead instance's old
  * startedAt would let a recycled pid win ownership elections as
  * "oldest"). Dead-pid members are reaped under the same lock. Never throws.
- * @param {{pid: number, startedAt: number, cwd: string, mode?: "tui"|"web-rpc", parentPid?: number, sessionFile?: string | null, sessionName?: string | null, token?: string}} fields
+ * @param {{pid: number, startedAt: number, cwd: string, mode?: "tui"|"web-rpc"|"print", parentPid?: number, sessionFile?: string | null, sessionName?: string | null, token?: string, subagent?: boolean}} fields
  * @param {{staleMs?: number, maxRetries?: number, retryDelayMs?: number}} [opts]
  * @returns {Promise<{ok: boolean, error?: string}>}
  */
@@ -141,6 +153,7 @@ export async function registerMember(fields, opts) {
         (existing.sessionName ?? null) === nextSessionName &&
         existing.mode === san.entry.mode &&
         existing.parentPid === nextParentPid &&
+        existing.subagent === (san.entry.subagent === true) &&
         Array.isArray(existing.ops)
       ) {
         // Legacy upgrade: a token-less entry picks up the caller's token
@@ -166,6 +179,7 @@ export async function registerMember(fields, opts) {
       existing.mode = san.entry.mode;
       if (san.entry.parentPid !== undefined)
         existing.parentPid = san.entry.parentPid;
+      if (san.entry.subagent === true) existing.subagent = true;
       // Legacy upgrade: an entry written before the token existed (or by a
       // legacy caller) picks up the token on the next registration. The
       // foreign-token case is handled by the wholesale replacement above.
@@ -235,7 +249,7 @@ export async function removeMember(pid, opts) {
 /**
  * Read the LIVE member list for display (dead pids filtered). Missing /
  * malformed file → []. Never throws.
- * @returns {Array<Record<string, unknown>>}
+ * @returns {import("./webui-state-core.mjs").WebUiMemberEntry[]}
  */
 export function readMembers() {
   const state = readWebUiState();

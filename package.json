@@ -46,6 +46,7 @@
     "pi": "pi",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
+    "test:all": "npm test && npm run typecheck && npm run typecheck:checkjs && npm run webui:e2e",
     "test:py": "python3 -m pytest benchmarks/test_rpc_client.py -q",
     "test:concurrency-race": "node scripts/concurrency-race-e2e.mjs",
     "test:concurrency-preflight-cancel": "node scripts/concurrency-preflight-cancel-e2e.mjs",

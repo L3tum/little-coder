@@ -51,10 +51,35 @@ export interface WebUiMemberEntry {
   cwd: string;
   sessionFile: string | null;
   sessionName: string | null;
-  mode: "tui" | "web-rpc";
+  /**
+   * "print" is the real mode of subagent members (display-only; owner
+   * election filters on "tui", so they can never win the owner slot).
+   */
+  mode: "tui" | "web-rpc" | "print";
+  /**
+   * Display-only "parent" pid — the member's UI card is grouped under
+   * this process's screen. TWO meanings by member kind (NEVER use it for
+   * liveness/kill decisions — it is a grouping hint, not a process link;
+   * a stale or unresolvable value just degrades the grouping):
+   *   - web-UI child (mode "web-rpc"): the OWNER runtime's pid (the
+   *     process that spawned the child; from LITTLE_CODER_OWNER_PID).
+   *   - subagent (subagent: true): the GRANDPARENT pid — the parent pi
+   *     runtime. The subagent's DIRECT parent is the launcher wrapper, so
+   *     the direct ppid is not the grouping target; the grandparent is
+   *     resolved from /proc (see webui-parent-pid.mjs).
+   */
   parentPid?: number;
   /** Unique RPC-child id (set by the child from LITTLE_CODER_WEB_CHILD_ID). */
   webChildId?: number;
+  /**
+   * Subagent member flag (always the literal `true` when present — never
+   * false). Grouping is best-effort: the member is listed under its
+   * parent's screen ONLY when parentPid is resolvable, and degrades to a
+   * standalone card with a `subagent` badge otherwise. Display-only: owner
+   * election filters on mode "tui", so a subagent can never win the owner
+   * slot.
+   */
+  subagent?: boolean;
   /**
    * Per-process instance token (absent in pre-token entries): minted once
    * per process at extension load and registered with it. Validated at op
@@ -71,12 +96,14 @@ export interface WebUiMemberFields {
   pid: number;
   startedAt: number;
   cwd: string;
-  mode?: "tui" | "web-rpc";
+  mode?: "tui" | "web-rpc" | "print";
   parentPid?: number;
   sessionFile?: string | null;
   sessionName?: string | null;
   /** Unique RPC-child id; kept only when a positive integer. */
   webChildId?: number;
+  /** Subagent member flag; kept only as the literal true. */
+  subagent?: boolean;
   /**
    * Per-process instance token (minted once per process); persisted in the
    * member entry and used for delivery-time identity validation. Omit for

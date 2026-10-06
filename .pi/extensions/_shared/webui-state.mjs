@@ -186,7 +186,11 @@ export {
 } from "./webui-sessions.mjs";
 
 // Spawn whitelist / dir allowlist.
-export { expandHome, isAllowedDir } from "./webui-dir-policy.mjs";
+export {
+  ensureSpawnDir,
+  expandHome,
+  isAllowedDir,
+} from "./webui-dir-policy.mjs";
 
 // Password credential-record validation + (cached) readers.
 export {
