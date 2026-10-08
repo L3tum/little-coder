@@ -11,6 +11,7 @@ export interface MockPi {
   sendUserMessage?: ReturnType<typeof vi.fn>;
   registerShortcut?: ReturnType<typeof vi.fn>;
   unregisterShortcut?: ReturnType<typeof vi.fn>;
+  registerCommand?: ReturnType<typeof vi.fn>;
 }
 
 export function createMockPi(): {
@@ -25,6 +26,7 @@ export function createMockPi(): {
     sendUserMessage: vi.fn(),
     registerShortcut: vi.fn(),
     unregisterShortcut: vi.fn(),
+    registerCommand: vi.fn(),
   };
   return { pi, handlers };
 }

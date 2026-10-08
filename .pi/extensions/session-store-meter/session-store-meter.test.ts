@@ -1,0 +1,320 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  IN_MEMORY_ESTIMATE_FACTOR,
+  addEntries,
+  emptyMeasure,
+  formatBytes,
+  measureEntries,
+  shouldWarn,
+  warnMessage,
+} from "./meter.ts";
+import { createMockPi } from "../_shared/test-mock.ts";
+import type { MockPi, EventHandler } from "../_shared/test-mock.ts";
+import sessionStoreMeter from "./index.ts";
+
+// ─────────────────────────── meter.ts (pure) ───────────────────────────
+
+describe("measureEntries", () => {
+  it("returns zeros for an empty store", () => {
+    const m = measureEntries([]);
+    expect(m).toEqual({ bytes: 0, count: 0, byType: {} });
+  });
+
+  it("aggregates serialized bytes and buckets by entry type", () => {
+    const entries = [
+      { type: "message", message: { role: "user", content: "abc" } },
+      { type: "message", message: { role: "assistant", content: "xyz" } },
+      { type: "compaction", summary: "s" },
+      "not-an-object",
+    ];
+    const m = measureEntries(entries);
+    expect(m.count).toBe(4);
+    expect(m.bytes).toBe(
+      entries.reduce((sum, e) => sum + JSON.stringify(e).length, 0),
+    );
+    expect(m.byType["message"]).toBeGreaterThan(0);
+    expect(m.byType["compaction"]).toBeGreaterThan(0);
+    expect(m.byType["unknown"]).toBe(JSON.stringify("not-an-object").length);
+  });
+
+  it("addEntries increments to the same total as one full measure", () => {
+    const entries = [
+      { type: "message", message: { content: "one" } },
+      { type: "message", message: { content: "two" } },
+    ];
+    const m = emptyMeasure();
+    addEntries(m, [entries[0]]);
+    addEntries(m, [entries[1]]);
+    expect(m).toEqual(measureEntries(entries));
+  });
+
+  it("survives unstringifiable entries (cycles) without throwing", () => {
+    const cyclic: Record<string, unknown> = { type: "custom" };
+    cyclic.self = cyclic;
+    const m = measureEntries([cyclic]);
+    expect(m.count).toBe(1);
+    expect(m.bytes).toBe(0);
+    expect(m.byType["custom"]).toBe(0);
+  });
+});
+
+describe("formatBytes", () => {
+  const cases: Array<[number, string]> = [
+    [0, "0B"],
+    [512, "512B"],
+    [1023, "1023B"],
+    [1024, "1KB"],
+    [1536, "1.5KB"],
+    [1048576, "1MB"],
+    [1258291, "1.2MB"],
+    [1073741824, "1GB"],
+    [21474836480, "20GB"],
+    [1099511627776, "1TB"],
+  ];
+  it.each(cases)("formats %i as %s", (input, expected) => {
+    expect(formatBytes(input)).toBe(expected);
+  });
+
+  it("rejects invalid input", () => {
+    expect(formatBytes(-5)).toBe("0B");
+    expect(formatBytes(NaN)).toBe("0B");
+    expect(formatBytes(Infinity)).toBe("0B");
+  });
+});
+
+describe("shouldWarn", () => {
+  const T = 1000;
+  it("fires exactly on the below→at-or-above edge", () => {
+    expect(shouldWarn(999, 1000, T)).toBe(true);
+    expect(shouldWarn(0, 1000, T)).toBe(true);
+    expect(shouldWarn(500, 999, T)).toBe(false);
+    expect(shouldWarn(1000, 2000, T)).toBe(false); // already over
+    expect(shouldWarn(2000, 1500, T)).toBe(false); // shrinking
+  });
+
+  it("never fires with a zero threshold", () => {
+    expect(shouldWarn(0, Number.MAX_SAFE_INTEGER, 0)).toBe(false);
+  });
+});
+
+describe("warnMessage", () => {
+  it("mentions size, /new, and recall", () => {
+    const msg = warnMessage(600 * 1024 * 1024, 500);
+    expect(msg).toContain("600MB");
+    expect(msg).toContain("500MB");
+    expect(msg).toContain("/new");
+    expect(msg).toContain("/pi-vcc-recall");
+  });
+});
+
+// ─────────────────────── index.ts (wiring) ───────────────────────
+
+interface TestCtx {
+  hasUI: boolean;
+  ui: { setStatus: ReturnType<typeof vi.fn>; notify: ReturnType<typeof vi.fn> };
+  sessionManager: {
+    getSessionFile: () => string;
+    getEntries: () => unknown[];
+  };
+  isIdle?: () => boolean;
+}
+
+function makeCtx(file: string, opts?: { hasUI?: boolean }): TestCtx {
+  return {
+    hasUI: opts?.hasUI ?? true,
+    ui: { setStatus: vi.fn(), notify: vi.fn() },
+    sessionManager: {
+      getSessionFile: () => file,
+      getEntries: () => [
+        { type: "message", message: { role: "user", content: "hi" } },
+        { type: "compaction", summary: "x".repeat(10) },
+      ],
+    },
+  };
+}
+
+describe("session-store-meter extension", () => {
+  let dir: string;
+  let file: string;
+  let handlers: Record<string, EventHandler[]>;
+  let mockPi: MockPi;
+  let envWarnMB: string | undefined;
+
+  const fire = (event: string, ctx: TestCtx) => {
+    for (const h of handlers[event] ?? []) h({ type: event }, ctx);
+  };
+
+  const writeSize = (bytes: number) => {
+    writeFileSync(file, "x".repeat(bytes));
+  };
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "ssm-test-"));
+    file = join(dir, "session.jsonl");
+    writeSize(0);
+    envWarnMB = process.env.LITTLE_CODER_SESSION_STORE_WARN_MB;
+    delete process.env.LITTLE_CODER_SESSION_STORE_WARN_MB;
+    const mock = createMockPi();
+    mockPi = mock.pi;
+    handlers = mock.handlers;
+    sessionStoreMeter(mockPi as Parameters<typeof sessionStoreMeter>[0]);
+  });
+
+  afterEach(() => {
+    if (envWarnMB !== undefined)
+      process.env.LITTLE_CODER_SESSION_STORE_WARN_MB = envWarnMB;
+    else delete process.env.LITTLE_CODER_SESSION_STORE_WARN_MB;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("shows the estimated in-memory size in the footer after session_start", () => {
+    writeSize(2048); // ×2.5 → 5KB
+    const ctx = makeCtx(file);
+    fire("session_start", ctx);
+    expect(ctx.ui.setStatus).toHaveBeenCalledWith("session-store", "store 5KB");
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+  });
+
+  it("does not re-set an unchanged status", () => {
+    writeSize(2048);
+    const ctx = makeCtx(file);
+    fire("session_start", ctx);
+    fire("turn_end", ctx); // forced refresh, same size
+    expect(ctx.ui.setStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates when the store grows (forced turn_end refresh)", () => {
+    writeSize(2048);
+    const ctx = makeCtx(file);
+    fire("session_start", ctx);
+    writeSize(4096); // ×2.5 → 10KB
+    fire("turn_end", ctx);
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("session-store", "store 10KB");
+  });
+
+  it("throttles rapid tool_result refreshes", () => {
+    writeSize(2048);
+    const ctx = makeCtx(file);
+    fire("session_start", ctx);
+    const setStatusCalls = ctx.ui.setStatus.mock.calls.length;
+    writeSize(3072);
+    fire("tool_result", ctx); // within THROTTLE_MS of session_start
+    expect(ctx.ui.setStatus.mock.calls.length).toBe(setStatusCalls);
+  });
+
+  it("warns once when a resumed store is already over the threshold", () => {
+    process.env.LITTLE_CODER_SESSION_STORE_WARN_MB = "1"; // 1MB estimate
+    // Re-register with the env in place (threshold is read at registration).
+    const mock2 = createMockPi();
+    const h2 = mock2.handlers;
+    sessionStoreMeter(mock2.pi as Parameters<typeof sessionStoreMeter>[0]);
+    writeSize(512 * 1024); // ×2.5 → 1.25MB ≥ 1MB
+    const ctx = makeCtx(file);
+    for (const h of h2["session_start"] ?? []) h({ type: "session_start" }, ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
+    const [msg, type] = ctx.ui.notify.mock.calls[0];
+    expect(type).toBe("warning");
+    expect(String(msg)).toContain("/new");
+    // Subsequent refreshes do not re-warn.
+    for (const h of h2["turn_end"] ?? []) h({ type: "turn_end" }, ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("warns exactly once when the threshold is crossed mid-session", () => {
+    process.env.LITTLE_CODER_SESSION_STORE_WARN_MB = "1"; // 1MB estimate
+    const mock2 = createMockPi();
+    const h2 = mock2.handlers;
+    sessionStoreMeter(mock2.pi as Parameters<typeof sessionStoreMeter>[0]);
+    const ctx = makeCtx(file);
+    writeSize(100 * 1024); // ×2.5 → 250KB < 1MB
+    for (const h of h2["session_start"] ?? []) h({ type: "session_start" }, ctx);
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+    writeSize(512 * 1024); // crosses
+    for (const h of h2["turn_end"] ?? []) h({ type: "turn_end" }, ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
+    for (const h of h2["turn_end"] ?? []) h({ type: "turn_end" }, ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the footer status on session_shutdown", () => {
+    writeSize(2048);
+    const ctx = makeCtx(file);
+    fire("session_start", ctx);
+    fire("session_shutdown", ctx);
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("session-store", undefined);
+  });
+
+  it("clears the footer status before a session switch", () => {
+    writeSize(2048);
+    const ctx = makeCtx(file);
+    fire("session_start", ctx);
+    fire("session_before_switch", ctx);
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("session-store", undefined);
+  });
+
+  it("is a no-op for contexts without UI", () => {
+    writeSize(2048);
+    const ctx = makeCtx(file, { hasUI: false });
+    expect(() => fire("session_start", ctx)).not.toThrow();
+    expect(ctx.ui.setStatus).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the last known size when the session file disappears", () => {
+    writeSize(2048);
+    const ctx = makeCtx(file);
+    fire("session_start", ctx);
+    expect(ctx.ui.setStatus).toHaveBeenCalledWith("session-store", "store 5KB");
+    rmSync(file);
+    // Forced refresh must not crash and must not reset the display to 0.
+    expect(() => fire("turn_end", ctx)).not.toThrow();
+    expect(ctx.ui.setStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows nothing for an empty session file", () => {
+    writeSize(0);
+    const ctx = makeCtx(file);
+    fire("session_start", ctx);
+    expect(ctx.ui.setStatus).not.toHaveBeenCalled();
+  });
+
+  it("registers a /store command with a per-type breakdown", async () => {
+    writeSize(2048);
+    const registered = mockPi.registerCommand?.mock.calls;
+    expect(registered?.[0]?.[0]).toBe("store");
+    const { handler } = registered![0][1] as {
+      description: string;
+      handler: (args: string, ctx: unknown) => Promise<void>;
+    };
+    const ctx = makeCtx(file);
+    await handler("", ctx);
+    expect(ctx.ui.notify).toHaveBeenCalled();
+    const text = String(ctx.ui.notify.mock.calls[0][0]);
+    expect(text).toContain("in-memory");
+    expect(text).toContain("message");
+    expect(text).toContain("compaction");
+    expect(text).toContain(file);
+  });
+});
+
+describe("session-store-meter disabled", () => {
+  it("registers nothing when LITTLE_CODER_NO_SESSION_STORE_METER=1", async () => {
+    const prev = process.env.LITTLE_CODER_NO_SESSION_STORE_METER;
+    process.env.LITTLE_CODER_NO_SESSION_STORE_METER = "1";
+    try {
+      vi.resetModules();
+      const mod = await import("./index.ts");
+      const mock = createMockPi();
+      mod.default(mock.pi as Parameters<typeof mod.default>[0]);
+      expect(mock.handlers).toEqual({});
+      expect(mock.pi.registerCommand).not.toHaveBeenCalled();
+    } finally {
+      if (prev !== undefined) process.env.LITTLE_CODER_NO_SESSION_STORE_METER = prev;
+      else delete process.env.LITTLE_CODER_NO_SESSION_STORE_METER;
+      vi.resetModules();
+    }
+  });
+});
