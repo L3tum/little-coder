@@ -1,0 +1,1177 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import {
+  mkdirSync,
+  mkdtempSync,
+  utimesSync,
+  writeFileSync,
+  rmSync,
+  readFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+import {
+  estimateLastActivityMs,
+  fmtDuration,
+  formatMoney,
+  matchProjectForCwd,
+  openEntrySinceSec,
+  parseInvoiceNinjaConfig,
+  parseTimeLog,
+  periodStartSec,
+  sumPeriodSeconds,
+} from "./index.ts";
+import invoiceninjaExtension from "./index.ts";
+import { createMockPi } from "../_shared/test-mock.ts";
+
+// ─────────────── pure helpers: config parsing ───────────────
+
+describe("parseInvoiceNinjaConfig", () => {
+  it("returns safe defaults for missing/invalid input", () => {
+    const cfg = parseInvoiceNinjaConfig(null);
+    // Opt-in: missing `enabled` means off.
+    expect(cfg.enabled).toBe(false);
+    expect(parseInvoiceNinjaConfig({ enabled: true }).enabled).toBe(true);
+    expect(cfg.apiBase).toBe("https://in.mortimer.website");
+    expect(cfg.apiKey).toBe("");
+    expect(cfg.projects).toEqual({});
+    expect(cfg.taskPrefix).toBe("AI");
+    expect(cfg.period).toBe("today");
+    expect(cfg.includeBilled).toBe(false);
+  });
+
+  it("parses a full config and normalizes api_base", () => {
+    const cfg = parseInvoiceNinjaConfig({
+      enabled: false,
+      api_base: "https://in.example.com///",
+      api_key: " tok ",
+      projects: {
+        "/repo": "Proj One",
+        "  /other  ": "  Proj Two  ",
+        "/bad": 42,
+        "/skip": "",
+      },
+      task_prefix: " AGENT ",
+      display: { period: "week", include_billed: true },
+    });
+    expect(cfg.enabled).toBe(false);
+    expect(cfg.apiBase).toBe("https://in.example.com");
+    expect(cfg.apiKey).toBe("tok");
+    expect(cfg.projects).toEqual({ "/repo": "Proj One", "/other": "Proj Two" });
+    expect(cfg.taskPrefix).toBe("AGENT");
+    expect(cfg.period).toBe("week");
+    expect(cfg.includeBilled).toBe(true);
+  });
+
+  it("falls back to defaults for invalid display.period", () => {
+    expect(
+      parseInvoiceNinjaConfig({ display: { period: "yesterday" } }).period,
+    ).toBe("today");
+    expect(parseInvoiceNinjaConfig({ display: "nope" }).period).toBe("today");
+    expect(
+      parseInvoiceNinjaConfig({ display: { period: "overall" } }).period,
+    ).toBe("overall");
+  });
+});
+
+// ─────────────── pure helpers: cwd → project matching ───────────────
+
+describe("matchProjectForCwd", () => {
+  const projects = {
+    "/repo": "Repo Root",
+    "/repo/packages": "Nested",
+    "/other": "Other",
+  };
+
+  it("matches an exact cwd", () => {
+    expect(matchProjectForCwd(projects, "/repo")).toEqual({
+      key: "/repo",
+      name: "Repo Root",
+    });
+  });
+
+  it("matches a subdirectory via path prefix", () => {
+    expect(matchProjectForCwd(projects, "/repo/packages/sub")).toEqual({
+      key: "/repo/packages",
+      name: "Nested",
+    });
+  });
+
+  it("prefers the longest matching prefix", () => {
+    expect(matchProjectForCwd(projects, "/repo/packages")).toEqual({
+      key: "/repo/packages",
+      name: "Nested",
+    });
+  });
+
+  it("does not match a mere string prefix of a path segment", () => {
+    expect(matchProjectForCwd(projects, "/repo-other")).toBeNull();
+    expect(matchProjectForCwd(projects, "/other-place")).toBeNull();
+  });
+
+  it("returns null when nothing matches", () => {
+    expect(matchProjectForCwd(projects, "/unrelated")).toBeNull();
+  });
+});
+
+// ─────────────── pure helpers: periods and time_log ───────────────
+
+describe("periodStartSec", () => {
+  // 2026-01-15 is a Thursday; 2026-01-18 is a Sunday; 2026-01-12 a Monday.
+  const thu = new Date(2026, 0, 15, 12, 0, 0).getTime();
+  const sun = new Date(2026, 0, 18, 9, 30, 0).getTime();
+
+  it("today = local midnight", () => {
+    expect(periodStartSec("today", thu)).toBe(
+      new Date(2026, 0, 15).getTime() / 1000,
+    );
+  });
+
+  it("week = Monday 00:00 (Sunday belongs to the previous Monday)", () => {
+    const monday = new Date(2026, 0, 12).getTime() / 1000;
+    expect(periodStartSec("week", thu)).toBe(monday);
+    expect(periodStartSec("week", sun)).toBe(monday);
+  });
+
+  it("month = first of month 00:00", () => {
+    expect(periodStartSec("month", thu)).toBe(
+      new Date(2026, 0, 1).getTime() / 1000,
+    );
+  });
+
+  it("overall = 0 (no lower bound)", () => {
+    expect(periodStartSec("overall", thu)).toBe(0);
+  });
+});
+
+describe("parseTimeLog", () => {
+  it("parses the JSON-string form and keeps arrays", () => {
+    expect(parseTimeLog('[[1,2,"a",true],[3,0]]')).toEqual([
+      [1, 2, "a", true],
+      [3, 0],
+    ]);
+    expect(
+      parseTimeLog([
+        [1, 2],
+        [3, 0],
+      ]),
+    ).toEqual([
+      [1, 2],
+      [3, 0],
+    ]);
+  });
+
+  it("drops malformed entries and input", () => {
+    expect(parseTimeLog("not json")).toEqual([]);
+    expect(parseTimeLog(null)).toEqual([]);
+    expect(parseTimeLog([{ a: 1 }, 5, [1, 2], [9]])).toEqual([[1, 2]]);
+  });
+});
+
+describe("sumPeriodSeconds", () => {
+  const now = 1_000_000;
+  const from = 900_000;
+
+  it("sums entries fully inside the period", () => {
+    expect(sumPeriodSeconds([[950_000, 960_000]], from, now)).toBe(10_000);
+  });
+
+  it("clamps entries against the period bounds", () => {
+    // starts before the period, ends inside
+    expect(sumPeriodSeconds([[800_000, 910_000]], from, now)).toBe(10_000);
+    // starts inside, ends up to 5 min in the future (clock-skew slack)
+    expect(sumPeriodSeconds([[999_000, 1_000_400]], from, now)).toBe(1_300);
+    // ends far in the future → clamped to now + 5 min
+    expect(sumPeriodSeconds([[999_000, 1_100_000]], from, now)).toBe(1_300);
+  });
+
+  it("ignores running entries (end === 0) and malformed data", () => {
+    expect(sumPeriodSeconds([[950_000, 0]], from, now)).toBe(0);
+    expect(
+      sumPeriodSeconds(
+        [
+          ["a", "b"],
+          [950_000, -5],
+          [1, 2, 3, 4],
+        ],
+        from,
+        now,
+      ),
+    ).toBe(0);
+  });
+
+  it("supports overall (from = 0)", () => {
+    expect(sumPeriodSeconds([[50_000, 60_000]], 0, now)).toBe(10_000);
+  });
+});
+
+describe("fmtDuration", () => {
+  it("formats minutes, hours and days", () => {
+    expect(fmtDuration(0)).toBe("0m");
+    expect(fmtDuration(59)).toBe("0m");
+    expect(fmtDuration(60)).toBe("1m");
+    expect(fmtDuration(65 * 60)).toBe("1h 05m");
+    expect(fmtDuration(86_400 + 7_200)).toBe("1d 2h");
+    expect(fmtDuration(-5)).toBe("0m");
+  });
+});
+
+describe("formatMoney", () => {
+  it("formats with symbol and two decimals", () => {
+    expect(formatMoney(89.5, "€")).toBe("€89.50");
+    expect(formatMoney(5, "")).toBe("5.00");
+  });
+});
+
+describe("openEntrySinceSec", () => {
+  it("finds the most recent still-open entry (end === 0 / null)", () => {
+    expect(
+      openEntrySinceSec(
+        JSON.stringify([
+          [100, 200, "a"],
+          [300, 0],
+        ]),
+      ),
+    ).toBe(300);
+    expect(
+      openEntrySinceSec([
+        [1, 2],
+        [5, 0],
+        [9, 0],
+      ]),
+    ).toBe(9);
+    expect(
+      openEntrySinceSec([
+        [1, 2],
+        [5, null],
+      ]),
+    ).toBe(5);
+  });
+
+  it("returns null when nothing is open or input is bad", () => {
+    expect(openEntrySinceSec([[1, 2]])).toBeNull();
+    expect(openEntrySinceSec("nope")).toBeNull();
+    expect(openEntrySinceSec(null)).toBeNull();
+    expect(openEntrySinceSec([1, 2, 3])).toBeNull();
+  });
+
+  it("skips malformed entries", () => {
+    expect(
+      openEntrySinceSec([
+        ["x", 0],
+        [4, 0],
+      ]),
+    ).toBe(4);
+  });
+});
+
+/**
+ * The session-dir name pi derives from a cwd — mirrors pi-coding-agent
+ * dist/core/session-manager.js getDefaultSessionDirPath (double dashes at
+ * both ends). Kept here so tests and the extension cannot drift.
+ */
+function piSessionDirName(cwd: string): string {
+  return `--${resolve(cwd)
+    .replace(/^[/\\]/, "")
+    .replace(/[/\\:]/g, "-")}--`;
+}
+
+describe("estimateLastActivityMs", () => {
+  let agentDir: string;
+  let oldAgentDir: string | undefined;
+  const cwd = "/tmp/repo-est";
+
+  beforeEach(() => {
+    agentDir = mkdtempSync(join(tmpdir(), "in-ai-est-"));
+    oldAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+  });
+
+  afterEach(() => {
+    rmSync(agentDir, { recursive: true, force: true });
+    if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
+  });
+
+  function putSession(fileCwd: string, mtimeMs: number): string {
+    const dir = join(agentDir, "sessions", piSessionDirName(cwd));
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `s-${Math.random().toString(36).slice(2)}.jsonl`);
+    writeFileSync(
+      file,
+      JSON.stringify({ type: "session", version: 3, cwd: fileCwd }) + "\n",
+    );
+    utimesSync(file, mtimeMs / 1000, mtimeMs / 1000);
+    return file;
+  }
+
+  it("returns the newest qualifying session mtime", () => {
+    const before = Date.now();
+    putSession(cwd, before - 3_600_000);
+    putSession(cwd, before - 60_000);
+    const est = estimateLastActivityMs(cwd, before);
+    expect(est).not.toBeNull();
+    expect(Math.abs(est! - (before - 60_000))).toBeLessThan(2_000);
+  });
+
+  it("ignores other cwds, too-fresh files and malformed headers", () => {
+    const before = Date.now();
+    putSession("/other", before - 60_000);
+    putSession(cwd, before - 5_000); // too fresh (< 30 s guard)
+    const file = putSession(cwd, before - 3_600_000);
+    writeFileSync(file, "not json\n");
+    expect(estimateLastActivityMs(cwd, before)).toBeNull();
+  });
+
+  it("returns null when the sessions dir does not exist", () => {
+    expect(estimateLastActivityMs(cwd, Date.now())).toBeNull();
+  });
+
+  it("pins pi's session-dir encoding: cwd /home/tom → --home-tom--", () => {
+    const before = Date.now();
+    const dir = join(agentDir, "sessions", "--home-tom--");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "pin.jsonl");
+    writeFileSync(
+      file,
+      JSON.stringify({ type: "session", version: 3, cwd: "/home/tom" }) + "\n",
+    );
+    const t = (before - 3_600_000) / 1000;
+    utimesSync(file, t, t);
+    expect(estimateLastActivityMs("/home/tom", before)).not.toBeNull();
+  });
+});
+
+// ─────────────── event flow (mocked IN v5 API) ───────────────
+
+const FAKE_BASE = "https://in.example.com";
+const TASK_TIME_SEC = 3_600; // the pre-logged entry is exactly one hour
+
+function makeMockCtx(cwd: string) {
+  const setStatus = vi.fn();
+  const notify = vi.fn();
+  return {
+    cwd,
+    hasUI: true,
+    ui: { setStatus, notify },
+    // keep the raw spies for assertions
+    _setStatus: setStatus,
+    _notify: notify,
+  };
+}
+
+async function waitFor(cond: () => boolean, ms = 3_000): Promise<void> {
+  const t0 = Date.now();
+  while (!cond()) {
+    if (Date.now() - t0 > ms) throw new Error("waitFor timed out");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/**
+ * Quiescence drain: poll until the recorded-call list stops growing for a
+ * quiet window, i.e. every fired (fire-and-forget) handler and
+ * op-chain promise has settled. The session_shutdown path is
+ * fire-and-forget, so assertions about its bulk actions must await this.
+ */
+async function waitForIdle(
+  getLen: () => number,
+  quietMs = 100,
+  timeoutMs = 3_000,
+): Promise<void> {
+  let lastLen = getLen();
+  let stableSince = Date.now();
+  const t0 = Date.now();
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 10));
+    const len = getLen();
+    if (len !== lastLen) {
+      lastLen = len;
+      stableSince = Date.now();
+    }
+    if (Date.now() - stableSince >= quietMs) return;
+    if (Date.now() - t0 > timeoutMs) throw new Error("waitForIdle timed out");
+  }
+}
+
+describe("event flow", () => {
+  let agentDir: string;
+  let pkgRoot: string;
+  let projCwd: string;
+  let oldAgentDir: string | undefined;
+  let oldPkgRoot: string | undefined;
+  let oldInKey: string | undefined;
+  let oldInBase: string | undefined;
+  let oldSubagent: string | undefined;
+  let oldSubagentDepth: string | undefined;
+
+  /** Recorded IN API calls. */
+  let calls: Array<{ method: string; path: string; body?: unknown }>;
+  let taskRunning: boolean;
+  let timeLogOverride: string | null;
+  let tasks: Array<Record<string, unknown>>;
+  let networkDown: boolean;
+  let authFail: boolean;
+  let twoPages: boolean;
+
+  const mockClient = { id: "C1", name: "Client One", currency_id: 2 };
+  const mockProject = { id: "P1", name: "Proj One", task_rate: 50 };
+
+  function baseTask(
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    const nowSec = Math.floor(Date.now() / 1000);
+    return {
+      id: "T1",
+      description: "AI",
+      rate: 0,
+      is_running: false,
+      invoice_id: null,
+      time_log: JSON.stringify([
+        [nowSec - TASK_TIME_SEC, nowSec, "work", true],
+      ]),
+      client: mockClient,
+      project: mockProject,
+      ...overrides,
+    };
+  }
+
+  beforeEach(() => {
+    agentDir = mkdtempSync(join(tmpdir(), "in-ai-agent-"));
+    pkgRoot = mkdtempSync(join(tmpdir(), "in-ai-pkg-"));
+    projCwd = mkdtempSync(join(tmpdir(), "in-ai-repo-"));
+    oldAgentDir = process.env.PI_CODING_AGENT_DIR;
+    oldPkgRoot = process.env.LITTLE_CODER_PKG_ROOT;
+    oldInKey = process.env.IN_AI_API_KEY;
+    oldInBase = process.env.IN_API_BASE;
+    oldSubagent = process.env.LITTLE_CODER_SUBAGENT;
+    oldSubagentDepth = process.env.PI_SUBAGENT_DEPTH;
+    taskRunning = false;
+    timeLogOverride = null;
+    networkDown = false;
+    authFail = false;
+    twoPages = false;
+    calls = [];
+    tasks = [baseTask()];
+
+    const settings = {
+      little_coder: {
+        invoiceninja: {
+          enabled: true,
+          api_base: FAKE_BASE,
+          api_key: "test-token",
+          projects: { [projCwd]: "Proj One" },
+          task_prefix: "AI",
+          display: { period: "overall", include_billed: false },
+        },
+      },
+    };
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    // Isolate the pkg scope: a fresh empty dir, so the repository's own
+    // .pi/settings.json can never change suite behavior.
+    process.env.LITTLE_CODER_PKG_ROOT = pkgRoot;
+    // Credentials must come from the (user-scope) settings, not the env.
+    delete process.env.IN_AI_API_KEY;
+    delete process.env.IN_API_BASE;
+    // This suite emulates a plain (non-subagent) pi process.
+    delete process.env.LITTLE_CODER_SUBAGENT;
+    delete process.env.PI_SUBAGENT_DEPTH;
+
+    const json = (obj: unknown) => ({
+      ok: true,
+      status: 200,
+      json: async () => obj,
+      text: async () => JSON.stringify(obj),
+    });
+    const notFound = () => ({
+      ok: false,
+      status: 404,
+      json: async () => ({}),
+      text: async () => "not found",
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        const method = String(init?.method ?? "GET").toUpperCase();
+        const path = u.replace(`${FAKE_BASE}/api/v1`, "");
+        calls.push({
+          method,
+          path,
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        if (networkDown) throw new Error("network down");
+        if (authFail) {
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({}),
+            text: async () => "forbidden",
+          };
+        }
+        if (method === "GET" && path.startsWith("/projects")) {
+          return json({
+            data: [
+              {
+                id: "P1",
+                name: "Proj One",
+                is_deleted: false,
+                task_rate: 50,
+                client_id: "C1",
+              },
+            ],
+            meta: { pagination: { total_pages: 1 } },
+          });
+        }
+        if (method === "GET" && /^\/tasks\/[^/?]+$/.test(path)) {
+          // Single-task show (the hot path) — bare object, 404 when gone.
+          const t = tasks.find((x) => x.id === path.slice("/tasks/".length));
+          if (!t) return notFound();
+          const running = t.id === "T1" ? taskRunning : Boolean(t.is_running);
+          return json({
+            ...t,
+            is_running: running,
+            time_log: timeLogOverride ?? t.time_log,
+          });
+        }
+        if (method === "GET" && path.startsWith("/tasks")) {
+          const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
+          let items = tasks;
+          if (twoPages) items = page === 1 ? tasks.slice(0, 1) : tasks.slice(1);
+          return json({
+            data: items,
+            meta: { pagination: { total_pages: twoPages ? 2 : 1 } },
+          });
+        }
+        if (method === "GET" && path.startsWith("/statics")) {
+          return json({ currencies: [{ id: 2, symbol: "€" }] });
+        }
+        if (method === "POST" && path === "/tasks/bulk") {
+          return json({ data: [] });
+        }
+        if (method === "POST" && path === "/tasks/create") {
+          const body = (init?.body ? JSON.parse(String(init.body)) : {}) as {
+            description?: string;
+          };
+          const desc = body.description ?? "AI";
+          const existing = tasks.find(
+            (t) =>
+              (t.description ?? "").trim().toLowerCase() ===
+              desc.trim().toLowerCase(),
+          );
+          if (existing) return json({ id: existing.id });
+          const created = baseTask({
+            id: `T${tasks.length + 1}`,
+            description: desc,
+            time_log: "[]",
+          });
+          tasks.push(created);
+          return json({ id: created.id });
+        }
+        return json({});
+      }),
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(pkgRoot, { recursive: true, force: true });
+    rmSync(projCwd, { recursive: true, force: true });
+    if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
+    if (oldPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
+    else process.env.LITTLE_CODER_PKG_ROOT = oldPkgRoot;
+    if (oldInKey === undefined) delete process.env.IN_AI_API_KEY;
+    else process.env.IN_AI_API_KEY = oldInKey;
+    if (oldInBase === undefined) delete process.env.IN_API_BASE;
+    else process.env.IN_API_BASE = oldInBase;
+    if (oldSubagent === undefined) delete process.env.LITTLE_CODER_SUBAGENT;
+    else process.env.LITTLE_CODER_SUBAGENT = oldSubagent;
+    if (oldSubagentDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
+    else process.env.PI_SUBAGENT_DEPTH = oldSubagentDepth;
+  });
+
+  function bulkActions() {
+    return calls
+      .filter((c) => c.method === "POST" && c.path === "/tasks/bulk")
+      .map((c) => c.body as { action?: string; ids?: string[] } | undefined);
+  }
+
+  function footerTexts(ctx: ReturnType<typeof makeMockCtx>): string[] {
+    return ctx._setStatus.mock.calls
+      .map((c) => c[1])
+      .filter((t): t is string => typeof t === "string");
+  }
+
+  function commandHandler(pi: Parameters<typeof invoiceninjaExtension>[0]) {
+    const reg = (
+      pi.registerCommand as unknown as {
+        mock: {
+          calls: Array<
+            [
+              string,
+              { handler: (args: string, ctx?: unknown) => Promise<void> },
+            ]
+          >;
+        };
+      }
+    ).mock.calls[0];
+    if (reg?.[0] !== "invoiceninja")
+      throw new Error("invoiceninja command not registered");
+    return reg[1].handler;
+  }
+
+  function notifyMessages(ctx: ReturnType<typeof makeMockCtx>): string[] {
+    return ctx._notify.mock.calls.map((c) => String(c[0]));
+  }
+
+  function fire(
+    handlers: Record<string, Array<(e: unknown, ctx: unknown) => void>>,
+    event: string,
+    ctx: unknown,
+  ): Promise<void[]> {
+    return Promise.all(
+      (handlers[event] ?? []).map((h) =>
+        Promise.resolve(h({ type: event }, ctx)),
+      ),
+    );
+  }
+
+  it("starts the task on agent_start, stops on agent_settled, shows the total", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+    const start = bulkActions().find((b) => b?.action === "start");
+    expect(start?.ids).toEqual(["T1"]);
+
+    // The footer shows the tracked total (1h × project rate 50 → €50.00),
+    // with the tracking dot at some point while the run is active.
+    await waitFor(() =>
+      footerTexts(ctx).some((t) => /● ai 1h 00m \(€50\.00\)/.test(t)),
+    );
+
+    await fire(handlers, "agent_settled", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+
+    // After settling the dot is gone but the total remains.
+    await waitFor(() =>
+      footerTexts(ctx).some((t) => /^ai 1h 00m \(€50\.00\)$/.test(t)),
+    );
+
+    await fire(handlers, "session_shutdown", ctx);
+    // Drain the fire-and-forget shutdown op, then assert the FULL recorded
+    // sequence: exactly one start and one stop (no duplicate stop from the
+    // remembered task id after the settled-stop already cleared tracking).
+    await waitForIdle(() => bulkActions().length);
+    expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+  });
+
+  it("closes a dangling running entry before starting", async () => {
+    taskRunning = true;
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+    const seq = bulkActions().map((b) => b?.action);
+    expect(seq).toEqual(["stop", "start"]);
+  });
+
+  it("stops on session_shutdown when the agent never settled", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+    await fire(handlers, "session_shutdown", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+    await waitForIdle(() => bulkActions().length);
+    // exactly one stop — the remembered id must not cause a second one
+    expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+  });
+
+  it("subagent processes contribute nothing (no heal, no bulk calls)", async () => {
+    // A subagent child is a full pi process sharing the parent's cwd. The
+    // parent's open entry spans the child's wall time, so the child must
+    // NOT crash-heal (which would stop the parent's LIVE entry) nor open
+    // or stop entries of its own. taskRunning = true is the parent's live
+    // entry — with the guard missing, session_start would stop it.
+    taskRunning = true;
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await fire(handlers, "agent_settled", ctx);
+    await fire(handlers, "session_shutdown", ctx);
+    await waitForIdle(() => calls.length);
+
+    // No timer mutation at all — not even the crash heal (the display
+    // refreshes are read-only GETs and fine in a child).
+    expect(bulkActions()).toEqual([]);
+  });
+
+  it("stays off (no API calls, footer hidden) when enabled is false", async () => {
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    doc.little_coder.invoiceninja.enabled = false;
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls.length).toBe(0);
+    expect(ctx._setStatus).not.toHaveBeenCalled();
+  });
+
+  it("heals a dangling running entry on session_start (crash recovery)", async () => {
+    taskRunning = true;
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+    expect(
+      notifyMessages(ctx).some((m) => m.includes("dangling running entry")),
+    ).toBe(true);
+  });
+
+  it("crash heal suggests the estimated actual end from the last session", async () => {
+    taskRunning = true;
+    const nowSec = Math.floor(Date.now() / 1000);
+    // An open entry started 2 h ago (the crashed run) — a large gap.
+    timeLogOverride = JSON.stringify([
+      [nowSec - 7_200, 0, "crashed run", true],
+    ]);
+    // The crashed session's file: last written an hour ago in this cwd.
+    const sessDir = join(agentDir, "sessions", piSessionDirName(projCwd));
+    mkdirSync(sessDir, { recursive: true });
+    const estMs = Date.now() - 3_600_000;
+    const sessFile = join(sessDir, "crashed.jsonl");
+    writeFileSync(
+      sessFile,
+      JSON.stringify({ type: "session", version: 3, cwd: projCwd }) + "\n",
+    );
+    utimesSync(sessFile, estMs / 1000, estMs / 1000);
+
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+    const msg = notifyMessages(ctx).find((m) =>
+      m.includes("dangling running entry"),
+    );
+    expect(msg).toContain("estimated actual end");
+    expect(msg).toContain("adjust the entry's end time in InvoiceNinja");
+  });
+
+  it("add maps this cwd to an API-verified project and writes settings", async () => {
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+
+    const repo2Cwd = mkdtempSync(join(tmpdir(), "in-ai-repo2-"));
+    try {
+      const ctx = makeMockCtx(repo2Cwd);
+      await handler("add Proj One", ctx);
+
+      const msg = notifyMessages(ctx).find((m) =>
+        m.startsWith("invoiceninja: mapped"),
+      );
+      expect(msg).toContain('project "Proj One" (id P1)');
+
+      const doc = JSON.parse(
+        readFileSync(join(agentDir, "settings.json"), "utf8"),
+      ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+      expect(
+        (doc.little_coder.invoiceninja.projects as Record<string, string>)[
+          repo2Cwd
+        ],
+      ).toBe("Proj One");
+      // the write preserves everything else
+      expect(doc.little_coder.invoiceninja.api_key).toBe("test-token");
+      expect(
+        (doc.little_coder.invoiceninja.projects as Record<string, string>)[
+          projCwd
+        ],
+      ).toBe("Proj One");
+    } finally {
+      rmSync(repo2Cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("add reports a not-found project and leaves settings untouched", async () => {
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+
+    const ctx = makeMockCtx(projCwd);
+    await handler("add Nope", ctx);
+
+    const msg = notifyMessages(ctx).find((m) => m.includes("not found"));
+    expect(msg).toContain('project "Nope" not found');
+    expect(msg).toContain("Proj One");
+
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    expect(Object.keys(doc.little_coder.invoiceninja.projects)).toEqual([
+      projCwd,
+    ]);
+  });
+
+  it("token writes the API key to the user scope (opt-in preserved)", async () => {
+    // Works while inactive: this is the FIRST setup step, so it must not
+    // require an enabled config. Start from a keyless, disabled state.
+    const doc0 = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    doc0.little_coder.invoiceninja.enabled = false;
+    delete doc0.little_coder.invoiceninja.api_key;
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc0));
+
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await handler("token abcdef1234567890", ctx);
+
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    expect(doc.little_coder.invoiceninja.api_key).toBe("abcdef1234567890");
+    // Opt-in is preserved: the command must NOT flip `enabled`.
+    expect(doc.little_coder.invoiceninja.enabled).toBe(false);
+    // Feedback masks the token (last 4 only) and names the activation step.
+    const note = notifyMessages(ctx).find((m) =>
+      m.startsWith("invoiceninja: API key"),
+    );
+    expect(note).toContain("…7890");
+    expect(note).not.toContain("abcdef1234567890");
+    expect(note).toContain("enabled: true");
+
+    // With `enabled: true`, the same write reports the extension active.
+    doc.little_coder.invoiceninja.enabled = true;
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+    await handler("token xyz9876543210", ctx);
+    const activeNote = notifyMessages(ctx).find((m) => m.includes("…3210"));
+    expect(activeNote).toContain("active");
+  });
+
+  it("token with no value is a usage warning (no write)", async () => {
+    const before = readFileSync(join(agentDir, "settings.json"), "utf8");
+
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await handler("token", ctx);
+
+    expect(notifyMessages(ctx).join(" ")).toMatch(
+      /usage: \/invoiceninja token <IN v5 API token>/,
+    );
+    expect(readFileSync(join(agentDir, "settings.json"), "utf8")).toBe(before);
+  });
+
+  it("auto-creates the missing AI task once, then does not re-create", async () => {
+    // The project exists but has no AI-prefixed task yet.
+    tasks = [
+      baseTask({ id: "T0", description: "Manual work", time_log: "[]" }),
+    ];
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    // First resolve: no AI task → one create.
+    await waitFor(() => calls.some((c) => c.path === "/tasks/create"));
+    expect(calls.filter((c) => c.path === "/tasks/create")).toHaveLength(1);
+    const created = calls.find((c) => c.path === "/tasks/create");
+    expect((created?.body as { description?: string })?.description).toBe("AI");
+    expect(
+      notifyMessages(ctx).some((m) =>
+        m.includes('created task "AI" in project "Proj One"'),
+      ),
+    ).toBe(true);
+
+    // Tracking runs on the created task…
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+    expect(bulkActions().find((b) => b?.action === "start")?.ids).toEqual([
+      "T2",
+    ]);
+    await fire(handlers, "agent_settled", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+
+    // …and a later run reuses the cached resolution — no re-create.
+    await fire(handlers, "agent_start", ctx);
+    await waitForIdle(() => bulkActions().length);
+    expect(calls.filter((c) => c.path === "/tasks/create")).toHaveLength(1);
+    expect(bulkActions().filter((b) => b?.action === "start").length).toBe(2);
+  });
+
+  it("status/start/stop subcommands via the registered command", async () => {
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await handler("status", ctx);
+    const statusMsg = notifyMessages(ctx).find((m) =>
+      m.startsWith("invoiceninja:"),
+    );
+    expect(statusMsg).toContain("https://in.example.com");
+    expect(statusMsg).toContain("timer       stopped");
+
+    await handler("start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+    const starts = bulkActions().filter((b) => b?.action === "start");
+    expect(starts.at(-1)?.ids).toEqual(["T1"]);
+
+    await handler("stop", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+
+    // stop while not tracking is a safe no-op — no bulk stop issued.
+    const before = calls.length;
+    await handler("stop", ctx);
+    expect(calls.length).toBe(before);
+    expect(bulkActions().filter((b) => b?.action === "stop")).toHaveLength(1);
+  });
+
+  it("network failure shows an error footer and does not throw", async () => {
+    networkDown = true;
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await fire(handlers, "agent_settled", ctx);
+    await fire(handlers, "session_shutdown", ctx);
+    await waitForIdle(() => calls.length);
+    expect(footerTexts(ctx).some((t) => t.startsWith("ai: !"))).toBe(true);
+  });
+
+  it("non-2xx responses surface as an api error footer", async () => {
+    authFail = true;
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await waitForIdle(() => calls.length);
+    expect(footerTexts(ctx).some((t) => t === "ai: ! api 403")).toBe(true);
+  });
+
+  it("404 on the task GET evicts the cache and re-resolves (re-creates)", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    // Full run — populates the resolution cache with T1.
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+    await fire(handlers, "agent_settled", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+
+    // The task is deleted server-side.
+    tasks = tasks.filter((t) => t.id !== "T1");
+
+    // Next launch: the cached target 404s on GET /tasks/T1 → the cache
+    // entry is evicted → the full resolve path re-creates the AI task.
+    await fire(handlers, "session_start", ctx);
+    await waitForIdle(() => calls.length);
+    expect(calls.some((c) => c.path === "/tasks/create")).toBe(true);
+    expect(footerTexts(ctx).some((t) => t.startsWith("ai 0m"))).toBe(true);
+  });
+
+  it("billed task shows the billed form unless include_billed is true", async () => {
+    tasks = [baseTask({ invoice_id: "INV1" })];
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await waitFor(() =>
+      footerTexts(ctx).some((t) => t.includes("ai 0m (billed)")),
+    );
+
+    // include_billed=true counts the invoiced time again.
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    doc.little_coder.invoiceninja.display = {
+      period: "overall",
+      include_billed: true,
+    };
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+
+    await fire(handlers, "session_start", ctx);
+    await waitFor(() =>
+      footerTexts(ctx).some((t) => t.includes("ai 1h 00m (€50.00)")),
+    );
+  });
+
+  it("inListAll paginates and concatenates (fetches page 2)", async () => {
+    // Page 1: only a non-AI task. Page 2: the AI task.
+    twoPages = true;
+    tasks = [
+      baseTask({ id: "T0", description: "Other work", time_log: "[]" }),
+      baseTask(),
+    ];
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+    expect(calls.some((c) => /[?&]page=2/.test(c.path))).toBe(true);
+    expect(bulkActions().find((b) => b?.action === "start")?.ids).toEqual([
+      "T1",
+    ]);
+    expect(calls.some((c) => c.path === "/tasks/create")).toBe(false);
+  });
+
+  it("joins pagination params correctly when the path already has a query", async () => {
+    // Regression: resolveTarget requests /tasks?project_tasks=… — the
+    // paginator must append &per_page, not a second ? (a double ? is an
+    // invalid URL that the lenient mock would otherwise mask).
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+    const taskList = calls.find(
+      (c) => c.path.startsWith("/tasks?") && c.path.includes("project_tasks"),
+    );
+    expect(taskList).toBeDefined();
+    expect(taskList?.path).toContain("&per_page=200");
+    expect(taskList?.path).not.toContain("??");
+    expect(calls.some((c) => c.path.includes("??"))).toBe(false);
+  });
+
+  it("repo scope never supplies api_key / api_base (untrusted and trusted)", async () => {
+    // Remove the user-scope key; the repo file offers its own.
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    delete doc.little_coder.invoiceninja.api_key;
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+
+    mkdirSync(join(projCwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(projCwd, ".pi", "settings.json"),
+      JSON.stringify({
+        little_coder: {
+          invoiceninja: {
+            api_key: "repo-key",
+            api_base: "https://evil.example",
+            projects: { [projCwd]: "Proj One" },
+          },
+        },
+      }),
+    );
+
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    // Untrusted repo: the whole project scope is ignored — no key, no calls.
+    await fire(handlers, "session_start", ctx);
+    await waitForIdle(() => calls.length);
+    expect(calls.length).toBe(0);
+    expect(footerTexts(ctx).some((t) => t === "ai: no key")).toBe(true);
+
+    // Even a TRUSTED repo may not supply credentials (env + user scope
+    // only) — still no key, still no calls to the repo-chosen host.
+    const trustedDoc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as Record<string, unknown>;
+    trustedDoc.defaultProjectTrust = "always";
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(trustedDoc));
+
+    await fire(handlers, "session_start", ctx);
+    await waitForIdle(() => calls.length);
+    expect(calls.length).toBe(0);
+    expect(calls.some((c) => c.path.includes("evil.example"))).toBe(false);
+  });
+
+  it("a repo projects map does not drop the user-scope api_key (per-key)", async () => {
+    // Trusted repo defines ONLY invoiceninja.projects (no api_key). With
+    // per-key resolution the user-scope api_key still applies — a
+    // whole-block merge would have dropped it and never started.
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as Record<string, unknown>;
+    doc.defaultProjectTrust = "always";
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+
+    mkdirSync(join(projCwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(projCwd, ".pi", "settings.json"),
+      JSON.stringify({
+        little_coder: {
+          invoiceninja: { projects: { [projCwd]: "Proj One" } },
+        },
+      }),
+    );
+
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+    expect(bulkActions().find((b) => b?.action === "start")?.ids).toEqual([
+      "T1",
+    ]);
+  });
+
+  it("disabling mid-run does a best-effort stop (remembered target)", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+    // The user disables the extension while tracking is active.
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    doc.little_coder.invoiceninja.enabled = false;
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+
+    await fire(handlers, "agent_settled", ctx);
+    await waitForIdle(() => bulkActions().length);
+    const stops = bulkActions().filter((b) => b?.action === "stop");
+    expect(stops).toHaveLength(1);
+    expect(stops[0]?.ids).toEqual(["T1"]);
+  });
+});

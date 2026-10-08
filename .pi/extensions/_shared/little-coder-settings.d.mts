@@ -49,6 +49,15 @@ export interface LittleCoderNamespace {
    * from the GLOBAL file only.
    */
   concurrency_user_wait_tools?: unknown;
+  /**
+   * InvoiceNinja AI time tracking (see extensions/invoiceninja). Opt-in:
+   * inactive unless `enabled: true` is explicitly set. Shape:
+   * { enabled?: boolean, api_base?: string, api_key?: string,
+   *   projects?: Record<cwdPathPrefix, projectName>, task_prefix?: string,
+   *   display?: { period?: "today"|"week"|"month"|"overall",
+   *               include_billed?: boolean } }.
+   */
+  invoiceninja?: unknown;
   [key: string]: unknown;
 }
 

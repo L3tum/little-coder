@@ -1,0 +1,1618 @@
+/**
+ * Pi-Extension: InvoiceNinja Time Tracking (AI attribution)
+ * =====================================================================
+ * Time-tracks the "AI" task of a mapped InvoiceNinja project for as long
+ * as the agent is actually working (between `agent_start` and
+ * `agent_settled`), and shows the running total next to the `store` footer
+ * display:  `● ai 1h 24m (€89.00)`  (● = currently tracking).
+ *
+ * CONFIGURATION — in <agent dir>/settings.json (user scope), like all other
+ * little_coder settings (hot-reloaded; no restart needed):
+ *
+ *   {
+ *     "little_coder": {
+ *       "invoiceninja": {
+ *         "enabled": true,                          // opt-in — off unless explicitly true
+ *         "api_base": "https://in.mortimer.website", // optional (fallback: $IN_API_BASE)
+ *         "api_key": "<IN v5 API token>",            // fallback: $IN_AI_API_KEY
+ *         "projects": {                             // cwd path prefix -> project NAME
+ *           "/home/tom/workspace/little-coder": "Little Coder"
+ *         },
+ *         "task_prefix": "AI",                       // optional, default "AI"
+ *         "display": {
+ *           "period": "today",                       // today | week | month | overall
+ *           "include_billed": false                  // also count already-invoiced time
+ *         }
+ *       }
+ *     }
+ *   }
+ *
+ * CONFIG PRECEDENCE — per key, first scope that HAS the key wins:
+ *   - api_key / api_base: $IN_AI_API_KEY / $IN_API_BASE env vars first, then
+ *     the USER (agent-dir) scope, then the pkg-shipped scope — NEVER the
+ *     per-repo scope. A trusted repo can therefore not redirect our API
+ *     token at a host of its choice (api_base) nor borrow user-scope
+ *     credentials through its own settings file (api_key).
+ *   - enabled / projects / task_prefix / display: per key, first scope that
+ *     HAS the key wins, in house resolver order — trusted-repo scope → user
+ *     (agent-dir) scope → pkg-shipped scope (repo scope only when the
+ *     project is trusted, resolved fail-closed via the shared
+ *     isProjectTrustedFailClosed matrix — an untrusted repo's invoiceninja
+ *     block is ignored entirely).
+ *   Resolution is per key, so a repo that defines only
+ *   `invoiceninja.projects` does NOT silently drop the user-scope
+ *   api_key / api_base (and vice versa).
+ *
+ * HOW THE MAPPING WORKS
+ *   - cwd → longest configured path prefix (exact match works too) → project
+ *     NAME. The name is matched case-insensitively against
+ *     GET /api/v1/projects; the AI task is then found in that project
+ *     (GET /api/v1/tasks?project_tasks=<id>) by description prefix
+ *     ("AI"). If the project has no such task yet, it is created once
+ *     (description = task_prefix) and a one-time notice is shown.
+ *   - Initial resolution (unknown task id) uses the paginated list; once a
+ *     task id is known, refreshes fetch a single GET /api/v1/tasks/{id}
+ *     (the response embeds `client` and `project` sub-objects). A 404
+ *     (task deleted server-side) evicts the resolution-cache entry and the
+ *     full resolve path re-creates the task if needed.
+ *
+ * TIMER
+ *   - agent_start → bulk-start the task (a dangling open entry — e.g. from
+ *     a crashed session or manual use — is closed first, so the extension
+ *     always owns exactly one running entry)
+ *   - session_start → crash heal: a hard kill (SIGKILL / power loss) leaves
+ *     the task's time entry open; no in-process hook can run at crash time,
+ *     so the dangling entry is closed at launch. Entries closed after a
+ *     gap > 30 min also report their close time plus an estimated actual
+ *     end (mtime of the last pi session file for this cwd) and a hint to
+ *     adjust the entry in the InvoiceNinja UI.
+ *   - agent_settled / session_shutdown → bulk-stop (exactly one stop per
+ *     run: a successful stop clears the remembered task id, so the
+ *     fire-and-forget session_shutdown stop is a no-op)
+ *   - Subagent child processes (LITTLE_CODER_SUBAGENT / PI_SUBAGENT_DEPTH)
+ *     contribute nothing: they are full pi children sharing the parent's
+ *     cwd, and the parent's open entry spans the child's wall time — a
+ *     child crash-heal would otherwise close the parent's LIVE entry and
+ *     fragment the time_log.
+ *   - Disable-mid-run: if the config later resolves disabled/removed while
+ *     we are tracking, the next agent_settled/session_shutdown does a
+ *     best-effort stop using the remembered task target and
+ *     env/user-scope credentials (fail-safe, never throws). If no
+ *     credentials are available at all, the server-side timer keeps
+ *     running until the next session_start crash heal closes it.
+ *   - Time lands in the task's time_log: [[start, end, desc, billable], …]
+ *     (end = 0 → entry still running).
+ *
+ * DISPLAY (footer key "session-store-ai" → renders right before the `store`
+ * display — pi sorts footer keys alphabetically, and
+ * "session-store-ai" < "store")
+ *   - Period total = CLOSED time_log entries clamped to the period
+ *     (today = local midnight, week = Monday 00:00 local, month = 1st).
+ *     The in-progress entry (end = 0) contributes 0 to the displayed
+ *     number and lands in time_log with its end time at stop.
+ *   - Cash = hours × rate (task.rate, else project.task_rate, else 0;
+ *     symbol from the client's currency via GET /api/v1/statics,
+ *     best-effort).
+ *   - "billed" = the task's time was put on an invoice (task.invoice_id
+ *     set; InvoiceNinja invoices a task's time in one go). With
+ *     include_billed=false such a task contributes 0 and is labelled
+ *     "(billed)".
+ *
+ * SECURITY
+ *   - Project trust is fail-closed (shared isProjectTrustedFailClosed:
+ *     trust.json decision first, then defaultProjectTrust "always";
+ *     "ask"/"never"/unknown fail closed).
+ *   - api_key / api_base never come from the per-repo scope (see above).
+ *   - API responses are bounded (~1 MiB) and every request is timed out
+ *     (10 s).
+ *
+ * IN v5 API — verified 2026-10-06 against in.mortimer.website + v5 source:
+ *   - Auth header: X-Api-Token: <token>  (X-Api-Key → 403!)
+ *   - start/stop: POST /api/v1/tasks/bulk {"action":"start|stop","ids":[id]}
+ *     (there is no per-task start/stop route)
+ *   - GET /api/v1/tasks/{id} returns the task object (client + project
+ *     embedded); entity IDs are STRINGS ("Opnel5aKBz"), not numbers
+ *   - task rate: task.rate > 0, else project.task_rate > 0 (Task::getRate)
+ *   - /api/v1/statics → { currencies: [{id, code, symbol, …}], … }
+ *
+ * Manual override: /invoiceninja status | start | stop | add [project name]
+ *                     | token <IN v5 API token>
+ * Tests: vitest .pi/extensions/invoiceninja/index.test.ts
+ */
+
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readSync,
+  readdirSync,
+  statSync,
+} from "node:fs";
+import path from "node:path";
+import {
+  clearGlobalSettingsDocCache,
+  getAgentDir,
+  resolveLittleCoderSettings,
+  updateGlobalSettings,
+} from "../_shared/little-coder-settings.mjs";
+import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
+
+// ─────────────────────────── constants ───────────────────────────
+
+/** Footer status key — sorts just before the `store` display. */
+const STATUS_KEY = "session-store-ai";
+/** How often the footer total is refreshed from the task's time_log. */
+const REFRESH_MS = 30_000;
+/** How long a resolved project/task target stays cached. */
+const RESOLVE_TTL_MS = 10 * 60_000;
+/** How long the statics (currency) cache stays fresh. */
+const STATIC_TTL_MS = 60 * 60_000;
+/** Per-request API timeout. */
+const API_TIMEOUT_MS = 10_000;
+/** Hard cap on a response body (read in chunks; abort when exceeded). */
+const MAX_BODY_BYTES = 1024 * 1024;
+/** Hard page cap for list pagination (20 × 200 = 4000 items). */
+const MAX_PAGES = 20;
+const DEFAULT_API_BASE = "https://in.mortimer.website";
+
+export type Period = "today" | "week" | "month" | "overall";
+const PERIODS: readonly Period[] = ["today", "week", "month", "overall"];
+
+export interface InvoiceNinjaConfig {
+  enabled: boolean;
+  apiBase: string;
+  apiKey: string;
+  /** cwd path prefix (or exact cwd) → InvoiceNinja project name. */
+  projects: Record<string, string>;
+  taskPrefix: string;
+  period: Period;
+  includeBilled: boolean;
+}
+
+interface InProject {
+  id: string;
+  name?: string;
+  is_deleted?: boolean;
+  task_rate?: number;
+  client_id?: string;
+}
+
+interface InClient {
+  id: string;
+  name?: string;
+  currency_id?: number;
+  settings?: { currency_id?: number };
+}
+
+interface InTask {
+  id: string;
+  description?: string;
+  rate?: number;
+  is_running?: boolean;
+  is_deleted?: boolean;
+  invoice_id?: string;
+  client_id?: string;
+  project_id?: string;
+  time_log?: unknown;
+  client?: InClient;
+  /** Single-task responses embed the parent project (list items may not). */
+  project?: InProject;
+}
+
+interface ResolvedTarget {
+  taskId: string;
+  projectId?: string;
+  /** task.rate, else project.task_rate, else 0. */
+  taskRate: number;
+  projectName?: string;
+  clientName?: string;
+  clientCurrencyId?: number;
+  resolvedAt: number;
+}
+
+type DisplayState =
+  | { kind: "off" }
+  | { kind: "no-key" }
+  | { kind: "no-project" }
+  | {
+      kind: "ready";
+      seconds: number;
+      cash: number | null;
+      currency: string;
+      tracking: boolean;
+      billedHidden: boolean;
+    }
+  | { kind: "error"; message: string };
+
+// ─────────────────── pure helpers (unit-tested) ───────────────────
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function stripTrailingSlashes(v: string): string {
+  return v.replace(/\/+$/, "");
+}
+
+function parsePeriod(v: unknown): Period {
+  return typeof v === "string" && (PERIODS as readonly string[]).includes(v)
+    ? (v as Period)
+    : "today";
+}
+
+/**
+ * Parse the `little_coder.invoiceninja` config block. Fail-safe: every
+ * invalid/missing field falls back to a default; never throws.
+ */
+export function parseInvoiceNinjaConfig(raw: unknown): InvoiceNinjaConfig {
+  const o = isPlainObject(raw) ? raw : {};
+  const display = isPlainObject(o.display) ? o.display : {};
+  const rawProjects = isPlainObject(o.projects) ? o.projects : {};
+  const projects: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawProjects)) {
+    if (typeof v === "string" && v.trim() && k.trim()) {
+      projects[k.trim()] = v.trim();
+    }
+  }
+  const apiBase =
+    typeof o.api_base === "string" && o.api_base.trim()
+      ? stripTrailingSlashes(o.api_base.trim())
+      : DEFAULT_API_BASE;
+  return {
+    // Opt-in: a fresh invoiceninja block (no explicit `enabled: true`) is
+    // entirely off — only the literal boolean true enables the extension.
+    enabled: o.enabled === true,
+    apiBase,
+    apiKey: typeof o.api_key === "string" ? o.api_key.trim() : "",
+    projects,
+    taskPrefix:
+      typeof o.task_prefix === "string" && o.task_prefix.trim()
+        ? o.task_prefix.trim()
+        : "AI",
+    period: parsePeriod(display.period),
+    includeBilled: display.include_billed === true,
+  };
+}
+
+/**
+ * Match cwd against the projects map: exact match or longest configured
+ * path prefix (keys and cwd are resolved to absolute paths first).
+ */
+export function matchProjectForCwd(
+  projects: Record<string, string>,
+  cwd: string,
+): { key: string; name: string } | null {
+  let absCwd: string;
+  try {
+    absCwd = path.resolve(cwd);
+  } catch {
+    return null;
+  }
+  let best: { key: string; absKey: string; name: string } | null = null;
+  for (const [key, name] of Object.entries(projects)) {
+    let absKey: string;
+    try {
+      absKey = path.resolve(key);
+    } catch {
+      continue;
+    }
+    const hit = absCwd === absKey || absCwd.startsWith(absKey + path.sep);
+    if (hit && (!best || absKey.length > best.absKey.length)) {
+      best = { key, absKey, name };
+    }
+  }
+  return best ? { key: best.key, name: best.name } : null;
+}
+
+/** Unix seconds at which the configured period began (local time; week = Monday). */
+export function periodStartSec(
+  period: Period,
+  nowMs: number = Date.now(),
+): number {
+  if (period === "overall") return 0;
+  const d = new Date(nowMs);
+  d.setHours(0, 0, 0, 0);
+  if (period === "week") {
+    const day = d.getDay(); // 0 = Sunday … 6 = Saturday
+    d.setDate(d.getDate() - ((day + 6) % 7));
+  } else if (period === "month") {
+    d.setDate(1);
+  }
+  return Math.floor(d.getTime() / 1000);
+}
+
+export type TimeLogEntry = readonly unknown[];
+
+/** Parse a task's time_log (JSON string or array) into a safe entry list. */
+export function parseTimeLog(raw: unknown): TimeLogEntry[] {
+  let arr: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      arr = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(arr)) return [];
+  return arr.filter(
+    (e): e is TimeLogEntry => Array.isArray(e) && e.length >= 2,
+  );
+}
+
+/**
+ * Total seconds of logged [start, end] intervals within [fromSec, nowSec]
+ * (clamped). Running entries (end === 0) contribute 0; invalid or negative
+ * intervals are ignored. A 5-minute slack is allowed for clock skew.
+ */
+export function sumPeriodSeconds(
+  log: readonly TimeLogEntry[],
+  fromSec: number,
+  nowSec: number,
+): number {
+  let total = 0;
+  for (const e of log) {
+    const start = Number(e[0]);
+    if (!Number.isFinite(start) || start <= 0) continue;
+    if (e[1] === 0) continue; // still running
+    const end = Number(e[1]);
+    if (!Number.isFinite(end)) continue;
+    const s = Math.max(start, fromSec);
+    const t = Math.min(end, nowSec + 300);
+    if (t > s) total += t - s;
+  }
+  return Math.max(0, Math.round(total));
+}
+
+/** "1d 2h" / "2h 05m" / "45m" / "0m" */
+export function fmtDuration(totalSec: number): string {
+  const sec = Math.max(0, Math.floor(totalSec));
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  return `${m}m`;
+}
+
+export function formatMoney(amount: number, symbol: string): string {
+  return `${symbol}${amount.toFixed(2)}`;
+}
+
+/**
+ * Start timestamp (epoch seconds) of the most recent still-open time_log
+ * entry (end === 0 / null), or null when there is none.
+ */
+export function openEntrySinceSec(raw: unknown): number | null {
+  let since: number | null = null;
+  for (const e of parseTimeLog(raw)) {
+    if (e[1] !== 0 && e[1] !== null && e[1] !== undefined) continue;
+    const start = Number(e[0]);
+    if (!Number.isFinite(start) || start <= 0) continue;
+    since = start;
+  }
+  return since;
+}
+
+/** First (header) line of a session JSONL file, or null. */
+function sessionFirstLine(file: string): string | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(file, "r");
+    const buf = Buffer.alloc(8192);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    const text = buf.subarray(0, n).toString("utf8");
+    const i = text.indexOf("\n");
+    return i >= 0 ? text.slice(0, i) : text;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // already closed
+      }
+    }
+  }
+}
+
+/**
+ * Estimate when the last pi session in `cwd` actually ended (epoch ms):
+ * the newest `<agent dir>/sessions/<sanitized cwd>/*.jsonl` file that
+ * predates `beforeMs` by at least 30 s (so the just-started session's file
+ * does not count) and whose header line confirms the cwd. Suggests the
+ * likely real end time for a dangling entry closed after a crash.
+ * Returns null when unknown.
+ */
+export function estimateLastActivityMs(
+  cwd: string,
+  beforeMs: number,
+): number | null {
+  let best: number | null = null;
+  try {
+    // Mirror pi's session-dir encoding EXACTLY (pi-coding-agent
+    // dist/core/session-manager.js, getDefaultSessionDirPath):
+    //   safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`
+    // i.e. double dashes at BOTH ends: /home/tom → "--home-tom--".
+    // Do not "simplify" this — pi will not find the dir on drift.
+    const safePath = `--${path
+      .resolve(cwd)
+      .replace(/^[/\\]/, "")
+      .replace(/[/\\:]/g, "-")}--`;
+    const dir = path.join(getAgentDir(), "sessions", safePath);
+    if (!existsSync(dir)) return null;
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".jsonl")) continue;
+      const file = path.join(dir, name);
+      const st = statSync(file);
+      if (st.mtimeMs >= beforeMs - 30_000) continue;
+      const head = sessionFirstLine(file);
+      if (!head) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(head);
+      } catch {
+        continue;
+      }
+      if (!isPlainObject(parsed) || parsed["cwd"] !== cwd) continue;
+      if (best === null || st.mtimeMs > best) best = st.mtimeMs;
+    }
+  } catch {
+    return null;
+  }
+  return best;
+}
+
+// ─────────────────────── IN v5 API client ───────────────────────
+
+class InApiError extends Error {
+  status: number;
+  constructor(status: number, detail?: string) {
+    super(detail || `HTTP ${status}`);
+    this.name = "InApiError";
+    this.status = status;
+  }
+}
+
+interface ListResponse {
+  data?: unknown;
+  meta?: { pagination?: { total_pages?: unknown } };
+}
+
+/**
+ * Read a response body as text, bounded at MAX_BODY_BYTES: read in chunks
+ * and abort once the cap is exceeded (a hostile/misconfigured endpoint
+ * cannot exhaust memory with an unbounded body).
+ */
+async function readBoundedBody(res: Response): Promise<string> {
+  const body = res.body as
+    | (ReadableStream<Uint8Array> & { getReader?: () => unknown })
+    | null
+    | undefined;
+  const reader =
+    body && typeof body.getReader === "function"
+      ? (body.getReader() as ReadableStreamDefaultReader<Uint8Array>)
+      : undefined;
+  if (!reader) return res.text();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let oversized = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          oversized = true;
+          break;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try {
+      // Release the socket instead of letting it linger until GC.
+      if (oversized && typeof reader.cancel === "function") {
+        await reader.cancel().catch(() => undefined);
+      }
+    } catch {
+      // best-effort
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // already released
+    }
+  }
+  if (oversized) throw new InApiError(0, "response too large");
+  const bytes = Buffer.concat(
+    chunks.map((c) => Buffer.from(c)),
+    total,
+  );
+  return bytes.toString("utf8");
+}
+
+async function inFetch(
+  cfg: InvoiceNinjaConfig,
+  method: "GET" | "POST",
+  apiPath: string,
+  body?: unknown,
+): Promise<unknown> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${cfg.apiBase}${apiPath}`, {
+      method,
+      headers: {
+        "X-Api-Token": cfg.apiKey, // v5: X-Api-Key → 403!
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    const text = await readBoundedBody(res);
+    if (!res.ok) {
+      throw new InApiError(res.status, text.slice(0, 200));
+    }
+    return JSON.parse(text);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Page through a list endpoint (per_page=200), capped at MAX_PAGES. */
+async function inListAll(
+  cfg: InvoiceNinjaConfig,
+  apiPath: string,
+): Promise<Record<string, unknown>[]> {
+  const out: Record<string, unknown>[] = [];
+  const sep = apiPath.includes("?") ? "&" : "?";
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const data = (await inFetch(
+      cfg,
+      "GET",
+      `${apiPath}${sep}per_page=200&page=${page}`,
+    )) as ListResponse;
+    const items = Array.isArray(data?.data) ? data.data : [];
+    out.push(...(items as Record<string, unknown>[]));
+    const totalPages = Number(data?.meta?.pagination?.total_pages ?? 1);
+    if (items.length === 0 || page >= Math.min(totalPages || 1, MAX_PAGES)) {
+      break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Fetch one task by id (the hot path — replaces the old paginated list
+ * walk). The response is a bare task object with `client`/`project`
+ * embedded; a `{data: …}` wrapper is also accepted (same unwrap as
+ * create). Returns null on a malformed (non-task) payload.
+ */
+async function fetchTaskById(
+  cfg: InvoiceNinjaConfig,
+  taskId: string,
+): Promise<InTask | null> {
+  const raw = await inFetch(
+    cfg,
+    "GET",
+    `/api/v1/tasks/${encodeURIComponent(taskId)}`,
+  );
+  return unwrapTask(raw);
+}
+
+function unwrapTask(raw: unknown): InTask | null {
+  const t =
+    isPlainObject(raw) && isPlainObject(raw["data"]) ? raw["data"] : raw;
+  if (!isPlainObject(t) || typeof t["id"] !== "string" || !t["id"]) return null;
+  return t as unknown as InTask;
+}
+
+function prefixMatch(description: string | undefined, prefix: string): boolean {
+  return (description ?? "")
+    .trim()
+    .toLowerCase()
+    .startsWith(prefix.toLowerCase());
+}
+
+function clientCurrencyId(client: InClient | undefined): number | undefined {
+  const c = client?.currency_id ?? client?.settings?.currency_id;
+  return typeof c === "number" && c > 0 ? c : undefined;
+}
+
+/** Effective rate of a fetched task: task.rate, else its embedded project's
+ * task_rate, else the resolve-time fallback. */
+function effectiveTaskRate(task: InTask, fallback: number): number {
+  const r = Number(task.rate);
+  if (Number.isFinite(r) && r > 0) return r;
+  const pr = Number(task.project?.task_rate);
+  if (Number.isFinite(pr) && pr > 0) return pr;
+  return fallback;
+}
+
+function shortErr(e: unknown): string {
+  if (e instanceof InApiError) return `api ${e.status}`;
+  if (e instanceof Error && e.name === "AbortError") return "timeout";
+  return "error";
+}
+
+/**
+ * True in a subagent child process (a full pi process spawned by the
+ * subagent runner — same cwd, same bundled extensions). The parent's open
+ * timer entry spans the child's wall time, so a child must neither
+ * crash-heal nor open/stop entries of its own: it contributes nothing.
+ */
+function isSubagentProcess(): boolean {
+  return Boolean(
+    process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH,
+  );
+}
+
+// ─────────────────────── extension state ───────────────────────
+
+export default function (pi: ExtensionAPI): void {
+  // Timer state (this pi process == one session).
+  let tracking: { taskId: string; startedAt: number } | null = null;
+  let runActive = false;
+  let runGen = 0;
+  /** Task the most recent start attempt targeted (stop safety net). */
+  let lastStartTaskId: string | null = null;
+  let refreshTimer: ReturnType<typeof setInterval> | null = null;
+  let lastStatusText: string | undefined = undefined;
+  let displayState: DisplayState = { kind: "off" };
+  /** In-flight guard: a new refresh tick while one is running is
+   * coalesced — a single follow-up refresh runs after it settles (trailing
+   * edge), so state changes are never lost for up to an interval. */
+  let refreshInFlight = false;
+  let refreshQueued = false;
+  /** Serialized timer operations (start/stop can never interleave). */
+  let opChain: Promise<unknown> = Promise.resolve();
+  const resolutionCache = new Map<string, ResolvedTarget>();
+  const currencyCache = { at: 0, map: new Map<number, string>() };
+  const notifiedOnce = new Set<string>();
+  /** Single-flight: concurrent resolves for the same key share one promise. */
+  const resolving = new Map<string, Promise<ResolvedTarget | null>>();
+
+  function timerOp<T>(fn: () => Promise<T>): Promise<T> {
+    const run = opChain.then(fn);
+    opChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  // ─────────────────────── config ───────────────────────
+
+  /**
+   * Per-key pick: the first scope (in order) whose `invoiceninja` block
+   * HAS the key wins. undefined when no scope has it.
+   */
+  function pickKey(
+    scopes: Array<Record<string, unknown> | null>,
+    field: string,
+  ): unknown {
+    for (const scope of scopes) {
+      const ns = scope ? scope["invoiceninja"] : undefined;
+      if (isPlainObject(ns) && ns[field] !== undefined) return ns[field];
+    }
+    return undefined;
+  }
+
+  /**
+   * Assemble the config from per-key resolution:
+   *   - enabled / projects / task_prefix / display: first of the given
+   *     scopes that has the key (caller decides whether the per-repo scope
+   *     participates — it does only when the project is trusted);
+   *   - api_key / api_base: env first, then the non-repo scopes only —
+   *     the per-repo scope NEVER supplies credentials.
+   */
+  function buildConfig(
+    project: Record<string, unknown> | null,
+    global: Record<string, unknown> | null,
+    pkg: Record<string, unknown> | null,
+  ): InvoiceNinjaConfig {
+    const cfg = parseInvoiceNinjaConfig({
+      enabled: pickKey([project, global, pkg], "enabled"),
+      projects: pickKey([project, global, pkg], "projects"),
+      task_prefix: pickKey([project, global, pkg], "task_prefix"),
+      display: pickKey([project, global, pkg], "display"),
+    });
+    // Credentials: env > user (agent dir) > pkg — never the repo scope.
+    const credsScopes = [global, pkg];
+    const envKey = (process.env.IN_AI_API_KEY ?? "").trim();
+    if (envKey) {
+      cfg.apiKey = envKey;
+    } else {
+      const v = pickKey(credsScopes, "api_key");
+      if (typeof v === "string" && v.trim()) cfg.apiKey = v.trim();
+    }
+    const envBase = (process.env.IN_API_BASE ?? "").trim();
+    if (envBase) {
+      cfg.apiBase = stripTrailingSlashes(envBase);
+    } else if (cfg.apiBase === DEFAULT_API_BASE) {
+      const v = pickKey(credsScopes, "api_base");
+      if (typeof v === "string" && v.trim()) {
+        cfg.apiBase = stripTrailingSlashes(v.trim());
+      }
+    }
+    return cfg;
+  }
+
+  /**
+   * Read the effective config (hot-reloaded from settings.json on every
+   * call). Returns cfg=null when the extension is inactive: "no-key" when
+   * enabled but no API key is available, otherwise off/hidden.
+   */
+  function readConfig(ctx: ExtensionContext): {
+    cfg: InvoiceNinjaConfig | null;
+    whyOff: "no-key" | null;
+  } {
+    try {
+      const resolved = resolveLittleCoderSettings(ctx.cwd);
+      // Fail-closed project trust (shared matrix — same as
+      // permission-gate): an untrusted repo's settings scope is ignored
+      // entirely.
+      const trusted = isProjectTrustedFailClosed(
+        ctx.cwd,
+        resolved.defaultProjectTrust,
+      );
+      const project = trusted ? resolved.project : null;
+      const scopes = [project, resolved.global, resolved.pkg];
+      const present = scopes.some(
+        (s) => s !== null && isPlainObject(s) && "invoiceninja" in s,
+      );
+      if (!present) return { cfg: null, whyOff: null };
+      const cfg = buildConfig(project, resolved.global, resolved.pkg);
+      if (!cfg.enabled) return { cfg: null, whyOff: null };
+      if (!cfg.apiKey) return { cfg: null, whyOff: "no-key" };
+      return { cfg, whyOff: null };
+    } catch {
+      return { cfg: null, whyOff: null };
+    }
+  }
+
+  /**
+   * Credentials-only config (env + user/pkg scope — never repo scope) for
+   * the disable-mid-run best-effort stop. Null when no key is available —
+   * then the server-side timer self-heals at the next session_start heal.
+   */
+  function stopCredentialsCfg(
+    ctx: ExtensionContext,
+  ): InvoiceNinjaConfig | null {
+    try {
+      const resolved = resolveLittleCoderSettings(ctx.cwd);
+      const cfg = buildConfig(null, resolved.global, resolved.pkg);
+      return cfg.apiKey ? cfg : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // ─────────────────────── resolution ───────────────────────
+
+  function cachedTarget(
+    cfg: InvoiceNinjaConfig,
+    cwd: string,
+    projectName: string,
+  ): ResolvedTarget | null {
+    // The key includes the project NAME, so editing `projects` to point
+    // this cwd at a different project cannot hit a stale target.
+    const hit = resolutionCache.get(`${cfg.apiBase}\0${cwd}\0${projectName}`);
+    if (hit && Date.now() - hit.resolvedAt < RESOLVE_TTL_MS) return hit;
+    return null;
+  }
+
+  function storeTarget(
+    cfg: InvoiceNinjaConfig,
+    cwd: string,
+    projectName: string,
+    target: ResolvedTarget,
+  ): void {
+    resolutionCache.set(`${cfg.apiBase}\0${cwd}\0${projectName}`, target);
+  }
+
+  function targetFromTask(
+    task: InTask,
+    project: InProject | null,
+  ): ResolvedTarget {
+    const rate =
+      Number(task.rate) > 0
+        ? Number(task.rate)
+        : project && Number(project.task_rate) > 0
+          ? Number(project.task_rate)
+          : 0;
+    return {
+      taskId: task.id,
+      projectId: project?.id,
+      taskRate: rate,
+      projectName: project?.name,
+      clientName: task.client?.name,
+      clientCurrencyId: clientCurrencyId(task.client),
+      resolvedAt: Date.now(),
+    };
+  }
+
+  /**
+   * Resolve what to track for cwd: `projects` map → project name → AI task
+   * in that project (auto-created once when missing). The initial resolve
+   * (unknown task id) is where the paginated list is still needed.
+   */
+  async function resolveTarget(
+    cfg: InvoiceNinjaConfig,
+    cwd: string,
+    ctx: ExtensionContext,
+  ): Promise<ResolvedTarget | null> {
+    const match = matchProjectForCwd(cfg.projects, cwd);
+    if (!match) return null;
+    const projects = (await inListAll(
+      cfg,
+      "/api/v1/projects",
+    )) as unknown as InProject[];
+    const project = projects.find(
+      (p) =>
+        !p.is_deleted &&
+        (p.name ?? "").trim().toLowerCase() === match.name.trim().toLowerCase(),
+    );
+    if (!project) {
+      notifyOnce(
+        ctx,
+        `project:${match.name}`,
+        `invoiceninja: project "${match.name}" not found — check the name (settings: little_coder.invoiceninja.projects)`,
+        "warning",
+      );
+      return null;
+    }
+    const tasks = (await inListAll(
+      cfg,
+      `/api/v1/tasks?project_tasks=${encodeURIComponent(project.id)}&include=client`,
+    )) as unknown as InTask[];
+    let task = tasks.find(
+      (t) => !t.is_deleted && prefixMatch(t.description, cfg.taskPrefix),
+    );
+    if (!task) {
+      const created = (await inFetch(cfg, "POST", "/api/v1/tasks/create", {
+        client_id: project.client_id,
+        project_id: project.id,
+        description: cfg.taskPrefix,
+      })) as { id?: string };
+      if (!created?.id) {
+        notifyOnce(
+          ctx,
+          `create:${project.id}`,
+          "invoiceninja: could not create the AI task (see InvoiceNinja for details)",
+          "error",
+        );
+        return null;
+      }
+      task = {
+        id: created.id,
+        description: cfg.taskPrefix,
+        project_id: project.id,
+        client_id: project.client_id,
+      };
+      notifyOnce(
+        ctx,
+        `created:${created.id}`,
+        `invoiceninja: created task "${cfg.taskPrefix}" in project "${project.name}"`,
+        "info",
+      );
+    }
+    return targetFromTask(task, project);
+  }
+
+  async function safeResolve(
+    cfg: InvoiceNinjaConfig,
+    cwd: string,
+    ctx: ExtensionContext,
+  ): Promise<ResolvedTarget | null> {
+    const match = matchProjectForCwd(cfg.projects, cwd);
+    if (!match) return null;
+    const key = `${cfg.apiBase}\0${cwd}\0${match.name}`;
+    const inflight = resolving.get(key);
+    if (inflight) return inflight;
+    const run = doSafeResolve(cfg, cwd, ctx, match.name).finally(() =>
+      resolving.delete(key),
+    );
+    resolving.set(key, run);
+    return run;
+  }
+
+  async function doSafeResolve(
+    cfg: InvoiceNinjaConfig,
+    cwd: string,
+    ctx: ExtensionContext,
+    projectName: string,
+  ): Promise<ResolvedTarget | null> {
+    try {
+      const target = await resolveTarget(cfg, cwd, ctx);
+      if (target) storeTarget(cfg, cwd, projectName, target);
+      return target;
+    } catch (e) {
+      if (e instanceof InApiError) {
+        if (e.status === 404) {
+          resolutionCache.delete(`${cfg.apiBase}\0${cwd}\0${projectName}`);
+        }
+        displayState = { kind: "error", message: `api ${e.status}` };
+      } else {
+        displayState = { kind: "error", message: shortErr(e) };
+      }
+      applyStatus(ctx);
+      return null;
+    }
+  }
+
+  /**
+   * Fetch the task a resolved target points at via a single
+   * GET /api/v1/tasks/{id} (no more paginated walk on the hot path).
+   * A 404 (task deleted server-side) evicts the resolution-cache entry so
+   * the caller falls back to the full resolve path (re-creates if needed).
+   */
+  async function getTaskSnapshot(
+    cfg: InvoiceNinjaConfig,
+    cwd: string,
+    projectName: string,
+    target: ResolvedTarget,
+  ): Promise<InTask | null> {
+    try {
+      return await fetchTaskById(cfg, target.taskId);
+    } catch (e) {
+      if (e instanceof InApiError && e.status === 404) {
+        resolutionCache.delete(`${cfg.apiBase}\0${cwd}\0${projectName}`);
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  // ─────────────────────── timer ops ───────────────────────
+
+  async function bulkAction(
+    cfg: InvoiceNinjaConfig,
+    action: "start" | "stop",
+    taskId: string,
+  ): Promise<void> {
+    await inFetch(cfg, "POST", "/api/v1/tasks/bulk", { action, ids: [taskId] });
+  }
+
+  function notifyOnce(
+    ctx: ExtensionContext,
+    key: string,
+    message: string,
+    type: "info" | "warning" | "error",
+  ): void {
+    if (!ctx.hasUI || notifiedOnce.has(key)) return;
+    notifiedOnce.add(key);
+    try {
+      ctx.ui.notify(message, type);
+    } catch {
+      // UI hiccup — never disturb the agent
+    }
+  }
+
+  /**
+   * Close a time entry that is still open on the task but not opened by us
+   * (dangling — crash / hard kill / manual use in the InvoiceNinja UI) so
+   * we always own at most one running entry. Returns true when something
+   * was closed.
+   */
+  async function closeDanglingIfRunning(
+    cfg: InvoiceNinjaConfig,
+    cwd: string,
+    projectName: string,
+    target: ResolvedTarget,
+    ctx: ExtensionContext,
+  ): Promise<boolean> {
+    const snap = await getTaskSnapshot(cfg, cwd, projectName, target);
+    if (!snap) throw new InApiError(0, "task snapshot failed");
+    if (!snap.is_running) return false;
+    const openSince = openEntrySinceSec(snap.time_log);
+    const closedAt = Date.now();
+    try {
+      await bulkAction(cfg, "stop", target.taskId);
+    } catch {
+      // proceed — the start below re-establishes a clean state
+    }
+    const gapMin =
+      openSince === null
+        ? null
+        : Math.round((closedAt / 1000 - openSince) / 60);
+    const sinceText =
+      openSince === null
+        ? ""
+        : ` (open since ${new Date(openSince * 1000).toLocaleString()})`;
+    const large = gapMin !== null && gapMin > 30;
+    let fixText = "";
+    if (large) {
+      // The close happens at heal time, so a long gap means the entry's end
+      // now over-counts: suggest the likely real end (last pi session in
+      // this cwd) to make fixing it in the InvoiceNinja UI a one-line edit.
+      const est = estimateLastActivityMs(ctx.cwd, closedAt);
+      const estText =
+        est !== null
+          ? ` — estimated actual end ≈ ${new Date(est).toLocaleString()}`
+          : "";
+      fixText = ` — closed at ${new Date(closedAt).toLocaleString()}${estText}; adjust the entry's end time in InvoiceNinja`;
+    }
+    notifyOnce(
+      ctx,
+      `dangling:${target.taskId}:${openSince ?? "unknown"}`,
+      `⚠️ invoiceninja: closed a dangling running entry on task ${target.taskId}${sinceText}${large ? fixText : ""}`,
+      large ? "warning" : "info",
+    );
+    return true;
+  }
+
+  function startTimerOp(
+    cfg: InvoiceNinjaConfig,
+    target: ResolvedTarget,
+    ctx: ExtensionContext,
+  ): Promise<void> {
+    lastStartTaskId = target.taskId;
+    return timerOp(async () => {
+      if (tracking?.taskId === target.taskId) return;
+      // Close a dangling open entry (crash / manual use) so we always own
+      // exactly one running entry.
+      await closeDanglingIfRunning(
+        cfg,
+        ctx.cwd,
+        target.projectName ?? "?",
+        target,
+        ctx,
+      );
+      await bulkAction(cfg, "start", target.taskId);
+      tracking = { taskId: target.taskId, startedAt: Date.now() };
+      notifyOnce(
+        ctx,
+        `start:${target.taskId}:${tracking.startedAt}`,
+        `⏱ invoiceninja: tracking started (project ${target.projectName ?? "n/a"}, task ${target.taskId})`,
+        "info",
+      );
+    });
+  }
+
+  function stopTimerOp(
+    cfg: InvoiceNinjaConfig,
+    ctx: ExtensionContext,
+    silent = false,
+  ): Promise<void> {
+    return timerOp(async () => {
+      const id = tracking?.taskId ?? lastStartTaskId;
+      if (!id) return;
+      const wasTracking = tracking?.taskId === id;
+      const startedAt = tracking?.startedAt;
+      tracking = null;
+      try {
+        await bulkAction(cfg, "stop", id);
+        // A SUCCESSFUL stop clears the remembered task id so the
+        // fire-and-forget session_shutdown stop (or a later op) is a
+        // no-op — exactly one bulk stop per run.
+        lastStartTaskId = null;
+        if (wasTracking && !silent) {
+          notifyOnce(
+            ctx,
+            `stop:${id}:${startedAt}`,
+            `⏱ invoiceninja: tracking stopped (task ${id})`,
+            "info",
+          );
+        }
+      } catch (e) {
+        if (wasTracking) {
+          notifyOnce(
+            ctx,
+            `stopfail:${id}:${startedAt}`,
+            `invoiceninja: stop failed: ${shortErr(e)} — the AI task may still be running`,
+            "error",
+          );
+        }
+      }
+    });
+  }
+
+  // ─────────────────────── display ───────────────────────
+
+  async function currencySymbol(
+    cfg: InvoiceNinjaConfig,
+    currencyId: number | undefined,
+  ): Promise<string> {
+    if (currencyId === undefined) return "";
+    if (
+      !currencyCache.map.has(currencyId) &&
+      Date.now() - currencyCache.at > STATIC_TTL_MS
+    ) {
+      try {
+        const data = (await inFetch(cfg, "GET", "/api/v1/statics")) as {
+          currencies?: Array<{ id?: number; symbol?: string }>;
+        };
+        for (const c of data?.currencies ?? []) {
+          if (typeof c?.id === "number" && typeof c?.symbol === "string") {
+            currencyCache.map.set(c.id, c.symbol);
+          }
+        }
+        currencyCache.at = Date.now();
+      } catch {
+        // best effort — the amount is shown without a symbol
+      }
+    }
+    return currencyCache.map.get(currencyId) ?? "";
+  }
+
+  function statusText(state: DisplayState): string | undefined {
+    switch (state.kind) {
+      case "off":
+        return undefined;
+      case "no-key":
+        return "ai: no key";
+      case "no-project":
+        return "ai: no project";
+      case "error":
+        return `ai: ! ${state.message}`;
+      case "ready": {
+        const dot = state.tracking ? "● " : "";
+        const time = fmtDuration(state.seconds);
+        if (state.cash === null) {
+          return `${dot}ai ${time}${state.billedHidden ? " (billed)" : ""}`;
+        }
+        const money = formatMoney(state.cash, state.currency);
+        return `${dot}ai ${time} (${money})${state.billedHidden ? " (billed)" : ""}`;
+      }
+    }
+  }
+
+  function applyStatus(ctx: ExtensionContext): void {
+    if (!ctx.hasUI) return;
+    const text = statusText(displayState);
+    if (text === lastStatusText) return;
+    lastStatusText = text ?? "";
+    try {
+      ctx.ui.setStatus(STATUS_KEY, text);
+    } catch {
+      // UI hiccup — never disturb the agent
+    }
+  }
+
+  async function refreshDisplay(ctx: ExtensionContext): Promise<void> {
+    if (refreshInFlight) {
+      refreshQueued = true;
+      return;
+    }
+    refreshInFlight = true;
+    try {
+      const { cfg, whyOff } = readConfig(ctx);
+      if (!cfg) {
+        displayState =
+          whyOff === "no-key" ? { kind: "no-key" } : { kind: "off" };
+        applyStatus(ctx);
+        return;
+      }
+      const match = matchProjectForCwd(cfg.projects, ctx.cwd);
+      if (!match) {
+        displayState = { kind: "no-project" };
+        applyStatus(ctx);
+        return;
+      }
+      try {
+        let target = cachedTarget(cfg, ctx.cwd, match.name);
+        if (!target) {
+          // Cold start (nothing resolved yet this process).
+          target = await safeResolve(cfg, ctx.cwd, ctx);
+        }
+        let snap = target
+          ? await getTaskSnapshot(cfg, ctx.cwd, match.name, target)
+          : null;
+        if (target && !snap) {
+          // Cached task 404'd server-side → the cache entry was evicted
+          // above; fall back to the full resolve (re-creates if needed).
+          target = await safeResolve(cfg, ctx.cwd, ctx);
+          snap = target
+            ? await getTaskSnapshot(cfg, ctx.cwd, match.name, target)
+            : null;
+        }
+        if (!target || !snap) {
+          if (displayState.kind !== "error") {
+            displayState = { kind: "error", message: "no AI task" };
+          }
+          applyStatus(ctx);
+          return;
+        }
+        const nowMs = Date.now();
+        const nowSec = Math.floor(nowMs / 1000);
+        let seconds = sumPeriodSeconds(
+          parseTimeLog(snap.time_log),
+          periodStartSec(cfg.period, nowMs),
+          nowSec,
+        );
+        const billedHidden = !!snap.invoice_id && !cfg.includeBilled;
+        let cash: number | null = null;
+        let symbol = "";
+        if (billedHidden) {
+          seconds = 0; // the task's time was invoiced in one go
+        } else if (seconds > 0) {
+          const rate = effectiveTaskRate(snap, target.taskRate);
+          if (rate > 0) {
+            cash = (seconds / 3600) * rate;
+            symbol = await currencySymbol(
+              cfg,
+              clientCurrencyId(snap.client) ?? target.clientCurrencyId,
+            );
+          }
+        }
+        displayState = {
+          kind: "ready",
+          seconds,
+          cash,
+          currency: symbol,
+          tracking: tracking?.taskId === target.taskId,
+          billedHidden,
+        };
+      } catch (e) {
+        displayState = { kind: "error", message: shortErr(e) };
+      }
+      applyStatus(ctx);
+    } finally {
+      refreshInFlight = false;
+      if (refreshQueued) {
+        refreshQueued = false;
+        void refreshDisplay(ctx).catch(() => undefined);
+      }
+    }
+  }
+
+  function ensureRefreshTimer(ctx: ExtensionContext): void {
+    if (refreshTimer) return;
+    refreshTimer = setInterval(() => {
+      void refreshDisplay(ctx).catch(() => undefined);
+    }, REFRESH_MS);
+    (refreshTimer as { unref?: () => void }).unref?.();
+  }
+
+  function stopRefreshTimer(): void {
+    if (refreshTimer) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+  }
+
+  // ─────────────────────── events ───────────────────────
+
+  /**
+   * Best-effort stop of an in-flight timer when the config later resolves
+   * disabled/removed: uses the remembered task target plus env/user-scope
+   * credentials. Fail-safe — never throws; when no credentials are left,
+   * the server-side timer self-heals at the next session_start heal.
+   */
+  function stopIfTrackingMidDisable(ctx: ExtensionContext): void {
+    if (!tracking && !lastStartTaskId) return;
+    const stopCfg = stopCredentialsCfg(ctx);
+    if (stopCfg) {
+      void stopTimerOp(stopCfg, ctx, true).catch(() => undefined);
+    }
+  }
+
+  pi.on("session_start", (_event, ctx) => {
+    stopRefreshTimer();
+    lastStatusText = undefined;
+    ensureRefreshTimer(ctx);
+    void refreshDisplay(ctx).catch(() => undefined);
+    // Subagent child: the parent owns the timer (see agent_start) — no
+    // crash heal here, it would close the parent's LIVE entry.
+    if (isSubagentProcess()) return;
+    // Crash heal: a hard kill (SIGKILL / power loss) leaves the task's
+    // time entry open — no in-process hook can run at crash time, so close
+    // the dangling entry at launch instead (it is re-checked before every
+    // start as well).
+    void (async () => {
+      const { cfg } = readConfig(ctx);
+      if (!cfg) return;
+      const match = matchProjectForCwd(cfg.projects, ctx.cwd);
+      if (!match) return;
+      const target =
+        cachedTarget(cfg, ctx.cwd, match.name) ??
+        (await safeResolve(cfg, ctx.cwd, ctx));
+      if (!target) return;
+      await closeDanglingIfRunning(cfg, ctx.cwd, match.name, target, ctx).catch(
+        () => undefined,
+      );
+    })();
+  });
+
+  // Agent actually starts working → own the task timer for the run.
+  pi.on("agent_start", (_event, ctx) => {
+    if (isSubagentProcess()) return; // subagent: the parent owns the timer
+    runActive = true;
+    runGen += 1;
+    const myGen = runGen;
+    void (async () => {
+      const { cfg } = readConfig(ctx);
+      if (!cfg) return;
+      const match = matchProjectForCwd(cfg.projects, ctx.cwd);
+      if (!match) return;
+      const target =
+        cachedTarget(cfg, ctx.cwd, match.name) ??
+        (await safeResolve(cfg, ctx.cwd, ctx));
+      // myGen/runActive re-check: agent_settled may have queued its stop
+      // while resolution was still in flight (serialized opChain then runs
+      // the stop first). The one remaining race — settling in the
+      // micro-window AFTER this guard passes — can leave a seconds-long
+      // spurious entry; acceptable for fire-and-forget resolution.
+      if (!target || myGen !== runGen || !runActive) return;
+      try {
+        await startTimerOp(cfg, target, ctx);
+        void refreshDisplay(ctx).catch(() => undefined);
+      } catch (e) {
+        displayState = { kind: "error", message: shortErr(e) };
+        applyStatus(ctx);
+        notifyOnce(
+          ctx,
+          `startfail:${target.taskId}:${Date.now()}`,
+          `invoiceninja: start failed: ${shortErr(e)}`,
+          "error",
+        );
+      }
+    })();
+  });
+
+  // Agent fully done (no auto-continuation) → release the task timer.
+  pi.on("agent_settled", (_event, ctx) => {
+    if (isSubagentProcess()) return; // subagent: the parent owns the timer
+    runActive = false;
+    void (async () => {
+      const { cfg } = readConfig(ctx);
+      if (cfg) {
+        await stopTimerOp(cfg, ctx).catch(() => undefined);
+      } else {
+        // Config disabled/removed mid-run → best-effort stop with the
+        // remembered target (or self-heal at the next session_start heal
+        // when no credentials are left).
+        stopIfTrackingMidDisable(ctx);
+      }
+      void refreshDisplay(ctx).catch(() => undefined);
+    })();
+  });
+
+  pi.on("session_shutdown", (_event, ctx) => {
+    stopRefreshTimer();
+    if (isSubagentProcess()) return; // subagent: the parent owns the timer
+    runActive = false;
+    void (async () => {
+      const { cfg } = readConfig(ctx);
+      if (cfg) {
+        await stopTimerOp(cfg, ctx, true).catch(() => undefined);
+      } else {
+        stopIfTrackingMidDisable(ctx);
+      }
+    })();
+  });
+
+  // ─────────────────────── command ───────────────────────
+
+  pi.registerCommand("invoiceninja", {
+    description:
+      "InvoiceNinja time tracking: status | start | stop | add [project name] | token <IN v5 API token>",
+    handler: async (args, ctx) => {
+      // pi always passes a string ("" for a bare /invoiceninja) — an empty
+      // argument means "status".
+      const trimmed = args.trim();
+      const first = trimmed.split(/\s+/)[0] || "status";
+      const sub = first.toLowerCase();
+      const rest = trimmed.slice(first.length).trim();
+      const { cfg } = readConfig(ctx);
+      const cwd = ctx.cwd;
+
+      if (sub === "status") {
+        const lines = ["invoiceninja:"];
+        if (!cfg) {
+          lines.push(
+            "  inactive — no little_coder.invoiceninja config (or enabled: false)",
+          );
+        } else {
+          const match = matchProjectForCwd(cfg.projects, cwd);
+          lines.push(`  api         ${cfg.apiBase}`);
+          lines.push(`  key         ${cfg.apiKey ? "set" : "MISSING"}`);
+          lines.push(
+            `  display     period=${cfg.period} include_billed=${cfg.includeBilled}`,
+          );
+          lines.push(
+            `  mapping     ${
+              match ? `${match.key} → "${match.name}"` : "none for this cwd"
+            }`,
+          );
+          if (match) {
+            const target = cachedTarget(cfg, cwd, match.name);
+            if (target) {
+              lines.push(
+                `  resolved    task ${target.taskId}${target.projectName ? ` (project "${target.projectName}")` : ""} rate=${target.taskRate || "?"}`,
+              );
+            }
+          }
+          lines.push(
+            `  timer       ${tracking ? `RUNNING (task ${tracking.taskId})` : "stopped"}`,
+          );
+          lines.push(`  footer      ${statusText(displayState) ?? "(hidden)"}`);
+        }
+        try {
+          ctx.ui.notify(lines.join("\n"), "info");
+        } catch {
+          // non-UI mode
+        }
+        return;
+      }
+
+      if (sub === "token") {
+        // Works even while inactive — this is the FIRST setup step, so it
+        // must not require an enabled config. Writes api_key to the USER
+        // (agent-dir) scope only: the per-repo scope never supplies
+        // credentials, and this write goes to the user file, not the repo.
+        const value = rest.trim();
+        if (!value) {
+          ctx.ui.notify(
+            "invoiceninja: usage: /invoiceninja token <IN v5 API token>",
+            "warning",
+          );
+          return;
+        }
+        try {
+          const result = await updateGlobalSettings((doc) => {
+            const lc = isPlainObject(doc["little_coder"])
+              ? doc["little_coder"]
+              : {};
+            const ns = isPlainObject(lc["invoiceninja"])
+              ? lc["invoiceninja"]
+              : {};
+            doc["little_coder"] = {
+              ...lc,
+              invoiceninja: { ...ns, api_key: value },
+            };
+          });
+          if (!result.ok) {
+            ctx.ui.notify(
+              `invoiceninja: settings write failed (${result.path}): ${result.error ?? "unknown error"}`,
+              "error",
+            );
+            return;
+          }
+          clearGlobalSettingsDocCache();
+          // Never echo the token back whole — last 4 chars only.
+          const masked = value.length > 8 ? `…${value.slice(-4)}` : "(set)";
+          const { cfg: nowCfg } = readConfig(ctx);
+          const tail = nowCfg
+            ? " — active"
+            : " — also set `enabled: true` (and a projects mapping) to activate";
+          ctx.ui.notify(
+            `invoiceninja: API key ${masked} set in ${result.path}${tail}`,
+            "info",
+          );
+        } catch (e) {
+          ctx.ui.notify(`invoiceninja: token failed: ${shortErr(e)}`, "error");
+        }
+        return;
+      }
+
+      if (!cfg) {
+        ctx.ui.notify(
+          "invoiceninja: inactive — configure little_coder.invoiceninja in settings.json (see extension header)",
+          "warning",
+        );
+        return;
+      }
+      if (sub === "add") {
+        // Map this cwd to a project. The name is validated against the API
+        // first, so the user gets explicit found / not-found feedback.
+        const name = rest || path.basename(cwd);
+        try {
+          const projects = (await inListAll(
+            cfg,
+            "/api/v1/projects",
+          )) as unknown as InProject[];
+          const live = projects.filter((p) => !p.is_deleted);
+          const project = live.find(
+            (p) =>
+              (p.name ?? "").trim().toLowerCase() === name.trim().toLowerCase(),
+          );
+          if (!project) {
+            const avail =
+              live.map((p) => String(p.name ?? "?")).join(", ") ||
+              "(no projects)";
+            ctx.ui.notify(
+              `invoiceninja: project "${name}" not found (available: ${avail})`,
+              "error",
+            );
+            return;
+          }
+          const key = path.resolve(cwd);
+          const result = await updateGlobalSettings((doc) => {
+            const lc = isPlainObject(doc["little_coder"])
+              ? doc["little_coder"]
+              : {};
+            const ns = isPlainObject(lc["invoiceninja"])
+              ? lc["invoiceninja"]
+              : {};
+            const projectsMap = isPlainObject(ns["projects"])
+              ? ns["projects"]
+              : {};
+            projectsMap[key] = name;
+            doc["little_coder"] = {
+              ...lc,
+              invoiceninja: { ...ns, projects: projectsMap },
+            };
+          });
+          if (!result.ok) {
+            ctx.ui.notify(
+              `invoiceninja: settings write failed (${result.path}): ${result.error ?? "unknown error"}`,
+              "error",
+            );
+            return;
+          }
+          clearGlobalSettingsDocCache();
+          const tasks = (await inListAll(
+            cfg,
+            `/api/v1/tasks?project_tasks=${encodeURIComponent(project.id)}`,
+          )) as unknown as InTask[];
+          const hasTask = tasks.some(
+            (t) => !t.is_deleted && prefixMatch(t.description, cfg.taskPrefix),
+          );
+          ctx.ui.notify(
+            `invoiceninja: mapped ${key} → project "${project.name}" (id ${project.id}) in ${result.path}${hasTask ? "" : ` — no "${cfg.taskPrefix}"-prefixed task yet; it will be created on first run`}`,
+            "info",
+          );
+        } catch (e) {
+          ctx.ui.notify(`invoiceninja: add failed: ${shortErr(e)}`, "error");
+        }
+        return;
+      }
+      const match = matchProjectForCwd(cfg.projects, cwd);
+      if (!match) {
+        ctx.ui.notify(
+          "invoiceninja: no project mapping for this cwd (little_coder.invoiceninja.projects)",
+          "warning",
+        );
+        return;
+      }
+      try {
+        const target =
+          cachedTarget(cfg, cwd, match.name) ??
+          (await safeResolve(cfg, cwd, ctx));
+        if (!target) {
+          ctx.ui.notify(
+            "invoiceninja: could not resolve project/task",
+            "error",
+          );
+          return;
+        }
+        if (sub === "start") {
+          await startTimerOp(cfg, target, ctx);
+          ctx.ui.notify(
+            `⏱ invoiceninja: started (task ${target.taskId})`,
+            "info",
+          );
+        } else if (sub === "stop") {
+          if (!tracking) {
+            // Nothing tracked by us — safe no-op (a dangling manual start is
+            // closed on the next run's pre-start heal instead).
+            ctx.ui.notify(
+              "invoiceninja: not tracking — nothing to stop",
+              "info",
+            );
+          } else {
+            const id = tracking.taskId;
+            await stopTimerOp(cfg, ctx);
+            ctx.ui.notify(`⏱ invoiceninja: stopped (task ${id})`, "info");
+          }
+        } else {
+          ctx.ui.notify(
+            `invoiceninja: unknown subcommand "${sub}" (status | start | stop | add | token)`,
+            "warning",
+          );
+        }
+      } catch (e) {
+        ctx.ui.notify(`invoiceninja: ${shortErr(e)}`, "error");
+      }
+    },
+  });
+}
