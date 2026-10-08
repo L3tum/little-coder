@@ -82,6 +82,8 @@ const MODE_LABELS: Record<HookMode, string> = {
 export const __lspTest: {
   isIdleShutdownArmed?: () => boolean;
   idleShutdownMs?: number;
+  isShuttingDown?: () => boolean;
+  onIdleShutdownFired?: (cb: () => void) => void;
 } = {};
 
 function normalizeHookMode(value: unknown): HookMode | undefined {
@@ -142,9 +144,14 @@ export default function (pi: ExtensionAPI) {
   let diagnosticsAbort: AbortController | null = null;
   let shuttingDown = false;
   let idleShutdownTimer: NodeJS.Timeout | null = null;
+  let idleShutdownFiredCb: (() => void) | null = null;
 
   __lspTest.isIdleShutdownArmed = () => idleShutdownTimer !== null;
   __lspTest.idleShutdownMs = LSP_IDLE_SHUTDOWN_MS;
+  __lspTest.isShuttingDown = () => shuttingDown;
+  __lspTest.onIdleShutdownFired = (cb) => {
+    idleShutdownFiredCb = cb;
+  };
 
   const touchedFiles: Map<string, boolean> = new Map();
   const globalSettingsPath = path.join(
@@ -304,6 +311,7 @@ export default function (pi: ExtensionAPI) {
     idleShutdownTimer = setTimeout(() => {
       idleShutdownTimer = null;
       if (shuttingDown) return;
+      idleShutdownFiredCb?.();
       void shutdownLspServersForIdle();
     }, LSP_IDLE_SHUTDOWN_MS);
 
@@ -563,6 +571,11 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    // Clear the shutdown latch from any previous in-process session_shutdown
+    // (/new, /resume, /reload). Without this, after the first session switch
+    // the flag stays true for the process lifetime and scheduleIdleShutdown()
+    // is never armed again — tsserver chains then never get idle-shut down.
+    shuttingDown = false;
     restoreHookState(ctx);
     statusUpdateFn =
       ctx.hasUI && ctx.ui.setStatus ? ctx.ui.setStatus.bind(ctx.ui) : null;
