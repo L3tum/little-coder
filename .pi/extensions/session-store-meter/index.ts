@@ -200,7 +200,7 @@ export default function (pi: ExtensionAPI): void {
         .map(([t, b]) => `  ${t.padEnd(16)} ${formatBytes(b).padStart(9)}`);
 
       const lines = [
-        "Session store (in-memory, append-only — freed by /new or restart):",
+        "Session store (in-memory, append-only — compaction prunes the pre-boundary part in place; /new or restart frees it all):",
         `  entries        ${String(m.count).padStart(9)}`,
         `  live bytes     ${formatBytes(m.bytes).padStart(9)}   (measured from in-memory entries)`,
         `  in-memory      ${formatBytes(memEstimate).padStart(9)}   (estimated ×${IN_MEMORY_ESTIMATE_FACTOR})`,
