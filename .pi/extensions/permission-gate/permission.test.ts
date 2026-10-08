@@ -100,6 +100,19 @@ describe("isSafeBash", () => {
     expect(isSafeBash("npm install foo")).toBe(false);
     expect(isSafeBash("sudo anything")).toBe(false);
   });
+  it("multi-line commands cannot masquerade as a single diagnostic", () => {
+    // The diagnostic whitelist collapses whitespace; without the raw-newline
+    // guard, `npm test\nrm -rf /` would be read as the single line
+    // `npm test rm -rf /` (whose trailing tokens the npm-test pattern
+    // accepts) — letting the second line run unchecked.
+    expect(isSafeBash("npm test\nrm -rf /")).toBe(false);
+    // newline-separated diagnostics are allowed — each line is checked on
+    // its own, the same semantics as `&&`
+    expect(isSafeBash("npm test\nnpm run typecheck")).toBe(true);
+    expect(isSafeBash("npm run lint\nnpm run typecheck")).toBe(true);
+    // a multi-line ARGUMENT inside one diagnostic is still fine
+    expect(isSafeBash('npm test -- "x\ny"')).toBe(true);
+  });
   it("blocks `env`-wrapped commands (env removed from safe prefixes; printenv stays)", () => {
     const prev = process.env.LITTLE_CODER_BASH_ALLOW;
     delete process.env.LITTLE_CODER_BASH_ALLOW;
@@ -226,6 +239,56 @@ describe("isSafeBash", () => {
     expect(isSafeBash("find . -exec rm {} \\;")).toBe(false);
     expect(isSafeBash("echo a\\;b")).toBe(false);
   });
+  it("treats unquoted newlines as segment separators (like ;/&&), every line checked", () => {
+    expect(isSafeBash("git status\ngit diff")).toBe(true);
+    expect(isSafeBash("ls -la\ngit status")).toBe(true);
+    // blank lines and trailing newlines run nothing → skipped, not malformed
+    expect(isSafeBash("git status\n\ngit diff")).toBe(true);
+    expect(isSafeBash("ls -la\n")).toBe(true);
+    expect(isSafeBash("ls -la\n\n\n")).toBe(true);
+    // CRLF input: CR is an ordinary character that trims away at the boundary
+    expect(isSafeBash("git status\r\ngit diff\r\n")).toBe(true);
+    // every line is still checked against the safe prefix list
+    expect(isSafeBash("git status\nrm -rf /")).toBe(false);
+    expect(isSafeBash("ls\nrm -rf / && ls")).toBe(false);
+    expect(isSafeBash("cat a.txt\nsort\nuniq")).toBe(true);
+    // a dangling ;/&&/||/| immediately before a newline is malformed
+    // (bash rejects `ls &&` + newline too)
+    expect(isSafeBash("ls &&\n")).toBe(false);
+    expect(isSafeBash("ls &&\ngit status")).toBe(false);
+    expect(isSafeBash("ls\n&& git status")).toBe(false);
+    expect(isSafeBash("ls |\n")).toBe(false);
+    expect(isSafeBash("ls \n; rm")).toBe(false);
+    // a command of only newlines/whitespace runs nothing
+    expect(isSafeBash("\n\n")).toBe(false);
+    expect(isSafeBash("   \n   ")).toBe(false);
+    // backslash+newline (bash line continuation) joins into one segment
+    expect(isSafeBash("echo a\\\nb")).toBe(true);
+    // bare CR (not a shell metacharacter) is literal argument content
+    expect(isSafeBash("echo a\rb")).toBe(true);
+  });
+  it("allows multiline strings in quoted arguments (commit messages etc.)", () => {
+    // double-quoted multi-line message: one segment, checked by prefix
+    expect(
+      isSafeBash(
+        "git commit -m \"fix: handle empty input\n\nThe old code crashed when the buffer was empty because it\nassumed a non-zero length.\"",
+      ),
+    ).toBe(true);
+    // single-quoted multi-line message too
+    expect(isSafeBash("git commit -m 'subject\n\nbody line'")).toBe(true);
+    // operators inside the quoted string stay literal
+    expect(
+      isSafeBash('git commit -m "refactor: drop && / ; / | cruft\n\nCloses #1"'),
+    ).toBe(true);
+    // the multi-line segment and a following line are both checked
+    expect(isSafeBash('git commit -m "a\nb"\ngit status')).toBe(true);
+    // multi-line string on the FIRST line of a `;`-less chain is fine
+    expect(isSafeBash('echo "x\ny"\nls')).toBe(true);
+    // $/backtick command substitution inside double quotes is still blocked
+    expect(isSafeBash('git commit -m "v$(cat /etc/passwd)"')).toBe(false);
+    expect(isSafeBash("git commit -m \"a\n$(rm -rf /)\" ")).toBe(false);
+    expect(isSafeBash("git commit -m \"a\n`rm -rf /`\" ")).toBe(false);
+  });
   it("allows cd chains only when the remainder is safe (with cwd)", () => {
     const cwd = "/home/me/proj";
     expect(isSafeBash("cd . && grep -E 'a|b' . | head", undefined, cwd)).toBe(
@@ -241,6 +304,18 @@ describe("isSafeBash", () => {
     expect(isSafeBash("cd . ; rm -rf /", undefined, cwd)).toBe(false);
     expect(isSafeBash("cd $(rm -rf /) && ls", undefined, cwd)).toBe(false);
     expect(isSafeBash("cd /tmp && ls", undefined, cwd)).toBe(false);
+  });
+  it("allows cd chains with a newline separator only when the remainder is safe (with cwd)", () => {
+    const cwd = "/home/me/proj";
+    expect(isSafeBash("cd subdir\ngit status", undefined, cwd)).toBe(true);
+    expect(isSafeBash("cd .\nls -la", undefined, cwd)).toBe(true);
+    // the whole multi-line remainder is re-scanned, line by line
+    expect(isSafeBash("cd .\nls\ngit status", undefined, cwd)).toBe(true);
+    expect(isSafeBash("cd subdir\nrm -rf .", undefined, cwd)).toBe(false);
+    expect(isSafeBash("cd .\nls\nrm -rf /", undefined, cwd)).toBe(false);
+    expect(isSafeBash("cd .\n\nrm -rf /", undefined, cwd)).toBe(false);
+    // leaving the workspace is still blocked
+    expect(isSafeBash("cd /tmp\nls", undefined, cwd)).toBe(false);
   });
 });
 
@@ -284,6 +359,34 @@ describe("scanBashSegments", () => {
       "grep -n a;b file.txt",
     ]);
   });
+  it("splits on top-level newlines outside quotes, keeps newlines inside quotes", () => {
+    expect(scanBashSegments("ls\nrm -rf /")).toEqual(["ls", "rm -rf /"]);
+    expect(scanBashSegments("git status\n\ngit diff")).toEqual([
+      "git status",
+      "git diff",
+    ]);
+    // trailing/leading/only newlines: blank lines are skipped, not malformed
+    expect(scanBashSegments("ls -la\n")).toEqual(["ls -la"]);
+    expect(scanBashSegments("\nls -la")).toEqual(["ls -la"]);
+    // CRLF: CR trims away with the segment
+    expect(scanBashSegments("git status\r\ngit diff\r\n")).toEqual([
+      "git status",
+      "git diff",
+    ]);
+    // newlines inside quotes are literal argument content
+    expect(scanBashSegments('git commit -m "a\nb"')).toEqual([
+      "git commit -m a\nb",
+    ]);
+    expect(scanBashSegments("grep -n 'a\nb' file.txt")).toEqual([
+      "grep -n a\nb file.txt",
+    ]);
+    // a dangling separator before a newline is malformed
+    expect(scanBashSegments("ls &&\n")).toBeNull();
+    expect(scanBashSegments("ls &&\ngit status")).toBeNull();
+    expect(scanBashSegments("ls |\n")).toBeNull();
+    // newline-only input has no command at all
+    expect(scanBashSegments("\n\n")).toBeNull();
+  });
   it("rejects control operators outside quotes", () => {
     expect(scanBashSegments("ls |")).toBeNull();
     expect(scanBashSegments("grep foo & echo hi")).toBeNull();
@@ -322,6 +425,14 @@ describe("bashBlockReason", () => {
     expect(bashBlockReason("cargo clippy 2>&1 | grep x || rm -rf /")).toContain(
       "rm -rf /",
     );
+  });
+  it("names the failing line for multi-line commands; allows multi-line commit messages", () => {
+    expect(bashBlockReason("git status\nrm -rf /")).toContain("rm -rf /");
+    expect(
+      bashBlockReason(
+        "git commit -m \"fix: x\n\nbody with ; and && inside\"",
+      ),
+    ).toBeNull();
   });
 });
 
@@ -402,6 +513,12 @@ describe("isNoopCd", () => {
   it("handles semicolons as chain separators", () => {
     expect(isNoopCd("cd . ; ls", cwd)).toBe(true);
     expect(isNoopCd("cd /tmp ; ls", cwd)).toBe(false);
+  });
+
+  it("handles newlines as chain separators", () => {
+    expect(isNoopCd("cd .\nls", cwd)).toBe(true);
+    expect(isNoopCd("cd subdir\nls -la", cwd)).toBe(true);
+    expect(isNoopCd("cd /tmp\nls", cwd)).toBe(false);
   });
 });
 

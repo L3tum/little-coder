@@ -824,6 +824,14 @@ function isSafeSingleDiagnosticCommand(command: string): boolean {
 
 function isSafeDiagnosticCommand(command: string): boolean {
   const c = command.trim().replace(/\s+/g, " ");
+  // A raw newline in the ORIGINAL (pre-collapse) command means the input
+  // spans lines, so it cannot be a SINGLE diagnostic command: the collapse
+  // above would otherwise hide `npm test\nrm -rf /` as the single
+  // `npm test rm -rf /`. Newline-separated diagnostics are still allowed —
+  // evaluateBash's segment scan then checks each line independently (each
+  // must itself be a diagnostic or a safe-prefix command), the same
+  // semantics as `&&`.
+  if (/\n/.test(command)) return false;
   if (isSafeSingleDiagnosticCommand(c)) return true;
   // Allow && chaining only; reject all other shell operators.
   // Strip && before checking for other operators (&& contains &).
@@ -868,9 +876,11 @@ function isSafePrefixCommand(
 
 /**
  * Detailed result of scanning a bash command for shell control operators.
- * - `segments`: the command split on top-level `;`, `&&`, `||`, and `|`
+ * - `segments`: the command split on top-level `;`, `&&`, `||`, `|`, and
+ *   unquoted newlines (blank lines skipped)
  * - `forbidden`: a disallowed shell operator appeared outside quotes
- * - `malformed`: a segment would be empty (e.g. `ls |`)
+ * - `malformed`: a segment would be empty (e.g. `ls |`) or nothing is left
+ *   to run (empty input / only blank lines)
  */
 export type BashSegmentScan =
   | { kind: "segments"; segments: string[] }
@@ -878,19 +888,29 @@ export type BashSegmentScan =
   | { kind: "malformed" };
 
 /**
- * Scan a command for top-level `;`, `&&`, `||`, and `|` separators that
- * appear OUTSIDE quoted strings, so `grep -E "a|b" file`, `grep 'a&&b' file`,
- * `grep foo | head -20`, and `git status; git diff` are all understood
- * correctly.
+ * Scan a command for top-level `;`, `&&`, `||`, `|`, and newline separators
+ * that appear OUTSIDE quoted strings, so `grep -E "a|b" file`,
+ * `grep 'a&&b' file`, `grep foo | head -20`, `git status; git diff`, and
+ * multi-line commands are all understood correctly.
  *
- * `;` and `||` are treated like `&&`: `;` runs each listed segment in order,
- * `||` only runs the segments that are listed, and every segment is still
- * checked against the safe prefix list, so `git status; git diff` and
+ * `;`, `||`, and newlines are treated like `&&`: each listed segment runs
+ * only if listed, and every segment is still checked against the safe
+ * prefix list, so `git status; git diff` and
  * `cargo clippy 2>&1 | grep -i supply || echo none` are as safe as the
- * equivalent `&&`/`|` chains.
+ * equivalent `&&`/`|` chains. An unquoted newline is bash's command
+ * terminator, so multi-line commands are checked line-by-line; blank lines
+ * (trailing newlines, empty lines between commands) run nothing and are
+ * skipped rather than flagged malformed. A `;`/`&&`/`||`/`|` immediately
+ * followed by a newline is still malformed (a dangling separator, as in
+ * `ls &&\n` — bash rejects it too).
+ *
+ * Newlines inside quotes are literal argument content, so multi-line
+ * strings such as `git commit -m "subject\n\nbody"` stay a single safe
+ * segment. `\r` is an ordinary character everywhere (bash does not treat
+ * CR as a metacharacter), so CRLF input trims away cleanly.
  *
  * Forbidden outside quotes: bare `&` (backgrounding), backtick, `$`, `<`,
- * `>`, newline — and `$`/backtick inside double quotes (command
+ * `>` — and `$`/backtick inside double quotes (command
  * substitution). Characters inside single quotes are always literal.
  */
 function scanBashSegmentsDetailed(command: string): BashSegmentScan {
@@ -906,13 +926,13 @@ function scanBashSegmentsDetailed(command: string): BashSegmentScan {
     ch === "`" ||
     ch === "$" ||
     ch === "<" ||
-    ch === ">" ||
-    ch === "\n" ||
-    ch === "\r";
-  const isDoubleQuoteMeta = (ch: string) =>
-    ch === "`" || ch === "$" || ch === "\n" || ch === "\r";
-  const operatorName = (ch: string) =>
-    ch === "\n" || ch === "\r" ? "newline" : ch;
+    ch === ">";
+  const isDoubleQuoteMeta = (ch: string) => ch === "`" || ch === "$";
+
+  // True when the previous separator was a `;`/`&&`/`||`/`|` (an empty
+  // segment left dangling by it is malformed) rather than a newline (a
+  // blank line runs nothing and is simply skipped).
+  let trailingSep = false;
 
   const flush = () => {
     segments.push(current);
@@ -934,9 +954,11 @@ function scanBashSegmentsDetailed(command: string): BashSegmentScan {
       }
       // Escaped metacharacters outside quotes are still treated as dangerous
       // (e.g. `find . -exec rm {} \;` must not pass via a literal `;`).
+      // (A backslash+newline is bash line continuation: the newline is not
+      // in isOuterMeta, so it is consumed as a literal join — same effect.)
       const next = command[i + 1];
       if (next !== undefined && isOuterMeta(next))
-        return { kind: "forbidden", operator: operatorName(next) };
+        return { kind: "forbidden", operator: next };
       escaped = true;
       continue;
     }
@@ -947,8 +969,10 @@ function scanBashSegmentsDetailed(command: string): BashSegmentScan {
     }
     if (quote === '"') {
       if (ch === '"') quote = null;
-      else if (isDoubleQuoteMeta(ch))
-        return { kind: "forbidden", operator: operatorName(ch) };
+      else if (isDoubleQuoteMeta(ch)) return { kind: "forbidden", operator: ch };
+      // Newlines inside double quotes are literal (multi-line strings,
+      // e.g. `git commit -m "subject\n\nbody"`) — appended like any other
+      // argument character.
       else current += ch;
       continue;
     }
@@ -959,6 +983,7 @@ function scanBashSegmentsDetailed(command: string): BashSegmentScan {
     }
     if (ch === "&" && command[i + 1] === "&") {
       flush();
+      trailingSep = true;
       i += 1;
       continue;
     }
@@ -968,6 +993,7 @@ function scanBashSegmentsDetailed(command: string): BashSegmentScan {
       // `git status; git diff` is as safe as `git status && git diff`.
       // Trailing/doubled `;` yields an empty segment → "malformed".
       flush();
+      trailingSep = true;
       continue;
     }
     if (ch === "|") {
@@ -975,13 +1001,36 @@ function scanBashSegmentsDetailed(command: string): BashSegmentScan {
       // resulting segment is still checked against the safe prefix list.
       if (command[i + 1] === "|") i += 1;
       flush();
+      trailingSep = true;
       continue;
     }
-    if (isOuterMeta(ch))
-      return { kind: "forbidden", operator: operatorName(ch) };
+    if (ch === "\n") {
+      // Unquoted newline = bash's command terminator: a sequential
+      // separator like `;`, every line checked against the safe prefix
+      // list. A blank line (nothing between this and the previous
+      // separator) runs nothing → skip it rather than flag malformed,
+      // UNLESS the previous separator was a `;`/`&&`/`||`/`|` (a dangling
+      // separator before the line end, which bash also rejects).
+      if (current.trim() === "") {
+        if (trailingSep) return { kind: "malformed" };
+      } else {
+        segments.push(current);
+      }
+      current = "";
+      trailingSep = false;
+      continue;
+    }
+    if (isOuterMeta(ch)) return { kind: "forbidden", operator: ch };
     current += ch;
   }
-  flush();
+  // Final segment: a dangling `;`/`&&`/`||`/`|` at end of input leaves a
+  // real empty segment (→ malformed below); a trailing newline (or no
+  // separator at all) does not — a trailing newline is just end-of-command.
+  if (trailingSep || current.trim() !== "") segments.push(current);
+  // Nothing left to run (empty input, or only blank lines): malformed —
+  // the same result the unconditional final flush gave before newlines
+  // became separators.
+  if (segments.length === 0) return { kind: "malformed" };
 
   const trimmed = segments.map((s) => s.trim());
   if (trimmed.some((s) => s.length === 0)) return { kind: "malformed" };
@@ -989,9 +1038,11 @@ function scanBashSegmentsDetailed(command: string): BashSegmentScan {
 }
 
 /**
- * Split a command into top-level `;`/`&&`/`||`/`|` segments, or return null
- * when a forbidden shell control operator appears outside quotes or a
- * segment would be empty (e.g. `ls |`).
+ * Split a command into top-level `;`/`&&`/`||`/`|`/newline segments, or
+ * return null when a forbidden shell control operator appears outside
+ * quotes or a segment would be empty (e.g. `ls |`). Unquoted newlines
+ * separate segments like `;` (blank lines are skipped, not malformed);
+ * newlines inside quotes are literal argument content.
  */
 export function scanBashSegments(command: string): string[] | null {
   const result = scanBashSegmentsDetailed(command);
@@ -1000,13 +1051,16 @@ export function scanBashSegments(command: string): string[] | null {
 
 /**
  * For a command that starts with `cd`, return the command chained after the
- * leading cd target and its `&&`/`;` separator ("" for a bare `cd`), or ""
- * when the cd line cannot be parsed as a plain path chain.
+ * leading cd target and its `&&`/`;`/newline separator ("" for a bare `cd`),
+ * or "" when the cd line cannot be parsed as a plain path chain. The `s`
+ * flag lets the chained remainder span multiple lines — the recursive
+ * evaluateBash re-scans it, so a multi-line remainder is still checked
+ * segment-by-segment and nothing smuggles through.
  */
 function stripLeadingCdChain(command: string): string {
   const m = command
     .trim()
-    .match(/^cd(?:\s+([^;&|`$<>]+))?(?:\s*(?:&&|;)\s*(.*))?$/);
+    .match(/^cd(?:\s+([^;&|`$<>\n]+))?(?:\s*(?:&&|;|\n)\s*(.*))?$/s);
   return m?.[2] ?? "";
 }
 
@@ -1030,7 +1084,7 @@ function evaluateBash(
   // and the chained command is itself safe. Without the chain check, any
   // `cd subdir && …` bypasses the whitelist entirely.
   if (cwd && /^cd(\s|$)/.test(c)) {
-    const cdHead = c.split(/\s*(?:&&|;)/)[0];
+    const cdHead = c.split(/\s*(?:&&|;|\n)/)[0];
     const cdSegments = scanBashSegments(cdHead);
     if (cdSegments !== null && cdSegments.length === 1 && isNoopCd(c, cwd)) {
       const remainder = stripLeadingCdChain(c);
@@ -1058,7 +1112,7 @@ function evaluateBash(
   if (scan.kind === "malformed" || scan.segments.length === 0) {
     return {
       safe: false,
-      reason: `bash whitelist: command has an empty segment after a shell operator. ${ADVISORY_SUFFIX}`,
+      reason: `bash whitelist: command is empty or has an empty segment after a shell operator. ${ADVISORY_SUFFIX}`,
     };
   }
   for (const segment of scan.segments) {
@@ -1097,11 +1151,14 @@ function getPermissionMode(): "auto" | "accept-all" | "manual" {
 
 export function isNoopCd(command: string, cwd: string): boolean {
   const trimmed = command.trim();
-  const cdMatch = trimmed.match(/^cd\s+(.*)$/) ?? trimmed.match(/^cd$/);
+  // `s` flag: the argument capture must span newlines (a `cd` chained to a
+  // multi-line remainder); the target is cut at the first &&/;/newline below.
+  const cdMatch =
+    trimmed.match(/^cd\s+(.*)$/s) ?? trimmed.match(/^cd$/);
   if (!cdMatch) return false;
 
   const rawArg = (cdMatch[1] ?? "").trim();
-  const arg = rawArg.split(/\s*&&|;/)[0].trim();
+  const arg = rawArg.split(/\s*&&|;|\n/)[0].trim();
   const target = expandCdPath(arg, cwd);
   const normalizedTarget = normalize(resolve(target));
   const normalizedCwd = normalize(resolve(cwd));
