@@ -1117,7 +1117,7 @@ import { writeFileSync } from "fs";`,
     newText: `fileEntries=[];byId=new Map;_lcPruned=0;/* little-coder: number of entries whose payloads were pruned by _lcPruneBeforeCompaction (0 = full store, no rehydrate needed) */`,
   },
   {
-    name: "pi bundle: SessionManager store-pruning helpers (_lcPruneBeforeCompaction / _lcRehydrate)",
+    name: "pi bundle: SessionManager store-pruning helpers (_lcPruneBeforeCompaction / _lcRehydrate, incl. synthetic-keep-id fallback)",
     resolvePath: resolvePiBundleChunkFor,
     path: [
       "node_modules",
@@ -1128,7 +1128,7 @@ import { writeFileSync } from "fs";`,
       "chunks",
     ],
     oldText: `_appendEntry(entry){this.fileEntries.push(entry),this.byId.set(entry.id,entry),this.leafId=entry.id,this._persist(entry)}`,
-    newText: `_appendEntry(entry){this.fileEntries.push(entry),this.byId.set(entry.id,entry),this.leafId=entry.id,this._persist(entry)}/* little-coder: session-store payload pruning. The compaction entry already excludes everything before firstKeptEntryId from the model context, so the big payloads (message/custom_message content) of older entries are dead weight in the append-only in-memory store; prune them so a long-lived process stops growing with session length. The session file on disk is never modified. Any operation that can re-enter a pruned region (branch/resetLeaf/branchWithSummary/createBranchedSession) rehydrates the full file first via setSessionFile (re-read + re-index). In-memory sessions (persist=false) are never pruned — they have no file to rehydrate from. */_lcRehydrate(){if(this._lcPruned>0&&this.persist&&this.sessionFile){try{this.setSessionFile(this.sessionFile)}catch{}this._lcPruned=0}}_lcPruneBeforeCompaction(keepFromId){if(!this.persist||!this.sessionFile)return;let stopId=keepFromId;if(!stopId){let leaf=this.leafId?this.byId.get(this.leafId):void 0;if(!leaf||leaf.type!=="compaction")return;stopId=leaf.id}let stop=-1;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===stopId){stop=i;break}if(stop<=0)return;for(let i=stop-1;i>=0;i--){let e=this.fileEntries[i];if(e.type==="message"&&e.message){e.message={role:e.message.role,provider:e.message.provider,model:e.message.model,timestamp:e.message.timestamp,content:[]};this._lcPruned++}else if(e.type==="custom_message"&&e.content){e.content=[];this._lcPruned++}}}`,
+    newText: `_appendEntry(entry){this.fileEntries.push(entry),this.byId.set(entry.id,entry),this.leafId=entry.id,this._persist(entry)}/* little-coder: session-store payload pruning. The compaction entry already excludes everything before firstKeptEntryId from the model context, so the content payloads (message/custom_message) of older entries are dead weight in the append-only in-memory store; empty them so a long-lived process stops growing with session length. Only the content arrays are emptied — every other field (usage, stopReason, api, provider, model, timestamp, ...) is kept because TUI rendering and cache-miss detection read them from every entry. The session file on disk is never modified. Any operation that can re-enter a pruned region (branch/resetLeaf/branchWithSummary/createBranchedSession) rehydrates the full file first via setSessionFile (re-read + re-index). In-memory sessions (persist=false) are never pruned — they have no file to rehydrate from. */_lcRehydrate(){if(this._lcPruned>0&&this.persist&&this.sessionFile){try{this.setSessionFile(this.sessionFile)}catch{}this._lcPruned=0}}_lcPruneBeforeCompaction(keepFromId){if(!this.persist||!this.sessionFile)return;let stopId=keepFromId;if(!stopId){let leaf=this.leafId?this.byId.get(this.leafId):void 0;if(!leaf||leaf.type!=="compaction")return;stopId=leaf.id}let stop=-1;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===stopId){stop=i;break}if(stop<0){/* little-coder: synthetic keep id (no-minimum-size compaction keeps nothing) — prune everything before the compaction entry just appended */let leaf=this.leafId?this.byId.get(this.leafId):void 0;if(!leaf||leaf.type!=="compaction")return;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===leaf.id){stop=i;break}}if(stop<=0)return;for(let i=stop-1;i>=0;i--){let e=this.fileEntries[i];if(e.type==="message"&&e.message){if(e.message.content){e.message.content=[];this._lcPruned++}}else if(e.type==="custom_message"&&e.content){e.content=[];this._lcPruned++}}}`,
   },
   {
     name: "pi bundle: SessionManager.appendCompaction prunes pre-compaction message payloads",
@@ -1185,20 +1185,6 @@ import { writeFileSync } from "fs";`,
     ],
     oldText: `if(messagesToSummarize.length===0&&turnPrefixMessages.length===0)return;`,
     newText: `if(messagesToSummarize.length===0&&turnPrefixMessages.length===0){/* little-coder: no minimum-size gate — when the whole post-boundary window is under the keep budget, summarize everything after the boundary and keep nothing (a firstKeptEntryId that matches no entry means "keep nothing"; context rebuilds as just the new summary, and the next compaction's boundaryStart falls back to the entry after the previous compaction, per upstream design). Fixes manual /compact on small sessions and the auto-compaction stall on small-context models where window-reserve < keepRecentTokens. */firstKeptEntryId=generateId(new Map),historyEnd=boundaryEnd;for(let i=boundaryStart;i<boundaryEnd;i++){let msg=getMessageFromEntryForCompaction(pathEntries[i]);msg&&messagesToSummarize.push(msg)}if(messagesToSummarize.length===0)return}`,
-  },
-  {
-    name: "pi bundle: SessionManager._lcPruneBeforeCompaction falls back to the new compaction entry when keepFromId matches nothing",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `let stop=-1;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===stopId){stop=i;break}if(stop<=0)return;`,
-    newText: `let stop=-1;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===stopId){stop=i;break}if(stop<0){/* little-coder: synthetic keep id (no-minimum-size compaction keeps nothing) — prune everything before the compaction entry just appended */let leaf=this.leafId?this.byId.get(this.leafId):void 0;if(!leaf||leaf.type!=="compaction")return;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===leaf.id){stop=i;break}}if(stop<=0)return;`,
   },
 ];
 
