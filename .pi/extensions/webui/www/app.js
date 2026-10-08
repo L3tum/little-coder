@@ -24,6 +24,9 @@
 //                             compact, model/thinking, session ops) + slash
 //                             drop-down + extension-request prompts.
 const wall = document.getElementById("wall");
+// The wall's lost-prompts section (crash-recovery visibility — see
+// renderLostPrompts). Managed there; null when no prompts are unrecovered.
+let lostPromptsEl = null;
 const childrenBody = document.querySelector("#children tbody");
 const connBadge = document.getElementById("conn");
 const dirChips = document.getElementById("dirChips");
@@ -105,6 +108,9 @@ const state = {
   // pids we have POSTed `tail` for (bounded — see renderFleet hysteresis)
   tailingPids: new Set(),
   wallCards: new Map(), // pid -> card element
+  // Last rendered lost-prompts signature (1 Hz no-op diff — see
+  // renderLostPrompts).
+  lostPromptsSig: "",
   // Tail-cap ranking: pid -> most-recent SSE `entry` seq. Untailed
   // members keep their last-known buffer (the card shows stale-but-real
   // content).
@@ -404,6 +410,9 @@ function renderFleet(snap) {
   if (state.wallCards.size === 0) {
     wall.innerHTML = '<div class="wall-empty muted">no members yet</div>';
   }
+  // Lost-while-queued prompts (dead owner pids): rendered AFTER the
+  // wall-empty reset above, so an empty fleet still shows the section.
+  renderLostPrompts(snap.lostPrompts);
   // Auto-tail live members — BOUNDED (12 + focused pane; hysteresis at
   // the boundary — see computeTailSet). Every concurrent tail is an SSE
   // stream + a server-side watcher, so an unbounded fleet multiplies both.
@@ -431,6 +440,63 @@ function renderFleet(snap) {
     closeDetail();
     return;
   }
+}
+
+function renderLostPrompts(lost) {
+  // Crash-recovery visibility (plans/pending-prompt-outbox.md): prompts
+  // that were QUEUED for a concurrency slot when their process crashed
+  // and have not been recovered yet (dead owner pid in the shared
+  // pending-prompt outbox). This is the operator path — the TUI's
+  // session_start handler owns restore-to-editor; here the operator can
+  // at least READ/re-copy a lost prompt when no TUI reopens the session.
+  // Rendered as a non-interactive card (NO data-pid — the wall's pid-keyed
+  // diff/reap never touches it), only while non-empty, updated only when
+  // the signature changes (the 1 Hz no-op discipline of upsertCard).
+  const has = Array.isArray(lost) && lost.length > 0;
+  if (!has) {
+    if (lostPromptsEl) {
+      lostPromptsEl.remove();
+      lostPromptsEl = null;
+    }
+    state.lostPromptsSig = "";
+    return;
+  }
+  const sig = JSON.stringify(
+    lost.map((e) => [e.pid, e.submittedAt, e.sessionFile, e.prompt.length]),
+  );
+  if (
+    lostPromptsEl &&
+    lostPromptsEl.isConnected &&
+    sig === state.lostPromptsSig
+  ) {
+    return; // identical frame: keep the DOM untouched
+  }
+  state.lostPromptsSig = sig;
+  if (!lostPromptsEl || !lostPromptsEl.isConnected) {
+    lostPromptsEl = document.createElement("article");
+    lostPromptsEl.className = "card lost-prompts";
+    wall.insertBefore(lostPromptsEl, wall.firstChild);
+  }
+  const rows = lost
+    .map((e) => {
+      const when = new Date(e.submittedAt).toLocaleTimeString();
+      const where = e.sessionFile ? ` · ${esc(shortCwd(e.sessionFile))}` : "";
+      return (
+        `<details class="lost-prompt-item">` +
+        `<summary>lost queued prompt — pid ${esc(String(e.pid))} · ${esc(when)}${where}</summary>` +
+        `<pre>${esc(e.prompt)}</pre>` +
+        `</details>`
+      );
+    })
+    .join("");
+  lostPromptsEl.innerHTML =
+    `<span class="card-title lost-prompts-title">` +
+    `${lost.length === 1 ? "queued prompt lost to a crash" : `queued prompts lost to a crash (${lost.length})`}` +
+    `</span>` +
+    `<div class="lost-prompts-hint muted">` +
+    `these prompts were waiting for a concurrency slot when their process died. reopen their session in the TUI to restore the text to the editor, or copy it from here.` +
+    `</div>` +
+    rows;
 }
 
 function cardTitle(m) {

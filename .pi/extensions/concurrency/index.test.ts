@@ -18,7 +18,16 @@ vi.mock("../_shared/concurrency.mjs", () => ({
   getProcessSlotId: vi.fn(() => null),
   isSlotBorrowed: vi.fn(() => false),
   readUserWaitTools: vi.fn(() => ["ask_user", "plannotator_submit_plan"]),
+  pidAlive: vi.fn(() => true),
   DEFAULT_MAX_WAIT_MS: 10 * 60 * 1000,
+}));
+
+// Pending-prompt outbox (crash recovery for queued prompts): mocked for
+// the handler tests — the module itself is covered by its own suite.
+vi.mock("../_shared/pending-prompt-outbox.mjs", () => ({
+  recordPendingPrompt: vi.fn(),
+  clearPendingPrompt: vi.fn(),
+  listPendingPrompts: vi.fn(() => []),
 }));
 
 // Locked-writer seam for the REAL slot-wait loop tests below: the whole
@@ -55,10 +64,20 @@ vi.mock("node:fs", async (importOriginal) => {
 import { updateSettingsFile } from "../_shared/settings-write.mjs";
 import { freemem } from "node:os";
 import { readFileSync as readFileSyncSpy } from "node:fs";
+import {
+  clearPendingPrompt,
+  listPendingPrompts,
+  recordPendingPrompt,
+} from "../_shared/pending-prompt-outbox.mjs";
+import { pidAlive } from "../_shared/concurrency.mjs";
 
 const rmwMock = vi.mocked(updateSettingsFile);
 const freememMock = vi.mocked(freemem);
 const readFileSyncMock = vi.mocked(readFileSyncSpy);
+const recordPromptMock = vi.mocked(recordPendingPrompt);
+const clearPromptMock = vi.mocked(clearPendingPrompt);
+const listPromptsMock = vi.mocked(listPendingPrompts);
+const pidAliveMock = vi.mocked(pidAlive);
 
 import extension from "./index.ts";
 import {
@@ -96,15 +115,28 @@ function setup() {
     settled: handlers.agent_settled[0] as (e: unknown) => Promise<unknown>,
     toolStart: handlers.tool_execution_start[0] as ToolEventHandler,
     toolEnd: handlers.tool_execution_end[0] as ToolEventHandler,
+    sessionStart: handlers.session_start[0] as BeforeAgentStartHandler,
   };
 }
+
+const SESSION_FILE = "/tmp/sess.jsonl";
 
 function makeCtx(overrides: Record<string, unknown> = {}) {
   return {
     hasUI: true,
-    ui: { notify: vi.fn(), setWorkingMessage: vi.fn() },
+    mode: "tui",
+    ui: {
+      notify: vi.fn(),
+      setWorkingMessage: vi.fn(),
+      getEditorText: vi.fn(() => ""),
+      setEditorText: vi.fn(),
+    },
     signal: undefined,
     cwd: "/tmp",
+    sessionManager: {
+      getSessionFile: vi.fn(() => SESSION_FILE),
+      getEntries: vi.fn(() => []),
+    },
     ...overrides,
   };
 }
@@ -131,6 +163,14 @@ beforeEach(() => {
     "ask_user",
     "plannotator_submit_plan",
   ]);
+  pidAliveMock.mockReset();
+  pidAliveMock.mockReturnValue(true);
+  recordPromptMock.mockReset();
+  recordPromptMock.mockResolvedValue({ ok: true, id: "outbox-1" });
+  clearPromptMock.mockReset();
+  clearPromptMock.mockResolvedValue(undefined);
+  listPromptsMock.mockReset();
+  listPromptsMock.mockReturnValue([]);
   // Slot state lives inside the extension closure, and each test constructs
   // a FRESH pi mock + fresh extension instance via setup(), so no module-
   // level reset is needed — state is isolated per test.
@@ -428,6 +468,32 @@ describe("concurrency extension: session slot gate", () => {
       vi.advanceTimersByTime(11 * 60 * 1000);
       await before({}, makeCtx());
       expect(releaseMock).toHaveBeenCalledWith("slot-stale");
+      expect(acquireMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("self-heal shift clears the stale marker's outbox entry (the stale run already started)", async () => {
+    vi.useFakeTimers();
+    try {
+      const { before } = setup();
+      recordPromptMock
+        .mockResolvedValueOnce({ ok: true, id: "outbox-stale" })
+        .mockResolvedValueOnce({ ok: true, id: "outbox-new" });
+      acquireMock
+        .mockResolvedValueOnce({ ok: true, slotId: "slot-stale" })
+        .mockResolvedValueOnce({ ok: true, slotId: "slot-new" });
+      await before({ prompt: "stale run" }, makeCtx());
+      vi.advanceTimersByTime(11 * 60 * 1000);
+      await before({ prompt: "new run" }, makeCtx());
+      // the self-heal shift released the stale slot AND cleared its
+      // durable record (no settle will ever fire for that run)
+      expect(releaseMock).toHaveBeenCalledWith("slot-stale");
+      expect(clearPromptMock).toHaveBeenCalledTimes(1);
+      expect(clearPromptMock).toHaveBeenCalledWith("outbox-stale");
+      // the NEW run's entry is untouched: only its own settle clears it
+      expect(clearPromptMock).not.toHaveBeenCalledWith("outbox-new");
       expect(acquireMock).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
@@ -800,6 +866,261 @@ describe("concurrency extension: user-wait slot release / re-acquire", () => {
     // a phantom late end must not re-acquire
     await toolEnd({ toolCallId: "call-1", toolName: "ask_user" }, makeCtx());
     expect(acquireMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("concurrency extension: pending-prompt outbox (crash recovery)", () => {
+  function lostEntry(
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      id: "dead-1",
+      pid: 987654,
+      prompt: "recover me",
+      sessionFile: SESSION_FILE,
+      submittedAt: "2026-01-01T00:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  function userEntry(text: string): Record<string, unknown> {
+    return {
+      type: "message",
+      message: { role: "user", content: [{ type: "text", text }] },
+    };
+  }
+
+  it("records the prompt durably BEFORE the queue wait (the loss window)", async () => {
+    const { before } = setup();
+    const order: string[] = [];
+    recordPromptMock.mockImplementation(async () => {
+      order.push("record");
+      return { ok: true, id: "outbox-1" };
+    });
+    acquireMock.mockImplementation(async () => {
+      order.push("acquire");
+      return { ok: true, slotId: "session-slot" };
+    });
+    await before({ prompt: "fix the build" }, makeCtx());
+    expect(recordPromptMock).toHaveBeenCalledWith({
+      prompt: "fix the build",
+      sessionFile: SESSION_FILE,
+    });
+    expect(order).toEqual(["record", "acquire"]);
+  });
+
+  it("does NOT record in a subagent process (no session slot, no TUI)", async () => {
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    const { before } = setup();
+    await before({ prompt: "x" }, makeCtx());
+    expect(recordPromptMock).not.toHaveBeenCalled();
+  });
+
+  it("an empty / whitespace-only prompt records NOTHING (nothing to recover; no empty-editor restore noise)", async () => {
+    const { before, settled } = setup();
+    // An image-only submission arrives with prompt "" (whitespace is the
+    // same: no recoverable text) — no record, no clear round-trip at all.
+    await before({ prompt: "" }, makeCtx());
+    await before({ prompt: "   " }, makeCtx());
+    expect(recordPromptMock).not.toHaveBeenCalled();
+    // the gate is untouched: both runs still proceed and acquire
+    expect(acquireMock).toHaveBeenCalledTimes(2);
+    // no outboxId rides the markers: each settle clears nothing
+    await settled({});
+    await settled({});
+    expect(clearPromptMock).not.toHaveBeenCalled();
+    expect(releaseMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("a cancelled preflight clears its entry (no settle follows) and pushes no marker", async () => {
+    acquireMock.mockResolvedValue({ ok: true, slotId: null, aborted: true });
+    const { before, settled } = setup();
+    await before({ prompt: "x" }, makeCtx());
+    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
+    // no marker was pushed: the settle pops nothing, releases nothing
+    await settled({});
+    expect(releaseMock).not.toHaveBeenCalled();
+    expect(clearPromptMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a micro-race abort (slot won, signal aborted) clears the entry AND releases the slot", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const { before, settled } = setup();
+    await before({ prompt: "x" }, makeCtx({ signal: controller.signal }));
+    expect(releaseMock).toHaveBeenCalledWith("session-slot");
+    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
+    // no marker: the later settle must not double-release
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("agent_settled clears the settled run's entry (acquired path)", async () => {
+    const { before, settled } = setup();
+    await before({ prompt: "x" }, makeCtx());
+    await settled({});
+    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("agent_settled clears the settled run's entry (degraded path)", async () => {
+    acquireMock.mockResolvedValue({
+      ok: true,
+      slotId: null,
+      degraded: true,
+      reason: "queue-timeout",
+    });
+    const { before, settled } = setup();
+    await before({ prompt: "x" }, makeCtx());
+    await settled({});
+    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
+    expect(releaseMock).not.toHaveBeenCalled(); // degraded holds no slot
+  });
+
+  it("a record FAILURE leaves no outboxId: the settle clears nothing", async () => {
+    recordPromptMock.mockResolvedValue({ ok: false });
+    const { before, settled } = setup();
+    await before({ prompt: "x" }, makeCtx());
+    expect(acquireMock).toHaveBeenCalledTimes(1); // the run proceeds anyway
+    await settled({});
+    expect(clearPromptMock).not.toHaveBeenCalled();
+  });
+
+  it("recovery: dead-pid entry for this session + empty editor → restored to the editor + warning + entry dropped", async () => {
+    listPromptsMock.mockReturnValue([lostEntry()]);
+    pidAliveMock.mockReturnValue(false);
+    const { sessionStart } = setup();
+    const ctx = makeCtx();
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).toHaveBeenCalledWith("recover me");
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("Recovered a prompt"),
+      "warning",
+    );
+    expect(clearPromptMock).toHaveBeenCalledWith("dead-1");
+  });
+
+  it("recovery: text already in the transcript → dropped silently (crash after persist), editor untouched", async () => {
+    listPromptsMock.mockReturnValue([lostEntry()]);
+    pidAliveMock.mockReturnValue(false);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      sessionManager: {
+        getSessionFile: vi.fn(() => SESSION_FILE),
+        getEntries: vi.fn(() => [userEntry("recover me")]),
+      },
+    });
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+    expect(clearPromptMock).toHaveBeenCalledWith("dead-1");
+  });
+
+  it("recovery: multiple unrecovered entries join oldest-first", async () => {
+    listPromptsMock.mockReturnValue([
+      lostEntry({
+        id: "b",
+        prompt: "newer",
+        submittedAt: "2026-01-02T00:00:00.000Z",
+      }),
+      lostEntry({
+        id: "a",
+        prompt: "older",
+        submittedAt: "2026-01-01T00:00:00.000Z",
+      }),
+    ]);
+    pidAliveMock.mockReturnValue(false);
+    const { sessionStart } = setup();
+    const ctx = makeCtx();
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).toHaveBeenCalledWith("older\n\nnewer");
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("Recovered 2 prompts"),
+      "warning",
+    );
+    expect(clearPromptMock).toHaveBeenCalledWith("a");
+    expect(clearPromptMock).toHaveBeenCalledWith("b");
+  });
+
+  it("recovery: editor already has text → entry kept + info notice (no clobber)", async () => {
+    listPromptsMock.mockReturnValue([lostEntry()]);
+    pidAliveMock.mockReturnValue(false);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      ui: {
+        notify: vi.fn(),
+        setWorkingMessage: vi.fn(),
+        getEditorText: vi.fn(() => "user's own text"),
+        setEditorText: vi.fn(),
+      },
+    });
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
+    expect(clearPromptMock).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("webui fleet view"),
+      "info",
+    );
+  });
+
+  it("recovery: non-TUI mode → no editor restore, entry kept + info notice", async () => {
+    listPromptsMock.mockReturnValue([lostEntry()]);
+    pidAliveMock.mockReturnValue(false);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({ mode: "rpc" });
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
+    expect(clearPromptMock).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("webui fleet view"),
+      "info",
+    );
+  });
+
+  it("recovery: LIVE-pid entries are ignored (the owner still holds them)", async () => {
+    listPromptsMock.mockReturnValue([lostEntry()]);
+    pidAliveMock.mockReturnValue(true);
+    const { sessionStart } = setup();
+    const ctx = makeCtx();
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+    expect(clearPromptMock).not.toHaveBeenCalled();
+  });
+
+  it("recovery: entries for a DIFFERENT session file are ignored", async () => {
+    listPromptsMock.mockReturnValue([
+      lostEntry({ sessionFile: "/other/session.jsonl" }),
+    ]);
+    pidAliveMock.mockReturnValue(false);
+    const { sessionStart } = setup();
+    const ctx = makeCtx();
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
+    expect(clearPromptMock).not.toHaveBeenCalled();
+  });
+
+  it("recovery: subagent process → no outbox interaction at all", async () => {
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    listPromptsMock.mockReturnValue([lostEntry()]);
+    pidAliveMock.mockReturnValue(false);
+    const { sessionStart } = setup();
+    await sessionStart({}, makeCtx());
+    expect(listPromptsMock).not.toHaveBeenCalled();
+  });
+
+  it("recovery: no file-backed session → no-op", async () => {
+    listPromptsMock.mockReturnValue([lostEntry()]);
+    pidAliveMock.mockReturnValue(false);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      sessionManager: {
+        getSessionFile: vi.fn(() => undefined),
+        getEntries: vi.fn(() => []),
+      },
+    });
+    await expect(sessionStart({}, ctx)).resolves.toBeUndefined();
+    expect(listPromptsMock).not.toHaveBeenCalled();
   });
 });
 

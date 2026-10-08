@@ -124,6 +124,41 @@ main {
 .card.selected {
   border-color: var(--accent);
 }
+/* Lost-prompts card (crash-recovery visibility, plans/
+   pending-prompt-outbox.md): a muted warning accent and no pointer — it is
+   an informational section, not a member screen (the wall's pid-keyed diff
+   never matches it: no data-pid). */
+.card.lost-prompts {
+  cursor: default;
+  border-color: #4d3b1d;
+  padding: 8px 10px 10px;
+}
+.lost-prompts-title {
+  color: #d9a441;
+}
+.lost-prompts-hint {
+  margin: 4px 0 8px;
+  font-size: 12px;
+}
+.lost-prompt-item {
+  border-top: 1px solid #1d242c;
+  padding-top: 6px;
+  margin-top: 6px;
+}
+.lost-prompt-item summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+}
+.lost-prompt-item pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #0c0f12;
+  padding: 6px 8px;
+  border-radius: 4px;
+  margin: 4px 0 0;
+  font-size: 12px;
+}
 .card-head {
   display: flex;
   align-items: baseline;

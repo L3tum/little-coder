@@ -7,10 +7,16 @@ import {
   acquireSlot,
   getProcessSlotId,
   isSlotBorrowed,
+  pidAlive,
   readUserWaitTools,
   releaseSlot,
   setProcessSlotId,
 } from "../_shared/concurrency.mjs";
+import {
+  clearPendingPrompt,
+  listPendingPrompts,
+  recordPendingPrompt,
+} from "../_shared/pending-prompt-outbox.mjs";
 
 // Global max-concurrency gate for TOP-LEVEL session requests.
 //
@@ -57,6 +63,21 @@ import {
 // silently once the "queued" message stops. A degraded RE-ACQUIRE (the pool
 // stayed full past the bound after a user-wait tool returned) degrades the
 // same way: the run continues uncounted with the same warning.
+//
+// DURABILITY (pending-prompt outbox — plans/pending-prompt-outbox.md):
+// a queued prompt lives only in this process's memory until the run starts
+// (the user message is persisted to the session JSONL only when the run
+// begins), so a crash during the queue wait loses it forever. The
+// extension therefore records the prompt text in the shared
+// little-coder-pending-prompts.json BEFORE the wait (before_agent_start,
+// top-level processes only) and clears it on the run's agent_settled or on
+// a cancelled preflight (both "no settle follows" paths clear explicitly).
+// A CRASHED owner leaves a dead-pid entry; the next top-level process that
+// opens the same session file (session_start) dedupes each entry against
+// the session transcript (already-persisted text is dropped silently) and
+// restores the unrecovered text to the TUI editor (restore-to-editor —
+// never auto-resubmit). Dead entries older than the TTL are reaped; the
+// webui fleet view surfaces the dead-pid set (lostPendingPrompts).
 
 // Hold the held slot id process-wide so this session's runAgent/issue-agent
 // calls can BORROW it for a subagent they wait on (one slot for the pair,
@@ -101,13 +122,37 @@ export default function (pi: ExtensionAPI) {
    * 0 ⟺ slotId === null — a released run holds nothing until the last
    * user-wait call ends (then re-acquires), and a degraded run (never held
    * a slot) has depth 0 and is never tracked.
+   *
+   * `outboxId` is the durable pending-prompt record written BEFORE the
+   * queue wait (plans/pending-prompt-outbox.md): a crash while queued
+   * otherwise loses the prompt text (in-memory only until the run starts
+   * and persists it). Cleared by THIS run's agent_settled (settled ⇒ the
+   * user message is definitely persisted) — or explicitly when the
+   * preflight aborts (no marker is pushed for that path, so there is no
+   * settle to clear it).
    */
   type HeldSlot = {
     slotId: string | null;
     at: number;
     userWaitDepth: number;
+    outboxId: string | null;
   };
   const heldSlots: HeldSlot[] = [];
+
+  /**
+   * The current session's JSONL file path (the pending-prompt outbox
+   * matcher: only the process reopening THIS file recovers its entries).
+   * null when the session has no file-backed store (in-memory session) or
+   * the manager doesn't answer — never throws.
+   */
+  function getSessionFilePath(ctx: ExtensionContext): string | null {
+    try {
+      const f = ctx.sessionManager?.getSessionFile?.();
+      return typeof f === "string" && f ? f : null;
+    } catch {
+      return null;
+    }
+  }
 
   /**
    * In-flight user-wait tool calls: toolCallId → the marker whose
@@ -179,7 +224,7 @@ export default function (pi: ExtensionAPI) {
     if (ctx.hasUI) ctx.ui.setWorkingMessage(undefined);
   }
 
-  pi.on("before_agent_start", async (_event, ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     // Defensive self-heal: free any NON-NULL slot held for longer than the
     // bound. While a run streams, prompt() QUEUES a new message instead of
     // starting a new run (isStreaming → followUp), so a fresh
@@ -197,9 +242,37 @@ export default function (pi: ExtensionAPI) {
       now - heldSlots[0].at > DEFAULT_MAX_WAIT_MS
     ) {
       const stale = heldSlots.shift();
+      // Outbox: the stale run already started (its user message is
+      // persisted, so a recovery dedupe would drop it anyway) — clear the
+      // record to keep "every outboxId is explicitly cleared on every
+      // no-settle path" total; the TTL reaper is the backstop.
+      if (stale?.outboxId) void clearPendingPrompt(stale.outboxId);
       if (stale?.slotId) await releaseHeldSlot(stale.slotId);
     }
     if (isSubagentProcess()) return;
+
+    // DURABILITY (pending-prompt outbox — plans/pending-prompt-outbox.md):
+    // record the prompt text BEFORE the queue wait begins. Until the run
+    // actually starts (and its user message is persisted to the session
+    // JSONL) the text exists ONLY in this process's memory, and a queued
+    // waiter holds no slot — so a crash during the wait loses the prompt
+    // with nothing durable to recover from. Awaiting the record here puts
+    // it on disk before the loss window opens; recordPendingPrompt never
+    // rejects, so a failure only forfeits the recovery affordance (the run
+    // proceeds exactly as today).
+    const promptText = typeof event?.prompt === "string" ? event.prompt : "";
+    // An empty / whitespace-only prompt (an image-only submission arrives
+    // as "") has no text to recover: recording it would later "restore"
+    // an empty editor with a noise warning, so no record/clear round-trip
+    // happens at all (outboxId stays null).
+    let outboxId: string | null = null;
+    if (promptText.trim() !== "") {
+      const outboxRes = await recordPendingPrompt({
+        prompt: promptText,
+        sessionFile: getSessionFilePath(ctx),
+      });
+      outboxId = outboxRes.ok ? outboxRes.id : null;
+    }
 
     const result = await acquireSlot({
       signal: ctx.signal,
@@ -217,12 +290,23 @@ export default function (pi: ExtensionAPI) {
         // marker would desync the LIFO stack (a later run's settle would pop
         // this phantom marker and its own slot would leak until process
         // death / the 10-minute self-heal).
+        // Outbox: same "no settle follows" rule — the settle would have
+        // been the clear path, so clear explicitly (the TUI restores the
+        // text to the editor from memory; the durable record must not
+        // survive a deliberate cancel).
+        if (outboxId) await clearPendingPrompt(outboxId);
         return;
       }
       // degraded — nothing held, but the marker still goes on
       // the stack so THIS run's agent_settled pops a no-op instead of a
-      // sibling's slot
-      heldSlots.push({ slotId: null, at: Date.now(), userWaitDepth: 0 });
+      // sibling's slot (outboxId rides the marker: the run DOES start,
+      // so its settle clears the record)
+      heldSlots.push({
+        slotId: null,
+        at: Date.now(),
+        userWaitDepth: 0,
+        outboxId,
+      });
       if ("degraded" in result && ctx.hasUI) {
         // The acquire degraded — either the queue wait timed out or the
         // slot state/lock failed — and this session runs uncounted against
@@ -249,9 +333,16 @@ export default function (pi: ExtensionAPI) {
     // check, before the handoff) is the same bounded, safe-direction case.
     if (ctx.signal?.aborted) {
       await releaseSlot(result.slotId);
+      // Outbox: no settle follows a skipped handoff — clear explicitly.
+      if (outboxId) await clearPendingPrompt(outboxId);
       return;
     }
-    heldSlots.push({ slotId: result.slotId, at: Date.now(), userWaitDepth: 0 });
+    heldSlots.push({
+      slotId: result.slotId,
+      at: Date.now(),
+      userWaitDepth: 0,
+      outboxId,
+    });
     setProcessSlotId(result.slotId);
   });
 
@@ -376,9 +467,142 @@ export default function (pi: ExtensionAPI) {
       for (const [id, marker] of userWaitCalls) {
         if (marker === held) userWaitCalls.delete(id);
       }
+      // Pending-prompt outbox: a SETTLED run definitely persisted its user
+      // message (the message_end dispatch — the only persistence point —
+      // precedes any model work), so the durable record is done: clear it.
+      // Fire-and-forget: a clear must not delay the settle (the TTL reaper
+      // is the backstop; clearPendingPrompt never throws).
+      if (held.outboxId) void clearPendingPrompt(held.outboxId);
     }
     // A null marker (degraded run, or a run whose slot was released for a
     // user-wait tool and not yet re-acquired) releases nothing.
     if (held?.slotId) await releaseHeldSlot(held.slotId);
+  });
+
+  // ── crash recovery: prompts lost while queued ───────────────────────────
+  // The pending-prompt outbox (plans/pending-prompt-outbox.md): a process
+  // that CRASHED while its prompt sat in the preflight queue (or between
+  // run start and settle) left a dead-pid entry in the shared state file.
+  // When a top-level pi process opens the SAME session file, restore the
+  // unrecovered text to the TUI editor — restore-to-editor, never
+  // auto-resubmit (a crash may have been an intentional kill, and a silent
+  // resubmit would re-trigger a paid model run without a live human).
+
+  /**
+   * The session file's user-message texts (newest first, capped at 500)
+   * — the recovery DEDUPE set: an entry whose text is already a user
+   * message in this session was persisted before the crash (crash after
+   * the run started, before its settle cleared the entry) and must not be
+   * restored again. Reads the READ-ONLY manager snapshot; never throws.
+   */
+  function sessionUserTexts(ctx: ExtensionContext): Set<string> {
+    const out = new Set<string>();
+    let entries: unknown;
+    try {
+      entries = ctx.sessionManager?.getEntries?.();
+    } catch {
+      return out;
+    }
+    if (!Array.isArray(entries)) return out;
+    for (let i = entries.length - 1; i >= 0 && out.size < 500; i--) {
+      const e = entries[i] as {
+        type?: string;
+        message?: { role?: string; content?: unknown };
+      };
+      if (!e || e.type !== "message") continue;
+      if (e.message?.role !== "user") continue;
+      const content = e.message.content;
+      let text = "";
+      if (typeof content === "string") {
+        text = content;
+      } else if (Array.isArray(content)) {
+        text = content
+          .filter(
+            (b): b is { text: string } =>
+              !!b &&
+              typeof b === "object" &&
+              (b as { type?: unknown }).type === "text" &&
+              typeof (b as { text?: unknown }).text === "string",
+          )
+          .map((b) => b.text)
+          .join("");
+      }
+      if (text) out.add(text);
+    }
+    return out;
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    // Same guard as the record path: subagent processes hold no session
+    // slot and own no TUI (their mode is not "tui" — the restore below
+    // would be a no-op, but don't touch the outbox at all from them).
+    if (isSubagentProcess()) return;
+    const file = getSessionFilePath(ctx);
+    if (!file) return; // in-memory session: nothing to match against
+    // DEAD-pid entries for THIS session file = the crash candidates. A
+    // live pid still owns its entry (it clears on settle/abort) and is
+    // never shown to a sibling process.
+    let entries;
+    try {
+      entries = listPendingPrompts().filter(
+        (e) => !pidAlive(e.pid) && e.sessionFile === file,
+      );
+    } catch {
+      return; // recovery must never break session start
+    }
+    if (entries.length === 0) return;
+    const persisted = sessionUserTexts(ctx);
+    const lost = entries.filter((e) => !persisted.has(e.prompt));
+    const alreadyPersisted = entries.filter((e) => persisted.has(e.prompt));
+    // Already in the transcript (crash after the run started): drop
+    // silently — showing it again would be a duplicate.
+    for (const e of alreadyPersisted) void clearPendingPrompt(e.id);
+    if (lost.length === 0) return;
+    if (ctx.mode === "tui" && ctx.hasUI) {
+      let current = "";
+      try {
+        current = ctx.ui.getEditorText?.();
+      } catch {
+        current = "";
+      }
+      if (current.trim() === "") {
+        // Restore (oldest first — submission order) and drop the entries:
+        // the text is now live in the user's editor, same semantics as the
+        // Esc-cancel restore. A restore failure keeps the entries (the
+        // fleet view still shows them; the next open retries).
+        const text = [...lost]
+          .sort((a, b) => a.submittedAt.localeCompare(b.submittedAt))
+          .map((e) => e.prompt)
+          .join("\n\n");
+        let restored = false;
+        try {
+          ctx.ui.setEditorText(text);
+          restored = true;
+        } catch {
+          // restore failed (broken TUI): keep the entries (the fleet view
+          // still shows them; the next open retries) and fall through to
+          // the info notice below
+        }
+        if (restored) {
+          ctx.ui.notify(
+            lost.length === 1
+              ? "Recovered a prompt that was queued for a concurrency slot when this session's process crashed — restored to the editor, resubmit when ready."
+              : `Recovered ${lost.length} prompts that were queued for a concurrency slot when this session's process(es) crashed — restored to the editor, resubmit when ready.`,
+            "warning",
+          );
+          for (const e of lost) void clearPendingPrompt(e.id);
+          return;
+        }
+      }
+    }
+    // Not restorable right now (non-TUI mode, or the editor already has
+    // text): keep the entries — the fleet view still shows them, and a
+    // later TUI open with an empty editor restores. Tell the user once.
+    if (ctx.hasUI) {
+      ctx.ui.notify(
+        `Unrecovered queued prompt${lost.length > 1 ? "s" : ""} from a crashed process exist for this session — see the webui fleet view.`,
+        "info",
+      );
+    }
   });
 }

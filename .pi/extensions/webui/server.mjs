@@ -55,6 +55,7 @@ import {
   degradedPids,
   pidAlive,
 } from "../_shared/concurrency.mjs";
+import { lostPendingPrompts } from "../_shared/pending-prompt-outbox.mjs";
 import { tailWindowEntries } from "../_shared/entry-stream.mjs";
 import { createSessionTailers } from "./fleet-bridge.mjs";
 
@@ -260,7 +261,12 @@ const CHILD_OPS = {
  * Build the current fleet snapshot for `fleet.update`: the live owner +
  * live members (dead pids filtered) with `slotHeld` merged in from the
  * concurrency file (running/idle display — read-only, no separate state
- * channel). Never throws.
+ * channel), plus `lostPrompts` — the pending-prompt outbox entries whose
+ * owner pid is DEAD (plans/pending-prompt-outbox.md): prompts that were
+ * queued for a concurrency slot when their process crashed and have not
+ * been recovered yet (the fleet view is the operator path; the TUI
+ * session_start handler owns restore-to-editor). Read once per snapshot,
+ * like the other state files. Never throws.
  */
 export function buildFleetSnapshot() {
   const state = readWebUiState();
@@ -296,7 +302,19 @@ export function buildFleetSnapshot() {
       // and any local process can already read the state file.
       token: m.token,
     }));
-  return { owner, members };
+  // Lost-while-queued prompts (dead owner pids — the crash-recovery set).
+  // One shared read per snapshot (listPendingPrompts is a single
+  // readFileSync+parse); the fleet view renders it as its own section so
+  // an operator can see/re-copy a lost prompt even when no TUI reopens
+  // the crashed session. Live-pid entries are excluded (the owner is
+  // still holding them in preflight — not lost).
+  const lostPrompts = lostPendingPrompts().map((e) => ({
+    pid: e.pid,
+    sessionFile: e.sessionFile,
+    submittedAt: e.submittedAt,
+    prompt: e.prompt,
+  }));
+  return { owner, members, lostPrompts };
 }
 
 /** Pids currently holding a concurrency slot (never throws). */

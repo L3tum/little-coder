@@ -394,6 +394,70 @@ describe("fleet wall", () => {
     expect(c100b.querySelector(".state-running")).toBeNull();
   });
 
+  it("renders the lost-prompts section for crashed-queued prompts; removes it once recovered", async () => {
+    const es = await boot();
+    es.fireOpen();
+    await flush();
+
+    es.emit(
+      "fleet.update",
+      JSON.stringify({
+        owner: { pid: 100, cwd: "/home/tom/owner" },
+        members: [],
+        lostPrompts: [
+          {
+            pid: 4242,
+            sessionFile: "/srv/work/sess.jsonl",
+            submittedAt: "2026-01-01T00:00:00.000Z",
+            prompt: "fix the build <b>please</b>",
+          },
+        ],
+      }),
+    );
+    await flush();
+    const lost = document.querySelector("#wall .card.lost-prompts");
+    expect(lost).not.toBeNull();
+    // The prompt text renders verbatim but ESCAPED (no markup injection).
+    expect(lost.querySelector(".lost-prompt-item pre")!.textContent).toBe(
+      "fix the build <b>please</b>",
+    );
+    expect(lost.querySelector(".lost-prompt-item b")).toBeNull();
+    // It is NOT a member card: the pid-keyed wall diff never matches it.
+    expect(lost.querySelector("[data-pid]")).toBeNull();
+
+    // An identical frame is a no-op (signature diff) — one section stays.
+    es.emit(
+      "fleet.update",
+      JSON.stringify({
+        owner: { pid: 100, cwd: "/home/tom/owner" },
+        members: [],
+        lostPrompts: [
+          {
+            pid: 4242,
+            sessionFile: "/srv/work/sess.jsonl",
+            submittedAt: "2026-01-01T00:00:00.000Z",
+            prompt: "fix the build <b>please</b>",
+          },
+        ],
+      }),
+    );
+    await flush();
+    expect(document.querySelectorAll("#wall .card.lost-prompts")).toHaveLength(
+      1,
+    );
+
+    // Next frame without lostPrompts (recovered / reaped) → section gone.
+    es.emit(
+      "fleet.update",
+      JSON.stringify({
+        owner: { pid: 100, cwd: "/home/tom/owner" },
+        members: [],
+      }),
+    );
+    await flush();
+    expect(document.querySelector("#wall .card.lost-prompts")).toBeNull();
+  });
+
   it("renders slotDegraded cards: uncounted alone, or running (degraded badge lives in the detail pane)", async () => {
     const es = await boot();
     es.emit(
