@@ -127,14 +127,14 @@ interface TestCtx {
 
 /** A message entry whose serialized size is 30 + contentLen bytes. */
 function entryOf(contentLen: number): unknown {
-  return { type: "message", message: { role: "user", content: "x".repeat(contentLen) } };
+  return {
+    type: "message",
+    message: { role: "user", content: "x".repeat(contentLen) },
+  };
 }
 
 const liveBytes = (entries: unknown[]) =>
-  entries.reduce(
-    (sum, e) => sum + (JSON.stringify(e)?.length ?? 0),
-    0,
-  );
+  entries.reduce((sum, e) => sum + (JSON.stringify(e)?.length ?? 0), 0);
 
 /** What the footer should show for a given live-entry byte count. */
 const storeLabel = (bytes: number) =>
@@ -145,11 +145,10 @@ function makeCtx(
   opts?: { hasUI?: boolean; entries?: unknown[] },
 ): TestCtx {
   const state: { entries: unknown[] } = {
-    entries:
-      opts?.entries ?? [
-        { type: "message", message: { role: "user", content: "hi" } },
-        { type: "compaction", summary: "x".repeat(10) },
-      ],
+    entries: opts?.entries ?? [
+      { type: "message", message: { role: "user", content: "hi" } },
+      { type: "compaction", summary: "x".repeat(10) },
+    ],
   };
   const ctx: TestCtx = {
     hasUI: opts?.hasUI ?? true,
@@ -276,7 +275,8 @@ describe("session-store-meter extension", () => {
     sessionStoreMeter(mock2.pi as Parameters<typeof sessionStoreMeter>[0]);
     const entries = [entryOf(512 * 1024)]; // ×2.5 → 1.25MB ≥ 1MB
     const ctx = makeCtx(file, { entries });
-    for (const h of h2["session_start"] ?? []) h({ type: "session_start" }, ctx);
+    for (const h of h2["session_start"] ?? [])
+      h({ type: "session_start" }, ctx);
     expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
     const [msg, type] = ctx.ui.notify.mock.calls[0];
     expect(type).toBe("warning");
@@ -293,7 +293,8 @@ describe("session-store-meter extension", () => {
     sessionStoreMeter(mock2.pi as Parameters<typeof sessionStoreMeter>[0]);
     const small = [entryOf(100 * 1024)]; // ×2.5 → 250KB < 1MB
     const ctx = makeCtx(file, { entries: small });
-    for (const h of h2["session_start"] ?? []) h({ type: "session_start" }, ctx);
+    for (const h of h2["session_start"] ?? [])
+      h({ type: "session_start" }, ctx);
     expect(ctx.ui.notify).not.toHaveBeenCalled();
     const big = [entryOf(512 * 1024)]; // crosses
     ctx.__setEntries!(big);
@@ -308,7 +309,10 @@ describe("session-store-meter extension", () => {
     writeSize(2048);
     fire("session_start", ctx);
     fire("session_shutdown", ctx);
-    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("session-store", undefined);
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
+      "session-store",
+      undefined,
+    );
   });
 
   it("clears the footer status before a session switch", () => {
@@ -316,7 +320,10 @@ describe("session-store-meter extension", () => {
     writeSize(2048);
     fire("session_start", ctx);
     fire("session_before_switch", ctx);
-    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("session-store", undefined);
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
+      "session-store",
+      undefined,
+    );
   });
 
   it("is a no-op for contexts without UI", () => {
@@ -381,7 +388,8 @@ describe("session-store-meter disabled", () => {
       expect(mock.handlers).toEqual({});
       expect(mock.pi.registerCommand).not.toHaveBeenCalled();
     } finally {
-      if (prev !== undefined) process.env.LITTLE_CODER_NO_SESSION_STORE_METER = prev;
+      if (prev !== undefined)
+        process.env.LITTLE_CODER_NO_SESSION_STORE_METER = prev;
       else delete process.env.LITTLE_CODER_NO_SESSION_STORE_METER;
       vi.resetModules();
     }

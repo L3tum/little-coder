@@ -56,10 +56,7 @@ export function measureEntries(entries: readonly unknown[]): StoreMeasure {
 }
 
 /** Append entries into an existing measure (incremental path). */
-export function addEntries(
-  m: StoreMeasure,
-  entries: readonly unknown[],
-): void {
+export function addEntries(m: StoreMeasure, entries: readonly unknown[]): void {
   for (const e of entries) {
     const b = entryBytes(e);
     m.bytes += b;

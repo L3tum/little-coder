@@ -52,7 +52,6 @@ describe("lsp idle-shutdown re-arm on read-only tool calls", () => {
     expect(armed()).toBe(false);
   });
 
-
   it("re-arms the idle shutdown on `lsp` tool calls (previously left cleared)", async () => {
     await fireToolCall(toolCall, "lsp", {});
     expect(armed()).toBe(true);
