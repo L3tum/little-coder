@@ -3,8 +3,12 @@
  * =====================================================================
  * Time-tracks the "AI" task of a mapped InvoiceNinja project for as long
  * as the agent is actually working (between `agent_start` and
- * `agent_settled`), and shows the running total next to the `store` footer
- * display:  `● ai 1h 24m (€89.00)`  (● = currently tracking).
+ * `agent_settled`), PAUSED while the agent blocks on a user-wait tool
+ * (ask_user, plannotator_submit_plan, or any name in
+ * little_coder.concurrency_user_wait_tools — the SAME list the
+ * concurrency extension releases its slot for), and shows the running
+ * total next to the `store` footer display:  `● ai 1h 24m (€89.00)`
+ * (● = currently tracking).
  *
  * CONFIGURATION — in <agent dir>/settings.json (user scope), like all other
  * little_coder settings (hot-reloaded; no restart needed):
@@ -115,7 +119,7 @@
  *   - task rate: task.rate > 0, else project.task_rate > 0 (Task::getRate)
  *   - /api/v1/statics → { currencies: [{id, code, symbol, …}], … }
  *
- * Manual override: /invoiceninja status | start | stop | add [project name]
+ * Manual override: /invoiceninja status | add [project name] | on | off
  *                     | token <IN v5 API token> | test (read-only API check)
  * Tests: vitest .pi/extensions/invoiceninja/index.test.ts
  */
@@ -133,6 +137,7 @@ import {
   statSync,
 } from "node:fs";
 import path from "node:path";
+import { readUserWaitTools } from "../_shared/concurrency.mjs";
 import {
   clearGlobalSettingsDocCache,
   getAgentDir,
@@ -673,6 +678,13 @@ export default function (pi: ExtensionAPI): void {
   let tracking: { taskId: string; startedAt: number } | null = null;
   let runActive = false;
   let runGen = 0;
+  // USER-WAIT PAUSE state (see the tool_execution_start/end handlers):
+  // `userWaitDepth` counts the CURRENT run's in-flight user-wait tool
+  // calls; `userWaitCalls` maps toolCallId → the runGen that claimed it,
+  // so a late tool_execution_end from a superseded run can never
+  // decrement the new run's depth. Both reset on every run transition.
+  let userWaitDepth = 0;
+  const userWaitCalls = new Map<string, number>();
   /** Task the most recent start attempt targeted (stop safety net). */
   let lastStartTaskId: string | null = null;
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
@@ -1307,6 +1319,67 @@ export default function (pi: ExtensionAPI): void {
     }
   }
 
+  /**
+   * (Re)start this run's task timer: resolve the target and start it.
+   * Fire-and-forget with a generation guard — used by agent_start AND by
+   * the user-wait resume (the user answered a blocking question, the
+   * agent is working again).
+   */
+  function startRunTimer(ctx: ExtensionContext, myGen: number): void {
+    void (async () => {
+      const { cfg } = readConfig(ctx);
+      if (!cfg) return;
+      const match = matchProjectForCwd(cfg.projects, ctx.cwd);
+      if (!match) return;
+      const target =
+        cachedTarget(cfg, ctx.cwd, match.name) ??
+        (await safeResolve(cfg, ctx.cwd, ctx));
+      // myGen/runActive re-check: agent_settled may have queued its stop
+      // while resolution was still in flight (serialized opChain then runs
+      // the stop first). The one remaining race — settling in the
+      // micro-window AFTER this guard passes — can leave a seconds-long
+      // spurious entry; acceptable for fire-and-forget resolution.
+      // userWaitDepth: a user-wait tool already started (e.g. the run's
+      // FIRST action on a cold resolve cache) — the human is waiting now,
+      // so do NOT open the entry; the resume path starts it when the last
+      // wait ends. Without this, the pause-stop (queued first in the FIFO
+      // op-chain, ran as a no-op) would be followed by our start —
+      // billing the entire human wait.
+      if (!target || myGen !== runGen || !runActive || userWaitDepth > 0)
+        return;
+      try {
+        await startTimerOp(cfg, target, ctx);
+        void refreshDisplay(ctx).catch(() => undefined);
+      } catch (e) {
+        displayState = { kind: "error", message: shortErr(e) };
+        applyStatus(ctx);
+        notifyOnce(
+          ctx,
+          `startfail:${target.taskId}:${Date.now()}`,
+          `invoiceninja: start failed: ${shortErr(e)}`,
+          "error",
+        );
+      }
+    })();
+  }
+
+  /**
+   * Pause the run's timer while the agent blocks on HUMAN feedback
+   * (user-wait tool): best-effort SILENT stop of the entry WE started —
+   * a no-op when not tracking (never started, or already stopped).
+   * The matching resume goes through startRunTimer when the LAST
+   * user-wait call of the run ends.
+   */
+  function stopRunTimerForUserWait(ctx: ExtensionContext, myGen: number): void {
+    void (async () => {
+      if (myGen !== runGen || !runActive) return;
+      const stopCfg = readConfig(ctx).cfg ?? stopCredentialsCfg(ctx);
+      if (!stopCfg) return;
+      await stopTimerOp(stopCfg, ctx, true).catch(() => undefined);
+      void refreshDisplay(ctx).catch(() => undefined);
+    })();
+  }
+
   pi.on("session_start", (_event, ctx) => {
     stopRefreshTimer();
     lastStatusText = undefined;
@@ -1339,41 +1412,20 @@ export default function (pi: ExtensionAPI): void {
     if (isSubagentProcess()) return; // subagent: the parent owns the timer
     runActive = true;
     runGen += 1;
-    const myGen = runGen;
-    void (async () => {
-      const { cfg } = readConfig(ctx);
-      if (!cfg) return;
-      const match = matchProjectForCwd(cfg.projects, ctx.cwd);
-      if (!match) return;
-      const target =
-        cachedTarget(cfg, ctx.cwd, match.name) ??
-        (await safeResolve(cfg, ctx.cwd, ctx));
-      // myGen/runActive re-check: agent_settled may have queued its stop
-      // while resolution was still in flight (serialized opChain then runs
-      // the stop first). The one remaining race — settling in the
-      // micro-window AFTER this guard passes — can leave a seconds-long
-      // spurious entry; acceptable for fire-and-forget resolution.
-      if (!target || myGen !== runGen || !runActive) return;
-      try {
-        await startTimerOp(cfg, target, ctx);
-        void refreshDisplay(ctx).catch(() => undefined);
-      } catch (e) {
-        displayState = { kind: "error", message: shortErr(e) };
-        applyStatus(ctx);
-        notifyOnce(
-          ctx,
-          `startfail:${target.taskId}:${Date.now()}`,
-          `invoiceninja: start failed: ${shortErr(e)}`,
-          "error",
-        );
-      }
-    })();
+    userWaitDepth = 0;
+    userWaitCalls.clear();
+    startRunTimer(ctx, runGen);
   });
 
   // Agent fully done (no auto-continuation) → release the task timer.
   pi.on("agent_settled", (_event, ctx) => {
     if (isSubagentProcess()) return; // subagent: the parent owns the timer
     runActive = false;
+    // Any user-wait pause state belongs to this run — drop it BEFORE the
+    // async stop so a late tool_execution_end (dispatched after settle)
+    // can never resume a settled run.
+    userWaitDepth = 0;
+    userWaitCalls.clear();
     void (async () => {
       const { cfg } = readConfig(ctx);
       if (cfg) {
@@ -1388,10 +1440,57 @@ export default function (pi: ExtensionAPI): void {
     })();
   });
 
+  // ── USER-WAIT PAUSE ─────────────────────────────────────────────────
+  // While the agent blocks on a user-wait tool (ask_user,
+  // plannotator_submit_plan, or any name in
+  // little_coder.concurrency_user_wait_tools — the SAME list the
+  // concurrency extension releases its slot for), the session does no
+  // work → the timer pauses so waiting for human feedback is not
+  // billed. The depth claim is SYNCHRONOUS (before any await) so
+  // parallel user-wait calls in one turn can never double-stop; the
+  // resume fires only when the LAST of them ends AND the run is still
+  // active — a settle that lands in the meantime wins.
+  pi.on("tool_execution_start", (event, ctx) => {
+    if (isSubagentProcess()) return; // subagent: the parent owns the timer
+    const toolName = typeof event.toolName === "string" ? event.toolName : "";
+    // The GLOBAL user-wait list is the single source of truth; re-read on
+    // every call (freshness-cached, never throws).
+    if (!readUserWaitTools().includes(toolName)) return;
+    if (!runActive) return; // no run in flight — nothing to pause
+    const id = typeof event.toolCallId === "string" ? event.toolCallId : "";
+    if (id) userWaitCalls.set(id, runGen);
+    const wasWaiting = userWaitDepth > 0;
+    userWaitDepth += 1;
+    if (!wasWaiting) stopRunTimerForUserWait(ctx, runGen);
+  });
+
+  pi.on("tool_execution_end", (event, ctx) => {
+    if (isSubagentProcess()) return; // subagent: the parent owns the timer
+    const toolName = typeof event.toolName === "string" ? event.toolName : "";
+    if (!readUserWaitTools().includes(toolName)) return;
+    const id = typeof event.toolCallId === "string" ? event.toolCallId : "";
+    let paired = true;
+    if (id) {
+      // A late end from a SUPERSEDED run (or a start we never counted)
+      // must not touch this run's depth.
+      paired = userWaitCalls.get(id) === runGen;
+      userWaitCalls.delete(id);
+    }
+    if (!paired || userWaitDepth <= 0) return;
+    userWaitDepth -= 1;
+    if (userWaitDepth > 0) return; // more user-wait calls still in flight
+    // The LAST user-wait call ended → the agent is working again.
+    // runActive re-check: a settle while waiting already stopped the
+    // timer and reset this state — never resume a settled run.
+    if (runActive) startRunTimer(ctx, runGen);
+  });
+
   pi.on("session_shutdown", (_event, ctx) => {
     stopRefreshTimer();
     if (isSubagentProcess()) return; // subagent: the parent owns the timer
     runActive = false;
+    userWaitDepth = 0;
+    userWaitCalls.clear();
     void (async () => {
       const { cfg } = readConfig(ctx);
       if (cfg) {
@@ -1406,7 +1505,7 @@ export default function (pi: ExtensionAPI): void {
 
   pi.registerCommand("invoiceninja", {
     description:
-      "InvoiceNinja time tracking: status | start | stop | add [project name] | token <IN v5 API token> | test",
+      "InvoiceNinja time tracking: status | add [project name] | on | off | token <IN v5 API token> | test",
     handler: async (args, ctx) => {
       // pi always passes a string ("" for a bare /invoiceninja) — an empty
       // argument means "status".
@@ -1604,11 +1703,64 @@ export default function (pi: ExtensionAPI): void {
               ? `  ✓ task      "${task.description}" (${task.id})`
               : `  · task      no "${cfg.taskPrefix}" task yet — created automatically on first run`,
           );
-          lines.push("  → all good — /invoiceninja start will work");
+          lines.push(
+            "  → all good — tracking starts automatically on the next agent run",
+          );
           ctx.ui.notify(lines.join("\n"), "info");
         } catch (e) {
           lines.push(`  ✗ project/task  ${describeApiError(e)}`);
           ctx.ui.notify(lines.join("\n"), "error");
+        }
+        return;
+      }
+
+      if (sub === "on" || sub === "off") {
+        // The lifecycle switch: writes `enabled` to the USER (agent-dir)
+        // scope (never the repo). The timer then follows the existing
+        // event lifecycle from the next settings read (agent_start /
+        // agent_settled / user-wait pauses); `off` additionally stops the
+        // in-flight timer right away (best-effort) so billing never
+        // outlives the decision.
+        const enable = sub === "on";
+        try {
+          const result = await updateGlobalSettings((doc) => {
+            const lc = isPlainObject(doc["little_coder"])
+              ? doc["little_coder"]
+              : {};
+            const ns = isPlainObject(lc["invoiceninja"])
+              ? lc["invoiceninja"]
+              : {};
+            doc["little_coder"] = {
+              ...lc,
+              invoiceninja: { ...ns, enabled: enable },
+            };
+          });
+          if (!result.ok) {
+            ctx.ui.notify(
+              `invoiceninja: settings write failed (${result.path}): ${result.error ?? "unknown error"}`,
+              "error",
+            );
+            return;
+          }
+          clearGlobalSettingsDocCache();
+          if (!enable) {
+            // The timer must not outlive the decision: best-effort stop
+            // of the in-flight entry (remembered target + credentials).
+            stopIfTrackingMidDisable(ctx);
+          }
+          const { cfg } = readConfig(ctx);
+          ctx.ui.notify(
+            enable
+              ? cfg
+                ? "invoiceninja: ON — the timer starts on the next agent start"
+                : "invoiceninja: enabled: true written — but the effective config is still inactive (API key / base / mapping, or a repo-scope override); check /invoiceninja status"
+              : cfg
+                ? "invoiceninja: OFF (user scope) — but a repo-scope enabled: true keeps it active; the timer will restart on the next agent start"
+                : "invoiceninja: OFF — in-flight timer stopped (best-effort); no further tracking until /invoiceninja on",
+            "info",
+          );
+        } catch (e) {
+          ctx.ui.notify(`invoiceninja: ${sub} failed: ${shortErr(e)}`, "error");
         }
         return;
       }
@@ -1685,53 +1837,10 @@ export default function (pi: ExtensionAPI): void {
         }
         return;
       }
-      const match = matchProjectForCwd(cfg.projects, cwd);
-      if (!match) {
-        ctx.ui.notify(
-          "invoiceninja: no project mapping for this cwd (little_coder.invoiceninja.projects)",
-          "warning",
-        );
-        return;
-      }
-      try {
-        const target =
-          cachedTarget(cfg, cwd, match.name) ??
-          (await safeResolve(cfg, cwd, ctx));
-        if (!target) {
-          ctx.ui.notify(
-            "invoiceninja: could not resolve project/task",
-            "error",
-          );
-          return;
-        }
-        if (sub === "start") {
-          await startTimerOp(cfg, target, ctx);
-          ctx.ui.notify(
-            `⏱ invoiceninja: started (task ${target.taskId})`,
-            "info",
-          );
-        } else if (sub === "stop") {
-          if (!tracking) {
-            // Nothing tracked by us — safe no-op (a dangling manual start is
-            // closed on the next run's pre-start heal instead).
-            ctx.ui.notify(
-              "invoiceninja: not tracking — nothing to stop",
-              "info",
-            );
-          } else {
-            const id = tracking.taskId;
-            await stopTimerOp(cfg, ctx);
-            ctx.ui.notify(`⏱ invoiceninja: stopped (task ${id})`, "info");
-          }
-        } else {
-          ctx.ui.notify(
-            `invoiceninja: unknown subcommand "${sub}" (status | start | stop | add | token | test)`,
-            "warning",
-          );
-        }
-      } catch (e) {
-        ctx.ui.notify(`invoiceninja: ${shortErr(e)}`, "error");
-      }
+      ctx.ui.notify(
+        `invoiceninja: unknown subcommand "${sub}" (status | add | on | off | token | test)`,
+        "warning",
+      );
     },
   });
 }

@@ -632,10 +632,11 @@ describe("event flow", () => {
     handlers: Record<string, Array<(e: unknown, ctx: unknown) => void>>,
     event: string,
     ctx: unknown,
+    extra?: Record<string, unknown>,
   ): Promise<void[]> {
     return Promise.all(
       (handlers[event] ?? []).map((h) =>
-        Promise.resolve(h({ type: event }, ctx)),
+        Promise.resolve(h({ type: event, ...extra }, ctx)),
       ),
     );
   }
@@ -1015,8 +1016,8 @@ describe("event flow", () => {
     expect(bulkActions().filter((b) => b?.action === "start").length).toBe(2);
   });
 
-  it("status/start/stop subcommands via the registered command", async () => {
-    const { pi } = createMockPi();
+  it("status/on/off subcommands via the registered command", async () => {
+    const { pi, handlers } = createMockPi();
     invoiceninjaExtension(pi);
     const handler = commandHandler(pi);
     const ctx = makeMockCtx(projCwd);
@@ -1028,19 +1029,187 @@ describe("event flow", () => {
     expect(statusMsg).toContain("https://in.example.com");
     expect(statusMsg).toContain("timer       stopped");
 
-    await handler("start", ctx);
+    // off: writes enabled:false AND stops the in-flight timer.
+    await fire(handlers, "agent_start", ctx);
     await waitFor(() => bulkActions().some((b) => b?.action === "start"));
-    const starts = bulkActions().filter((b) => b?.action === "start");
-    expect(starts.at(-1)?.ids).toEqual(["T1"]);
+    await handler("off", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+    let doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    expect(doc.little_coder.invoiceninja.enabled).toBe(false);
+    expect(notifyMessages(ctx).some((m) => m.includes("OFF"))).toBe(true);
 
-    await handler("stop", ctx);
+    // on: writes enabled:true again (timer resumes on the next agent_start).
+    await handler("on", ctx);
+    doc = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")) as {
+      little_coder: { invoiceninja: Record<string, unknown> };
+    };
+    expect(doc.little_coder.invoiceninja.enabled).toBe(true);
+    expect(
+      notifyMessages(ctx).some((m) =>
+        m.includes("the timer starts on the next agent start"),
+      ),
+    ).toBe(true);
+
+    // The removed start/stop subcommands are unknown now.
+    await handler("start", ctx);
+    expect(
+      notifyMessages(ctx).some((m) => m.includes("unknown subcommand")),
+    ).toBe(true);
+  });
+
+  it("pauses the timer while the agent blocks on a user-wait tool", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+    // ask_user starts → the timer pauses (one bulk stop, silent).
+    await fire(handlers, "tool_execution_start", ctx, {
+      toolName: "ask_user",
+      toolCallId: "call_1",
+    });
     await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
 
-    // stop while not tracking is a safe no-op — no bulk stop issued.
-    const before = calls.length;
-    await handler("stop", ctx);
-    expect(calls.length).toBe(before);
+    // A NON user-wait tool does not touch the timer.
+    await fire(handlers, "tool_execution_start", ctx, {
+      toolName: "bash",
+      toolCallId: "call_2",
+    });
+    await fire(handlers, "tool_execution_end", ctx, {
+      toolName: "bash",
+      toolCallId: "call_2",
+    });
+    await new Promise((r) => setTimeout(r, 50));
     expect(bulkActions().filter((b) => b?.action === "stop")).toHaveLength(1);
+
+    // The user answers → the timer resumes (a fresh bulk start).
+    const startsBefore = bulkActions().filter(
+      (b) => b?.action === "start",
+    ).length;
+    await fire(handlers, "tool_execution_end", ctx, {
+      toolName: "ask_user",
+      toolCallId: "call_1",
+    });
+    await waitFor(
+      () =>
+        bulkActions().filter((b) => b?.action === "start").length >
+        startsBefore,
+    );
+
+    await fire(handlers, "agent_settled", ctx);
+    await waitForIdle(() => bulkActions().length);
+    expect(bulkActions().map((b) => b?.action)).toEqual([
+      "start",
+      "stop",
+      "start",
+      "stop",
+    ]);
+  });
+
+  it("does not bill the human-wait window when the first action is a user-wait tool (cold resolve)", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+
+    // Fire BOTH events back-to-back without awaiting: the run's start op
+    // is still resolving (cold cache) when the user-wait tool starts —
+    // the stop-before-start race window.
+    void fire(handlers, "agent_start", ctx);
+    void fire(handlers, "tool_execution_start", ctx, {
+      toolName: "ask_user",
+      toolCallId: "call_1",
+    });
+
+    // Let the in-flight resolve complete — with the guard it must NOT
+    // open the entry while the human is waiting.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(bulkActions().filter((b) => b?.action === "start")).toHaveLength(0);
+
+    // The user answers → the entry opens NOW (the wait itself unbilled).
+    await fire(handlers, "tool_execution_end", ctx, {
+      toolName: "ask_user",
+      toolCallId: "call_1",
+    });
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+    await fire(handlers, "agent_settled", ctx);
+    await waitForIdle(() => bulkActions().length);
+    expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+  });
+
+  it("parallel user-wait calls pause once and resume on the LAST end", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+    await fire(handlers, "tool_execution_start", ctx, {
+      toolName: "ask_user",
+      toolCallId: "call_1",
+    });
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+
+    // A SECOND parallel user-wait call must not double-stop.
+    await fire(handlers, "tool_execution_start", ctx, {
+      toolName: "plannotator_submit_plan",
+      toolCallId: "call_2",
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(bulkActions().filter((b) => b?.action === "stop")).toHaveLength(1);
+
+    // The FIRST end alone must not resume (the second still waits).
+    await fire(handlers, "tool_execution_end", ctx, {
+      toolName: "ask_user",
+      toolCallId: "call_1",
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(bulkActions().filter((b) => b?.action === "start")).toHaveLength(1);
+
+    // The LAST end resumes.
+    await fire(handlers, "tool_execution_end", ctx, {
+      toolName: "plannotator_submit_plan",
+      toolCallId: "call_2",
+    });
+    await waitFor(
+      () => bulkActions().filter((b) => b?.action === "start").length === 2,
+    );
+  });
+
+  it("a settle while waiting wins — no resume after agent_settled", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+    await fire(handlers, "tool_execution_start", ctx, {
+      toolName: "ask_user",
+      toolCallId: "call_1",
+    });
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+
+    // The user aborts while the question is pending → the run settles
+    // (the in-flight stop already happened; the settle stop is a no-op).
+    await fire(handlers, "agent_settled", ctx);
+    // A LATE tool_execution_end for the pending call must not resume.
+    await fire(handlers, "tool_execution_end", ctx, {
+      toolName: "ask_user",
+      toolCallId: "call_1",
+    });
+    await waitForIdle(() => bulkActions().length);
+    expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
   });
 
   it("network failure shows an error footer and does not throw", async () => {
