@@ -1172,6 +1172,34 @@ import { writeFileSync } from "fs";`,
     oldText: `createBranchedSession(leafId){let previousSessionFile=this.sessionFile,path13=this.getBranch(leafId);`,
     newText: `createBranchedSession(leafId){/* little-coder: the extracted branch must contain full (unpruned) entries — restore the store from disk first */this._lcRehydrate();let previousSessionFile=this.sessionFile,path13=this.getBranch(leafId);`,
   },
+  {
+    name: "pi bundle: prepareCompaction allows compacting a window smaller than the keep budget (no minimum-size gate)",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `if(messagesToSummarize.length===0&&turnPrefixMessages.length===0)return;`,
+    newText: `if(messagesToSummarize.length===0&&turnPrefixMessages.length===0){/* little-coder: no minimum-size gate — when the whole post-boundary window is under the keep budget, summarize everything after the boundary and keep nothing (a firstKeptEntryId that matches no entry means "keep nothing"; context rebuilds as just the new summary, and the next compaction's boundaryStart falls back to the entry after the previous compaction, per upstream design). Fixes manual /compact on small sessions and the auto-compaction stall on small-context models where window-reserve < keepRecentTokens. */firstKeptEntryId=generateId(new Map),historyEnd=boundaryEnd;for(let i=boundaryStart;i<boundaryEnd;i++){let msg=getMessageFromEntryForCompaction(pathEntries[i]);msg&&messagesToSummarize.push(msg)}if(messagesToSummarize.length===0)return}`,
+  },
+  {
+    name: "pi bundle: SessionManager._lcPruneBeforeCompaction falls back to the new compaction entry when keepFromId matches nothing",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `let stop=-1;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===stopId){stop=i;break}if(stop<=0)return;`,
+    newText: `let stop=-1;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===stopId){stop=i;break}if(stop<0){/* little-coder: synthetic keep id (no-minimum-size compaction keeps nothing) — prune everything before the compaction entry just appended */let leaf=this.leafId?this.byId.get(this.leafId):void 0;if(!leaf||leaf.type!=="compaction")return;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===leaf.id){stop=i;break}}if(stop<=0)return;`,
+  },
 ];
 
 export function isPatchApplied(current, patch) {
