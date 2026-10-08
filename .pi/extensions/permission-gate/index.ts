@@ -969,7 +969,8 @@ function scanBashSegmentsDetailed(command: string): BashSegmentScan {
     }
     if (quote === '"') {
       if (ch === '"') quote = null;
-      else if (isDoubleQuoteMeta(ch)) return { kind: "forbidden", operator: ch };
+      else if (isDoubleQuoteMeta(ch))
+        return { kind: "forbidden", operator: ch };
       // Newlines inside double quotes are literal (multi-line strings,
       // e.g. `git commit -m "subject\n\nbody"`) — appended like any other
       // argument character.
@@ -1052,15 +1053,18 @@ export function scanBashSegments(command: string): string[] | null {
 /**
  * For a command that starts with `cd`, return the command chained after the
  * leading cd target and its `&&`/`;`/newline separator ("" for a bare `cd`),
- * or "" when the cd line cannot be parsed as a plain path chain. The `s`
- * flag lets the chained remainder span multiple lines — the recursive
+ * or "" when the cd line cannot be parsed as a plain path chain. Only
+ * horizontal whitespace may separate `cd` from its target: a newline right
+ * after `cd` (or its whitespace) terminates the cd parse — the next line is
+ * NOT the target (it is a separate segment, re-checked below). The `s` flag
+ * lets the chained remainder span multiple lines — the recursive
  * evaluateBash re-scans it, so a multi-line remainder is still checked
  * segment-by-segment and nothing smuggles through.
  */
 function stripLeadingCdChain(command: string): string {
   const m = command
     .trim()
-    .match(/^cd(?:\s+([^;&|`$<>\n]+))?(?:\s*(?:&&|;|\n)\s*(.*))?$/s);
+    .match(/^cd(?:[ \t]+([^;&|`$<>\n]+))?(?:[ \t]*(?:&&|;|\n)[ \t]*(.*))?$/s);
   return m?.[2] ?? "";
 }
 
@@ -1151,14 +1155,17 @@ function getPermissionMode(): "auto" | "accept-all" | "manual" {
 
 export function isNoopCd(command: string, cwd: string): boolean {
   const trimmed = command.trim();
-  // `s` flag: the argument capture must span newlines (a `cd` chained to a
-  // multi-line remainder); the target is cut at the first &&/;/newline below.
-  const cdMatch =
-    trimmed.match(/^cd\s+(.*)$/s) ?? trimmed.match(/^cd$/);
+  // Only horizontal whitespace may separate `cd` from its target: the `s`
+  // flag lets the capture span newlines (a `cd` chained to a multi-line
+  // remainder), but a newline right after `cd` (or its whitespace) ends the
+  // cd parse — that is a bare `cd` (target = $HOME), and the next line is
+  // NOT the target. The target is cut at the first &&/;/newline below; the
+  // capture is split BEFORE trimming, so a leading newline keeps the target
+  // empty instead of becoming the next line's first word.
+  const cdMatch = trimmed.match(/^cd[ \t]+(.*)$/s) ?? trimmed.match(/^cd$/);
   if (!cdMatch) return false;
 
-  const rawArg = (cdMatch[1] ?? "").trim();
-  const arg = rawArg.split(/\s*&&|;|\n/)[0].trim();
+  const arg = (cdMatch[1] ?? "").split(/[ \t]*&&|;|\n/)[0].trim();
   const target = expandCdPath(arg, cwd);
   const normalizedTarget = normalize(resolve(target));
   const normalizedCwd = normalize(resolve(cwd));

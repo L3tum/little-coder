@@ -271,14 +271,16 @@ describe("isSafeBash", () => {
     // double-quoted multi-line message: one segment, checked by prefix
     expect(
       isSafeBash(
-        "git commit -m \"fix: handle empty input\n\nThe old code crashed when the buffer was empty because it\nassumed a non-zero length.\"",
+        'git commit -m "fix: handle empty input\n\nThe old code crashed when the buffer was empty because it\nassumed a non-zero length."',
       ),
     ).toBe(true);
     // single-quoted multi-line message too
     expect(isSafeBash("git commit -m 'subject\n\nbody line'")).toBe(true);
     // operators inside the quoted string stay literal
     expect(
-      isSafeBash('git commit -m "refactor: drop && / ; / | cruft\n\nCloses #1"'),
+      isSafeBash(
+        'git commit -m "refactor: drop && / ; / | cruft\n\nCloses #1"',
+      ),
     ).toBe(true);
     // the multi-line segment and a following line are both checked
     expect(isSafeBash('git commit -m "a\nb"\ngit status')).toBe(true);
@@ -286,8 +288,8 @@ describe("isSafeBash", () => {
     expect(isSafeBash('echo "x\ny"\nls')).toBe(true);
     // $/backtick command substitution inside double quotes is still blocked
     expect(isSafeBash('git commit -m "v$(cat /etc/passwd)"')).toBe(false);
-    expect(isSafeBash("git commit -m \"a\n$(rm -rf /)\" ")).toBe(false);
-    expect(isSafeBash("git commit -m \"a\n`rm -rf /`\" ")).toBe(false);
+    expect(isSafeBash('git commit -m "a\n$(rm -rf /)" ')).toBe(false);
+    expect(isSafeBash('git commit -m "a\n`rm -rf /`" ')).toBe(false);
   });
   it("allows cd chains only when the remainder is safe (with cwd)", () => {
     const cwd = "/home/me/proj";
@@ -316,6 +318,26 @@ describe("isSafeBash", () => {
     expect(isSafeBash("cd .\n\nrm -rf /", undefined, cwd)).toBe(false);
     // leaving the workspace is still blocked
     expect(isSafeBash("cd /tmp\nls", undefined, cwd)).toBe(false);
+  });
+  it("blocks a newline directly after cd: the next line is a command, not the cd target", () => {
+    const cwd = "/home/me/proj";
+    // `cd\nenv` used to parse "env" as the cd target (resolving inside the
+    // workspace), so the remainder came out "" and the unsafe line 2 was
+    // never prefix-checked — yet bash executes it (env wraps arbitrary
+    // commands, e.g. `cd\nenv python3 -c "..."`).
+    expect(isSafeBash("cd\nenv", undefined, cwd)).toBe(false);
+    expect(isSafeBash("cd\nls -la", undefined, cwd)).toBe(false);
+    // trailing space + newline after cd: a bare cd, not `cd ls`
+    expect(isSafeBash("cd \nls", undefined, cwd)).toBe(false);
+    expect(isSafeBash("cd\ngit push --delete origin foo", undefined, cwd)).toBe(
+      false,
+    );
+    const py = "cd\npython3 -c \"import os; os.system('id')\"";
+    expect(isSafeBash(py, undefined, cwd)).toBe(false);
+    expect(bashBlockReason("cd\nenv", undefined, cwd)).not.toBeNull();
+    // horizontal-whitespace cd chains keep working
+    expect(isSafeBash("cd subdir && ls -la", undefined, cwd)).toBe(true);
+    expect(isSafeBash("cd .\nls -la", undefined, cwd)).toBe(true);
   });
 });
 
@@ -429,9 +451,7 @@ describe("bashBlockReason", () => {
   it("names the failing line for multi-line commands; allows multi-line commit messages", () => {
     expect(bashBlockReason("git status\nrm -rf /")).toContain("rm -rf /");
     expect(
-      bashBlockReason(
-        "git commit -m \"fix: x\n\nbody with ; and && inside\"",
-      ),
+      bashBlockReason('git commit -m "fix: x\n\nbody with ; and && inside"'),
     ).toBeNull();
   });
 });
@@ -519,6 +539,15 @@ describe("isNoopCd", () => {
     expect(isNoopCd("cd .\nls", cwd)).toBe(true);
     expect(isNoopCd("cd subdir\nls -la", cwd)).toBe(true);
     expect(isNoopCd("cd /tmp\nls", cwd)).toBe(false);
+  });
+
+  it("treats a newline right after cd as a bare cd, not a separator to the target", () => {
+    // the next line is a separate command, never the cd target
+    expect(isNoopCd("cd\nenv", cwd)).toBe(false);
+    expect(isNoopCd("cd\nls -la", cwd)).toBe(false);
+    expect(isNoopCd("cd\ngit push --delete origin foo", cwd)).toBe(false);
+    // `cd ` + newline is a bare cd (target $HOME), not `cd ls`
+    expect(isNoopCd("cd \nls", "/home/me/proj")).toBe(false);
   });
 });
 
