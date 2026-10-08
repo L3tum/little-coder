@@ -21,8 +21,16 @@ import {
  * extension makes that growth visible:
  *
  *   - Footer: `store 84MB` — estimated in-memory footprint of the current
- *     session store (session-file bytes × UTF-16/object-overhead factor),
- *     updated after turns and as tool results land.
+ *     session store (measured live-entry bytes × UTF-16/object-overhead
+ *     factor), updated after turns and as tool results land.
+ *
+ * The live entries are measured directly (sessionManager.getEntries()),
+ * not via the session file: little-coder's store-prune patch empties
+ * pre-compaction content payloads in memory while the on-disk file is
+ * deliberately kept full (it is the rehydrate source for branching), so
+ * the file size only reflects the live store before any compaction.
+ * When entries cannot be measured, the file size is used as a fallback
+ * proxy (the pre-prune relationship).
  *   - One-time warning when the estimate crosses
  *     LITTLE_CODER_SESSION_STORE_WARN_MB (default 500): "/new releases the
  *     store; history stays searchable via /pi-vcc-recall."
@@ -71,6 +79,23 @@ export default function (pi: ExtensionAPI): void {
     return lastFileBytes;
   }
 
+  /**
+   * Measure the live in-memory store: serialized bytes of the entries the
+   * process actually holds. little-coder's store-prune patch empties
+   * pre-compaction payloads in memory without touching the file, so after
+   * a compaction this is (much) smaller than the file. Returns 0 when the
+   * entries cannot be measured (caller falls back to the file proxy).
+   */
+  function currentLiveBytes(ctx: ExtensionContext): number {
+    try {
+      const entries = ctx.sessionManager.getEntries() as readonly unknown[];
+      if (!Array.isArray(entries) || entries.length === 0) return 0;
+      return measureEntries(entries).bytes;
+    } catch {
+      return 0; // best-effort — the meter must never disturb the agent
+    }
+  }
+
   function refresh(ctx: ExtensionContext, force: boolean): void {
     const now = Date.now();
     if (!force && now - lastUpdateAt < THROTTLE_MS) return;
@@ -78,7 +103,13 @@ export default function (pi: ExtensionAPI): void {
 
     const fileBytes = currentFileBytes(ctx);
     lastFileBytes = fileBytes;
-    const memEstimate = Math.round(fileBytes * IN_MEMORY_ESTIMATE_FACTOR);
+    const liveBytes = currentLiveBytes(ctx);
+    // Live entries are the true store footprint; the file size is only a
+    // proxy when they cannot be measured (it stays full by design — see
+    // currentLiveBytes).
+    const memEstimate = Math.round(
+      (liveBytes > 0 ? liveBytes : fileBytes) * IN_MEMORY_ESTIMATE_FACTOR,
+    );
 
     if (ctx.hasUI) {
       const text = fileBytes > 0 ? `store ${formatBytes(memEstimate)}` : "";
@@ -161,7 +192,7 @@ export default function (pi: ExtensionAPI): void {
         // measurement is best-effort
       }
       const m = measureEntries(entries);
-      const memEstimate = Math.round(fileBytes * IN_MEMORY_ESTIMATE_FACTOR);
+      const memEstimate = Math.round(m.bytes * IN_MEMORY_ESTIMATE_FACTOR);
 
       const byType = Object.entries(m.byType)
         .sort((a, b) => b[1] - a[1])
@@ -171,8 +202,9 @@ export default function (pi: ExtensionAPI): void {
       const lines = [
         "Session store (in-memory, append-only — freed by /new or restart):",
         `  entries        ${String(m.count).padStart(9)}`,
-        `  serialized     ${formatBytes(fileBytes).padStart(9)}   (session file)`,
+        `  live bytes     ${formatBytes(m.bytes).padStart(9)}   (measured from in-memory entries)`,
         `  in-memory      ${formatBytes(memEstimate).padStart(9)}   (estimated ×${IN_MEMORY_ESTIMATE_FACTOR})`,
+        `  session file   ${formatBytes(fileBytes).padStart(9)}   (on disk — kept full: rehydrate source)`,
         "",
         "  by entry type:",
         ...byType,

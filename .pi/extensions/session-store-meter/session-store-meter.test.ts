@@ -121,20 +121,48 @@ interface TestCtx {
     getEntries: () => unknown[];
   };
   isIdle?: () => boolean;
+  /** Test hook: replace the live entries the meter measures. */
+  __setEntries?: (entries: unknown[]) => void;
 }
 
-function makeCtx(file: string, opts?: { hasUI?: boolean }): TestCtx {
-  return {
+/** A message entry whose serialized size is 30 + contentLen bytes. */
+function entryOf(contentLen: number): unknown {
+  return { type: "message", message: { role: "user", content: "x".repeat(contentLen) } };
+}
+
+const liveBytes = (entries: unknown[]) =>
+  entries.reduce(
+    (sum, e) => sum + (JSON.stringify(e)?.length ?? 0),
+    0,
+  );
+
+/** What the footer should show for a given live-entry byte count. */
+const storeLabel = (bytes: number) =>
+  `store ${formatBytes(Math.round(bytes * IN_MEMORY_ESTIMATE_FACTOR))}`;
+
+function makeCtx(
+  file: string,
+  opts?: { hasUI?: boolean; entries?: unknown[] },
+): TestCtx {
+  const state: { entries: unknown[] } = {
+    entries:
+      opts?.entries ?? [
+        { type: "message", message: { role: "user", content: "hi" } },
+        { type: "compaction", summary: "x".repeat(10) },
+      ],
+  };
+  const ctx: TestCtx = {
     hasUI: opts?.hasUI ?? true,
     ui: { setStatus: vi.fn(), notify: vi.fn() },
     sessionManager: {
       getSessionFile: () => file,
-      getEntries: () => [
-        { type: "message", message: { role: "user", content: "hi" } },
-        { type: "compaction", summary: "x".repeat(10) },
-      ],
+      getEntries: () => state.entries,
     },
   };
+  ctx.__setEntries = (entries: unknown[]) => {
+    state.entries = entries;
+  };
+  return ctx;
 }
 
 describe("session-store-meter extension", () => {
@@ -172,33 +200,67 @@ describe("session-store-meter extension", () => {
   });
 
   it("shows the estimated in-memory size in the footer after session_start", () => {
-    writeSize(2048); // ×2.5 → 5KB
-    const ctx = makeCtx(file);
+    // Footer now measures live entries (the session file is kept full by
+    // design after pruning — it is only a fallback proxy).
+    const entries = [entryOf(2048)];
+    const ctx = makeCtx(file, { entries });
+    writeSize(2048);
     fire("session_start", ctx);
-    expect(ctx.ui.setStatus).toHaveBeenCalledWith("session-store", "store 5KB");
+    expect(ctx.ui.setStatus).toHaveBeenCalledWith(
+      "session-store",
+      storeLabel(liveBytes(entries)),
+    );
     expect(ctx.ui.notify).not.toHaveBeenCalled();
   });
 
   it("does not re-set an unchanged status", () => {
+    const entries = [entryOf(2048)];
+    const ctx = makeCtx(file, { entries });
     writeSize(2048);
-    const ctx = makeCtx(file);
     fire("session_start", ctx);
     fire("turn_end", ctx); // forced refresh, same size
     expect(ctx.ui.setStatus).toHaveBeenCalledTimes(1);
   });
 
   it("updates when the store grows (forced turn_end refresh)", () => {
+    const ctx = makeCtx(file, { entries: [entryOf(2048)] });
     writeSize(2048);
-    const ctx = makeCtx(file);
     fire("session_start", ctx);
-    writeSize(4096); // ×2.5 → 10KB
+    const grown = [entryOf(4096)];
+    ctx.__setEntries!(grown);
     fire("turn_end", ctx);
-    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("session-store", "store 10KB");
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
+      "session-store",
+      storeLabel(liveBytes(grown)),
+    );
+  });
+
+  it("drops the estimate when compaction prunes the live entries", () => {
+    const full = [entryOf(2048)];
+    const ctx = makeCtx(file, { entries: full });
+    writeSize(2048);
+    fire("session_start", ctx);
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
+      "session-store",
+      storeLabel(liveBytes(full)),
+    );
+    // The store-prune patch empties pre-compaction payloads in memory:
+    // entries stay, content goes. The session file size is unchanged.
+    const pruned = [
+      { type: "message", message: { role: "user", content: [] } },
+      { type: "compaction", summary: "x".repeat(10) },
+    ];
+    ctx.__setEntries!(pruned);
+    fire("session_compact", ctx);
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
+      "session-store",
+      storeLabel(liveBytes(pruned)),
+    );
   });
 
   it("throttles rapid tool_result refreshes", () => {
+    const ctx = makeCtx(file, { entries: [entryOf(2048)] });
     writeSize(2048);
-    const ctx = makeCtx(file);
     fire("session_start", ctx);
     const setStatusCalls = ctx.ui.setStatus.mock.calls.length;
     writeSize(3072);
@@ -212,8 +274,8 @@ describe("session-store-meter extension", () => {
     const mock2 = createMockPi();
     const h2 = mock2.handlers;
     sessionStoreMeter(mock2.pi as Parameters<typeof sessionStoreMeter>[0]);
-    writeSize(512 * 1024); // ×2.5 → 1.25MB ≥ 1MB
-    const ctx = makeCtx(file);
+    const entries = [entryOf(512 * 1024)]; // ×2.5 → 1.25MB ≥ 1MB
+    const ctx = makeCtx(file, { entries });
     for (const h of h2["session_start"] ?? []) h({ type: "session_start" }, ctx);
     expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
     const [msg, type] = ctx.ui.notify.mock.calls[0];
@@ -229,11 +291,12 @@ describe("session-store-meter extension", () => {
     const mock2 = createMockPi();
     const h2 = mock2.handlers;
     sessionStoreMeter(mock2.pi as Parameters<typeof sessionStoreMeter>[0]);
-    const ctx = makeCtx(file);
-    writeSize(100 * 1024); // ×2.5 → 250KB < 1MB
+    const small = [entryOf(100 * 1024)]; // ×2.5 → 250KB < 1MB
+    const ctx = makeCtx(file, { entries: small });
     for (const h of h2["session_start"] ?? []) h({ type: "session_start" }, ctx);
     expect(ctx.ui.notify).not.toHaveBeenCalled();
-    writeSize(512 * 1024); // crosses
+    const big = [entryOf(512 * 1024)]; // crosses
+    ctx.__setEntries!(big);
     for (const h of h2["turn_end"] ?? []) h({ type: "turn_end" }, ctx);
     expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
     for (const h of h2["turn_end"] ?? []) h({ type: "turn_end" }, ctx);
@@ -241,42 +304,46 @@ describe("session-store-meter extension", () => {
   });
 
   it("clears the footer status on session_shutdown", () => {
+    const ctx = makeCtx(file, { entries: [entryOf(2048)] });
     writeSize(2048);
-    const ctx = makeCtx(file);
     fire("session_start", ctx);
     fire("session_shutdown", ctx);
     expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("session-store", undefined);
   });
 
   it("clears the footer status before a session switch", () => {
+    const ctx = makeCtx(file, { entries: [entryOf(2048)] });
     writeSize(2048);
-    const ctx = makeCtx(file);
     fire("session_start", ctx);
     fire("session_before_switch", ctx);
     expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("session-store", undefined);
   });
 
   it("is a no-op for contexts without UI", () => {
+    const ctx = makeCtx(file, { hasUI: false, entries: [entryOf(2048)] });
     writeSize(2048);
-    const ctx = makeCtx(file, { hasUI: false });
     expect(() => fire("session_start", ctx)).not.toThrow();
     expect(ctx.ui.setStatus).not.toHaveBeenCalled();
   });
 
   it("falls back to the last known size when the session file disappears", () => {
+    const entries = [entryOf(2048)];
+    const ctx = makeCtx(file, { entries });
     writeSize(2048);
-    const ctx = makeCtx(file);
     fire("session_start", ctx);
-    expect(ctx.ui.setStatus).toHaveBeenCalledWith("session-store", "store 5KB");
+    expect(ctx.ui.setStatus).toHaveBeenCalledWith(
+      "session-store",
+      storeLabel(liveBytes(entries)),
+    );
     rmSync(file);
     // Forced refresh must not crash and must not reset the display to 0.
     expect(() => fire("turn_end", ctx)).not.toThrow();
     expect(ctx.ui.setStatus).toHaveBeenCalledTimes(1);
   });
 
-  it("shows nothing for an empty session file", () => {
+  it("shows nothing for an empty session (no entries, no file)", () => {
     writeSize(0);
-    const ctx = makeCtx(file);
+    const ctx = makeCtx(file, { entries: [] });
     fire("session_start", ctx);
     expect(ctx.ui.setStatus).not.toHaveBeenCalled();
   });
@@ -293,7 +360,9 @@ describe("session-store-meter extension", () => {
     await handler("", ctx);
     expect(ctx.ui.notify).toHaveBeenCalled();
     const text = String(ctx.ui.notify.mock.calls[0][0]);
+    expect(text).toContain("live bytes");
     expect(text).toContain("in-memory");
+    expect(text).toContain("session file");
     expect(text).toContain("message");
     expect(text).toContain("compaction");
     expect(text).toContain(file);
