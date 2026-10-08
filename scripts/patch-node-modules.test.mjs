@@ -7,7 +7,7 @@ import {
   applyTextPatch,
   isPatchApplied,
   resolvePiBundleChunk,
-} from "./patch-extension-notifications.mjs";
+} from "./patch-node-modules.mjs";
 
 const root = process.cwd();
 

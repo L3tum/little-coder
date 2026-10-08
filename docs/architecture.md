@@ -81,7 +81,7 @@ Benchmark integration lives under `benchmarks/`.
 
 ## Postinstall patches
 
-`scripts/patch-extension-notifications.mjs` patches selected third-party extension files under `node_modules` after install. This is intentionally covered by tests because upstream package updates can invalidate exact text replacements. Long-term plan: upstream the plannotator patch changes; until then the text-match patches are a maintenance hotspot — re-verify them on every dependency bump (postinstall now warns explicitly when a stub is applied or a patch's expected pattern is missing).
+`scripts/patch-node-modules.mjs` patches third-party packages under `node_modules` after install (plannotator shims, pi-vcc compaction guards, pi-ai error classification, and — inside the version-hashed `pi-coding-agent` bundle chunk — prompt preflight queueing/cancel and session-store payload pruning). This is intentionally covered by tests because upstream package updates can invalidate exact text replacements. Long-term plan: upstream the plannotator patch changes; until then the text-match patches are a maintenance hotspot — re-verify them on every dependency bump (postinstall now warns explicitly when a stub is applied or a patch's expected pattern is missing).
 
 When dependencies are updated, run:
 

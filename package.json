@@ -42,7 +42,7 @@
     "CHANGELOG.md"
   ],
   "scripts": {
-    "postinstall": "node scripts/patch-extension-notifications.mjs",
+    "postinstall": "node scripts/patch-node-modules.mjs",
     "pi": "pi",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",

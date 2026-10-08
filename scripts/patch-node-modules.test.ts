@@ -8,7 +8,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { applyPostinstallPatches } from "./patch-extension-notifications.mjs";
+import { applyPostinstallPatches } from "./patch-node-modules.mjs";
 
 const tempRoots: string[] = [];
 

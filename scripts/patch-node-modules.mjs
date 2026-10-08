@@ -1,3 +1,22 @@
+/**
+ * Postinstall: apply little-coder's runtime patches to third-party packages
+ * under node_modules — exact-text replacements, idempotent, and reported
+ * (never fatal to postinstall) when upstream text has changed.
+ *
+ * This file started as a single plannotator notification patch and has grown
+ * into the project's patch series; it now carries:
+ *   - tsc type stubs for generated provider files (FILE_STUBS)
+ *   - plannotator command shims + planning prompt tweaks
+ *   - pi-vcc compaction guards / resume resilience
+ *   - pi-ai error classification
+ *   - pi bundle (version-hashed chunk, resolved by resolvePiBundleChunk):
+ *     prompt preflight queueing/cancel + session-store payload pruning
+ *
+ * On every `npm install` (postinstall) all patches re-verify against the
+ * installed upstream text; a changed package is skipped + warned, never
+ * patched blindly.
+ */
+
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1083,6 +1102,76 @@ import { writeFileSync } from "fs";`,
     oldText: `restoreQueuedMessagesToEditor(options){let{steering,followUp}=this.clearAllQueues()`,
     newText: `/* little-coder: cancel a prompt held in preflight (e.g. queued for a global concurrency slot): its text — plus any steering/follow-up messages queued behind it — is restored to the editor; returns whether a pending prompt was cancelled. restoreQueuedMessagesToEditor early-returns (editor untouched) when nothing was queued, so restore the text directly in that case. */cancelPendingPromptUi(){let text=this.session.cancelPendingPrompt();if(text===void 0)return!1;let restored=this.restoreQueuedMessagesToEditor({currentText:text});if(restored===0&&text)this.editor.setText(text);return this.clearStatusIndicator(),this.showStatus("Cancelled queued message"),this.ui.requestRender(),!0}restoreQueuedMessagesToEditor(options){let{steering,followUp}=this.clearAllQueues()`,
   },
+  {
+    name: "pi bundle: SessionManager session-store pruning counter field",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `fileEntries=[];byId=new Map;`,
+    newText: `fileEntries=[];byId=new Map;_lcPruned=0;/* little-coder: number of entries whose payloads were pruned by _lcPruneBeforeCompaction (0 = full store, no rehydrate needed) */`,
+  },
+  {
+    name: "pi bundle: SessionManager store-pruning helpers (_lcPruneBeforeCompaction / _lcRehydrate)",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `_appendEntry(entry){this.fileEntries.push(entry),this.byId.set(entry.id,entry),this.leafId=entry.id,this._persist(entry)}`,
+    newText: `_appendEntry(entry){this.fileEntries.push(entry),this.byId.set(entry.id,entry),this.leafId=entry.id,this._persist(entry)}/* little-coder: session-store payload pruning. The compaction entry already excludes everything before firstKeptEntryId from the model context, so the big payloads (message/custom_message content) of older entries are dead weight in the append-only in-memory store; prune them so a long-lived process stops growing with session length. The session file on disk is never modified. Any operation that can re-enter a pruned region (branch/resetLeaf/branchWithSummary/createBranchedSession) rehydrates the full file first via setSessionFile (re-read + re-index). In-memory sessions (persist=false) are never pruned — they have no file to rehydrate from. */_lcRehydrate(){if(this._lcPruned>0&&this.persist&&this.sessionFile){try{this.setSessionFile(this.sessionFile)}catch{}this._lcPruned=0}}_lcPruneBeforeCompaction(keepFromId){if(!this.persist||!this.sessionFile)return;let stopId=keepFromId;if(!stopId){let leaf=this.leafId?this.byId.get(this.leafId):void 0;if(!leaf||leaf.type!=="compaction")return;stopId=leaf.id}let stop=-1;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===stopId){stop=i;break}if(stop<=0)return;for(let i=stop-1;i>=0;i--){let e=this.fileEntries[i];if(e.type==="message"&&e.message){e.message={role:e.message.role,provider:e.message.provider,model:e.message.model,timestamp:e.message.timestamp,content:[]};this._lcPruned++}else if(e.type==="custom_message"&&e.content){e.content=[];this._lcPruned++}}}`,
+  },
+  {
+    name: "pi bundle: SessionManager.appendCompaction prunes pre-compaction message payloads",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `appendCompaction(summary,firstKeptEntryId,tokensBefore,details,fromHook,usage){let entry={type:"compaction",id:generateId(this.byId),parentId:this.leafId,timestamp:new Date().toISOString(),summary,firstKeptEntryId,tokensBefore,details,usage,fromHook};return this._appendEntry(entry),entry.id}`,
+    newText: `appendCompaction(summary,firstKeptEntryId,tokensBefore,details,fromHook,usage){let entry={type:"compaction",id:generateId(this.byId),parentId:this.leafId,timestamp:new Date().toISOString(),summary,firstKeptEntryId,tokensBefore,details,usage,fromHook};/* little-coder: the compaction entry is now on the tree and its pre-keep-window entries are context-dead — free their payloads */return this._appendEntry(entry),this._lcPruneBeforeCompaction(firstKeptEntryId),entry.id}`,
+  },
+  {
+    name: "pi bundle: SessionManager branch/resetLeaf/branchWithSummary rehydrate before moving the leaf",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `branch(branchFromId){if(!this.byId.has(branchFromId))throw new Error(\`Entry \${branchFromId} not found\`);this.leafId=branchFromId}resetLeaf(){this.leafId=null}branchWithSummary(branchFromId,summary,details,fromHook,usage){if(branchFromId!==null&&!this.byId.has(branchFromId))throw new Error(\`Entry \${branchFromId} not found\`);let fromId=this.leafId??"root";this.leafId=branchFromId;let entry={type:"branch_summary",id:generateId(this.byId),parentId:branchFromId,timestamp:new Date().toISOString(),fromId,summary,details,usage,fromHook};return this._appendEntry(entry),entry.id}`,
+    newText: `branch(branchFromId){if(!this.byId.has(branchFromId))throw new Error(\`Entry \${branchFromId} not found\`);/* little-coder: the target may sit in a pruned region — restore the full store from disk before moving the leaf */this._lcRehydrate();this.leafId=branchFromId}resetLeaf(){this._lcRehydrate();this.leafId=null}branchWithSummary(branchFromId,summary,details,fromHook,usage){if(branchFromId!==null&&!this.byId.has(branchFromId))throw new Error(\`Entry \${branchFromId} not found\`);this._lcRehydrate();let fromId=this.leafId??"root";this.leafId=branchFromId;let entry={type:"branch_summary",id:generateId(this.byId),parentId:branchFromId,timestamp:new Date().toISOString(),fromId,summary,details,usage,fromHook};return this._appendEntry(entry),entry.id}`,
+  },
+  {
+    name: "pi bundle: SessionManager.createBranchedSession rehydrates before path extraction",
+    resolvePath: resolvePiBundleChunkFor,
+    path: [
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    ],
+    oldText: `createBranchedSession(leafId){let previousSessionFile=this.sessionFile,path13=this.getBranch(leafId);`,
+    newText: `createBranchedSession(leafId){/* little-coder: the extracted branch must contain full (unpruned) entries — restore the store from disk first */this._lcRehydrate();let previousSessionFile=this.sessionFile,path13=this.getBranch(leafId);`,
+  },
 ];
 
 export function isPatchApplied(current, patch) {
@@ -1188,7 +1277,7 @@ export function applyPostinstallPatches(
       "[postinstall] FATAL: node_modules patching FAILED.",
       "The upstream package text has changed and the postinstall patch no longer",
       "matches. The installed package is likely broken — update the patch in",
-      "scripts/patch-extension-notifications.mjs to the new upstream text.",
+      "scripts/patch-node-modules.mjs to the new upstream text.",
       "",
       `Failed patches (${failed.length}):`,
       ...failed.map(

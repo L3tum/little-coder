@@ -8,7 +8,7 @@ import {
   applyTextPatch,
   isPatchApplied,
   PATCHES,
-} from "../../../scripts/patch-extension-notifications.mjs";
+} from "../../../scripts/patch-node-modules.mjs";
 
 describe("plan mode integration", () => {
   it("adds pi-ask-user to package directives and dependencies", () => {
