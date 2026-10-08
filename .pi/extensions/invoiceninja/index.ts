@@ -116,7 +116,7 @@
  *   - /api/v1/statics → { currencies: [{id, code, symbol, …}], … }
  *
  * Manual override: /invoiceninja status | start | stop | add [project name]
- *                     | token <IN v5 API token>
+ *                     | token <IN v5 API token> | test (read-only API check)
  * Tests: vitest .pi/extensions/invoiceninja/index.test.ts
  */
 
@@ -476,6 +476,18 @@ class InApiError extends Error {
     this.name = "InApiError";
     this.status = status;
   }
+}
+
+/** Human-facing diagnosis for the /invoiceninja test command. */
+function describeApiError(e: unknown): string {
+  if (e instanceof InApiError) {
+    if (e.status === 401 || e.status === 403)
+      return `credentials rejected (HTTP ${e.status}) — check the API key`;
+    if (e.status === 404)
+      return "HTTP 404 — check api_base (IN v5 expected, e.g. https://app.invoiceninja.org)";
+    return `HTTP ${e.status}`;
+  }
+  return `network: ${shortErr(e)}`;
 }
 
 interface ListResponse {
@@ -1394,7 +1406,7 @@ export default function (pi: ExtensionAPI): void {
 
   pi.registerCommand("invoiceninja", {
     description:
-      "InvoiceNinja time tracking: status | start | stop | add [project name] | token <IN v5 API token>",
+      "InvoiceNinja time tracking: status | start | stop | add [project name] | token <IN v5 API token> | test",
     handler: async (args, ctx) => {
       // pi always passes a string ("" for a bare /invoiceninja) — an empty
       // argument means "status".
@@ -1490,6 +1502,113 @@ export default function (pi: ExtensionAPI): void {
           );
         } catch (e) {
           ctx.ui.notify(`invoiceninja: token failed: ${shortErr(e)}`, "error");
+        }
+        return;
+      }
+
+      if (sub === "test") {
+        // Read-only connection/auth/wiring check against the live API —
+        // never creates a task, never starts/stops anything. Credentials
+        // come from env/user/pkg scope (never repo), and are tested even
+        // while `enabled: false` — this is the "did I configure this
+        // right?" command.
+        const lines: string[] = ["invoiceninja: API check"];
+        let creds: InvoiceNinjaConfig | null = null;
+        try {
+          const resolved = resolveLittleCoderSettings(ctx.cwd);
+          creds = buildConfig(null, resolved.global, resolved.pkg);
+        } catch {
+          creds = null;
+        }
+        if (!creds || !creds.apiKey) {
+          lines.push(
+            "  ✗ no API key — run: /invoiceninja token <IN v5 API token>",
+          );
+          ctx.ui.notify(lines.join("\n"), "warning");
+          return;
+        }
+        lines.push(`  base      ${creds.apiBase}`);
+        try {
+          const list = (await inFetch(
+            creds,
+            "GET",
+            "/api/v1/projects?per_page=1",
+          )) as ListResponse;
+          const total = list?.meta?.pagination?.total_pages;
+          lines.push(
+            `  ✓ auth      projects endpoint reachable${
+              typeof total === "number" ? ` (page 1 of ${total})` : ""
+            }`,
+          );
+        } catch (e) {
+          lines.push(`  ✗ auth      ${describeApiError(e)}`);
+          ctx.ui.notify(lines.join("\n"), "error");
+          return;
+        }
+        try {
+          const statics = (await inFetch(creds, "GET", "/api/v1/statics")) as {
+            currencies?: unknown[];
+          } | null;
+          const n = Array.isArray(statics?.currencies)
+            ? statics.currencies.length
+            : 0;
+          lines.push(`  ✓ statics   OK${n ? ` (${n} currencies)` : ""}`);
+        } catch (e) {
+          lines.push(`  ✗ statics   ${describeApiError(e)}`);
+          ctx.ui.notify(lines.join("\n"), "error");
+          return;
+        }
+        const { cfg } = readConfig(ctx);
+        if (!cfg) {
+          // Key + base verified above; the extension itself is off.
+          lines.push(
+            "  · extension is disabled — set `enabled: true` in little_coder.invoiceninja",
+          );
+          ctx.ui.notify(lines.join("\n"), "info");
+          return;
+        }
+        const match = matchProjectForCwd(cfg.projects, ctx.cwd);
+        if (!match) {
+          lines.push(
+            "  ✗ mapping   none for this cwd — run: /invoiceninja add [project name]",
+          );
+          ctx.ui.notify(lines.join("\n"), "warning");
+          return;
+        }
+        lines.push(`  ✓ mapping   ${path.resolve(ctx.cwd)} → "${match.name}"`);
+        try {
+          const projects = (await inListAll(
+            cfg,
+            "/api/v1/projects",
+          )) as unknown as InProject[];
+          const project = projects.find(
+            (p) =>
+              !p.is_deleted &&
+              (p.name ?? "").trim().toLowerCase() ===
+                match.name.trim().toLowerCase(),
+          );
+          if (!project) {
+            lines.push(`  ✗ project   "${match.name}" not found on the server`);
+            ctx.ui.notify(lines.join("\n"), "error");
+            return;
+          }
+          const tasks = (await inListAll(
+            cfg,
+            `/api/v1/tasks?project_tasks=${encodeURIComponent(project.id)}`,
+          )) as unknown as InTask[];
+          const task = tasks.find(
+            (t) => !t.is_deleted && prefixMatch(t.description, cfg.taskPrefix),
+          );
+          lines.push(
+            task
+              ? `  ✓ task      "${task.description}" (${task.id})`
+              : `  · task      no "${cfg.taskPrefix}" task yet — created automatically on first run`,
+          );
+          lines.push("  → all good — /invoiceninja start will work");
+          ctx.ui.notify(lines.join("\n"), "info");
+        } catch (e) {
+          lines.push(`  ✗ project/task  ${describeApiError(e)}`);
+          ctx.ui.notify(lines.join("\n"), "error");
         }
         return;
       }
@@ -1606,7 +1725,7 @@ export default function (pi: ExtensionAPI): void {
           }
         } else {
           ctx.ui.notify(
-            `invoiceninja: unknown subcommand "${sub}" (status | start | stop | add | token)`,
+            `invoiceninja: unknown subcommand "${sub}" (status | start | stop | add | token | test)`,
             "warning",
           );
         }

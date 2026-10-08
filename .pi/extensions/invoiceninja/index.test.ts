@@ -896,6 +896,88 @@ describe("event flow", () => {
     expect(readFileSync(join(agentDir, "settings.json"), "utf8")).toBe(before);
   });
 
+  it("test checks the live API end-to-end (read-only, no task creation)", async () => {
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await handler("test", ctx);
+
+    const out = notifyMessages(ctx).find((m) =>
+      m.startsWith("invoiceninja: API check"),
+    );
+    expect(out).toContain("✓ auth");
+    expect(out).toContain("✓ statics");
+    expect(out).toContain("✓ mapping");
+    expect(out).toContain('"AI" (T1)');
+    expect(out).toContain("all good");
+    // Read-only: no task creation, no start/stop.
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("test works while disabled (credentials-only check) and says so", async () => {
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    doc.little_coder.invoiceninja.enabled = false;
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await handler("test", ctx);
+
+    const out = notifyMessages(ctx).find((m) =>
+      m.startsWith("invoiceninja: API check"),
+    );
+    expect(out).toContain("✓ auth");
+    expect(out).toContain("✓ statics");
+    expect(out).toContain("disabled");
+    expect(out).not.toContain("mapping");
+  });
+
+  it("test reports rejected credentials", async () => {
+    authFail = true;
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await handler("test", ctx);
+
+    const out = notifyMessages(ctx).find((m) =>
+      m.startsWith("invoiceninja: API check"),
+    );
+    expect(out).toContain("credentials rejected (HTTP 403)");
+    expect(out).toContain("check the API key");
+  });
+
+  it("test without a key is guidance (no network call)", async () => {
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    delete doc.little_coder.invoiceninja.api_key;
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+    delete process.env.IN_AI_API_KEY;
+
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await handler("test", ctx);
+
+    const out = notifyMessages(ctx).find((m) =>
+      m.startsWith("invoiceninja: API check"),
+    );
+    expect(out).toContain("no API key");
+    expect(out).toContain("/invoiceninja token");
+    expect(calls).toHaveLength(0);
+  });
+
   it("auto-creates the missing AI task once, then does not re-create", async () => {
     // The project exists but has no AI-prefixed task yet.
     tasks = [
