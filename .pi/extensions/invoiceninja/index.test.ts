@@ -15,12 +15,14 @@ import {
   fmtDuration,
   formatMoney,
   matchProjectForCwd,
+  matchProjectOrClient,
   openEntrySinceSec,
   parseInvoiceNinjaConfig,
   parseTimeLog,
   periodStartSec,
   sumPeriodSeconds,
 } from "./index.ts";
+import type { ProjectMapEntry } from "./index.ts";
 import invoiceninjaExtension from "./index.ts";
 import { createMockPi } from "../_shared/test-mock.ts";
 
@@ -72,6 +74,22 @@ describe("parseInvoiceNinjaConfig", () => {
       parseInvoiceNinjaConfig({ display: { period: "overall" } }).period,
     ).toBe("overall");
   });
+
+  it("accepts client-qualified project entries", () => {
+    const cfg = parseInvoiceNinjaConfig({
+      projects: {
+        "/a": { client: "C", project: "P" },
+        "/b": { project: "Q" },
+        "/c": { client: "only-client" },
+        "/d": { client: "C2", project: "  spaced  " },
+      },
+    });
+    expect(cfg.projects).toEqual({
+      "/a": { client: "C", project: "P" },
+      "/b": "Q",
+      "/d": { client: "C2", project: "spaced" },
+    });
+  });
 });
 
 // ─────────────── pure helpers: cwd → project matching ───────────────
@@ -111,6 +129,73 @@ describe("matchProjectForCwd", () => {
 
   it("returns null when nothing matches", () => {
     expect(matchProjectForCwd(projects, "/unrelated")).toBeNull();
+  });
+
+  it("returns the client pin for qualified entries", () => {
+    const qualified: Record<string, ProjectMapEntry> = {
+      "/repo": { client: "Client One", project: "Proj One" },
+    };
+    expect(matchProjectForCwd(qualified, "/repo")).toEqual({
+      key: "/repo",
+      name: "Proj One",
+      client: "Client One",
+    });
+  });
+});
+
+describe("matchProjectOrClient", () => {
+  const P1 = { id: "P1", name: "Proj One", client_id: "C1" };
+  const P2 = { id: "P2", name: "General", client_id: "C2" };
+  const P3 = { id: "P3", name: "General 2", client_id: "C2" };
+  const C1 = { id: "C1", name: "Client One" };
+  const C2 = { id: "C2", name: "Client Two" };
+
+  it("matches a project name case/space-insensitively", () => {
+    expect(matchProjectOrClient([P1], [C1], "  PROJ ONE ")).toEqual({
+      kind: "project",
+      project: P1,
+    });
+  });
+
+  it("resolves a client-qualified pin", () => {
+    expect(
+      matchProjectOrClient([P2, P3], [C2], "General 2", "Client Two"),
+    ).toEqual({ kind: "project", project: P3 });
+  });
+
+  it("qualified pin: unknown client or unknown project → none", () => {
+    expect(matchProjectOrClient([P2], [C2], "General", "Nobody")).toEqual({
+      kind: "none",
+    });
+    expect(matchProjectOrClient([P2], [C2], "Other", "Client Two")).toEqual({
+      kind: "none",
+    });
+  });
+
+  it("falls back to a client that has exactly one project", () => {
+    expect(matchProjectOrClient([P1, P2], [C1, C2], "Client Two")).toEqual({
+      kind: "client-single",
+      client: C2,
+      project: P2,
+    });
+    // Case-insensitive client match too.
+    expect(
+      matchProjectOrClient([P1, P2], [C1, C2], "client two").kind,
+    ).toBe("client-single");
+  });
+
+  it("a client with several projects → client-multi", () => {
+    expect(matchProjectOrClient([P2, P3], [C2], "Client Two")).toEqual({
+      kind: "client-multi",
+      client: C2,
+      projects: [P2, P3],
+    });
+  });
+
+  it("no project or client match → none", () => {
+    expect(matchProjectOrClient([P1], [C1], "Nobody")).toEqual({
+      kind: "none",
+    });
   });
 });
 
@@ -413,9 +498,19 @@ describe("event flow", () => {
   let networkDown: boolean;
   let authFail: boolean;
   let twoPages: boolean;
+  let mockProjects: Array<Record<string, unknown>>;
+  let mockClients: Array<Record<string, unknown>>;
+  let clientsDown: boolean;
 
   const mockClient = { id: "C1", name: "Client One", currency_id: 2 };
   const mockProject = { id: "P1", name: "Proj One", task_rate: 50 };
+  const mockProjectRow = {
+    id: "P1",
+    name: "Proj One",
+    is_deleted: false,
+    task_rate: 50,
+    client_id: "C1",
+  };
 
   function baseTask(
     overrides: Record<string, unknown> = {},
@@ -427,6 +522,8 @@ describe("event flow", () => {
       rate: 0,
       is_running: false,
       invoice_id: null,
+      project_id: "P1",
+      client_id: "C1",
       time_log: JSON.stringify([
         [nowSec - TASK_TIME_SEC, nowSec, "work", true],
       ]),
@@ -453,6 +550,9 @@ describe("event flow", () => {
     twoPages = false;
     calls = [];
     tasks = [baseTask()];
+    mockProjects = [mockProjectRow];
+    mockClients = [mockClient];
+    clientsDown = false;
 
     const settings = {
       little_coder: {
@@ -513,15 +613,14 @@ describe("event flow", () => {
         }
         if (method === "GET" && path.startsWith("/projects")) {
           return json({
-            data: [
-              {
-                id: "P1",
-                name: "Proj One",
-                is_deleted: false,
-                task_rate: 50,
-                client_id: "C1",
-              },
-            ],
+            data: mockProjects,
+            meta: { pagination: { total_pages: 1 } },
+          });
+        }
+        if (method === "GET" && path.startsWith("/clients")) {
+          if (clientsDown) throw new Error("clients endpoint down");
+          return json({
+            data: mockClients,
             meta: { pagination: { total_pages: 1 } },
           });
         }
@@ -538,8 +637,13 @@ describe("event flow", () => {
         }
         if (method === "GET" && path.startsWith("/tasks")) {
           const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
-          let items = tasks;
-          if (twoPages) items = page === 1 ? tasks.slice(0, 1) : tasks.slice(1);
+          const projFilter = decodeURIComponent(
+            /[?&]project_tasks=([^&]+)/.exec(path)?.[1] ?? "",
+          );
+          let items = projFilter
+            ? tasks.filter((t) => t.project_id === projFilter)
+            : tasks;
+          if (twoPages) items = page === 1 ? items.slice(0, 1) : items.slice(1);
           return json({
             data: items,
             meta: { pagination: { total_pages: twoPages ? 2 : 1 } },
@@ -842,6 +946,235 @@ describe("event flow", () => {
     ]);
   });
 
+  it("add resolves a client name with a single project (stores a qualified pin)", async () => {
+    mockProjects = [
+      mockProjectRow,
+      {
+        id: "P2",
+        name: "Solo Project",
+        is_deleted: false,
+        task_rate: 30,
+        client_id: "CL2",
+      },
+    ];
+    mockClients = [mockClient, { id: "CL2", name: "Solo Client" }];
+    const soloCwd = join(projCwd, "Solo Client");
+    mkdirSync(soloCwd, { recursive: true });
+
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(soloCwd);
+
+    await handler("add", ctx);
+
+    const msg = notifyMessages(ctx).find((m) =>
+      m.startsWith("invoiceninja: mapped"),
+    );
+    expect(msg).toContain(
+      'client "Solo Client" / project "Solo Project" (id P2)',
+    );
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    expect(
+      (doc.little_coder.invoiceninja.projects as Record<string, unknown>)[
+        soloCwd
+      ],
+    ).toEqual({ client: "Solo Client", project: "Solo Project" });
+  });
+
+  it("add reports a client with multiple projects and suggests an explicit pin", async () => {
+    mockProjects = [
+      mockProjectRow,
+      {
+        id: "P2",
+        name: "Solo Project",
+        is_deleted: false,
+        task_rate: 30,
+        client_id: "CL2",
+      },
+      {
+        id: "P3",
+        name: "Solo Project 2",
+        is_deleted: false,
+        task_rate: 30,
+        client_id: "CL2",
+      },
+    ];
+    mockClients = [mockClient, { id: "CL2", name: "Solo Client" }];
+    const soloCwd = join(projCwd, "Solo Client");
+    mkdirSync(soloCwd, { recursive: true });
+
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(soloCwd);
+
+    await handler("add", ctx);
+
+    const msg = notifyMessages(ctx).find((m) => m.includes("is a client with"));
+    expect(msg).toContain("2 projects");
+    expect(msg).toContain('"Solo Project"');
+    expect(msg).toContain('"Solo Project 2"');
+    expect(msg).toContain('"Solo Client" "<project>"');
+    // No mapping written.
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    expect(Object.keys(doc.little_coder.invoiceninja.projects)).toEqual([
+      projCwd,
+    ]);
+  });
+
+  it("add <path> <client> <project> stores an explicit client-qualified pin", async () => {
+    const repo2Cwd = mkdtempSync(join(tmpdir(), "in-ai-repo3-"));
+    try {
+      const { pi } = createMockPi();
+      invoiceninjaExtension(pi);
+      const handler = commandHandler(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await handler(`add ${repo2Cwd} Client One Proj One`, ctx);
+
+      const msg = notifyMessages(ctx).find((m) =>
+        m.startsWith("invoiceninja: mapped"),
+      );
+      expect(msg).toContain(
+        `mapped ${repo2Cwd} → client "Client One" / project "Proj One" (id P1)`,
+      );
+      const doc = JSON.parse(
+        readFileSync(join(agentDir, "settings.json"), "utf8"),
+      ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+      expect(
+        (doc.little_coder.invoiceninja.projects as Record<string, unknown>)[
+          repo2Cwd
+        ],
+      ).toEqual({ client: "Client One", project: "Proj One" });
+    } finally {
+      rmSync(repo2Cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("add <path> <client> <project> with an unknown client is an error", async () => {
+    const repo2Cwd = mkdtempSync(join(tmpdir(), "in-ai-repo4-"));
+    try {
+      const { pi } = createMockPi();
+      invoiceninjaExtension(pi);
+      const handler = commandHandler(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await handler(`add ${repo2Cwd} No Such Client Proj One`, ctx);
+
+      const msg = notifyMessages(ctx).find((m) =>
+        m.includes('no client named in "No Such Client Proj One"'),
+      );
+      expect(msg).toContain("Client One");
+      const doc = JSON.parse(
+        readFileSync(join(agentDir, "settings.json"), "utf8"),
+      ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+      expect(Object.keys(doc.little_coder.invoiceninja.projects)).toEqual([
+        projCwd,
+      ]);
+    } finally {
+      rmSync(repo2Cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves a client-named mapping at runtime and starts its task", async () => {
+    mockProjects = [
+      mockProjectRow,
+      {
+        id: "P2",
+        name: "Solo Project",
+        is_deleted: false,
+        task_rate: 30,
+        client_id: "CL2",
+      },
+    ];
+    mockClients = [mockClient, { id: "CL2", name: "Solo Client" }];
+    tasks = [
+      baseTask(),
+      baseTask({
+        id: "T2",
+        project_id: "P2",
+        client_id: "CL2",
+        project: { id: "P2", name: "Solo Project", task_rate: 30 },
+        client: { id: "CL2", name: "Solo Client", currency_id: 2 },
+      }),
+    ];
+    const soloCwd = join(projCwd, "Solo Client");
+    mkdirSync(soloCwd, { recursive: true });
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    (doc.little_coder.invoiceninja.projects as Record<string, unknown>)[
+      soloCwd
+    ] = "Solo Client";
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(soloCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+    expect(bulkActions().find((b) => b?.action === "start")?.ids).toEqual([
+      "T2",
+    ]);
+
+    await fire(handlers, "agent_settled", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+    expect(bulkActions().find((b) => b?.action === "stop")?.ids).toEqual([
+      "T2",
+    ]);
+  });
+
+  it("does not start when the mapped client has multiple projects", async () => {
+    mockProjects = [
+      mockProjectRow,
+      {
+        id: "P2",
+        name: "Solo Project",
+        is_deleted: false,
+        task_rate: 30,
+        client_id: "CL2",
+      },
+      {
+        id: "P3",
+        name: "Solo Project 2",
+        is_deleted: false,
+        task_rate: 30,
+        client_id: "CL2",
+      },
+    ];
+    mockClients = [mockClient, { id: "CL2", name: "Solo Client" }];
+    const ambCwd = join(projCwd, "amb");
+    mkdirSync(ambCwd, { recursive: true });
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    (doc.little_coder.invoiceninja.projects as Record<string, unknown>)[
+      ambCwd
+    ] = "Solo Client";
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(ambCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(bulkActions()).toHaveLength(0);
+    expect(
+      notifyMessages(ctx).some((m) =>
+        m.includes("is a client with 2 projects"),
+      ),
+    ).toBe(true);
+  });
+
   it("token writes the API key to the user scope (opt-in preserved)", async () => {
     // Works while inactive: this is the FIRST setup step, so it must not
     // require an enabled config. Start from a keyless, disabled state.
@@ -915,6 +1248,49 @@ describe("event flow", () => {
     expect(out).toContain("all good");
     // Read-only: no task creation, no start/stop.
     expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("test names the clients endpoint specifically when it fails", async () => {
+    clientsDown = true;
+
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await handler("test", ctx);
+
+    const out = notifyMessages(ctx).find((m) =>
+      m.startsWith("invoiceninja: API check"),
+    );
+    expect(out).toContain("✓ auth");
+    expect(out).toContain("✓ statics");
+    expect(out).toContain("✓ mapping");
+    expect(out).toContain("✗ clients");
+    expect(out).toContain("network: error");
+    expect(out).not.toContain("✗ project/task");
+    expect(calls.some((c) => c.path.startsWith("/clients"))).toBe(true);
+  });
+
+  it("test runs the API checks even when no mapping exists", async () => {
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx("/elsewhere/no-mapping");
+
+    await handler("test", ctx);
+
+    const out = notifyMessages(ctx).find((m) =>
+      m.startsWith("invoiceninja: API check"),
+    );
+    expect(out).toContain("✗ mapping");
+    // The API checks ran to completion despite the missing mapping:
+    expect(out).toContain("✓ projects");
+    expect(out).toContain("✓ clients");
+    expect(out).toContain("API is healthy");
+    // Config gap, not an API failure: no error-style notify.
+    const last = ctx._notify.mock.calls.at(-1);
+    expect(last?.[1]).toBe("warning");
   });
 
   it("test works while disabled (credentials-only check) and says so", async () => {

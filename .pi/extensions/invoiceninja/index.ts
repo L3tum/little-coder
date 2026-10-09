@@ -20,7 +20,8 @@
  *         "api_base": "https://in.mortimer.website", // optional (fallback: $IN_API_BASE)
  *         "api_key": "<IN v5 API token>",            // fallback: $IN_AI_API_KEY
  *         "projects": {                             // cwd path prefix -> project NAME
- *           "/home/tom/workspace/little-coder": "Little Coder"
+ *           "/home/tom/workspace/little-coder": "Little Coder",
+ *           "/home/tom/workspace/something-else": { "client": "Acme", "project": "General" }
  *         },
  *         "task_prefix": "AI",                       // optional, default "AI"
  *         "display": {
@@ -171,12 +172,18 @@ export interface InvoiceNinjaConfig {
   enabled: boolean;
   apiBase: string;
   apiKey: string;
-  /** cwd path prefix (or exact cwd) → InvoiceNinja project name. */
-  projects: Record<string, string>;
+  /** cwd path prefix (or exact cwd) → project name, or a client-qualified pin. */
+  projects: Record<string, ProjectMapEntry>;
   taskPrefix: string;
   period: Period;
   includeBilled: boolean;
 }
+
+/**
+ * A `projects` map entry: a plain project name, or a client-qualified pin
+ * (needed when the same project name exists under several clients).
+ */
+export type ProjectMapEntry = string | { client: string; project: string };
 
 interface InProject {
   id: string;
@@ -189,6 +196,7 @@ interface InProject {
 interface InClient {
   id: string;
   name?: string;
+  is_deleted?: boolean;
   currency_id?: number;
   settings?: { currency_id?: number };
 }
@@ -257,10 +265,15 @@ export function parseInvoiceNinjaConfig(raw: unknown): InvoiceNinjaConfig {
   const o = isPlainObject(raw) ? raw : {};
   const display = isPlainObject(o.display) ? o.display : {};
   const rawProjects = isPlainObject(o.projects) ? o.projects : {};
-  const projects: Record<string, string> = {};
+  const projects: Record<string, ProjectMapEntry> = {};
   for (const [k, v] of Object.entries(rawProjects)) {
-    if (typeof v === "string" && v.trim() && k.trim()) {
+    if (!k.trim()) continue;
+    if (typeof v === "string" && v.trim()) {
       projects[k.trim()] = v.trim();
+    } else if (isPlainObject(v)) {
+      const project = typeof v["project"] === "string" ? v["project"].trim() : "";
+      const client = typeof v["client"] === "string" ? v["client"].trim() : "";
+      if (project) projects[k.trim()] = client ? { client, project } : project;
     }
   }
   const apiBase =
@@ -286,19 +299,22 @@ export function parseInvoiceNinjaConfig(raw: unknown): InvoiceNinjaConfig {
 /**
  * Match cwd against the projects map: exact match or longest configured
  * path prefix (keys and cwd are resolved to absolute paths first).
+ * Returns the entry's project name plus the client pin when the entry is
+ * client-qualified.
  */
 export function matchProjectForCwd(
-  projects: Record<string, string>,
+  projects: Record<string, ProjectMapEntry>,
   cwd: string,
-): { key: string; name: string } | null {
+): { key: string; name: string; client?: string } | null {
   let absCwd: string;
   try {
     absCwd = path.resolve(cwd);
   } catch {
     return null;
   }
-  let best: { key: string; absKey: string; name: string } | null = null;
-  for (const [key, name] of Object.entries(projects)) {
+  let best: { key: string; absKey: string; entry: ProjectMapEntry } | null =
+    null;
+  for (const [key, entry] of Object.entries(projects)) {
     let absKey: string;
     try {
       absKey = path.resolve(key);
@@ -307,10 +323,75 @@ export function matchProjectForCwd(
     }
     const hit = absCwd === absKey || absCwd.startsWith(absKey + path.sep);
     if (hit && (!best || absKey.length > best.absKey.length)) {
-      best = { key, absKey, name };
+      best = { key, absKey, entry };
     }
   }
-  return best ? { key: best.key, name: best.name } : null;
+  if (!best) return null;
+  return typeof best.entry === "string"
+    ? { key: best.key, name: best.entry }
+    : { key: best.key, name: best.entry.project, client: best.entry.client };
+}
+
+/** Case/space-insensitive IN name comparison ("General " == "general"). */
+function inNameEq(a: string | undefined | null, b: string): boolean {
+  return (a ?? "").trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/**
+ * Resolve a candidate name against the live projects — and, when it is no
+ * project name, against the live clients (the common "every project is
+ * called General, so the client is the identity" layout):
+ *  - project:        exact (case-insensitive) project name match
+ *  - client-single:  name is a client with exactly ONE live project
+ *  - client-multi:   name is a client with several live projects
+ *  - none:           no usable match (incl. qualified pins whose client or
+ *                    project name is unknown)
+ * Inputs must already be filtered to non-deleted items.
+ */
+export function matchProjectOrClient(
+  projects: InProject[],
+  clients: InClient[],
+  name: string,
+  clientName?: string,
+): {
+  kind: "project";
+  project: InProject;
+} | {
+  kind: "client-single";
+  client: InClient;
+  project: InProject;
+} | {
+  kind: "client-multi";
+  client: InClient;
+  projects: InProject[];
+} | { kind: "none" } {
+  if (clientName) {
+    const client = clients.find((c) => inNameEq(c.name, clientName));
+    if (!client) return { kind: "none" };
+    const under = projects.filter((p) => p.client_id === client.id);
+    const project = under.find((p) => inNameEq(p.name, name));
+    return project ? { kind: "project", project } : { kind: "none" };
+  }
+  const project = projects.find((p) => inNameEq(p.name, name));
+  if (project) return { kind: "project", project };
+  const matching = clients.filter((c) => inNameEq(c.name, name));
+  if (matching.length === 1) {
+    const under = projects.filter((p) => p.client_id === matching[0].id);
+    if (under.length === 1)
+      return { kind: "client-single", client: matching[0], project: under[0] };
+    if (under.length > 1)
+      return { kind: "client-multi", client: matching[0], projects: under };
+  }
+  return { kind: "none" };
+}
+
+/** Synchronous directory check for the `add <path> …` explicit form. */
+function isExistingDir(p: string): boolean {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /** Unix seconds at which the configured period began (local time; week = Monday). */
@@ -879,16 +960,51 @@ export default function (pi: ExtensionAPI): void {
       cfg,
       "/api/v1/projects",
     )) as unknown as InProject[];
-    const project = projects.find(
-      (p) =>
-        !p.is_deleted &&
-        (p.name ?? "").trim().toLowerCase() === match.name.trim().toLowerCase(),
-    );
+    const live = projects.filter((p) => !p.is_deleted);
+    let project: InProject | undefined;
+    if (match.client) {
+      // Client-qualified pin: the name alone is ambiguous (or unknown),
+      // so resolve strictly through the pinned client.
+      const clients = (
+        (await inListAll(cfg, "/api/v1/clients")) as unknown as InClient[]
+      ).filter((c) => !c.is_deleted);
+      const r = matchProjectOrClient(live, clients, match.name, match.client);
+      project = r.kind === "project" ? r.project : undefined;
+    } else {
+      project = live.find((p) => inNameEq(p.name, match.name));
+      if (!project) {
+        // Not a project name — try it as a client (the "every project is
+        // called General" layout, where the client is the identity).
+        const clients = (
+          (await inListAll(cfg, "/api/v1/clients")) as unknown as InClient[]
+        ).filter((c) => !c.is_deleted);
+        const r = matchProjectOrClient(live, clients, match.name);
+        if (r.kind === "client-single") {
+          project = r.project;
+          notifyOnce(
+            ctx,
+            `clientmatch:${match.name}`,
+            `invoiceninja: "${match.name}" is a client with one project — using "${r.project.name ?? "(unnamed)"}"; pin it explicitly with /invoiceninja add ${cwd} "${r.client.name ?? "?"}" "${r.project.name ?? "(unnamed)"}"`,
+            "info",
+          );
+        } else if (r.kind === "client-multi") {
+          notifyOnce(
+            ctx,
+            `clientmulti:${match.name}`,
+            `invoiceninja: "${match.name}" is a client with ${r.projects.length} projects — pin one: /invoiceninja add ${cwd} "${r.client.name ?? "?"}" "<project>"`,
+            "warning",
+          );
+          return null;
+        }
+      }
+    }
     if (!project) {
       notifyOnce(
         ctx,
         `project:${match.name}`,
-        `invoiceninja: project "${match.name}" not found — check the name (settings: little_coder.invoiceninja.projects)`,
+        match.client
+          ? `invoiceninja: project "${match.name}" not found in client "${match.client}" — check the names (settings: little_coder.invoiceninja.projects)`
+          : `invoiceninja: project "${match.name}" not found — check the name (settings: little_coder.invoiceninja.projects)`,
         "warning",
       );
       return null;
@@ -1531,7 +1647,9 @@ export default function (pi: ExtensionAPI): void {
           );
           lines.push(
             `  mapping     ${
-              match ? `${match.key} → "${match.name}"` : "none for this cwd"
+              match
+                ? `${match.key} → "${match.name}"${match.client ? ` (client "${match.client}")` : ""}`
+                : "none for this cwd"
             }`,
           );
           if (match) {
@@ -1668,49 +1786,94 @@ export default function (pi: ExtensionAPI): void {
         }
         const match = matchProjectForCwd(cfg.projects, ctx.cwd);
         if (!match) {
+          // A missing mapping is a config gap, not an API failure: report it,
+          // but still run the API checks below so the report stays complete.
           lines.push(
             "  ✗ mapping   none for this cwd — run: /invoiceninja add [project name]",
+          );
+        } else {
+          lines.push(
+            `  ✓ mapping   ${path.resolve(ctx.cwd)} → "${match.name}"${match.client ? ` (client "${match.client}")` : ""}`,
+          );
+        }
+        // Each list fetch gets its own labeled failure line, so a failed
+        // check names the endpoint that failed (auth + statics are checked
+        // above; projects + clients here, tasks after resolution).
+        const failList = (label: string, e: unknown) => {
+          lines.push(`  ✗ ${label}  ${describeApiError(e)}`);
+          ctx.ui.notify(lines.join("\n"), "error");
+        };
+        let projects: InProject[];
+        try {
+          projects = (await inListAll(
+            cfg,
+            "/api/v1/projects",
+          )) as unknown as InProject[];
+        } catch (e) {
+          failList("projects", e);
+          return;
+        }
+        const live = projects.filter((p) => !p.is_deleted);
+        lines.push(`  ✓ projects  ${live.length} live`);
+        let clients: InClient[];
+        try {
+          clients = (
+            (await inListAll(cfg, "/api/v1/clients")) as unknown as InClient[]
+          ).filter((c) => !c.is_deleted);
+        } catch (e) {
+          failList("clients", e);
+          return;
+        }
+        lines.push(`  ✓ clients   ${clients.length} live`);
+        if (!match) {
+          // Nothing to resolve — the API checks above are the full report.
+          lines.push(
+            "  → API is healthy — add a mapping to enable tracking for this cwd",
           );
           ctx.ui.notify(lines.join("\n"), "warning");
           return;
         }
-        lines.push(`  ✓ mapping   ${path.resolve(ctx.cwd)} → "${match.name}"`);
-        try {
-          const projects = (await inListAll(
-            cfg,
-            "/api/v1/projects",
-          )) as unknown as InProject[];
-          const project = projects.find(
-            (p) =>
-              !p.is_deleted &&
-              (p.name ?? "").trim().toLowerCase() ===
-                match.name.trim().toLowerCase(),
+        const r = matchProjectOrClient(live, clients, match.name, match.client);
+        const project =
+          r.kind === "project" || r.kind === "client-single"
+            ? r.project
+            : undefined;
+        if (!project) {
+          lines.push(
+            r.kind === "client-multi"
+              ? `  ✗ resolve   "${match.name}" is a client with ${r.projects.length} projects — pin one: /invoiceninja add ${path.resolve(ctx.cwd)} "${r.client.name ?? "?"}" "<project>"`
+              : `  ✗ resolve   "${match.name}" not found on the server${match.client ? ` (client "${match.client}")` : ""}`,
           );
-          if (!project) {
-            lines.push(`  ✗ project   "${match.name}" not found on the server`);
-            ctx.ui.notify(lines.join("\n"), "error");
-            return;
-          }
-          const tasks = (await inListAll(
+          ctx.ui.notify(lines.join("\n"), "error");
+          return;
+        }
+        if (r.kind === "client-single") {
+          lines.push(
+            `  ✓ resolve   "${project.name ?? "(unnamed)"}" (id ${project.id}) — via client "${r.client.name ?? "?"}"`,
+          );
+        }
+        let tasks: InTask[];
+        try {
+          tasks = (await inListAll(
             cfg,
             `/api/v1/tasks?project_tasks=${encodeURIComponent(project.id)}`,
           )) as unknown as InTask[];
-          const task = tasks.find(
-            (t) => !t.is_deleted && prefixMatch(t.description, cfg.taskPrefix),
-          );
-          lines.push(
-            task
-              ? `  ✓ task      "${task.description}" (${task.id})`
-              : `  · task      no "${cfg.taskPrefix}" task yet — created automatically on first run`,
-          );
-          lines.push(
-            "  → all good — tracking starts automatically on the next agent run",
-          );
-          ctx.ui.notify(lines.join("\n"), "info");
         } catch (e) {
-          lines.push(`  ✗ project/task  ${describeApiError(e)}`);
-          ctx.ui.notify(lines.join("\n"), "error");
+          failList("tasks", e);
+          return;
         }
+        const task = tasks.find(
+          (t) => !t.is_deleted && prefixMatch(t.description, cfg.taskPrefix),
+        );
+        lines.push(
+          task
+            ? `  ✓ task      "${task.description}" (${task.id})`
+            : `  · task      no "${cfg.taskPrefix}" task yet — created automatically on first run`,
+        );
+        lines.push(
+          "  → all good — tracking starts automatically on the next agent run",
+        );
+        ctx.ui.notify(lines.join("\n"), "info");
         return;
       }
 
@@ -1773,30 +1936,121 @@ export default function (pi: ExtensionAPI): void {
         return;
       }
       if (sub === "add") {
-        // Map this cwd to a project. The name is validated against the API
-        // first, so the user gets explicit found / not-found feedback.
-        const name = rest || path.basename(cwd);
+        // Map a cwd to a project, validated against the API first so the
+        // user gets explicit found / not-found feedback. Two forms:
+        //   add [project name]              name this cwd (default: its
+        //                                   directory's base name)
+        //   add <path> <client> <project>   explicit client-qualified pin
+        //                                   (when a client has several —
+        //                                   or unnamed — projects). Client
+        //                                   and project may each contain
+        //                                   spaces: the longest existing
+        //                                   client name wins the boundary.
+        // The name form falls back to matching the name as a CLIENT when
+        // no project has it (the "every project is General" layout).
+        const restTrim = rest.trim();
+        const tokens = restTrim ? restTrim.split(/\s+/) : [];
+        const dirKey = path.resolve(
+          tokens.length >= 3 && isExistingDir(tokens[0]) ? tokens[0] : cwd,
+        );
+        // Explicit form: "<path> <client> <project>" — client and project
+        // may each contain spaces; the word boundary is resolved below
+        // against the live client list (longest existing client wins).
+        const explicitTokens =
+          tokens.length >= 3 && isExistingDir(tokens[0])
+            ? tokens.slice(1)
+            : null;
+        const projectName = explicitTokens ? "" : (restTrim || path.basename(cwd));
         try {
           const projects = (await inListAll(
             cfg,
             "/api/v1/projects",
           )) as unknown as InProject[];
           const live = projects.filter((p) => !p.is_deleted);
-          const project = live.find(
-            (p) =>
-              (p.name ?? "").trim().toLowerCase() === name.trim().toLowerCase(),
-          );
-          if (!project) {
-            const avail =
-              live.map((p) => String(p.name ?? "?")).join(", ") ||
-              "(no projects)";
-            ctx.ui.notify(
-              `invoiceninja: project "${name}" not found (available: ${avail})`,
-              "error",
-            );
-            return;
+          // Clients are only fetched for an explicit pin, or when the
+          // name matches no project (client fallback).
+          const needClients =
+            explicitTokens !== null ||
+            !live.some((p) => inNameEq(p.name, projectName));
+          let clients: InClient[] = [];
+          if (needClients) {
+            clients = (
+              (await inListAll(cfg, "/api/v1/clients")) as unknown as InClient[]
+            ).filter((c) => !c.is_deleted);
           }
-          const key = path.resolve(cwd);
+          let project: InProject | undefined;
+          let pinClient: InClient | undefined;
+          if (explicitTokens) {
+            // "<client> <project>" with an unknown word boundary — the
+            // longest existing client name wins, the rest is the project.
+            const words = explicitTokens;
+            const availC =
+              clients.map((c) => String(c.name ?? "?")).join(", ") ||
+              "(no clients)";
+            let errMissingProject: string | null = null;
+            for (let k = words.length - 1; k >= 1; k--) {
+              const candClient = words.slice(0, k).join(" ");
+              const candProject = words.slice(k).join(" ");
+              const client = clients.find((c) => inNameEq(c.name, candClient));
+              if (!client) continue;
+              const under = live.filter((x) => x.client_id === client.id);
+              const p = under.find((x) => inNameEq(x.name, candProject));
+              if (p) {
+                project = p;
+                pinClient = client;
+                break;
+              }
+              if (!errMissingProject) {
+                const underNames = under
+                  .map((x) => `"${x.name ?? "(unnamed)"}"`)
+                  .join(", ");
+                errMissingProject = `project "${candProject}" not found in client "${client.name ?? "?"}" (projects there: ${underNames || "none"})`;
+              }
+            }
+            if (!project) {
+              ctx.ui.notify(
+                `invoiceninja: ${
+                  errMissingProject ??
+                  `no client named in "${words.join(" ")}" (available: ${availC}) — form: add <path> <client> <project>`
+                }`,
+                "error",
+              );
+              return;
+            }
+          } else {
+            const r = matchProjectOrClient(live, clients, projectName);
+            if (r.kind === "project") project = r.project;
+            else if (r.kind === "client-single") {
+              project = r.project;
+              pinClient = r.client;
+            } else if (r.kind === "client-multi") {
+              ctx.ui.notify(
+                `invoiceninja: "${projectName}" is a client with ${r.projects.length} projects (${r.projects.map((p) => `"${p.name ?? "(unnamed)"}"`).join(", ")}) — pin one: /invoiceninja add ${dirKey} "${r.client.name ?? "?"}" "<project>"`,
+                "error",
+              );
+              return;
+            } else {
+              const avail =
+                live.map((p) => String(p.name ?? "?")).join(", ") ||
+                "(no projects)";
+              ctx.ui.notify(
+                `invoiceninja: project "${projectName}" not found (available: ${avail})`,
+                "error",
+              );
+              return;
+            }
+          }
+          if (!project) return;
+          // The stored value is a client-qualified pin when the name
+          // matched through a client (or a pin was given explicitly) —
+          // plain names are only used when the project name is unique.
+          const resolvedClient = pinClient;
+          const entry: ProjectMapEntry = resolvedClient
+            ? {
+                client: resolvedClient.name ?? "",
+                project: project.name ?? projectName,
+              }
+            : (project.name ?? projectName);
           const result = await updateGlobalSettings((doc) => {
             const lc = isPlainObject(doc["little_coder"])
               ? doc["little_coder"]
@@ -1807,7 +2061,7 @@ export default function (pi: ExtensionAPI): void {
             const projectsMap = isPlainObject(ns["projects"])
               ? ns["projects"]
               : {};
-            projectsMap[key] = name;
+            projectsMap[dirKey] = entry;
             doc["little_coder"] = {
               ...lc,
               invoiceninja: { ...ns, projects: projectsMap },
@@ -1828,8 +2082,11 @@ export default function (pi: ExtensionAPI): void {
           const hasTask = tasks.some(
             (t) => !t.is_deleted && prefixMatch(t.description, cfg.taskPrefix),
           );
+          const target = resolvedClient
+            ? `client "${resolvedClient.name ?? "?"}" / project "${project.name ?? projectName}" (id ${project.id})`
+            : `project "${project.name ?? projectName}" (id ${project.id})`;
           ctx.ui.notify(
-            `invoiceninja: mapped ${key} → project "${project.name}" (id ${project.id}) in ${result.path}${hasTask ? "" : ` — no "${cfg.taskPrefix}"-prefixed task yet; it will be created on first run`}`,
+            `invoiceninja: mapped ${dirKey} → ${target} in ${result.path}${hasTask ? "" : ` — no "${cfg.taskPrefix}"-prefixed task yet; it will be created on first run`}`,
             "info",
           );
         } catch (e) {
