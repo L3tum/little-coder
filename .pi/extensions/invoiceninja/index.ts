@@ -7,8 +7,9 @@
  * (ask_user, plannotator_submit_plan, or any name in
  * little_coder.concurrency_user_wait_tools — the SAME list the
  * concurrency extension releases its slot for), and shows the running
- * total next to the `store` footer display:  `● ai 1h 24m (€89.00)`
- * (● = currently tracking).
+ * total next to the `store` footer display (footer key "store-ai"):
+ * `ai 1h 24m (€89.00)` (spinner frame in front of the label while
+ * tracking).
  *
  * CONFIGURATION — in <agent dir>/settings.json (user scope), like all other
  * little_coder settings (hot-reloaded; no restart needed):
@@ -17,8 +18,8 @@
  *     "little_coder": {
  *       "invoiceninja": {
  *         "enabled": true,                          // opt-in — off unless explicitly true
- *         "api_base": "https://in.mortimer.website", // optional (fallback: $IN_API_BASE)
- *         "api_key": "<IN v5 API token>",            // fallback: $IN_AI_API_KEY
+ *         "api_base": "https://in.mortimer.website", // required (fallback: $IN_API_BASE) — /invoiceninja base <url>
+ *         "api_key": "<IN v5 API token>",            // required (fallback: $IN_AI_API_KEY) — /invoiceninja token <token>
  *         "projects": {                             // cwd path prefix -> project NAME
  *           "/home/tom/workspace/little-coder": "Little Coder",
  *           "/home/tom/workspace/something-else": { "client": "Acme", "project": "General" }
@@ -37,7 +38,9 @@
  *     the USER (agent-dir) scope, then the pkg-shipped scope — NEVER the
  *     per-repo scope. A trusted repo can therefore not redirect our API
  *     token at a host of its choice (api_base) nor borrow user-scope
- *     credentials through its own settings file (api_key).
+ *     credentials through its own settings file (api_key). There is NO
+ *     built-in default for api_base — without a base (and a key) the
+ *     extension stays off (footer: `ai: no base` / `ai: no key`).
  *   - enabled / projects / task_prefix / display: per key, first scope that
  *     HAS the key wins, in house resolver order — trusted-repo scope → user
  *     (agent-dir) scope → pkg-shipped scope (repo scope only when the
@@ -88,16 +91,24 @@
  *   - Time lands in the task's time_log: [[start, end, desc, billable], …]
  *     (end = 0 → entry still running).
  *
- * DISPLAY (footer key "session-store-ai" → renders right before the `store`
- * display — pi sorts footer keys alphabetically, and
- * "session-store-ai" < "store")
+ * DISPLAY (footer key "store-ai" → renders right after the `store`
+ * display — pi sorts footer keys alphabetically, and "store-ai" > "store")
+ *   - Leading label is "ai" by default; configurable via `display.label`
+ *     (trimmed, max 12 chars).
+ *   - While the task timer runs, a spinner glyph rotates in front of the
+ *     label (a local 500 ms tick — no API traffic); when the timer is
+ *     stopped the footer is plain text.
  *   - Period total = CLOSED time_log entries clamped to the period
  *     (today = local midnight, week = Monday 00:00 local, month = 1st).
  *     The in-progress entry (end = 0) contributes 0 to the displayed
  *     number and lands in time_log with its end time at stop.
  *   - Cash = hours × rate (task.rate, else project.task_rate, else 0;
  *     symbol from the client's currency via GET /api/v1/statics,
- *     best-effort).
+ *     best-effort). The currency id comes from the client object embedded
+ *     in the task snapshot (`include=client`), else the resolved client
+ *     object, else a one-time GET /api/v1/clients/{id} (cached per client).
+ *     Currency is best-effort: when no id is found the number is shown
+ *     without a symbol.
  *   - "billed" = the task's time was put on an invoice (task.invoice_id
  *     set; InvoiceNinja invoices a task's time in one go). With
  *     include_billed=false such a task contributes 0 and is labelled
@@ -121,7 +132,7 @@
  *   - /api/v1/statics → { currencies: [{id, code, symbol, …}], … }
  *
  * Manual override: /invoiceninja status | add [project name] | on | off
- *                     | token <IN v5 API token> | test (read-only API check)
+ *                     | token <IN v5 API token> | base <url> | test (read-only API check)
  * Tests: vitest .pi/extensions/invoiceninja/index.test.ts
  */
 
@@ -149,8 +160,12 @@ import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 
 // ─────────────────────────── constants ───────────────────────────
 
-/** Footer status key — sorts just before the `store` display. */
-const STATUS_KEY = "session-store-ai";
+/** Footer status key — sorts just after the `store` display. */
+const STATUS_KEY = "store-ai";
+/** Spinner frames shown in the footer while the task timer runs. */
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/** Spinner tick interval (local animation — no API traffic). */
+const SPINNER_MS = 500;
 /** How often the footer total is refreshed from the task's time_log. */
 const REFRESH_MS = 30_000;
 /** How long a resolved project/task target stays cached. */
@@ -163,20 +178,22 @@ const API_TIMEOUT_MS = 10_000;
 const MAX_BODY_BYTES = 1024 * 1024;
 /** Hard page cap for list pagination (20 × 200 = 4000 items). */
 const MAX_PAGES = 20;
-const DEFAULT_API_BASE = "https://in.mortimer.website";
 
 export type Period = "today" | "week" | "month" | "overall";
 const PERIODS: readonly Period[] = ["today", "week", "month", "overall"];
 
 export interface InvoiceNinjaConfig {
   enabled: boolean;
-  apiBase: string;
+  /** No built-in default — required for any operation. */
+  apiBase: string | null;
   apiKey: string;
   /** cwd path prefix (or exact cwd) → project name, or a client-qualified pin. */
   projects: Record<string, ProjectMapEntry>;
   taskPrefix: string;
   period: Period;
   includeBilled: boolean;
+  /** Leading footer label (default "ai"). */
+  label: string;
 }
 
 /**
@@ -230,6 +247,7 @@ interface ResolvedTarget {
 type DisplayState =
   | { kind: "off" }
   | { kind: "no-key" }
+  | { kind: "no-base" }
   | { kind: "no-project" }
   | {
       kind: "ready";
@@ -271,15 +289,18 @@ export function parseInvoiceNinjaConfig(raw: unknown): InvoiceNinjaConfig {
     if (typeof v === "string" && v.trim()) {
       projects[k.trim()] = v.trim();
     } else if (isPlainObject(v)) {
-      const project = typeof v["project"] === "string" ? v["project"].trim() : "";
+      const project =
+        typeof v["project"] === "string" ? v["project"].trim() : "";
       const client = typeof v["client"] === "string" ? v["client"].trim() : "";
       if (project) projects[k.trim()] = client ? { client, project } : project;
     }
   }
+  // No built-in default: the user must set api_base explicitly
+  // (/invoiceninja base <url> or $IN_API_BASE).
   const apiBase =
     typeof o.api_base === "string" && o.api_base.trim()
       ? stripTrailingSlashes(o.api_base.trim())
-      : DEFAULT_API_BASE;
+      : null;
   return {
     // Opt-in: a fresh invoiceninja block (no explicit `enabled: true`) is
     // entirely off — only the literal boolean true enables the extension.
@@ -293,6 +314,10 @@ export function parseInvoiceNinjaConfig(raw: unknown): InvoiceNinjaConfig {
         : "AI",
     period: parsePeriod(display.period),
     includeBilled: display.include_billed === true,
+    label:
+      typeof display.label === "string" && display.label.trim()
+        ? display.label.trim().slice(0, 12)
+        : "ai",
   };
 }
 
@@ -353,18 +378,22 @@ export function matchProjectOrClient(
   clients: InClient[],
   name: string,
   clientName?: string,
-): {
-  kind: "project";
-  project: InProject;
-} | {
-  kind: "client-single";
-  client: InClient;
-  project: InProject;
-} | {
-  kind: "client-multi";
-  client: InClient;
-  projects: InProject[];
-} | { kind: "none" } {
+):
+  | {
+      kind: "project";
+      project: InProject;
+    }
+  | {
+      kind: "client-single";
+      client: InClient;
+      project: InProject;
+    }
+  | {
+      kind: "client-multi";
+      client: InClient;
+      projects: InProject[];
+    }
+  | { kind: "none" } {
   if (clientName) {
     const client = clients.find((c) => inNameEq(c.name, clientName));
     if (!client) return { kind: "none" };
@@ -641,6 +670,9 @@ async function inFetch(
   apiPath: string,
   body?: unknown,
 ): Promise<unknown> {
+  if (!cfg.apiBase) {
+    throw new Error("no api_base configured — /invoiceninja base <url>");
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
   try {
@@ -724,6 +756,39 @@ function clientCurrencyId(client: InClient | undefined): number | undefined {
   return typeof c === "number" && c > 0 ? c : undefined;
 }
 
+/** client_id → currency_id recovered via a client-show (0 = confirmed
+ * absent). The backfill is attempted once per client per process. */
+const clientCurrencyBackfill = new Map<string, number>();
+
+/**
+ * One-time GET /api/v1/clients/{id} to recover the client's currency id
+ * when neither the task snapshot's embedded client (include=client) nor
+ * the resolved client object carried one. Best-effort: any failure just
+ * means "no currency" (the amount renders without a symbol).
+ */
+async function backfillClientCurrencyId(
+  cfg: InvoiceNinjaConfig,
+  clientId: string,
+): Promise<number | undefined> {
+  if (clientCurrencyBackfill.has(clientId)) {
+    const v = clientCurrencyBackfill.get(clientId)!;
+    return v > 0 ? v : undefined;
+  }
+  let v = 0;
+  try {
+    const c = (await inFetch(
+      cfg,
+      "GET",
+      `/api/v1/clients/${encodeURIComponent(clientId)}`,
+    )) as InClient;
+    v = clientCurrencyId(c) ?? 0;
+  } catch {
+    // best effort — no currency symbol
+  }
+  clientCurrencyBackfill.set(clientId, v);
+  return v > 0 ? v : undefined;
+}
+
 /** Effective rate of a fetched task: task.rate, else its embedded project's
  * task_rate, else the resolve-time fallback. */
 function effectiveTaskRate(task: InTask, fallback: number): number {
@@ -771,6 +836,9 @@ export default function (pi: ExtensionAPI): void {
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
   let lastStatusText: string | undefined = undefined;
   let displayState: DisplayState = { kind: "off" };
+  /** Spinner animation state (footer only — no API traffic). */
+  let spinFrame = 0;
+  let spinTimer: ReturnType<typeof setInterval> | null = null;
   /** In-flight guard: a new refresh tick while one is running is
    * coalesced — a single follow-up refresh runs after it settles (trailing
    * edge), so state changes are never lost for up to an interval. */
@@ -841,7 +909,7 @@ export default function (pi: ExtensionAPI): void {
     const envBase = (process.env.IN_API_BASE ?? "").trim();
     if (envBase) {
       cfg.apiBase = stripTrailingSlashes(envBase);
-    } else if (cfg.apiBase === DEFAULT_API_BASE) {
+    } else if (cfg.apiBase === null) {
       const v = pickKey(credsScopes, "api_base");
       if (typeof v === "string" && v.trim()) {
         cfg.apiBase = stripTrailingSlashes(v.trim());
@@ -853,11 +921,12 @@ export default function (pi: ExtensionAPI): void {
   /**
    * Read the effective config (hot-reloaded from settings.json on every
    * call). Returns cfg=null when the extension is inactive: "no-key" when
-   * enabled but no API key is available, otherwise off/hidden.
+   * enabled but no API key is available, "no-base" when enabled but no API
+   * base is configured, otherwise off/hidden.
    */
   function readConfig(ctx: ExtensionContext): {
     cfg: InvoiceNinjaConfig | null;
-    whyOff: "no-key" | null;
+    whyOff: "no-key" | "no-base" | null;
   } {
     try {
       const resolved = resolveLittleCoderSettings(ctx.cwd);
@@ -877,6 +946,7 @@ export default function (pi: ExtensionAPI): void {
       const cfg = buildConfig(project, resolved.global, resolved.pkg);
       if (!cfg.enabled) return { cfg: null, whyOff: null };
       if (!cfg.apiKey) return { cfg: null, whyOff: "no-key" };
+      if (!cfg.apiBase) return { cfg: null, whyOff: "no-base" };
       return { cfg, whyOff: null };
     } catch {
       return { cfg: null, whyOff: null };
@@ -885,8 +955,9 @@ export default function (pi: ExtensionAPI): void {
 
   /**
    * Credentials-only config (env + user/pkg scope — never repo scope) for
-   * the disable-mid-run best-effort stop. Null when no key is available —
-   * then the server-side timer self-heals at the next session_start heal.
+   * the disable-mid-run best-effort stop. Null when no key or base is
+   * available — then the server-side timer self-heals at the next
+   * session_start heal.
    */
   function stopCredentialsCfg(
     ctx: ExtensionContext,
@@ -894,7 +965,7 @@ export default function (pi: ExtensionAPI): void {
     try {
       const resolved = resolveLittleCoderSettings(ctx.cwd);
       const cfg = buildConfig(null, resolved.global, resolved.pkg);
-      return cfg.apiKey ? cfg : null;
+      return cfg.apiKey && cfg.apiBase ? cfg : null;
     } catch {
       return null;
     }
@@ -926,6 +997,7 @@ export default function (pi: ExtensionAPI): void {
   function targetFromTask(
     task: InTask,
     project: InProject | null,
+    fallbackClient?: InClient,
   ): ResolvedTarget {
     const rate =
       Number(task.rate) > 0
@@ -939,7 +1011,8 @@ export default function (pi: ExtensionAPI): void {
       taskRate: rate,
       projectName: project?.name,
       clientName: task.client?.name,
-      clientCurrencyId: clientCurrencyId(task.client),
+      clientCurrencyId:
+        clientCurrencyId(task.client) ?? clientCurrencyId(fallbackClient),
       resolvedAt: Date.now(),
     };
   }
@@ -962,13 +1035,17 @@ export default function (pi: ExtensionAPI): void {
     )) as unknown as InProject[];
     const live = projects.filter((p) => !p.is_deleted);
     let project: InProject | undefined;
+    /** Client object seen during resolution (currency fallback source). */
+    let matchedClient: InClient | undefined;
     if (match.client) {
       // Client-qualified pin: the name alone is ambiguous (or unknown),
       // so resolve strictly through the pinned client.
+      const pin = match.client;
       const clients = (
         (await inListAll(cfg, "/api/v1/clients")) as unknown as InClient[]
       ).filter((c) => !c.is_deleted);
-      const r = matchProjectOrClient(live, clients, match.name, match.client);
+      matchedClient = clients.find((c) => inNameEq(c.name, pin));
+      const r = matchProjectOrClient(live, clients, match.name, pin);
       project = r.kind === "project" ? r.project : undefined;
     } else {
       project = live.find((p) => inNameEq(p.name, match.name));
@@ -981,6 +1058,7 @@ export default function (pi: ExtensionAPI): void {
         const r = matchProjectOrClient(live, clients, match.name);
         if (r.kind === "client-single") {
           project = r.project;
+          matchedClient = r.client;
           notifyOnce(
             ctx,
             `clientmatch:${match.name}`,
@@ -1044,7 +1122,7 @@ export default function (pi: ExtensionAPI): void {
         "info",
       );
     }
-    return targetFromTask(task, project);
+    return targetFromTask(task, project, matchedClient);
   }
 
   async function safeResolve(
@@ -1208,19 +1286,17 @@ export default function (pi: ExtensionAPI): void {
       );
       await bulkAction(cfg, "start", target.taskId);
       tracking = { taskId: target.taskId, startedAt: Date.now() };
-      notifyOnce(
-        ctx,
-        `start:${target.taskId}:${tracking.startedAt}`,
-        `⏱ invoiceninja: tracking started (project ${target.projectName ?? "n/a"}, task ${target.taskId})`,
-        "info",
-      );
+      // The footer spinner reflects `tracking`, which is set here
+      // (optimistic, pre-API) — the server's authoritative state is only
+      // confirmed at the next snapshot refresh, and a start failure below
+      // is handled by the error display + the next session_start heal.
+      setSpinner(ctx, true);
     });
   }
 
   function stopTimerOp(
     cfg: InvoiceNinjaConfig,
     ctx: ExtensionContext,
-    silent = false,
   ): Promise<void> {
     return timerOp(async () => {
       const id = tracking?.taskId ?? lastStartTaskId;
@@ -1228,20 +1304,13 @@ export default function (pi: ExtensionAPI): void {
       const wasTracking = tracking?.taskId === id;
       const startedAt = tracking?.startedAt;
       tracking = null;
+      setSpinner(ctx, false);
       try {
         await bulkAction(cfg, "stop", id);
         // A SUCCESSFUL stop clears the remembered task id so the
         // fire-and-forget session_shutdown stop (or a later op) is a
         // no-op — exactly one bulk stop per run.
         lastStartTaskId = null;
-        if (wasTracking && !silent) {
-          notifyOnce(
-            ctx,
-            `stop:${id}:${startedAt}`,
-            `⏱ invoiceninja: tracking stopped (task ${id})`,
-            "info",
-          );
-        }
       } catch (e) {
         if (wasTracking) {
           notifyOnce(
@@ -1283,31 +1352,36 @@ export default function (pi: ExtensionAPI): void {
     return currencyCache.map.get(currencyId) ?? "";
   }
 
-  function statusText(state: DisplayState): string | undefined {
+  function statusText(state: DisplayState, label: string): string | undefined {
     switch (state.kind) {
       case "off":
         return undefined;
       case "no-key":
-        return "ai: no key";
+        return `${label}: no key`;
+      case "no-base":
+        return `${label}: no base`;
       case "no-project":
-        return "ai: no project";
+        return `${label}: no project`;
       case "error":
-        return `ai: ! ${state.message}`;
+        return `${label}: ! ${state.message}`;
       case "ready": {
-        const dot = state.tracking ? "● " : "";
+        const spin = state.tracking
+          ? `${SPINNER_FRAMES[spinFrame % SPINNER_FRAMES.length]} `
+          : "";
         const time = fmtDuration(state.seconds);
         if (state.cash === null) {
-          return `${dot}ai ${time}${state.billedHidden ? " (billed)" : ""}`;
+          return `${spin}${label} ${time}${state.billedHidden ? " (billed)" : ""}`;
         }
         const money = formatMoney(state.cash, state.currency);
-        return `${dot}ai ${time} (${money})${state.billedHidden ? " (billed)" : ""}`;
+        return `${spin}${label} ${time} (${money})${state.billedHidden ? " (billed)" : ""}`;
       }
     }
   }
 
   function applyStatus(ctx: ExtensionContext): void {
     if (!ctx.hasUI) return;
-    const text = statusText(displayState);
+    const label = readConfig(ctx).cfg?.label ?? "ai";
+    const text = statusText(displayState, label);
     if (text === lastStatusText) return;
     lastStatusText = text ?? "";
     try {
@@ -1327,7 +1401,11 @@ export default function (pi: ExtensionAPI): void {
       const { cfg, whyOff } = readConfig(ctx);
       if (!cfg) {
         displayState =
-          whyOff === "no-key" ? { kind: "no-key" } : { kind: "off" };
+          whyOff === "no-key"
+            ? { kind: "no-key" }
+            : whyOff === "no-base"
+              ? { kind: "no-base" }
+              : { kind: "off" };
         applyStatus(ctx);
         return;
       }
@@ -1377,10 +1455,18 @@ export default function (pi: ExtensionAPI): void {
           const rate = effectiveTaskRate(snap, target.taskRate);
           if (rate > 0) {
             cash = (seconds / 3600) * rate;
-            symbol = await currencySymbol(
-              cfg,
-              clientCurrencyId(snap.client) ?? target.clientCurrencyId,
-            );
+            // Currency: the client embedded in the snapshot
+            // (include=client), then the client recorded at resolve time,
+            // then a one-time client-show backfill (cached per client).
+            let currencyId =
+              clientCurrencyId(snap.client) ?? target.clientCurrencyId;
+            if (currencyId === undefined && snap.client_id) {
+              currencyId = await backfillClientCurrencyId(cfg, snap.client_id);
+              if (currencyId !== undefined) {
+                target.clientCurrencyId = currencyId;
+              }
+            }
+            symbol = await currencySymbol(cfg, currencyId);
           }
         }
         displayState = {
@@ -1419,6 +1505,27 @@ export default function (pi: ExtensionAPI): void {
     }
   }
 
+  /**
+   * (Re)start or stop the footer spinner. Purely local: a 500 ms tick
+   * advances the frame and re-renders the footer — no API traffic. The
+   * spinner only appears in the "ready" state (see statusText), so an
+   * error footer never animates.
+   */
+  function setSpinner(ctx: ExtensionContext, on: boolean): void {
+    if (on && !spinTimer) {
+      spinFrame = 0;
+      spinTimer = setInterval(() => {
+        spinFrame += 1;
+        applyStatus(ctx);
+      }, SPINNER_MS);
+      (spinTimer as { unref?: () => void }).unref?.();
+    } else if (!on && spinTimer) {
+      clearInterval(spinTimer);
+      spinTimer = null;
+      applyStatus(ctx); // re-render the final frame-free text
+    }
+  }
+
   // ─────────────────────── events ───────────────────────
 
   /**
@@ -1431,7 +1538,7 @@ export default function (pi: ExtensionAPI): void {
     if (!tracking && !lastStartTaskId) return;
     const stopCfg = stopCredentialsCfg(ctx);
     if (stopCfg) {
-      void stopTimerOp(stopCfg, ctx, true).catch(() => undefined);
+      void stopTimerOp(stopCfg, ctx).catch(() => undefined);
     }
   }
 
@@ -1491,7 +1598,7 @@ export default function (pi: ExtensionAPI): void {
       if (myGen !== runGen || !runActive) return;
       const stopCfg = readConfig(ctx).cfg ?? stopCredentialsCfg(ctx);
       if (!stopCfg) return;
-      await stopTimerOp(stopCfg, ctx, true).catch(() => undefined);
+      await stopTimerOp(stopCfg, ctx).catch(() => undefined);
       void refreshDisplay(ctx).catch(() => undefined);
     })();
   }
@@ -1603,6 +1710,7 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", (_event, ctx) => {
     stopRefreshTimer();
+    setSpinner(ctx, false);
     if (isSubagentProcess()) return; // subagent: the parent owns the timer
     runActive = false;
     userWaitDepth = 0;
@@ -1610,7 +1718,7 @@ export default function (pi: ExtensionAPI): void {
     void (async () => {
       const { cfg } = readConfig(ctx);
       if (cfg) {
-        await stopTimerOp(cfg, ctx, true).catch(() => undefined);
+        await stopTimerOp(cfg, ctx).catch(() => undefined);
       } else {
         stopIfTrackingMidDisable(ctx);
       }
@@ -1621,7 +1729,7 @@ export default function (pi: ExtensionAPI): void {
 
   pi.registerCommand("invoiceninja", {
     description:
-      "InvoiceNinja time tracking: status | add [project name] | on | off | token <IN v5 API token> | test",
+      "InvoiceNinja time tracking: status | add [project name] | on | off | token <IN v5 API token> | base <url> | test",
     handler: async (args, ctx) => {
       // pi always passes a string ("" for a bare /invoiceninja) — an empty
       // argument means "status".
@@ -1663,7 +1771,9 @@ export default function (pi: ExtensionAPI): void {
           lines.push(
             `  timer       ${tracking ? `RUNNING (task ${tracking.taskId})` : "stopped"}`,
           );
-          lines.push(`  footer      ${statusText(displayState) ?? "(hidden)"}`);
+          lines.push(
+            `  footer      ${statusText(displayState, cfg?.label ?? "ai") ?? "(hidden)"}`,
+          );
         }
         try {
           ctx.ui.notify(lines.join("\n"), "info");
@@ -1723,6 +1833,65 @@ export default function (pi: ExtensionAPI): void {
         return;
       }
 
+      if (sub === "base") {
+        // Works even while inactive — a first setup step. Writes api_base
+        // to the USER (agent-dir) scope only (never the repo scope).
+        const value = rest.trim();
+        let url: URL;
+        try {
+          url = new URL(value);
+        } catch {
+          ctx.ui.notify(
+            `invoiceninja: not a valid URL: ${value} — usage: /invoiceninja base <url>`,
+            "warning",
+          );
+          return;
+        }
+        if (url.protocol !== "http:" && url.protocol !== "https:") {
+          ctx.ui.notify(
+            `invoiceninja: api base must be http(s): ${value}`,
+            "warning",
+          );
+          return;
+        }
+        // Keep any subpath the instance may be served under; only trim
+        // whitespace and trailing slashes (mirrors the config parser).
+        const normalized = stripTrailingSlashes(value);
+        try {
+          const result = await updateGlobalSettings((doc) => {
+            const lc = isPlainObject(doc["little_coder"])
+              ? doc["little_coder"]
+              : {};
+            const ns = isPlainObject(lc["invoiceninja"])
+              ? lc["invoiceninja"]
+              : {};
+            doc["little_coder"] = {
+              ...lc,
+              invoiceninja: { ...ns, api_base: normalized },
+            };
+          });
+          if (!result.ok) {
+            ctx.ui.notify(
+              `invoiceninja: settings write failed (${result.path}): ${result.error ?? "unknown error"}`,
+              "error",
+            );
+            return;
+          }
+          clearGlobalSettingsDocCache();
+          const { cfg: nowCfg } = readConfig(ctx);
+          const tail = nowCfg
+            ? " — active"
+            : " — also set `enabled: true`, an API key (/invoiceninja token), and a projects mapping to activate";
+          ctx.ui.notify(
+            `invoiceninja: API base ${normalized} set in ${result.path}${tail}`,
+            "info",
+          );
+        } catch (e) {
+          ctx.ui.notify(`invoiceninja: base failed: ${shortErr(e)}`, "error");
+        }
+        return;
+      }
+
       if (sub === "test") {
         // Read-only connection/auth/wiring check against the live API —
         // never creates a task, never starts/stops anything. Credentials
@@ -1737,7 +1906,21 @@ export default function (pi: ExtensionAPI): void {
         } catch {
           creds = null;
         }
-        if (!creds || !creds.apiKey) {
+        if (!creds) {
+          lines.push(
+            "  ✗ no config  no little_coder.invoiceninja block in user scope — run: /invoiceninja base <url> and /invoiceninja token <token>",
+          );
+          ctx.ui.notify(lines.join("\n"), "warning");
+          return;
+        }
+        if (!creds.apiBase) {
+          lines.push(
+            "  ✗ no API base — run: /invoiceninja base <url> (or set $IN_API_BASE)",
+          );
+          ctx.ui.notify(lines.join("\n"), "warning");
+          return;
+        }
+        if (!creds.apiKey) {
           lines.push(
             "  ✗ no API key — run: /invoiceninja token <IN v5 API token>",
           );
@@ -1960,7 +2143,9 @@ export default function (pi: ExtensionAPI): void {
           tokens.length >= 3 && isExistingDir(tokens[0])
             ? tokens.slice(1)
             : null;
-        const projectName = explicitTokens ? "" : (restTrim || path.basename(cwd));
+        const projectName = explicitTokens
+          ? ""
+          : restTrim || path.basename(cwd);
         try {
           const projects = (await inListAll(
             cfg,

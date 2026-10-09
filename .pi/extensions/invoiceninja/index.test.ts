@@ -34,7 +34,9 @@ describe("parseInvoiceNinjaConfig", () => {
     // Opt-in: missing `enabled` means off.
     expect(cfg.enabled).toBe(false);
     expect(parseInvoiceNinjaConfig({ enabled: true }).enabled).toBe(true);
-    expect(cfg.apiBase).toBe("https://in.mortimer.website");
+    // No built-in default: api_base must be set explicitly.
+    expect(cfg.apiBase).toBeNull();
+    expect(parseInvoiceNinjaConfig({ api_base: "   " }).apiBase).toBeNull();
     expect(cfg.apiKey).toBe("");
     expect(cfg.projects).toEqual({});
     expect(cfg.taskPrefix).toBe("AI");
@@ -89,6 +91,22 @@ describe("parseInvoiceNinjaConfig", () => {
       "/b": "Q",
       "/d": { client: "C2", project: "spaced" },
     });
+  });
+
+  it("parses display.label (default 'ai', trimmed, max 12 chars)", () => {
+    expect(parseInvoiceNinjaConfig(null).label).toBe("ai");
+    expect(parseInvoiceNinjaConfig({ display: { label: " IN " } }).label).toBe(
+      "IN",
+    );
+    expect(
+      parseInvoiceNinjaConfig({ display: { label: "0123456789abcd" } }).label,
+    ).toBe("0123456789ab");
+    expect(parseInvoiceNinjaConfig({ display: { label: 42 } }).label).toBe(
+      "ai",
+    );
+    expect(parseInvoiceNinjaConfig({ display: { label: "   " } }).label).toBe(
+      "ai",
+    );
   });
 });
 
@@ -179,9 +197,9 @@ describe("matchProjectOrClient", () => {
       project: P2,
     });
     // Case-insensitive client match too.
-    expect(
-      matchProjectOrClient([P1, P2], [C1, C2], "client two").kind,
-    ).toBe("client-single");
+    expect(matchProjectOrClient([P1, P2], [C1, C2], "client two").kind).toBe(
+      "client-single",
+    );
   });
 
   it("a client with several projects → client-multi", () => {
@@ -501,6 +519,8 @@ describe("event flow", () => {
   let mockProjects: Array<Record<string, unknown>>;
   let mockClients: Array<Record<string, unknown>>;
   let clientsDown: boolean;
+  /** Bare object returned by GET /clients/{id} (null → {}). */
+  let clientShow: Record<string, unknown> | null;
 
   const mockClient = { id: "C1", name: "Client One", currency_id: 2 };
   const mockProject = { id: "P1", name: "Proj One", task_rate: 50 };
@@ -553,6 +573,7 @@ describe("event flow", () => {
     mockProjects = [mockProjectRow];
     mockClients = [mockClient];
     clientsDown = false;
+    clientShow = null;
 
     const settings = {
       little_coder: {
@@ -616,6 +637,10 @@ describe("event flow", () => {
             data: mockProjects,
             meta: { pagination: { total_pages: 1 } },
           });
+        }
+        if (method === "GET" && /^\/clients\/[^/?]+$/.test(path)) {
+          // Client SHOW (the currency backfill hot path) — bare object.
+          return json(clientShow ?? {});
         }
         if (method === "GET" && path.startsWith("/clients")) {
           if (clientsDown) throw new Error("clients endpoint down");
@@ -758,18 +783,29 @@ describe("event flow", () => {
     expect(start?.ids).toEqual(["T1"]);
 
     // The footer shows the tracked total (1h × project rate 50 → €50.00),
-    // with the tracking dot at some point while the run is active.
+    // with a spinner frame at some point while the run is active.
     await waitFor(() =>
-      footerTexts(ctx).some((t) => /● ai 1h 00m \(€50\.00\)/.test(t)),
+      footerTexts(ctx).some((t) =>
+        /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] ai 1h 00m \(€50\.00\)/.test(t),
+      ),
     );
+
+    // The footer renders under the "store-ai" key (sorts after `store`).
+    expect(ctx._setStatus.mock.calls[0]?.[0]).toBe("store-ai");
 
     await fire(handlers, "agent_settled", ctx);
     await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
 
-    // After settling the dot is gone but the total remains.
+    // After settling the spinner is gone but the total remains.
     await waitFor(() =>
       footerTexts(ctx).some((t) => /^ai 1h 00m \(€50\.00\)$/.test(t)),
     );
+
+    // Start/stop no longer spam notifications — the footer spinner
+    // carries the state.
+    expect(
+      notifyMessages(ctx).filter((m) => /tracking (started|stopped)/.test(m)),
+    ).toEqual([]);
 
     await fire(handlers, "session_shutdown", ctx);
     // Drain the fire-and-forget shutdown op, then assert the FULL recorded
@@ -777,6 +813,64 @@ describe("event flow", () => {
     // remembered task id after the settled-stop already cleared tracking).
     await waitForIdle(() => bulkActions().length);
     expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+  });
+
+  it("uses display.label for the footer label", async () => {
+    // Overwrite the default settings with a custom footer label.
+    writeFileSync(
+      join(agentDir, "settings.json"),
+      JSON.stringify({
+        little_coder: {
+          invoiceninja: {
+            enabled: true,
+            api_base: FAKE_BASE,
+            api_key: "test-token",
+            projects: { [projCwd]: "Proj One" },
+            task_prefix: "AI",
+            display: { period: "overall", include_billed: false, label: "in" },
+          },
+        },
+      }),
+    );
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+    await waitFor(() =>
+      footerTexts(ctx).some((t) => t.includes("in 1h 00m (€50.00)")),
+    );
+    await fire(handlers, "agent_settled", ctx);
+  });
+
+  it("recovers the currency via a one-time client-show backfill", async () => {
+    // No currency anywhere in the task list/show or the client list —
+    // only the client SHOW carries one (settings.currency_id).
+    mockClients = [{ id: "C1", name: "Client One" }];
+    tasks = [baseTask({ client: undefined })];
+    clientShow = {
+      id: "C1",
+      name: "Client One",
+      settings: { currency_id: 2 },
+    };
+
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() =>
+      footerTexts(ctx).some((t) => /ai 1h 00m \(€50\.00\)/.test(t)),
+    );
+    // The backfill hit the client show exactly once per client.
+    const showCalls = calls.filter(
+      (c) => c.method === "GET" && c.path === "/clients/C1",
+    );
+    expect(showCalls.length).toBe(1);
+    await fire(handlers, "agent_settled", ctx);
   });
 
   it("closes a dangling running entry before starting", async () => {
@@ -1353,6 +1447,94 @@ describe("event flow", () => {
     expect(out).toContain("no API key");
     expect(out).toContain("/invoiceninja token");
     expect(calls).toHaveLength(0);
+  });
+
+  it("test without a base is guidance (no network call)", async () => {
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    delete doc.little_coder.invoiceninja.api_base;
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+    delete process.env.IN_API_BASE;
+
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await handler("test", ctx);
+
+    const out = notifyMessages(ctx).find((m) =>
+      m.startsWith("invoiceninja: API check"),
+    );
+    expect(out).toContain("no API base");
+    expect(out).toContain("/invoiceninja base");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("base writes api_base to the user scope and reports active", async () => {
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await handler("base https://in.example.com///", ctx);
+
+    const note = notifyMessages(ctx).find((m) =>
+      m.startsWith("invoiceninja: API base"),
+    );
+    expect(note).toContain("https://in.example.com");
+    expect(note).toContain("set in");
+    expect(note).toContain("active");
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    expect(doc.little_coder.invoiceninja.api_base).toBe(
+      "https://in.example.com",
+    );
+  });
+
+  it("base keeps a subpath and rejects invalid/non-http URLs", async () => {
+    const { pi } = createMockPi();
+    invoiceninjaExtension(pi);
+    const handler = commandHandler(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await handler("base not-a-url", ctx);
+    expect(notifyMessages(ctx).some((m) => m.includes("not a valid URL"))).toBe(
+      true,
+    );
+
+    await handler("base ftp://in.example.com", ctx);
+    expect(notifyMessages(ctx).some((m) => m.includes("must be http(s)"))).toBe(
+      true,
+    );
+
+    await handler("base https://in.example.com/in", ctx);
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    expect(doc.little_coder.invoiceninja.api_base).toBe(
+      "https://in.example.com/in",
+    );
+  });
+
+  it("shows 'ai: no base' in the footer when enabled but no api_base", async () => {
+    const doc = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    ) as { little_coder: { invoiceninja: Record<string, unknown> } };
+    delete doc.little_coder.invoiceninja.api_base;
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
+    delete process.env.IN_API_BASE;
+
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await waitForIdle(() => footerTexts(ctx).length);
+    expect(footerTexts(ctx).some((t) => t === "ai: no base")).toBe(true);
+    expect(calls.length).toBe(0);
   });
 
   it("auto-creates the missing AI task once, then does not re-create", async () => {
