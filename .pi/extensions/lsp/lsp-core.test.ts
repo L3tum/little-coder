@@ -11,6 +11,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawn } from "node:child_process";
 import { forgetClosedFile, LSPManager } from "./lsp-core.ts";
 
 const A = "/tmp/fake/a.ts";
@@ -276,5 +277,69 @@ describe("lsp-core sync cache", () => {
     expect(second.diagnostics).toHaveLength(1);
     expect(second.diagnostics[0].message).toBe("cached diagnostic");
     expect(countReads(readSpy, file)).toBe(readsAfterFirst); // no re-read
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Regression: LSP server dies right after answering `initialize`.
+// In that window the fire-and-forget `initialized` notification sent by
+// initClient is written to a dead pipe (EPIPE / ERR_STREAM_DESTROYED).
+// The write promise must be handled — otherwise the unhandled rejection
+// escalates to an uncaughtException (pi registers no unhandledRejection
+// handler, Node >= 15 throws) and pi crashes at startup:
+//   "pi exiting due to uncaughtException: Error: write EPIPE"
+// ---------------------------------------------------------------------------
+
+const DYING_FAKE_SERVER = `
+  let buf = "";
+  process.stdin.on("data", (d) => {
+    buf += d.toString();
+    const sep = buf.indexOf("\\r\\n\\r\\n");
+    if (sep < 0) return;
+    const head = buf.slice(0, sep);
+    const lenLine = head.split("\\r\\n").find((l) => l.startsWith("Content-Length:"));
+    if (!lenLine) return;
+    const len = parseInt(lenLine.slice("Content-Length:".length).trim(), 10);
+    const bodyStart = sep + 4;
+    if (buf.length < bodyStart + len) return;
+    const msg = JSON.parse(buf.slice(bodyStart, bodyStart + len));
+    buf = buf.slice(bodyStart + len);
+    if (msg.method === "initialize") {
+      const resp = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } });
+      process.stdout.write("Content-Length: " + resp.length + "\\r\\n\\r\\n" + resp);
+      // Die right after answering, like a crashing language server.
+      process.exit(0);
+    }
+  });
+`;
+
+describe("lsp-core initClient: server death after initialize", () => {
+  it("does not leak an unhandled rejection when the server exits right after answering initialize", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "lsp-dying-"));
+    const child = spawn(process.execPath, ["-e", DYING_FAKE_SERVER], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    try {
+      const manager = new LSPManager(root);
+      const client = await (manager as any).initClient(
+        {
+          id: "typescript",
+          extensions: [".ts"],
+          findRoot: () => root,
+          spawn: async () => ({ process: child }),
+        },
+        root,
+      );
+      expect(client).toBeDefined();
+
+      // Let the dead-pipe write and the child exit event settle. Without the
+      // fix, the `initialized` notification's promise rejects here with no
+      // handler, and vitest fails the run with an unhandled rejection.
+      await new Promise((r) => setTimeout(r, 300));
+      expect(client.closed).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

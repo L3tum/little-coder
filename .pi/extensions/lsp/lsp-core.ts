@@ -921,11 +921,23 @@ export class LSPManager {
 
       client.capabilities = (initResult as any)?.capabilities;
 
-      conn.sendNotification(InitializedNotification.type, {});
+      // Fire-and-forget, but the returned promise MUST still be handled:
+      // if the server process dies right after answering `initialize` (a
+      // sporadic startup race — server crash, OOM, bad project config), the
+      // write fails with EPIPE / ERR_STREAM_DESTROYED and an unhandled
+      // rejection crashes the pi process (pi registers no
+      // unhandledRejection handler, and Node >= 15 escalates rejections to
+      // uncaughtException). If the server really is dead, the `exit` handler
+      // below drops the client.
+      void conn
+        .sendNotification(InitializedNotification.type, {})
+        .catch(() => {});
       if (handle.initOptions) {
-        conn.sendNotification("workspace/didChangeConfiguration", {
-          settings: handle.initOptions,
-        });
+        void conn
+          .sendNotification("workspace/didChangeConfiguration", {
+            settings: handle.initOptions,
+          })
+          .catch(() => {});
       }
       return client;
     } catch {
