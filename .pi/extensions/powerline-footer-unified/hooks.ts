@@ -149,7 +149,13 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
 
     // Invalidate git status on file changes, trigger re-render on potential branch changes
     pi.on("tool_result", async (event) => {
-      if (event.toolName === "write" || event.toolName === "edit") {
+      // delete is included: it changes the working tree just like
+      // write/edit (the powerline footer's git status must refresh).
+      if (
+        event.toolName === "write" ||
+        event.toolName === "edit" ||
+        event.toolName === "delete"
+      ) {
         invalidateGitStatus();
       }
       // Check for bash commands that might change git branch

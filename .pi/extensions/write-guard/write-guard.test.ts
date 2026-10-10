@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import setupWriteGuard, { normalizeWritePath } from "./index.ts";
+import setupWriteGuard from "./index.ts";
+import { normalizeWritePath } from "../_shared/normalize-write-path.ts";
 
 describe("normalizeWritePath", () => {
   const cwd = "/home/me/proj";

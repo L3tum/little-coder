@@ -14,7 +14,8 @@ import {
   dirname,
 } from "node:path";
 import { homedir, tmpdir } from "node:os";
-import { normalizeWritePath } from "../write-guard/index.ts";
+import { normalizeWritePath } from "../_shared/normalize-write-path.ts";
+import { getToolPath } from "../_shared/get-tool-path.ts";
 import {
   getAgentDir,
   resolveLittleCoderSettings,
@@ -1258,12 +1259,7 @@ export function getExternalWorkspaceAccess(
   if (!input || typeof input !== "object") return null;
 
   if (toolName === "read") {
-    const path =
-      typeof input.path === "string"
-        ? input.path
-        : typeof input.file_path === "string"
-          ? input.file_path
-          : undefined;
+    const path = getToolPath(input);
     if (!path) return null;
     const resolved = resolveWorkspacePath(path, cwd);
     if (
@@ -1276,12 +1272,7 @@ export function getExternalWorkspaceAccess(
   }
 
   if (toolName === "edit") {
-    const path =
-      typeof input.path === "string"
-        ? input.path
-        : typeof input.file_path === "string"
-          ? input.file_path
-          : undefined;
+    const path = getToolPath(input);
     if (!path) return null;
     const resolved = resolveWorkspacePath(path, cwd);
     if (isWithinDefaultAllowedTmp(resolved) || isWithinUserSkillsRoot(resolved))
@@ -1289,13 +1280,11 @@ export function getExternalWorkspaceAccess(
     return isWithinWorkspace(cwd, resolved) ? null : { summary: resolved };
   }
 
-  if (toolName === "write") {
-    const path =
-      typeof input.path === "string"
-        ? input.path
-        : typeof input.file_path === "string"
-          ? input.file_path
-          : undefined;
+  if (toolName === "write" || toolName === "delete") {
+    // delete mirrors write exactly: same dual path keys, same
+    // normalizeWritePath /bare → cwd rewrite, same tmp/skills exceptions,
+    // same realpath-based workspace check.
+    const path = getToolPath(input);
     if (!path) return null;
     const resolved = normalizeWritePath(path, cwd).path;
     if (isWithinDefaultAllowedTmp(resolved) || isWithinUserSkillsRoot(resolved))
@@ -1304,12 +1293,9 @@ export function getExternalWorkspaceAccess(
   }
 
   if (toolName === "grep") {
-    const baseInput =
-      typeof input.path === "string"
-        ? input.path
-        : typeof input.file_path === "string"
-          ? input.file_path
-          : ".";
+    // Directory tools fall back to "." (cwd) when no path key is given —
+    // the ?? here is that fallback, not part of the getToolPath contract.
+    const baseInput = getToolPath(input) ?? ".";
     const base = resolveWorkspacePath(baseInput, cwd);
     if (isWithinDefaultAllowedTmp(base) || isWithinUserSkillsRoot(base))
       return null;
@@ -1317,12 +1303,7 @@ export function getExternalWorkspaceAccess(
   }
 
   if (toolName === "findRead") {
-    const baseInput =
-      typeof input.path === "string"
-        ? input.path
-        : typeof input.file_path === "string"
-          ? input.file_path
-          : ".";
+    const baseInput = getToolPath(input) ?? ".";
     const base = resolveWorkspacePath(baseInput, cwd);
     const pattern = typeof input.pattern === "string" ? input.pattern : "";
     if (

@@ -3,6 +3,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
   existsSync,
 } from "node:fs";
@@ -345,5 +346,170 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     await expect(
       commands.deny.handler("--reload", ctx),
     ).resolves.toBeUndefined();
+  });
+
+  // Shared by the delete-policy and delete/write-parity blocks below.
+  //
+  // Must sit OUTSIDE the system tmpdir: the scratch projectCwd is
+  // itself under tmpdir, so "../outside.md" would resolve back inside
+  // the default-allowed-tmp exception and never consult the policy.
+  // The path never needs to exist — the tool_call handler only
+  // classifies (it never touches the path itself).
+  const externalPath = "/etc/little-coder-factory-delete-test.md";
+
+  async function setPolicy(policy: string) {
+    // The command writes the hermetic agentDir config; the next
+    // tool_call's ensureConfigLoaded() picks it up.
+    await commands["workspace-permissions"].handler(policy, makeCtx());
+  }
+
+  // H1 (review): the externalFilePolicy ENFORCEMENT branch, driven through
+  // the real tool_call handler with a workspace-external path — the
+  // CHANGELOG claims delete honors the policy "exactly like write", and
+  // a regression here (early return, stale config read) would let an
+  // external delete through with no test signal.
+  describe("externalFilePolicy enforcement for delete (handler level)", () => {
+    it("deny: an external delete is blocked before execution", async () => {
+      extension(pi);
+      await setPolicy("deny");
+      const toolCall = handlers.get("tool_call")![0];
+      const result = await toolCall(
+        { toolName: "delete", input: { path: externalPath } },
+        makeCtx(),
+      );
+      expect(result).toMatchObject({ block: true });
+      expect(result.reason).toContain("external file access");
+    });
+
+    it("ask: UI decline blocks, UI approval passes", async () => {
+      extension(pi);
+      await setPolicy("ask");
+      const toolCall = handlers.get("tool_call")![0];
+
+      const declined = makeCtx();
+      declined.ui.confirm.mockResolvedValue(false);
+      const blocked = await toolCall(
+        { toolName: "delete", input: { path: externalPath } },
+        declined,
+      );
+      expect(blocked).toMatchObject({ block: true });
+      expect(blocked.reason).toContain("denied by user");
+      expect(declined.ui.confirm).toHaveBeenCalled();
+
+      const approved = makeCtx();
+      approved.ui.confirm.mockResolvedValue(true);
+      const passed = await toolCall(
+        { toolName: "delete", input: { path: externalPath } },
+        approved,
+      );
+      expect(passed).toBeUndefined(); // not blocked → executes
+    });
+
+    it("ask without UI: an external delete is blocked (nothing to confirm in)", async () => {
+      extension(pi);
+      await setPolicy("ask");
+      const toolCall = handlers.get("tool_call")![0];
+      const result = await toolCall(
+        { toolName: "delete", input: { path: externalPath } },
+        makeCtx({ hasUI: false }),
+      );
+      expect(result).toMatchObject({ block: true });
+      expect(result.reason).toContain("no UI available");
+    });
+
+    it("accept: an external delete passes without a prompt", async () => {
+      extension(pi);
+      await setPolicy("accept");
+      const toolCall = handlers.get("tool_call")![0];
+      const ctx = makeCtx();
+      const result = await toolCall(
+        { toolName: "delete", input: { path: externalPath } },
+        ctx,
+      );
+      expect(result).toBeUndefined();
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
+    });
+
+    it("a workspace-internal delete never consults the policy", async () => {
+      extension(pi);
+      await setPolicy("deny");
+      const toolCall = handlers.get("tool_call")![0];
+      const result = await toolCall(
+        { toolName: "delete", input: { path: "inside.md" } },
+        makeCtx(),
+      );
+      expect(result).toBeUndefined();
+    });
+  });
+
+  // Parity regression guard: delete's classification must behave EXACTLY
+  // like write's (same dual path keys, /bare rewrite, tmp/skills
+  // exceptions, realpath-based workspace check). The two currently share
+  // one branch in getExternalWorkspaceAccess + one handler call site — if
+  // that ever splits, these paired cases catch the divergence (the
+  // realpath symlink-escape edge is the riskiest).
+  describe("delete/write classification parity (handler level)", () => {
+    async function classifyBoth(
+      input: Record<string, unknown>,
+    ): Promise<{ w: unknown; d: unknown }> {
+      extension(pi);
+      await setPolicy("deny");
+      const toolCall = handlers.get("tool_call")![0];
+      const [w, d] = await Promise.all([
+        toolCall({ toolName: "write", input }, makeCtx()),
+        toolCall({ toolName: "delete", input }, makeCtx()),
+      ]);
+      return { w, d };
+    }
+
+    it("an external absolute path is blocked for write AND delete", async () => {
+      const { w, d } = await classifyBoth({ path: externalPath });
+      expect(w).toMatchObject({ block: true });
+      expect(d).toMatchObject({ block: true });
+      expect((d as { reason: string }).reason).toContain(
+        "external file access",
+      );
+      expect((w as { reason: string }).reason).toContain(
+        "external file access",
+      );
+    });
+
+    it("a workspace-internal path passes for both", async () => {
+      const { w, d } = await classifyBoth({ path: "inside.md" });
+      expect(w).toBeUndefined();
+      expect(d).toBeUndefined();
+    });
+
+    it("an absolute tmpdir path outside the workspace passes for both (tmp exception)", async () => {
+      const tmpFile = join(
+        mkdtempSync(join(tmpdir(), "pgf-parity-tmp-")),
+        "x.md",
+      );
+      const { w, d } = await classifyBoth({ path: tmpFile });
+      expect(w).toBeUndefined();
+      expect(d).toBeUndefined();
+    });
+
+    it("a symlink inside the workspace pointing outside is blocked for both (realpath edge)", async () => {
+      const linkDir = mkdtempSync(join(tmpdir(), "pgf-parity-link-"));
+      const link = join(linkDir, "esc.md");
+      symlinkSync("/etc/hostname", link);
+      try {
+        const { w, d } = await classifyBoth({ path: link });
+        // realpath resolves the link OUTSIDE the workspace (and outside
+        // the tmpdir exception, which is realpath-based too) → external
+        // for BOTH.
+        expect(w).toMatchObject({ block: true });
+        expect(d).toMatchObject({ block: true });
+      } finally {
+        rmSync(linkDir, { recursive: true, force: true });
+      }
+    });
+
+    it("the file_path alias is honored identically for both", async () => {
+      const { w, d } = await classifyBoth({ file_path: externalPath });
+      expect(w).toMatchObject({ block: true });
+      expect(d).toMatchObject({ block: true });
+    });
   });
 });

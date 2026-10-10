@@ -690,6 +690,55 @@ describe("getExternalWorkspaceAccess", () => {
       ),
     ).toBeNull();
   });
+
+  it("flags external delete like write: traversal, /bare rewrite, tmp/skills exceptions", () => {
+    const tmp = tmpdir();
+    // ../ traversal → flagged with the resolved path
+    expect(
+      getExternalWorkspaceAccess("delete", { path: "../secret.txt" }, cwd),
+    ).toEqual({ summary: "/home/me/secret.txt" });
+    // in-workspace → null
+    expect(
+      getExternalWorkspaceAccess("delete", { path: "notes/plan.md" }, cwd),
+    ).toBeNull();
+    // default-allowed tmp → null
+    expect(
+      getExternalWorkspaceAccess("delete", { path: `${tmp}/scratch.txt` }, cwd),
+    ).toBeNull();
+    // file_path alias → same behavior
+    expect(
+      getExternalWorkspaceAccess("delete", { file_path: "../secret.txt" }, cwd),
+    ).toEqual({ summary: "/home/me/secret.txt" });
+    // /<bare> is rewritten to cwd before the workspace check → in-workspace
+    expect(
+      getExternalWorkspaceAccess("delete", { path: "/scratch.md" }, cwd),
+    ).toBeNull();
+    // absolute path with intermediate dirs is NOT rewritten → external
+    expect(
+      getExternalWorkspaceAccess("delete", { path: "/etc/hosts" }, cwd),
+    ).toEqual({ summary: "/etc/hosts" });
+    // no path → null
+    expect(getExternalWorkspaceAccess("delete", {}, cwd)).toBeNull();
+  });
+
+  it("honors the user skills root exception for delete", () => {
+    const skills = mkdtempSync(join(tmpdir(), "pg-skills-"));
+    const prev = process.env.LITTLE_CODER_USER_SKILLS_DIR;
+    process.env.LITTLE_CODER_USER_SKILLS_DIR = skills;
+    try {
+      expect(
+        getExternalWorkspaceAccess(
+          "delete",
+          { path: join(skills, "x.md") },
+          cwd,
+        ),
+      ).toBeNull();
+    } finally {
+      if (prev === undefined) delete process.env.LITTLE_CODER_USER_SKILLS_DIR;
+      else process.env.LITTLE_CODER_USER_SKILLS_DIR = prev;
+      rmSync(skills, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("getSafePrefixes", () => {

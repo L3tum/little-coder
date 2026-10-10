@@ -52,6 +52,7 @@
     "test:concurrency-preflight-cancel": "node scripts/concurrency-preflight-cancel-e2e.mjs",
     "test:concurrency-queued-crash": "node scripts/concurrency-queued-crash-e2e.mjs",
     "test:concurrency-cross-process": "node scripts/concurrency-cross-process-e2e.mjs",
+    "test:session-delete-blocked-write": "node scripts/session-delete-blocked-write-e2e.mjs",
     "typecheck": "tsc --noEmit",
     "typecheck:checkjs": "tsc -p tsconfig.checkjs.json",
     "lint": "eslint . --max-warnings=203",

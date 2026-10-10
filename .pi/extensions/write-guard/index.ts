@@ -1,38 +1,14 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
 import { harnessIntervention } from "../_shared/intervention.ts";
 
-/**
- * Resolve a write `path` argument to a concrete on-disk path.
- *
- * Two deterministic rewrites:
- *
- * 1. `"/<single-segment>"` (e.g. `/foo.md`) → `<cwd>/<single-segment>`.
- *    Background: the model has been seen to anchor at filesystem root when
- *    given an "Absolute file path" schema and no obvious directory context.
- *    Genuine system-path writes always include at least one intermediate
- *    directory (`/etc/X`, `/tmp/Y/Z`), so a root + bare filename is almost
- *    always a mistake. Rewriting to cwd matches user intent and avoids
- *    accidentally writing to `/`.
- *
- * 2. Bare filename / relative path (no leading slash) → resolved against cwd.
- *
- * Anything else (absolute path with at least one intermediate directory) is
- * left untouched.
- */
-export function normalizeWritePath(
-  inputPath: string,
-  cwd: string = process.cwd(),
-): { path: string; rewrittenFrom?: string } {
-  if (/^\/[^/]+$/.test(inputPath)) {
-    return { path: join(cwd, inputPath.slice(1)), rewrittenFrom: inputPath };
-  }
-  if (!isAbsolute(inputPath)) {
-    return { path: join(cwd, inputPath) };
-  }
-  return { path: inputPath };
-}
+import { normalizeWritePath } from "../_shared/normalize-write-path.ts";
+
+// pathKey (NOT _shared/get-tool-path.ts): unlike the gate sites, this
+// caller needs the KEY NAME as well as the value — it mutates the key the
+// model actually sent in place (`input[key] = resolved`) so the rewritten
+// path is validated under the same key. getToolPath only returns the
+// value, so the dual-key read stays here deliberately.
 
 function pathKey(
   input: Record<string, unknown>,

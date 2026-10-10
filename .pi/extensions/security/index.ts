@@ -2,6 +2,7 @@
 // Integrated for little-coder; keep this source marker for future updates.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import * as path from "node:path";
+import { getToolPath } from "../_shared/get-tool-path.ts";
 
 /**
  * Comprehensive security hook:
@@ -137,20 +138,32 @@ export default function (pi: ExtensionAPI) {
       return undefined;
     }
 
-    if (event.toolName === "write" || event.toolName === "edit") {
+    if (
+      event.toolName === "write" ||
+      event.toolName === "edit" ||
+      event.toolName === "delete"
+    ) {
+      // delete is gated here like write/edit so .env/keys/.git stay
+      // un-removable: a session-tracked scratch file is NOT automatically
+      // safe to delete — protected paths win in every mode.
+      //
+      // Per-tool verbs: user-facing lines name the actual operation
+      // (previously `edit` reported "write" and the confirm dialog said
+      // "Modifying" even for delete).
+      //
+      // The `if` above already narrowed toolName to exactly this set, so
+      // the verb IS toolName — no mapping needed (the former ternary
+      // chain was redundant). Pinned by security.test.ts.
+      const verb = event.toolName;
+      const confirmTitle = verb === "delete" ? "Deleting" : "Modifying";
       const input = event.input as Record<string, unknown>;
-      const rawPath =
-        typeof input.path === "string"
-          ? input.path
-          : typeof input.file_path === "string"
-            ? input.file_path
-            : undefined;
+      const rawPath = getToolPath(input);
       if (!rawPath) return undefined;
       const filePath = path.normalize(rawPath);
       for (const { pattern, desc } of protectedPaths) {
         if (pattern.test(filePath)) {
           if (ctx.hasUI)
-            ctx.ui.notify(`Blocked write to ${desc}: ${filePath}`, "warning");
+            ctx.ui.notify(`Blocked ${verb} to ${desc}: ${filePath}`, "warning");
           return { block: true, reason: `Protected path: ${desc}` };
         }
       }
@@ -159,11 +172,11 @@ export default function (pi: ExtensionAPI) {
           if (!ctx.hasUI)
             return { block: true, reason: `Protected path (no UI): ${desc}` };
           const ok = await ctx.ui.confirm(
-            `Modifying ${desc}`,
-            `Are you sure you want to modify ${filePath}?`,
+            `${confirmTitle} ${desc}`,
+            `Are you sure you want to ${verb === "delete" ? "delete" : "modify"} ${filePath}?`,
           );
           if (!ok)
-            return { block: true, reason: `User blocked write to ${desc}` };
+            return { block: true, reason: `User blocked ${verb} to ${desc}` };
           break;
         }
       }

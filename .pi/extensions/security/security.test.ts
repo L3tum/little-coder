@@ -358,4 +358,141 @@ describe("security extension", () => {
       expect(result).toBeUndefined(); // approved, not blocked
     });
   });
+
+  describe("direct delete to protected paths", () => {
+    beforeEach(() => extension(pi));
+
+    it("notifies and blocks delete of .env", async () => {
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "delete", input: { path: ".env" } },
+        ctx,
+      );
+      expect(result.block).toBe(true);
+      expect(ctx.ui.notify).toHaveBeenCalledWith(
+        "Blocked delete to environment file: .env",
+        "warning",
+      );
+    });
+
+    it("blocks delete of node_modules/", async () => {
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "delete", input: { path: "node_modules/foo/index.js" } },
+        ctx,
+      );
+      expect(result.block).toBe(true);
+    });
+
+    it("blocks delete of SSH keys", async () => {
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "delete", input: { path: ".ssh/id_rsa" } },
+        ctx,
+      );
+      expect(result.block).toBe(true);
+    });
+
+    it("blocks delete via the file_path key", async () => {
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "delete", input: { file_path: ".git/config" } },
+        ctx,
+      );
+      expect(result.block).toBe(true);
+    });
+
+    it("blocks delete without UI (no interactive confirm)", async () => {
+      const noUiCtx = { hasUI: false };
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "delete", input: { path: ".env" } },
+        noUiCtx,
+      );
+      expect(result.block).toBe(true);
+    });
+
+    it("passes unprotected paths through", async () => {
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "delete", input: { path: "src/foo.ts" } },
+        ctx,
+      );
+      expect(result).toBeUndefined();
+    });
+  });
+
+  describe("per-tool verb wording (regression guard: edit must not report 'write')", () => {
+    beforeEach(() => extension(pi));
+
+    it("notifies with the 'edit' verb for a hard-protected edit", async () => {
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "edit", input: { path: ".env" } },
+        ctx,
+      );
+      expect(result.block).toBe(true);
+      expect(ctx.ui.notify).toHaveBeenCalledWith(
+        "Blocked edit to environment file: .env",
+        "warning",
+      );
+    });
+
+    it("confirms with the 'edit' verb for a soft-protected edit", async () => {
+      confirmMock.mockResolvedValue(false);
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "edit", input: { path: "package-lock.json" } },
+        ctx,
+      );
+      expect(ctx.ui.confirm).toHaveBeenCalledWith(
+        expect.stringContaining("Modifying"),
+        expect.stringContaining("modify package-lock.json"),
+      );
+      expect(result.block).toBe(true);
+      expect(result.reason).toContain("edit");
+    });
+  });
+
+  describe("soft-protected delete", () => {
+    beforeEach(() => extension(pi));
+
+    it("confirms before deleting package-lock.json with UI (approve → pass)", async () => {
+      confirmMock.mockResolvedValue(true);
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "delete", input: { path: "package-lock.json" } },
+        ctx,
+      );
+      // The dialog must be delete-specific, not the write/edit "Modifying"
+      // wording (verb-aware prompt regression guard).
+      expect(ctx.ui.confirm).toHaveBeenCalledWith(
+        expect.stringContaining("Deleting"),
+        expect.stringContaining("delete package-lock.json"),
+      );
+      expect(result).toBeUndefined(); // approved, not blocked
+    });
+
+    it("blocks package-lock.json delete without UI (no interactive confirm)", async () => {
+      const noUiCtx = { hasUI: false };
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "delete", input: { path: "package-lock.json" } },
+        noUiCtx,
+      );
+      expect(result.block).toBe(true);
+    });
+
+    it("blocks package-lock.json delete on user decline", async () => {
+      confirmMock.mockResolvedValue(false);
+      const handler = handlers.get("tool_call")[0];
+      const result = await handler(
+        { toolName: "delete", input: { path: "package-lock.json" } },
+        ctx,
+      );
+      expect(result.block).toBe(true);
+      expect(result.reason).toContain("User blocked");
+      expect(result.reason).toContain("delete");
+    });
+  });
 });
