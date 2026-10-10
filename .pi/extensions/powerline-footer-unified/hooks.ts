@@ -56,7 +56,6 @@ export interface EventHooksDeps {
 export function createEventHooks(deps: EventHooksDeps): EventHooks {
   const state = deps.state;
 
-  // Check if a bash command might change git branch
   const mightChangeGitBranch = (cmd: string): boolean => {
     const gitBranchPatterns = [
       /\bgit\s+(checkout|switch|branch\s+-[dDmM]|merge|rebase|pull|reset|worktree)/,

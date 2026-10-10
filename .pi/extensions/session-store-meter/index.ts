@@ -11,6 +11,7 @@ import {
   shouldWarn,
   warnMessage,
 } from "./meter.ts";
+import { parseBoolean } from "../subagent/depth.js";
 
 /**
  * session-store-meter
@@ -45,8 +46,7 @@ const THROTTLE_MS = 2000;
 const DEFAULT_WARN_MB = 500;
 
 const DISABLED =
-  process.env.LITTLE_CODER_NO_SESSION_STORE_METER === "1" ||
-  process.env.LITTLE_CODER_NO_SESSION_STORE_METER === "true";
+  parseBoolean(process.env.LITTLE_CODER_NO_SESSION_STORE_METER) === true;
 
 function warnThresholdBytes(): number {
   const raw = process.env.LITTLE_CODER_SESSION_STORE_WARN_MB;

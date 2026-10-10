@@ -63,6 +63,7 @@ import {
   type RunStateEntryData,
 } from "../_shared/delegation-log.js";
 import { stripAnsi } from "../_shared/terminal.js";
+import { isSubagentProcess } from "../_shared/subagent-process.ts";
 
 /** Wall-clock time this extension module loaded (= this process started).
  * A `running` marker started BEFORE this cannot have a live run behind it
@@ -104,7 +105,7 @@ export default function delegationLogExtension(pi: ExtensionAPI): void {
 
   pi.on("session_start", (event, ctx) => {
     // Subagent child processes: fresh sessions, nothing to recover from.
-    if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+    if (isSubagentProcess()) {
       return;
     }
     if (!ctx.hasUI) return;

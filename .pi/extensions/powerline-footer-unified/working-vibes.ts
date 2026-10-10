@@ -659,7 +659,6 @@ export async function generateVibesBatch(
     return { success: false, count: 0, filePath, error: auth.error };
   }
 
-  // Build batch prompt
   const prompt = BATCH_PROMPT.replace(/\{theme\}/g, theme).replace(
     /\{count\}/g,
     String(safeCount),

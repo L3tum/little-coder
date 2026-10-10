@@ -29,6 +29,7 @@ import {
   type PipelineCtx,
   type PipelineResumeState,
 } from "./pipeline.js";
+import { isSubagentProcess } from "../_shared/subagent-process.ts";
 
 /**
  * Per-session sidecar dir for pipeline run-state (the run ledger's
@@ -438,7 +439,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("plan-prompt", {
     description: "Show the legacy planning prompt without taking over /plan",
     handler: async (_args, ctx) => {
-      if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+      if (isSubagentProcess()) {
         ctx.ui?.notify?.(
           "/plan-prompt is interactive-only and is disabled in subagent mode.",
           "warning",
@@ -494,7 +495,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "Show the current agent mode, or switch: /mode <code|plan|execution|review|review-quick|review-focused <focus>|review-project|explore|autoresearch|deep-plan|deslop>",
     handler: async (args, ctx) => {
-      if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+      if (isSubagentProcess()) {
         ctx.ui?.notify?.(
           "/mode is interactive-only and is disabled in subagent mode.",
           "warning",
@@ -589,7 +590,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "Run themed code review with the 7 themed subagents (security, architecture, tests, bugs, performance, linting, ponytail) + one synthesis",
     handler: async (_args, ctx) => {
-      if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+      if (isSubagentProcess()) {
         ctx.ui?.notify?.(
           "/review is interactive-only and is disabled in subagent mode.",
           "warning",
@@ -611,7 +612,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "Quick review: run ONE built-in REVIEW subagent over the current changes (no themed fan-out, no synthesis) — the fast /review",
     handler: async (_args, ctx) => {
-      if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+      if (isSubagentProcess()) {
         ctx.ui?.notify?.(
           "/review-quick is interactive-only and is disabled in subagent mode.",
           "warning",
@@ -638,7 +639,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "Run the same themed code review pipeline as /review (7 themed subagents + synthesis), with every reviewer given special attention to a specific concern (e.g., memory leaks, error handling, auth)",
     handler: async (args, ctx) => {
-      if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+      if (isSubagentProcess()) {
         ctx.ui?.notify?.(
           "/review-focused is interactive-only and is disabled in subagent mode.",
           "warning",
@@ -678,7 +679,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "Run themed project-wide code review across the entire codebase (not just changes)",
     handler: async (_args, ctx) => {
-      if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+      if (isSubagentProcess()) {
         ctx.ui?.notify?.(
           "/review-project is interactive-only and is disabled in subagent mode.",
           "warning",
@@ -706,7 +707,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "Run the deep planning pipeline (research → draft → dual parallel review → final spec); after approval a fresh EXECUTION subagent implements it",
     handler: async (args, ctx) => {
-      if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+      if (isSubagentProcess()) {
         ctx.ui?.notify?.(
           "/deep-plan is interactive-only and is disabled in subagent mode.",
           "warning",
@@ -761,10 +762,7 @@ export default function (pi: ExtensionAPI) {
           ? "Run the deslop pipeline over the ENTIRE codebase (slop review → fix plan); after approval a fresh DESLOPPIFY subagent applies the behavior-preserving fix"
           : "Run the deslop pipeline over the current uncommitted changes (slop review → fix plan); after approval a fresh DESLOPPIFY subagent applies the behavior-preserving fix",
       handler: async (_args, ctx) => {
-        if (
-          process.env.LITTLE_CODER_SUBAGENT ||
-          process.env.PI_SUBAGENT_DEPTH
-        ) {
+        if (isSubagentProcess()) {
           ctx.ui?.notify?.(
             `/${name} is interactive-only and is disabled in subagent mode.`,
             "warning",
@@ -799,7 +797,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "Resume an interrupted or failed pipeline run, reusing its completed phases (no args: list resumable runs in this session)",
     handler: async (args, ctx) => {
-      if (process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH) {
+      if (isSubagentProcess()) {
         ctx.ui?.notify?.(
           "/pipeline-resume is interactive-only and is disabled in subagent mode.",
           "warning",

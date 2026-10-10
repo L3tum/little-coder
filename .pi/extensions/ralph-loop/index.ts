@@ -32,7 +32,6 @@ import {
   handleRalphSessionCompact,
   handleRalphTurnEnd,
   handleRoundDone,
-  inSubagentEnv,
   ralphSessionName,
   ralphStartMessage,
   runFreshLoop,
@@ -41,6 +40,7 @@ import {
   type RalphRun,
 } from "./run.js";
 import type { RalphCommand } from "./contracts.js";
+import { isSubagentProcess } from "../_shared/subagent-process.ts";
 
 // ---------------------------------------------------------------------------
 // Argument parsing
@@ -142,7 +142,7 @@ function armRalphRun(
   command: RalphCommand,
   args: string,
 ): void {
-  if (inSubagentEnv()) {
+  if (isSubagentProcess()) {
     ctx.ui?.notify?.(
       `/${command} is main-session only — a ralph loop inside a child subagent would never arm (the ralphRoundDone tool is stripped from children).`,
       "warning",
@@ -308,7 +308,7 @@ export default function ralphLoopExtension(pi: ExtensionAPI): void {
   // processes, where the tool must never execute at all).
   pi.on("tool_call", (event, ctx) => {
     if (event.toolName !== "ralphRoundDone") return undefined;
-    if (inSubagentEnv()) {
+    if (isSubagentProcess()) {
       return {
         block: true,
         reason:

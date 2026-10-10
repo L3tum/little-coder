@@ -67,7 +67,7 @@ export function matchesConfiguredShortcut(
     return SUPER_SHORTCUT_PATTERNS.get(normalizedShortcut)?.test(data) ?? false;
   }
 
-  // TODO: proper Shortcut type from @earendil-works/pi-tui when available
+  // string shortcut kept until pi-tui exports a Shortcut type
   // @ts-expect-error shortcut string is runtime-compatible with matchesKey
   return matchesKey(data, shortcut);
 }

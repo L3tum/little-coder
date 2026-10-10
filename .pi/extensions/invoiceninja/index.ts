@@ -157,6 +157,7 @@ import {
   updateGlobalSettings,
 } from "../_shared/little-coder-settings.mjs";
 import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
+import { isSubagentProcess } from "../_shared/subagent-process.ts";
 
 // ─────────────────────────── constants ───────────────────────────
 
@@ -805,17 +806,10 @@ function shortErr(e: unknown): string {
   return "error";
 }
 
-/**
- * True in a subagent child process (a full pi process spawned by the
- * subagent runner — same cwd, same bundled extensions). The parent's open
- * timer entry spans the child's wall time, so a child must neither
- * crash-heal nor open/stop entries of its own: it contributes nothing.
- */
-function isSubagentProcess(): boolean {
-  return Boolean(
-    process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH,
-  );
-}
+// Subagent child processes (isSubagentProcess, _shared/subagent-process.ts):
+// the parent's open timer entry spans the child's wall time, so a child
+// must neither crash-heal nor open/stop entries of its own: it contributes
+// nothing.
 
 // ─────────────────────── extension state ───────────────────────
 

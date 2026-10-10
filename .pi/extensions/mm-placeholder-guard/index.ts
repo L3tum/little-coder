@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hasImageContent, sanitizeMessages, sanitizeText } from "./sanitize.ts";
+import { parseBoolean } from "../subagent/depth.js";
 
 /**
  * mm-placeholder-guard
@@ -20,8 +21,7 @@ import { hasImageContent, sanitizeMessages, sanitizeText } from "./sanitize.ts";
  */
 
 const DISABLED =
-  process.env.LITTLE_CODER_NO_MM_PLACEHOLDER_GUARD === "1" ||
-  process.env.LITTLE_CODER_NO_MM_PLACEHOLDER_GUARD === "true";
+  parseBoolean(process.env.LITTLE_CODER_NO_MM_PLACEHOLDER_GUARD) === true;
 
 export default function (pi: ExtensionAPI): void {
   if (DISABLED) return;

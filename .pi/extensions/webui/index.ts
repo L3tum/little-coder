@@ -38,6 +38,7 @@ import {
 } from "../_shared/webui-state.mjs";
 import { pidAlive } from "../_shared/concurrency.mjs";
 import { subagentParentPid } from "../_shared/webui-parent-pid.mjs";
+import { isSubagentProcess } from "../_shared/subagent-process.ts";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,12 +70,6 @@ const OPS_POLL_MS = 500;
 const HEALTH_TIMEOUT_MS = 500;
 /** Consecutive failed health probes before the server is closed+restarted. */
 const HEALTH_PROBE_FAILURES = 3;
-
-function isSubagent(): boolean {
-  return Boolean(
-    process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH,
-  );
-}
 
 /** True when this process is an RPC member spawned BY the web-UI. */
 function isWebChild(): boolean {
@@ -114,7 +109,7 @@ export default function (pi: ExtensionAPI) {
   // claimOwnerIfWinner), and the tick guard below stops them before the
   // ops poll / server / owner paths. webChild and subagent are mutually
   // exclusive spawn paths; webChild wins if both were ever set.
-  const subagent = !webChild && isSubagent();
+  const subagent = !webChild && isSubagentProcess();
   const childOwnerPid = webChild ? webChildOwnerPid() : undefined;
   const childOwnerToken = webChild ? webChildOwnerToken() : undefined;
 

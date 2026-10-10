@@ -14,6 +14,7 @@ import { readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getWebUiUrl, readWebUiStatus } from "../_shared/webui-state.mjs";
+import { isSubagentProcess } from "../_shared/subagent-process.ts";
 
 // Replace pi's built-in startup header + terminal title with little-coder
 // branding. The interactive TUI's "pi vX.Y.Z" logo, the "Pi can explain its
@@ -329,7 +330,7 @@ function setTitleForCwd(setTitle: (t: string) => void, cwd: string): void {
 }
 
 export default function (pi: ExtensionAPI) {
-  if (process.env.LITTLE_CODER_SUBAGENT === "1") return;
+  if (isSubagentProcess()) return;
   // session_start fires on initial load AND on every session switch.
   // Pi's updateTerminalTitle() runs in init() *after* session_start, so our
   // setTitle here gets clobbered back to "π - <cwd>". We reassert the title

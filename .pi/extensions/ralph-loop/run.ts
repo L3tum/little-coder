@@ -140,17 +140,6 @@ function readTimeoutEnv(name: string, fallback: number): number {
   return Math.floor(parsed);
 }
 
-/**
- * Whether THIS process is a child subagent: the ralph commands and the
- * ralphRoundDone tool refuse to arm there (same guard as the mode commands
- * and the subagent tool — a loop inside a loop is the footgun).
- */
-export function inSubagentEnv(): boolean {
-  return Boolean(
-    process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH,
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Run record + module state
 // ---------------------------------------------------------------------------

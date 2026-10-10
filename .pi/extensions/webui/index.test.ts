@@ -279,7 +279,7 @@ beforeEach(() => {
     parentPidMock.fn.mockImplementation(parentPidMock.real);
   }
   // Hermeticity: when `npm test` runs INSIDE a little-coder session,
-  // PI_SUBAGENT_DEPTH is set and the extension's isSubagent() guard would
+  // PI_SUBAGENT_DEPTH is set and the extension's isSubagentProcess() guard would
   // short-circuit every test. Force the extension to run as a top-level
   // TUI (LITTLE_CODER_SUBAGENT is deleted for the same reason; tests that
   // need subagent mode set it themselves).

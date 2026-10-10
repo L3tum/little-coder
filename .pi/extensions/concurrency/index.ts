@@ -17,6 +17,7 @@ import {
   listPendingPrompts,
   recordPendingPrompt,
 } from "../_shared/pending-prompt-outbox.mjs";
+import { isSubagentProcess } from "../_shared/subagent-process.ts";
 
 // Global max-concurrency gate for TOP-LEVEL session requests.
 //
@@ -82,12 +83,6 @@ import {
 // Hold the held slot id process-wide so this session's runAgent/issue-agent
 // calls can BORROW it for a subagent they wait on (one slot for the pair,
 // not two — see _shared/concurrency.mjs slot borrowing).
-
-function isSubagentProcess(): boolean {
-  return Boolean(
-    process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH,
-  );
-}
 
 export default function (pi: ExtensionAPI) {
   // Slots this instance holds, one per in-flight run. Normally the list has

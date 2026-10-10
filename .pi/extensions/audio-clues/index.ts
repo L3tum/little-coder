@@ -117,6 +117,7 @@ import {
   updateGlobalSettings,
 } from "../_shared/little-coder-settings.mjs";
 import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
+import { isSubagentProcess } from "../_shared/subagent-process.ts";
 
 export type AudioCluesCue = "attention" | "done";
 
@@ -290,12 +291,6 @@ export function linuxSoundFile(
 /** The full Linux default command: the paplay player + the file above. */
 export function linuxDefaultCommand(cue: AudioCluesCue): string {
   return `paplay ${linuxSoundFile(cue)}`;
-}
-
-function isSubagentProcess(): boolean {
-  return Boolean(
-    process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH,
-  );
 }
 
 /**

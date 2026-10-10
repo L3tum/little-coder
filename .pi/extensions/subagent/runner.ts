@@ -16,6 +16,7 @@ import {
   SUBAGENT_SLOT_ENV,
 } from "../_shared/concurrency.mjs";
 import { createTrailingThrottle } from "../_shared/throttle.mjs";
+import { isSubagentProcess } from "../_shared/subagent-process.ts";
 // Same base-vs-project AGENTS.md guard the top-level launcher applies when it
 // composes the parent's argv (bin/little-coder.mjs): children must get the
 // project AGENTS.md with the SAME behaviour the parent process had, so both
@@ -837,9 +838,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
   };
   let slotId: string | null = null;
   let borrowedSlot: string | null = null;
-  const isSubagent = Boolean(
-    process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH,
-  );
+  const isSubagent = isSubagentProcess();
   const lendableSlotId =
     getProcessSlotId() ??
     (isSubagent ? process.env[SUBAGENT_SLOT_ENV] : null) ??

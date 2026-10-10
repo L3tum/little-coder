@@ -133,12 +133,10 @@ async function fetchGitStatus(): Promise<{
 export function getCurrentBranch(providerBranch: string | null): string | null {
   const now = Date.now();
 
-  // Return cached if fresh
   if (cachedBranch && now - cachedBranch.timestamp < BRANCH_TTL_MS) {
     return cachedBranch.branch;
   }
 
-  // Trigger background fetch if not already pending
   if (!pendingBranchFetch) {
     const fetchId = branchInvalidationCounter;
     pendingBranchFetch = fetchGitBranch().then((result) => {
@@ -167,7 +165,6 @@ export function getGitStatus(providerBranch: string | null): GitStatus {
   const now = Date.now();
   const branch = getCurrentBranch(providerBranch);
 
-  // Return cached if fresh
   if (cachedStatus && now - cachedStatus.timestamp < CACHE_TTL_MS) {
     return {
       branch,
@@ -177,7 +174,6 @@ export function getGitStatus(providerBranch: string | null): GitStatus {
     };
   }
 
-  // Trigger background fetch if not already pending
   if (!pendingFetch) {
     const fetchId = invalidationCounter; // Capture current counter
     pendingFetch = fetchGitStatus().then((result) => {

@@ -309,7 +309,6 @@ export async function parseSessionFile(
   }
 }
 
-// Helper to accumulate stats into a target
 export function accumulateStats(
   target: BaseStats,
   cost: number,

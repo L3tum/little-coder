@@ -9,6 +9,7 @@ import {
   writeCtxProbeCache,
   resolveWarmCtxWindow,
 } from "./config.ts";
+import { parseBoolean } from "../subagent/depth.js";
 
 // Data-driven provider registration. Reads:
 //   1. <pkgRoot>/models.json                       (shipped default)
@@ -41,7 +42,8 @@ export default async function (pi: ExtensionAPI) {
   }
 
   // Opt-out for offline / CI / no-server launches that don't want a startup probe.
-  const probeDisabled = process.env.LITTLE_CODER_NO_CTX_PROBE === "1";
+  const probeDisabled =
+    parseBoolean(process.env.LITTLE_CODER_NO_CTX_PROBE) === true;
 
   for (const [name, entry] of Object.entries(result.providers)) {
     let models = entry.models;
