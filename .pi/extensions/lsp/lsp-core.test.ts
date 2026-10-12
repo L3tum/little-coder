@@ -12,6 +12,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
+import { Readable, Writable } from "node:stream";
+import {
+  createMessageConnection,
+  StreamMessageReader,
+  StreamMessageWriter,
+} from "vscode-languageserver-protocol/node.js";
 import { forgetClosedFile, LSPManager } from "./lsp-core.ts";
 
 const A = "/tmp/fake/a.ts";
@@ -342,4 +348,114 @@ describe("lsp-core initClient: server death after initialize", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// Regression: the "jsonrpc" hard crash on /new in a stale session.
+//
+// vscode-jsonrpc 8.2.0 Connection.sendRequest builds its promise with
+// `new Promise(async (resolve, reject) => {...})`; when the request WRITE
+// fails (dead LSP pipe), its catch block's trailing `throw error;` only
+// rejects the async executor's IMPLICIT promise — discarded by new Promise.
+// That floating rejection is unhandled, pi registers no unhandledRejection
+// handler, and Node >= 15 escalates it to uncaughtException, crashing the
+// whole pi process with a vscode-jsonrpc stack. `LSPManager.shutdown()`
+// (fired by session_shutdown on /new) hits exactly this when a language
+// server in a stale session has already died.
+//
+// The node_modules patch (scripts/patch-node-modules.mjs, "vscode-jsonrpc:
+// sendRequest write failure must not leak an unhandled rejection") removes
+// the rethrow at the source; the process-level guard in lsp-core.ts is the
+// safety net. The first test below pins the patch (it fails on unpatched
+// 8.2.0); the second pins the /new shutdown path end to end.
+// ---------------------------------------------------------------------------
+
+describe("vscode-jsonrpc sendRequest on a dead pipe (postinstall patch)", () => {
+  it("does not leak an unhandled rejection when the request write fails", async () => {
+    const rejections: unknown[] = [];
+    const onRejection = (r: unknown) => rejections.push(r);
+    process.on("unhandledRejection", onRejection);
+
+    try {
+      // A writable whose writes always fail — like the stdin pipe of a
+      // language server that is already dead.
+      const dead = new Writable({
+        write(_chunk: Buffer, _enc: string, cb: (e?: Error | null) => void) {
+          cb(new Error("write EPIPE"));
+        },
+      });
+      const never = new Readable({ read() {} });
+
+      const conn = createMessageConnection(
+        new StreamMessageReader(never),
+        new StreamMessageWriter(dead),
+      );
+      conn.onNotification("*", () => {});
+      conn.listen();
+
+      // The caller-visible promise must reject (handleable by callers)...
+      let caught: unknown = null;
+      try {
+        await conn.sendRequest("shutdown");
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeDefined();
+
+      // ...and — with the postinstall patch — nothing else may escape.
+      // Without the patch, vscode-jsonrpc 8.2.0 leaks exactly one floating
+      // rejection from the async Promise executor in sendRequest (stack
+      // through vscode-jsonrpc/lib/node/ril.js) after this await.
+      await new Promise((r) => setTimeout(r, 100));
+      expect(rejections).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+    }
+  }, 5000);
+});
+
+describe("lsp-core shutdown (/new): dead client pipe", () => {
+  it("survives a client whose server died: no throw, no unhandled rejection", async () => {
+    const rejections: unknown[] = [];
+    const onRejection = (r: unknown) => rejections.push(r);
+    process.on("unhandledRejection", onRejection);
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "lsp-shutdown-"));
+    try {
+      const epipe = () => Promise.reject(new Error("write EPIPE"));
+      const deadConn = {
+        notifications: [] as FakeNotification[],
+        sendNotification(_method: string, _params?: unknown) {
+          return epipe();
+        },
+        sendRequest(_method: string) {
+          return epipe();
+        },
+        onNotification() {},
+        onRequest() {},
+        onError() {},
+        onClose() {},
+        listen() {},
+        end() {},
+      };
+      const client = makeFakeClient(root, deadConn as any);
+      client.process = { kill() {} };
+
+      const manager = new LSPManager(root);
+      (manager as any).clients.set(`typescript:${root}`, client);
+
+      // /new → session_shutdown → shutdownManager → manager.shutdown().
+      // Before the fix, sendRequest("shutdown") on the dead pipe leaked an
+      // unhandled rejection and crashed pi.
+      await expect(manager.shutdown()).resolves.toBeUndefined();
+      expect(client.closed).toBe(true);
+
+      // Give any leaked promise time to surface as an unhandled rejection.
+      await new Promise((r) => setTimeout(r, 100));
+      expect(rejections).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 5000);
 });

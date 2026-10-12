@@ -47,6 +47,60 @@ import {
   DocumentDiagnosticReportKind,
 } from "vscode-languageserver-protocol";
 
+// ---------------------------------------------------------------------------
+// Process-level safety net for JSON-RPC write failures.
+//
+// A language server can die at any moment (crash, OOM, user kill, /new
+// shutting a stale session down), and any promise that ends up writing to
+// the now-dead stdin pipe rejects. vscode-jsonrpc 8.2.0 has a known leak
+// where Connection.sendRequest produces a *floating* rejection on a failed
+// write (a `throw` inside an async Promise executor — see the postinstall
+// patch "vscode-jsonrpc: sendRequest write failure must not leak an
+// unhandled rejection" in scripts/patch-node-modules.mjs). pi registers no
+// unhandledRejection handler, and Node >= 15 escalates unhandled
+// rejections to uncaughtException — so a single dead pipe hard-crashed the
+// whole pi process with a vscode-jsonrpc stack (the "jsonrpc" crash).
+//
+// This guard (installed once per process, from this module's load) swallows
+// only the benign dead-pipe/write-failure class so a dead language server
+// degrades gracefully; anything else rethrows and keeps pi's existing
+// crash-on-real-bug behavior (uncaughtException → clean terminal restore).
+// It is defense in depth: it also covers any other (future) leak path in
+// the JSON-RPC stack if the node_modules patch is ever skipped on an
+// upstream text change.
+// ---------------------------------------------------------------------------
+const JSONRPC_DEAD_PIPE_RE =
+  /EPIPE|ECONNRESET|ERR_STREAM_|write after end|Stream has been destroyed|Stream closed|Connection is (closed|disposed)|Pending response rejected|MessageWriteError/i;
+
+const g = globalThis as unknown as { __lcLspRejectionGuard?: boolean };
+if (!g.__lcLspRejectionGuard) {
+  g.__lcLspRejectionGuard = true;
+  process.on("unhandledRejection", (reason: unknown) => {
+    const msg =
+      reason instanceof Error
+        ? `${reason.message}\n${reason.stack ?? ""}`
+        : String(reason);
+    if (JSONRPC_DEAD_PIPE_RE.test(msg)) {
+      // Benign: a language-server pipe died under a pending write. Log it
+      // (stderr) and let the session continue.
+      try {
+        console.error(
+          `[lsp] suppressed unhandled rejection from dead LSP pipe: ${
+            reason instanceof Error ? reason.message : String(reason)
+          }`,
+        );
+      } catch {
+        // stderr itself is dead — nothing left to do.
+      }
+      return;
+    }
+    // Not a known-benign dead-pipe error: restore default crash behavior so
+    // real bugs still surface (pi's uncaughtException handler restores the
+    // terminal and exits cleanly).
+    throw reason instanceof Error ? reason : new Error(String(reason));
+  });
+}
+
 // Config
 const INIT_TIMEOUT_MS = 30000;
 const MAX_OPEN_FILES = 30;

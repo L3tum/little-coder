@@ -848,6 +848,42 @@ import { writeFileSync } from "fs";`,
     newText: `    /exceeds (?:the )?maximum allowed (?:input )?length(?: of [\\d,]+ tokens?)?/i, // OpenRouter/Poolside (incl. truncated \"Input length exceeds the maximum allowed length\" variant)`,
   },
   {
+    // Root-cause fix for the "jsonrpc" hard crash (pi exiting due to
+    // uncaughtException, stack through vscode-jsonrpc/lib/node/ril.js).
+    // vscode-jsonrpc 8.x Connection.sendRequest builds its result with
+    // `new Promise(async (resolve, reject) => {...})`; when the request WRITE
+    // fails (dead LSP pipe: server died mid-initialize, /new shutdown of a
+    // stale session whose server already died, OOM-killed server, ...), the
+    // catch block's trailing `throw error;` runs inside that async Promise
+    // executor, so it only rejects the executor's IMPLICIT promise — the one
+    // new Promise() discards. That floating rejection has no handler, pi
+    // registers no unhandledRejection listener, and Node >= 15 escalates it
+    // to uncaughtException: the whole pi process crashes even though the
+    // caller-visible promise IS properly rejected one line above the throw.
+    // Removing the rethrow keeps behavior identical for callers (they still
+    // get a MessageWriteError ResponseError) and stops the leak at the
+    // source. The LSP extension also installs a process-level
+    // unhandledRejection guard (lsp-core.ts) as a safety net in case this
+    // patch is ever skipped (upstream text change) or a newer leak path
+    // appears.
+    name: "vscode-jsonrpc: sendRequest write failure must not leak an unhandled rejection",
+    path: ["node_modules", "vscode-jsonrpc", "lib", "common", "connection.js"],
+    oldText: `                    responsePromise.reject(new messages_1.ResponseError(messages_1.ErrorCodes.MessageWriteError, error.message ? error.message : 'Unknown reason'));
+                    throw error;
+                }
+            });`,
+    newText: `                    responsePromise.reject(new messages_1.ResponseError(messages_1.ErrorCodes.MessageWriteError, error.message ? error.message : 'Unknown reason'));
+                    // little-coder: upstream also did "throw error;" here, but this is an
+                    // async Promise executor, so the throw only rejects the executor's
+                    // implicit promise (discarded by new Promise) — a floating unhandled
+                    // rejection that crashes pi (no unhandledRejection handler; Node >= 15
+                    // escalates to uncaughtException) whenever a request write hits a dead
+                    // LSP pipe. The caller-visible promise is already rejected above; the
+                    // rethrow added nothing.
+                }
+            });`,
+  },
+  {
     name: "plannotator preserve user model after plan approval",
     path: ["node_modules", "@plannotator", "pi-extension", "index.ts"],
     oldText: `\tasync function applyPhaseConfig(ctx: ExtensionContext, opts: { restoreSavedState?: boolean } = {}): Promise<void> {\n\t\tconst profile = getPhaseProfile();\n\t\tif (opts.restoreSavedState !== false && savedState) {\n\t\t\tawait restoreSavedState(ctx);\n\t\t}\n\n\t\tif (phase === "planning" || phase === "executing") {`,
