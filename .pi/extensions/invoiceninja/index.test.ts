@@ -14,6 +14,7 @@ import {
   estimateLastActivityMs,
   fmtDuration,
   formatMoney,
+  liveRunSeconds,
   matchProjectForCwd,
   matchProjectOrClient,
   openEntrySinceSec,
@@ -308,6 +309,29 @@ describe("sumPeriodSeconds", () => {
   });
 });
 
+describe("liveRunSeconds", () => {
+  const nowSec = 1_000_000;
+  const nowMs = nowSec * 1000;
+
+  it("is the local wall-clock elapsed since the run started", () => {
+    expect(liveRunSeconds(nowMs - 120_000, nowMs)).toBe(120);
+    expect(liveRunSeconds(nowMs - 500, nowMs)).toBe(0); // partial second
+  });
+
+  it("clamps a run spanning the period boundary to the period start", () => {
+    const periodStart = nowSec - 100;
+    // Started 500 s ago, but the period only began 100 s ago.
+    expect(liveRunSeconds(nowMs - 500_000, nowMs, periodStart)).toBe(100);
+    // Overall period: no clamping.
+    expect(liveRunSeconds(nowMs - 1_000_000, nowMs, 0)).toBe(1_000);
+  });
+
+  it("never goes negative and floors partial seconds", () => {
+    expect(liveRunSeconds(nowMs + 60_000, nowMs)).toBe(0);
+    expect(liveRunSeconds(nowMs - 1_999, nowMs)).toBe(1);
+  });
+});
+
 describe("fmtDuration", () => {
   it("formats minutes, hours and days", () => {
     expect(fmtDuration(0)).toBe("0m");
@@ -316,6 +340,17 @@ describe("fmtDuration", () => {
     expect(fmtDuration(65 * 60)).toBe("1h 05m");
     expect(fmtDuration(86_400 + 7_200)).toBe("1d 2h");
     expect(fmtDuration(-5)).toBe("0m");
+  });
+
+  it("appends seconds when live so the footer ticks", () => {
+    expect(fmtDuration(3600 + 12, true)).toBe("1h 00m 12s");
+    expect(fmtDuration(65, true)).toBe("1m 05s");
+    expect(fmtDuration(45, true)).toBe("0m 45s");
+    expect(fmtDuration(86_400 + 7_200, true)).toBe("1d 2h 00m");
+    // Non-live rendering is unchanged.
+    expect(fmtDuration(3612)).toBe("1h 00m");
+    expect(fmtDuration(65)).toBe("1m");
+    expect(fmtDuration(45)).toBe("0m");
   });
 });
 
@@ -782,12 +817,25 @@ describe("event flow", () => {
     const start = bulkActions().find((b) => b?.action === "start");
     expect(start?.ids).toEqual(["T1"]);
 
-    // The footer shows the tracked total (1h × project rate 50 → €50.00),
-    // with a spinner frame at some point while the run is active.
+    // The footer shows the tracked total (1h × project rate 50 → €50.00)
+    // in the strict live format (spinner + seconds + cost) while the run
+    // is active.
     await waitFor(() =>
       footerTexts(ctx).some((t) =>
-        /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] ai 1h 00m \(€50\.00\)/.test(t),
+        /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] ai 1h \d{2}m \d{2}s \(€50\.\d{2}\)/.test(t),
       ),
+    );
+
+    // LIVE: while the run is active the displayed time/cost extrapolates
+    // from the local start clock (500 ms footer tick, no API traffic) —
+    // within a couple of seconds it must move beyond the static base
+    // (seconds > 00 or cost > €50.00).
+    await waitFor(() =>
+      footerTexts(ctx).some((t) => {
+        const m =
+          /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] ai 1h \d{2}m (?:(\d{2})s )?\(?€\d+\.(\d{2})\)?/.exec(t);
+        return !!m && (m[1] !== "00" || m[2] !== "00");
+      }),
     );
 
     // The footer renders under the "store-ai" key (sorts after `store`).
@@ -840,7 +888,9 @@ describe("event flow", () => {
     await fire(handlers, "agent_start", ctx);
     await waitFor(() => bulkActions().some((b) => b?.action === "start"));
     await waitFor(() =>
-      footerTexts(ctx).some((t) => t.includes("in 1h 00m (€50.00)")),
+      footerTexts(ctx).some((t) =>
+        /in 1h \d{2}m \d{2}s \(€50\.\d{2}\)/.test(t),
+      ),
     );
     await fire(handlers, "agent_settled", ctx);
   });
@@ -863,7 +913,9 @@ describe("event flow", () => {
     await fire(handlers, "session_start", ctx);
     await fire(handlers, "agent_start", ctx);
     await waitFor(() =>
-      footerTexts(ctx).some((t) => /ai 1h 00m \(€50\.00\)/.test(t)),
+      footerTexts(ctx).some((t) =>
+        /ai 1h \d{2}m \d{2}s \(€50\.\d{2}\)/.test(t),
+      ),
     );
     // The backfill hit the client show exactly once per client.
     const showCalls = calls.filter(
@@ -871,6 +923,31 @@ describe("event flow", () => {
     );
     expect(showCalls.length).toBe(1);
     await fire(handlers, "agent_settled", ctx);
+  });
+
+  it("live display ticks from an empty time_log (cost from the rate alone)", async () => {
+    tasks = [baseTask({ time_log: "[]" })];
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+    // Base is 0 (no closed entries); the live run extrapolates time AND
+    // cost from the project rate (50/h) — e.g. "⠙ ai 0m 03s (€0.04)".
+    await waitFor(() =>
+      footerTexts(ctx).some((t) => {
+        const m = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] ai 0m (\d{2})s \(€(\d+)\.(\d{2})\)/.exec(t);
+        return !!m && (m[1] !== "00" || m[3] !== "00");
+      }),
+    );
+
+    await fire(handlers, "agent_settled", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+    // The mock time_log stays empty → back to the plain base, no spinner.
+    await waitFor(() => footerTexts(ctx).some((t) => t === "ai 0m"));
   });
 
   it("closes a dangling running entry before starting", async () => {
@@ -1657,6 +1734,67 @@ describe("event flow", () => {
       () =>
         bulkActions().filter((b) => b?.action === "start").length >
         startsBefore,
+    );
+
+    await fire(handlers, "agent_settled", ctx);
+    await waitForIdle(() => bulkActions().length);
+    expect(bulkActions().map((b) => b?.action)).toEqual([
+      "start",
+      "stop",
+      "start",
+      "stop",
+    ]);
+  });
+
+  it("the live display pauses while the timer pauses (user-wait)", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+    // Ticking live first (spinner + seconds + moving cost).
+    await waitFor(() =>
+      footerTexts(ctx).some((t) =>
+        /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] ai 1h \d{2}m \d{2}s \(€50\.\d{2}\)/.test(t),
+      ),
+    );
+
+    // ask_user → pause (silent bulk stop).
+    await fire(handlers, "tool_execution_start", ctx, {
+      toolName: "ask_user",
+      toolCallId: "call_1",
+    });
+    await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+    // The footer settles on the frameless server base — checked on the
+    // LAST render (the pre-run base has the same text, and the
+    // stop-render still carries a spinner frame).
+    await waitFor(() =>
+      /^ai 1h 00m \(€50\.00\)$/.test(footerTexts(ctx).at(-1) ?? ""),
+    );
+
+    // ...and stops ticking: no new renders while the human waits (the
+    // 500 ms spinner is off and the API refresh is 30 s away).
+    const renders = footerTexts(ctx).length;
+    await new Promise((r) => setTimeout(r, 1_500));
+    expect(footerTexts(ctx).length).toBe(renders);
+
+    // The answer resumes the run → a fresh bulk start, and the footer
+    // starts ticking from the NEW local start stamp again.
+    await fire(handlers, "tool_execution_end", ctx, {
+      toolName: "ask_user",
+      toolCallId: "call_1",
+    });
+    await waitFor(
+      () => bulkActions().filter((b) => b?.action === "start").length === 2,
+    );
+    await waitFor(() =>
+      footerTexts(ctx).some((t) => {
+        const m =
+          /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] ai 1h \d{2}m (?:(\d{2})s )?\(?€\d+\.(\d{2})\)?/.exec(t);
+        return !!m && (m[1] !== "00" || m[2] !== "00");
+      }),
     );
 
     await fire(handlers, "agent_settled", ctx);

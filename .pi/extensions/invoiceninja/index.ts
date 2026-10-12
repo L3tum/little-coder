@@ -96,12 +96,16 @@
  *   - Leading label is "ai" by default; configurable via `display.label`
  *     (trimmed, max 12 chars).
  *   - While the task timer runs, a spinner glyph rotates in front of the
- *     label (a local 500 ms tick — no API traffic); when the timer is
- *     stopped the footer is plain text.
+ *     label and the displayed time/cost TICKS LIVE: a local 500 ms tick
+ *     re-renders the footer with the open run extrapolated from the local
+ *     start clock (clamped to the period) — no API traffic. When the
+ *     timer is stopped the footer is plain text (the server value).
  *   - Period total = CLOSED time_log entries clamped to the period
- *     (today = local midnight, week = Monday 00:00 local, month = 1st).
- *     The in-progress entry (end = 0) contributes 0 to the displayed
- *     number and lands in time_log with its end time at stop.
+ *     (today = local midnight, week = Monday 00:00 local, month = 1st),
+ *     refreshed from the API every 30 s. The in-progress entry (end = 0)
+ *     lands in time_log with its end time at stop; while we own the run
+ *     the footer shows it live (base + local elapsed) and it snaps to
+ *     the server value at stop / next refresh.
  *   - Cash = hours × rate (task.rate, else project.task_rate, else 0;
  *     symbol from the client's currency via GET /api/v1/statics,
  *     best-effort). The currency id comes from the client object embedded
@@ -252,7 +256,14 @@ type DisplayState =
   | { kind: "no-project" }
   | {
       kind: "ready";
+      /** Period total of CLOSED entries (server value at last refresh). */
       seconds: number;
+      /** Effective rate (task.rate else project.task_rate; 0 = unknown) —
+       * kept so render time can extrapolate the live run's cost. */
+      rate: number;
+      /** Seconds of the open run folded into `seconds` at render time
+       * (0 = nothing live). */
+      live: number;
       cash: number | null;
       currency: string;
       tracking: boolean;
@@ -483,15 +494,37 @@ export function sumPeriodSeconds(
   return Math.max(0, Math.round(total));
 }
 
-/** "1d 2h" / "2h 05m" / "45m" / "0m" */
-export function fmtDuration(totalSec: number): string {
+/**
+ * Live display seconds for the open (in-progress) run: local wall-clock
+ * elapsed since the run started, clamped so a run spanning the period
+ * boundary only counts from the period start (exact to the second —
+ * floor of the elapsed, not of each endpoint). Purely local — the
+ * authoritative server value re-snaps at stop / next refresh.
+ */
+export function liveRunSeconds(
+  startedAtMs: number,
+  nowMs: number = Date.now(),
+  periodStart: number = 0,
+): number {
+  const effStartMs = Math.max(startedAtMs, periodStart * 1000);
+  return Math.max(0, Math.floor((nowMs - effStartMs) / 1000));
+}
+
+/**
+ * "1d 2h" / "2h 05m" / "45m" / "0m" — and when `live` (a run is being
+ * extrapolated locally, see effectiveState) the seconds are included so
+ * the footer ticks: "1h 05m 12s" / "45m 07s" / "0m 45s".
+ */
+export function fmtDuration(totalSec: number, live = false): string {
   const sec = Math.max(0, Math.floor(totalSec));
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);
-  if (d > 0) return `${d}d ${h}h`;
-  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
-  return `${m}m`;
+  const s = sec % 60;
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  if (d > 0) return live ? `${d}d ${h}h ${pad(m)}m` : `${d}d ${h}h`;
+  if (h > 0) return live ? `${h}h ${pad(m)}m ${pad(s)}s` : `${h}h ${pad(m)}m`;
+  return live ? `${m}m ${pad(s)}s` : `${m}m`;
 }
 
 export function formatMoney(amount: number, symbol: string): string {
@@ -1362,7 +1395,7 @@ export default function (pi: ExtensionAPI): void {
         const spin = state.tracking
           ? `${SPINNER_FRAMES[spinFrame % SPINNER_FRAMES.length]} `
           : "";
-        const time = fmtDuration(state.seconds);
+        const time = fmtDuration(state.seconds, state.live > 0);
         if (state.cash === null) {
           return `${spin}${label} ${time}${state.billedHidden ? " (billed)" : ""}`;
         }
@@ -1372,10 +1405,47 @@ export default function (pi: ExtensionAPI): void {
     }
   }
 
+  /**
+   * State to render: the last server refresh, plus — while this process
+   * owns an open entry — a LIVE extrapolation of the current run: wall
+   * clock since the local start stamp (clamped to the configured period)
+   * folded into the closed total, with the cost recomputed at the
+   * effective rate. Purely local (no API traffic): the server value is
+   * authoritative and re-snaps at stop / next refresh. While a user-wait
+   * pause owns the gap, `tracking` is null and the base is shown — the
+   * human wait is neither extrapolated nor billed.
+   */
+  function effectiveState(cfg: InvoiceNinjaConfig | null): DisplayState {
+    const state = displayState;
+    if (
+      state.kind !== "ready" ||
+      !state.tracking ||
+      !tracking ||
+      state.billedHidden
+    ) {
+      return state;
+    }
+    const nowMs = Date.now();
+    const live = liveRunSeconds(
+      tracking.startedAt,
+      nowMs,
+      cfg ? periodStartSec(cfg.period, nowMs) : 0,
+    );
+    if (live === 0) return state;
+    const seconds = state.seconds + live;
+    return {
+      ...state,
+      seconds,
+      live,
+      cash: state.rate > 0 ? (seconds / 3600) * state.rate : state.cash,
+    };
+  }
+
   function applyStatus(ctx: ExtensionContext): void {
     if (!ctx.hasUI) return;
-    const label = readConfig(ctx).cfg?.label ?? "ai";
-    const text = statusText(displayState, label);
+    const { cfg } = readConfig(ctx);
+    const label = cfg?.label ?? "ai";
+    const text = statusText(effectiveState(cfg), label);
     if (text === lastStatusText) return;
     lastStatusText = text ?? "";
     try {
@@ -1441,31 +1511,37 @@ export default function (pi: ExtensionAPI): void {
           nowSec,
         );
         const billedHidden = !!snap.invoice_id && !cfg.includeBilled;
+        const rate = billedHidden
+          ? 0
+          : effectiveTaskRate(snap, target.taskRate);
         let cash: number | null = null;
         let symbol = "";
         if (billedHidden) {
           seconds = 0; // the task's time was invoiced in one go
-        } else if (seconds > 0) {
-          const rate = effectiveTaskRate(snap, target.taskRate);
-          if (rate > 0) {
-            cash = (seconds / 3600) * rate;
-            // Currency: the client embedded in the snapshot
-            // (include=client), then the client recorded at resolve time,
-            // then a one-time client-show backfill (cached per client).
-            let currencyId =
-              clientCurrencyId(snap.client) ?? target.clientCurrencyId;
-            if (currencyId === undefined && snap.client_id) {
-              currencyId = await backfillClientCurrencyId(cfg, snap.client_id);
-              if (currencyId !== undefined) {
-                target.clientCurrencyId = currencyId;
-              }
+        } else if (seconds > 0 && rate > 0) {
+          cash = (seconds / 3600) * rate;
+        }
+        if (rate > 0) {
+          // Currency: the client embedded in the snapshot (include=client),
+          // then the client recorded at resolve time, then a one-time
+          // client-show backfill (cached per client). Resolved whenever a
+          // rate exists — even before the first closed second — so the
+          // live run extrapolation can carry the symbol from the start.
+          let currencyId =
+            clientCurrencyId(snap.client) ?? target.clientCurrencyId;
+          if (currencyId === undefined && snap.client_id) {
+            currencyId = await backfillClientCurrencyId(cfg, snap.client_id);
+            if (currencyId !== undefined) {
+              target.clientCurrencyId = currencyId;
             }
-            symbol = await currencySymbol(cfg, currencyId);
           }
+          symbol = await currencySymbol(cfg, currencyId);
         }
         displayState = {
           kind: "ready",
           seconds,
+          rate,
+          live: 0,
           cash,
           currency: symbol,
           tracking: tracking?.taskId === target.taskId,
@@ -1501,9 +1577,10 @@ export default function (pi: ExtensionAPI): void {
 
   /**
    * (Re)start or stop the footer spinner. Purely local: a 500 ms tick
-   * advances the frame and re-renders the footer — no API traffic. The
-   * spinner only appears in the "ready" state (see statusText), so an
-   * error footer never animates.
+   * advances the frame and re-renders the footer — which while tracking
+   * also re-renders the live time/cost extrapolation (see
+   * effectiveState) — no API traffic. The spinner only appears in the
+   * "ready" state (see statusText), so an error footer never animates.
    */
   function setSpinner(ctx: ExtensionContext, on: boolean): void {
     if (on && !spinTimer) {
@@ -1766,7 +1843,7 @@ export default function (pi: ExtensionAPI): void {
             `  timer       ${tracking ? `RUNNING (task ${tracking.taskId})` : "stopped"}`,
           );
           lines.push(
-            `  footer      ${statusText(displayState, cfg?.label ?? "ai") ?? "(hidden)"}`,
+            `  footer      ${statusText(effectiveState(cfg), cfg?.label ?? "ai") ?? "(hidden)"}`,
           );
         }
         try {
