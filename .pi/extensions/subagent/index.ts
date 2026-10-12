@@ -34,7 +34,13 @@ import {
   discoverAgents,
   discoverAgentsWithStarter,
   findAgentByName,
+  redactProjectAgents,
 } from "./agents.js";
+import {
+  areProjectAgentsTrusted,
+  getTrustedProjectAgentDirs,
+  trustProjectAgents,
+} from "./trust.js";
 import {
   resolveDelegationDepthConfig,
   parseNonNegativeInt,
@@ -94,6 +100,11 @@ import {
   isResultError,
   isResultSuccess,
 } from "./types.js";
+
+// Re-exports: pre-existing consumers (index.test.ts, cross-extension
+// imports) take the trust helpers from this entry module — the
+// implementation lives in ./trust.js.
+export { areProjectAgentsTrusted, getTrustedProjectAgentDirs };
 
 // ---------------------------------------------------------------------------
 // Limits
@@ -185,58 +196,17 @@ interface SessionSnapshotSource {
   getBranch: () => unknown[];
 }
 
-function trustedProjectAgentsKey(projectAgentsDir: string): string {
-  return path.resolve(projectAgentsDir);
-}
-
-export function getTrustedProjectAgentDirs(settings: any): string[] {
-  const raw = settings?.little_coder?.trusted_project_agent_dirs;
-  if (!Array.isArray(raw)) return [];
-  return raw.filter(
-    (value): value is string =>
-      typeof value === "string" && value.trim().length > 0,
-  );
-}
-
-export function areProjectAgentsTrusted(
-  settings: any,
-  projectAgentsDir: string | null,
-): boolean {
-  if (!projectAgentsDir) return false;
-  return getTrustedProjectAgentDirs(settings).includes(
-    trustedProjectAgentsKey(projectAgentsDir),
-  );
-}
-
-async function trustProjectAgents(projectAgentsDir: string): Promise<void> {
-  // Same shared locked writer as the /subagent-* commands: trust entries are
-  // just another little_coder field, so they take the same lost-update
-  // protection. No command ctx here to report into — a failed write is
-  // logged (the session still works for this run; trust just isn't
-  // persisted).
-  const r = await mutateLittleCoderSettings((lc) => {
-    const trusted = new Set(getTrustedProjectAgentDirs(readSettings()));
-    trusted.add(trustedProjectAgentsKey(projectAgentsDir));
-    lc.trusted_project_agent_dirs = Array.from(trusted).sort();
-  });
-  if (!r.ok)
-    console.warn(`[pi-subagent] Could not persist agent trust: ${r.error}`);
-}
-
+/**
+ * The prompt-facing view of a catalog: project-local agent descriptions
+ * are redacted until the project agents dir is trusted. Thin wrapper over
+ * redactProjectAgents (kept exported — the tool and the tests import it
+ * from here).
+ */
 export function agentsForPrompt(
   agents: AgentConfig[],
   projectAgentsTrusted: boolean,
 ): AgentConfig[] {
-  if (projectAgentsTrusted) return agents;
-  return agents.map((agent) =>
-    agent.source === "project"
-      ? {
-          ...agent,
-          description:
-            "Project-local agent (trust this repository to reveal its description).",
-        }
-      : agent,
-  );
+  return redactProjectAgents(agents, projectAgentsTrusted);
 }
 
 function parseDelegationMode(raw: unknown): DelegationMode | null {

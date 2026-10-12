@@ -52,6 +52,19 @@ const composerInput = document.getElementById("composerInput");
 const composerError = document.getElementById("composerError");
 const sendBtn = document.getElementById("sendBtn");
 
+// Workflows (topbar section + run dialog + child-pane run-status strip —
+// see the "Workflows" section at the bottom of this file).
+const wfDirSel = document.getElementById("wfDir");
+const wfDirCustom = document.getElementById("wfDirCustom");
+const wfListBody = document.querySelector("#wfList tbody");
+const wfRunDialog = document.getElementById("wfRunDialog");
+const wfRunName = document.getElementById("wfRunName");
+const wfRunDir = document.getElementById("wfRunDir");
+const wfRunArgs = document.getElementById("wfRunArgs");
+const wfRunArgsHint = document.getElementById("wfRunArgsHint");
+const wfRunError = document.getElementById("wfRunError");
+const workflowRunStrip = document.getElementById("workflowRunStrip");
+
 document.getElementById("closeDetail").addEventListener("click", (e) => {
   e.preventDefault();
   closeDetail();
@@ -140,6 +153,30 @@ const state = {
   // loadResumeSessions — the seq guard drops out-of-order responses)
   resumeSeq: 0,
   resumeTimer: null,
+  // Workflows (see the "Workflows" section at the bottom of this file):
+  // wfRuns — childId → {name, cwd} for children THIS TAB launched via the
+  // Run dialog (in-memory per tab: a reload loses the strip association —
+  // the child pane keeps its transcript; the marker is still on disk).
+  // wfTimer — the 1 s workflow.status poll for the open child pane.
+  // wfDocs — `${cwd}|${name}` → workflow doc (node ids/types for the
+  // run-status strip rows; cached so the 1 s poll doesn't re-fetch).
+  wfRuns: new Map(),
+  wfTimer: null,
+  wfDocs: new Map(),
+  wfListSig: "",
+  wfDirSig: "",
+  wfCustomTimer: null,
+  // wfNoRunStreak / wfSlowPolling — no-run backoff for the run-status
+  // strip: after 3 consecutive workflow.status polls with no run the 1 s
+  // cadence is pointless (the marker appears only when the run first
+  // writes state.json) → the interval drops to 5 s; a detected run resets
+  // the streak and (if on the slow cadence) restores 1 s.
+  wfNoRunStreak: 0,
+  wfSlowPolling: false,
+  // wfListAt — epoch ms the last loadWorkflows() started (the 2.5 s
+  // children tick may auto-list only when this is ≥10 s old; manual
+  // triggers bypass the gate).
+  wfListAt: 0,
   // page-level one-shots
   authPromptOpen: false,
   toastTimer: null,
@@ -153,6 +190,11 @@ const state = {
 // Hard cap on transcript <div class="entry"> nodes kept in the DOM (see
 // appendEntry trimming). Full history stays in the session file.
 const MAX_DOM_ENTRIES = 300;
+// The 2.5 s children tick may auto-issue workflow.list only when the last
+// list is ≥ this old (or the dir allowlist just changed — a real event).
+// Workflow files are usually touched from the editor, not this tab, so a
+// 10 s freshness window is plenty; manual triggers are always immediate.
+const WF_LIST_AUTOMS = 10000;
 
 // ── wall (CCTV) caps ─────────────────────────────────────────────────────────
 // Live tail buffer cap per member pid (bounded memory).
@@ -718,13 +760,18 @@ function renderChildren(children) {
       c.pendingExt > 0
         ? ` <span class="badge">⏸ ${c.pendingExt} UI pending</span>`
         : "";
+    // Workflow-launch badge: this tab spawned the child via a workflow run
+    // (state.wfRuns) — its pane carries the live run-status strip.
+    const wfBadge = state.wfRuns.has(c.id)
+      ? ` <span class="badge wf">wf</span>`
+      : "";
     const session = c.sessionFile
       ? esc(shortCwd(c.sessionFile))
       : '<span class="muted">—</span>';
     return `<tr class="${cls}" data-child="${c.id}">
       <td>${esc(String(c.id))} <span class="muted">pid ${esc(String(c.pid))}</span></td>
       <td>${esc(shortCwd(c.cwd))}</td>
-      <td>${stateHtml}${pendingExt}</td>
+      <td>${stateHtml}${pendingExt}${wfBadge}</td>
       <td>${session}</td>
     </tr>`;
   });
@@ -821,6 +868,8 @@ function resetPaneSurfaces() {
   state.slashCommands = [];
   composer.classList.add("hidden");
   composerMode.classList.add("hidden");
+  workflowRunStrip.classList.add("hidden");
+  workflowRunStrip.innerHTML = "";
   stopChildTimers();
 }
 
@@ -1267,6 +1316,10 @@ function openChild(c) {
     "Web-UI child (RPC) — full control below.",
     "",
   );
+  // Workflow run-status strip: visible only for children THIS TAB launched
+  // via a workflow Run (the 1 s workflow.status poll renders one row per
+  // node from the run-state marker's `nodes` map).
+  if (state.wfRuns.has(c.id)) startWfStrip(c.id);
   renderChildControls(c);
   composer.classList.remove("hidden");
   composerMode.classList.remove("hidden");
@@ -1288,6 +1341,10 @@ function stopChildTimers() {
   if (state.childExtTimer) {
     clearInterval(state.childExtTimer);
     state.childExtTimer = null;
+  }
+  if (state.wfTimer) {
+    clearInterval(state.wfTimer);
+    state.wfTimer = null;
   }
 }
 
@@ -1970,8 +2027,23 @@ function refreshChildren() {
   return postOp({ op: "children" })
     .then((res) => {
       if (res.ok) renderChildren(res.children);
-      if (res.ok && Array.isArray(res.allowedDirs))
+      if (res.ok && Array.isArray(res.allowedDirs)) {
         state.allowedDirs = res.allowedDirs;
+        // Workflows topbar: keep the dir picker options in sync with the
+        // allowlist (a /web-ui-dirs add should appear without a reload).
+        // Only a CHANGED allowlist (a real event) or a list that is ≥10 s
+        // old is worth a workflow.list from this 2.5 s tick — the render
+        // no-ops on an unchanged signature anyway, but the op + the
+        // server's dir reads are not free. Manual triggers (dir picker,
+        // custom dir, refresh button, post-run debounce) stay immediate.
+        const dirsChanged = syncWfDirs();
+        if (
+          wfDirValue() &&
+          (dirsChanged || Date.now() - state.wfListAt >= WF_LIST_AUTOMS)
+        ) {
+          loadWorkflows();
+        }
+      }
     })
     .catch(() => {});
 }
@@ -2393,6 +2465,10 @@ updateTrustBanner();
 // (which itself steps back to the parent screen on nested subagent focus).
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
+  if (!wfRunDialog.classList.contains("hidden")) {
+    closeWfRunDialog();
+    return;
+  }
   if (!spawnDialog.classList.contains("hidden")) {
     closeSpawnDialog();
     return;
@@ -2405,6 +2481,339 @@ document.addEventListener("keydown", (e) => {
     closeDetail();
   }
 });
+
+// ── Workflows (user-defined agent pipelines — docs/workflows.md) ─────────
+// Topbar section: dir picker (fed from the spawn allowlist) → workflow.list
+// rows; Edit opens the editor page in a new tab, Run opens the confirmation
+// dialog (dir + name + JSON args) → workflow.run spawns a web-UI child whose
+// initial prompt runs the workflow. For a workflow child the child pane
+// carries a live run-status strip: workflow.status ~1/s → node rows with
+// status icons (the runner writes per-node statuses into state.json).
+// Everything is best-effort per tick: a transient 400 (child busy, no run
+// yet) just renders the current knowledge and retries next second.
+
+/** The currently-selected workflow dir: the custom input wins (it is what
+ *  the user is typing); otherwise the allowlist select. */
+function wfDirValue() {
+  const custom = wfDirCustom.value.trim();
+  if (custom) return custom;
+  return wfDirSel.value;
+}
+
+function wfEditorUrl(dir, name) {
+  const p = new URLSearchParams({ dir });
+  if (name) p.set("name", name);
+  return `/workflow.html?${p.toString()}`;
+}
+
+/** Render the workflow rows (no-op on an unchanged signature — the 2.5 s
+ *  children poll re-lists every tick). */
+function renderWfList(workflows, cwd) {
+  const sig =
+    workflows.map((w) => w.name + "|" + w.scope).join("\u0000") + "|" + cwd;
+  if (sig === state.wfListSig && wfListBody.children.length) return;
+  state.wfListSig = sig;
+  if (!workflows.length) {
+    wfListBody.innerHTML =
+      '<tr><td colspan="3" class="muted">no workflows here — + New workflow to create one</td></tr>';
+    return;
+  }
+  wfListBody.innerHTML = workflows
+    .map(
+      (w) => `<tr data-wf="${esc(w.name)}">
+        <td>${esc(w.name)}</td>
+        <td class="muted">${esc(w.scope)}</td>
+        <td>
+          <button type="button" data-wfa="edit" data-wf="${esc(w.name)}">Edit</button>
+          <button type="button" data-wfa="run" data-wf="${esc(w.name)}">Run</button>
+        </td>
+      </tr>`,
+    )
+    .join("");
+}
+
+/**
+ * workflow.list for the selected dir (or the "select a directory" row).
+ * Stamps state.wfListAt FIRST (before the async postOp) so a burst of
+ * triggers (tick + manual) can't double-fire inside the auto window.
+ */
+function loadWorkflows() {
+  state.wfListAt = Date.now();
+  const cwd = wfDirValue();
+  if (!cwd) {
+    state.wfListSig = "";
+    wfListBody.innerHTML =
+      '<tr><td colspan="3" class="muted">select a directory to list workflows</td></tr>';
+    return;
+  }
+  postOp({ op: "workflow.list", cwd }).then((res) => {
+    if (res.ok) renderWfList(res.workflows || [], cwd);
+    // a 400 (dir off the allowlist) is surfaced once on manual refresh:
+  });
+}
+
+/** Keep the dir <select> options in sync with state.allowedDirs.
+ *  Returns true when the allowlist signature CHANGED — the change-decision
+ *  lives here (same `dirs.join("\u0000")` signature as before) so callers
+ *  can act on a real event (immediate re-list) instead of duplicating the
+ *  compare in two places. */
+function syncWfDirs() {
+  const dirs = state.allowedDirs;
+  const sig = dirs.join("\u0000");
+  if (sig === state.wfDirSig) return false;
+  state.wfDirSig = sig;
+  const cur = wfDirSel.value;
+  wfDirSel.innerHTML =
+    '<option value="">—</option>' +
+    dirs
+      .map((d) => `<option value="${esc(d)}">${esc(shortCwd(d))}</option>`)
+      .join("");
+  if (cur && dirs.includes(cur)) wfDirSel.value = cur;
+  return true;
+}
+
+// Run confirmation dialog ─────────────────────────────────────────────────
+let wfRunCtx = null;
+
+function openWfRunDialog(cwd, name) {
+  wfRunCtx = { cwd, name };
+  wfRunName.value = name;
+  wfRunDir.value = cwd;
+  wfRunArgs.value = "";
+  wfRunArgs.placeholder = "{}";
+  if (wfRunArgsHint) wfRunArgsHint.textContent = "";
+  wfRunError.textContent = "";
+  wfRunDialog.classList.remove("hidden");
+  wfRunArgs.focus();
+  // Surface the declared args (name — description, required/default flags)
+  // as a label line + a JSON skeleton placeholder, so the operator can
+  // fill in the args without opening the def. Best-effort: a failed read
+  // just leaves the empty-args defaults in place.
+  postOp({ op: "workflow.get", cwd, name })
+    .then((res) => {
+      if (!res || !res.ok || !res.workflow) return;
+      const args = res.workflow.args || {};
+      const names = Object.keys(args);
+      if (names.length === 0) return;
+      wfRunArgs.placeholder = JSON.stringify(
+        Object.fromEntries(names.map((n) => [n, ""])),
+      );
+      if (wfRunArgsHint) {
+        wfRunArgsHint.textContent =
+          "declared args — " +
+          names
+            .map((n) => {
+              const d = args[n] || {};
+              const parts = [n];
+              if (d.required) parts.push("required");
+              if (typeof d.default === "string" && d.default !== "")
+                parts.push(`default: ${d.default}`);
+              if (typeof d.description === "string" && d.description !== "")
+                parts.push(`— ${d.description}`);
+              return parts.join(" ");
+            })
+            .join("  ·  ");
+      }
+    })
+    .catch(() => {});
+}
+
+function closeWfRunDialog() {
+  wfRunDialog.classList.add("hidden");
+  wfRunCtx = null;
+}
+
+/** Validate the args textarea (JSON object of strings) and dispatch
+ *  workflow.run. On success: remember the child as a workflow child
+ *  (strip association) and open its pane. */
+function doWfRun() {
+  if (!wfRunCtx) return;
+  const { cwd, name } = wfRunCtx;
+  const raw = wfRunArgs.value.trim();
+  let args;
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+        throw new Error("must be a JSON object");
+      args = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v !== "string")
+          throw new Error(`"${k}" must be a string value`);
+        args[k] = v;
+      }
+    } catch (err) {
+      wfRunError.textContent = String(err.message || err);
+      return;
+    }
+  }
+  wfRunError.textContent = "";
+  postOp({ op: "workflow.run", cwd, name, args }).then((res) => {
+    if (!res.ok) {
+      wfRunError.textContent = res.error || "run failed";
+      return;
+    }
+    const childId = res.childId;
+    closeWfRunDialog();
+    state.wfRuns.set(childId, { name, cwd });
+    toast(`workflow ${name} → child ${childId}`);
+    // The children table gets the new row on the next poll (≤2.5 s) —
+    // re-fetch immediately so the pane can open right away.
+    refreshChildren().then(() => {
+      const c = state.lastChildren.find((x) => x.id === childId);
+      if (c) openChild(c);
+    });
+  });
+}
+
+// Run-status strip (child pane) ───────────────────────────────────────────
+const WF_STATUS_ICON = {
+  running: "⏳",
+  ok: "✓",
+  skipped: "⤼",
+  failed: "✗",
+  rejected: "⏸",
+};
+
+/** Cached workflow doc (node ids/types) for the strip's row labels. */
+async function wfDocFor(cwd, name) {
+  const key = cwd + "|" + name;
+  let doc = state.wfDocs.get(key);
+  if (!doc) {
+    const res = await postOp({ op: "workflow.get", cwd, name });
+    doc = res.ok ? res.workflow : null;
+    state.wfDocs.set(key, doc);
+  }
+  return doc;
+}
+
+function startWfStrip(childId) {
+  if (state.wfTimer) {
+    clearInterval(state.wfTimer);
+    state.wfTimer = null;
+  }
+  // Fresh pane: no backoff inherited from a previous pane's poll cycle.
+  state.wfNoRunStreak = 0;
+  state.wfSlowPolling = false;
+  workflowRunStrip.classList.remove("hidden");
+  workflowRunStrip.innerHTML =
+    '<div class="wf-strip"><div class="wf-strip-h muted">⏳ starting…</div></div>';
+  void pollWfStatus(childId);
+  state.wfTimer = setInterval(() => {
+    if (isChildOpen(childId)) void pollWfStatus(childId);
+  }, 1000);
+}
+
+/** Swap the strip's interval to a new period (the no-run backoff, 1 s ↔
+ *  5 s). No-op once the terminal-state clearInterval retired the timer —
+ *  the final render must not be polled away. */
+function setWfPollMs(childId, ms) {
+  if (!state.wfTimer) return;
+  clearInterval(state.wfTimer);
+  state.wfTimer = setInterval(() => {
+    if (isChildOpen(childId)) void pollWfStatus(childId);
+  }, ms);
+}
+
+async function pollWfStatus(childId) {
+  if (!isChildOpen(childId)) return;
+  const res = await postOp({ op: "workflow.status", child: childId });
+  if (!isChildOpen(childId)) return;
+  if (!res.ok) return; // transient (child busy) — retry next tick
+  const run = res.run;
+  if (!run) {
+    workflowRunStrip.innerHTML =
+      '<div class="wf-strip"><div class="wf-strip-h muted">no workflow run detected for this child yet</div></div>';
+    // No-run backoff: after 3 consecutive no-run polls the 1 s cadence is
+    // pointless (the marker appears only when the run first writes
+    // state.json) → drop to 5 s. A transient !res.ok neither counts nor
+    // resets — only real no-run polls build the streak.
+    state.wfNoRunStreak += 1;
+    if (state.wfNoRunStreak >= 3 && !state.wfSlowPolling) {
+      state.wfSlowPolling = true;
+      setWfPollMs(childId, 5000);
+    }
+    return;
+  }
+  // A run is live: reset the backoff streak, and drop back to 1 s if we
+  // were on the 5 s backoff cadence (new node statuses matter again).
+  state.wfNoRunStreak = 0;
+  if (state.wfSlowPolling) {
+    state.wfSlowPolling = false;
+    setWfPollMs(childId, 1000);
+  }
+  const info = state.wfRuns.get(childId);
+  const nodes = run.nodes && typeof run.nodes === "object" ? run.nodes : {};
+  const doc = info ? await wfDocFor(info.cwd, info.name) : null;
+  if (!isChildOpen(childId)) return;
+  const nodeIds =
+    doc && doc.nodes && typeof doc.nodes === "object"
+      ? Object.keys(doc.nodes)
+      : Object.keys(nodes);
+  const rows = nodeIds
+    .map((id) => {
+      const ns = nodes[id] || {};
+      const status = ns.status || "pending";
+      const icon = WF_STATUS_ICON[status] || "•";
+      const title = ns.error ? esc(ns.error) : "";
+      return `<div class="wf-node-row" title="${title}"><span class="wf-node-icon ${esc(status)}">${icon}</span><span class="wf-node-id">${esc(id)}</span></div>`;
+    })
+    .join("");
+  const terminal = ["ok", "failed", "rejected"].includes(run.status);
+  workflowRunStrip.innerHTML =
+    '<div class="wf-strip">' +
+    `<div class="wf-strip-h"><b>${esc(info ? info.name : "workflow")}</b><span class="muted"> · run ${esc(run.runId || "?")}</span> · <span class="wf-strip-status ${esc(run.status)}">${esc(run.status)}</span></div>` +
+    `<div class="wf-nodes">${rows}</div>` +
+    (run.error ? `<div class="wf-strip-err">${esc(run.error)}</div>` : "") +
+    "</div>";
+  if (terminal && state.wfTimer) {
+    // Keep the final render; stop the 1 s polling.
+    clearInterval(state.wfTimer);
+    state.wfTimer = null;
+  }
+}
+
+// Topbar wiring ───────────────────────────────────────────────────────────
+wfDirSel.addEventListener("change", () => {
+  wfDirCustom.value = "";
+  loadWorkflows();
+});
+wfDirCustom.addEventListener("input", () => {
+  clearTimeout(state.wfCustomTimer);
+  state.wfCustomTimer = setTimeout(loadWorkflows, 300);
+});
+document.getElementById("wfRefresh").addEventListener("click", () => {
+  loadWorkflows();
+});
+document.getElementById("wfNewBtn").addEventListener("click", () => {
+  const cwd = wfDirValue();
+  if (!cwd) {
+    toast("choose a directory first");
+    return;
+  }
+  window.open(wfEditorUrl(cwd), "_blank");
+});
+wfListBody.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-wfa]");
+  if (!btn) return;
+  const cwd = wfDirValue();
+  if (!cwd) return;
+  const name = btn.dataset.wf;
+  if (btn.dataset.wfa === "edit") window.open(wfEditorUrl(cwd, name), "_blank");
+  else openWfRunDialog(cwd, name);
+});
+document
+  .getElementById("wfRunCancelBtn")
+  .addEventListener("click", closeWfRunDialog);
+document.getElementById("wfRunOkBtn").addEventListener("click", doWfRun);
+wfRunArgs.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) doWfRun();
+});
+
+// Initial paint: the dir list fills on the first children poll; the list
+// itself shows the "select a directory" row until one is chosen.
+syncWfDirs();
+void loadWorkflows();
 
 // Test hooks: the test harness evals this classic script with
 // `new Function(src)()`, so top-level names never reach the test's global

@@ -114,6 +114,27 @@ export interface WebUiServerOpts {
   /** P3 spawn-whitelist remove (writes global settings). */
   removeAllowedDir?: (dir: string) => Promise<{ ok: boolean; error?: string }>;
   /**
+   * Workflow ops: the agent catalog for a workflow dir (the editor's
+   * subagent node inspector). Wired in index.ts to
+   * `discoverAgentCatalog(cwd)` (the TS extension tree — server.mjs is
+   * plain ESM and cannot import .ts). When absent, `workflow.agents`
+   * returns 400 "workflow agent catalog unavailable".
+   */
+  workflowAgents?: (
+    cwd: string,
+  ) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
+  /**
+   * Workflow ops: resolve the NEWEST workflow run-state marker for web-UI
+   * child `childId` (child session id → per-session delegation sidecar dir
+   * → newest `<runId>/state.json` with `command: "workflow"`), or null.
+   * Wired in index.ts (child `getSessionId` → `delegationDir` → plain-FS
+   * scan). When absent, `workflow.status` returns 400 "workflow status
+   * unavailable".
+   */
+  workflowRunStatus?: (
+    childId: number,
+  ) => Record<string, unknown> | null | Promise<Record<string, unknown> | null>;
+  /**
    * Lazy callback returning the stored web-UI credential record.
    * Called per request for /events + /api/* — a LAZY callback so
    * /web-ui-password set/clear applies without a server restart. It is

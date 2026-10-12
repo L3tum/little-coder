@@ -30,7 +30,7 @@ Important extension groups:
 - **Prompt/context shaping**: `skill-inject` (includes knowledge injection), `tool-gating`, `mm-placeholder-guard` (per-request rewrite of known VLM placeholder tokens in prompt text when the request carries images, so self-hosted VLM servers don't fail on literal `<image>` strings in history).
 - **Safety and permissions**: `write-guard`, `read-guard`, `permission-gate`, `security`, `plan-delete-guard`, `filter-read`.
 - **Developer tools**: `extra-tools`, `lsp`, `codebase-memory-direct`, `evidence`, `evidence-compact`, `browser`, `browser-extract-retention`, `edit-custom`, `bash-cwd`, `session-delete`.
-- **Agent workflows**: `issue-agent`, `subagent`, `plan-mode`, `mode-commands`, `reflect-skills`, `breadcrumbs`, `clear-command`.
+- **Agent workflows**: `issue-agent`, `subagent`, `plan-mode`, `mode-commands`, `reflect-skills`, `breadcrumbs`, `clear-command`, `workflow-runner`.
 - **UI/monitoring**: `powerline-footer-unified`, `usage-dashboard`, `quality-monitor`, `finalize-warn`, `inspect`, `branding`, `checkpoint`, `benchmark-profiles`, `llama-cpp-provider`.
 
 Shared utilities that are used by multiple extensions belong under `.pi/extensions/_shared` or a focused extension-local module. Monitoring note: `_shared` now has bidirectional edges (documented, acyclic); watch for further upward coupling.

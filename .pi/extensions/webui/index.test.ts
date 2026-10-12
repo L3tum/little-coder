@@ -1,13 +1,23 @@
-import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import {
+  describe,
+  expect,
+  it,
+  beforeEach,
+  afterEach,
+  vi,
+  type Mock,
+} from "vitest";
 import { pbkdf2Sync } from "node:crypto";
 import {
   mkdtempSync,
+  mkdirSync,
   rmSync,
   writeFileSync,
   readFileSync,
   existsSync,
   symlinkSync,
   realpathSync,
+  utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -104,7 +114,19 @@ import extensionFactory, {
   TICK_MS,
   OWNER_MISMATCH_GRACE,
   MY_MEMBER_TOKEN,
+  resolveWorkflowRunState,
 } from "./index";
+import * as dl from "../_shared/delegation-log.js";
+import {
+  REDACTED_PROJECT_AGENT_DESCRIPTION,
+  areProjectAgentsTrusted,
+  builtInLittleCoderAgents,
+  projectAgentsDirFor,
+  readSettings,
+  redactProjectAgents,
+  type AgentConfig,
+} from "../subagent/api.ts";
+import { __resetSettingsCache } from "../subagent/settings.ts";
 
 const startMock = vi.mocked(startWebUiServer);
 
@@ -1594,5 +1616,396 @@ describe("A3 timing invariant (ownership staleness window)", () => {
     expect((OWNER_RENEWAL_EVERY_TICKS + 1) * tickMs).toBeLessThan(
       MAX_OWNER_AGE_MS,
     );
+  });
+});
+
+describe("resolveWorkflowRunState (workflow.status callback)", () => {
+  const prevDelegationsDir = process.env.LITTLE_CODER_DELEGATIONS_DIR;
+  let delegationsDir: string;
+
+  beforeEach(() => {
+    delegationsDir = mkTmp("delegations");
+    process.env.LITTLE_CODER_DELEGATIONS_DIR = delegationsDir;
+  });
+  afterEach(() => {
+    if (prevDelegationsDir === undefined)
+      delete process.env.LITTLE_CODER_DELEGATIONS_DIR;
+    else process.env.LITTLE_CODER_DELEGATIONS_DIR = prevDelegationsDir;
+  });
+
+  function fixtureMgr(sessionId: string | null | undefined) {
+    return { getSessionId: async (_id: number) => sessionId } as never;
+  }
+  /** Write `<delegationsDir>/<sessionId>/<runId>/state.json`. */
+  function writeState(
+    sessionId: string,
+    runId: string,
+    doc: object,
+    mtimeMs?: number,
+  ) {
+    const d = join(delegationsDir, sessionId, runId);
+    mkdirSync(d, { recursive: true });
+    const p = join(d, "state.json");
+    writeFileSync(p, JSON.stringify(doc));
+    if (mtimeMs !== undefined) utimesSync(p, mtimeMs / 1000, mtimeMs / 1000);
+    return p;
+  }
+
+  it("returns the newest workflow run-state marker for the child session", async () => {
+    const older = {
+      command: "workflow",
+      commandArgs: "wf-old",
+      runId: "old",
+      status: "ok",
+      nodes: { a: { status: "ok" } },
+    };
+    const newer = { ...older, runId: "new", status: "running" };
+    writeState("sess-1", "old", older, 1_700_000_000_000);
+    writeState("sess-1", "new", newer, 1_700_000_900_000);
+    const run = await resolveWorkflowRunState(fixtureMgr("sess-1"), 7);
+    expect(run).not.toBeNull();
+    expect(run?.runId).toBe("new");
+    expect(run?.nodes).toEqual({ a: { status: "ok" } });
+  });
+
+  it("ignores pipeline run-state markers (command: pipeline)", async () => {
+    writeState("sess-2", "r1", {
+      command: "pipeline",
+      commandArgs: "plan-review",
+      runId: "r1",
+      status: "running",
+    });
+    const run = await resolveWorkflowRunState(fixtureMgr("sess-2"), 1);
+    expect(run).toBeNull();
+  });
+
+  it("returns null when the child has no session id / the dir is missing", async () => {
+    expect(await resolveWorkflowRunState(fixtureMgr(null), 1)).toBeNull();
+    expect(await resolveWorkflowRunState(fixtureMgr(""), 1)).toBeNull();
+    // session id set but no sidecar dir exists yet.
+    expect(
+      await resolveWorkflowRunState(fixtureMgr("no-such-session"), 1),
+    ).toBeNull();
+    expect(await resolveWorkflowRunState(null, 1)).toBeNull();
+  });
+
+  it("skips unreadable / mid-write state.json files", async () => {
+    writeState("sess-3", "good", { command: "workflow", runId: "good" });
+    const badDir = join(delegationsDir, "sess-3", "bad");
+    mkdirSync(badDir, { recursive: true });
+    writeFileSync(join(badDir, "state.json"), "{not-json");
+    const run = await resolveWorkflowRunState(fixtureMgr("sess-3"), 1);
+    expect(run?.runId).toBe("good");
+  });
+});
+
+describe("resolveWorkflowRunState: session-id cache + marker mtime gate", () => {
+  // Same env isolation as the sibling block: a per-test temp delegations
+  // dir, restored afterwards. `scan` is a pass-through spy on the full
+  // two-phase marker scan — webui/index.ts calls it through the shared
+  // module namespace, so the spy counts every full scan (the mtime gate's
+  // cost contract: an idle poll does zero scans).
+  const prevDelegationsDir = process.env.LITTLE_CODER_DELEGATIONS_DIR;
+  let delegationsDir: string;
+  let scan: Mock;
+
+  beforeEach(() => {
+    delegationsDir = mkTmp("delegations");
+    process.env.LITTLE_CODER_DELEGATIONS_DIR = delegationsDir;
+    scan = vi.spyOn(dl, "newestWorkflowRunMarkerMeta");
+  });
+
+  afterEach(() => {
+    scan.mockRestore();
+    if (prevDelegationsDir === undefined)
+      delete process.env.LITTLE_CODER_DELEGATIONS_DIR;
+    else process.env.LITTLE_CODER_DELEGATIONS_DIR = prevDelegationsDir;
+  });
+
+  function fixtureMgr(sessionId: string | null | undefined) {
+    return { getSessionId: async (_id: number) => sessionId } as never;
+  }
+
+  /** Fake mgr that records every getSessionId call (the stdio RPC stand-in
+   *  the cache exists to avoid repeating). */
+  function recordingMgr(reply: (_call: number) => unknown): {
+    mgr: never;
+    calls: number[];
+  } {
+    const calls: number[] = [];
+    const mgr = {
+      getSessionId: async (id: number): Promise<unknown> => {
+        calls.push(id);
+        return reply(calls.length);
+      },
+    } as never;
+    return { mgr, calls };
+  }
+
+  /** Writes `<delegationsDir>/<sessionId>/<runId>/state.json` (the same
+   *  marker shape as the sibling block). */
+  function writeState(
+    sessionId: string,
+    runId: string,
+    doc: object,
+    mtimeMs?: number,
+  ): string {
+    const d = join(delegationsDir, sessionId, runId);
+    mkdirSync(d, { recursive: true });
+    const p = join(d, "state.json");
+    writeFileSync(p, JSON.stringify(doc));
+    if (mtimeMs !== undefined) utimesSync(p, mtimeMs / 1000, mtimeMs / 1000);
+    return p;
+  }
+
+  // A fixed past mtime — deterministic utimes, never "now".
+  const T = 1_700_000_000_000;
+
+  // ── session-id cache: per (mgr, child), non-empty strings only ──────────
+
+  it("3 polls on the same mgr → 1 getSessionId; a different mgr object re-resolves the same child", async () => {
+    writeState(
+      "sess-cache",
+      "r1",
+      { command: "workflow", runId: "r1", status: "running" },
+      T,
+    );
+    const a = recordingMgr(() => "sess-cache");
+    const r1 = await resolveWorkflowRunState(a.mgr, 1);
+    const r2 = await resolveWorkflowRunState(a.mgr, 1);
+    const r3 = await resolveWorkflowRunState(a.mgr, 1);
+    expect(r1?.runId).toBe("r1");
+    expect(r2?.runId).toBe("r1");
+    expect(r3?.runId).toBe("r1");
+    expect(a.calls).toEqual([1]); // the stdio RPC was paid exactly once
+
+    const b = recordingMgr(() => "sess-cache");
+    const r4 = await resolveWorkflowRunState(b.mgr, 1);
+    expect(r4?.runId).toBe("r1");
+    expect(b.calls).toEqual([1]); // a new manager instance re-resolves
+  });
+
+  it("undefined/throwing/empty session ids are NOT cached (retried each poll); the first non-empty string is", async () => {
+    writeState(
+      "sess-x",
+      "r1",
+      { command: "workflow", runId: "r1", status: "running" },
+      T,
+    );
+    let reply: unknown = undefined;
+    let throwNext = false;
+    const { mgr, calls } = recordingMgr(() => {
+      if (throwNext) throw new Error("child gone");
+      return reply;
+    });
+    expect(await resolveWorkflowRunState(mgr, 3)).toBeNull(); // undefined → null
+    expect(await resolveWorkflowRunState(mgr, 3)).toBeNull(); // still undefined
+    throwNext = true;
+    expect(await resolveWorkflowRunState(mgr, 3)).toBeNull(); // throw → null (never throws)
+    throwNext = false;
+    reply = "";
+    expect(await resolveWorkflowRunState(mgr, 3)).toBeNull(); // empty → null
+    reply = "sess-x";
+    const r1 = await resolveWorkflowRunState(mgr, 3);
+    expect(r1?.runId).toBe("r1"); // first non-empty answer → cached
+    expect(calls).toHaveLength(5); // polls 1–5 all hit the RPC
+    const r2 = await resolveWorkflowRunState(mgr, 3);
+    expect(r2?.runId).toBe("r1");
+    expect(calls).toHaveLength(5); // the sixth poll is already a cache hit
+    const r3 = await resolveWorkflowRunState(mgr, 3);
+    expect(r3?.runId).toBe("r1");
+    expect(calls).toHaveLength(5); // …and so is the seventh
+  });
+
+  // ── per-dir marker cache: the mtime gate ─────────────────────────────────
+
+  it("first poll scans once; an unchanged second poll returns the cached parse with no scan", async () => {
+    writeState(
+      "sess-g1",
+      "r1",
+      { command: "workflow", runId: "r1", status: "running" },
+      T,
+    );
+    const mgr = fixtureMgr("sess-g1");
+    const r1 = await resolveWorkflowRunState(mgr, 1);
+    expect(r1?.runId).toBe("r1");
+    expect(scan).toHaveBeenCalledTimes(1);
+
+    const r2 = await resolveWorkflowRunState(mgr, 1);
+    expect(r2).toBe(r1); // the cached parse itself (zero reads)
+    expect(scan).toHaveBeenCalledTimes(1);
+  });
+
+  it("a marker rewrite with the mtime restored stays cached (no scan, no re-read of the new bytes)", async () => {
+    const p = writeState(
+      "sess-g2",
+      "r1",
+      { command: "workflow", runId: "r1", status: "running" },
+      T,
+    );
+    const mgr = fixtureMgr("sess-g2");
+    const r1 = await resolveWorkflowRunState(mgr, 1);
+    expect(scan).toHaveBeenCalledTimes(1);
+
+    // Rewrite the bytes in place, then restore the file mtime: neither the
+    // dir mtime nor the winner's mtime moved → the cached parse is served
+    // without reading the new bytes.
+    writeFileSync(
+      p,
+      JSON.stringify({ command: "workflow", runId: "r1", status: "ok" }),
+    );
+    utimesSync(p, T / 1000, T / 1000);
+    const r2 = await resolveWorkflowRunState(mgr, 1);
+    expect(r2).toBe(r1);
+    expect(r2?.status).toBe("running"); // still the pre-rewrite parse
+    expect(scan).toHaveBeenCalledTimes(1);
+  });
+
+  it("a bumped marker mtime re-reads ONLY that file (no full scan)", async () => {
+    const p = writeState(
+      "sess-g3",
+      "r1",
+      { command: "workflow", runId: "r1", status: "running" },
+      T,
+    );
+    const mgr = fixtureMgr("sess-g3");
+    await resolveWorkflowRunState(mgr, 1);
+    expect(scan).toHaveBeenCalledTimes(1);
+
+    // A live run rewrites its own state.json (dir mtime unchanged); the
+    // bumped file mtime forces the single-file re-read + parse path.
+    writeFileSync(
+      p,
+      JSON.stringify({
+        command: "workflow",
+        runId: "r1",
+        status: "ok",
+        finishedAt: "done",
+      }),
+    );
+    const nowSec = Date.now() / 1000;
+    utimesSync(p, nowSec, nowSec);
+    const r2 = await resolveWorkflowRunState(mgr, 1);
+    expect(r2?.status).toBe("ok");
+    expect(r2?.finishedAt).toBe("done");
+    expect(scan).toHaveBeenCalledTimes(1); // single-file path, not a rescan
+  });
+
+  it("a NEW run dir moves the dir mtime → a full rescan surfaces the new winner", async () => {
+    const sessDir = join(delegationsDir, "sess-g4");
+    writeState(
+      "sess-g4",
+      "r1",
+      { command: "workflow", runId: "r1", status: "ok" },
+      T,
+    );
+    // Age the session dir so the NEW subdir's creation unambiguously moves
+    // its mtime (coarse-granularity filesystems could share "now").
+    utimesSync(sessDir, (T - 1_000) / 1000, (T - 1_000) / 1000);
+    const mgr = fixtureMgr("sess-g4");
+    const r1 = await resolveWorkflowRunState(mgr, 1);
+    expect(r1?.runId).toBe("r1");
+    expect(scan).toHaveBeenCalledTimes(1);
+
+    writeState(
+      "sess-g4",
+      "r2",
+      { command: "workflow", runId: "r2", status: "running" },
+      T + 100_000,
+    );
+    const r2 = await resolveWorkflowRunState(mgr, 1);
+    expect(r2?.runId).toBe("r2"); // the new run wins
+    expect(scan).toHaveBeenCalledTimes(2); // one rescan for the dir-mtime move
+  });
+
+  it("no marker at all: first poll scans once, later polls serve the cached null without scanning", async () => {
+    mkdirSync(join(delegationsDir, "sess-g5"), { recursive: true });
+    const mgr = fixtureMgr("sess-g5");
+    expect(await resolveWorkflowRunState(mgr, 1)).toBeNull();
+    expect(await resolveWorkflowRunState(mgr, 1)).toBeNull();
+    expect(await resolveWorkflowRunState(mgr, 1)).toBeNull();
+    expect(scan).toHaveBeenCalledTimes(1);
+  });
+
+  it("a removed dir returns null (stale cache entry dropped); a recreated dir is rescanned fresh", async () => {
+    const sessDir = join(delegationsDir, "sess-g6");
+    writeState(
+      "sess-g6",
+      "r1",
+      { command: "workflow", runId: "r1", status: "ok" },
+      T,
+    );
+    const mgr = fixtureMgr("sess-g6");
+    const r1 = await resolveWorkflowRunState(mgr, 1);
+    expect(r1?.runId).toBe("r1");
+    expect(scan).toHaveBeenCalledTimes(1);
+
+    rmSync(sessDir, { recursive: true });
+    expect(await resolveWorkflowRunState(mgr, 1)).toBeNull(); // dir gone → null
+    expect(scan).toHaveBeenCalledTimes(1); // the stat threw before any scan
+
+    writeState(
+      "sess-g6",
+      "r2",
+      { command: "workflow", runId: "r2", status: "running" },
+      T + 100_000,
+    );
+    const r2 = await resolveWorkflowRunState(mgr, 1);
+    expect(r2?.runId).toBe("r2");
+    expect(scan).toHaveBeenCalledTimes(2); // stale entry deleted → fresh scan
+  });
+});
+
+describe("workflow.agents redaction decision (subagent trust → description)", () => {
+  // The trust gate the webui's workflowAgents wiring applies (webui/index.ts):
+  // the RESOLVED project agents dir must be listed under
+  // little_coder.trusted_project_agent_dirs. PI_CODING_AGENT_DIR is a fresh
+  // per-test temp dir from the global beforeEach (restored by the global
+  // afterEach); the settings freshness cache is invalidated after each write.
+  it("untrusted: the project description is replaced by the placeholder (built-ins untouched); trusted: the real description is kept", () => {
+    const projDir = mkTmp("proj-agents");
+    const proj: AgentConfig = {
+      name: "PROJ-AGENT",
+      description: "repo-controlled description",
+      systemPrompt: "sp",
+      source: "project",
+      filePath: join(projDir, "proj-agent.md"),
+    };
+    const builtIn = builtInLittleCoderAgents().find((a) => a.name === "PLAN")!;
+    const catalog = [builtIn, proj];
+    const dir = projectAgentsDirFor(catalog);
+    expect(dir).toBe(projDir); // the resolved dirname of the project agent's file
+
+    // (i) empty settings → untrusted → placeholder for the project agent;
+    // built-ins (source "user") pass through untouched.
+    __resetSettingsCache();
+    let trusted = areProjectAgentsTrusted(readSettings(), dir);
+    expect(trusted).toBe(false);
+    let redacted = redactProjectAgents(catalog, trusted);
+    expect(redacted.find((a) => a.source === "project")?.description).toBe(
+      REDACTED_PROJECT_AGENT_DESCRIPTION,
+    );
+    expect(redacted.find((a) => a.name === "PLAN")?.description).toBe(
+      builtIn.description,
+    );
+
+    // (ii) grant the resolved dir in settings → trusted → the real
+    // description is kept, and redact returns the input array as-is.
+    writeFileSync(
+      settingsPath(),
+      JSON.stringify({ little_coder: { trusted_project_agent_dirs: [dir] } }),
+    );
+    __resetSettingsCache();
+    trusted = areProjectAgentsTrusted(readSettings(), dir);
+    expect(trusted).toBe(true);
+    redacted = redactProjectAgents(catalog, trusted);
+    expect(redacted).toBe(catalog); // trusted → no copy
+    expect(redacted.find((a) => a.source === "project")?.description).toBe(
+      "repo-controlled description",
+    );
+
+    // (iii) a catalog with no project agents → dir is null (the webui
+    // wiring then passes trusted=true — nothing to redact).
+    expect(projectAgentsDirFor([builtIn])).toBeNull();
   });
 });

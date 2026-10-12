@@ -856,3 +856,370 @@ button.mini {
   max-width: 80vw;
   word-break: break-word;
 }
+
+/* ── Workflows (topbar section + run dialog + run-status strip) ───────── */
+#topbar #workflows {
+  flex: 0 0 340px;
+  min-width: 0;
+  align-self: flex-start;
+  border: 1px solid #1d242c;
+  border-radius: 8px;
+  padding: 6px 8px;
+  max-height: 38vh;
+  overflow-y: auto;
+}
+#workflows .pane-h {
+  display: block;
+  margin: 0 0 4px;
+}
+.wf-picker {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+.wf-picker select {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+.wf-picker input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+.wf-picker button {
+  font-size: 12px;
+  padding: 2px 6px;
+  white-space: nowrap;
+}
+#wfList {
+  width: 100%;
+  border-collapse: collapse;
+}
+#wfList th,
+#wfList td {
+  padding: 2px 4px;
+  font-size: 12px;
+  text-align: left;
+}
+#wfList button {
+  font-size: 11px;
+  padding: 1px 6px;
+  margin-right: 4px;
+}
+.badge.wf {
+  font-size: 10px;
+}
+
+/* Workflow run confirmation dialog: the generic .dialog styles apply; the
+   readonly name/dir inputs just need the input styling. */
+#wfRunDialog input[type="text"],
+#wfRunDialog textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 13px;
+  background: #0c0f12;
+  color: inherit;
+  border: 1px solid #1d242c;
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+
+/* Run-status strip in the child pane (above the transcript). */
+#workflowRunStrip {
+  border: 1px solid #1d242c;
+  border-radius: 6px;
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  background: #0c0f12;
+  font-size: 12px;
+}
+.wf-strip-h b {
+  font-size: 12px;
+}
+.wf-strip-status {
+  font-weight: 600;
+}
+.wf-strip-status.ok {
+  color: var(--ok, #4caf50);
+}
+.wf-strip-status.failed {
+  color: var(--err, #f44336);
+}
+.wf-strip-status.rejected {
+  color: var(--warn, #ff9800);
+}
+.wf-strip-status.running {
+  color: var(--accent, #4fa3ff);
+}
+.wf-nodes {
+  margin: 4px 0;
+}
+.wf-node-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 0;
+}
+.wf-node-icon {
+  width: 16px;
+  text-align: center;
+}
+.wf-node-icon.ok {
+  color: var(--ok, #4caf50);
+}
+.wf-node-icon.failed {
+  color: var(--err, #f44336);
+}
+.wf-node-icon.rejected {
+  color: var(--warn, #ff9800);
+}
+.wf-node-icon.running {
+  color: var(--accent, #4fa3ff);
+}
+.wf-node-icon.skipped {
+  color: var(--muted, #666);
+}
+.wf-node-icon.pending {
+  color: var(--muted, #666);
+}
+.wf-strip-err {
+  margin-top: 4px;
+  color: var(--err, #f44336);
+  word-break: break-word;
+}
+
+/* ── Workflow editor page (workflow.html + workflow.js) ───────────────── */
+#wfEditor {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+#wfEditorBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid #1d242c;
+}
+#wfEditorBar input,
+#wfEditorBar select {
+  font: inherit;
+  font-size: 13px;
+  background: #0c0f12;
+  color: inherit;
+  border: 1px solid #1d242c;
+  border-radius: 4px;
+  padding: 4px 8px;
+}
+#wfEditorBar input[name="wfName"] {
+  width: 220px;
+}
+#wfValidateStatus {
+  margin-left: auto;
+  font-size: 12px;
+}
+#wfValidateStatus.ok {
+  color: var(--ok, #4caf50);
+}
+#wfValidateStatus.err {
+  color: var(--err, #f44336);
+}
+#wfEditorBody {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+#wfGraphArea {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: 16px;
+  position: relative;
+}
+#wfNodeColumns {
+  position: relative;
+  display: flex;
+  gap: 28px;
+  align-items: flex-start;
+  min-height: 100%;
+}
+.wf-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.wf-node {
+  /* stacked inside its flex .wf-col column (the layoutGraph columns) */
+  width: 168px;
+  border: 1px solid #2a333d;
+  border-radius: 8px;
+  background: #10151b;
+  padding: 8px 10px;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.wf-node:hover {
+  border-color: var(--accent, #4fa3ff);
+}
+.wf-node.selected {
+  border-color: var(--accent, #4fa3ff);
+  box-shadow: 0 0 0 1px var(--accent, #4fa3ff);
+}
+.wf-node.wire-mode {
+  cursor: crosshair;
+}
+.wf-node-id {
+  font-size: 12px;
+  font-weight: 600;
+  word-break: break-all;
+}
+.wf-node-type {
+  font-size: 11px;
+  color: var(--muted, #666);
+}
+#wfWires {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+#wfWires path {
+  stroke: #3a4550;
+  stroke-width: 1.5;
+  fill: none;
+  pointer-events: stroke;
+}
+#wfWires path.wire-active {
+  stroke: var(--accent, #4fa3ff);
+  stroke-width: 2;
+}
+#wfWires path.wire-del:hover {
+  stroke: var(--err, #f44336);
+  stroke-width: 3;
+}
+#wfInspector {
+  width: 320px;
+  flex: 0 0 320px;
+  border-left: 1px solid #1d242c;
+  overflow-y: auto;
+  padding: 12px 14px;
+  font-size: 13px;
+}
+#wfInspector h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+#wfInspector label {
+  display: block;
+  margin: 8px 0 2px;
+  font-size: 12px;
+  color: var(--muted, #999);
+}
+#wfInspector input[type="text"],
+#wfInspector select,
+#wfInspector textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 13px;
+  background: #0c0f12;
+  color: inherit;
+  border: 1px solid #1d242c;
+  border-radius: 4px;
+  padding: 5px 8px;
+}
+#wfInspector textarea {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12px;
+}
+.wf-chip {
+  display: inline-block;
+  background: #101a26;
+  border: 1px solid #24466b;
+  border-radius: 10px;
+  padding: 1px 8px;
+  margin: 2px 4px 2px 0;
+  font-size: 11px;
+  cursor: pointer;
+}
+.wf-chip:hover {
+  border-color: var(--accent, #4fa3ff);
+}
+.wf-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 12px;
+}
+.wf-actions button,
+#wfEditorBar button {
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 4px;
+  border: 1px solid #2a333d;
+  background: #10151b;
+  color: inherit;
+  cursor: pointer;
+}
+.wf-actions button:hover,
+#wfEditorBar button:hover {
+  border-color: var(--accent, #4fa3ff);
+}
+.wf-muted {
+  color: var(--muted, #666);
+  font-size: 12px;
+}
+.wf-chips {
+  margin: 4px 0;
+}
+.wf-arg-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+}
+.wf-arg-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  padding: 3px 6px;
+}
+.wf-arg-row button {
+  font-size: 14px;
+  padding: 0 6px;
+}
+.wf-branch-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+}
+.wf-branch-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  padding: 3px 6px;
+}
+.wf-branch-row input[data-bkey] {
+  flex: 0 0 90px;
+}
+.wf-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+#wfWires path.wire-map {
+  stroke-dasharray: 5 4;
+}
+#wfWires text.wf-wire-label {
+  font-size: 10px;
+  fill: var(--muted, #666);
+  pointer-events: none;
+  user-select: none;
+}

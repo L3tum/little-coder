@@ -58,8 +58,27 @@ import {
 import { lostPendingPrompts } from "../_shared/pending-prompt-outbox.mjs";
 import { tailWindowEntries } from "../_shared/entry-stream.mjs";
 import { createSessionTailers } from "./fleet-bridge.mjs";
+import {
+  DEFAULT_MAX_FAN_OUT,
+  codeSnippetPalette,
+  deleteWorkflow,
+  isValidWorkflowName,
+  listWorkflows,
+  loadWorkflow,
+  sanitizeWorkflowName,
+  saveWorkflow,
+  starterTemplates,
+  validateWorkflow,
+  workflowScope,
+} from "../_shared/workflow-def.mjs";
 
 const WWW_DIR = join(dirname(fileURLToPath(import.meta.url)), "www");
+
+// checkjs: with strictNullChecks off, boolean-discriminant narrowing does not
+// hold for the .d.mts-declared result unions (validateWorkflow / saveWorkflow
+// / deleteWorkflow); this unwraps the member the preceding `!x.ok` check
+// already pinned down. Identity at runtime.
+const unwrap = (v) => v;
 
 const CONTENT_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -461,7 +480,7 @@ export function createSseRegistry({ maxBufferedBytes = 1_048_576 } = {}) {
  * REJECTS with the listen error (EADDRINUSE included) — the caller (index.ts)
  * must treat a failed bind as "not claiming ownership".
  *
- * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>, opts?: {token?: string}) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => unknown, kdf?: (password: string, saltHex: string, iter: number) => import("node:buffer").Buffer, streamTicketTtlMs?: number, streamTicketsMax?: number, ownerControls?: import("./owner-controls.ts").OwnerControls | null, rpcMgr?: import("./rpc-children.ts").RpcChildManager | null, addAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, removeAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>}} [opts]
+ * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>, opts?: {token?: string}) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => unknown, kdf?: (password: string, saltHex: string, iter: number) => import("node:buffer").Buffer, streamTicketTtlMs?: number, streamTicketsMax?: number, ownerControls?: import("./owner-controls.ts").OwnerControls | null, rpcMgr?: import("./rpc-children.ts").RpcChildManager | null, addAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, removeAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, workflowAgents?: (cwd: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>, workflowRunStatus?: (childId: number) => Record<string, unknown> | null | Promise<Record<string, unknown> | null>}} [opts]
  * @returns {Promise<{port: number, close: () => void}>}
  */
 export function startWebUiServer(opts = {}) {
@@ -493,6 +512,20 @@ export function startWebUiServer(opts = {}) {
     typeof opts.addAllowedDir === "function" ? opts.addAllowedDir : null;
   const removeAllowedDir =
     typeof opts.removeAllowedDir === "function" ? opts.removeAllowedDir : null;
+  // Workflow op callbacks (the workflow.* ops' disk-touching halves that
+  // live in the TS extension tree — server.mjs stays plain ESM and cannot
+  // import .ts files):
+  //   workflowAgents(cwd)   → the agent catalog for the editor's subagent
+  //                           node inspector (discoverAgentCatalog).
+  //   workflowRunStatus(id) → the NEWEST workflow run-state marker for web-UI
+  //                           child `id` (child session id → delegation dir
+  //                           → newest `<runId>/state.json`), or null.
+  const workflowAgents =
+    typeof opts.workflowAgents === "function" ? opts.workflowAgents : null;
+  const workflowRunStatus =
+    typeof opts.workflowRunStatus === "function"
+      ? opts.workflowRunStatus
+      : null;
   const sseMaxBufferedBytes =
     typeof opts.sseMaxBufferedBytes === "number" && opts.sseMaxBufferedBytes > 0
       ? opts.sseMaxBufferedBytes
@@ -562,6 +595,37 @@ export function startWebUiServer(opts = {}) {
   }
   function requireMgr() {
     if (!rpcMgr) throw new Error("web-UI child manager unavailable");
+  }
+  /**
+   * Expand + allowlist-check a workflow op's `cwd` (the B5 dir policy for
+   * workflow files: the browser must not read/write workflow JSON in
+   * arbitrary local dirs). Throws 400 on a missing/foreign dir.
+   * @param {ReturnType<typeof buildFleetSnapshot>} snap
+   * @param {unknown} raw the raw `body.cwd` value
+   * @returns {string} the expanded, allowlist-verified cwd
+   */
+  function requireWorkflowCwd(snap, raw) {
+    requireMgr();
+    if (typeof raw !== "string" || raw.trim() === "")
+      throw new Error("cwd: a workflow directory is required");
+    const cwd = expandHome(raw.trim());
+    if (!isAllowedDir(cwd, rpcMgr.listAllowedDirs()))
+      throw new Error("directory is not on the web-UI spawn allowlist");
+    return cwd;
+  }
+  /**
+   * Sanitize + validate a workflow op's `body.name`. Throws 400 when the
+   * sanitized name is not a valid workflow name.
+   * @param {any} body the parsed op body
+   * @returns {string} the valid workflow name
+   */
+  function requireWorkflowName(body) {
+    const name = sanitizeWorkflowName(body.name);
+    if (!isValidWorkflowName(name))
+      throw new Error(
+        "workflow name is invalid (a-z0-9_-, starts with a-z0-9)",
+      );
+    return name;
   }
   /**
    * Run an owner-scoped op; `fn` returns a plain result object or throws.
@@ -1335,6 +1399,149 @@ export function startWebUiServer(opts = {}) {
             throw new Error("directory is not on the web-UI spawn allowlist");
           }
           return { sessions: await rpcMgr.listSessions(cwd) };
+        });
+
+      // ── Workflows (user-defined agent pipelines — docs/workflows.md) ──
+      // All owner-gated. The dir-touching ops (list/get/save/delete/
+      // agents/run) route cwd through requireWorkflowCwd (allowlist-
+      // verified); validate/templates are pure (no disk); status resolves
+      // the newest run-state marker for a web-UI child via the injected
+      // callback.
+      case "workflow.list":
+        return safeOp(res, async () => {
+          requireOwner(snap);
+          const cwd = requireWorkflowCwd(snap, body.cwd);
+          return { workflows: listWorkflows(cwd) };
+        });
+      case "workflow.get":
+        return safeOp(res, async () => {
+          requireOwner(snap);
+          const cwd = requireWorkflowCwd(snap, body.cwd);
+          const name = requireWorkflowName(body);
+          const workflow = loadWorkflow(cwd, name);
+          // Storage scope (the editor shows "loaded from global — Save
+          // creates a project override"): project file wins, else global.
+          let scope = null;
+          if (workflow !== null) {
+            scope = workflowScope(cwd, name);
+          }
+          return { workflow, scope };
+        });
+      case "workflow.validate":
+        return safeOp(res, async () => {
+          requireOwner(snap);
+          // Pure: no cwd, no allowlist. A validation failure is a 400 with
+          // the error list (the editor surfaces it live and on Save).
+          const v = validateWorkflow(body.doc, {
+            maxFanOut:
+              typeof body.maxFanOut === "number"
+                ? body.maxFanOut
+                : DEFAULT_MAX_FAN_OUT,
+          });
+          if (!v.ok) throw new Error(unwrap(v).errors.join("; "));
+          return { ok: true, workflow: v.workflow };
+        });
+      case "workflow.save":
+        return safeOp(res, async () => {
+          requireOwner(snap);
+          const cwd = requireWorkflowCwd(snap, body.cwd);
+          // Validate FIRST (the shared validator is the single source of
+          // truth with the runner): an invalid doc never touches disk.
+          const v = validateWorkflow(body.doc, {
+            maxFanOut:
+              typeof body.maxFanOut === "number"
+                ? body.maxFanOut
+                : DEFAULT_MAX_FAN_OUT,
+          });
+          if (!v.ok) throw new Error(unwrap(v).errors.join("; "));
+          const name = requireWorkflowName(body);
+          // The file is always written under the validated name; the doc's
+          // own `name` field is normalized to it so path and doc agree.
+          const saved = saveWorkflow(cwd, { ...body.doc, name });
+          if (!saved.ok) throw new Error(unwrap(saved).error);
+          return { ok: true, path: saved.path };
+        });
+      case "workflow.delete":
+        return safeOp(res, async () => {
+          requireOwner(snap);
+          const cwd = requireWorkflowCwd(snap, body.cwd);
+          const name = requireWorkflowName(body);
+          const del = deleteWorkflow(cwd, name);
+          if (!del.ok) throw new Error(unwrap(del).error);
+          return { ok: true };
+        });
+      case "workflow.agents":
+        return safeOp(res, async () => {
+          requireOwner(snap);
+          const cwd = requireWorkflowCwd(snap, body.cwd);
+          if (!workflowAgents)
+            throw new Error("workflow agent catalog unavailable");
+          const agents = await workflowAgents(cwd);
+          return { agents: Array.isArray(agents) ? agents : [] };
+        });
+      case "workflow.templates":
+        return safeOp(res, async () => {
+          requireOwner(snap);
+          // Pure: the bundled starter templates + code-snippet palette (the
+          // editor needs them without duplicating the shared core into the
+          // browser).
+          return {
+            templates: starterTemplates(),
+            snippets: codeSnippetPalette(),
+          };
+        });
+      case "workflow.run":
+        return safeOp(res, async () => {
+          requireOwner(snap);
+          const cwd = requireWorkflowCwd(snap, body.cwd);
+          const name = requireWorkflowName(body);
+          if (loadWorkflow(cwd, name) === null)
+            throw new Error(`workflow "${name}" not found`);
+          // Args: a plain string → string object (or absent). JSON is
+          // embedded in the run prompt verbatim — no whitespace in
+          // JSON.stringify output, so the prompt's single-token JSON parse
+          // in the /workflow command stays unambiguous.
+          let argsJson = "";
+          if (body.args !== undefined) {
+            if (
+              !body.args ||
+              typeof body.args !== "object" ||
+              Array.isArray(body.args)
+            )
+              throw new Error('args must be a JSON object, e.g. {"q":"..."}');
+            const flat = {};
+            for (const [k, val] of Object.entries(body.args)) {
+              if (typeof val !== "string")
+                throw new Error(`arg ${k}: value must be a string`);
+              flat[k] = val;
+            }
+            argsJson = ` ${JSON.stringify(flat)}`;
+          }
+          // Spawn a web-UI child whose INITIAL PROMPT runs the workflow
+          // (proven end-to-end by scripts/workflows-e2e.mjs). The child
+          // pane shows the transcript; the run-status strip reads the
+          // marker via workflow.status.
+          const child = await rpcMgr.spawnChild({
+            cwd,
+            initialPrompt: `/workflow ${name}${argsJson}`,
+          });
+          return {
+            ok: true,
+            childId: child.id,
+            pid: child.pid,
+            sessionFile: child.sessionFile ?? null,
+          };
+        });
+      case "workflow.status":
+        return safeOp(res, async () => {
+          requireOwner(snap);
+          if (!workflowRunStatus)
+            throw new Error("workflow status unavailable");
+          const childId = Number(body.child);
+          if (!Number.isInteger(childId) || childId <= 0)
+            throw new Error("child: a valid child id is required");
+          const run = await workflowRunStatus(childId);
+          return { run: run ?? null };
         });
 
       // ── P3: web-UI child lifecycle ──

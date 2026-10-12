@@ -2101,3 +2101,162 @@ describe("sig helper", () => {
     expect(sig()).toBe("");
   });
 });
+
+// ── WORKFLOW STRIP: no-run poll backoff + workflow.list throttle ─────────
+describe("workflow run-status strip + workflow.list throttle", () => {
+  const DIR = "/srv/dir1";
+  const CHILD_ID = 7;
+
+  /** Canned responses for the ops the Run flow + strip poll touch (shapes
+   *  match server.mjs). `run` is what workflow.status answers with — null
+   *  until the child's run writes its state.json marker. */
+  function wfRoute(
+    run: Record<string, unknown> | null,
+    allowedDirs: string[] = [DIR],
+  ): (c: FetchCall) => Canned {
+    return (c) => {
+      const op = opOf(c);
+      if (op === "children")
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            children: [
+              {
+                id: CHILD_ID,
+                pid: 900 + CHILD_ID,
+                cwd: "/srv/child",
+                sessionFile: null,
+                status: "ready",
+                pendingExt: 0,
+              },
+            ],
+            allowedDirs,
+          },
+        };
+      if (op === "workflow.list")
+        return {
+          status: 200,
+          json: { ok: true, workflows: [{ name: "my-wf", scope: "project" }] },
+        };
+      if (op === "workflow.get")
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            workflow: {
+              name: "my-wf",
+              nodes: { a: { type: "code" } },
+              args: {},
+            },
+          },
+        };
+      if (op === "workflow.run")
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            childId: CHILD_ID,
+            pid: 1234,
+            sessionFile: null,
+          },
+        };
+      if (op === "workflow.status")
+        return { status: 200, json: { ok: true, run } };
+      return defaultRoute(c);
+    };
+  }
+
+  const wfStatusPolls = (): number =>
+    fetchCalls.filter((c) => opOf(c) === "workflow.status").length;
+  const wfListPolls = (): number =>
+    fetchCalls.filter((c) => opOf(c) === "workflow.list").length;
+
+  /** Drive the dashboard through a REAL Run: pick the dir, list workflows,
+   *  open the Run dialog, confirm → the server's childId comes back, the
+   *  pane opens, and (this tab launched the child) the run-status strip
+   *  starts its 1 s workflow.status poll. */
+  async function launchWorkflow(): Promise<void> {
+    const wfDir = document.getElementById("wfDir") as HTMLSelectElement;
+    wfDir.value = DIR;
+    wfDir.dispatchEvent(new Event("change"));
+    await flush();
+    document.querySelector<HTMLButtonElement>('[data-wfa="run"]')!.click();
+    await flush();
+    document.getElementById("wfRunOkBtn")!.click();
+    await flush();
+    await flush(); // the first strip poll's fetch chain settles
+    expect(document.getElementById("controls")!.textContent).toContain(
+      `Child ${CHILD_ID}`,
+    );
+    const strip = document.getElementById("workflowRunStrip")!;
+    expect(strip.classList.contains("hidden")).toBe(false);
+  }
+
+  it("after 3 consecutive no-run polls the strip poll drops to 5 s; a detected run restores 1 s", async () => {
+    await boot({ route: wfRoute(null) });
+    await launchWorkflow();
+    expect(wfStatusPolls()).toBe(1); // startWfStrip's immediate first poll
+    expect(document.getElementById("workflowRunStrip")!.textContent).toContain(
+      "no workflow run detected",
+    );
+
+    vi.advanceTimersByTime(1000);
+    await flush();
+    expect(wfStatusPolls()).toBe(2); // still the 1 s cadence
+
+    vi.advanceTimersByTime(1000);
+    await flush();
+    expect(wfStatusPolls()).toBe(3); // 3rd no-run poll → 5 s cadence from here
+
+    vi.advanceTimersByTime(4000);
+    await flush();
+    expect(wfStatusPolls()).toBe(3); // t+6000: the 5 s beat hasn't fired yet
+
+    // A run appears (the child wrote its marker) — the 5 s beat sees it.
+    fetchRoute = wfRoute({
+      runId: "r1",
+      status: "running",
+      nodes: { a: { status: "running" } },
+    });
+    vi.advanceTimersByTime(1000);
+    await flush();
+    expect(wfStatusPolls()).toBe(4); // t+7000: the 5 s beat (1 s would be 7)
+    expect(document.getElementById("workflowRunStrip")!.textContent).toContain(
+      "r1",
+    );
+
+    vi.advanceTimersByTime(1000);
+    await flush();
+    expect(wfStatusPolls()).toBe(5); // t+8000: back to the 1 s cadence
+
+    vi.advanceTimersByTime(1000);
+    await flush();
+    expect(wfStatusPolls()).toBe(6); // t+9000: still 1 s (5 s would stop at 5)
+  });
+
+  it("workflow.list throttle: no auto re-list within 10 s of an unchanged allowlist; a changed allowlist lists immediately", async () => {
+    await boot({ route: wfRoute(null) });
+    const wfDir = document.getElementById("wfDir") as HTMLSelectElement;
+    wfDir.value = DIR;
+    wfDir.dispatchEvent(new Event("change"));
+    await flush();
+    expect(wfListPolls()).toBe(1); // the manual trigger stamps wfListAt
+
+    for (let i = 1; i <= 3; i++) {
+      vi.advanceTimersByTime(2500); // 2.5 s children ticks
+      await flush();
+      expect(wfListPolls(), `tick ${i} (t+${i * 2500} < 10000)`).toBe(1);
+    }
+    vi.advanceTimersByTime(2500); // t+10000: the list is exactly 10 s old
+    await flush();
+    expect(wfListPolls()).toBe(2); // auto re-list
+
+    // An allowlist change is a real event → immediate re-list even though
+    // the previous list is only 2.5 s old.
+    fetchRoute = wfRoute(null, [DIR, "/srv/dir2"]);
+    vi.advanceTimersByTime(2500);
+    await flush();
+    expect(wfListPolls()).toBe(3);
+  });
+});

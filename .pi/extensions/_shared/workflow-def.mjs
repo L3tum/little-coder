@@ -1,0 +1,1437 @@
+/**
+ * Workflow definition core (MVP) — the single source of truth for the
+ * user-defined agent-pipeline format shared by the editor, the web-UI server,
+ * and the workflow runner.
+ *
+ * A workflow is ONE JSON document:
+ *   { name, description, version, args, nodes, edges }
+ * stored at `<project>/.little-coder/workflows/<name>.json` (global scope:
+ * `~/.little-coder/workflows/`; first-hit-wins project→global; the
+ * `LITTLE_CODER_WORKFLOWS_DIR` env var overrides the whole tree for tests).
+ *
+ * Node types (MVP set: 6):
+ *   - subagent  { agent, task, model?, thinking? }
+ *   - code      { code }
+ *   - split     { input, delimiter, trim?, dropEmpty? }
+ *   - join      { input, delimiter }
+ *   - gate      { prompt }
+ *   - switch    { input, cases: [{ label, equals|notEquals|contains|matches } | { label, default: true }] }
+ *
+ * Edges are wiring objects { from, to, kind?: "normal"|"map", limit? }.
+ * A `map` edge fans the source's string[] out to the target once per item
+ * (the target sees {{item}}/{{index}}/{{count}}); `limit` clamps the fan-out
+ * to workflows.maxFanOut (default 64).
+ *
+ * Edges OUT of a `switch` node carry a `label` matching one of its case
+ * labels (every non-default case label needs one; labels are unique per
+ * switch). The runner renders the switch's `input` template, takes the
+ * first matching case (in order; `default` matches anything), and follows
+ * the outgoing edge with that label — unchosen branches are pruned
+ * (their nodes never run). Only switch outputs may be labeled; switch
+ * outputs are always `normal` edges, and a switch never takes a `map`
+ * input.
+ *
+ * `validateWorkflow` is the shared validator (all graph rules); `renderTemplate`
+ * is the pure template renderer (string substitution, no eval). Storage
+ * helpers are first-hit-wins project→global with atomic saves. No function
+ * here may throw for caller-controlled input (malformed files are skipped,
+ * not fatal) — the format is user-authored data.
+ *
+ * This module is plain dependency-light ESM (node:fs/os/path + atomic-write
+ * transitively via settings-write.mjs) so the plain-.mjs web-UI server can
+ * import it natively and the jiti-loaded TS extensions can import it with the
+ * sibling `workflow-def.d.mts` declarations.
+ */
+
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { atomicWriteJson } from "./settings-write.mjs";
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/** The only supported top-level `version`. */
+export const WORKFLOW_VERSION = 1;
+
+/** Hard cap on node count per workflow (the validator rejects beyond this). */
+export const MAX_WORKFLOW_NODES = 100;
+
+/** Default cap on a map edge's fan-out (the `workflows.maxFanOut` setting). */
+export const DEFAULT_MAX_FAN_OUT = 64;
+
+/** Default cap on subagent EXECUTIONS per run (the `workflows.maxSubagentsPerRun` setting). */
+export const DEFAULT_MAX_SUBAGENTS_PER_RUN = 100;
+
+/** Default wall-clock budget for one code-node body (the `workflows.codeNodeTimeoutMs` setting). */
+export const DEFAULT_CODE_NODE_TIMEOUT_MS = 5000;
+
+/**
+ * A workflow name is a filename-safe identifier: starts with [a-z0-9], then
+ * up to 63 more of [a-z0-9-_]. The same charset the storage layer writes as
+ * `<name>.json`, so a valid name can never be a path traversal or clobber a
+ * sibling file.
+ */
+export const WORKFLOW_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/**
+ * Command/tool binding names (the optional `command` / `tool` fields):
+ * filename-safe lowercase identifiers with no length cap (a binding name
+ * may be longer than a workflow name; pi registers it verbatim).
+ */
+export const WORKFLOW_BINDING_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
+
+/** The set of node types the MVP understands. */
+export const NODE_TYPES = [
+  "subagent",
+  "code",
+  "split",
+  "join",
+  "gate",
+  "switch",
+];
+
+/** The node types that can PRODUCE a string[] (the only legal map sources). */
+const MAP_SOURCE_TYPES = new Set(["split", "code"]);
+
+// ---------------------------------------------------------------------------
+// Name sanitization
+// ---------------------------------------------------------------------------
+
+/** True when `name` is a valid workflow name (see WORKFLOW_NAME_RE). */
+export function isValidWorkflowName(name) {
+  return typeof name === "string" && WORKFLOW_NAME_RE.test(name);
+}
+
+/**
+ * Best-effort sanitize of an arbitrary string into a valid workflow name
+ * (lowercase; each RUN of characters outside [a-z0-9_-] collapses to a
+ * single `-`; leading `-`/`_` stripped; capped at 64). Returns an EMPTY
+ * string when nothing usable remains — callers must treat that as "no valid
+ * name", not a real one.
+ */
+export function sanitizeWorkflowName(raw) {
+  if (typeof raw !== "string") return "";
+  const collapsed = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/-+$/, "");
+  return collapsed.slice(0, 64);
+}
+
+// ---------------------------------------------------------------------------
+// Template rendering (pure string substitution — NO eval)
+// ---------------------------------------------------------------------------
+
+/**
+ * The template reference grammar: `{{args.<name>}}`, `{{<nodeId>}}`, and —
+ * in map mode — `{{item}}`, `{{index}}`, `{{count}}`. Anything else inside
+ * the braces is an unknown ref.
+ *
+ * @param {string} template
+ * @param {object} ctx
+ * @param {Record<string, string>} [ctx.args] resolved arg values (name→value).
+ * @param {Record<string, string | string[]>} [ctx.inputs] upstream outputs
+ *   keyed by SOURCE node id (a wired input may be a string or string[]).
+ * @param {string[] | Set<string>} [ctx.pruned] node ids PRUNED this run
+ *   (unchosen switch branches — they never ran, so they have no entry in
+ *   `inputs`). A ref naming a pruned node renders as an EMPTY string
+ *   (renders as nothing) instead of an unknown-ref error; a ref naming
+ *   nothing in the doc is still an error.
+ * @param {boolean} [ctx.mapMode] when the node is the target of a map edge.
+ * @param {string} [ctx.item] the current map item (map mode only).
+ * @param {number} [ctx.index] the current map index (map mode only).
+ * @param {number} [ctx.count] the total map item count (map mode only).
+ * @returns {{ok: true, text: string} | {ok: false, error: string}}
+ */
+export function renderTemplate(template, ctx = {}) {
+  if (typeof template !== "string") {
+    return { ok: false, error: "template must be a string" };
+  }
+  const resolved = resolveTemplateCtx(ctx);
+
+  let out = "";
+  let i = 0;
+  while (i < template.length) {
+    const open = template.indexOf("{{", i);
+    if (open === -1) {
+      out += template.slice(i);
+      break;
+    }
+    out += template.slice(i, open);
+    const close = template.indexOf("}}", open + 2);
+    if (close === -1) {
+      // Unterminated `{{` — keep it literally (no surprise eval, no throw).
+      out += template.slice(open);
+      break;
+    }
+    const ref = template.slice(open + 2, close).trim();
+    const value = resolveRef(ref, resolved);
+    if (value === REF_UNKNOWN) {
+      return { ok: false, error: `unknown template reference: {{${ref}}}` };
+    }
+    out += value;
+    i = close + 2;
+  }
+  return { ok: true, text: out };
+}
+
+// Sentinel (never a real value) for "unknown ref".
+const REF_UNKNOWN = Symbol("ref-unknown");
+
+/** Normalize a raw template ctx into the shape the resolver expects. */
+function resolveTemplateCtx(ctx) {
+  const args = ctx.args && typeof ctx.args === "object" ? ctx.args : {};
+  const inputs = ctx.inputs && typeof ctx.inputs === "object" ? ctx.inputs : {};
+  const mapMode = ctx.mapMode === true;
+  const item =
+    typeof ctx.item === "string" ? ctx.item : mapMode ? "" : undefined;
+  const index = typeof ctx.index === "number" ? ctx.index : 0;
+  const count = typeof ctx.count === "number" ? ctx.count : 0;
+  // Pruned node ids (unchosen switch branches): a ref naming one renders as
+  // an empty string. Accepts an array or a Set (the runner passes its live
+  // Set); absent => [].
+  let pruned = [];
+  if (Array.isArray(ctx.pruned)) pruned = ctx.pruned;
+  else if (ctx.pruned instanceof Set) pruned = [...ctx.pruned];
+  return { args, inputs, mapMode, item, index, count, pruned };
+}
+
+/**
+ * Resolve a single template ref to its value, or REF_UNKNOWN. A ref whose
+ * value is a string[] renders newline-joined (use a `join` node for explicit
+ * delimiters). Returns a plain string; the sentinel signals a validation
+ * error to the caller.
+ */
+function resolveRef(
+  ref,
+  { args, inputs, mapMode, item, index, count, pruned },
+) {
+  if (ref.length === 0) return REF_UNKNOWN;
+  // Map-mode refs (item/index/count). Only available in map mode.
+  if (ref === "item") {
+    return mapMode ? (item ?? "") : REF_UNKNOWN;
+  }
+  if (ref === "index") return mapMode ? String(index) : REF_UNKNOWN;
+  if (ref === "count") return mapMode ? String(count) : REF_UNKNOWN;
+  if (ref.startsWith("args.")) {
+    const name = ref.slice("args.".length);
+    if (
+      name.length === 0 ||
+      !Object.prototype.hasOwnProperty.call(args, name)
+    ) {
+      return REF_UNKNOWN;
+    }
+    return coerceValue(args[name]);
+  }
+  // A bare node id → that node's output (must be a wired input, checked by
+  // the validator; the renderer is permissive and the validator is strict).
+  if (Object.prototype.hasOwnProperty.call(inputs, ref)) {
+    return coerceValue(inputs[ref]);
+  }
+  // A ref naming a node PRUNED this run (an unchosen switch branch) renders
+  // as an empty string — the node is real, it just has no output this run.
+  // A ref naming nothing in the doc (a typo) still falls through to the
+  // unknown-ref error below.
+  if (pruned.includes(ref)) return "";
+  return REF_UNKNOWN;
+}
+
+/** Coerce a stored value (string | string[]) to its rendered string form. */
+function coerceValue(v) {
+  if (typeof v === "string") return v;
+  if (Array.isArray(v)) return v.map((x) => String(x)).join("\n");
+  if (v === null || v === undefined) return "";
+  return String(v);
+}
+
+/**
+ * Validate the template refs of `template` against the same grammar the
+ * renderer uses — the static "no runtime surprises" check. Returns the list
+ * of unknown refs (empty when every ref resolves). `args` is the set of
+ * defined arg names; `inputs` the set of wired-input node ids; `mapMode`
+ * enables item/index/count.
+ *
+ * @param {string} template
+ * @param {Set<string>} args
+ * @param {Set<string>} inputs
+ * @param {boolean} mapMode
+ * @returns {string[]} the unknown refs (each as written, without braces)
+ */
+export function unknownTemplateRefs(template, args, inputs, mapMode) {
+  if (typeof template !== "string") return [];
+  const unknown = [];
+  const re = /\{\{\s*([^{}]+?)\s*\}\}/g;
+  let m;
+  while ((m = re.exec(template)) !== null) {
+    const ref = m[1];
+    let known;
+    if (ref === "item" || ref === "index" || ref === "count") {
+      known = mapMode;
+    } else if (ref.startsWith("args.")) {
+      known = args.has(ref.slice("args.".length));
+    } else {
+      known = inputs.has(ref);
+    }
+    if (!known) unknown.push(ref);
+  }
+  return unknown;
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+/**
+ * Validate a workflow definition document against ALL graph rules.
+ *
+ * Returns `{ ok: true, workflow }` (workflow normalized) or
+ * `{ ok: false, errors: string[] }`. Never throws on a malformed document —
+ * every failure is a reported error so the editor/server/runner share ONE
+ * source of truth.
+ *
+ * @param {any} doc the parsed JSON workflow document (any JSON value — this
+ *   function is the one place it gets exhaustively checked).
+ * @param {{maxFanOut?: number}} [limits] optional caps (defaults used when
+ *   omitted). `maxFanOut` clamps a map edge's `limit`.
+ * @returns {{ok: true, workflow: object} | {ok: false, errors: string[]}}
+ */
+export function validateWorkflow(doc, limits = {}) {
+  const maxFanOut =
+    typeof limits.maxFanOut === "number" && limits.maxFanOut > 0
+      ? limits.maxFanOut
+      : DEFAULT_MAX_FAN_OUT;
+
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    return { ok: false, errors: ["workflow must be a JSON object"] };
+  }
+  const errors = [];
+
+  // Top-level scalar fields.
+  if (typeof doc.name !== "string" || !isValidWorkflowName(doc.name)) {
+    errors.push(
+      `name must match ${WORKFLOW_NAME_RE.source} (got ${JSON.stringify(doc.name)})`,
+    );
+  }
+  if (doc.version !== undefined && doc.version !== WORKFLOW_VERSION) {
+    errors.push(
+      `unsupported version ${JSON.stringify(doc.version)} (expected ${WORKFLOW_VERSION})`,
+    );
+  }
+  if (doc.description !== undefined && typeof doc.description !== "string") {
+    errors.push("description must be a string when present");
+  }
+
+  // Optional registration bindings (workflow-as-command / workflow-as-tool).
+  // Both are registered LIVE by the workflow-runner extension (immediately
+  // by /register-*, and re-registered at every extension load from these
+  // persisted fields), so they are validated here like the rest of the doc.
+  if (doc.command !== undefined) {
+    if (
+      typeof doc.command !== "string" ||
+      !WORKFLOW_BINDING_NAME_RE.test(doc.command)
+    ) {
+      errors.push(
+        `command must match ${WORKFLOW_BINDING_NAME_RE.source} (got ${JSON.stringify(doc.command)})`,
+      );
+    }
+  }
+  if (doc.tool !== undefined) {
+    if (
+      typeof doc.tool !== "string" ||
+      !WORKFLOW_BINDING_NAME_RE.test(doc.tool)
+    ) {
+      errors.push(
+        `tool must match ${WORKFLOW_BINDING_NAME_RE.source} (got ${JSON.stringify(doc.tool)})`,
+      );
+    }
+  }
+  if (
+    doc.toolDescription !== undefined &&
+    typeof doc.toolDescription !== "string"
+  ) {
+    errors.push("toolDescription must be a string when present");
+  }
+  if (
+    doc.tool !== undefined &&
+    (typeof doc.toolDescription !== "string" ||
+      doc.toolDescription.length === 0)
+  ) {
+    errors.push('toolDescription is required when "tool" is set');
+  }
+
+  // args: a map of name → { type: "string", required?, default? }.
+  const argNames = new Set();
+  if (doc.args !== undefined) {
+    if (
+      typeof doc.args !== "object" ||
+      doc.args === null ||
+      Array.isArray(doc.args)
+    ) {
+      errors.push("args must be an object when present");
+    } else {
+      for (const [k, v] of Object.entries(doc.args)) {
+        if (!argNames.add(k)) errors.push(`duplicate arg: ${k}`);
+        if (!v || typeof v !== "object" || Array.isArray(v)) {
+          errors.push(`arg ${k} must be an object`);
+          continue;
+        }
+        if (v.type !== undefined && v.type !== "string") {
+          errors.push(
+            `arg ${k}: type must be "string" (got ${JSON.stringify(v.type)})`,
+          );
+        }
+        if (v.required !== undefined && typeof v.required !== "boolean") {
+          errors.push(`arg ${k}: required must be a boolean`);
+        }
+        if (v.default !== undefined && typeof v.default !== "string") {
+          errors.push(`arg ${k}: default must be a string`);
+        }
+        if (v.description !== undefined && typeof v.description !== "string") {
+          errors.push(`arg ${k}: description must be a string`);
+        }
+      }
+    }
+  }
+
+  // nodes: a non-empty map of id → node definition.
+  const nodes = doc.nodes;
+  if (!nodes || typeof nodes !== "object" || Array.isArray(nodes)) {
+    return {
+      ok: false,
+      errors: [...errors, "nodes must be a non-empty object"],
+    };
+  }
+  const nodeIds = Object.keys(nodes);
+  if (nodeIds.length === 0) {
+    errors.push("nodes must define at least one node");
+  }
+  if (nodeIds.length > MAX_WORKFLOW_NODES) {
+    errors.push(`too many nodes (${nodeIds.length} > ${MAX_WORKFLOW_NODES})`);
+  }
+
+  // Validate each node's shape + record its type.
+  /** @type {Map<string, string>} node id → type */
+  const nodeType = new Map();
+  for (const [id, def] of Object.entries(nodes)) {
+    if (!/^[A-Za-z0-9._-]+$/.test(id)) {
+      errors.push(`invalid node id: ${JSON.stringify(id)}`);
+    }
+    if (!def || typeof def !== "object" || Array.isArray(def)) {
+      errors.push(`node ${id}: definition must be an object`);
+      continue;
+    }
+    if (!def.type || !NODE_TYPES.includes(def.type)) {
+      errors.push(`node ${id}: unknown type ${JSON.stringify(def.type)}`);
+      continue;
+    }
+    nodeType.set(id, def.type);
+    validateNodeShape(id, def, errors);
+  }
+
+  // edges: an array of wiring objects.
+  const edges = doc.edges;
+  const edgeList = Array.isArray(edges) ? edges : [];
+  if (edges !== undefined && !Array.isArray(edges)) {
+    errors.push("edges must be an array when present");
+  }
+
+  // Per-node edge adjacency.
+  /** node id → incoming edges */
+  const incoming = new Map(nodeIds.map((id) => [id, []]));
+  /** node id → outgoing edges */
+  const outgoing = new Map(nodeIds.map((id) => [id, []]));
+  const validEdgeIdx = new Set();
+
+  edgeList.forEach((e, idx) => {
+    if (!e || typeof e !== "object" || Array.isArray(e)) {
+      errors.push(`edge ${idx}: must be an object`);
+      return;
+    }
+    if (typeof e.from !== "string" || !nodeType.has(e.from)) {
+      errors.push(
+        `edge ${idx}: "from" references unknown node ${JSON.stringify(e.from)}`,
+      );
+      return;
+    }
+    if (typeof e.to !== "string" || !nodeType.has(e.to)) {
+      errors.push(
+        `edge ${idx}: "to" references unknown node ${JSON.stringify(e.to)}`,
+      );
+      return;
+    }
+    if (e.kind !== undefined && e.kind !== "normal" && e.kind !== "map") {
+      errors.push(`edge ${idx}: kind must be "normal" or "map"`);
+      return;
+    }
+    const kind = e.kind ?? "normal";
+    // Edge labels: only switch outputs may carry one (checked per-switch
+    // below against the case labels); a non-switch labeled edge is always
+    // an authoring error.
+    if (e.label !== undefined) {
+      if (typeof e.label !== "string" || e.label.length === 0) {
+        errors.push(`edge ${idx}: label must be a non-empty string`);
+      } else if (nodeType.get(e.from) !== "switch") {
+        errors.push(
+          `edge ${idx}: only "switch" node outputs may have a label (got one on ${e.from})`,
+        );
+      }
+    }
+    // A map edge must originate from a string[] producer.
+    if (kind === "map") {
+      const srcType = nodeType.get(e.from);
+      if (!MAP_SOURCE_TYPES.has(srcType)) {
+        errors.push(
+          `edge ${idx}: a "map" edge must originate from a "split" or "code" node (got ${srcType})`,
+        );
+      }
+      if (e.limit !== undefined) {
+        if (
+          typeof e.limit !== "number" ||
+          !Number.isInteger(e.limit) ||
+          e.limit < 1
+        ) {
+          errors.push(`edge ${idx}: limit must be a positive integer`);
+        } else if (e.limit > maxFanOut) {
+          errors.push(
+            `edge ${idx}: limit ${e.limit} exceeds maxFanOut ${maxFanOut}`,
+          );
+        }
+      }
+    } else if (e.limit !== undefined) {
+      errors.push(`edge ${idx}: limit is only valid on "map" edges`);
+    }
+    // At most one map INPUT per node.
+    if (kind === "map") {
+      const alreadyMap = incoming.get(e.to).some((x) => x.kind === "map");
+      if (alreadyMap) {
+        errors.push(`node ${e.to}: at most one "map" input allowed`);
+      }
+    }
+    validEdgeIdx.add(idx);
+    incoming.get(e.to).push({ ...e, kind, idx });
+    outgoing.get(e.from).push({ ...e, kind, idx });
+  });
+
+  // Entry node: exactly one node with in-degree 0.
+  const entryNodes = nodeIds.filter((id) => incoming.get(id).length === 0);
+  if (entryNodes.length === 0) {
+    errors.push("no entry node (every node has an incoming edge — cycle?)");
+  } else if (entryNodes.length > 1) {
+    errors.push(
+      `exactly one entry node (in-degree 0) required, found ${entryNodes.length}: ${entryNodes.join(", ")}`,
+    );
+  }
+
+  // gate: exactly ONE outgoing edge (the approve path).
+  for (const [id, def] of Object.entries(nodes)) {
+    if (def?.type !== "gate") continue;
+    const outCount = outgoing.get(id)?.length ?? 0;
+    if (outCount !== 1) {
+      errors.push(
+        `gate node ${id}: must have exactly one outgoing edge (got ${outCount})`,
+      );
+    }
+    // A gate's value is the source of its single incoming normal edge; a
+    // merge into a gate (or a map edge into it) previously validated green
+    // but the runner read the first edge from ACTIVE inputs only, silently
+    // gating on "".
+    const inc = (incoming.get(id) ?? []).filter((e) => e.kind === "normal");
+    if (inc.length !== 1) {
+      errors.push(
+        `gate node ${id}: must have exactly one incoming "normal" edge (got ${inc.length})`,
+      );
+    } else if ((incoming.get(id) ?? []).some((e) => e.kind === "map")) {
+      errors.push(`gate node ${id}: cannot take a "map" input`);
+    }
+  }
+
+  // switch: ≥2 outgoing edges, each labeled with a UNIQUE case label; every
+  // non-default case label must have a matching outgoing edge; outgoing
+  // edges are normal only (no map fan-out out of a branch); a switch never
+  // takes a map input (per-item routing is not part of the shape).
+  for (const [id, def] of Object.entries(nodes)) {
+    if (def?.type !== "switch") continue;
+    const outs = outgoing.get(id) ?? [];
+    if (outs.length < 2) {
+      errors.push(
+        `switch node ${id}: must have at least two outgoing edges (got ${outs.length})`,
+      );
+    }
+    const outLabels = new Set();
+    for (const e of outs) {
+      if (e.kind === "map") {
+        errors.push(
+          `edge ${e.idx}: switch node ${id}: outgoing edges must be "normal" (no map)`,
+        );
+      }
+      if (typeof e.label !== "string" || e.label.length === 0) {
+        errors.push(
+          `edge ${e.idx}: switch node ${id}: outgoing edge to ${e.to} requires a non-empty "label"`,
+        );
+      } else {
+        if (outLabels.has(e.label)) {
+          errors.push(
+            `edge ${e.idx}: switch node ${id}: duplicate label "${e.label}"`,
+          );
+        }
+        outLabels.add(e.label);
+      }
+    }
+    const caseLabels = new Set();
+    if (Array.isArray(def.cases)) {
+      for (const c of def.cases) {
+        if (!c || typeof c !== "object" || typeof c.label !== "string")
+          continue;
+        caseLabels.add(c.label);
+        if (c.default !== true && !outLabels.has(c.label)) {
+          errors.push(
+            `switch node ${id}: case "${c.label}" has no outgoing edge with that label`,
+          );
+        }
+      }
+    }
+    for (const e of outs) {
+      if (
+        typeof e.label === "string" &&
+        e.label.length > 0 &&
+        !caseLabels.has(e.label)
+      ) {
+        errors.push(
+          `edge ${e.idx}: label "${e.label}" does not match any case of switch node ${id}`,
+        );
+      }
+    }
+    if ((incoming.get(id) ?? []).some((e) => e.kind === "map")) {
+      errors.push(`switch node ${id}: cannot take a "map" input`);
+    }
+  }
+
+  // split/join: the `input` field must name the source of the single
+  // incoming normal edge.
+  for (const [id, def] of Object.entries(nodes)) {
+    if (def?.type !== "split" && def?.type !== "join") continue;
+    const inc = (incoming.get(id) ?? []).filter((e) => e.kind === "normal");
+    if (inc.length !== 1) {
+      errors.push(
+        `${def.type} node ${id}: must have exactly one incoming "normal" edge (got ${inc.length})`,
+      );
+      continue;
+    }
+    if (def.input !== inc[0].from) {
+      errors.push(
+        `${def.type} node ${id}: input "${def.input}" must match its incoming edge source "${inc[0].from}"`,
+      );
+    }
+  }
+
+  // Template refs must resolve to wired inputs / args / map refs.
+  // (subagent: the task; switch: the input; gate: the prompt — never
+  // map-mode; a gate's value is its single incoming normal edge, so that
+  // input id is a valid ref in the prompt.)
+  for (const [id, def] of Object.entries(nodes)) {
+    let template = null;
+    if (def?.type === "subagent") {
+      template = typeof def.task === "string" ? def.task : null;
+    } else if (def?.type === "switch") {
+      template = typeof def.input === "string" ? def.input : null;
+    } else if (def?.type === "gate") {
+      template = typeof def.prompt === "string" ? def.prompt : null;
+    }
+    if (!template) continue;
+    const inc = incoming.get(id) ?? [];
+    const inputIds = new Set(inc.map((e) => e.from));
+    const mapMode = inc.some((e) => e.kind === "map");
+    const unknown = unknownTemplateRefs(
+      template,
+      argNames,
+      inputIds,
+      def.type === "subagent" ? mapMode : false,
+    );
+    if (unknown.length > 0) {
+      errors.push(
+        `node ${id}: unknown template reference(s): ${unknown.map((r) => `{{${r}}}`).join(", ")}`,
+      );
+    }
+  }
+
+  // Cycle detection (DFS over all edges). A cycle also means no entry node,
+  // but we report it explicitly so the message is actionable.
+  const cycle = findCycle(nodeIds, (id) =>
+    (outgoing.get(id) ?? []).map((e) => e.to),
+  );
+  if (cycle) {
+    errors.push(`cycle detected: ${cycle.join(" → ")} → ${cycle[0]}`);
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, workflow: { ...doc, version: WORKFLOW_VERSION } };
+}
+
+/** Validate one node's required fields by type. Appends to `errors`. */
+function validateNodeShape(id, def, errors) {
+  switch (def.type) {
+    case "subagent":
+      if (typeof def.agent !== "string" || def.agent.length === 0) {
+        errors.push(`node ${id}: subagent requires a non-empty "agent"`);
+      }
+      if (typeof def.task !== "string" || def.task.length === 0) {
+        errors.push(`node ${id}: subagent requires a non-empty "task"`);
+      }
+      if (def.model !== undefined && typeof def.model !== "string") {
+        errors.push(`node ${id}: model must be a string when present`);
+      }
+      if (def.thinking !== undefined && typeof def.thinking !== "string") {
+        errors.push(`node ${id}: thinking must be a string when present`);
+      }
+      break;
+    case "code":
+      if (typeof def.code !== "string" || def.code.length === 0) {
+        errors.push(`node ${id}: code requires a non-empty "code"`);
+      }
+      break;
+    case "split":
+      if (typeof def.input !== "string" || def.input.length === 0) {
+        errors.push(`node ${id}: split requires an "input" node id`);
+      }
+      if (typeof def.delimiter !== "string" && def.delimiter !== null) {
+        errors.push(`node ${id}: split requires a "delimiter"`);
+      }
+      if (def.trim !== undefined && typeof def.trim !== "boolean") {
+        errors.push(`node ${id}: trim must be a boolean`);
+      }
+      if (def.dropEmpty !== undefined && typeof def.dropEmpty !== "boolean") {
+        errors.push(`node ${id}: dropEmpty must be a boolean`);
+      }
+      break;
+    case "join":
+      if (typeof def.input !== "string" || def.input.length === 0) {
+        errors.push(`node ${id}: join requires an "input" node id`);
+      }
+      if (typeof def.delimiter !== "string") {
+        errors.push(`node ${id}: join requires a string "delimiter"`);
+      }
+      break;
+    case "gate":
+      if (typeof def.prompt !== "string" || def.prompt.length === 0) {
+        errors.push(`node ${id}: gate requires a non-empty "prompt"`);
+      }
+      break;
+    case "switch":
+      if (typeof def.input !== "string" || def.input.length === 0) {
+        errors.push(`node ${id}: switch requires a non-empty "input" template`);
+      }
+      if (!Array.isArray(def.cases) || def.cases.length === 0) {
+        errors.push(`node ${id}: switch requires a non-empty "cases" array`);
+      } else {
+        const seenCaseLabels = new Set();
+        let defaultCount = 0;
+        const OPS = ["equals", "notEquals", "contains", "matches"];
+        def.cases.forEach((c, i) => {
+          if (!c || typeof c !== "object" || Array.isArray(c)) {
+            errors.push(`node ${id}: case ${i} must be an object`);
+            return;
+          }
+          if (typeof c.label !== "string" || c.label.length === 0) {
+            errors.push(`node ${id}: case ${i} requires a non-empty "label"`);
+          } else if (seenCaseLabels.has(c.label)) {
+            errors.push(`node ${id}: duplicate case label "${c.label}"`);
+          } else {
+            seenCaseLabels.add(c.label);
+          }
+          const present = OPS.filter((op) => c[op] !== undefined);
+          if (c.default !== undefined && c.default !== true) {
+            errors.push(
+              `node ${id}: case ${i}: "default" must be true when present`,
+            );
+          }
+          if (c.default === true) {
+            defaultCount += 1;
+            if (present.length > 0) {
+              errors.push(
+                `node ${id}: case ${i}: a default case takes no operator`,
+              );
+            }
+          } else if (present.length !== 1) {
+            errors.push(
+              `node ${id}: case ${i} needs exactly one operator (${OPS.join(" | ")})`,
+            );
+          }
+          for (const op of present) {
+            if (typeof c[op] !== "string") {
+              errors.push(`node ${id}: case ${i}: "${op}" must be a string`);
+            } else if (op === "matches") {
+              try {
+                new RegExp(c[op]);
+              } catch {
+                errors.push(`node ${id}: case ${i}: invalid regex "${c[op]}"`);
+              }
+            }
+          }
+        });
+        if (defaultCount > 1) {
+          errors.push(`node ${id}: at most one default case`);
+        }
+      }
+      break;
+  }
+}
+
+/**
+ * Find a directed cycle among `ids` using `successors(id)`. Returns the cycle
+ * as a list of node ids (the repeated start node is NOT appended a second
+ * time) or null when the graph is acyclic.
+ */
+function findCycle(ids, successors) {
+  const WHITE = 0,
+    GRAY = 1,
+    BLACK = 2;
+  const color = new Map(ids.map((id) => [id, WHITE]));
+  const stack = [];
+  /** @param {string} id */
+  function dfs(id) {
+    color.set(id, GRAY);
+    stack.push(id);
+    for (const next of successors(id) ?? []) {
+      const c = color.get(next);
+      if (c === undefined) continue; // unknown node (already reported)
+      if (c === GRAY) {
+        const start = stack.indexOf(next);
+        return stack.slice(start);
+      }
+      if (c === WHITE) {
+        const found = dfs(next);
+        if (found) return found;
+      }
+    }
+    stack.pop();
+    color.set(id, BLACK);
+    return null;
+  }
+  for (const id of ids) {
+    if (color.get(id) === WHITE) {
+      const found = dfs(id);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Split / join pure semantics (shared by the runner and the unit tests)
+// ---------------------------------------------------------------------------
+
+/**
+ * Split a string on a delimiter (a plain string, or a REGEX SOURCE string).
+ * A delimiter of "" or whitespace-only means "split on whitespace runs".
+ * Returns a string[] (never throws).
+ *
+ * @param {string} text
+ * @param {string} delimiter
+ * @param {boolean} [trim] trim each part
+ * @param {boolean} [dropEmpty] drop empty parts
+ * @returns {string[]}
+ */
+export function splitValue(text, delimiter, trim = false, dropEmpty = false) {
+  const s = typeof text === "string" ? text : "";
+  let parts;
+  if (/^[ \t\r\n]*$/.test(delimiter ?? "")) {
+    parts = s.split(/\s+/);
+  } else {
+    // Try a regex source first (e.g. "-|,"); fall back to a literal split
+    // when it is not a valid pattern.
+    let re = null;
+    try {
+      re = new RegExp(delimiter);
+    } catch {
+      re = null;
+    }
+    parts = re ? s.split(re) : s.split(delimiter);
+  }
+  if (trim) parts = parts.map((p) => p.trim());
+  if (dropEmpty) parts = parts.filter((p) => p.length > 0);
+  return parts;
+}
+
+/**
+ * Join an array (or a single string) into one string with a delimiter.
+ * Non-array input is passed through (stringified). Never throws.
+ *
+ * @param {string | string[] | unknown} value
+ * @param {string} delimiter
+ * @returns {string}
+ */
+export function joinValue(value, delimiter) {
+  const d = typeof delimiter === "string" ? delimiter : "";
+  if (Array.isArray(value)) return value.map((x) => String(x)).join(d);
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return "";
+  return String(value);
+}
+
+// ---------------------------------------------------------------------------
+// Storage (project→global first-hit-wins, atomic save, env override)
+// ---------------------------------------------------------------------------
+
+/**
+ * The workflows tree. `LITTLE_CODER_WORKFLOWS_DIR` (test override) wins
+ * outright; otherwise the per-scope dirs are:
+ *   project: `<cwd>/.little-coder/workflows`
+ *   global : `~/.little-coder/workflows`
+ * A `~` prefix on the override is expanded to the home dir.
+ *
+ * @param {string} [cwd]
+ * @returns {{project: string, global: string, override: string | null}}
+ */
+export function workflowsDirs(cwd) {
+  const effCwd = cwd ?? process.cwd();
+  const overrideEnv = process.env.LITTLE_CODER_WORKFLOWS_DIR;
+  if (overrideEnv && overrideEnv.trim()) {
+    const v = overrideEnv.trim();
+    const expanded =
+      v === "~"
+        ? homedir()
+        : v.startsWith("~/") || v.startsWith("~\\")
+          ? join(homedir(), v.slice(2))
+          : v;
+    return { project: expanded, global: expanded, override: expanded };
+  }
+  return {
+    project: join(effCwd, ".little-coder", "workflows"),
+    global: join(homedir(), ".little-coder", "workflows"),
+    override: null,
+  };
+}
+
+/**
+ * List the `.json` file names in ONE dir by PRESENCE: valid name + regular
+ * file. Unlike listDirNames it does NOT parse — a malformed file still
+ * counts as present (its name owns the listing slot and shadows the global
+ * ENTRY); the loadability check is the caller's concern. Never throws.
+ *
+ * @param {string} dir
+ * @returns {string[]}
+ */
+function listDirFileNames(dir) {
+  const names = [];
+  try {
+    const st = statSync(dir);
+    if (!st.isDirectory()) return [];
+    for (const entry of readdirSync(dir)) {
+      if (!entry.endsWith(".json")) continue;
+      const name = entry.slice(0, -5);
+      if (!isValidWorkflowName(name)) continue;
+      try {
+        if (!statSync(join(dir, entry)).isFile()) continue;
+      } catch {
+        continue;
+      }
+      names.push(name);
+    }
+  } catch {
+    return [];
+  }
+  return names.sort();
+}
+
+/**
+ * List the LOADABLE workflow names in ONE dir: must end in `.json`, have a
+ * valid name, be a regular file, AND parse as a JSON object (malformed
+ * files are SKIPPED, never fatal — the dashboard's `workflow.list` must
+ * not crash on a half-written file).
+ *
+ * @param {string} dir
+ * @returns {string[]}
+ */
+function listDirNames(dir) {
+  const names = [];
+  for (const name of listDirFileNames(dir)) {
+    try {
+      const parsed = JSON.parse(
+        readFileSync(join(dir, `${name}.json`), "utf-8"),
+      );
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        continue;
+      }
+    } catch {
+      continue;
+    }
+    names.push(name);
+  }
+  return names;
+}
+
+/**
+ * Parse the raw trailing arguments of `/workflow <name> <rest>` (or a
+ * workflow's registered command binding). Pure, never throws.
+ *
+ * Rules:
+ * - empty / whitespace-only `rawArgs` → `{ args: {} }`
+ * - `rawArgs` starting with `{` → JSON-parsed as an OBJECT (the current
+ *   behavior; malformed JSON or a non-object is a clear error)
+ * - otherwise, when the workflow declares EXACTLY ONE arg → the raw string
+ *   (NOT JSON-parsed) is hoisted into that arg: with a single declared arg
+ *   "msg", `/workflow wf hello - world` sets `msg` to `hello - world`
+ * - otherwise → an error listing the declared arg names and the expected
+ *   JSON form
+ *
+ * @param {string | undefined} rawArgs
+ * @param {string[]} [argNames] declared arg names of the workflow
+ * @returns {{args: Record<string, string>, error?: string}}
+ */
+export function parseWorkflowArgs(rawArgs, argNames = []) {
+  const names = (Array.isArray(argNames) ? argNames : []).filter(
+    (n) => typeof n === "string",
+  );
+  const raw = typeof rawArgs === "string" ? rawArgs.trim() : "";
+  if (raw === "") return { args: {} };
+  if (raw.startsWith("{")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return {
+        args: {},
+        error: `invalid JSON: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      };
+    }
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      return {
+        args: {},
+        error: 'arguments must be a JSON object, e.g. {"q":"..."}',
+      };
+    }
+    /** @type {Record<string, string>} */
+    const args = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      args[k] = typeof v === "string" ? v : String(v);
+    }
+    return { args };
+  }
+  if (names.length === 1) return { args: { [names[0]]: raw } };
+  if (names.length > 1) {
+    const skeleton = `{${names.map((n) => `"${n}":"..."`).join(",")}}`;
+    return {
+      args: {},
+      error: `this workflow declares ${names.length} arguments (${names.join(
+        ", ",
+      )}) — pass a JSON object, e.g. ${skeleton}`,
+    };
+  }
+  return {
+    args: {},
+    error:
+      "this workflow declares no arguments — drop the extra text " +
+      "(or pass an explicit JSON object if you only meant to document it)",
+  };
+}
+
+/**
+ * List all visible workflows: the union of project + global, project
+ * first-hit-wins BY NAME (a `.json` file present in both owns the name —
+ * even when the project copy is malformed). The scope label follows the
+ * EFFECTIVE resolution loadWorkflow performs: "project" when the project
+ * file loads, "global" when it is malformed but the same-named global
+ * loads, and "project" (degenerate — loading it fails with a clear error)
+ * when neither loads. Under the LITTLE_CODER_WORKFLOWS_DIR override the
+ * tree is a single dir and every entry is "project". Never throws.
+ *
+ * @param {string} [cwd]
+ * @returns {{name: string, scope: "project"|"global"}[]}
+ */
+export function listWorkflows(cwd) {
+  const dirs = workflowsDirs(cwd);
+  // Override: project===global — the base listing is the whole answer and
+  // every entry is "project" (single dir, no fallback to label against).
+  if (dirs.override) {
+    /** @type {{name: string, scope: "project"|"global"}[]} */
+    const out = listDirNames(dirs.project).map((name) => ({
+      name,
+      scope: "project",
+    }));
+    return out;
+  }
+  // Project names are by file PRESENCE (a superset of listDirNames), so a
+  // malformed project file still owns its name in the listing.
+  const projectFiles = listDirFileNames(dirs.project);
+  const projectNames = new Set(projectFiles);
+  const globalFiles = listDirNames(dirs.global);
+  const loadableProject = new Set(listDirNames(dirs.project));
+  const loadableGlobal = new Set(globalFiles);
+  /** @type {{name: string, scope: "project"|"global"}[]} */
+  const out = [];
+  for (const name of projectFiles) {
+    // Label by effective resolution (must agree with loadWorkflow):
+    // "project" only when that file actually loads; a malformed project
+    // copy resolves to the loadable same-named global when one exists.
+    const scope =
+      loadableProject.has(name) || !loadableGlobal.has(name)
+        ? "project"
+        : "global";
+    out.push({ name, scope });
+  }
+  for (const name of globalFiles) {
+    if (projectNames.has(name)) continue; // project file owns the name
+    out.push({ name, scope: "global" });
+  }
+  return out;
+}
+
+/**
+ * Load one workflow by name. Walks project → global (a single dir when the
+ * LITTLE_CODER_WORKFLOWS_DIR override is set) and returns the first file
+ * that exists AND parses to a non-array object. A project file that is
+ * absent, unparseable, or parses to a non-object (bare scalar / array)
+ * does NOT shadow: resolution continues to the global dir. Returns the
+ * parsed document, or null when nothing loadable exists.
+ *
+ * @param {string | undefined} cwd
+ * @param {string} name
+ * @returns {object | null}
+ */
+export function loadWorkflow(cwd, name) {
+  if (!isValidWorkflowName(name)) return null;
+  const dirs = workflowsDirs(cwd);
+  // With the env override, project===global — check that dir once.
+  const dirsToCheck = dirs.override
+    ? [dirs.project]
+    : [dirs.project, dirs.global];
+  for (const dir of dirsToCheck) {
+    const p = join(dir, `${name}.json`);
+    try {
+      if (!existsSync(p)) continue;
+      const parsed = JSON.parse(readFileSync(p, "utf-8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+      // Unparseable or a non-object JSON value: treat as absent so a
+      // broken project file cannot shadow a loadable global.
+      continue;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/**
+ * The storage scope loadWorkflow(cwd, name) would resolve `name` from,
+ * or null when loadWorkflow would return null: "project" when the
+ * project-scope file is the one loadWorkflow would use (project
+ * first-hit-wins), else "global". Mirrors loadWorkflow's exact
+ * resolution — an absent, unparseable, or non-object project file falls
+ * through to global — so the two never disagree.
+ *
+ * @param {string | undefined} cwd
+ * @param {string} name
+ * @returns {"project" | "global" | null}
+ */
+export function workflowScope(cwd, name) {
+  if (!isValidWorkflowName(name)) return null;
+  const dirs = workflowsDirs(cwd);
+  // With the env override, project===global — check that dir once.
+  /** @type {["project" | "global", string][]} */
+  const scopes = dirs.override
+    ? [["project", dirs.project]]
+    : [
+        ["project", dirs.project],
+        ["global", dirs.global],
+      ];
+  for (const [scope, dir] of scopes) {
+    const p = join(dir, `${name}.json`);
+    try {
+      if (!existsSync(p)) continue;
+      const parsed = JSON.parse(readFileSync(p, "utf-8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return scope;
+      }
+      // Unparseable or a non-object JSON value: same fallthrough as
+      // loadWorkflow (never shadow a loadable global).
+      continue;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/**
+ * Save a workflow to a scope — PROJECT by default, or GLOBAL when
+ * `scope === "global"` (mkdir -p, atomic tmp+rename 0600).
+ * The name must already be valid (validateWorkflow enforces it). The
+ * register/unregister commands pass the scope in which the workflow was
+ * FOUND so they persist in place. Returns
+ * `{ ok: true, path }` or `{ ok: false, error }`. Never throws.
+ *
+ * @param {string | undefined} cwd
+ * @param {object} doc
+ * @param {"project"|"global"} [scope]
+ */
+export function saveWorkflow(cwd, doc, scope = "project") {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    return { ok: false, error: "workflow must be a JSON object" };
+  }
+  if (typeof doc.name !== "string" || !isValidWorkflowName(doc.name)) {
+    return { ok: false, error: "workflow name is invalid" };
+  }
+  const dirs = workflowsDirs(cwd);
+  const dir = scope === "global" ? dirs.global : dirs.project;
+  const p = join(dir, `${doc.name}.json`);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    atomicWriteJson(p, doc);
+    return { ok: true, path: p };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Delete a workflow from the scope that loadWorkflow would resolve (project
+ * first, then global). Returns `{ ok: true }` when a file was removed,
+ * `{ ok: false, error: "not found" }` when neither scope has it. Never throws.
+ *
+ * @param {string | undefined} cwd
+ * @param {string} name
+ */
+export function deleteWorkflow(cwd, name) {
+  if (!isValidWorkflowName(name)) {
+    return { ok: false, error: "workflow name is invalid" };
+  }
+  const dirs = workflowsDirs(cwd);
+  const candidates = dirs.override
+    ? [join(dirs.project, `${name}.json`)]
+    : [join(dirs.project, `${name}.json`), join(dirs.global, `${name}.json`)];
+  for (const p of candidates) {
+    try {
+      if (existsSync(p)) {
+        unlinkSync(p);
+        return { ok: true };
+      }
+    } catch {
+      return { ok: false, error: "delete failed" };
+    }
+  }
+  return { ok: false, error: "not found" };
+}
+
+// ---------------------------------------------------------------------------
+// Starter templates + code-snippet palette
+// ---------------------------------------------------------------------------
+
+/**
+ * Reference starter: research (RESEARCH subagent) → split on "-" (limit 2
+ * map) → review each part (REVIEW subagent) → join. Exactly the user's
+ * "split this string on -, process each part" request.
+ */
+export function splitReviewTemplate() {
+  return {
+    name: "split-review",
+    description:
+      "Research a target, split the findings on '-', review each part, and join the verdicts.",
+    version: WORKFLOW_VERSION,
+    args: {
+      target: { type: "string", required: true },
+    },
+    nodes: {
+      research: {
+        type: "subagent",
+        agent: "RESEARCH",
+        task: "Research {{args.target}}. Return your findings as a single line of key items separated by dashes (-).",
+      },
+      split: {
+        type: "split",
+        input: "research",
+        delimiter: "-",
+        trim: true,
+        dropEmpty: true,
+      },
+      review: {
+        type: "subagent",
+        agent: "REVIEW",
+        task: "Review the following item (item {{index}} of {{count}}): {{item}}. Return a short verdict.",
+      },
+      join: {
+        type: "join",
+        input: "review",
+        delimiter: "\n",
+      },
+    },
+    edges: [
+      { from: "research", to: "split", kind: "normal" },
+      { from: "split", to: "review", kind: "map", limit: 2 },
+      { from: "review", to: "join", kind: "normal" },
+    ],
+  };
+}
+
+/**
+ * Starter: plan → dual parallel review → final. Demonstrates a MERGE node
+ * (the `final` subagent takes BOTH reviewers as wired inputs).
+ */
+export function planDualReviewFinalTemplate() {
+  return {
+    name: "plan-dual-review-final",
+    description:
+      "Plan a change, run two independent reviews in parallel, and synthesize a final answer.",
+    version: WORKFLOW_VERSION,
+    args: {
+      change: { type: "string", required: true },
+    },
+    nodes: {
+      plan: {
+        type: "subagent",
+        agent: "PLAN",
+        task: "Produce a concrete plan for: {{args.change}}. End with a summary line.",
+      },
+      reviewA: {
+        type: "subagent",
+        agent: "REVIEW",
+        task: "Adversarially review this plan for correctness and gaps:\n\n{{plan}}",
+      },
+      reviewB: {
+        type: "subagent",
+        agent: "REVIEW-PLAN",
+        task: "Review this plan for feasibility and over-engineering:\n\n{{plan}}",
+      },
+      final: {
+        type: "subagent",
+        agent: "COMPOSE",
+        task: "Synthesize the final answer from the plan and both reviews.\n\nPlan:\n{{plan}}\n\nReview A:\n{{reviewA}}\n\nReview B:\n{{reviewB}}",
+      },
+    },
+    edges: [
+      { from: "plan", to: "reviewA", kind: "normal" },
+      { from: "plan", to: "reviewB", kind: "normal" },
+      { from: "plan", to: "final", kind: "normal" },
+      { from: "reviewA", to: "final", kind: "normal" },
+      { from: "reviewB", to: "final", kind: "normal" },
+    ],
+  };
+}
+
+/**
+ * Starter: route a request by kind via a `switch` node (one code node reads
+ * args.kind, the switch branches bug / feature / default onto three code
+ * sinks). Demonstrates case operators + labeled outgoing edges; the
+ * unchosen branches are pruned at run time (their nodes never run).
+ */
+export function triageTemplate() {
+  return {
+    name: "triage",
+    description:
+      "Route a request by kind: a switch branches on args.kind (bug / feature / default).",
+    version: WORKFLOW_VERSION,
+    args: {
+      kind: { type: "string", default: "other" },
+      detail: { type: "string", default: "" },
+    },
+    nodes: {
+      read: {
+        type: "code",
+        code: "(ctx) => ctx.args.kind",
+      },
+      route: {
+        type: "switch",
+        input: "{{read}}",
+        cases: [
+          { label: "bug", equals: "bug" },
+          { label: "feature", equals: "feature" },
+          { label: "other", default: true },
+        ],
+      },
+      bug: {
+        type: "code",
+        code: "(ctx) => 'bug: ' + ctx.args.detail",
+      },
+      feature: {
+        type: "code",
+        code: "(ctx) => 'feature: ' + ctx.args.detail",
+      },
+      other: {
+        type: "code",
+        code: "(ctx) => 'untriaged (' + ctx.inputs.read + '): ' + ctx.args.detail",
+      },
+    },
+    edges: [
+      { from: "read", to: "route", kind: "normal" },
+      { from: "route", to: "bug", kind: "normal", label: "bug" },
+      { from: "route", to: "feature", kind: "normal", label: "feature" },
+      { from: "route", to: "other", kind: "normal", label: "other" },
+    ],
+  };
+}
+
+/** The bundled starter templates (id → doc). */
+export function starterTemplates() {
+  return {
+    "split-review": splitReviewTemplate(),
+    "plan-dual-review-final": planDualReviewFinalTemplate(),
+    triage: triageTemplate(),
+  };
+}
+
+/**
+ * Pre-defined code-snippet palette for `code` nodes. Each body is a function
+ * expression receiving `ctx` (args, inputs, and — in map mode — item/
+ * index/count) and returning a string / string[] / JSON-serializable value.
+ * The editor offers these as one-click snippets.
+ */
+export function codeSnippetPalette() {
+  return [
+    {
+      id: "split-delimiter",
+      label: "Split on delimiter",
+      description: "Split ctx.inputs[<node>] on a delimiter into a string[].",
+      code: "(ctx) => ctx.inputs[Object.keys(ctx.inputs)[0]].split('-').map(s => s.trim()).filter(Boolean)",
+    },
+    {
+      id: "join",
+      label: "Join inputs",
+      description: "Join all wired inputs with a newline.",
+      code: "(ctx) => Object.values(ctx.inputs).map(v => (Array.isArray(v) ? v.join('\\n') : v)).join('\\n')",
+    },
+    {
+      id: "filter-lines",
+      label: "Filter lines",
+      description: "Keep only non-empty lines of the first input.",
+      code: "(ctx) => String(Object.values(ctx.inputs)[0] ?? '').split('\\n').filter(l => l.trim().length > 0)",
+    },
+    {
+      id: "uppercase",
+      label: "Uppercase",
+      description: "Uppercase the first wired input.",
+      code: "(ctx) => String(Object.values(ctx.inputs)[0] ?? '').toUpperCase()",
+    },
+    {
+      id: "map-identity",
+      label: "Pass through item (map)",
+      description: "In a map fan-out, return the current item unchanged.",
+      code: "(ctx) => ctx.item",
+    },
+    {
+      id: "prepend-index",
+      label: "Prefix with index (map)",
+      description: "In a map fan-out, prefix each item with its 1-based index.",
+      code: "(ctx) => `${ctx.index + 1}. ${ctx.item}`",
+    },
+  ];
+}

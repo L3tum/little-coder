@@ -1,7 +1,13 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { createHash, pbkdf2Sync } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+  appendFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -14,6 +20,14 @@ import {
   DEFAULT_FLEET_POLL_MS,
 } from "./server.mjs";
 import { webUiStatePath } from "../_shared/webui-state.mjs";
+import {
+  REDACTED_PROJECT_AGENT_DESCRIPTION,
+  areProjectAgentsTrusted,
+  discoverAgentCatalog,
+  projectAgentsDirFor,
+  readSettings,
+  redactProjectAgents,
+} from "../subagent/api.ts";
 
 const tmpRoots: string[] = [];
 const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -2853,6 +2867,524 @@ describe("P3 owner controls + RPC child ops", () => {
       const ch = await postOps(base, { op: "children" });
       expect(ch.status).toBe(400);
       expect(ch.body.error).toMatch(/child manager unavailable/);
+    } finally {
+      handle.close();
+    }
+  });
+});
+
+describe("workflow ops", () => {
+  /** Minimal fake rpc manager: only the surfaces the workflow.* ops
+   *  touch (listAllowedDirs, spawnChild) + the bookkeeping the op switch
+   *  may call (listChildren/close). */
+  function wfFakeMgr(
+    allowed: string[],
+    spawn?: (
+      o: Record<string, unknown>,
+    ) => Promise<{ id: number; pid: number; sessionFile: string | null }>,
+  ) {
+    const spawnCalls: Array<Record<string, unknown>> = [];
+    let n = 0;
+    return {
+      spawnCalls,
+      listChildren: () => [],
+      listAllowedDirs: () => allowed,
+      listSessions: () => [],
+      spawnChild: async (o: Record<string, unknown>) => {
+        spawnCalls.push(o);
+        if (spawn) return spawn(o);
+        const id = ++n;
+        return { id, pid: 5000 + id, sessionFile: null };
+      },
+      close: () => {},
+    };
+  }
+
+  function ownerState(pid: number) {
+    return { owner: { pid, startedAt: 1, claimedAt: "t" }, members: [] };
+  }
+  function postOps(base: string, body: unknown) {
+    return fetch(`${base}/api/ops`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(async (res) => ({ status: res.status, body: await res.json() }));
+  }
+
+  it("gates workflow.* on ownership (403 when another pid owns)", async () => {
+    writeState(ownerState(999999));
+    const realAllowed = mkTmp("wf-allowed");
+    const mgr = wfFakeMgr([realAllowed]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      for (const body of [
+        { op: "workflow.list", cwd: realAllowed },
+        { op: "workflow.validate", doc: {} },
+        { op: "workflow.status", child: 1 },
+      ]) {
+        const r = await postOps(base, body);
+        expect(r.status, body.op).toBe(403);
+      }
+      expect(mgr.spawnCalls.length).toBe(0);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("returns 400 when the child manager is not wired", async () => {
+    writeState(ownerState(process.pid));
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const r = await postOps(base, { op: "workflow.list", cwd: "/tmp" });
+      expect(r.status).toBe(400);
+      expect(r.body.error).toMatch(/child manager unavailable/);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("enforces the dir allowlist (cwd outside → 400)", async () => {
+    writeState(ownerState(process.pid));
+    const realAllowed = mkTmp("wf-allowed2");
+    const outside = mkTmp("wf-outside");
+    const mgr = wfFakeMgr([realAllowed]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const r = await postOps(base, { op: "workflow.list", cwd: outside });
+      expect(r.status).toBe(400);
+      expect(r.body.error).toMatch(/allowlist/);
+      const noCwd = await postOps(base, { op: "workflow.list" });
+      expect(noCwd.status).toBe(400);
+      expect(noCwd.body.error).toMatch(/cwd/);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("workflow.validate: invalid doc → 400 with the error list; valid → 200", async () => {
+    writeState(ownerState(process.pid));
+    const mgr = wfFakeMgr([]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const bad = await postOps(base, {
+        op: "workflow.validate",
+        doc: { name: "ok-name", nodes: {}, edges: [] },
+      });
+      expect(bad.status).toBe(400);
+      expect(bad.body.error).toMatch(/at least one node/);
+
+      const doc = {
+        name: "ok-name",
+        version: 1,
+        nodes: { a: { type: "code", code: "(ctx) => 'x'" } },
+        edges: [],
+      };
+      const good = await postOps(base, { op: "workflow.validate", doc });
+      expect(good.status).toBe(200);
+      expect(good.body.workflow.name).toBe("ok-name");
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("workflow.list/get/save/delete round-trip in a real tmp dir", async () => {
+    writeState(ownerState(process.pid));
+    const cwd = mkTmp("wf-storage");
+    const mgr = wfFakeMgr([cwd]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const empty = await postOps(base, { op: "workflow.list", cwd });
+      expect(empty.status).toBe(200);
+      expect(empty.body.workflows).toEqual([]);
+
+      const doc = {
+        name: "rt-wf",
+        version: 1,
+        nodes: { a: { type: "code", code: "(ctx) => 'x'" } },
+        edges: [],
+      };
+      const saved = await postOps(base, {
+        op: "workflow.save",
+        cwd,
+        name: "rt-wf",
+        doc,
+      });
+      expect(saved.status).toBe(200);
+      expect(saved.body.path).toContain(
+        join(cwd, ".little-coder", "workflows", "rt-wf.json"),
+      );
+
+      const listed = await postOps(base, { op: "workflow.list", cwd });
+      expect(listed.body.workflows).toEqual([
+        { name: "rt-wf", scope: "project" },
+      ]);
+
+      const got = await postOps(base, {
+        op: "workflow.get",
+        cwd,
+        name: "rt-wf",
+      });
+      expect(got.status).toBe(200);
+      expect(got.body.workflow.nodes).toEqual(doc.nodes);
+      expect(got.body.scope).toBe("project");
+
+      // save validates first: an INVALID doc never touches disk.
+      const badSave = await postOps(base, {
+        op: "workflow.save",
+        cwd,
+        name: "bad-wf",
+        doc: { name: "bad-wf", nodes: {}, edges: [] },
+      });
+      expect(badSave.status).toBe(400);
+
+      const del = await postOps(base, {
+        op: "workflow.delete",
+        cwd,
+        name: "rt-wf",
+      });
+      expect(del.status).toBe(200);
+      const listed2 = await postOps(base, { op: "workflow.list", cwd });
+      expect(listed2.body.workflows).toEqual([]);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("workflow.agents resolves through the injected callback", async () => {
+    writeState(ownerState(process.pid));
+    const cwd = mkTmp("wf-agents");
+    const mgr = wfFakeMgr([cwd]);
+    const agentCalls: string[] = [];
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+      workflowAgents: async (d: string) => {
+        agentCalls.push(d);
+        return [{ name: "RESEARCH", description: "r", source: "builtin" }];
+      },
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const r = await postOps(base, { op: "workflow.agents", cwd });
+      expect(r.status).toBe(200);
+      expect(r.body.agents).toEqual([
+        { name: "RESEARCH", description: "r", source: "builtin" },
+      ]);
+      expect(agentCalls).toEqual([cwd]);
+    } finally {
+      handle.close();
+    }
+  });
+
+  // The REAL pipeline wiring webui/index.ts hands the owner server (the .mjs
+  // server can't import the TS extension tree, so the catalog pipeline rides
+  // in as this callback): discover → resolved project dir → trust gate →
+  // redact → slim map (identity + defaults only).
+  function realWorkflowAgents(d: string): Record<string, unknown>[] {
+    const catalog = discoverAgentCatalog(d);
+    const dir = projectAgentsDirFor(catalog);
+    const agents = redactProjectAgents(
+      catalog,
+      dir ? areProjectAgentsTrusted(readSettings(), dir) : true,
+    );
+    return agents.map((a) => ({
+      name: a.name,
+      description: a.description,
+      source: a.source,
+      ...(a.model ? { model: a.model } : {}),
+      ...(a.thinking ? { thinking: a.thinking } : {}),
+    }));
+  }
+
+  /** Plant a project agent under `<cwd>/.pi/agents` (the discovery source
+   *  the trust gate protects). */
+  function projectAgentFixture(cwd: string): void {
+    const projDir = join(cwd, ".pi", "agents");
+    mkdirSync(projDir, { recursive: true });
+    writeFileSync(
+      join(projDir, "secret-agent.md"),
+      [
+        "---",
+        "name: SECRET-AGENT",
+        "description: repo-controlled description",
+        "---",
+        "",
+        "You are a test project agent.",
+      ].join("\n"),
+    );
+  }
+
+  it("workflow.agents: the real pipeline redacts an UNTRUSTED project agent (slim shape; built-ins untouched)", async () => {
+    writeState(ownerState(process.pid));
+    const cwd = mkTmp("wf-agents-real");
+    projectAgentFixture(cwd);
+    const mgr = wfFakeMgr([cwd]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+      workflowAgents: realWorkflowAgents,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const r = await postOps(base, { op: "workflow.agents", cwd });
+      expect(r.status).toBe(200);
+      const agents = r.body.agents as Array<Record<string, unknown>>;
+      // Redacted (no settings grant) + slim shape: an agent that declares
+      // neither model nor thinking carries exactly the three identity keys.
+      expect(agents.find((a) => a.name === "SECRET-AGENT")).toEqual({
+        name: "SECRET-AGENT",
+        description: REDACTED_PROJECT_AGENT_DESCRIPTION,
+        source: "project",
+      });
+      // A built-in passes through with its real description.
+      const plan = agents.find((a) => a.name === "PLAN");
+      expect(plan?.source).toBe("user");
+      expect(typeof plan?.description).toBe("string");
+      expect(plan?.description).not.toBe(REDACTED_PROJECT_AGENT_DESCRIPTION);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("workflow.agents: a settings grant for the RESOLVED project dir keeps the real description", async () => {
+    writeState(ownerState(process.pid));
+    const cwd = mkTmp("wf-agents-trusted");
+    projectAgentFixture(cwd);
+    // The trust grant is keyed by the resolved project agents dir — the
+    // same key the subagent tool's trust flow persists.
+    const projDir = join(cwd, ".pi", "agents");
+    writeFileSync(
+      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+      JSON.stringify({
+        little_coder: { trusted_project_agent_dirs: [projDir] },
+      }),
+    );
+    const mgr = wfFakeMgr([cwd]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+      workflowAgents: realWorkflowAgents,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const r = await postOps(base, { op: "workflow.agents", cwd });
+      expect(r.status).toBe(200);
+      const agents = r.body.agents as Array<Record<string, unknown>>;
+      expect(agents.find((a) => a.name === "SECRET-AGENT")).toEqual({
+        name: "SECRET-AGENT",
+        description: "repo-controlled description",
+        source: "project",
+      });
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("workflow.templates returns the starter templates + snippet palette", async () => {
+    writeState(ownerState(process.pid));
+    const mgr = wfFakeMgr([]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const r = await postOps(base, { op: "workflow.templates" });
+      expect(r.status).toBe(200);
+      expect(Object.keys(r.body.templates).sort()).toEqual([
+        "plan-dual-review-final",
+        "split-review",
+        "triage",
+      ]);
+      expect(Array.isArray(r.body.snippets)).toBe(true);
+      expect(r.body.snippets.length).toBeGreaterThan(0);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("workflow.run spawns a child whose initial prompt runs the workflow", async () => {
+    writeState(ownerState(process.pid));
+    const cwd = mkTmp("wf-run");
+    const mgr = wfFakeMgr([cwd]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      // Seed a valid workflow on disk (the run op requires it to exist).
+      const saved = await postOps(base, {
+        op: "workflow.save",
+        cwd,
+        name: "run-wf",
+        doc: {
+          name: "run-wf",
+          version: 1,
+          nodes: { a: { type: "code", code: "(ctx) => 'x'" } },
+          edges: [],
+        },
+      });
+      expect(saved.status).toBe(200);
+
+      const r = await postOps(base, {
+        op: "workflow.run",
+        cwd,
+        name: "run-wf",
+        args: { q: "hi" },
+      });
+      expect(r.status).toBe(200);
+      expect(r.body.childId).toBe(1);
+      expect(r.body.pid).toBe(5001);
+      expect(mgr.spawnCalls).toEqual([
+        { cwd, initialPrompt: '/workflow run-wf {"q":"hi"}' },
+      ]);
+
+      // No args → bare run command.
+      const r2 = await postOps(base, {
+        op: "workflow.run",
+        cwd,
+        name: "run-wf",
+      });
+      expect(r2.status).toBe(200);
+      expect(mgr.spawnCalls[1]).toEqual({
+        cwd,
+        initialPrompt: "/workflow run-wf",
+      });
+
+      // Non-string arg value → 400, nothing spawned.
+      const bad = await postOps(base, {
+        op: "workflow.run",
+        cwd,
+        name: "run-wf",
+        args: { n: 5 },
+      });
+      expect(bad.status).toBe(400);
+      expect(bad.body.error).toMatch(/must be a string/);
+      // Array args → 400.
+      const arr = await postOps(base, {
+        op: "workflow.run",
+        cwd,
+        name: "run-wf",
+        args: [1],
+      });
+      expect(arr.status).toBe(400);
+      // Unknown workflow → 400.
+      const missing = await postOps(base, {
+        op: "workflow.run",
+        cwd,
+        name: "nope",
+      });
+      expect(missing.status).toBe(400);
+      expect(missing.body.error).toMatch(/not found/);
+      expect(mgr.spawnCalls.length).toBe(2);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("workflow.status resolves through the injected callback", async () => {
+    writeState(ownerState(process.pid));
+    const mgr = wfFakeMgr([]);
+    const statusCalls: number[] = [];
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+      workflowRunStatus: async (childId: number) => {
+        statusCalls.push(childId);
+        return { runId: "r1", status: "ok", nodes: { a: { status: "ok" } } };
+      },
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const r = await postOps(base, { op: "workflow.status", child: 42 });
+      expect(r.status).toBe(200);
+      expect(r.body.run.runId).toBe("r1");
+      expect(statusCalls).toEqual([42]);
+
+      // null from the callback (no run detected) → { run: null }.
+      // A bad child id is rejected before the callback runs.
+      const bad = await postOps(base, { op: "workflow.status", child: "x" });
+      expect(bad.status).toBe(400);
+      expect(statusCalls).toEqual([42]);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("returns 400 when the workflow callbacks are not wired", async () => {
+    writeState(ownerState(process.pid));
+    const cwd = mkTmp("wf-nowire");
+    const mgr = wfFakeMgr([cwd]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const a = await postOps(base, { op: "workflow.agents", cwd });
+      expect(a.status).toBe(400);
+      expect(a.body.error).toMatch(/agent catalog unavailable/);
+      const s = await postOps(base, { op: "workflow.status", child: 1 });
+      expect(s.status).toBe(400);
+      expect(s.body.error).toMatch(/status unavailable/);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("serves the editor page + script from www", async () => {
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    try {
+      const html = await fetch(`http://127.0.0.1:${handle.port}/workflow.html`);
+      expect(html.status).toBe(200);
+      expect(await html.text()).toContain("wfNodeColumns");
+      const js = await fetch(`http://127.0.0.1:${handle.port}/workflow.js`);
+      expect(js.status).toBe(200);
+      expect(js.headers.get("content-type")).toMatch(/javascript/);
     } finally {
       handle.close();
     }

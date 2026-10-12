@@ -31,7 +31,9 @@
  *      - `<sessionDir>/<runId>/phases/<phase>.txt` — the preserved output
  *        of every COMPLETED phase (0600, atomic, byte-capped): the input a
  *        pipeline resume (/pipeline-resume) feeds back in place of re-running
- *        that phase;
+ *        that phase. Workflow runs reuse the SAME sidecar layout for their
+ *        per-NODE outputs (`<nodeId>.txt`, JSON-encoded string | string[]) —
+ *        the input /workflow-resume reuses instead of re-running the node;
  *      - `<root>/notified.json`                 — the runIds the
  *        interruption notification has already fired for, so a crash
  *        notifies once instead of on every session start.
@@ -71,6 +73,16 @@ import { atomicWriteJson, atomicWriteText } from "./settings-write.mjs";
 export const CUSTOM_TYPE_DELEGATION = "subagent:delegation";
 /** Custom entry type for pipeline run-state (mode-commands pipelines). */
 export const CUSTOM_TYPE_RUN_STATE = "pipeline:run-state";
+/**
+ * Custom entry type for WORKFLOW run-state (the workflow-runner extension).
+ * Distinct from `pipeline:run-state` so the shared in-branch scan can tell a
+ * user-defined workflow run from a built-in pipeline run: both appear in the
+ * interrupted list, but they resume through DIFFERENT commands — pipelines
+ * via /pipeline-resume (per-phase reuse, resumableRunsInBranch), workflows
+ * via /workflow-resume (per-NODE output reuse, resumableWorkflowRunsInBranch).
+ * See runStateData / resumableRunsInBranch.
+ */
+export const CUSTOM_TYPE_WORKFLOW_RUN_STATE = "workflow:run-state";
 
 /**
  * Data shape of a `subagent:delegation` entry (one per subagent tool run).
@@ -108,7 +120,13 @@ export interface RunStateEntryData {
   command: string;
   /** "start" | a phase label | "resume" | "end". */
   phase: string;
-  status: "running" | "ok" | "failed";
+  /**
+   * "running" (in flight) | "ok" | "failed" | "rejected". "rejected" is a
+   * WORKFLOW terminal state only: a `gate` node the user declined (or that
+   * timed out / had no UI) ends the run deliberately — neither a success nor
+   * an error. Built-in pipelines never emit it.
+   */
+  status: "running" | "ok" | "failed" | "rejected";
   transcriptPath?: string;
   error?: string;
   cwd?: string;
@@ -228,6 +246,23 @@ export function sessionDelegationDir(
 }
 
 /** On-disk run-state marker (the crash-recovery "start/terminal file"). */
+/**
+ * Per-node progress for a WORKFLOW run (the `workflow:run-state` marker).
+ * The web dashboard's run-status strip renders one row per node from this
+ * map; built-in pipeline runs never set it. `status` mirrors the node's
+ * execution outcome: "running" while in flight, "ok" on success,
+ * "skipped" when the node lives on a switch branch that was not taken
+ * (it never runs), "failed" on a node error, "rejected" when a gate the
+ * user declined (or had no UI for) ends the run. `at` is the ISO time of
+ * the transition; `error` is the node's error message (truncated by the
+ * writer) for failed nodes.
+ */
+export interface WorkflowNodeRunState {
+  status: "running" | "ok" | "skipped" | "failed" | "rejected";
+  at?: string;
+  error?: string;
+}
+
 export interface RunState {
   runId: string;
   command: string;
@@ -237,7 +272,8 @@ export interface RunState {
    * `commandArgs`. */
   prompt: string;
   cwd: string;
-  status: "running" | "ok" | "failed";
+  /** "running" | "ok" | "failed" | "rejected" (workflow gate decline). */
+  status: "running" | "ok" | "failed" | "rejected";
   startedAt: string;
   updatedAt: string;
   /** Last phase reached (phase entries live in the session ledger). */
@@ -265,6 +301,25 @@ export interface RunState {
   completedPhases?: Record<string, string>;
   /** ISO time of the most recent /pipeline-resume attempt (audit aid). */
   resumedAt?: string;
+  /**
+   * WORKFLOW runs only: the EFFECTIVE run args (declared defaults applied),
+   * persisted so /workflow-resume can re-run with identical `{{args.*}}`
+   * resolution. Additive-only: pipeline markers never set it.
+   */
+  workflowArgs?: Record<string, string>;
+  /**
+   * WORKFLOW runs only: the runId this run resumed from (a /workflow-resume
+   * run records it; the fresh run gets its own new runId). Additive-only.
+   */
+  resumedFrom?: string;
+  /**
+   * WORKFLOW runs only: node id → per-node progress (see
+   * WorkflowNodeRunState). Updated as each node starts and finishes so the
+   * web dashboard can render a live node-status strip. Additive-only: the
+   * runner writes it for every run (an empty object at start), readers must
+   * tolerate its absence (pre-node-status markers).
+   */
+  nodes?: Record<string, WorkflowNodeRunState>;
 }
 
 /**
@@ -307,6 +362,105 @@ export function readRunState(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The newest WORKFLOW run-state marker under a session delegation dir:
+ * the parsed marker (or null) plus the WINNING marker's path + mtimeMs
+ * (both null when no marker won). The path/mtimeMs pair exists so a
+ * caller that POLLS this (the webui's ~1/s run-status strip) can gate
+ * repeated full scans on mtimes: while the dir's mtime AND the winner's
+ * mtime are unchanged, a cached parse is still valid — a NEW run always
+ * mints a fresh `<runId>/` subdir (writeRunState mkdirs it on first
+ * write, which bumps the dir's mtime), and a live run's in-place
+ * state.json updates change only the winner's mtime.
+ *
+ * Two-phase: (1) stat every `<runId>/state.json` (cheap — no parse),
+ * (2) read + parse NEWEST mtime first, returning the first parsed marker
+ * whose `command` is "workflow". Non-workflow markers (pipeline runs
+ * share the dir shape) are skipped, as are unreadable / malformed /
+ * mid-write markers. Never throws: any failure resolves to value:null
+ * (the caller's strip then shows "no run detected").
+ *
+ * Winner selection is DETERMINISTIC: candidates are ordered by mtime
+ * descending, and EQUAL mtimes (coarse-granularity filesystems, two
+ * runs started in the same millisecond) tie-break on the run-dir name —
+ * the lexicographically GREATER name wins. Run ids are
+ * `epochMillis-<random hex>` (makeRunId): the fixed-width epoch prefix
+ * makes name order equal chronological order for runs started in
+ * different milliseconds, so the greater name IS the later run there;
+ * only a same-millisecond pair relies on the random suffix, where the
+ * winner is a stable choice (not necessarily the later run). That
+ * stability is the invariant the webui's mtime-gated cache
+ * (latestWorkflowMarker) depends on — it keys its cached winner
+ * identity (path + mtime) on this scan, and a readdir-order-dependent
+ * tie-break would make the dashboard's "newest run" flip between
+ * rescans.
+ *
+ * @param {string | null | undefined} dir session delegation dir
+ * @returns {value, path, mtimeMs} parsed marker + winning path/mtime, all
+ *   null when no workflow marker won (or the dir is unreadable/absent)
+ */
+export function newestWorkflowRunMarkerMeta(dir: string | null | undefined): {
+  value: Record<string, unknown> | null;
+  path: string | null;
+  mtimeMs: number | null;
+} {
+  const none = { value: null, path: null, mtimeMs: null };
+  try {
+    if (!dir) return none;
+    const candidates: { name: string; path: string; mtimeMs: number }[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      try {
+        const p = join(dir, entry.name, "state.json");
+        const st = statSync(p);
+        if (st.isFile())
+          candidates.push({ name: entry.name, path: p, mtimeMs: st.mtimeMs });
+      } catch {
+        /* no marker in this run dir */
+      }
+    }
+    // mtime descending; on EQUAL mtimes the lexicographically greater
+    // run-dir name wins (the deterministic tie-break documented above).
+    candidates.sort(
+      (a, b) =>
+        b.mtimeMs - a.mtimeMs ||
+        (a.name < b.name ? 1 : a.name > b.name ? -1 : 0),
+    );
+    for (const c of candidates) {
+      try {
+        const data = JSON.parse(readFileSync(c.path, "utf8")) as Record<
+          string,
+          unknown
+        >;
+        if (data && typeof data === "object" && data.command === "workflow") {
+          return { value: data, path: c.path, mtimeMs: c.mtimeMs };
+        }
+      } catch {
+        /* skip unreadable / mid-write markers */
+      }
+    }
+    return none;
+  } catch {
+    return none;
+  }
+}
+
+/**
+ * The newest WORKFLOW run-state marker under a session delegation dir,
+ * or null. Value-only view of newestWorkflowRunMarkerMeta (the webui
+ * polls the meta variant so it can mtime-gate its reads; every other
+ * consumer — /workflow-status, the workflow runner — only needs the
+ * parsed doc).
+ *
+ * @param {string | null | undefined} dir session delegation dir
+ * @returns {Record<string, unknown> | null}
+ */
+export function newestWorkflowRunMarker(
+  dir: string | null | undefined,
+): Record<string, unknown> | null {
+  return newestWorkflowRunMarkerMeta(dir).value;
 }
 
 // ---------------------------------------------------------------------------
@@ -726,13 +880,22 @@ interface BranchRunInfo {
   commandArgs?: string;
   lastPhase: string;
   /**
+   * True when the run is a WORKFLOW run (`workflow:run-state` entries) rather
+   * than a built-in pipeline run (`pipeline:run-state`). The two families
+   * resume through different commands: pipelines via /pipeline-resume
+   * (resumableRunsInBranch filters workflows OUT), workflows via
+   * /workflow-resume (resumableWorkflowRunsInBranch); interruptedRunsInBranch
+   * keeps both. Determined from the run's first run-state entry's customType.
+   */
+  isWorkflow: boolean;
+  /**
    * The status of the run's LAST entry when it is a terminal end entry —
    * last-entry-wins: a /pipeline-resume attempt appends a `resume` entry
    * AFTER a previous `end` entry, which reopens the run; while that attempt
    * is in flight (or after it crashes) the run is interrupted again, and a
    * resumed run that completes ends with its new `end` entry.
    */
-  terminalStatus?: "ok" | "failed";
+  terminalStatus?: "ok" | "failed" | "rejected";
 }
 
 interface BranchEntryLike {
@@ -741,14 +904,25 @@ interface BranchEntryLike {
   data?: unknown;
 }
 
-function runStateData(entry: BranchEntryLike): RunStateEntryData | undefined {
+/**
+ * The data + kind of a run-state ledger entry, for BOTH run-state types
+ * (`pipeline:run-state` and `workflow:run-state`). Unknown custom types and
+ * malformed data are ignored (return undefined). `isWorkflow` tells the
+ * caller which type the entry was, so the scan can route workflow runs to
+ * /workflow-resume recovery instead of /pipeline-resume.
+ */
+function runStateData(
+  entry: BranchEntryLike,
+): { data: RunStateEntryData; isWorkflow: boolean } | undefined {
   if (!entry || typeof entry !== "object") return undefined;
   if (entry.type !== "custom") return undefined;
-  if (entry.customType !== CUSTOM_TYPE_RUN_STATE) return undefined;
+  const isWorkflow = entry.customType === CUSTOM_TYPE_WORKFLOW_RUN_STATE;
+  const isPipeline = entry.customType === CUSTOM_TYPE_RUN_STATE;
+  if (!isWorkflow && !isPipeline) return undefined;
   const d = entry.data;
   if (!d || typeof d !== "object") return undefined;
   if (typeof (d as RunStateEntryData).runId !== "string") return undefined;
-  return d as RunStateEntryData;
+  return { data: d as RunStateEntryData, isWorkflow };
 }
 
 /**
@@ -769,14 +943,20 @@ function scanRunsInBranch(branch: readonly unknown[]): BranchRunInfo[] {
   const seenSet = new Set<string>();
   const meta = new Map<
     string,
-    { command?: string; label?: string; commandArgs?: string }
+    {
+      command?: string;
+      label?: string;
+      commandArgs?: string;
+      isWorkflow: boolean;
+    }
   >();
   const lastEntry = new Map<string, { phase?: unknown; status?: unknown }>();
   const lastPhase = new Map<string, string>();
 
   for (const entry of branch ?? []) {
-    const d = runStateData(entry as BranchEntryLike);
-    if (!d) continue;
+    const rs = runStateData(entry as BranchEntryLike);
+    if (!rs) continue;
+    const d = rs.data;
     if (!seenSet.has(d.runId)) {
       seenSet.add(d.runId);
       firstSeen.push(d.runId);
@@ -786,6 +966,7 @@ function scanRunsInBranch(branch: readonly unknown[]): BranchRunInfo[] {
         label: typeof d.label === "string" ? d.label : undefined,
         commandArgs:
           typeof d.commandArgs === "string" ? d.commandArgs : undefined,
+        isWorkflow: rs.isWorkflow,
       });
     }
     lastEntry.set(d.runId, { phase: d.phase, status: d.status });
@@ -800,10 +981,20 @@ function scanRunsInBranch(branch: readonly unknown[]): BranchRunInfo[] {
   }
 
   return firstSeen.map((runId) => {
-    const m = meta.get(runId) ?? {};
+    // firstSeen and meta are kept in lockstep (a runId is pushed to
+    // firstSeen only when its meta is set), so this fallback is defensive
+    // only — but it must carry the FULL value shape (a required `isWorkflow`
+    // plus the optional fields) for the union to type-check.
+    const m = meta.get(runId) ?? {
+      command: undefined,
+      label: undefined,
+      commandArgs: undefined,
+      isWorkflow: false,
+    };
     const le = lastEntry.get(runId) ?? {};
     const terminalStatus =
-      le.phase === "end" && (le.status === "ok" || le.status === "failed")
+      le.phase === "end" &&
+      (le.status === "ok" || le.status === "failed" || le.status === "rejected")
         ? le.status
         : undefined;
     return {
@@ -813,6 +1004,7 @@ function scanRunsInBranch(branch: readonly unknown[]): BranchRunInfo[] {
       commandArgs: m.commandArgs,
       lastPhase: lastPhase.get(runId) ?? "start",
       terminalStatus,
+      isWorkflow: m.isWorkflow === true,
     };
   });
 }
@@ -850,16 +1042,20 @@ export function interruptedRunsInBranch(
  * Scan a session branch for all runs /pipeline-resume can continue:
  * interrupted runs (no terminal end entry) plus gracefully failed runs
  * (terminal end "failed"). Completed runs (end "ok") are excluded.
- * `label`/`commandArgs` (when the run's start entry carries them) let the
- * command list runs and feed a resume without the user retyping anything;
- * pre-resume runs lack `commandArgs` and the command falls back to
- * "restart from scratch" for them. Never throws on malformed entries.
+ * WORKFLOW runs are ALWAYS excluded — they are a separate resume family
+ * with per-NODE (not per-phase) reuse: /workflow-resume →
+ * resumableWorkflowRunsInBranch; workflow runs are still surfaced via
+ * interruptedRunsInBranch. `label`/`commandArgs` (when the run's start
+ * entry carries them) let the command list runs and feed a resume without
+ * the user retyping anything; pre-resume runs lack `commandArgs` and the
+ * command falls back to "restart from scratch" for them. Never throws on
+ * malformed entries.
  */
 export function resumableRunsInBranch(
   branch: readonly unknown[],
 ): ResumableRun[] {
   return scanRunsInBranch(branch)
-    .filter((r) => r.terminalStatus !== "ok")
+    .filter((r) => r.terminalStatus !== "ok" && !r.isWorkflow)
     .map((r) => ({
       runId: r.runId,
       command: r.command,
@@ -868,6 +1064,69 @@ export function resumableRunsInBranch(
       lastPhase: r.lastPhase,
       outcome: r.terminalStatus === "failed" ? "failed" : "interrupted",
     }));
+}
+
+/**
+ * A WORKFLOW run /workflow-resume can continue: its ledger run is not `ok`
+ * (interrupted / failed / rejected / crashed-still-running), its
+ * `state.json` marker — when present — is not `ok` either (the marker
+ * wins, mirroring readCompletedPhaseOutputs), AND at least one node
+ * completed (marker status "ok") with a persisted, readable output file
+ * (`<runDir>/phases/<nodeId>.txt` — the node's JSON string | string[]
+ * value, written by the runner when the node completed).
+ */
+export interface ResumableWorkflowRun {
+  runId: string;
+  /** The workflow name (start-entry commandArgs / marker prompt). */
+  name?: string;
+  /** The run's last ledger phase (the failed node, when it failed). */
+  lastPhase: string;
+  outcome: "interrupted" | "failed" | "rejected";
+  /** Node ids that completed and whose persisted output is readable. */
+  completedNodes: string[];
+}
+
+/**
+ * The /workflow-resume counterpart of resumableRunsInBranch: all WORKFLOW
+ * runs in `branch` that stopped short of `ok` and have at least one
+ * completed node with a persisted output (the seed a resume reuses instead
+ * of re-running — subagents are not re-spawned, approved gates never
+ * re-prompt). Pipeline runs are excluded. `dir` is the session sidecar dir
+ * (sessionDelegationDir); in-memory sessions have no persisted node
+ * outputs, so `dir` is null/undefined and the result is [] — there is
+ * nothing a resume could reuse. Never throws on malformed entries.
+ */
+export function resumableWorkflowRunsInBranch(
+  branch: readonly unknown[],
+  dir?: string | null,
+): ResumableWorkflowRun[] {
+  if (!dir) return [];
+  const out: ResumableWorkflowRun[] = [];
+  for (const r of scanRunsInBranch(branch)) {
+    if (!r.isWorkflow) continue;
+    if (r.terminalStatus === "ok") continue;
+    const marker = readRunState(dir, r.runId);
+    if (marker && marker.status === "ok") continue; // marker wins: run completed
+    const completedNodes: string[] = [];
+    const nodes = marker?.nodes;
+    if (nodes && typeof nodes === "object") {
+      for (const [nodeId, st] of Object.entries(nodes)) {
+        if (!st || st.status !== "ok") continue;
+        const saved = readPhaseOutput(dir, r.runId, nodeId);
+        if (saved === undefined) continue; // no persisted output to seed
+        completedNodes.push(nodeId);
+      }
+    }
+    if (completedNodes.length === 0) continue;
+    out.push({
+      runId: r.runId,
+      name: r.commandArgs || marker?.prompt || undefined,
+      lastPhase: r.lastPhase,
+      outcome: r.terminalStatus ?? "interrupted",
+      completedNodes,
+    });
+  }
+  return out;
 }
 
 /** Ensure the sidecar tree exists (mkdir -p, best-effort, mode 0o700). */
@@ -889,7 +1148,7 @@ export function ensureDelegationDir(
 
 /** Facts a recovery notice needs (the in-session and on-restart sites). */
 export interface PipelineRecoveryFacts {
-  /** Ledger command: "deep-plan" | "review" | "review-quick" | "review-focused" | "review-project". */
+  /** Ledger command: "deep-plan" | "review" | "review-quick" | "review-focused" | "review-project" | "workflow". */
   command: string;
   /** Display label: the deep-plan prompt preview / focus preview / "themed code review". */
   label?: string;
@@ -945,6 +1204,13 @@ export function freshRestartCommand(
   if (command === "deslop") {
     return commandArgs === "project" ? "/deslop-project" : "/deslop";
   }
+  // A workflow run re-runs from scratch by name (the recorded name is
+  // commandArgs — a /workflow-resume <runId> that reuses the completed
+  // nodes is the better path when node outputs were persisted).
+  if (command === "workflow") {
+    const name = (commandArgs ?? "").trim();
+    return name ? `/workflow ${name}` : "/workflows";
+  }
   return `/${command}`;
 }
 
@@ -962,6 +1228,8 @@ function recoveryDisplay(command: string, label?: string): string {
       return "Quick code review";
     case "review":
       return "Themed code review";
+    case "workflow":
+      return label ? `Workflow "${label}"` : "Workflow";
     default:
       return label ? `${command} "${label}"` : command;
   }
@@ -982,6 +1250,22 @@ function recoveryDisplay(command: string, label?: string): string {
  */
 export function pipelineRecoveryTail(f: PipelineRecoveryFacts): string[] {
   const lines: string[] = [];
+  // WORKFLOW runs resume per-NODE (a /workflow-resume reuses every
+  // completed node's persisted output and re-runs the rest); the re-run
+  // from scratch stays the fallback when nothing was persisted. No
+  // /pipeline-resume hint, no "done outputs preserved" line (that wording
+  // is the phase-resume map's, not the node-seed's).
+  if (f.command === "workflow") {
+    if (f.runDir) {
+      lines.push(
+        `Resume where it left off: ${f.sessionHint ? "open that session, then " : ""}/workflow-resume ${f.runId} (reuses the completed nodes, re-runs the rest).`,
+      );
+    }
+    lines.push(
+      `Re-run from scratch: ${freshRestartCommand("workflow", f.commandArgs)}`,
+    );
+    return lines;
+  }
   if (f.runDir) {
     lines.push(
       `Resume where it left off: ${

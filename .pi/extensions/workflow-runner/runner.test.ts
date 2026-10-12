@@ -1,0 +1,1865 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  existsSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  makeFailureResult,
+  type AgentConfig,
+  type RunAgentOptions,
+  type SingleResult,
+} from "../subagent/api.js";
+import { __resetSettingsCache } from "../subagent/settings.js";
+import {
+  executeWorkflow,
+  getActiveRun,
+  stopWorkflowRun,
+  type WorkflowRunCtx,
+  type WorkflowRunSettings,
+} from "./runner.js";
+import { readPhaseOutput, readRunState } from "../_shared/delegation-log.js";
+
+// ---------------------------------------------------------------------------
+// Fakes
+// ---------------------------------------------------------------------------
+
+const AGENT: AgentConfig = {
+  name: "fake-agent",
+  description: "fake agent",
+  systemPrompt: "You are a fake agent.",
+  source: "user",
+  filePath: "/tmp/fake-agent.md",
+};
+
+const DEPTH = {
+  currentDepth: 0,
+  maxDepth: 5,
+  canUseSubagentTool: true,
+  ancestorAgentStack: [],
+  preventCycles: true,
+};
+
+function fakeUsage() {
+  return {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: 0,
+    contextTokens: 0,
+    turns: 1,
+  };
+}
+
+function fakeResult(text: string, agent = "fake-agent"): SingleResult {
+  return {
+    agent,
+    agentSource: "user",
+    task: "task",
+    exitCode: 0,
+    stopReason: "stop",
+    messages: [
+      { role: "assistant", content: [{ type: "text", text }] },
+    ] as never,
+    stderr: "",
+    usage: fakeUsage(),
+  } as unknown as SingleResult;
+}
+
+/** Extract the fenced {{item}} value out of a rendered task. The fence
+ * content is `<preamble>\n<item>`, so the item is the last line. */
+function itemFromTask(task: string): string {
+  const m = task.match(/<item nonce="[^"]+">([\s\S]*?)<\/item nonce="[^"]+">/);
+  if (!m) return "";
+  const lines = m[1].trim().split("\n");
+  return lines[lines.length - 1].trim();
+}
+
+interface LedgerEntry {
+  type: string;
+  data: Record<string, unknown> | undefined;
+}
+
+function makePi() {
+  const entries: LedgerEntry[] = [];
+  const pi = {
+    getFlag: () => undefined,
+    appendEntry: (type: string, data?: unknown) => {
+      entries.push({ type, data: data as Record<string, unknown> | undefined });
+    },
+  };
+  return { pi: pi as unknown as ExtensionAPI, entries };
+}
+
+// ---------------------------------------------------------------------------
+// Workflow documents
+// ---------------------------------------------------------------------------
+
+const splitJoinDoc = {
+  name: "split-join",
+  nodes: {
+    src: { type: "code", code: "(ctx) => 'one,two,three'" },
+    sp: { type: "split", input: "src", delimiter: "," },
+    j: { type: "join", input: "sp", delimiter: " | " },
+  },
+  edges: [
+    { from: "src", to: "sp" },
+    { from: "sp", to: "j" },
+  ],
+};
+
+const mapLimitDoc = {
+  name: "map-limit",
+  nodes: {
+    source: { type: "code", code: "(ctx) => ['a','b','c','d','e','f']" },
+    worker: {
+      type: "subagent",
+      agent: "fake-agent",
+      task: "Process {{item}} ({{index}}/{{count}})",
+    },
+  },
+  edges: [{ from: "source", to: "worker", kind: "map", limit: 3 }],
+};
+
+const gateDoc = {
+  name: "gate-doc",
+  nodes: {
+    src: { type: "code", code: "(ctx) => 'secret plan'" },
+    approve: { type: "gate", prompt: "Approve this?" },
+    done: { type: "code", code: "(ctx) => 'done: ' + ctx.inputs.approve" },
+  },
+  edges: [
+    { from: "src", to: "approve" },
+    { from: "approve", to: "done" },
+  ],
+};
+
+/** A SECOND gate workflow (distinct name/nodes) for same-runKey tests. */
+const gateDoc2 = {
+  name: "gate-doc-2",
+  nodes: {
+    first: { type: "code", code: "(ctx) => 'second plan'" },
+    confirm: { type: "gate", prompt: "Confirm?" },
+    last: { type: "code", code: "(ctx) => 'last: ' + ctx.inputs.confirm" },
+  },
+  edges: [
+    { from: "first", to: "confirm" },
+    { from: "confirm", to: "last" },
+  ],
+};
+
+/** Switch-routed doc where the gate lives ONLY on the unchosen branch. */
+const prunedGateDoc = {
+  name: "pruned-gate",
+  nodes: {
+    src: { type: "code", code: "(ctx) => 'other'" },
+    route: {
+      type: "switch",
+      input: "{{src}}",
+      cases: [
+        { label: "bug", equals: "bug" },
+        { label: "other", default: true },
+      ],
+    },
+    bugBranch: { type: "code", code: "(ctx) => 'bug: ' + ctx.inputs.route" },
+    gate: { type: "gate", prompt: "Approve the bug fix?" },
+    otherBranch: {
+      type: "code",
+      code: "(ctx) => 'other: ' + ctx.inputs.route",
+    },
+    sink: {
+      type: "code",
+      code: "(ctx) => 'sink: ' + (ctx.inputs.gate ?? ctx.inputs.otherBranch)",
+    },
+  },
+  edges: [
+    { from: "src", to: "route" },
+    { from: "route", to: "bugBranch", label: "bug" },
+    { from: "route", to: "otherBranch", label: "other" },
+    { from: "bugBranch", to: "gate" },
+    { from: "gate", to: "sink" },
+    { from: "otherBranch", to: "sink" },
+  ],
+};
+
+const budgetDoc = {
+  name: "budget",
+  nodes: {
+    a: { type: "subagent", agent: "fake-agent", task: "step A" },
+    b: { type: "subagent", agent: "fake-agent", task: "step B: {{a}}" },
+  },
+  edges: [{ from: "a", to: "b" }],
+};
+
+const switchDoc = {
+  name: "switch-doc",
+  nodes: {
+    src: { type: "code", code: "(ctx) => 'bug'" },
+    route: {
+      type: "switch",
+      input: "{{src}}",
+      cases: [
+        { label: "bug", equals: "bug" },
+        { label: "other", default: true },
+      ],
+    },
+    bug: {
+      type: "code",
+      code: "(ctx) => 'bug handled: ' + ctx.inputs.route",
+    },
+    other: { type: "subagent", agent: "fake-agent", task: "Other: {{route}}" },
+  },
+  edges: [
+    { from: "src", to: "route" },
+    { from: "route", to: "bug", label: "bug" },
+    { from: "route", to: "other", label: "other" },
+  ],
+};
+
+const switchDefaultDoc = {
+  ...switchDoc,
+  nodes: {
+    ...switchDoc.nodes,
+    src: { type: "code", code: "(ctx) => 'weird'" },
+  },
+};
+
+const switchNoMatchDoc = {
+  name: "switch-nomatch",
+  nodes: {
+    src: { type: "code", code: "(ctx) => 'x'" },
+    route: {
+      type: "switch",
+      input: "{{src}}",
+      cases: [
+        { label: "a", equals: "a" },
+        { label: "b", equals: "b" },
+      ],
+    },
+    outA: { type: "code", code: "(ctx) => 'A'" },
+    outB: { type: "code", code: "(ctx) => 'B'" },
+  },
+  edges: [
+    { from: "src", to: "route" },
+    { from: "route", to: "outA", label: "a" },
+    { from: "route", to: "outB", label: "b" },
+  ],
+};
+
+/**
+ * Switch-routed doc where a DOWNSTREAM subagent (`merge`) references BOTH
+ * branches: `branchA` and `branchB` each feed `merge`. The switch chooses
+ * one branch from the `src` value, so the other branch node is pruned
+ * (never spawns); its ref in `merge`'s task must render as an EMPTY string
+ * (OPTION B: a green-validated doc is runnable on every branch), not an
+ * unknown-ref error.
+ */
+const prunedRefDoc = {
+  name: "pruned-ref",
+  nodes: {
+    src: { type: "code", code: "(ctx) => 'A'" },
+    route: {
+      type: "switch",
+      input: "{{src}}",
+      cases: [
+        { label: "a", equals: "A" },
+        { label: "b", equals: "B" },
+      ],
+    },
+    branchA: { type: "subagent", agent: "fake-agent", task: "Do A" },
+    branchB: { type: "subagent", agent: "fake-agent", task: "Do B" },
+    merge: {
+      type: "subagent",
+      agent: "fake-agent",
+      task: "A says {{branchA}} and B says {{branchB}}",
+    },
+  },
+  edges: [
+    { from: "src", to: "route" },
+    { from: "route", to: "branchA", label: "a" },
+    { from: "route", to: "branchB", label: "b" },
+    { from: "branchA", to: "merge" },
+    { from: "branchB", to: "merge" },
+  ],
+};
+
+/** The same doc routed the OTHER way (the switch value is "B"). */
+const prunedRefDocB = {
+  ...prunedRefDoc,
+  name: "pruned-ref-b",
+  nodes: {
+    ...prunedRefDoc.nodes,
+    src: { type: "code", code: "(ctx) => 'B'" },
+  },
+};
+
+/**
+ * The same doc whose downstream task names a node that is NOT in the doc —
+ * a typo. OPTION B must not swallow it: the run still fails with the
+ * unknown-reference error (the shared validator rejects the doc before any
+ * node runs).
+ */
+const prunedRefTypoDoc = {
+  name: "pruned-ref-typo",
+  nodes: {
+    ...prunedRefDoc.nodes,
+    merge: {
+      type: "subagent",
+      agent: "fake-agent",
+      task: "A says {{branchA}} and Z says {{nonexistent}}",
+    },
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+let tmp: string;
+beforeEach(() => {
+  tmp = mkdtempSync(join(tmpdir(), "wf-runner-"));
+});
+afterEach(() => {
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+function makeCtx(
+  opts: {
+    select?: (title: string, options: string[]) => Promise<string | undefined>;
+    confirm?: (title: string, message: string) => Promise<boolean>;
+    notify?: (message: string, level?: "info" | "warning" | "error") => void;
+  } = {},
+): WorkflowRunCtx {
+  return {
+    cwd: tmp,
+    delegationDir: join(tmp, "delegations"),
+    ui: {
+      notify: opts.notify ?? (() => {}),
+      setWorkingMessage: () => {},
+      setWidget: () => {},
+      select: opts.select,
+      confirm: opts.confirm,
+    },
+  };
+}
+
+const baseSettings: WorkflowRunSettings = {
+  maxFanOut: 64,
+  maxSubagentsPerRun: 100,
+  codeNodeTimeoutMs: 5000,
+};
+
+function readResult(resultPath?: string): string {
+  return resultPath ? readFileSync(resultPath, "utf8") : "";
+}
+
+/**
+ * A select fake that parks on the prompt until the run's abort signal fires
+ * (it rejects on abort, like a cancelled UI prompt). `state.resolve` lets a
+ * test answer the prompt manually (e.g. "Approve").
+ */
+function deferredSelect() {
+  const state: {
+    calls: number;
+    resolve: ((v?: string) => void) | undefined;
+  } = { calls: 0, resolve: undefined };
+  const select = (
+    _title: string,
+    _options: string[],
+    opts?: { signal?: AbortSignal },
+  ): Promise<string | undefined> =>
+    new Promise((resolve, reject) => {
+      state.calls += 1;
+      state.resolve = resolve;
+      const sig = opts?.signal;
+      if (sig?.aborted) {
+        reject(new Error("aborted"));
+        return;
+      }
+      sig?.addEventListener("abort", () => reject(new Error("aborted")), {
+        once: true,
+      });
+    });
+  return { select, state };
+}
+
+/** Poll (macrotask ticks) until `cond()` is true, or reject after the budget. */
+function waitUntil(cond: () => boolean, timeoutMs = 3000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tick = (): void => {
+      if (cond()) return resolve();
+      if (Date.now() - start > timeoutMs)
+        return reject(new Error("waitUntil timed out"));
+      setTimeout(tick, 5);
+    };
+    tick();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+describe("executeWorkflow — split/join (pure nodes, no subagents)", () => {
+  it("splits a code output, joins it, and writes result.md", async () => {
+    const { pi, entries } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "split-join",
+      doc: splitJoinDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-split-join",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    expect(readResult(res.resultPath)).toContain("one | two | three");
+    // Ledger has a start and an ok end.
+    const end = entries.find((e) => e.data?.phase === "end");
+    expect(end?.data?.status).toBe("ok");
+  });
+});
+
+describe("executeWorkflow — map fan-out with limit clamping", () => {
+  it("clamps the fan-out to the edge limit and collects in item order", async () => {
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (opts: RunAgentOptions): Promise<SingleResult> => {
+      calls += 1;
+      const item = itemFromTask(opts.task);
+      return fakeResult(`processed:${item}`);
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "map-limit",
+      doc: mapLimitDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-map",
+    });
+    expect(res.ok).toBe(true);
+    expect(calls).toBe(3); // clamped from 6 items to limit 3
+    const md = readResult(res.resultPath);
+    expect(md).toContain("processed:a");
+    expect(md).toContain("processed:b");
+    expect(md).toContain("processed:c");
+    expect(md).not.toContain("processed:d");
+  });
+});
+
+describe("executeWorkflow — gate rejection", () => {
+  it("ends the run as terminal `rejected` and records it in the ledger", async () => {
+    const { pi, entries } = makePi();
+    const select = async (): Promise<string | undefined> => "Reject";
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ select }),
+      name: "gate-doc",
+      doc: gateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-gate",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("rejected");
+    // The downstream `done` node never ran.
+    expect(entries.some((e) => e.data?.phase === "done")).toBe(false);
+    const end = entries.find((e) => e.data?.phase === "end");
+    expect(end?.data?.status).toBe("rejected");
+  });
+
+  it("passes the value through when approved", async () => {
+    const { pi } = makePi();
+    const select = async (): Promise<string | undefined> => "Approve";
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ select }),
+      name: "gate-doc",
+      doc: gateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-gate-ok",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    expect(readResult(res.resultPath)).toContain("done: secret plan");
+  });
+});
+
+describe("executeWorkflow — subagent execution budget", () => {
+  it("fails when the subagent execution budget is exceeded", async () => {
+    const { pi, entries } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult(`out-${calls}`);
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "budget",
+      doc: budgetDoc,
+      args: {},
+      settings: { ...baseSettings, maxSubagentsPerRun: 1 },
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-budget",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toMatch(/budget/i);
+    // Node `a` ran once; `b` tripped the budget.
+    expect(calls).toBe(1);
+    const end = entries.find((e) => e.data?.phase === "end");
+    expect(end?.data?.status).toBe("failed");
+  });
+});
+
+describe("executeWorkflow — invalid doc", () => {
+  it("fails fast with the validation errors (no subagents spawned)", async () => {
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("x");
+    };
+    // A cycle: a -> b -> a.
+    const cyclicDoc = {
+      name: "cyclic",
+      nodes: {
+        a: { type: "code", code: "(ctx) => 'a'" },
+        b: { type: "code", code: "(ctx) => 'b'" },
+      },
+      edges: [
+        { from: "a", to: "b" },
+        { from: "b", to: "a" },
+      ],
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "cyclic",
+      doc: cyclicDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-invalid",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(calls).toBe(0);
+  });
+});
+
+describe("executeWorkflow — switch nodes", () => {
+  it("routes to the matching case and prunes the unchosen branch", async () => {
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult(`out-${calls}`);
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "switch-doc",
+      doc: switchDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-switch",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    // The unchosen branch is a subagent node — it must never spawn.
+    expect(calls).toBe(0);
+    const md = readResult(res.resultPath);
+    expect(md).toContain("bug handled: bug");
+    expect(md).not.toContain("out-1");
+  });
+
+  it("falls back to the default case when no operator case matches", async () => {
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult(`out-${calls}`);
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "switch-default",
+      doc: switchDefaultDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-switch-default",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    expect(calls).toBe(1);
+    expect(readResult(res.resultPath)).toContain("out-1");
+  });
+
+  it("fails the run when no case matches", async () => {
+    const { pi } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "switch-nomatch",
+      doc: switchNoMatchDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-switch-nomatch",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error ?? "").toContain("no case matched");
+  });
+
+  it.each([
+    ["notEquals", { label: "hit", notEquals: "nope" }, "yes"],
+    ["contains", { label: "hit", contains: "iddle" }, "middle"],
+    ["matches", { label: "hit", matches: "^m.*le$" }, "middle"],
+  ])("routes with the %s operator", async (_op, caseSpec, value) => {
+    const doc = {
+      name: "switch-op",
+      nodes: {
+        src: { type: "code", code: `(ctx) => ${JSON.stringify(value)}` },
+        route: {
+          type: "switch",
+          input: "{{src}}",
+          cases: [
+            caseSpec as { label: string },
+            { label: "miss", default: true },
+          ],
+        },
+        hit: {
+          type: "code",
+          code: "(ctx) => 'hit:' + ctx.inputs.route",
+        },
+        miss: {
+          type: "subagent",
+          agent: "fake-agent",
+          task: "Miss: {{route}}",
+        },
+      },
+      edges: [
+        { from: "src", to: "route" },
+        { from: "route", to: "hit", label: "hit" },
+        { from: "route", to: "miss", label: "miss" },
+      ],
+    };
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult(`out-${calls}`);
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "switch-op",
+      doc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: `t-switch-${_op}`,
+    });
+    expect(res.ok).toBe(true);
+    // The operator case wins — the default subagent never spawns.
+    expect(calls).toBe(0);
+    expect(readResult(res.resultPath)).toContain(`hit:${value}`);
+  });
+
+  it("re-derives the branch from a seeded switch value on resume", async () => {
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult(`out-${calls}`);
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "switch-doc",
+      doc: switchDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-switch-resume",
+      resume: {
+        fromRunId: "wf-orig",
+        seedValues: new Map<string, string | string[]>([
+          ["src", "bug"],
+          ["route", "bug"],
+        ]),
+      },
+    });
+    expect(res.ok).toBe(true);
+    // The seeded switch value re-derives the "bug" branch — the unchosen
+    // subagent never spawns, and the seeded `bug` code node still runs.
+    expect(calls).toBe(0);
+    expect(readResult(res.resultPath)).toContain("bug handled: bug");
+  });
+});
+
+describe("executeWorkflow — pruned branch refs render empty (option B)", () => {
+  /** Fake runner that answers per branch (identified by its task text) and
+   * records every task it was invoked with. */
+  function branchingRunner(): {
+    tasks: string[];
+    fn: (opts: RunAgentOptions) => Promise<SingleResult>;
+  } {
+    const tasks: string[] = [];
+    const fn = async (opts: RunAgentOptions): Promise<SingleResult> => {
+      tasks.push(opts.task);
+      if (opts.task.startsWith("Do B")) return fakeResult("OUT-B");
+      if (opts.task.startsWith("A says")) return fakeResult("OUT-MERGE");
+      return fakeResult("OUT-A");
+    };
+    return { tasks, fn };
+  }
+
+  it("renders a pruned branch ref as empty in the downstream task (branch A chosen)", async () => {
+    const { pi } = makePi();
+    const { tasks, fn } = branchingRunner();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "pruned-ref",
+      doc: prunedRefDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn: fn,
+      runKey: "t-pruned-ref-a",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    // branchA spawned; the pruned branchB never spawned; merge ran last.
+    expect(tasks).toHaveLength(2);
+    const mergeTask = tasks[1];
+    // The pruned ref rendered as an empty string — before the fix this run
+    // failed with `unknown input reference {{branchB}}`.
+    expect(mergeTask).not.toContain("{{branchB}}");
+    expect(mergeTask).not.toContain("<branchB nonce=");
+    // branchA's output IS present (fenced, but the value survives).
+    expect(mergeTask).toContain("<branchA nonce=");
+    expect(mergeTask).toContain("OUT-A");
+    // branchB's (absent) output must not leak in.
+    expect(mergeTask).not.toContain("OUT-B");
+  });
+
+  it("renders the pruned branch ref as empty when the OTHER branch is chosen", async () => {
+    const { pi } = makePi();
+    const { tasks, fn } = branchingRunner();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "pruned-ref-b",
+      doc: prunedRefDocB,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn: fn,
+      runKey: "t-pruned-ref-b",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    // branchB spawned; the pruned branchA never spawned; merge ran last.
+    expect(tasks).toHaveLength(2);
+    const mergeTask = tasks[1];
+    expect(mergeTask).not.toContain("{{branchA}}");
+    expect(mergeTask).not.toContain("<branchA nonce=");
+    expect(mergeTask).toContain("<branchB nonce=");
+    expect(mergeTask).toContain("OUT-B");
+    // branchA's (absent) output must not leak in.
+    expect(mergeTask).not.toContain("OUT-A");
+  });
+
+  it("still fails the run when a downstream ref names no node in the doc (typos are not swallowed)", async () => {
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("OUT-A");
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "pruned-ref-typo",
+      doc: prunedRefTypoDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-pruned-ref-typo",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error ?? "").toMatch(
+      /unknown template reference.*\{\{nonexistent\}\}/,
+    );
+    // The doc is rejected before any node runs — no subagent spawned.
+    expect(calls).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// New behaviors (wave G regressions)
+// ---------------------------------------------------------------------------
+
+describe("executeWorkflow — pruned gate (never prompts on an unchosen branch)", () => {
+  it("skips the gate on the unchosen branch: no prompt, no rejection, run ok", async () => {
+    const { pi, entries } = makePi();
+    let selectCalls = 0;
+    const select = async (): Promise<string | undefined> => {
+      selectCalls += 1;
+      return "Approve";
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ select }),
+      name: "pruned-gate",
+      doc: prunedGateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-pruned-gate",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    // The skipped gate NEVER prompted (regression: a pruned in-edge used to
+    // still evaluate the gate node).
+    expect(selectCalls).toBe(0);
+    expect(res.status).not.toBe("rejected");
+    // The pruned branch left no node ledger entries at all.
+    expect(entries.some((e) => e.data?.phase === "gate")).toBe(false);
+    expect(entries.some((e) => e.data?.phase === "bugBranch")).toBe(false);
+    expect(readResult(res.resultPath)).toContain("sink: other: other");
+  });
+});
+
+describe("executeWorkflow — stop while a gate prompt is open", () => {
+  it("ends the run `failed` (not `rejected`) with the abort message", async () => {
+    const { pi, entries } = makePi();
+    const { select, state } = deferredSelect();
+    const p = executeWorkflow({
+      pi,
+      ctx: makeCtx({ select }),
+      name: "gate-doc",
+      doc: gateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-stop-gate",
+    });
+    // Parked on the gate prompt (the first node, `src`, already completed).
+    await waitUntil(() => state.calls === 1);
+    expect(stopWorkflowRun("t-stop-gate")).toBe(1);
+    const res = await p;
+    expect(res.ok).toBe(false);
+    // A stop is a FAILURE — not a gate rejection.
+    expect(res.status).toBe("failed");
+    expect(res.error).toMatch(/aborted \(workflow stopped\)/);
+    // The on-disk marker and the ledger agree.
+    const marker = readRunState(join(tmp, "delegations"), res.runId);
+    expect(marker?.status).toBe("failed");
+    expect(marker?.error).toMatch(/aborted \(workflow stopped\)/);
+    const end = entries.find((e) => e.data?.phase === "end");
+    expect(end?.data?.status).toBe("failed");
+  });
+});
+
+describe("executeWorkflow — resume of a stopped run (seed persistence)", () => {
+  it("re-persists seeded node outputs so a second-level resume can reuse them", async () => {
+    const { pi } = makePi();
+    const delegDir = join(tmp, "delegations");
+
+    // Run 1: `src` completes, the run parks on the gate, and is stopped.
+    const { select: stopSelect, state } = deferredSelect();
+    const p1 = executeWorkflow({
+      pi,
+      ctx: makeCtx({ select: stopSelect }),
+      name: "gate-doc",
+      doc: gateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-resume-1",
+    });
+    await waitUntil(() => state.calls === 1);
+    expect(stopWorkflowRun("t-resume-1")).toBe(1);
+    const res1 = await p1;
+    expect(res1.status).toBe("failed");
+    expect(res1.error).toMatch(/aborted \(workflow stopped\)/);
+
+    // `src` completed in run 1 and its output was persisted.
+    const seededRaw = readPhaseOutput(delegDir, res1.runId, "src");
+    expect(seededRaw).toBe(JSON.stringify("secret plan"));
+    const seed = JSON.parse(seededRaw) as string;
+
+    // Run 2: resume from run 1 with the completed node seeded; the gate is
+    // approved this time, so the run completes.
+    const res2 = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ select: async () => "Approve" as string }),
+      name: "gate-doc",
+      doc: gateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-resume-2",
+      resume: {
+        fromRunId: res1.runId,
+        seedValues: new Map<string, string | string[]>([["src", seed]]),
+      },
+    });
+    expect(res2.ok).toBe(true);
+    expect(res2.status).toBe("ok");
+    expect(readResult(res2.resultPath)).toContain("done: secret plan");
+
+    // The FLAGSHIP regression: the seeded node's output is RE-PERSISTED under
+    // the fresh runId — the input a third run (resume-of-resume) would read.
+    const seedPath = join(delegDir, res2.runId, "phases", "src.txt");
+    expect(existsSync(seedPath)).toBe(true);
+    expect(readFileSync(seedPath, "utf8")).toBe(JSON.stringify("secret plan"));
+    expect(readRunState(delegDir, res2.runId)?.resumedFrom).toBe(res1.runId);
+  });
+});
+
+describe("executeWorkflow — concurrent runs sharing a runKey", () => {
+  it("finishing one run does not orphan the other for /workflow-stop", async () => {
+    const { pi } = makePi();
+    const runKey = "t-shared-runkey";
+
+    // run1: parks on its gate prompt.
+    const s1 = deferredSelect();
+    const p1 = executeWorkflow({
+      pi,
+      ctx: makeCtx({ select: s1.select }),
+      name: "gate-doc",
+      doc: gateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey,
+    });
+    await waitUntil(() => s1.state.calls === 1);
+
+    // run2: a DIFFERENT doc, the SAME runKey — it takes over the slot.
+    const s2 = deferredSelect();
+    const p2 = executeWorkflow({
+      pi,
+      ctx: makeCtx({ select: s2.select }),
+      name: "gate-doc-2",
+      doc: gateDoc2,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey,
+    });
+    await waitUntil(() => s2.state.calls === 1);
+
+    const active = getActiveRun(runKey);
+    expect(active).toBeTruthy();
+
+    // run1 answers its gate and FINISHES while run2 is still live.
+    s1.state.resolve?.("Approve");
+    const res1 = await p1;
+    expect(res1.status).toBe("ok");
+
+    // The shared slot still belongs to the live run2 — run1's cleanup must
+    // not have deleted it (before the identity check it unconditionally did).
+    expect(getActiveRun(runKey)?.runId).toBe(active!.runId);
+    // Stopping aborts every in-flight run for the runKey; run1 already
+    // ended, so exactly one (run2) remains.
+    expect(stopWorkflowRun(runKey)).toBe(1);
+    const res2 = await p2;
+    expect(res2.runId).toBe(active!.runId);
+    expect(res2.ok).toBe(false);
+    expect(res2.status).toBe("failed");
+    expect(res2.error).toMatch(/aborted \(workflow stopped\)/);
+  });
+});
+
+describe("executeWorkflow — run args (resolveArgs)", () => {
+  const echoDoc = {
+    name: "args-echo",
+    args: { q: { type: "string", required: true } },
+    nodes: { echo: { type: "code", code: "(ctx) => ctx.args.q" } },
+    edges: [],
+  };
+
+  it("treats an explicitly-provided empty string for a required arg as absent (same as undefined/missing)", async () => {
+    const { pi } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "args-echo",
+      doc: echoDoc,
+      args: { q: "" },
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-args-empty",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toMatch(/missing required argument: q/);
+  });
+
+  it("still fails when a required arg is absent (no key at all)", async () => {
+    const { pi } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "args-echo",
+      doc: echoDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-args-missing",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toMatch(/missing required argument: q/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Project-agent trust gate (settings-isolated, like the subagent trust tests)
+// ---------------------------------------------------------------------------
+
+describe("executeWorkflow — project-agent trust gate", () => {
+  let agentDir: string;
+  let prevAgentDir: string | undefined;
+
+  const settingsFile = () => join(agentDir, "settings.json");
+
+  beforeEach(() => {
+    // Isolate the little-coder settings file the same way the subagent
+    // extension's settings/trust tests do: PI_CODING_AGENT_DIR points at a
+    // throwaway agent dir, so readSettings() (the gate's trust read) and
+    // trustProjectAgents() (the grant write) touch ONLY this file.
+    agentDir = mkdtempSync(join(tmpdir(), "wf-trust-settings-"));
+    prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    __resetSettingsCache();
+  });
+  afterEach(() => {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    __resetSettingsCache();
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+
+  /** A project-scope agent living in <tmp>/proj-<suffix>/.pi/agents/. */
+  function projectAgent(name: string, suffix: string): AgentConfig {
+    return {
+      name,
+      description: `project agent ${name}`,
+      systemPrompt: "You are a project agent.",
+      source: "project",
+      filePath: join(tmp, `proj-${suffix}`, ".pi", "agents", `${name}.md`),
+    };
+  }
+
+  /** The resolved project agents dir the trust store is keyed by. */
+  const agentDirOf = (a: AgentConfig): string => resolve(dirname(a.filePath));
+
+  const agentDoc = (agent: string) => ({
+    name: `trust-wf-${agent}`,
+    nodes: { step: { type: "subagent", agent, task: "do the job" } },
+    edges: [],
+  });
+
+  it("untrusted project agent + no confirm UI → failed before any node", async () => {
+    const proj = projectAgent("proj-agent-a", "a");
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("done");
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(), // headless: no ui.confirm
+      name: agentDoc("proj-agent-a").name,
+      doc: agentDoc("proj-agent-a"),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [proj],
+      runAgentFn,
+      runKey: "t-trust-a",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.runId).toBeTruthy();
+    // The error names the agent, says not trusted, and names the source dir.
+    expect(res.error).toContain("proj-agent-a");
+    expect(res.error).toContain("not trusted");
+    expect(res.error).toContain(agentDirOf(proj));
+    expect(calls).toBe(0);
+    // A headless run never persists a grant.
+    expect(existsSync(settingsFile())).toBe(false);
+  });
+
+  it("untrusted + confirmed → proceeds once and persists the trust grant", async () => {
+    const proj = projectAgent("proj-agent-b", "b");
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("done");
+    };
+    const confirms: { title: string; message: string }[] = [];
+    const confirm = async (
+      title: string,
+      message: string,
+    ): Promise<boolean> => {
+      confirms.push({ title, message });
+      return true;
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ confirm }),
+      name: agentDoc("proj-agent-b").name,
+      doc: agentDoc("proj-agent-b"),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [proj],
+      runAgentFn,
+      runKey: "t-trust-b",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    expect(calls).toBe(1);
+    // ONE confirm per run, with the standard title + agent + source dir.
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0].title).toBe("Trust project-local agents?");
+    expect(confirms[0].message).toContain("proj-agent-b");
+    expect(confirms[0].message).toContain(agentDirOf(proj));
+    // The grant is persisted to the isolated settings file.
+    expect(existsSync(settingsFile())).toBe(true);
+    const saved = JSON.parse(readFileSync(settingsFile(), "utf8")) as {
+      little_coder?: { trusted_project_agent_dirs?: unknown };
+    };
+    expect(saved.little_coder?.trusted_project_agent_dirs).toContain(
+      agentDirOf(proj),
+    );
+  });
+
+  it("untrusted + declined → failed, no node executed, settings unchanged", async () => {
+    const proj = projectAgent("proj-agent-c", "c");
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("done");
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ confirm: async () => false }),
+      name: agentDoc("proj-agent-c").name,
+      doc: agentDoc("proj-agent-c"),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [proj],
+      runAgentFn,
+      runKey: "t-trust-c",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toContain("proj-agent-c");
+    expect(res.error).toContain("not trusted");
+    expect(res.error).toContain(agentDirOf(proj));
+    expect(calls).toBe(0);
+    expect(existsSync(settingsFile())).toBe(false);
+  });
+
+  it("pre-trusted dir → proceeds without any confirm", async () => {
+    const proj = projectAgent("proj-agent-d", "d");
+    writeFileSync(
+      settingsFile(),
+      JSON.stringify({
+        little_coder: { trusted_project_agent_dirs: [agentDirOf(proj)] },
+      }),
+    );
+    __resetSettingsCache();
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("done");
+    };
+    const confirms: string[] = [];
+    const confirm = async (title: string): Promise<boolean> => {
+      confirms.push(title);
+      return true;
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ confirm }),
+      name: agentDoc("proj-agent-d").name,
+      doc: agentDoc("proj-agent-d"),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [proj],
+      runAgentFn,
+      runKey: "t-trust-d",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    expect(calls).toBe(1);
+    expect(confirms).toEqual([]);
+  });
+
+  it("a run referencing only non-project agents never consults trust", async () => {
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("done");
+    };
+    const confirms: string[] = [];
+    const confirm = async (title: string): Promise<boolean> => {
+      confirms.push(title);
+      return true;
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ confirm }),
+      name: "trust-wf-fake-agent",
+      doc: {
+        name: "trust-wf-fake-agent",
+        nodes: { step: { type: "subagent", agent: "fake-agent", task: "x" } },
+        edges: [],
+      },
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT], // source "user" — no project agents
+      runAgentFn,
+      runKey: "t-trust-e",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    expect(calls).toBe(1);
+    // Empty settings (no file in the isolated agent dir), no confirm.
+    expect(confirms).toEqual([]);
+    expect(existsSync(settingsFile())).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Preflight / execution failure branches
+// ---------------------------------------------------------------------------
+
+describe("executeWorkflow — preflight / execution failure branches", () => {
+  const singleAgentDoc = (agent: string, name: string) => ({
+    name,
+    nodes: { step: { type: "subagent", agent, task: "x" } },
+    edges: [],
+  });
+
+  it("unknown agent pre-check fails the run before any node", async () => {
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("x");
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "one-ghost-agent",
+      doc: singleAgentDoc("ghost-agent", "one-ghost-agent"),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT], // no "ghost-agent" in the catalog
+      runAgentFn,
+      runKey: "t-unknown-agent",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toBe("unknown agent(s): ghost-agent");
+    expect(calls).toBe(0);
+  });
+
+  it("a rejecting runAgentFn fails the run and surfaces the thrown error", async () => {
+    const { pi } = makePi();
+    const runAgentFn = async (): Promise<SingleResult> => {
+      throw new Error("spawn exploded");
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "throwing-wf",
+      doc: singleAgentDoc("fake-agent", "throwing-wf"),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-throwing-agent",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toBe("spawn exploded");
+    // The on-disk marker carries the same error.
+    const marker = readRunState(join(tmp, "delegations"), res.runId);
+    expect(marker?.status).toBe("failed");
+    expect(marker?.error).toBe("spawn exploded");
+  });
+
+  it("a subagent failure result fails the node with its error message", async () => {
+    const { pi } = makePi();
+    const notifications: string[] = [];
+    const runAgentFn = async (opts: RunAgentOptions): Promise<SingleResult> =>
+      makeFailureResult("fake-agent", "user", opts.task, "boom from agent");
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ notify: (m) => notifications.push(m) }),
+      name: "failing-wf",
+      doc: singleAgentDoc("fake-agent", "failing-wf"),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-failing-agent",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toBe("boom from agent");
+    // Node + run markers record the failure.
+    const marker = readRunState(join(tmp, "delegations"), res.runId);
+    expect(marker?.status).toBe("failed");
+    expect(marker?.error).toBe("boom from agent");
+    expect(marker?.nodes?.step?.status).toBe("failed");
+    expect(marker?.nodes?.step?.error).toBe("boom from agent");
+    // The user-visible summary names the node and the failure text.
+    expect(notifications.at(-1)).toBe(
+      `Workflow "failing-wf" failed at step: boom from agent (run ${res.runId}).`,
+    );
+  });
+
+  it("canUseSubagentTool === false fails with 'delegation disabled' before any node", async () => {
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("x");
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "delegation-off-wf",
+      doc: singleAgentDoc("fake-agent", "delegation-off-wf"),
+      args: {},
+      settings: baseSettings,
+      depthOverride: { ...DEPTH, canUseSubagentTool: false },
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-delegation-off",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toBe("delegation disabled");
+    expect(calls).toBe(0);
+  });
+
+  it("subagent level 'off' fails with 'subagents off' before any node", async () => {
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("x");
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "subagents-off-wf",
+      doc: singleAgentDoc("fake-agent", "subagents-off-wf"),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "off",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-subagents-off",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toBe("subagents off");
+    expect(calls).toBe(0);
+  });
+
+  it("a gate with no select UI ends the run 'rejected' (headless, no hang)", async () => {
+    const { pi, entries } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(), // no ui.select — headless
+      name: "gate-doc",
+      doc: gateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-headless-gate",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("rejected");
+    // The downstream node never ran.
+    expect(entries.some((e) => e.data?.phase === "done")).toBe(false);
+    // The gate node and the run itself end as "rejected" in the marker.
+    const marker = readRunState(join(tmp, "delegations"), res.runId);
+    expect(marker?.status).toBe("rejected");
+    expect(marker?.nodes?.approve?.status).toBe("rejected");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// resolveArgs — explicit "" / absent, observed through a subagent echo node
+// ---------------------------------------------------------------------------
+
+describe("executeWorkflow — resolveArgs through a subagent echo node", () => {
+  const echoDoc = (args: Record<string, unknown>) => ({
+    name: "args-echo-subagent",
+    args,
+    nodes: {
+      echo: { type: "subagent", agent: "fake-agent", task: "{{args.x}}" },
+    },
+    edges: [],
+  });
+
+  async function runEcho(
+    argsDecl: Record<string, unknown>,
+    provided: Record<string, string>,
+    runKey: string,
+  ) {
+    const { pi } = makePi();
+    const tasks: string[] = [];
+    const runAgentFn = async (opts: RunAgentOptions): Promise<SingleResult> => {
+      tasks.push(opts.task);
+      return fakeResult(`echo:<${opts.task}>`);
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "args-echo-subagent",
+      doc: echoDoc(argsDecl),
+      args: provided,
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey,
+    });
+    return { res, tasks };
+  }
+
+  it("applies the declared default when a required arg is explicitly ''", async () => {
+    const { res, tasks } = await runEcho(
+      { x: { type: "string", required: true, default: "dv" } },
+      { x: "" },
+      "t-args-echo-default",
+    );
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    // The fake's task template is exactly {{args.x}} → it received the default.
+    expect(tasks).toEqual(["dv"]);
+    expect(readResult(res.resultPath)).toContain("echo:<dv>");
+  });
+
+  it("resolves an optional absent arg to '' (the fake receives the empty string)", async () => {
+    const { res, tasks } = await runEcho(
+      { x: { type: "string" } },
+      {},
+      "t-args-echo-optional",
+    );
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    expect(tasks).toEqual([""]);
+    expect(readResult(res.resultPath)).toContain("echo:<>");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /workflow-stop reaching every concurrent run for one runKey
+// ---------------------------------------------------------------------------
+
+describe("executeWorkflow — /workflow-stop reaches every concurrent run", () => {
+  it("stops BOTH overlapping runs for one runKey and returns 2", async () => {
+    const { pi } = makePi();
+    const runKey = "t-concurrent-stop";
+
+    // run1: parks on its gate prompt.
+    const s1 = deferredSelect();
+    const p1 = executeWorkflow({
+      pi,
+      ctx: makeCtx({ select: s1.select }),
+      name: "gate-doc",
+      doc: gateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey,
+    });
+    await waitUntil(() => s1.state.calls === 1);
+
+    // run2: a DIFFERENT doc, the SAME runKey — also parks on its gate.
+    const s2 = deferredSelect();
+    const p2 = executeWorkflow({
+      pi,
+      ctx: makeCtx({ select: s2.select }),
+      name: "gate-doc-2",
+      doc: gateDoc2,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey,
+    });
+    await waitUntil(() => s2.state.calls === 1);
+
+    // Two in-flight runs share the runKey — the stop reaches both.
+    expect(getActiveRun(runKey)).toBeTruthy();
+    expect(stopWorkflowRun(runKey)).toBe(2);
+
+    const [res1, res2] = await Promise.all([p1, p2]);
+    for (const res of [res1, res2]) {
+      expect(res.ok).toBe(false);
+      expect(res.status).toBe("failed");
+      expect(res.error).toMatch(/aborted \(workflow stopped\)/);
+    }
+    // Both registry entries cleaned up after termination.
+    expect(getActiveRun(runKey)).toBeUndefined();
+    expect(stopWorkflowRun(runKey)).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Map fan-out: failing item + empty source
+// ---------------------------------------------------------------------------
+
+describe("executeWorkflow — map fan-out: failing item and empty source", () => {
+  it("a failing map item fails the run with the item-indexed error", async () => {
+    const { pi } = makePi();
+    const notifications: string[] = [];
+    const doc = {
+      name: "map-fail",
+      nodes: {
+        source: { type: "code", code: "(ctx) => ['a','b','c']" },
+        worker: {
+          type: "subagent",
+          agent: "fake-agent",
+          task: "Process {{item}} ({{index}}/{{count}})",
+        },
+      },
+      edges: [{ from: "source", to: "worker", kind: "map" }],
+    };
+    const runAgentFn = async (opts: RunAgentOptions): Promise<SingleResult> => {
+      const item = itemFromTask(opts.task);
+      if (item === "b")
+        return makeFailureResult("fake-agent", "user", opts.task, "boom-b");
+      return fakeResult(`processed:${item}`);
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ notify: (m) => notifications.push(m) }),
+      name: "map-fail",
+      doc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-map-fail",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    // The fan-out names the node + the failing item's index.
+    expect(res.error).toBe("worker[1]: boom-b");
+    // Marker: run + node both record the same error.
+    const marker = readRunState(join(tmp, "delegations"), res.runId);
+    expect(marker?.status).toBe("failed");
+    expect(marker?.error).toBe("worker[1]: boom-b");
+    expect(marker?.nodes?.worker?.status).toBe("failed");
+    expect(marker?.nodes?.worker?.error).toBe("worker[1]: boom-b");
+    // The summary names the node + failure text, and — because the source
+    // node completed — offers a resume that reuses it.
+    expect(notifications.at(-1)).toBe(
+      `Workflow "map-fail" failed at worker: worker[1]: boom-b (run ${res.runId}). ` +
+        `Resume where it left off: /workflow-resume ${res.runId} (reuses the 1 completed node).`,
+    );
+  });
+
+  it("an empty map source runs the target 0 times and joins to ''", async () => {
+    const { pi } = makePi();
+    const doc = {
+      name: "map-empty",
+      nodes: {
+        source: { type: "code", code: "(ctx) => ''" },
+        sp: { type: "split", input: "source", delimiter: ",", dropEmpty: true },
+        worker: {
+          type: "subagent",
+          agent: "fake-agent",
+          task: "Process {{item}}",
+        },
+        out: { type: "join", input: "worker", delimiter: " | " },
+      },
+      edges: [
+        { from: "source", to: "sp" },
+        { from: "sp", to: "worker", kind: "map" },
+        { from: "worker", to: "out" },
+      ],
+    };
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("should-not-run");
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "map-empty",
+      doc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-map-empty",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    // The split of '' (dropEmpty) yields [] → the map target never runs.
+    expect(calls).toBe(0);
+    // The downstream join saw [] — join of an empty array is ''.
+    expect(readPhaseOutput(join(tmp, "delegations"), res.runId, "out")).toBe(
+      JSON.stringify(""),
+    );
+    expect(readResult(res.resultPath)).toContain("## out");
+    expect(readResult(res.resultPath)).not.toContain("should-not-run");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Resume seed edges
+// ---------------------------------------------------------------------------
+
+describe("executeWorkflow — resume seed edges", () => {
+  it("re-runs a switch node whose seeded value no longer matches any case", async () => {
+    const doc = {
+      name: "switch-resume",
+      nodes: {
+        src: { type: "code", code: "(ctx) => 'a'" },
+        route: {
+          type: "switch",
+          input: "{{src}}",
+          cases: [
+            { label: "a", equals: "a" },
+            { label: "b", equals: "b" },
+          ],
+        },
+        outA: { type: "code", code: "(ctx) => 'A branch ran'" },
+        outB: { type: "subagent", agent: "fake-agent", task: "B: {{route}}" },
+      },
+      edges: [
+        { from: "src", to: "route" },
+        { from: "route", to: "outA", label: "a" },
+        { from: "route", to: "outB", label: "b" },
+      ],
+    };
+    const { pi } = makePi();
+    let calls = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult(`out-${calls}`);
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "switch-resume",
+      doc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn,
+      runKey: "t-switch-resume-mismatch",
+      resume: {
+        fromRunId: "wf-orig",
+        seedValues: new Map<string, string | string[]>([["route", "zzz"]]),
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    // The stale seed ("zzz" matches no case) was DROPPED: the switch re-ran
+    // against the live value ('a') → branch "a" — so the pruned subagent
+    // never spawned and branch "a"'s code node ran fresh.
+    expect(calls).toBe(0);
+    expect(readResult(res.resultPath)).toContain("A branch ran");
+    expect(readRunState(join(tmp, "delegations"), res.runId)?.resumedFrom).toBe(
+      "wf-orig",
+    );
+  });
+
+  it("treats seed values as opaque (never JSON-parsed, never throws)", async () => {
+    // The file-level malformed-JSON drop happens in /workflow-resume (see
+    // index.test.ts, the n3 "not valid json {" case); at the runner level a
+    // seed is an opaque value — a garbage-looking string is used as-is.
+    const doc = {
+      name: "resume-opaque",
+      nodes: {
+        up: { type: "code", code: "(ctx) => 'original'" },
+        down: { type: "code", code: "(ctx) => 'down:' + ctx.inputs.up" },
+      },
+      edges: [{ from: "up", to: "down" }],
+    };
+    const { pi } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "resume-opaque",
+      doc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-resume-opaque",
+      resume: {
+        fromRunId: "wf-orig",
+        seedValues: new Map<string, string | string[]>([
+          ["up", "not valid json {"],
+        ]),
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    // The seeded value is used as-is downstream (no throw, no parse).
+    expect(readResult(res.resultPath)).toContain("down:not valid json {");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Run-state marker node statuses
+// ---------------------------------------------------------------------------
+
+describe("executeWorkflow — run-state marker node statuses", () => {
+  it("records pruned-branch nodes as 'skipped' in the state.json marker", async () => {
+    const { pi } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ select: async () => "Approve" as string }),
+      name: "pruned-gate",
+      doc: prunedGateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-marker-skipped",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("ok");
+    const marker = readRunState(join(tmp, "delegations"), res.runId);
+    expect(marker?.status).toBe("ok");
+    expect(marker?.nodes?.src?.status).toBe("ok");
+    expect(marker?.nodes?.route?.status).toBe("ok");
+    // The pruned branch (unmatched switch case) is recorded as 'skipped'.
+    expect(marker?.nodes?.bugBranch?.status).toBe("skipped");
+    expect(marker?.nodes?.gate?.status).toBe("skipped");
+    expect(marker?.nodes?.otherBranch?.status).toBe("ok");
+    expect(marker?.nodes?.sink?.status).toBe("ok");
+  });
+});

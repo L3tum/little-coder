@@ -18,6 +18,7 @@
 - Efficient Browsing Tools -- Browsing Tools are disabled by default (except for webfetch/websearch) to not bloat context and confuse the agent. Can just be enabled by the agent if needed
 - Tuned for small models -- Failed tool call steering, Write Guards, CWD Guards, Looser Parameter Enforcement, Heuristical Improvements, etc.
 - Efficient Planning & Reviewing -- Two commands, `/deep-plan` and `/review` start subagent-focused pipelines that avoid many pitfalls
+- Workflows -- run a static DAG of subagent calls, code steps, splits/joins, conditional `switch` branches, and human gates as one command (`/workflow <name> [json-args]`, `/workflows`, `/workflow-resume`, `/workflow-stop`), with a visual JSON editor in the Web UI dashboard (undo/redo included) and live per-node run progress. Details in [docs/workflows.md](./docs/workflows.md)
 - Efficient Context Compression (Experimental) -- Integration of pi-vcc for more efficient context compressions. Needs some tuning I think.
 - Fleet Web UI -- a loopback-only dashboard (`/web-ui on`) to watch and drive every little-coder session on the machine from your browser: live transcripts, owner controls (model/thinking/tools/compact/stop), message + stop + compact attached TUIs, and spawn/resume headless web-UI children with full control.
 - Bundled extensions -- [Ponytail](./skills/ponytail.md), [pi-powerline-footer](./), [pi-insights](./), [pi-inspect](./), [plannotator](./), [pi-better-openai](./), [pi-ask-user](./), [pi-vcc](./)
@@ -208,6 +209,7 @@ You can also set `little_coder.web_ui: true` in the global `~/.pi/agent/settings
 - **Owner** (the process serving the dashboard) — first-class in-browser controls for _its_ session: **model picker**, **thinking level**, **tool toggles**, **context-usage**, plus **Compact / Stop / Rename / Quit**. A live transcript tail and a slash-command palette are shown too. Prompt the owner in its terminal (or spawn a child below).
 - **Attached TUI members** (sessions you're running in a terminal) — a live transcript tail, a **Send** composer, and **Stop / Compact**.
 - **Web-UI children** — sessions the web UI spawns as headless `--mode rpc` processes. These get **full control**: prompt / steer / follow-up, Stop, Stop-bash, Compact, set model / thinking, New session, Clone, Export HTML, Rename — plus a slash-command palette and any extension-UI prompts (select/confirm/input) surface in the browser. Spawn one with the **"+ New session"** button: pick a whitelisted directory, optionally a model / thinking level / initial prompt, **or resume an existing session** from that directory's history (newest first). Kill a child with **close**; it's reaped when it (or the owner) dies.
+- **Workflows** — a visual JSON editor (node graph, click-to-wire, live validation, undo/redo, conditional `switch` nodes with labeled branch wires) for the `.little-coder/workflows/` documents of an allowed directory, plus a one-click **Run** that spawns a child running `/workflow <name>` and shows **live per-node progress** in the child pane (gates surface as Approve/Reject prompts). See [docs/workflows.md](./docs/workflows.md).
 
 **Spawn whitelist.** Web-UI children may only be spawned into directories you've explicitly allowed (a defense against path/symlink escape), and listing a directory's session history for resume is restricted to the same list. Both are **defense in depth against buggy clients, not a boundary against a local actor** — the same authenticated API can add any existing directory to the allowlist. Manage the list in the TUI or in the browser:
 
@@ -309,6 +311,13 @@ better than an env var: it's per-user or per-repo instead of per-shell.
   does not see it — per-repo settings (`bash_allow`, model profiles, the
   `token_limit_auto_continue` opt-out) stay off until the project is
   persistedly trusted (`/trust`) or a new session starts.
+- **Project-scope workflows are gated by the same project trust.** A repo's
+  `.little-coder/workflows/*.json` executes code in the owner process (code
+  nodes) and registers command/tool bindings at load, so an untrusted
+  project's project-scope workflows are not listed, bound, or executed
+  (`/workflow` refuses with a notice); global-scope workflows
+  (`~/.little-coder/workflows/`) are a user file and are always honored.
+  Trusting a project (`/trust`) enables them.
 - The settings-file allowlist is **cached for the session** (keyed on the
   canonical repo path); a mid-session edit to a settings file applies after
   the next `/allow`/`/deny`/`--reload` or the next session, not the next
@@ -432,7 +441,7 @@ To unlink: `npm unlink -g little-coder`.
 
 The benchmarks harness (`benchmarks/`) is dev-only and not shipped with the npm package. Run it from a clone with `python3 benchmarks/aider_polyglot.py …` etc.
 
-**Testing.** `npm test` runs the vitest suite. `npm run test:all` is the local one-shot for a push: vitest + both typecheck tiers (`typecheck`, `typecheck:checkjs`) + the web-UI child E2E (`npm run webui:e2e` → `scripts/webui-child-e2e.mjs`, real owner + real child processes — the dead-child retention/diagnostics path included). CI (`.github/workflows/test.yml`) runs that core plus lint, the concurrency E2Es, the browser smoke, and the owner-failover script.
+**Testing.** `npm test` runs the vitest suite. `npm run test:all` is the local one-shot for a push: vitest + both typecheck tiers (`typecheck`, `typecheck:checkjs`) + the web-UI child E2E (`npm run webui:e2e` → `scripts/webui-child-e2e.mjs`, real owner + real child processes — the dead-child retention/diagnostics path included). Workflows have their own E2E, `npm run workflows:e2e` → `scripts/workflows-e2e.mjs`, which drives a real `--mode rpc` child through a code → gate → code workflow (no LLM) and asserts the run marker reaches `ok`, `result.md` is persisted, and the gate surfaces through the `extension_ui_request` path. CI (`.github/workflows/test.yml`) runs that core plus lint, the concurrency E2Es, the browser smoke, and the owner-failover script.
 
 ---
 

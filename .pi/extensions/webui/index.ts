@@ -40,6 +40,7 @@ import { pidAlive } from "../_shared/concurrency.mjs";
 import { subagentParentPid } from "../_shared/webui-parent-pid.mjs";
 import { isSubagentProcess } from "../_shared/subagent-process.ts";
 import { randomUUID } from "node:crypto";
+import { readFileSync, statSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startWebUiServer, type WebUiServerHandle } from "./server.mjs";
@@ -47,8 +48,200 @@ import { createOwnerControls, type OwnerControls } from "./owner-controls.ts";
 import { createRpcChildManager, type RpcChildManager } from "./rpc-children.ts";
 import { createDirWhitelist } from "./web-ui-dirs.ts";
 import { registerWebUiCommands } from "./commands.ts";
+import {
+  delegationDir,
+  newestWorkflowRunMarkerMeta,
+} from "../_shared/delegation-log.js";
+import {
+  areProjectAgentsTrusted,
+  discoverAgentCatalog,
+  projectAgentsDirFor,
+  readSettings,
+  redactProjectAgents,
+} from "../subagent/api.ts";
 
 const WWW_DIR = join(dirname(fileURLToPath(import.meta.url)), "www");
+
+/**
+ * Resolve the NEWEST WORKFLOW run-state marker for a web-UI child — the
+ * `workflowRunStatus` callback for the server's `workflow.status` op (the
+ * dashboard's run-status strip polls it ~1/s while a workflow child pane is
+ * open).
+ *
+ * The runId is minted INSIDE the child process, so the server (plain .mjs —
+ * it cannot import this TS module's delegation-log) learns the marker path
+ * through this callback: child session id → per-session sidecar dir →
+ * newest `<runId>/state.json` whose `command` is "workflow" (pipeline runs
+ * share the same dir shape and must not light up the workflow strip).
+ * Delegates to the shared two-phase `newestWorkflowRunMarkerMeta` helper
+ * (delegation-log.ts): stat-only candidate pass, then newest-mtime-first
+ * read + parse.
+ *
+ * Both per-poll costs are cached (the strip polls ~1/s):
+ *   - the child's session id is IMMUTABLE for the child's lifetime, so it
+ *     is resolved via `mgr.getSessionId` at most once per (manager
+ *     instance, child) — a hit skips the stdio `get_state` RPC entirely;
+ *   - the marker read is mtime-gated per delegation dir (see
+ *     markerMetaCache): an idle pane costs one `statSync(dir)` per poll;
+ *     an active run costs one dir stat + one stat/read/parse of the single
+ *     winning marker.
+ *
+ * NEVER throws: any failure (child gone, no session yet, unreadable dir)
+ * resolves to null and the strip shows "no run detected".
+ */
+
+/**
+ * Per-(manager, child) session-id cache for resolveWorkflowRunState.
+ * WeakMap keyed by the manager INSTANCE: child ids are per-manager, so a
+ * new RpcChildManager after an ownership restart gets a fresh map (reusing
+ * an old manager's entries would alias ids across managers) — and a GC'd
+ * manager collects its map with it (no leak, no manual invalidation).
+ */
+const sessionIdCache = new WeakMap<object, Map<number, string>>();
+
+/**
+ * Per-delegation-dir marker cache for the ~1/s poll (see
+ * resolveWorkflowRunState for the gate). Invariant: `latestPath !== null`
+ * iff `value !== null`. Soundness of the "no winner cached" fast path: a
+ * NEW run marker always mints a FRESH `<runId>/` subdir (the runner mints
+ * a new runId per run, including /workflow-resume; writeRunState mkdirs it
+ * on first write) — which changes the dir's mtime, so any new marker
+ * forces a full rescan. Only in-place rewrites of an EXISTING winner can
+ * happen without a dir-mtime change, and those are caught by the winner
+ * stat below.
+ */
+const markerMetaCache = new Map<
+  string,
+  {
+    dirMtimeMs: number;
+    latestPath: string | null;
+    latestMtimeMs: number | null;
+    value: Record<string, unknown> | null;
+  }
+>();
+
+/**
+ * The child's session id, resolved at most once per (manager, child):
+ * immutable for the child's lifetime, so a cache hit skips the stdio
+ * `get_state` RPC. Transient non-string / empty answers (child not ready
+ * yet, or already dead) are NOT cached — the next poll retries.
+ */
+async function cachedSessionId(
+  mgr: Pick<RpcChildManager, "getSessionId">,
+  childId: number,
+): Promise<unknown> {
+  let byChild = sessionIdCache.get(mgr);
+  const hit = byChild?.get(childId);
+  if (hit !== undefined) return hit;
+  const raw = await mgr.getSessionId(childId);
+  if (typeof raw === "string" && raw.length > 0) {
+    byChild ??= new Map();
+    sessionIdCache.set(mgr, byChild);
+    byChild.set(childId, raw);
+  }
+  return raw;
+}
+
+/**
+ * mtime-gated read of the newest workflow marker under `dir` (cache shape:
+ * see markerMetaCache):
+ *   - dir mtime unchanged AND a winner was cached: stat the winner — same
+ *     mtime → return the cached parse with ZERO further reads; moved →
+ *     read + parse ONLY that one file;
+ *   - dir mtime unchanged AND no winner was cached → return null without
+ *     scanning (sound: any new marker means a new `<runId>/` subdir → the
+ *     dir mtime would have moved);
+ *   - otherwise (first poll for this dir, or the dir changed) → the full
+ *     two-phase scan via newestWorkflowRunMarkerMeta.
+ * `statSync(dir)` THROWS when the dir is missing — resolveWorkflowRunState's
+ * catch turns that into null and drops this dir's cache entry (the next
+ * poll rescans from a fresh stat). A vanished / rewritten winner marker is
+ * NOT an error: the code below falls through to a full scan, which may
+ * surface an OLDER run's marker.
+ */
+function latestWorkflowMarker(dir: string): Record<string, unknown> | null {
+  const dirMtimeMs = statSync(dir).mtimeMs;
+  const hit = markerMetaCache.get(dir);
+  if (hit && hit.dirMtimeMs === dirMtimeMs) {
+    if (hit.latestPath === null) return hit.value; // null — sound, see JSDoc
+    let winnerSt: Stats | null;
+    try {
+      winnerSt = statSync(hit.latestPath);
+    } catch {
+      winnerSt = null; // winner vanished since the last scan → rescan
+    }
+    if (winnerSt && winnerSt.mtimeMs === hit.latestMtimeMs) return hit.value;
+    if (winnerSt) {
+      // Rewritten in place (a live run updates its own state.json): read
+      // + parse only that one file.
+      const data = readWorkflowMarkerFile(hit.latestPath);
+      if (data !== null) {
+        markerMetaCache.set(dir, {
+          ...hit,
+          latestMtimeMs: winnerSt.mtimeMs,
+          value: data,
+        });
+        return data;
+      }
+    }
+    // Shape check failed (mid-write / overwritten) or the winner vanished
+    // → fall through to a full scan.
+  }
+  const meta = newestWorkflowRunMarkerMeta(dir);
+  markerMetaCache.set(dir, {
+    dirMtimeMs,
+    latestPath: meta.path,
+    latestMtimeMs: meta.mtimeMs,
+    value: meta.value,
+  });
+  return meta.value;
+}
+
+/**
+ * Read + parse ONE run-state marker path; null unless it parses to a
+ * non-array object with `command === "workflow"` (the same winner check
+ * the full scan applies). A vanished / mid-write / overwritten file
+ * resolves to null (never throws) — the caller then falls through to a
+ * full scan, which decides what, if anything, is the newest workflow.
+ */
+function readWorkflowMarkerFile(path: string): Record<string, unknown> | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    return null;
+  }
+  if (
+    data !== null &&
+    typeof data === "object" &&
+    !Array.isArray(data) &&
+    (data as Record<string, unknown>).command === "workflow"
+  ) {
+    return data as Record<string, unknown>;
+  }
+  return null;
+}
+
+export async function resolveWorkflowRunState(
+  mgr: Pick<RpcChildManager, "getSessionId"> | null,
+  childId: number,
+): Promise<Record<string, unknown> | null> {
+  let dir: string | undefined;
+  try {
+    if (!mgr) return null;
+    const sessionId = await cachedSessionId(mgr, childId);
+    if (typeof sessionId !== "string" || sessionId.length === 0) return null;
+    dir = delegationDir(sessionId);
+    if (!dir) return null;
+    return latestWorkflowMarker(dir);
+  } catch {
+    // The dir (or the winning marker) may have vanished since the last
+    // poll: drop this dir's cache entry so the next poll rescans from a
+    // fresh stat instead of trusting stale mtimes.
+    if (dir) markerMetaCache.delete(dir);
+    return null;
+  }
+}
 
 const STARTED_AT = Date.now();
 /**
@@ -502,6 +695,36 @@ export default function (pi: ExtensionAPI) {
       // Arity/`this`-safe wrappers (the server just calls fn(dir)).
       addAllowedDir: (dir: string) => whitelist.add(dir),
       removeAllowedDir: (dir: string) => whitelist.remove(dir),
+      // Workflow ops: the agent catalog for the editor's subagent node
+      // inspector (the TS extension tree — server.mjs is plain ESM). The
+      // editor only needs identity + defaults, so the heavy fields
+      // (systemPrompt, filePath, tools) stay out of the HTTP payload.
+      // Project-agent DESCRIPTIONS are redacted for an untrusted repo —
+      // the SAME policy + shared placeholder string the subagent tool
+      // applies (the repo writes the description, so an untrusted one must
+      // not leak into the dashboard). readSettings is mtime/size-gated,
+      // and is skipped entirely when the catalog has no project agents.
+      workflowAgents: (cwd: string) => {
+        const catalog = discoverAgentCatalog(cwd);
+        const dir = projectAgentsDirFor(catalog);
+        const agents = redactProjectAgents(
+          catalog,
+          dir ? areProjectAgentsTrusted(readSettings(), dir) : true,
+        );
+        return agents.map((a) => ({
+          name: a.name,
+          description: a.description,
+          source: a.source,
+          ...(a.model ? { model: a.model } : {}),
+          ...(a.thinking ? { thinking: a.thinking } : {}),
+        }));
+      },
+      // Workflow ops: newest workflow run-state marker for a child (the
+      // run-status strip). activeRpcMgr is assigned by the `??=` above
+      // before this server exists; stopAll() may null it later — the
+      // helper then just returns null.
+      workflowRunStatus: (childId: number) =>
+        resolveWorkflowRunState(activeRpcMgr, childId),
       // Lazy: the server consults this per request (when a password is set),
       // so /web-ui-password set/clear applies without a server restart.
       // The CACHED reader (P1): re-checks the settings file's mtimeMs+size

@@ -39,6 +39,48 @@
           </tr>
         </tbody>
       </table>
+
+      <!-- Workflows: user-defined agent pipelines (docs/workflows.md). The
+           dir picker is fed from the same spawn allowlist as New session
+           (state.allowedDirs); the list re-fetches on dir change + each
+           children poll. Run → confirmation dialog → workflow.run spawns a
+           web-UI child whose initial prompt runs the workflow; the child
+           pane then shows a live run-status strip (workflow.status, ~1/s). -->
+      <div id="workflows">
+        <span class="pane-h">Workflows</span>
+        <div class="wf-picker">
+          <select id="wfDir">
+            <option value="">—</option>
+          </select>
+          <input
+            id="wfDirCustom"
+            type="text"
+            placeholder="…or a subdir of an allowed dir"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="wfRefresh" type="button" title="Refresh workflow list">
+            ↻
+          </button>
+          <button
+            id="wfNewBtn"
+            type="button"
+            title="Open the workflow editor in a new tab"
+          >
+            + New workflow
+          </button>
+        </div>
+        <table id="wfList">
+          <thead>
+            <tr>
+              <th>workflow</th>
+              <th>scope</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
     <main id="wall" aria-label="fleet wall">
       <div class="wall-empty muted">waiting for fleet data…</div>
@@ -67,6 +109,9 @@
         </div>
         <div id="waitingNote" class="muted small hidden"></div>
         <div id="historyNote" class="muted small hidden"></div>
+        <!-- Workflow run-status strip (visible only for children launched via
+             a workflow run — app.js shows/polls it per child id). -->
+        <div id="workflowRunStrip" class="hidden"></div>
         <div id="entries"></div>
         <div id="composer" class="hidden">
           <div id="composerMode" class="hidden">
@@ -137,6 +182,41 @@
         <div class="dialogRow">
           <button id="spawnCancel">Cancel</button>
           <button id="spawnBtn">Spawn</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Workflow run confirmation: dir + name + JSON args → workflow.run
+         (spawns a web-UI child whose initial prompt runs the workflow). -->
+    <div id="wfRunDialog" class="dialog-backdrop hidden">
+      <div class="dialog">
+        <h2>Run workflow</h2>
+        <label
+          >Workflow
+          <input id="wfRunName" type="text" readonly />
+        </label>
+        <label
+          >Directory
+          <input id="wfRunDir" type="text" readonly />
+        </label>
+        <label
+          >Arguments (JSON object of strings — may be empty)
+          <textarea
+            id="wfRunArgs"
+            rows="3"
+            placeholder="{}"
+            spellcheck="false"
+          ></textarea>
+        </label>
+        <div
+          id="wfRunArgsHint"
+          class="muted"
+          style="font-size: 12px; margin: 4px 0 6px"
+        ></div>
+        <div id="wfRunError" class="error"></div>
+        <div class="dialogRow">
+          <button id="wfRunCancelBtn">Cancel</button>
+          <button id="wfRunOkBtn">Run</button>
         </div>
       </div>
     </div>

@@ -63,6 +63,13 @@ jobs:
       - name: Run web-UI child E2E
         run: node scripts/webui-child-e2e.mjs
 
+      # Hermetic (no LLM): drives a real --mode rpc child through a code →
+      # gate → code workflow and asserts the run marker reaches ok, result.md
+      # is persisted, and the gate surfaces via the extension_ui_request path.
+      # ~15 s.
+      - name: Run workflows E2E
+        run: node scripts/workflows-e2e.mjs
+
       # Hermetic (dead localhost endpoint, no external network): drives a real
       # pi process + real slot manager and asserts the fire-and-forget slot
       # race leaves the state file clean. ~25 s.

@@ -1,0 +1,1333 @@
+/**
+ * Workflow runner — executes a validated workflow definition as a DAG of
+ * nodes, reusing the verified pipeline machinery (subagent spawning,
+ * fan-out, fencing, threading, run ledger, progress panel).
+ *
+ * This is the RUNNER half of the user-defined workflow feature (the
+ * definition core lives in _shared/workflow-def, the threading primitives in
+ * _shared/threading, and the crash-visibility ledger in
+ * _shared/delegation-log). The runner deliberately imports the subagent
+ * extension ONLY through its curated public barrel (../subagent/api.js) and
+ * the _shared leaf modules — it has NO deep import into mode-commands, so
+ * the cross-extension boundary stays one reviewable list.
+ *
+ * Contract: `executeWorkflow` NEVER rejects. Every failure path (invalid
+ * doc, unknown agent, untrusted project agent, node failure, gate
+ * rejection, abort) is a notify + a terminal ledger entry + a `state.json`
+ * marker rewrite + a bounded carrier message, with the progress panel
+ * `dispose()`d in `finally`. A hard crash (process death) leaves the last
+ * entry and marker at "running" — the interruption signature the
+ * delegation-log extension surfaces on the next session start.
+ *
+ * Project-agent trust gate: the agent catalog deliberately INCLUDES
+ * project-scope agents (a documented widening), so before a run starts the
+ * runner checks every referenced agent's source. When one is `project` and
+ * the catalog's agents dir is not in the subagent extension's trust store
+ * (`little_coder.trusted_project_agent_dirs` — the SAME trust the subagent
+ * tool grants), an interactive run asks ONE confirmation per run (the same
+ * title/body as the subagent tool) and persists the grant on approve;
+ * headless (no `ui.confirm`) and declined runs fail preflight with the
+ * agent names + source dir.
+ */
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  CUSTOM_TYPE_WORKFLOW_RUN_STATE,
+  ensureDelegationDir,
+  makeRunId,
+  safeFilePart,
+  writePhaseOutput,
+  writeRunState,
+  type RunState,
+  type RunStateEntryData,
+  type WorkflowNodeRunState,
+} from "../_shared/delegation-log.js";
+import {
+  createFenceNonce,
+  truncateForThreading,
+  untrustedData,
+} from "../_shared/threading.js";
+import {
+  activityLine,
+  createPipelineProgress,
+  type PipelineProgress,
+} from "../_shared/pipeline-progress.js";
+import {
+  applySubagentOverrides,
+  areProjectAgentsTrusted,
+  discoverAgentCatalog,
+  getMaxPipelineConcurrency,
+  getSubagentLevel,
+  mapConcurrent,
+  makeFailureResult,
+  projectAgentsDirFor,
+  readSettings,
+  resolveDelegationDepthConfig,
+  runAgent,
+  toPhaseOutcome,
+  trustProjectAgents,
+  type AgentConfig,
+  type DelegationDepthConfig,
+  type RunAgentOptions,
+  type SingleResult,
+  type SubagentLevel,
+} from "../subagent/api.js";
+import {
+  joinValue,
+  renderTemplate,
+  splitValue,
+  validateWorkflow,
+} from "../_shared/workflow-def.mjs";
+import { runCodeNode, type CodeNodeCtx } from "./code-sandbox.js";
+
+// ---------------------------------------------------------------------------
+// Document / node / edge types (the validated workflow's typed view)
+// ---------------------------------------------------------------------------
+
+interface ArgDecl {
+  type?: string;
+  required?: boolean;
+  default?: string;
+  /** Per-arg description (validator + web run-args form label; optional). */
+  description?: string;
+}
+
+interface NodeDef {
+  type: string;
+  agent?: string;
+  task?: string;
+  model?: string;
+  thinking?: string;
+  code?: string;
+  input?: string;
+  delimiter?: string | null;
+  trim?: boolean;
+  dropEmpty?: boolean;
+  prompt?: string;
+  /** switch node: the ordered case list (validated by the shared validator). */
+  cases?: unknown;
+}
+
+interface Edge {
+  from: string;
+  to: string;
+  kind: "normal" | "map";
+  limit?: number;
+  /** switch outputs only: the case label this edge carries. */
+  label?: string;
+}
+
+interface WorkflowDoc {
+  name: string;
+  description?: string;
+  version?: number;
+  args?: Record<string, ArgDecl>;
+  nodes: Record<string, NodeDef>;
+  edges: Edge[];
+}
+
+/** A node's output: a single string, or a string[] (split/code/map targets). */
+type NodeValue = string | string[];
+
+// ---------------------------------------------------------------------------
+// Public option / result types
+// ---------------------------------------------------------------------------
+
+/** The command-context surface the runner touches (spread from the host). */
+export interface WorkflowRunCtx {
+  cwd?: string;
+  signal?: AbortSignal;
+  /** Session sidecar dir (delegationDir(header id)); undefined when in-memory. */
+  delegationDir?: string;
+  sessionManager?: { getHeader?: () => unknown } | null;
+  ui?: {
+    notify?: (message: string, level?: "info" | "warning" | "error") => void;
+    setWorkingMessage?: (message?: string) => void;
+    setWidget?(
+      key: string,
+      content: string[] | undefined | unknown,
+      options?: { placement?: "aboveEditor" | "belowEditor" },
+    ): void;
+    select?(
+      title: string,
+      options: string[],
+      opts?: { signal?: AbortSignal; timeout?: number },
+    ): Promise<string | undefined>;
+    /** One-shot trust confirmation (project agents). Absent = headless. */
+    confirm?: (title: string, message: string) => Promise<boolean>;
+  };
+}
+
+/** The `little_coder.workflows.*` settings (defaults from workflow-def). */
+export interface WorkflowRunSettings {
+  maxFanOut: number;
+  maxSubagentsPerRun: number;
+  codeNodeTimeoutMs: number;
+}
+
+export interface ExecuteWorkflowOptions {
+  pi: ExtensionAPI;
+  ctx: WorkflowRunCtx;
+  /** The workflow name (used as the label and the restart argument). */
+  name: string;
+  /** The raw parsed workflow document (validated inside). */
+  doc: unknown;
+  /** User-supplied argument values (name → value). */
+  args: Record<string, string>;
+  settings: WorkflowRunSettings;
+  /**
+   * Resume a previous run of this SAME workflow: nodes listed in
+   * `seedValues` (completed in the original run with a persisted output)
+   * are reused as-is — gates included, an approved gate is never
+   * re-prompted. The resumed run gets a FRESH runId and records
+   * `resumedFrom` in its state.json marker.
+   */
+  resume?: { fromRunId: string; seedValues: Map<string, NodeValue> };
+  /** Key for the active-run registry (session id, or "default"). */
+  runKey?: string;
+
+  // ---- Test seams (optional; production uses the real machinery) -------
+  /** Injectable agent runner (tests substitute a fake). Defaults to runAgent. */
+  runAgentFn?: (opts: RunAgentOptions) => Promise<SingleResult>;
+  /** Skip resolveDelegationDepthConfig(pi) and use this config directly. */
+  depthOverride?: DelegationDepthConfig;
+  /** Skip getSubagentLevel() and use this level directly. */
+  subagentLevelOverride?: SubagentLevel;
+  /** Skip builtInLittleCoderAgents() and use this catalog directly. */
+  agentCatalogOverride?: AgentConfig[];
+}
+
+export interface WorkflowRunResult {
+  ok: boolean;
+  status: "ok" | "failed" | "rejected";
+  runId: string;
+  resultPath?: string;
+  error?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Active-run registry (lets /workflow-stop abort the in-flight runs)
+// ---------------------------------------------------------------------------
+//
+// ALL active runs per runKey are tracked (not just the newest): two runs
+// from the same session share a runKey, and /workflow-stop must reach
+// every one of them.
+
+export interface ActiveRun {
+  runId: string;
+  name: string;
+  controller: AbortController;
+}
+
+/** The newest in-flight run for `runKey` (Map insertion order), if any. */
+function newestRun(entry: { runs: Map<string, ActiveRun> }): string {
+  let id = "";
+  for (const runId of entry.runs.keys()) id = runId;
+  return id;
+}
+
+const activeRuns = new Map<
+  string,
+  { runs: Map<string, ActiveRun>; latest: string }
+>();
+
+/** The newest in-flight run for `runKey`, if any. */
+export function getActiveRun(runKey: string): ActiveRun | undefined {
+  const entry = activeRuns.get(runKey);
+  if (!entry) return undefined;
+  return entry.runs.get(entry.latest) ?? entry.runs.get(newestRun(entry));
+}
+
+/**
+ * Abort ALL in-flight runs for `runKey` via their controllers. Returns how
+ * many were aborted (0 when none is active). The runs' own finally-block
+ * cleanup removes them from the registry as they terminate.
+ */
+export function stopWorkflowRun(runKey: string): number {
+  const entry = activeRuns.get(runKey);
+  if (!entry || entry.runs.size === 0) return 0;
+  const aborted = entry.runs.size;
+  for (const run of entry.runs.values())
+    run.controller.abort(new Error("stopped by /workflow-stop"));
+  return aborted;
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Root controller derived from an optional external abort signal. */
+function createRootController(external?: AbortSignal): AbortController {
+  const c = new AbortController();
+  if (external) {
+    if (external.aborted) c.abort(external.reason);
+    else
+      external.addEventListener("abort", () => c.abort(external.reason), {
+        once: true,
+      });
+  }
+  return c;
+}
+
+/**
+ * Child controller for one node / map item (the childPipelineController
+ * pattern): an abort on THIS child takes down only this node, while a root
+ * abort (user stop, parent signal) still propagates to every in-flight node.
+ */
+function childController(parent: AbortController): AbortController {
+  const child = new AbortController();
+  if (parent.signal.aborted) child.abort(parent.signal.reason);
+  else
+    parent.signal.addEventListener(
+      "abort",
+      () => child.abort(parent.signal.reason),
+      { once: true },
+    );
+  return child;
+}
+
+/** Kahn topological sort; null when the graph has a cycle (defensive). */
+function topoOrder(
+  nodeIds: string[],
+  outgoing: Map<string, Edge[]>,
+): string[] | null {
+  const inDeg = new Map<string, number>(nodeIds.map((id) => [id, 0]));
+  for (const id of nodeIds)
+    for (const e of outgoing.get(id) ?? [])
+      inDeg.set(e.to, (inDeg.get(e.to) ?? 0) + 1);
+  const queue = nodeIds.filter((id) => inDeg.get(id) === 0);
+  const order: string[] = [];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    order.push(id);
+    for (const e of outgoing.get(id) ?? []) {
+      const d = (inDeg.get(e.to) ?? 0) - 1;
+      inDeg.set(e.to, d);
+      if (d === 0) queue.push(e.to);
+    }
+  }
+  return order.length === nodeIds.length ? order : null;
+}
+
+function buildIncoming(edges: Edge[], nodeIds: string[]): Map<string, Edge[]> {
+  const m = new Map<string, Edge[]>(nodeIds.map((id) => [id, []]));
+  for (const e of edges) m.get(e.to)?.push(e);
+  return m;
+}
+function buildOutgoing(edges: Edge[], nodeIds: string[]): Map<string, Edge[]> {
+  const m = new Map<string, Edge[]>(nodeIds.map((id) => [id, []]));
+  for (const e of edges) m.get(e.from)?.push(e);
+  return m;
+}
+
+/** Render a node's string | string[] output for the result file / display. */
+function renderValue(v: NodeValue): string {
+  return Array.isArray(v) ? v.join("\n") : v;
+}
+
+// ---------------------------------------------------------------------------
+// Fenced task rendering (injection-safe substitution into a subagent task)
+// ---------------------------------------------------------------------------
+
+interface FencedParams {
+  args: Record<string, string>;
+  inputs: Record<string, NodeValue>;
+  /**
+   * Node ids pruned this run (unchosen switch branches). A ref naming a
+   * pruned node renders as an EMPTY string (OPTION B: a green-validated doc
+   * is runnable on every branch); a ref naming nothing in the doc is still
+   * an unknown-ref error (typos are not swallowed).
+   */
+  pruned?: string[] | Set<string>;
+  mapMode: boolean;
+  item?: string;
+  index?: number;
+  count?: number;
+}
+
+/**
+ * Render a subagent task template, wrapping EVERY upstream value (node
+ * outputs and the map `item`) in a nonce-tagged untrusted-data fence and
+ * byte-bounding it with truncateForThreading. `args.*` refs are trusted
+ * user input and substituted raw; `{{index}}`/`{{count}}` are numeric. A
+ * ref naming a pruned node (unchosen switch branch) renders as an empty
+ * string. Returns the rendered text or a validation error (unknown ref).
+ */
+function renderFencedTask(
+  template: string,
+  p: FencedParams,
+  nonce: string,
+): { ok: true; text: string } | { ok: false; error: string } {
+  const re = /\{\{\s*([^{}]+?)\s*\}\}/g;
+  // Pruned node ids as a Set for O(1) lookup (accepts array or Set; the
+  // runner passes its live Set — topological order guarantees every
+  // predecessor, ran or pruned, is settled before this render, so it is
+  // complete here).
+  const pruned = p.pruned ? new Set(p.pruned) : null;
+  let out = "";
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(template)) !== null) {
+    out += template.slice(last, m.index);
+    const ref = m[1];
+    let substituted: string;
+    if (ref === "item" || ref === "index" || ref === "count") {
+      if (!p.mapMode)
+        return {
+          ok: false,
+          error: `{{${ref}}} is only available on map-fanned nodes`,
+        };
+      if (ref === "item")
+        substituted = untrustedData(
+          "item",
+          truncateForThreading(p.item ?? ""),
+          nonce,
+        );
+      else
+        substituted = String(ref === "index" ? (p.index ?? 0) : (p.count ?? 0));
+    } else if (ref.startsWith("args.")) {
+      const aname = ref.slice("args.".length);
+      if (!Object.prototype.hasOwnProperty.call(p.args, aname))
+        return { ok: false, error: `unknown argument {{args.${aname}}}` };
+      substituted = p.args[aname];
+    } else {
+      if (!Object.prototype.hasOwnProperty.call(p.inputs, ref)) {
+        // A ref naming a node pruned by an upstream switch renders as an
+        // empty string (the node exists in the doc but has no output this
+        // run); a ref naming nothing at all still errors.
+        if (pruned !== null && pruned.has(ref)) {
+          substituted = "";
+        } else {
+          return { ok: false, error: `unknown input reference {{${ref}}}` };
+        }
+      } else {
+        const v = p.inputs[ref];
+        const joined = Array.isArray(v) ? v.join("\n") : v;
+        substituted = untrustedData(ref, truncateForThreading(joined), nonce);
+      }
+    }
+    out += substituted;
+    last = m.index + m[0].length;
+  }
+  out += template.slice(last);
+  return { ok: true, text: out };
+}
+
+// ---------------------------------------------------------------------------
+// Per-run execution state
+// ---------------------------------------------------------------------------
+
+interface Exec {
+  pi: ExtensionAPI;
+  ctx: WorkflowRunCtx;
+  cwd: string;
+  name: string;
+  runId: string;
+  settings: WorkflowRunSettings;
+  nonce: string;
+  args: Record<string, string>;
+  depth: DelegationDepthConfig;
+  agents: Map<string, AgentConfig>;
+  rootController: AbortController;
+  values: Map<string, NodeValue>;
+  /**
+   * Nodes PRUNED this run (on unchosen switch branches) — they never ran,
+   * so `values` has no entry for them, but a template ref naming one
+   * renders as an empty string (OPTION B). Every prompt render reads this,
+   * and topological order guarantees a node's predecessors (ran or pruned)
+   * are all settled before the node renders, so the set is complete at
+   * every render time. Resume seeds never prune (a seeded node always
+   * joins `ranNodes`; a seeded switch re-derives its branch before
+   * downstream nodes process), and the main loop's skip point is the only
+   * pruning path — so the set is complete on a resumed run as well.
+   */
+  prunedNodes: Set<string>;
+  incoming: Map<string, Edge[]>;
+  subagentExecutions: number;
+  progress: PipelineProgress;
+  runAgentFn: (opts: RunAgentOptions) => Promise<SingleResult>;
+}
+
+interface NodeExecResult {
+  ok: boolean;
+  value?: NodeValue;
+  error?: string;
+  /** Gate was declined (or had no UI): the run ends "rejected". */
+  rejected?: boolean;
+  /** Switch node: the label of the case that matched (the taken branch). */
+  branch?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Node executors
+// ---------------------------------------------------------------------------
+
+async function execSubagent(
+  exec: Exec,
+  nodeId: string,
+  def: NodeDef,
+  inputs: Record<string, NodeValue>,
+  map: { item: string; index: number; count: number } | undefined,
+): Promise<NodeExecResult> {
+  const agentName = def.agent ?? "";
+  const base = exec.agents.get(agentName);
+  if (!base) return { ok: false, error: `unknown agent: ${agentName}` };
+  // Per-node model/thinking override on top of the settings overrides.
+  const agent: AgentConfig = {
+    ...base,
+    model: def.model ?? base.model,
+    thinking: def.thinking ?? base.thinking,
+  };
+
+  const rendered = renderFencedTask(
+    def.task ?? "",
+    {
+      args: exec.args,
+      inputs,
+      // Topological order: all of this node's predecessors (ran or pruned)
+      // are settled before it renders, so exec.prunedNodes is complete.
+      pruned: exec.prunedNodes,
+      mapMode: map !== undefined,
+      item: map?.item,
+      index: map?.index,
+      count: map?.count,
+    },
+    exec.nonce,
+  );
+  if (!rendered.ok) return { ok: false, error: rendered.error };
+
+  // Subagent EXECUTION budget (map items count individually).
+  exec.subagentExecutions += 1;
+  if (exec.subagentExecutions > exec.settings.maxSubagentsPerRun) {
+    return {
+      ok: false,
+      error: `subagent execution budget exceeded (${exec.settings.maxSubagentsPerRun})`,
+    };
+  }
+
+  const controller = childController(exec.rootController);
+  let result;
+  try {
+    result = await exec.runAgentFn({
+      cwd: exec.cwd,
+      agents: [agent],
+      agentName: agent.name,
+      task: rendered.text,
+      delegationMode: "spawn",
+      parentDepth: exec.depth.currentDepth,
+      parentAgentStack: exec.depth.ancestorAgentStack,
+      maxDepth: exec.depth.maxDepth,
+      preventCycles: exec.depth.preventCycles,
+      signal: controller.signal,
+      onUpdate: (partial) => {
+        const r = partial?.details?.results?.[0];
+        if (r) exec.progress.activity(nodeId, activityLine(r));
+      },
+      makeDetails: (results) => ({
+        mode: "single",
+        delegationMode: "spawn",
+        projectAgentsDir: null,
+        results,
+      }),
+    });
+  } catch (err) {
+    // A throw (spawn failure etc.) is a node failure like any other.
+    const fr = makeFailureResult(
+      agent.name,
+      agent.source,
+      rendered.text,
+      errMessage(err),
+      agent.model,
+    );
+    const outcome = toPhaseOutcome(fr);
+    return { ok: outcome.ok, value: outcome.text, error: outcome.error };
+  }
+  const outcome = toPhaseOutcome(result);
+  return { ok: outcome.ok, value: outcome.text, error: outcome.error };
+}
+
+function execCode(
+  exec: Exec,
+  def: NodeDef,
+  inputs: Record<string, NodeValue>,
+  map: { item: string; index: number; count: number } | undefined,
+): NodeExecResult {
+  const codeCtx: CodeNodeCtx = {
+    inputs: inputs as Record<string, string | string[]>,
+    args: exec.args,
+  };
+  if (map) {
+    codeCtx.item = map.item;
+    codeCtx.index = map.index;
+    codeCtx.count = map.count;
+  }
+  const r = runCodeNode(
+    def.code ?? "",
+    codeCtx,
+    exec.settings.codeNodeTimeoutMs,
+  );
+  return r.ok
+    ? { ok: true, value: r.value as NodeValue }
+    : { ok: false, error: r.error };
+}
+
+function execSplit(
+  def: NodeDef,
+  inputs: Record<string, NodeValue>,
+): NodeExecResult {
+  const src = def.input ? inputs[def.input] : undefined;
+  const text = Array.isArray(src) ? src.join("\n") : (src ?? "");
+  return {
+    ok: true,
+    value: splitValue(
+      text,
+      def.delimiter ?? "",
+      def.trim ?? false,
+      def.dropEmpty ?? false,
+    ),
+  };
+}
+
+function execJoin(
+  def: NodeDef,
+  inputs: Record<string, NodeValue>,
+): NodeExecResult {
+  const src = def.input ? inputs[def.input] : undefined;
+  return { ok: true, value: joinValue(src ?? "", def.delimiter ?? "") };
+}
+
+async function execGate(
+  exec: Exec,
+  nodeId: string,
+  def: NodeDef,
+  inputs: Record<string, NodeValue>,
+): Promise<NodeExecResult> {
+  // The gate's single value: it comes from the gate's active incoming
+  // normal edge (the first in-edge whose source is present in `inputs`).
+  const inEdges = exec.incoming.get(nodeId) ?? [];
+  const activeSrc = inEdges
+    .filter((e) => e.kind !== "map")
+    .find((e) => e.from in inputs)?.from;
+  const src: NodeValue =
+    activeSrc !== undefined ? (inputs[activeSrc] ?? "") : "";
+  const valueText = renderValue(src);
+
+  const select = exec.ctx.ui?.select;
+  if (typeof select !== "function") {
+    // No interactive UI (headless / test) → the gate cannot be approved.
+    return { ok: true, value: src, rejected: true };
+  }
+
+  const promptRender = renderTemplate(def.prompt ?? "", {
+    args: exec.args,
+    inputs: inputs as Record<string, string | string[]>,
+    // Topological order guarantees every pruned predecessor is recorded in
+    // exec.prunedNodes before this gate renders its prompt.
+    pruned: exec.prunedNodes,
+  });
+  const title = `${promptRender.ok ? promptRender.text : (def.prompt ?? "")}\n\n${untrustedData(
+    "gated-value",
+    truncateForThreading(valueText),
+    exec.nonce,
+  )}`;
+
+  let choice: string | undefined;
+  try {
+    choice = await select(title, ["Approve", "Reject"], {
+      signal: exec.rootController.signal,
+    });
+  } catch {
+    return { ok: true, value: src, rejected: true };
+  }
+  if (choice === "Approve") return { ok: true, value: src };
+  return { ok: true, value: src, rejected: true };
+}
+
+/** One validated case of a switch node. */
+interface SwitchCase {
+  label: string;
+  equals?: string;
+  notEquals?: string;
+  contains?: string;
+  /** Regex source (validated at parse time by the shared validator). */
+  matches?: string;
+  default?: boolean;
+}
+
+/**
+ * Walk a switch node's cases IN ORDER against the rendered input value;
+ * the first case whose operator test passes wins (a `default` case matches
+ * anything, so it must sit last to be useful). Pure — shared by the runner
+ * and the resume seed path (which re-derives the branch from a seeded
+ * value instead of re-rendering the template).
+ *
+ * @returns the winning case label, or a clear error naming the case labels.
+ */
+function chooseSwitchBranch(
+  nodeId: string,
+  def: NodeDef,
+  value: string,
+): { ok: true; branch: string } | { ok: false; error: string } {
+  const cases: SwitchCase[] = Array.isArray(def.cases)
+    ? (def.cases as SwitchCase[])
+    : [];
+  for (const c of cases) {
+    if (!c || typeof c !== "object") continue;
+    let hit: boolean;
+    if (c.default === true) {
+      hit = true;
+    } else if (typeof c.equals === "string") {
+      hit = value === c.equals;
+    } else if (typeof c.notEquals === "string") {
+      hit = value !== c.notEquals;
+    } else if (typeof c.contains === "string") {
+      hit = value.includes(c.contains);
+    } else if (typeof c.matches === "string") {
+      let re: RegExp;
+      try {
+        re = new RegExp(c.matches);
+      } catch {
+        return {
+          ok: false,
+          error: `switch node ${nodeId}: invalid regex in case "${c.label}"`,
+        };
+      }
+      hit = re.test(value);
+    } else {
+      return {
+        ok: false,
+        error: `switch node ${nodeId}: case "${c.label}" has no operator`,
+      };
+    }
+    if (hit) return { ok: true, branch: c.label };
+  }
+  const labels = cases
+    .map((c) => c.label)
+    .filter((l) => typeof l === "string")
+    .join(", ");
+  return {
+    ok: false,
+    error: `switch node ${nodeId}: no case matched (cases: ${labels})`,
+  };
+}
+
+/**
+ * Execute a `switch` node: render its `input` template (like any node
+ * input), then branch on the first matching case. The node's VALUE is the
+ * rendered input string (downstream nodes see it under the switch's id);
+ * `branch` is the taken case label (the runner follows the outgoing edge
+ * with that label and prunes the unchosen branches).
+ */
+function execSwitch(
+  exec: Exec,
+  nodeId: string,
+  def: NodeDef,
+  inputs: Record<string, NodeValue>,
+): NodeExecResult {
+  const rendered = renderTemplate(String(def.input ?? ""), {
+    args: exec.args,
+    inputs,
+    // Topological order guarantees every pruned predecessor is recorded in
+    // exec.prunedNodes before this switch renders its input.
+    pruned: exec.prunedNodes,
+  });
+  if (!rendered.ok) {
+    return { ok: false, error: `switch node ${nodeId}: ${rendered.error}` };
+  }
+  const choice = chooseSwitchBranch(nodeId, def, rendered.text);
+  if (!choice.ok) return { ok: false, error: choice.error };
+  return { ok: true, value: rendered.text, branch: choice.branch };
+}
+
+/**
+ * Execute ONE invocation of a node (single, or one map item). `inputs` are
+ * the node's NORMAL wired inputs (keyed by source node id); `map` carries the
+ * map refs when this is a fan-out item.
+ */
+async function runNodeOnce(
+  exec: Exec,
+  nodeId: string,
+  def: NodeDef,
+  inputs: Record<string, NodeValue>,
+  map: { item: string; index: number; count: number } | undefined,
+): Promise<NodeExecResult> {
+  switch (def.type) {
+    case "subagent":
+      return execSubagent(exec, nodeId, def, inputs, map);
+    case "code":
+      return execCode(exec, def, inputs, map);
+    case "split":
+      return execSplit(def, inputs);
+    case "join":
+      return execJoin(def, inputs);
+    case "gate":
+      return execGate(exec, nodeId, def, inputs);
+    case "switch":
+      return execSwitch(exec, nodeId, def, inputs);
+    default:
+      return { ok: false, error: `unknown node type: ${def.type}` };
+  }
+}
+
+/**
+ * Run a node that is the TARGET of a map edge: fan the source's string[] out
+ * (clamped to min(limit, maxFanOut)) with mapConcurrent, invoking the node
+ * once per item and collecting the outputs in item order into a string[].
+ */
+async function executeMappedNode(
+  exec: Exec,
+  nodeId: string,
+  def: NodeDef,
+  mapEdge: Edge,
+  normalInputs: Record<string, NodeValue>,
+): Promise<NodeExecResult> {
+  const sourceVal = exec.values.get(mapEdge.from) ?? "";
+  let items: string[] = Array.isArray(sourceVal)
+    ? sourceVal.map((x) => String(x))
+    : [String(sourceVal)];
+  const hardCap = exec.settings.maxFanOut;
+  const edgeLimit =
+    typeof mapEdge.limit === "number" && mapEdge.limit >= 1
+      ? mapEdge.limit
+      : hardCap;
+  const effLimit = Math.max(1, Math.min(edgeLimit, hardCap));
+  items = items.slice(0, effLimit);
+
+  if (items.length === 0) return { ok: true, value: [] };
+
+  const count = items.length;
+  const concurrency = getMaxPipelineConcurrency();
+  try {
+    const outputs = await mapConcurrent(items, concurrency, async (item, i) => {
+      const r = await runNodeOnce(exec, nodeId, def, normalInputs, {
+        item,
+        index: i,
+        count,
+      });
+      if (!r.ok) throw new Error(`${nodeId}[${i}]: ${r.error}`);
+      return renderValue(r.value ?? "");
+    });
+    return { ok: true, value: outputs };
+  } catch (err) {
+    return { ok: false, error: errMessage(err) };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Argument resolution
+// ---------------------------------------------------------------------------
+
+function resolveArgs(
+  declared: Record<string, ArgDecl> | undefined,
+  provided: Record<string, string>,
+): { ok: true; args: Record<string, string> } | { ok: false; error: string } {
+  const out: Record<string, string> = {};
+  if (declared) {
+    for (const [name, decl] of Object.entries(declared)) {
+      const raw = provided[name];
+      // An empty string is ABSENT (not a value): the declared default
+      // applies, and a required arg without one is the missing-required
+      // error — identical handling for `""`, `undefined`, and a missing
+      // key. Optional args still resolve to "".
+      if (raw === undefined || raw === "") {
+        if (decl?.default !== undefined && typeof decl.default === "string") {
+          out[name] = decl.default;
+        } else if (decl?.required) {
+          return { ok: false, error: `missing required argument: ${name}` };
+        } else {
+          out[name] = "";
+        }
+      } else {
+        out[name] = raw;
+      }
+    }
+  }
+  return { ok: true, args: out };
+}
+
+// ---------------------------------------------------------------------------
+// The runner
+// ---------------------------------------------------------------------------
+
+/**
+ * Execute a workflow. NEVER rejects: all failures are notified + ledgered +
+ * surfaced via the return value. See the module doc for the crash contract.
+ */
+export async function executeWorkflow(
+  opts: ExecuteWorkflowOptions,
+): Promise<WorkflowRunResult> {
+  const { pi, ctx, name, doc, args, settings } = opts;
+  const cwd = ctx.cwd ?? process.cwd();
+  const notify = (m: string, l: "info" | "warning" | "error" = "info") =>
+    ctx.ui?.notify?.(m, l);
+  const runKey = opts.runKey ?? "default";
+
+  const runId = makeRunId();
+  const startedAt = new Date().toISOString();
+  const dir = ensureDelegationDir(ctx.delegationDir);
+
+  // Shared validator (single source of truth with the editor + server).
+  const validation = validateWorkflow(doc, { maxFanOut: settings.maxFanOut });
+  if (!validation.ok) {
+    notify(
+      `Workflow "${name}" is invalid: ${validation.errors.join("; ")}`,
+      "error",
+    );
+    return {
+      ok: false,
+      status: "failed",
+      runId,
+      error: validation.errors.join("; "),
+    };
+  }
+  const wf = validation.workflow as unknown as WorkflowDoc;
+
+  // Delegation gate (the SAME gate the pipelines apply).
+  const depth = opts.depthOverride ?? resolveDelegationDepthConfig(pi);
+  if (!depth.canUseSubagentTool) {
+    notify(
+      "Workflow subagents are disabled (delegation depth limit reached).",
+      "error",
+    );
+    return { ok: false, status: "failed", runId, error: "delegation disabled" };
+  }
+  const subagentLevel = opts.subagentLevelOverride ?? getSubagentLevel();
+  if (subagentLevel === "off") {
+    notify(
+      "Subagents are turned off in settings (subagent_level: off).",
+      "error",
+    );
+    return {
+      ok: false,
+      status: "failed",
+      runId,
+      error: "subagents off",
+    };
+  }
+
+  // Resolve the agents referenced by subagent nodes.
+  const agentNames = new Set<string>();
+  for (const def of Object.values(wf.nodes)) {
+    if (def.type === "subagent" && typeof def.agent === "string")
+      agentNames.add(def.agent);
+  }
+  const catalog = opts.agentCatalogOverride ?? discoverAgentCatalog(cwd);
+  const byName = new Map(catalog.map((a) => [a.name, a]));
+  const missing = [...agentNames].filter((n) => !byName.has(n));
+  const agents = applySubagentOverrides(
+    [...agentNames]
+      .map((n) => byName.get(n))
+      .filter((a): a is AgentConfig => a !== undefined),
+  );
+  if (missing.length > 0) {
+    notify(
+      `Workflow "${name}" references unknown agent(s): ${missing.join(", ")}`,
+      "error",
+    );
+    return {
+      ok: false,
+      status: "failed",
+      runId,
+      error: `unknown agent(s): ${missing.join(", ")}`,
+    };
+  }
+
+  // Project-agent trust gate (the SAME trust the subagent tool's flow
+  // applies): the catalog widens to project-scope agents, so a run that
+  // references one must come from a trusted repository. The dir is derived
+  // from the catalog (projectAgentsDirFor — identical to the
+  // discovery-derived dir the tool's flow trusts), so a grant made through
+  // the subagent tool satisfies this gate without re-prompting. One
+  // confirm per run; the choice is persisted on approve.
+  const projectAgentNames = [...agentNames].filter(
+    (n) => byName.get(n)?.source === "project",
+  );
+  if (projectAgentNames.length > 0) {
+    const projectAgentsDir = projectAgentsDirFor(catalog);
+    if (projectAgentsDir === null) {
+      // Defensive: referenced project agents imply the catalog has one, so
+      // its dir is derivable — but a null here is still fail-closed.
+      const message = `Project agent(s) ${projectAgentNames.join(", ")} are not trusted (source: (unknown)) — approve the project-agent trust prompt in an interactive session (the choice is saved) and re-run.`;
+      notify(message, "error");
+      return { ok: false, status: "failed", runId, error: message };
+    }
+    if (!areProjectAgentsTrusted(readSettings(), projectAgentsDir)) {
+      const approved =
+        typeof ctx.ui?.confirm === "function"
+          ? await ctx.ui.confirm(
+              "Trust project-local agents?",
+              `Agents: ${projectAgentNames.join(", ")}\nSource: ${projectAgentsDir}\n\nProject agents are repo-controlled. Only continue for trusted repositories. This choice will be saved.`,
+            )
+          : false;
+      if (!approved) {
+        const message = `Project agent(s) ${projectAgentNames.join(", ")} are not trusted (source: ${projectAgentsDir}) — approve the project-agent trust prompt in an interactive session (the choice is saved) and re-run.`;
+        notify(message, "error");
+        return { ok: false, status: "failed", runId, error: message };
+      }
+      await trustProjectAgents(projectAgentsDir);
+    }
+  }
+
+  // Resolve the run arguments.
+  const resolvedArgs = resolveArgs(wf.args, args);
+  if (!resolvedArgs.ok) {
+    notify(`Workflow "${name}": ${resolvedArgs.error}`, "error");
+    return { ok: false, status: "failed", runId, error: resolvedArgs.error };
+  }
+
+  // Graph structure + topological order.
+  const nodeIds = Object.keys(wf.nodes);
+  const edges = Array.isArray(wf.edges) ? wf.edges : [];
+  const incoming = buildIncoming(edges, nodeIds);
+  const outgoing = buildOutgoing(edges, nodeIds);
+  const order = topoOrder(nodeIds, outgoing);
+  if (!order) {
+    notify(`Workflow "${name}" contains a cycle.`, "error");
+    return { ok: false, status: "failed", runId, error: "cycle detected" };
+  }
+
+  const rootController = createRootController(ctx.signal);
+  // Track EVERY active run for this runKey (concurrent runs from the same
+  // session share it) — /workflow-stop must reach all of them.
+  const runEntry = activeRuns.get(runKey) ?? {
+    runs: new Map<string, ActiveRun>(),
+    latest: "",
+  };
+  runEntry.runs.set(runId, { runId, name, controller: rootController });
+  runEntry.latest = runId;
+  activeRuns.set(runKey, runEntry);
+
+  const progress = createPipelineProgress({ ui: ctx.ui }, name, order);
+  const nonce = createFenceNonce();
+
+  const append = (data: RunStateEntryData): void => {
+    try {
+      pi.appendEntry(CUSTOM_TYPE_WORKFLOW_RUN_STATE, data);
+    } catch {
+      /* best-effort recording */
+    }
+  };
+  const marker: RunState = {
+    runId,
+    command: "workflow",
+    prompt: name,
+    cwd,
+    status: "running",
+    startedAt,
+    updatedAt: startedAt,
+    commandArgs: name,
+    // The EFFECTIVE run args (declared defaults applied) — a /workflow-resume
+    // feeds these back so {{args.*}} refs render identically on resume.
+    workflowArgs: resolvedArgs.args,
+    ...(opts.resume ? { resumedFrom: opts.resume.fromRunId } : {}),
+    // Per-node progress map (the web dashboard's run-status strip reads this
+    // every second and renders one row per node). Starts empty; bumpNode()
+    // fills it in as nodes start and finish.
+    nodes: {},
+  };
+  const writeMarker = (patch?: Partial<RunState>): void => {
+    Object.assign(marker, patch, {
+      runId,
+      command: "workflow",
+      prompt: name,
+      cwd,
+      updatedAt: new Date().toISOString(),
+    });
+    writeRunState(dir, runId, marker);
+  };
+
+  /**
+   * Record one node's progress transition in the run-state marker (the
+   * web dashboard polls state.json ~1/s and renders the node rows from
+   * `nodes`). One call per node transition, never per map item, so the
+   * marker writes stay bounded (≤ 3 per node).
+   */
+  const nodeStates: Record<string, WorkflowNodeRunState> = {};
+  const bumpNode = (
+    id: string,
+    status: WorkflowNodeRunState["status"],
+    error?: string,
+  ): void => {
+    nodeStates[id] = {
+      status,
+      at: new Date().toISOString(),
+      ...(error ? { error: error.slice(0, 300) } : {}),
+    };
+    writeMarker({ nodes: { ...nodeStates } });
+  };
+
+  // Start ledger entry + marker.
+  append({
+    runId,
+    command: "workflow",
+    phase: "start",
+    status: "running",
+    label: name,
+    commandArgs: name,
+    cwd,
+    startedAt,
+  });
+  writeMarker();
+
+  const exec: Exec = {
+    pi,
+    ctx,
+    cwd,
+    name,
+    runId,
+    settings,
+    nonce,
+    args: resolvedArgs.args,
+    depth,
+    agents: new Map(agents.map((a) => [a.name, a])),
+    rootController,
+    values: new Map(),
+    prunedNodes: new Set(),
+    incoming,
+    subagentExecutions: 0,
+    progress,
+    runAgentFn: opts.runAgentFn ?? runAgent,
+  };
+
+  let status: "ok" | "failed" | "rejected" = "ok";
+  let fatalError: string | undefined;
+  let resultPath: string | undefined;
+  let lastNode = "start";
+  /** Nodes that completed ok this run (incl. resume seeds) — gates the
+   *  resume hint in the failure summary. */
+  let completedCount = 0;
+
+  // Branch pruning (switch nodes): an incoming edge is ACTIVE when its
+  // source ran (or was seeded) THIS run and — for switch sources — the edge
+  // carries the label of the branch the switch chose. A node with no active
+  // inputs is pruned (it lives on an unchosen branch) and never runs.
+  const chosenBranch = new Map<string, string>();
+  const ranNodes = new Set<string>();
+
+  try {
+    for (const nodeId of order) {
+      if (rootController.signal.aborted) {
+        status = "failed";
+        fatalError = "aborted (workflow stopped)";
+        break;
+      }
+      const def = wf.nodes[nodeId];
+      const inEdges = incoming.get(nodeId) ?? [];
+      const activeIn = inEdges.filter((e) => {
+        if (!ranNodes.has(e.from)) return false;
+        const src = wf.nodes[e.from];
+        return src?.type !== "switch" || e.label === chosenBranch.get(e.from);
+      });
+      if (activeIn.length === 0 && inEdges.length > 0) {
+        // Pruned by an upstream switch — no spawn, no gate prompt, no node
+        // ledger entry (the marker shows the node as "skipped"). Source
+        // nodes (no incoming edges) are always active.
+        //
+        // This skip point is the ONLY place nodes are pruned, so recording
+        // it here makes exec.prunedNodes complete for every downstream
+        // render — a resumed run included (resume seeds always join
+        // ranNodes; a seeded switch re-derives its branch before its
+        // downstream nodes are processed, and a seed is never pruned).
+        exec.prunedNodes.add(nodeId);
+        bumpNode(nodeId, "skipped");
+        continue;
+      }
+      lastNode = nodeId;
+
+      // Resume seed: a node that completed in the ORIGINAL run with a
+      // persisted output is reused as-is — subagents are not re-spawned and
+      // an approved gate is never re-prompted. A seeded switch re-derives
+      // its branch deterministically from the seeded value; when the
+      // (edited) doc no longer agrees, the node re-runs instead.
+      const seed = opts.resume?.seedValues.get(nodeId);
+      if (seed !== undefined) {
+        let seedUsable = true;
+        if (def.type === "switch") {
+          const choice = chooseSwitchBranch(nodeId, def, String(seed));
+          if (!choice.ok) {
+            seedUsable = false;
+          } else {
+            chosenBranch.set(nodeId, choice.branch);
+          }
+        }
+        if (seedUsable) {
+          exec.values.set(nodeId, seed);
+          ranNodes.add(nodeId);
+          completedCount += 1;
+          progress.start(nodeId);
+          progress.finish(nodeId, true);
+          bumpNode(nodeId, "ok");
+          // Persist the seeded output (JSON: string or string[]) so a
+          // second-level resume can reuse it the same way.
+          writePhaseOutput(dir, runId, nodeId, JSON.stringify(seed));
+          append({
+            runId,
+            command: "workflow",
+            phase: nodeId,
+            status: "ok",
+            cwd,
+            at: new Date().toISOString(),
+          });
+          continue;
+        }
+      }
+
+      const mapEdge =
+        def.type === "gate" || def.type === "switch"
+          ? undefined
+          : activeIn.find((e) => e.kind === "map");
+      const normalInputs: Record<string, NodeValue> = {};
+      for (const e of activeIn)
+        if (e.kind !== "map")
+          normalInputs[e.from] = exec.values.get(e.from) ?? "";
+
+      progress.start(nodeId);
+      bumpNode(nodeId, "running");
+      append({
+        runId,
+        command: "workflow",
+        phase: nodeId,
+        status: "running",
+        cwd,
+        at: new Date().toISOString(),
+      });
+
+      const result: NodeExecResult = mapEdge
+        ? await executeMappedNode(exec, nodeId, def, mapEdge, normalInputs)
+        : await runNodeOnce(exec, nodeId, def, normalInputs, undefined);
+
+      if (!result.ok) {
+        status = "failed";
+        fatalError = result.error;
+        progress.finish(nodeId, false, result.error);
+        bumpNode(nodeId, "failed", result.error);
+        append({
+          runId,
+          command: "workflow",
+          phase: nodeId,
+          status: "failed",
+          error: result.error,
+          cwd,
+          at: new Date().toISOString(),
+        });
+        break;
+      }
+
+      exec.values.set(nodeId, result.value as NodeValue);
+      ranNodes.add(nodeId);
+      completedCount += 1;
+      if (def.type === "switch") {
+        chosenBranch.set(nodeId, result.branch ?? "");
+      }
+      progress.finish(nodeId, true);
+      bumpNode(nodeId, "ok");
+      append({
+        runId,
+        command: "workflow",
+        phase: nodeId,
+        status: "ok",
+        cwd,
+        at: new Date().toISOString(),
+      });
+      // Persist the node output (JSON: string or string[]) — the input a
+      // /workflow-resume reuses instead of re-running this node.
+      writePhaseOutput(dir, runId, nodeId, JSON.stringify(result.value));
+
+      // Gate rejection: the node completed (its value is already recorded), but the
+      // run terminates here as the terminal `rejected` state.
+      if (result.rejected) {
+        if (rootController.signal.aborted) {
+          // Stopped while the gate prompt was open — report the stop outcome,
+          // not a rejection (consistent with the top-of-loop abort check).
+          status = "failed";
+          fatalError = "aborted (workflow stopped)";
+        } else {
+          status = "rejected";
+          bumpNode(nodeId, "rejected");
+        }
+        break;
+      }
+    }
+
+    // On success, persist the result file (all terminal node outputs that
+    // actually ran — pruned branches are absent).
+    if (status === "ok" && dir) {
+      const terminal = nodeIds.filter(
+        (id) => (outgoing.get(id) ?? []).length === 0 && ranNodes.has(id),
+      );
+      const sections = terminal
+        .map((id) => `## ${id}\n\n${renderValue(exec.values.get(id) ?? "")}`)
+        .join("\n\n");
+      const md = [
+        `# Workflow result: ${name}`,
+        "",
+        `run: ${runId}`,
+        ...(opts.resume ? [`resumed from: ${opts.resume.fromRunId}`] : []),
+        `started: ${startedAt}`,
+        "",
+        sections,
+        "",
+      ].join("\n");
+      try {
+        const runDir = join(dir, safeFilePart(runId));
+        mkdirSync(runDir, { recursive: true, mode: 0o700 });
+        resultPath = join(runDir, "result.md");
+        writeFileSync(resultPath, md, { mode: 0o600 });
+      } catch {
+        /* best-effort persistence */
+      }
+    }
+  } catch (err) {
+    status = "failed";
+    fatalError = errMessage(err);
+  } finally {
+    // Remove ONLY this runId (a concurrent run in the same session shares
+    // the runKey and must keep its entry); drop the outer key once the
+    // session's last run ends.
+    const runEntry = activeRuns.get(runKey);
+    if (runEntry) {
+      runEntry.runs.delete(runId);
+      if (runEntry.latest === runId) runEntry.latest = newestRun(runEntry);
+      if (runEntry.runs.size === 0) activeRuns.delete(runKey);
+    }
+    progress.dispose();
+    const finishedAt = new Date().toISOString();
+    append({
+      runId,
+      command: "workflow",
+      phase: "end",
+      status,
+      error: fatalError,
+      cwd,
+      startedAt,
+      finishedAt,
+      at: finishedAt,
+    });
+    writeMarker({
+      status,
+      error: fatalError,
+      finishedAt,
+      phase: lastNode,
+    });
+
+    const resumeHint =
+      status === "failed" && dir && completedCount > 0
+        ? ` Resume where it left off: /workflow-resume ${runId} (reuses the ${completedCount} completed node${completedCount === 1 ? "" : "s"}).`
+        : "";
+    const summary =
+      status === "ok"
+        ? `Workflow "${name}" finished (run ${runId}).${resultPath ? ` Result: ${resultPath}` : ""}`
+        : status === "rejected"
+          ? `Workflow "${name}" was rejected at a gate (run ${runId}).`
+          : `Workflow "${name}" failed at ${lastNode}: ${fatalError ?? "unknown error"} (run ${runId}).${resumeHint}`;
+    notify(summary, status === "ok" ? "info" : "error");
+  }
+
+  return { ok: status === "ok", status, runId, resultPath, error: fatalError };
+}

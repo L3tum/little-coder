@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Workflow editor — little-coder</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <!--
+    Workflow editor (docs/workflows.md — plan step 8). CSP-compliant:
+    external files only, no inline scripts or event handlers (the strict
+    CSP in server.mjs forbids them). Layout: columnar auto-arrangement
+    (longest-path-depth columns, topological row order — the pure
+    layoutGraph() in workflow.js) rendered as HTML/CSS columns with an
+    SVG wire overlay; the right-hand inspector is per-type (node), per-edge
+    (wire), or workflow-level (args editor, add-node palette, templates).
+  -->
+    <div id="wfEditor">
+      <div id="wfEditorBar">
+        <button id="wfBackBtn" type="button" title="Back to dashboard">
+          ←
+        </button>
+        <input
+          id="wfNameInput"
+          type="text"
+          placeholder="workflow name (a-z0-9_-)"
+          spellcheck="false"
+          autocomplete="off"
+        />
+        <input
+          id="wfDirInput"
+          type="text"
+          readonly
+          title="storage dir (project scope: <dir>/.little-coder/workflows)"
+        />
+        <span id="wfScopeNote" class="wf-muted"></span>
+        <select
+          id="wfTemplateSel"
+          title="Load a starter template (replaces the current graph)"
+        >
+          <option value="">templates…</option>
+        </select>
+        <button id="wfUndoBtn" type="button" title="Undo (Ctrl+Z)" disabled>
+          Undo
+        </button>
+        <button
+          id="wfRedoBtn"
+          type="button"
+          title="Redo (Ctrl+Shift+Z / Ctrl+Y)"
+          disabled
+        >
+          Redo
+        </button>
+        <button
+          id="wfValidateBtn"
+          type="button"
+          title="Run the shared validator now"
+        >
+          Validate
+        </button>
+        <button
+          id="wfSaveBtn"
+          type="button"
+          title="Validate + save (project scope)"
+        >
+          Save
+        </button>
+        <span id="wfValidateStatus" class="wf-muted" aria-live="polite"></span>
+      </div>
+      <div id="wfEditorBody">
+        <div id="wfGraphArea">
+          <div id="wfNodeColumns"></div>
+          <!-- Wire overlay: a SIBLING of #wfNodeColumns (renderGraph replaces
+             #wfNodeColumns.innerHTML, which would wipe a nested overlay).
+             Wire coordinates are computed relative to the SVG's own
+             bounding box, so the padding offset is irrelevant. -->
+          <svg id="wfWires" xmlns="http://www.w3.org/2000/svg"></svg>
+        </div>
+        <div id="wfInspector"></div>
+      </div>
+    </div>
+    <script type="module" src="/esc.js"></script>
+    <script src="/wf-history.js"></script>
+    <script src="/workflow.js"></script>
+  </body>
+</html>

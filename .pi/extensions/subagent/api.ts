@@ -1,7 +1,8 @@
 /**
  * Curated PUBLIC API of the subagent extension, for cross-extension
  * consumers (today: the mode-commands programmatic pipelines in
- * ./../mode-commands/pipeline.js).
+ * ./../mode-commands/pipeline.js and the workflow-runner's run-level
+ * project-agent trust gate).
  *
  * The two extensions are otherwise kept independent; the mode-commands side
  * imports subagent logic ONLY through this barrel, so the boundary is one
@@ -25,9 +26,39 @@ export {
   type RunAgentOptions,
 } from "./runner.js";
 
-// Built-in agent catalog (resolvePipelineAgents resolves from these only —
-// project/user agents must go through the subagent tool's trust flow).
-export { builtInLittleCoderAgents, type AgentConfig } from "./agents.js";
+// Agent catalog for pipelines + the workflow builder. `builtInLittleCoderAgents`
+// is what resolvePipelineAgents uses (built-ins ONLY — project/user agents
+// normally go through the subagent tool's trust flow). `discoverAgentCatalog`
+// additionally surfaces discovered user/project agents: workflows are
+// user-authored and user-initiated, so spawning them via runAgent is a
+// deliberate, documented widening (docs/workflows.md).
+export {
+  builtInLittleCoderAgents,
+  discoverAgentCatalog,
+  redactProjectAgents,
+  REDACTED_PROJECT_AGENT_DESCRIPTION,
+  type AgentConfig,
+} from "./agents.js";
+
+// Project-agent trust (the workflow runner gates a run that references a
+// project-scope agent on this store — the SAME trust the subagent tool's
+// prompt flow grants, keyed by the resolved agents dir):
+//   - areProjectAgentsTrusted / getTrustedProjectAgentDirs — read the
+//     `little_coder.trusted_project_agent_dirs` settings entry
+//   - trustProjectAgents — persist a grant through the shared locked writer
+//   - projectAgentsDirFor — derive that dir from a catalog (equals the
+//     discovery-derived dir the tool's flow trusts, so a grant via the tool
+//     satisfies the runner's gate and vice versa)
+// readSettings is re-exported because the runner reads the settings doc
+// once per gate check (the trust helpers take the already-read doc).
+export {
+  areProjectAgentsTrusted,
+  trustProjectAgents,
+  getTrustedProjectAgentDirs,
+  projectAgentsDirFor,
+} from "./trust.js";
+
+export { readSettings } from "./settings.js";
 
 // User settings: per-agent model/thinking overrides + the subagent_level gate
 // + the pipeline fan-out cap (getMaxPipelineConcurrency — read by

@@ -1,0 +1,191 @@
+// Type declarations for workflow-def.mjs (the workflow definition core —
+// format, validator, template renderer, storage, starter templates).
+// Sibling `.d.mts` next to the `.mjs`: under the repo's
+// `moduleResolution: "bundler"`, a `../_shared/workflow-def.mjs` import from
+// TS resolves to this declaration (TS maps `.mjs` → `.d.mts`).
+//
+// The module itself is plain dependency-light ESM (node:fs/os/path +
+// atomic-write transitively via settings-write.mjs) so the plain-.mjs
+// web-UI server can import it natively and the jiti-loaded TS extensions can
+// import it with these types.
+
+/** The only supported top-level `version`. */
+export const WORKFLOW_VERSION: number;
+/** Hard cap on node count per workflow. */
+export const MAX_WORKFLOW_NODES: number;
+/** Default cap on a map edge's fan-out (`workflows.maxFanOut`). */
+export const DEFAULT_MAX_FAN_OUT: number;
+/** Default cap on subagent executions per run (`workflows.maxSubagentsPerRun`). */
+export const DEFAULT_MAX_SUBAGENTS_PER_RUN: number;
+/** Default wall-clock budget for one code-node body (`workflows.codeNodeTimeoutMs`). */
+export const DEFAULT_CODE_NODE_TIMEOUT_MS: number;
+/** A workflow name is a filename-safe identifier. */
+export const WORKFLOW_NAME_RE: RegExp;
+/**
+ * Command/tool binding names (the optional `command` / `tool` fields):
+ * filename-safe lowercase identifiers, no length cap.
+ */
+export const WORKFLOW_BINDING_NAME_RE: RegExp;
+/** The MVP node types. */
+export const NODE_TYPES: string[];
+
+/** True when `name` is a valid workflow name. */
+export function isValidWorkflowName(name: unknown): boolean;
+/** Best-effort sanitize into a valid workflow name ("" when nothing usable). */
+export function sanitizeWorkflowName(raw: unknown): string;
+
+// ---------------------------------------------------------------------------
+// Template rendering
+// ---------------------------------------------------------------------------
+
+/** The template reference context (see workflow-def.mjs renderTemplate). */
+export interface TemplateCtx {
+  args?: Record<string, string>;
+  inputs?: Record<string, string | string[]>;
+  /**
+   * Node ids pruned this run (unchosen switch branches — they never ran,
+   * so they have no entry in `inputs`). A ref naming a pruned node renders
+   * as an empty string; a ref naming nothing in the doc is still an error.
+   */
+  pruned?: string[] | Set<string>;
+  mapMode?: boolean;
+  item?: string;
+  index?: number;
+  count?: number;
+}
+
+export type TemplateRenderResult =
+  { ok: true; text: string } | { ok: false; error: string };
+
+/**
+ * Pure template renderer: `{{args.<name>}}`, `{{<nodeId>}}`, and — in map
+ * mode — `{{item}}`/`{{index}}`/`{{count}}`. String substitution only (no
+ * eval); a ref whose value is a string[] renders newline-joined. A ref
+ * naming a node id in `pruned` (an unchosen switch branch) renders as an
+ * empty string instead of an unknown-ref error; other unknown refs are
+ * still errors.
+ */
+export function renderTemplate(
+  template: string,
+  ctx?: TemplateCtx,
+): TemplateRenderResult;
+/** List the unknown refs in a template (empty when all resolve). */
+export function unknownTemplateRefs(
+  template: string,
+  args: Set<string>,
+  inputs: Set<string>,
+  mapMode: boolean,
+): string[];
+
+// ---------------------------------------------------------------------------
+// Run-arg parsing
+// ---------------------------------------------------------------------------
+
+/**
+ * Parses the raw trailing arguments of `/workflow <name> <rest>` (or a
+ * workflow's registered command binding). Never throws.
+ *
+ * - empty / whitespace → `{ args: {} }`
+ * - starts with `{` → JSON-parsed as an object (malformed JSON or a
+ *   non-object → `error`)
+ * - otherwise, exactly one declared arg → the raw string (NOT
+ *   JSON-parsed) is hoisted into that arg
+ * - otherwise → `error` listing the declared arg names + JSON form
+ */
+export function parseWorkflowArgs(
+  rawArgs: string | undefined,
+  argNames?: string[],
+): { args: Record<string, string>; error?: string };
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+export type WorkflowValidationResult =
+  | { ok: true; workflow: Record<string, unknown> }
+  | { ok: false; errors: string[] };
+
+/**
+ * Validate a workflow definition document against all graph rules (DAG, one
+ * entry, map-source, gate-single-outgoing, split/join input match, template
+ * refs, caps). Never throws.
+ */
+export function validateWorkflow(
+  doc: unknown,
+  limits?: { maxFanOut?: number },
+): WorkflowValidationResult;
+
+// ---------------------------------------------------------------------------
+// Split / join pure semantics
+// ---------------------------------------------------------------------------
+
+export function splitValue(
+  text: string,
+  delimiter: string,
+  trim?: boolean,
+  dropEmpty?: boolean,
+): string[];
+export function joinValue(
+  value: string | string[] | unknown,
+  delimiter: string,
+): string;
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+/** The workflow dirs for a cwd (project / global / test override). */
+export interface WorkflowDirs {
+  project: string;
+  global: string;
+  override: string | null;
+}
+export function workflowsDirs(cwd?: string): WorkflowDirs;
+/** List visible workflows (project first-hit-wins over global). Never throws. */
+export function listWorkflows(
+  cwd?: string,
+): { name: string; scope: "project" | "global" }[];
+/** Load one workflow by name (project first-hit-wins), or null. */
+export function loadWorkflow(
+  cwd: string | undefined,
+  name: string,
+): Record<string, unknown> | null;
+/**
+ * The storage scope loadWorkflow(cwd, name) would resolve `name` from, or
+ * null when loadWorkflow would return null. Mirrors loadWorkflow's exact
+ * resolution (project first-hit-wins, malformed-file fallthrough).
+ */
+export function workflowScope(
+  cwd: string | undefined,
+  name: string,
+): "project" | "global" | null;
+/**
+ * Save a workflow to a scope ("project" by default, or "global") (atomic).
+ * Returns {ok,path|error}.
+ */
+export function saveWorkflow(
+  cwd: string | undefined,
+  doc: Record<string, unknown>,
+  scope?: "project" | "global",
+): { ok: true; path: string } | { ok: false; error: string };
+/** Delete a workflow from the scope loadWorkflow would resolve. Never throws. */
+export function deleteWorkflow(
+  cwd: string | undefined,
+  name: string,
+): { ok: true } | { ok: false; error: string };
+
+// ---------------------------------------------------------------------------
+// Starter templates + snippet palette
+// ---------------------------------------------------------------------------
+
+export function splitReviewTemplate(): Record<string, unknown>;
+export function planDualReviewFinalTemplate(): Record<string, unknown>;
+export function triageTemplate(): Record<string, unknown>;
+export function starterTemplates(): Record<string, Record<string, unknown>>;
+export interface CodeSnippet {
+  id: string;
+  label: string;
+  description: string;
+  code: string;
+}
+export function codeSnippetPalette(): CodeSnippet[];

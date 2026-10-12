@@ -11,6 +11,7 @@ import lockfile from "proper-lockfile";
 import {
   CUSTOM_TYPE_DELEGATION,
   CUSTOM_TYPE_RUN_STATE,
+  CUSTOM_TYPE_WORKFLOW_RUN_STATE,
   ORPHAN_RUNNING_MAX_AGE_MS,
   ORPHAN_SCAN_MTIME_SLACK_MS,
   PHASE_FILE_PART_MAX_LEN,
@@ -31,10 +32,13 @@ import {
   readPhaseOutput,
   readRunState,
   resumableRunsInBranch,
+  resumableWorkflowRunsInBranch,
   scanDelegations,
   safeFilePart,
   sessionDelegationDir,
   markRunIdsNotified,
+  newestWorkflowRunMarker,
+  newestWorkflowRunMarkerMeta,
   NOTIFIED_FILE,
   NOTIFIED_MAX_RUN_IDS,
   writePhaseOutput,
@@ -223,6 +227,146 @@ describe("writeRunState / readRunState", () => {
     fs.mkdirSync(path.join(bad, "run-1"), { recursive: true });
     fs.writeFileSync(path.join(bad, "run-1", "state.json"), "{not json");
     expect(readRunState(bad, "run-1")).toBeUndefined();
+  });
+});
+
+describe("newestWorkflowRunMarker", () => {
+  /** Fixed epoch (ms) so mtimes are deterministic — no sleeps. */
+  const T = 1_700_000_000_000;
+
+  function marker(
+    runId: string,
+    command: string,
+    overrides: Record<string, unknown> = {},
+  ): RunState {
+    return {
+      runId,
+      command,
+      prompt: "p",
+      cwd: "/x",
+      status: "running",
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      ...overrides,
+    } as RunState;
+  }
+
+  /** Write a `<dir>/<runId>/state.json` marker; returns its path. */
+  const write = (dir: string, runId: string, command: string): string => {
+    writeRunState(dir, runId, marker(runId, command));
+    return path.join(dir, runId, "state.json");
+  };
+
+  const setMtime = (p: string, ms: number): void => {
+    const t = ms / 1000;
+    fs.utimesSync(p, t, t);
+  };
+
+  it("returns null for null / undefined / nonexistent dir (never throws)", () => {
+    expect(newestWorkflowRunMarker(null)).toBeNull();
+    expect(newestWorkflowRunMarker(undefined)).toBeNull();
+    expect(newestWorkflowRunMarker(path.join(tmp, "no-such-dir"))).toBeNull();
+  });
+
+  it("returns null for an empty dir (no run dirs at all)", () => {
+    const dir = path.join(tmp, "empty");
+    fs.mkdirSync(dir, { recursive: true });
+    expect(newestWorkflowRunMarker(dir)).toBeNull();
+  });
+
+  it("returns null when no marker is a workflow run", () => {
+    const dir = path.join(tmp, "pipelines");
+    write(dir, "p1", "deep-plan");
+    write(dir, "p2", "review");
+    expect(newestWorkflowRunMarker(dir)).toBeNull();
+  });
+
+  it("returns the single workflow marker (command passes through)", () => {
+    const dir = path.join(tmp, "one");
+    write(dir, "w1", "workflow");
+    const m = newestWorkflowRunMarker(dir);
+    expect(m).not.toBeNull();
+    expect(m?.runId).toBe("w1");
+    expect(m?.command).toBe("workflow");
+  });
+
+  it("the NEWER mtime wins between two workflow markers (utimes-controlled)", () => {
+    const dir = path.join(tmp, "two");
+    const pOld = write(dir, "w-old", "workflow");
+    const pNew = write(dir, "w-new", "workflow");
+    setMtime(pOld, T);
+    setMtime(pNew, T + 3_600_000); // 1 h newer than w-old
+    expect(newestWorkflowRunMarker(dir)?.runId).toBe("w-new");
+  });
+
+  it("equal mtimes: the lexicographically GREATER run-dir name wins (deterministic, not readdir order)", () => {
+    const dir = path.join(tmp, "tie");
+    const p01 = write(dir, "0001", "workflow");
+    const p02 = write(dir, "0002", "workflow");
+    // Force BOTH state.json files to the EXACT same mtime (coarse-
+    // granularity filesystems / same-millisecond runs): the winner must
+    // follow the name tie-break, not the OS readdir order. The dir mtimes
+    // are irrelevant — newestWorkflowRunMarkerMeta stats the files, not
+    // the dir.
+    const t = T / 1000;
+    fs.utimesSync(p01, t, t);
+    fs.utimesSync(p02, t, t);
+    const first = newestWorkflowRunMarkerMeta(dir);
+    expect(first.value?.runId).toBe("0002");
+    expect(first.path).toBe(p02);
+    expect(first.mtimeMs).toBe(T);
+    // Stability: a back-to-back re-scan (what the webui's mtime-gated
+    // cache does between polls) returns the SAME winner identity.
+    const second = newestWorkflowRunMarkerMeta(dir);
+    expect(second.value?.runId).toBe("0002");
+    expect(second.path).toBe(first.path);
+    expect(second.mtimeMs).toBe(first.mtimeMs);
+  });
+
+  it("distinct mtimes: the newer mtime wins regardless of the run-dir name", () => {
+    const dir = path.join(tmp, "name-vs-mtime");
+    const pZzz = write(dir, "zzz", "workflow");
+    const pAaa = write(dir, "aaa", "workflow");
+    const tOld = T / 1000;
+    const tNew = (T + 1_000) / 1000;
+    fs.utimesSync(pZzz, tOld, tOld); // greater name, OLDER mtime
+    fs.utimesSync(pAaa, tNew, tNew);
+    const m = newestWorkflowRunMarkerMeta(dir);
+    expect(m.value?.runId).toBe("aaa");
+    expect(m.path).toBe(pAaa);
+  });
+
+  it("skips a newer non-workflow marker (a pipeline run shares the dir shape)", () => {
+    const dir = path.join(tmp, "mixed");
+    const pWf = write(dir, "w1", "workflow");
+    const pPipe = write(dir, "p1", "deep-plan");
+    setMtime(pWf, T);
+    setMtime(pPipe, T + 3_600_000); // the pipeline marker is newer
+    const m = newestWorkflowRunMarker(dir);
+    expect(m?.runId).toBe("w1");
+    expect(m?.command).toBe("workflow");
+  });
+
+  it("falls through a malformed NEWEST marker to the next-newest valid one", () => {
+    const dir = path.join(tmp, "malformed");
+    const pWf = write(dir, "w1", "workflow");
+    const badDir = path.join(dir, "w-bad");
+    fs.mkdirSync(badDir, { recursive: true });
+    const pBad = path.join(badDir, "state.json");
+    fs.writeFileSync(pBad, "{nope");
+    setMtime(pWf, T);
+    setMtime(pBad, T + 3_600_000); // the malformed marker is the newest
+    expect(newestWorkflowRunMarker(dir)?.runId).toBe("w1");
+  });
+
+  it("skips a run dir with subdirectories but no state.json (never throws)", () => {
+    const dir = path.join(tmp, "noidx");
+    const pWf = write(dir, "w1", "workflow");
+    fs.mkdirSync(path.join(dir, "w-sub", "phases"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "w-sub", "nested"), { recursive: true });
+    setMtime(pWf, T);
+    expect(() => newestWorkflowRunMarker(dir)).not.toThrow();
+    expect(newestWorkflowRunMarker(dir)?.runId).toBe("w1");
   });
 });
 
@@ -557,6 +701,20 @@ function runStateEntry(
   };
 }
 
+/** A workflow run-state ledger entry (`workflow:run-state` type). */
+function workflowEntry(
+  runId: string,
+  phase: string,
+  status: string,
+  name = "my-workflow",
+) {
+  return {
+    type: "custom",
+    customType: CUSTOM_TYPE_WORKFLOW_RUN_STATE,
+    data: { runId, command: "workflow", phase, status, commandArgs: name },
+  };
+}
+
 describe("interruptedRunsInBranch", () => {
   it("clean/empty branches -> empty array", () => {
     expect(interruptedRunsInBranch([])).toEqual([]);
@@ -659,6 +817,37 @@ describe("interruptedRunsInBranch", () => {
     expect(interruptedRunsInBranch(branch)).toEqual([
       { runId: "r1", command: "deep-plan", lastPhase: "start" },
     ]);
+  });
+
+  it("a workflow run with no terminal entry is interrupted (with its workflow name)", () => {
+    const branch = [workflowEntry("w1", "start", "running")];
+    expect(interruptedRunsInBranch(branch)).toEqual([
+      {
+        runId: "w1",
+        command: "workflow",
+        lastPhase: "start",
+        label: undefined,
+        commandArgs: "my-workflow",
+      },
+    ]);
+  });
+
+  it("a workflow run that reached a terminal end entry is NOT interrupted", () => {
+    expect(
+      interruptedRunsInBranch([
+        workflowEntry("w1", "start", "running"),
+        {
+          type: "custom",
+          customType: CUSTOM_TYPE_WORKFLOW_RUN_STATE,
+          data: {
+            runId: "w1",
+            command: "workflow",
+            phase: "end",
+            status: "ok",
+          },
+        },
+      ]),
+    ).toEqual([]);
   });
 });
 
@@ -881,6 +1070,184 @@ describe("resumableRunsInBranch", () => {
       ]),
     ).toEqual([]);
   });
+
+  it("ALWAYS excludes workflow runs (interrupted) — no /pipeline-resume for workflows", () => {
+    const branch = [workflowEntry("w1", "start", "running")];
+    expect(resumableRunsInBranch(branch)).toEqual([]);
+  });
+
+  it("ALWAYS excludes workflow runs (terminal failed) — re-run from scratch only", () => {
+    const branch = [
+      workflowEntry("w1", "start", "running"),
+      {
+        type: "custom",
+        customType: CUSTOM_TYPE_WORKFLOW_RUN_STATE,
+        data: {
+          runId: "w1",
+          command: "workflow",
+          phase: "end",
+          status: "failed",
+        },
+      },
+    ];
+    expect(resumableRunsInBranch(branch)).toEqual([]);
+  });
+
+  it("keeps pipeline runs resumable while excluding a coexisting workflow run", () => {
+    const branch = [
+      runStateEntry("r1", "start", "running"),
+      workflowEntry("w1", "start", "running"),
+    ];
+    expect(resumableRunsInBranch(branch)).toEqual([
+      {
+        runId: "r1",
+        command: "deep-plan",
+        label: undefined,
+        commandArgs: undefined,
+        lastPhase: "start",
+        outcome: "interrupted",
+      },
+    ]);
+  });
+});
+
+describe("resumableWorkflowRunsInBranch (the /workflow-resume input)", () => {
+  /** A workflow branch that FAILED at node "b" after "a" completed. */
+  const failedBranch = [
+    workflowEntry("w1", "start", "running"),
+    workflowEntry("w1", "a", "ok"),
+    workflowEntry("w1", "b", "failed"),
+    workflowEntry("w1", "end", "failed"),
+  ];
+  /** A workflow branch that CRASHED (no end entry) after node "a". */
+  const crashedBranch = [
+    workflowEntry("w1", "start", "running"),
+    workflowEntry("w1", "a", "ok"),
+    workflowEntry("w1", "b", "running"),
+  ];
+
+  function writeRunSidecar(
+    dir: string,
+    marker: Record<string, unknown>,
+    nodes: Record<string, unknown>,
+    files: Record<string, string>,
+  ): void {
+    writeRunState(dir, "w1", marker as RunState);
+    for (const [nodeId, text] of Object.entries(files)) {
+      writePhaseOutput(dir, "w1", nodeId, text);
+    }
+    void nodes;
+  }
+
+  it("lists a failed workflow run whose completed node has a persisted output", () => {
+    writeRunSidecar(
+      tmp,
+      {
+        runId: "w1",
+        command: "workflow",
+        prompt: "my-workflow",
+        cwd: "/x",
+        status: "failed",
+        startedAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        commandArgs: "my-workflow",
+        nodes: { a: { status: "ok" }, b: { status: "failed" } },
+      },
+      { a: { status: "ok" }, b: { status: "failed" } },
+      { a: JSON.stringify("hello") },
+    );
+    expect(resumableWorkflowRunsInBranch(failedBranch, tmp)).toEqual([
+      {
+        runId: "w1",
+        name: "my-workflow",
+        lastPhase: "b",
+        outcome: "failed",
+        completedNodes: ["a"],
+      },
+    ]);
+  });
+
+  it("lists a crashed-still-running workflow run (no end entry) as interrupted", () => {
+    writeRunSidecar(
+      tmp,
+      {
+        runId: "w1",
+        command: "workflow",
+        prompt: "my-workflow",
+        cwd: "/x",
+        status: "running",
+        startedAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        commandArgs: "my-workflow",
+        nodes: { a: { status: "ok" }, b: { status: "running" } },
+      },
+      { a: { status: "ok" }, b: { status: "running" } },
+      { a: JSON.stringify("hello") },
+    );
+    expect(resumableWorkflowRunsInBranch(crashedBranch, tmp)).toEqual([
+      {
+        runId: "w1",
+        name: "my-workflow",
+        lastPhase: "b",
+        outcome: "interrupted",
+        completedNodes: ["a"],
+      },
+    ]);
+  });
+
+  it("excludes a run whose marker says ok (ledger + marker agree it completed)", () => {
+    writeRunSidecar(
+      tmp,
+      {
+        runId: "w1",
+        command: "workflow",
+        prompt: "my-workflow",
+        cwd: "/x",
+        status: "ok",
+        startedAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        commandArgs: "my-workflow",
+        nodes: { a: { status: "ok" } },
+      },
+      { a: { status: "ok" } },
+      { a: JSON.stringify("hello") },
+    );
+    const branch = [
+      workflowEntry("w1", "start", "running"),
+      workflowEntry("w1", "a", "ok"),
+    ];
+    expect(resumableWorkflowRunsInBranch(branch, tmp)).toEqual([]);
+  });
+
+  it("excludes a run whose completed node has NO persisted output", () => {
+    writeRunSidecar(
+      tmp,
+      {
+        runId: "w1",
+        command: "workflow",
+        prompt: "my-workflow",
+        cwd: "/x",
+        status: "failed",
+        startedAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        commandArgs: "my-workflow",
+        nodes: { a: { status: "ok" } },
+      },
+      { a: { status: "ok" } },
+      {}, // no phase files
+    );
+    expect(resumableWorkflowRunsInBranch(failedBranch, tmp)).toEqual([]);
+  });
+
+  it("returns [] for in-memory sessions (no dir) and for pipeline runs", () => {
+    expect(resumableWorkflowRunsInBranch(failedBranch)).toEqual([]);
+    expect(
+      resumableWorkflowRunsInBranch(
+        [runStateEntry("r1", "start", "running")],
+        tmp,
+      ),
+    ).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -922,6 +1289,15 @@ describe("freshRestartCommand", () => {
     // /pipeline-resume handler).
     expect(freshRestartCommand("deslop")).toBe("/deslop");
     expect(freshRestartCommand("deslop", "anything-else")).toBe("/deslop");
+  });
+
+  it("workflow: re-runs from scratch by the recorded workflow name", () => {
+    expect(freshRestartCommand("workflow", "my-workflow")).toBe(
+      "/workflow my-workflow",
+    );
+    // No recorded name (pre-name run) → point at the list command instead.
+    expect(freshRestartCommand("workflow")).toBe("/workflows");
+    expect(freshRestartCommand("workflow", "  ")).toBe("/workflows");
   });
 });
 
@@ -997,6 +1373,55 @@ describe("pipelineRecoveryTail / pipelineRecoveryMessage", () => {
       }),
     ).toMatch(
       /^Orphaned Themed code review was interrupted before any phase completed \(session s9\)\./,
+    );
+  });
+
+  const wf = {
+    command: "workflow",
+    label: "my-workflow",
+    runId: "w1",
+    runDir: "/home/u/.little-coder/delegations/s1/w1",
+    kind: "interrupted" as const,
+    lastPhase: "build",
+    commandArgs: "my-workflow",
+  };
+
+  it("workflow: with runDir offers /workflow-resume plus re-run from scratch", () => {
+    const tail = pipelineRecoveryTail(wf);
+    expect(tail).toEqual([
+      "Resume where it left off: /workflow-resume w1 (reuses the completed nodes, re-runs the rest).",
+      "Re-run from scratch: /workflow my-workflow",
+    ]);
+    // The PIPELINE resume hint must be absent (a separate resume family),
+    // and the phase-resume "done outputs preserved" line is pipeline wording.
+    expect(tail.some((l) => l.includes("/pipeline-resume"))).toBe(false);
+    expect(tail.some((l) => l.includes("Done outputs preserved"))).toBe(false);
+  });
+
+  it("workflow: in-memory (no runDir) — re-run from scratch only", () => {
+    const tail = pipelineRecoveryTail({ ...wf, runDir: undefined });
+    expect(tail).toEqual(["Re-run from scratch: /workflow my-workflow"]);
+  });
+
+  it("workflow: full message names the workflow and offers the resume", () => {
+    expect(pipelineRecoveryMessage(wf)).toBe(
+      [
+        'Workflow "my-workflow" was interrupted after build.',
+        "Resume where it left off: /workflow-resume w1 (reuses the completed nodes, re-runs the rest).",
+        "Re-run from scratch: /workflow my-workflow",
+      ].join("\n"),
+    );
+  });
+
+  it("workflow: failed kind names the failed node and offers the resume", () => {
+    expect(
+      pipelineRecoveryMessage({ ...wf, kind: "failed", lastPhase: "test" }),
+    ).toBe(
+      [
+        'Workflow "my-workflow" test phase failed.',
+        "Resume where it left off: /workflow-resume w1 (reuses the completed nodes, re-runs the rest).",
+        "Re-run from scratch: /workflow my-workflow",
+      ].join("\n"),
     );
   });
 });

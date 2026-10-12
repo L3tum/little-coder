@@ -61,7 +61,8 @@
     "format:check": "prettier --check .",
     "webui:e2e": "node scripts/webui-child-e2e.mjs",
     "webui:failover": "node scripts/webui-failover.mjs",
-    "webui:browser": "node scripts/webui-browser-smoke.mjs"
+    "webui:browser": "node scripts/webui-browser-smoke.mjs",
+    "workflows:e2e": "node scripts/workflows-e2e.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "^0.85.1",

@@ -978,6 +978,19 @@ export function discoverAgents(
   };
 }
 
+/**
+ * The FULL agent catalog for the workflow builder: built-in little-coder
+ * agents + discovered user + project agents (merged by name, project wins).
+ *
+ * Workflows are user-authored and user-initiated, so spawning a discovered
+ * user/project agent via `runAgent` is INTENTIONAL — a deliberate, documented
+ * widening of the subagent tool's trust flow (which normally routes
+ * project/user agents through the tool). Stated in docs/workflows.md.
+ */
+export function discoverAgentCatalog(cwd: string): AgentConfig[] {
+  return discoverAgents(cwd, "both").agents;
+}
+
 function computeBothScopeDiscovery(
   userAgentsDir: string,
   projectAgentsDir: string | null,
@@ -1047,6 +1060,35 @@ export function discoverAgentsWithStarter(
       error: `Could not create starter agent in ${userAgentsDir}: ${message}`,
     };
   }
+}
+
+/**
+ * The placeholder description shown for a project-local agent until its
+ * agents dir is trusted (the repo writes the real description, so an
+ * untrusted one must not leak into the prompt).
+ */
+export const REDACTED_PROJECT_AGENT_DESCRIPTION =
+  "Project-local agent (trust this repository to reveal its description).";
+
+/**
+ * Return a copy of the catalog with project-local agent descriptions
+ * replaced by REDACTED_PROJECT_AGENT_DESCRIPTION when the project agents
+ * dir is not trusted (user/built-in agents pass through untouched).
+ * Returns the input array as-is when trusted (no copy).
+ */
+export function redactProjectAgents(
+  agents: AgentConfig[],
+  projectAgentsTrusted: boolean,
+): AgentConfig[] {
+  if (projectAgentsTrusted) return agents;
+  return agents.map((agent) =>
+    agent.source === "project"
+      ? {
+          ...agent,
+          description: REDACTED_PROJECT_AGENT_DESCRIPTION,
+        }
+      : agent,
+  );
 }
 
 /**
