@@ -25,7 +25,8 @@ import {
 } from "./index.ts";
 import type { ProjectMapEntry } from "./index.ts";
 import invoiceninjaExtension from "./index.ts";
-import { createMockPi } from "../_shared/test-mock.ts";
+import { createMockPi, type MockPi } from "../_shared/test-mock.ts";
+import { DELEGATION_TIMING_CHANNEL } from "../_shared/delegation-timing.ts";
 
 // ─────────────── pure helpers: config parsing ───────────────
 
@@ -2120,5 +2121,282 @@ describe("event flow", () => {
     const stops = bulkActions().filter((b) => b?.action === "stop");
     expect(stops).toHaveLength(1);
     expect(stops[0]?.ids).toEqual(["T1"]);
+  });
+
+  // ────────────────────────────────────────────────────────────────────
+  // Delegated runs (pipeline / workflow):
+  //
+  // /review-*, /deep-plan, /deslop, and /workflow work in isolated pi
+  // subagent processes while the parent sits in its command handler — no
+  // agent run fires there. The pipeline machinery and the workflow runner
+  // emit start/end/wait events on the shared delegation-timing channel
+  // (_shared/delegation-timing.ts); the extension must keep its task
+  // timer running for that subagent wall time, the same way it does for
+  // an agent run, and pause it while every active run waits on the human.
+  // ────────────────────────────────────────────────────────────────────
+  describe("delegated runs (pipeline / workflow timing channel)", () => {
+    function fireTiming(pi: MockPi, data: unknown): void {
+      pi.events.emit(DELEGATION_TIMING_CHANNEL, data);
+    }
+
+    it("a workflow run tracks the task timer without any agent run", async () => {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await fire(handlers, "session_start", ctx);
+
+      fireTiming(pi, {
+        kind: "start",
+        runId: "r-1",
+        source: "workflow",
+        command: "workflow",
+        label: "my-flow",
+      });
+      await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+      // The status command reports the active delegated run.
+      const handler = commandHandler(pi);
+      await handler("status", ctx);
+      expect(
+        notifyMessages(ctx).some((m) =>
+          m.includes("delegated   1 active (0 waiting for user)"),
+        ),
+      ).toBe(true);
+
+      fireTiming(pi, { kind: "end", runId: "r-1", source: "workflow" });
+      await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+      expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+    });
+
+    it("a pipeline run during an active agent run does not double-start or double-stop", async () => {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await fire(handlers, "session_start", ctx);
+      await fire(handlers, "agent_start", ctx);
+      await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+      // The delegation starts while the agent run is active — the timer
+      // is already on, so no second bulk start (and the resolve is a
+      // cached same-task no-op).
+      fireTiming(pi, {
+        kind: "start",
+        runId: "r-2",
+        source: "pipeline",
+        command: "review",
+      });
+      await waitForIdle(() => calls.length);
+      expect(bulkActions().filter((b) => b?.action === "start")).toHaveLength(
+        1,
+      );
+
+      // The run ends; the agent run is still active → still no stop.
+      fireTiming(pi, { kind: "end", runId: "r-2", source: "pipeline" });
+      await waitForIdle(() => calls.length);
+      expect(bulkActions().filter((b) => b?.action === "stop")).toHaveLength(0);
+
+      // The agent settles → now the timer stops, exactly once.
+      await fire(handlers, "agent_settled", ctx);
+      await waitForIdle(() => calls.length);
+      expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+    });
+
+    it("a fast-failing run (end before the start op commits) opens no entry", async () => {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await fire(handlers, "session_start", ctx);
+
+      // Fire start + end back-to-back without awaiting: the start's target
+      // resolve is still in flight (cold cache) when the run is already
+      // over — the commit-time shouldTrack guard must drop the start.
+      fireTiming(pi, { kind: "start", runId: "r-3", source: "workflow" });
+      fireTiming(pi, { kind: "end", runId: "r-3", source: "workflow" });
+
+      await waitForIdle(() => calls.length);
+      expect(bulkActions().length).toBe(0);
+    });
+
+    it("a workflow gate pauses the timer and approval resumes it", async () => {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await fire(handlers, "session_start", ctx);
+
+      fireTiming(pi, { kind: "start", runId: "r-4", source: "workflow" });
+      await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+      // The run reaches a gate prompt → it blocks on the human → pause.
+      fireTiming(pi, {
+        kind: "wait",
+        runId: "r-4",
+        source: "workflow",
+        on: true,
+      });
+      await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+
+      // The user approves → the run works again → a fresh start.
+      fireTiming(pi, {
+        kind: "wait",
+        runId: "r-4",
+        source: "workflow",
+        on: false,
+      });
+      await waitFor(
+        () => bulkActions().filter((b) => b?.action === "start").length === 2,
+      );
+
+      // The run finishes → stop.
+      fireTiming(pi, { kind: "end", runId: "r-4", source: "workflow" });
+      await waitFor(
+        () => bulkActions().filter((b) => b?.action === "stop").length === 2,
+      );
+      expect(bulkActions().map((b) => b?.action)).toEqual([
+        "start",
+        "stop",
+        "start",
+        "stop",
+      ]);
+    });
+
+    it("a user-wait pause does not stop the timer while a delegation is working", async () => {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await fire(handlers, "session_start", ctx);
+      await fire(handlers, "agent_start", ctx);
+      await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+      // A workflow run is in flight alongside the agent run.
+      fireTiming(pi, { kind: "start", runId: "r-5", source: "workflow" });
+      await waitForIdle(() => calls.length);
+
+      // The agent asks the user a question — the delegation is still
+      // working, so the timer keeps running (no stop).
+      await fire(handlers, "tool_execution_start", ctx, {
+        toolName: "ask_user",
+        toolCallId: "call_1",
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(bulkActions().filter((b) => b?.action === "stop")).toHaveLength(0);
+
+      // The user answers — no duplicate start (the timer never stopped).
+      await fire(handlers, "tool_execution_end", ctx, {
+        toolName: "ask_user",
+        toolCallId: "call_1",
+      });
+      await waitForIdle(() => calls.length);
+
+      // The delegation ends and the agent settles → exactly one stop.
+      fireTiming(pi, { kind: "end", runId: "r-5", source: "workflow" });
+      await fire(handlers, "agent_settled", ctx);
+      await waitForIdle(() => calls.length);
+      expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+    });
+
+    it("concurrent delegations: the timer stays on until the LAST run ends", async () => {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await fire(handlers, "session_start", ctx);
+
+      fireTiming(pi, { kind: "start", runId: "a", source: "workflow" });
+      await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+      fireTiming(pi, { kind: "start", runId: "b", source: "pipeline" });
+      await waitForIdle(() => calls.length);
+
+      // First run ends — the second still works → no stop.
+      fireTiming(pi, { kind: "end", runId: "a", source: "workflow" });
+      await waitForIdle(() => calls.length);
+      expect(bulkActions().filter((b) => b?.action === "stop")).toHaveLength(0);
+
+      // Last run ends → exactly one stop.
+      fireTiming(pi, { kind: "end", runId: "b", source: "pipeline" });
+      await waitForIdle(() => calls.length);
+      expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+    });
+
+    it("a subagent child ignores delegation events", async () => {
+      process.env.LITTLE_CODER_SUBAGENT = "1";
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await fire(handlers, "session_start", ctx);
+      fireTiming(pi, { kind: "start", runId: "r-6", source: "workflow" });
+      await waitForIdle(() => calls.length);
+      // No bulk action may ever reach the API from a child process (the
+      // display refresh is read-only and unaffected).
+      expect(bulkActions().length).toBe(0);
+    });
+
+    it("malformed timing events are ignored without desyncing the state", async () => {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await fire(handlers, "session_start", ctx);
+
+      for (const bad of [
+        null,
+        "string",
+        42,
+        [],
+        {},
+        { kind: "start" }, // missing runId
+        { kind: "start", runId: "" }, // empty runId
+        { kind: "start", runId: "r-7" }, // missing source
+        { kind: "start", runId: "r-7", source: "other" },
+        { kind: "bogus", runId: "r-7", source: "workflow" },
+        { kind: "wait", runId: "r-7", source: "workflow" }, // on missing
+        { kind: "wait", runId: "r-7", source: "workflow", on: "yes" },
+        // end for an unknown run — a no-op that must not stop a timer
+        { kind: "end", runId: "r-7", source: "workflow" },
+      ]) {
+        fireTiming(pi, bad);
+      }
+      await waitForIdle(() => calls.length);
+      expect(bulkActions().length).toBe(0);
+
+      // A valid pair still works after the garbage.
+      fireTiming(pi, { kind: "start", runId: "r-7", source: "workflow" });
+      await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+      fireTiming(pi, { kind: "end", runId: "r-7", source: "workflow" });
+      await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+      expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+    });
+
+    it("session_shutdown clears the delegated-run set", async () => {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await fire(handlers, "session_start", ctx);
+
+      fireTiming(pi, { kind: "start", runId: "r-8", source: "workflow" });
+      await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+      const handler = commandHandler(pi);
+      await handler("status", ctx);
+      expect(notifyMessages(ctx).some((m) => m.includes("delegated"))).toBe(
+        true,
+      );
+
+      // The session ends → the delegated-run set goes with it (a run can
+      // never outlive its session).
+      await fire(handlers, "session_shutdown", ctx);
+      await waitForIdle(() => bulkActions().length);
+      const ctx2 = makeMockCtx(projCwd);
+      await handler("status", ctx2);
+      expect(notifyMessages(ctx2).some((m) => m.includes("delegated"))).toBe(
+        false,
+      );
+    });
   });
 });

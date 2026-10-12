@@ -31,6 +31,14 @@ import {
   writeRunState,
   type RunStateEntryData,
 } from "../_shared/delegation-log.js";
+// Timing signals for the time-tracking extension (invoiceninja): a pipeline
+// run works in subagent children while the parent sits in its command
+// handler — no agent run fires there, so the parent's task timer is driven
+// by these events instead (see _shared/delegation-timing.ts).
+import {
+  emitDelegationEnd,
+  emitDelegationStart,
+} from "../_shared/delegation-timing.ts";
 // Subagent extension's curated PUBLIC API (see subagent/api.js) — the single
 // deliberate cross-extension boundary for the programmatic pipelines.
 import {
@@ -916,6 +924,11 @@ function makeLedgerCore(
         error: extra?.error,
         specPath: extra?.specPath,
       });
+      // Terminal state reached → release the time-tracking extension's
+      // timer for this run (its start signal went out when this ledger was
+      // created/continued; every exit path of every pipeline funnels
+      // through finish(), so exactly one end per run).
+      emitDelegationEnd(pi, runId, "pipeline");
     },
   };
 }
@@ -987,6 +1000,10 @@ export function createRunLedger(
   } catch {
     /* best-effort recording */
   }
+  // Timing signal (invoiceninja): the run is live from here — every exit
+  // path of the calling pipeline reaches finish(), which emits the
+  // matching end.
+  emitDelegationStart(pi, runId, "pipeline", command, label);
 
   return makeLedgerCore(
     pi,
@@ -1054,6 +1071,10 @@ export function continueRunLedger(
   } catch {
     /* best-effort recording */
   }
+  // Timing signal (invoiceninja): a resume re-opens the run and spawns
+  // subagents again, so it starts the timer the same way a fresh run does
+  // (the matching end comes from finish()).
+  emitDelegationStart(pi, runId, "pipeline", command, resolvedLabel);
   return makeLedgerCore(
     pi,
     ctx,
@@ -1209,16 +1230,20 @@ export async function runThemedReviewPipeline(
       total: THEMED_REVIEW_THEMES.length + 1,
       commandArgs: focus,
     });
-  ctx.ui?.notify?.(
-    resume
-      ? `Resuming ${label} (reusing ${resume.saved.size} done phase${
-          resume.saved.size === 1 ? "" : "s"
-        })...`
-      : `Starting ${label} (7 focused reviews)...`,
-    "info",
-  );
   let progress: PipelineProgress | null = null;
+  // The backstop starts BEFORE the start notify: if anything between the
+  // ledger creation and the first phase throws, the catch below finalizes
+  // the ledger (→ the delegation-timing `end`), so a time tracker never
+  // keeps billing for a run that is already over.
   try {
+    ctx.ui?.notify?.(
+      resume
+        ? `Resuming ${label} (reusing ${resume.saved.size} done phase${
+            resume.saved.size === 1 ? "" : "s"
+          })...`
+        : `Starting ${label} (7 focused reviews)...`,
+      "info",
+    );
     const themeAgents = THEMED_REVIEW_THEMES.map((theme) => ({
       name: `${opts.themePrefix}${theme.toUpperCase()}`,
       theme,
@@ -1476,16 +1501,20 @@ export async function runQuickReviewPipeline(
       completed: ledger.completed,
       total: 1,
     });
-  ctx.ui?.notify?.(
-    resume
-      ? `Resuming quick code review (reusing ${resume.saved.size} done phase${
-          resume.saved.size === 1 ? "" : "s"
-        })...`
-      : "Starting quick code review (1 reviewer)...",
-    "info",
-  );
   let progress: PipelineProgress | null = null;
+  // The backstop starts BEFORE the start notify: if anything between the
+  // ledger creation and the first phase throws, the catch below finalizes
+  // the ledger (→ the delegation-timing `end`), so a time tracker never
+  // keeps billing for a run that is already over.
   try {
+    ctx.ui?.notify?.(
+      resume
+        ? `Resuming quick code review (reusing ${resume.saved.size} done phase${
+            resume.saved.size === 1 ? "" : "s"
+          })...`
+        : "Starting quick code review (1 reviewer)...",
+      "info",
+    );
     // Fail fast if the built-in was renamed: a diagnosable startup error,
     // not a silent failure deep into the run.
     const { agents, missing } = resolvePipelineAgents(["REVIEW"]);
@@ -1729,54 +1758,59 @@ export async function runDeepPlanPipeline(
   // path, self-heal a late enter response.
   const plannotator = createPlannotatorPlanPhase(pi, "deep-plan");
 
-  // Any phase failure after the planning phase is entered leaves the
-  // session in plannotator's planning phase with no spec to submit, so
-  // leave it again on every failure return (a no-op when plannotator is
-  // not active — the fallback-timeout path never marks it entered).
-  const phaseFailed = async (phase: string, error?: string) => {
-    // Terminal run-state (idempotent — the backstop's own finish is a no-op
-    // once this has finalized the run).
-    ledger.finish("failed", { phase, error });
-    plannotator.markFailed();
-    if (plannotator.entered()) await plannotator.exit();
-    ctx.ui?.notify?.(
-      [
-        `Deep plan ${phase} failed: ${error ?? "unknown error"}`,
-        ...recoveryTail(),
-      ].join("\n"),
-      "error",
-    );
-  };
-
-  // Fail fast with a clear error if a required built-in was renamed —
-  // BEFORE entering the planning phase (entering is a side effect we must
-  // not undo on a startup failure): a diagnosable startup error, not a
-  // `Map.get(...)!` TypeError or a silent per-theme FAILED degradation.
-  const { agents: pipelineAgents, missing } = resolvePipelineAgents([
-    ...REQUIRED_DEEP_PLAN_AGENTS,
-  ]);
-  if (missing.length > 0) {
-    await phaseFailed(
-      "startup",
-      `unknown built-in agent(s): ${missing.join(", ")}`,
-    );
-    return;
-  }
-
-  // Entering the planning phase registers plannotator_submit_plan — only
-  // now that the pipeline is known to be runnable (the gate and the
-  // built-in catalog check passed above). If the plannotator extension is
-  // not active this is a harmless no-op — the agent will still work, just
-  // without the interactive review gate.
-  await plannotator.enter();
-
-  const phaseAgents = new Map(pipelineAgents.map((a) => [a.name, a]));
-  const researchAgent = phaseAgents.get("RESEARCH")!;
-  const composeAgent = phaseAgents.get("COMPOSE")!;
-  const cwd = ctx.cwd ?? process.cwd();
-
   let progress: PipelineProgress | null = null;
+  // The backstop starts right after the declarations its catch/finally
+  // reference (plannotator, recoveryTail, progress): if anything in the
+  // prologue throws, the catch below finalizes the ledger (→ the
+  // delegation-timing `end`), so a time tracker never keeps billing for a
+  // run that is already over.
   try {
+    // Any phase failure after the planning phase is entered leaves the
+    // session in plannotator's planning phase with no spec to submit, so
+    // leave it again on every failure return (a no-op when plannotator is
+    // not active — the fallback-timeout path never marks it entered).
+    const phaseFailed = async (phase: string, error?: string) => {
+      // Terminal run-state (idempotent — the backstop's own finish is a no-op
+      // once this has finalized the run).
+      ledger.finish("failed", { phase, error });
+      plannotator.markFailed();
+      if (plannotator.entered()) await plannotator.exit();
+      ctx.ui?.notify?.(
+        [
+          `Deep plan ${phase} failed: ${error ?? "unknown error"}`,
+          ...recoveryTail(),
+        ].join("\n"),
+        "error",
+      );
+    };
+
+    // Fail fast with a clear error if a required built-in was renamed —
+    // BEFORE entering the planning phase (entering is a side effect we must
+    // not undo on a startup failure): a diagnosable startup error, not a
+    // `Map.get(...)!` TypeError or a silent per-theme FAILED degradation.
+    const { agents: pipelineAgents, missing } = resolvePipelineAgents([
+      ...REQUIRED_DEEP_PLAN_AGENTS,
+    ]);
+    if (missing.length > 0) {
+      await phaseFailed(
+        "startup",
+        `unknown built-in agent(s): ${missing.join(", ")}`,
+      );
+      return;
+    }
+
+    // Entering the planning phase registers plannotator_submit_plan — only
+    // now that the pipeline is known to be runnable (the gate and the
+    // built-in catalog check passed above). If the plannotator extension is
+    // not active this is a harmless no-op — the agent will still work, just
+    // without the interactive review gate.
+    await plannotator.enter();
+
+    const phaseAgents = new Map(pipelineAgents.map((a) => [a.name, a]));
+    const researchAgent = phaseAgents.get("RESEARCH")!;
+    const composeAgent = phaseAgents.get("COMPOSE")!;
+    const cwd = ctx.cwd ?? process.cwd();
+
     const pipelineAbort = createPipelineController(ctx);
     const nonce = createFenceNonce();
 
@@ -2194,48 +2228,53 @@ export async function runDeslopPipeline(
   // path, self-heal a late enter response.
   const plannotator = createPlannotatorPlanPhase(pi, "deslop");
 
-  // Any phase failure after the planning phase is entered leaves the session
-  // in plannotator's planning phase with no plan to submit, so leave it again
-  // on every failure return (a no-op when plannotator is not active).
-  const phaseFailed = async (phase: string, error?: string) => {
-    ledger.finish("failed", { phase, error });
-    plannotator.markFailed();
-    if (plannotator.entered()) await plannotator.exit();
-    ctx.ui?.notify?.(
-      [
-        `Deslop ${phase} failed: ${error ?? "unknown error"}`,
-        ...recoveryTail(),
-      ].join("\n"),
-      "error",
-    );
-  };
-
-  // Fail fast with a clear error if a required built-in was renamed — BEFORE
-  // entering the planning phase (a diagnosable startup error, not a
-  // Map.get(...)! TypeError or a silent degradation).
-  const { agents: pipelineAgents, missing } = resolvePipelineAgents([
-    ...REQUIRED_DESLOP_AGENTS,
-  ]);
-  if (missing.length > 0) {
-    await phaseFailed(
-      "startup",
-      `unknown built-in agent(s): ${missing.join(", ")}`,
-    );
-    return;
-  }
-
-  // Entering the planning phase registers plannotator_submit_plan — only now
-  // that the pipeline is known to be runnable. If the plannotator extension
-  // is not active this is a harmless no-op.
-  await plannotator.enter();
-
-  const phaseAgents = new Map(pipelineAgents.map((a) => [a.name, a]));
-  const slopAgent = phaseAgents.get("REVIEW-SLOP")!;
-  const planAgent = phaseAgents.get("PLAN")!;
-  const cwd = ctx.cwd ?? process.cwd();
-
   let progress: PipelineProgress | null = null;
+  // The backstop starts right after the declarations its catch/finally
+  // reference (plannotator, recoveryTail, progress): if anything in the
+  // prologue throws, the catch below finalizes the ledger (→ the
+  // delegation-timing `end`), so a time tracker never keeps billing for a
+  // run that is already over.
   try {
+    // Any phase failure after the planning phase is entered leaves the session
+    // in plannotator's planning phase with no plan to submit, so leave it again
+    // on every failure return (a no-op when plannotator is not active).
+    const phaseFailed = async (phase: string, error?: string) => {
+      ledger.finish("failed", { phase, error });
+      plannotator.markFailed();
+      if (plannotator.entered()) await plannotator.exit();
+      ctx.ui?.notify?.(
+        [
+          `Deslop ${phase} failed: ${error ?? "unknown error"}`,
+          ...recoveryTail(),
+        ].join("\n"),
+        "error",
+      );
+    };
+
+    // Fail fast with a clear error if a required built-in was renamed — BEFORE
+    // entering the planning phase (a diagnosable startup error, not a
+    // Map.get(...)! TypeError or a silent degradation).
+    const { agents: pipelineAgents, missing } = resolvePipelineAgents([
+      ...REQUIRED_DESLOP_AGENTS,
+    ]);
+    if (missing.length > 0) {
+      await phaseFailed(
+        "startup",
+        `unknown built-in agent(s): ${missing.join(", ")}`,
+      );
+      return;
+    }
+
+    // Entering the planning phase registers plannotator_submit_plan — only now
+    // that the pipeline is known to be runnable. If the plannotator extension
+    // is not active this is a harmless no-op.
+    await plannotator.enter();
+
+    const phaseAgents = new Map(pipelineAgents.map((a) => [a.name, a]));
+    const slopAgent = phaseAgents.get("REVIEW-SLOP")!;
+    const planAgent = phaseAgents.get("PLAN")!;
+    const cwd = ctx.cwd ?? process.cwd();
+
     const pipelineAbort = createPipelineController(ctx);
     const nonce = createFenceNonce();
 

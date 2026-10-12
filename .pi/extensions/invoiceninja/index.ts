@@ -3,8 +3,10 @@
  * =====================================================================
  * Time-tracks the "AI" task of a mapped InvoiceNinja project for as long
  * as the agent is actually working (between `agent_start` and
- * `agent_settled`), PAUSED while the agent blocks on a user-wait tool
- * (ask_user, plannotator_submit_plan, or any name in
+ * `agent_settled`), for as long as a delegated run is working (/review-*,
+ * /deep-plan, /deslop, /workflow — see the DELEGATED RUNS timer bullet
+ * below), PAUSED while the agent blocks on a user-wait tool (ask_user,
+ * plannotator_submit_plan, or any name in
  * little_coder.concurrency_user_wait_tools — the SAME list the
  * concurrency extension releases its slot for), and shows the running
  * total next to the `store` footer display (footer key "store-ai"):
@@ -77,10 +79,26 @@
  *   - agent_settled / session_shutdown → bulk-stop (exactly one stop per
  *     run: a successful stop clears the remembered task id, so the
  *     fire-and-forget session_shutdown stop is a no-op)
+ *   - DELEGATED RUNS: /review-*, /deep-plan, /deslop, and /workflow do
+ *     their work in isolated pi subagent processes while the parent sits
+ *     in its command handler — no agent run fires in the parent during
+ *     the run. The pipeline machinery (mode-commands) and the workflow
+ *     runner (workflow-runner) therefore emit start/end/wait events on
+ *     the shared delegation-timing channel (see
+ *     _shared/delegation-timing.ts) when a run starts, reaches its
+ *     terminal state, or (a workflow gate prompt) blocks on human input.
+ *     While at least one delegated run is working — or an agent run is
+ *     working and not in a user-wait pause — the task timer stays on:
+ *     the subagent wall time of a /review or /workflow run counts exactly
+ *     like an agent run's. While EVERY active delegated run waits on the
+ *     human (and no agent run is working) the timer pauses, like a
+ *     user-wait; a user-wait pause during an agent run does NOT stop the
+ *     timer while a delegated run is still working.
  *   - Subagent child processes (LITTLE_CODER_SUBAGENT / PI_SUBAGENT_DEPTH)
  *     contribute nothing: they are full pi children sharing the parent's
- *     cwd, and the parent's open entry spans the child's wall time — a
- *     child crash-heal would otherwise close the parent's LIVE entry and
+ *     cwd, and the parent's open entry — driven by agent runs OR
+ *     delegated runs — spans the child's wall time either way; a child
+ *     crash-heal would otherwise close the parent's LIVE entry and
  *     fragment the time_log.
  *   - Disable-mid-run: if the config later resolves disabled/removed while
  *     we are tracking, the next agent_settled/session_shutdown does a
@@ -162,6 +180,10 @@ import {
 } from "../_shared/little-coder-settings.mjs";
 import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 import { isSubagentProcess } from "../_shared/subagent-process.ts";
+import {
+  DELEGATION_TIMING_CHANNEL,
+  parseDelegationTimingEvent,
+} from "../_shared/delegation-timing.ts";
 
 // ─────────────────────────── constants ───────────────────────────
 
@@ -858,6 +880,22 @@ export default function (pi: ExtensionAPI): void {
   // decrement the new run's depth. Both reset on every run transition.
   let userWaitDepth = 0;
   const userWaitCalls = new Map<string, number>();
+  // DELEGATED-RUN (pipeline / workflow) timer state — see the
+  // delegation-timing channel docs in _shared/delegation-timing.ts:
+  // runId → the run's state while it is live. `waiting` is true while the
+  // run blocks on HUMAN input (a workflow gate prompt); a live run that
+  // is not waiting is "working" and keeps the task timer on.
+  const delegationRuns = new Map<
+    string,
+    { waiting: boolean; label?: string }
+  >();
+  /**
+   * The session's ExtensionContext, captured from any pi.on handler (the
+   * host delivers the same object every time). The delegation-timing
+   * listener runs on the event bus, which does NOT pass a ctx, so the
+   * timer transitions it triggers use the captured session ctx.
+   */
+  let sessionCtx: ExtensionContext | null = null;
   /** Task the most recent start attempt targeted (stop safety net). */
   let lastStartTaskId: string | null = null;
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
@@ -1597,6 +1635,47 @@ export default function (pi: ExtensionAPI): void {
     }
   }
 
+  // ── DELEGATED-RUN (PIPELINE / WORKFLOW) TRACKING ─────────────────
+  // /review-*, /deep-plan, /deslop, and /workflow do their work in
+  // isolated pi subagent processes while the parent sits in its command
+  // handler — no agent run (agent_start/agent_settled) fires in the
+  // parent during the run. The pipeline machinery and the workflow runner
+  // emit start/end/wait events on the shared delegation-timing channel
+  // (see _shared/delegation-timing.ts) when a run starts, reaches its
+  // terminal state, or (workflow gates) blocks on human input. The parent
+  // tracks those runs the same way it tracks agent runs: the task timer
+  // is on while an agent run is working (not in a user-wait pause) or at
+  // least one delegated run is working, and it pauses while EVERY active
+  // delegated run waits on the human — subagent wall time of a /review or
+  // /workflow run counts just like an agent run's, and a gate prompt is
+  // billed like an ask_user wait.
+  /** True while at least one delegated run is live and NOT blocked on human input. */
+  function anyDelegationWorking(): boolean {
+    for (const run of delegationRuns.values()) if (!run.waiting) return true;
+    return false;
+  }
+
+  /**
+   * Desired timer state. Every timer transition funnels through this —
+   * the start/stop ops are idempotent (start: same-task no-op; stop:
+   * no-id no-op) and serialized on opChain, so a redundant call is a
+   * no-op and start/stop can never interleave.
+   */
+  function shouldTrack(): boolean {
+    return (runActive && userWaitDepth === 0) || anyDelegationWorking();
+  }
+
+  /** Move the timer toward shouldTrack() (start if work, stop if none). */
+  function syncTimer(ctx: ExtensionContext): void {
+    if (shouldTrack()) {
+      startRunTimer(ctx, runGen);
+      return;
+    }
+    const { cfg } = readConfig(ctx);
+    if (cfg) void stopTimerOp(cfg, ctx).catch(() => undefined);
+    else stopIfTrackingMidDisable(ctx);
+  }
+
   // ─────────────────────── events ───────────────────────
 
   /**
@@ -1628,19 +1707,17 @@ export default function (pi: ExtensionAPI): void {
       const target =
         cachedTarget(cfg, ctx.cwd, match.name) ??
         (await safeResolve(cfg, ctx.cwd, ctx));
-      // myGen/runActive re-check: agent_settled may have queued its stop
-      // while resolution was still in flight (serialized opChain then runs
-      // the stop first). The one remaining race — settling in the
-      // micro-window AFTER this guard passes — can leave a seconds-long
-      // spurious entry; acceptable for fire-and-forget resolution.
-      // userWaitDepth: a user-wait tool already started (e.g. the run's
-      // FIRST action on a cold resolve cache) — the human is waiting now,
-      // so do NOT open the entry; the resume path starts it when the last
-      // wait ends. Without this, the pause-stop (queued first in the FIFO
-      // op-chain, ran as a no-op) would be followed by our start —
-      // billing the entire human wait.
-      if (!target || myGen !== runGen || !runActive || userWaitDepth > 0)
-        return;
+      // myGen/shouldTrack re-check: the caller's state may have changed
+      // while resolution was in flight (agent_settled queued its stop
+      // first in the serialized opChain; a user-wait tool started — the
+      // human is waiting now, so do NOT open the entry for the agent-run
+      // case; or the delegating pipeline/workflow run ENDED — its end
+      // event arrived while the resolve was in flight, and opening the
+      // entry now would bill a finished run). The one remaining race — a
+      // settle/end in the micro-window AFTER this guard passes — can
+      // leave a seconds-long spurious entry; acceptable for
+      // fire-and-forget resolution.
+      if (!target || myGen !== runGen || !shouldTrack()) return;
       try {
         await startTimerOp(cfg, target, ctx);
         void refreshDisplay(ctx).catch(() => undefined);
@@ -1682,6 +1759,7 @@ export default function (pi: ExtensionAPI): void {
     // Subagent child: the parent owns the timer (see agent_start) — no
     // crash heal here, it would close the parent's LIVE entry.
     if (isSubagentProcess()) return;
+    sessionCtx = ctx;
     // Crash heal: a hard kill (SIGKILL / power loss) leaves the task's
     // time entry open — no in-process hook can run at crash time, so close
     // the dangling entry at launch instead (it is re-checked before every
@@ -1704,6 +1782,7 @@ export default function (pi: ExtensionAPI): void {
   // Agent actually starts working → own the task timer for the run.
   pi.on("agent_start", (_event, ctx) => {
     if (isSubagentProcess()) return; // subagent: the parent owns the timer
+    sessionCtx = ctx;
     runActive = true;
     runGen += 1;
     userWaitDepth = 0;
@@ -1714,24 +1793,18 @@ export default function (pi: ExtensionAPI): void {
   // Agent fully done (no auto-continuation) → release the task timer.
   pi.on("agent_settled", (_event, ctx) => {
     if (isSubagentProcess()) return; // subagent: the parent owns the timer
+    sessionCtx = ctx;
     runActive = false;
     // Any user-wait pause state belongs to this run — drop it BEFORE the
-    // async stop so a late tool_execution_end (dispatched after settle)
-    // can never resume a settled run.
+    // async transition so a late tool_execution_end (dispatched after
+    // settle) can never resume a settled run.
     userWaitDepth = 0;
     userWaitCalls.clear();
-    void (async () => {
-      const { cfg } = readConfig(ctx);
-      if (cfg) {
-        await stopTimerOp(cfg, ctx).catch(() => undefined);
-      } else {
-        // Config disabled/removed mid-run → best-effort stop with the
-        // remembered target (or self-heal at the next session_start heal
-        // when no credentials are left).
-        stopIfTrackingMidDisable(ctx);
-      }
-      void refreshDisplay(ctx).catch(() => undefined);
-    })();
+    // A delegated run may still be working (its subagents keep running
+    // after the agent turn settles) — syncTimer keeps the timer on in
+    // that case and stops it only when nothing is working anymore.
+    syncTimer(ctx);
+    void refreshDisplay(ctx).catch(() => undefined);
   });
 
   // ── USER-WAIT PAUSE ─────────────────────────────────────────────────
@@ -1746,6 +1819,7 @@ export default function (pi: ExtensionAPI): void {
   // active — a settle that lands in the meantime wins.
   pi.on("tool_execution_start", (event, ctx) => {
     if (isSubagentProcess()) return; // subagent: the parent owns the timer
+    sessionCtx = ctx;
     const toolName = typeof event.toolName === "string" ? event.toolName : "";
     // The GLOBAL user-wait list is the single source of truth; re-read on
     // every call (freshness-cached, never throws).
@@ -1755,11 +1829,18 @@ export default function (pi: ExtensionAPI): void {
     if (id) userWaitCalls.set(id, runGen);
     const wasWaiting = userWaitDepth > 0;
     userWaitDepth += 1;
-    if (!wasWaiting) stopRunTimerForUserWait(ctx, runGen);
+    if (!wasWaiting) {
+      // Pause only when the session does no other work: a delegated run
+      // (pipeline/workflow) that is still working keeps the timer on
+      // while the agent run waits on the human — a stop here would also
+      // kill the subagents' time.
+      if (!shouldTrack()) stopRunTimerForUserWait(ctx, runGen);
+    }
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
     if (isSubagentProcess()) return; // subagent: the parent owns the timer
+    sessionCtx = ctx;
     const toolName = typeof event.toolName === "string" ? event.toolName : "";
     if (!readUserWaitTools().includes(toolName)) return;
     const id = typeof event.toolCallId === "string" ? event.toolCallId : "";
@@ -1783,9 +1864,14 @@ export default function (pi: ExtensionAPI): void {
     stopRefreshTimer();
     setSpinner(ctx, false);
     if (isSubagentProcess()) return; // subagent: the parent owns the timer
+    sessionCtx = ctx;
     runActive = false;
     userWaitDepth = 0;
     userWaitCalls.clear();
+    // The delegated-run set is per-session: clear it on shutdown (a run can
+    // never outlive its session) so nothing session-scoped can linger after
+    // the timer is released below.
+    delegationRuns.clear();
     void (async () => {
       const { cfg } = readConfig(ctx);
       if (cfg) {
@@ -1794,6 +1880,39 @@ export default function (pi: ExtensionAPI): void {
         stopIfTrackingMidDisable(ctx);
       }
     })();
+  });
+
+  // Delegated-run (pipeline/workflow) timer signals — the parent owns the
+  // timer for those runs too (the subagent children skip tracking). The
+  // bus is in-process and synchronous, so the state updates below are
+  // strictly ordered with the emitter's run lifecycle. The listener uses
+  // the captured session ctx (the event bus delivers no ctx).
+  pi.events.on(DELEGATION_TIMING_CHANNEL, (data: unknown) => {
+    if (isSubagentProcess()) return; // the parent owns the timer
+    const ctx = sessionCtx;
+    if (!ctx) return; // session_start not seen yet — nothing to track on
+    const event = parseDelegationTimingEvent(data);
+    if (!event) return; // malformed payload — fail safe, never desync
+    let changed = false;
+    if (event.kind === "start") {
+      if (!delegationRuns.has(event.runId)) {
+        delegationRuns.set(event.runId, {
+          waiting: false,
+          ...(event.label !== undefined ? { label: event.label } : {}),
+        });
+        changed = true;
+      }
+    } else if (event.kind === "end") {
+      if (delegationRuns.delete(event.runId)) changed = true;
+    } else {
+      const run = delegationRuns.get(event.runId);
+      if (run && run.waiting !== event.on) {
+        run.waiting = event.on;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    syncTimer(ctx);
   });
 
   // ─────────────────────── command ───────────────────────
@@ -1842,6 +1961,14 @@ export default function (pi: ExtensionAPI): void {
           lines.push(
             `  timer       ${tracking ? `RUNNING (task ${tracking.taskId})` : "stopped"}`,
           );
+          if (delegationRuns.size > 0) {
+            const waiting = [...delegationRuns.values()].filter(
+              (r) => r.waiting,
+            ).length;
+            lines.push(
+              `  delegated   ${delegationRuns.size} active (${waiting} waiting for user)`,
+            );
+          }
           lines.push(
             `  footer      ${statusText(effectiveState(cfg), cfg?.label ?? "ai") ?? "(hidden)"}`,
           );

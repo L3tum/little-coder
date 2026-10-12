@@ -88,13 +88,28 @@ interface LedgerEntry {
 
 function makePi() {
   const entries: LedgerEntry[] = [];
+  // Delegation-timing signals (see _shared/delegation-timing.ts): the
+  // runner emits start after preflight and end on every terminal path —
+  // recorded here so tests can assert the lifecycle.
+  const timingEvents: Array<Record<string, unknown>> = [];
   const pi = {
     getFlag: () => undefined,
     appendEntry: (type: string, data?: unknown) => {
       entries.push({ type, data: data as Record<string, unknown> | undefined });
     },
+    events: {
+      emit: (_channel: string, data: unknown) => {
+        if (
+          typeof data === "object" &&
+          data !== null &&
+          "kind" in (data as Record<string, unknown>)
+        ) {
+          timingEvents.push(data as Record<string, unknown>);
+        }
+      },
+    },
   };
-  return { pi: pi as unknown as ExtensionAPI, entries };
+  return { pi: pi as unknown as ExtensionAPI, entries, timingEvents };
 }
 
 // ---------------------------------------------------------------------------
@@ -505,6 +520,106 @@ describe("executeWorkflow — gate rejection", () => {
     expect(res.ok).toBe(true);
     expect(res.status).toBe("ok");
     expect(readResult(res.resultPath)).toContain("done: secret plan");
+  });
+});
+
+describe("executeWorkflow — delegation-timing signals", () => {
+  it("emits start after preflight and end on a successful run", async () => {
+    const { pi, timingEvents } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "split-join",
+      doc: splitJoinDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-timing-ok",
+    });
+    expect(res.ok).toBe(true);
+    // Exactly one start (after preflight) and one end (terminal state),
+    // for the same run id — the contract the time-tracking extension
+    // (invoiceninja) relies on to bill the run's subagent wall time.
+    expect(timingEvents).toHaveLength(2);
+    expect(timingEvents[0]).toMatchObject({
+      kind: "start",
+      source: "workflow",
+      command: "workflow",
+      label: "split-join",
+      runId: expect.any(String),
+    });
+    expect(timingEvents[1]).toMatchObject({
+      kind: "end",
+      source: "workflow",
+      runId: timingEvents[0].runId,
+    });
+  });
+
+  it("emits wait on/off around a gate prompt and end after approval", async () => {
+    const { pi, timingEvents } = makePi();
+    let resolveChoice: ((c: string) => void) | undefined;
+    const choice = new Promise<string>((r) => {
+      resolveChoice = r;
+    });
+    const select = async (): Promise<string | undefined> => choice;
+    const runPromise = executeWorkflow({
+      pi,
+      ctx: makeCtx({ select }),
+      name: "gate-doc",
+      doc: gateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-timing-gate",
+    });
+    // The run reaches the gate: it must signal wait ON while the prompt
+    // is open (the human, not the subagents, is the bottleneck now).
+    await waitUntil(() =>
+      timingEvents.some((e) => e.kind === "wait" && e.on === true),
+    );
+    // The user approves → the run works again (wait OFF) and finishes
+    // (end).
+    resolveChoice!("Approve");
+    const res = await runPromise;
+    expect(res.ok).toBe(true);
+    const waits = timingEvents.filter((e) => e.kind === "wait");
+    expect(waits.map((e) => e.on)).toEqual([true, false]);
+    expect(timingEvents.at(-1)).toMatchObject({ kind: "end" });
+    // The start came first, for the same run id as the waits and end.
+    expect(timingEvents[0]).toMatchObject({ kind: "start" });
+    expect(timingEvents.every((e) => e.runId === timingEvents[0].runId)).toBe(
+      true,
+    );
+  });
+
+  it("emits end on gate rejection (a terminal path too)", async () => {
+    const { pi, timingEvents } = makePi();
+    const select = async (): Promise<string | undefined> => "Reject";
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({ select }),
+      name: "gate-doc",
+      doc: gateDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-timing-reject",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("rejected");
+    const kinds = timingEvents.map((e) => e.kind);
+    expect(kinds[0]).toBe("start");
+    expect(kinds).toContain("wait");
+    expect(kinds.at(-1)).toBe("end");
+    // Wait was turned on AND off around the rejected prompt.
+    const waits = timingEvents.filter((e) => e.kind === "wait");
+    expect(waits.map((e) => e.on)).toEqual([true, false]);
   });
 });
 

@@ -269,6 +269,13 @@ async function makePi(
   // Plannotator plan-mode requests the handler emitted (mode: enter/exit), so
   // tests can assert a failed run leaves the planning phase again.
   const planModeRequests: string[] = [];
+  // Every event-bus emit (plannotator handshake + the pipeline's
+  // delegation-timing signals, see _shared/delegation-timing.ts) so tests
+  // can assert the cross-extension signals.
+  const busEvents: Array<{
+    channel: string;
+    payload: Record<string, unknown>;
+  }> = [];
   const pi: any = {
     registerCommand: (name: string, def: any) => {
       commands.push(name);
@@ -283,23 +290,29 @@ async function makePi(
     getFlag: () => undefined,
     events: {
       emit: (
-        _channel: string,
+        channel: string,
         payload: {
-          action: string;
-          payload: { mode: string };
-          respond: (r: unknown) => void;
+          action?: string;
+          payload?: { mode: string };
+          respond?: (r: unknown) => void;
         },
       ) => {
-        if (opts.emitThrows) {
+        busEvents.push({
+          channel,
+          payload: payload as Record<string, unknown>,
+        });
+        // The plannotator handshake is the only emit the emitThrows option
+        // simulates failing (delegation-timing emits are fire-and-forget).
+        if (opts.emitThrows && channel === "plannotator:request") {
           throw new Error("plannotator emit failed (simulated)");
         }
         if (payload.action === "plan-mode") {
-          planModeRequests.push(payload.payload.mode);
+          planModeRequests.push(payload.payload?.mode);
         }
         // Answer plannotator's plan-mode request immediately (unless told
         // otherwise) so the handler's fallback timeout is cleared and the
         // test doesn't wait on it.
-        if (opts.respondPlannotator !== false) payload.respond({});
+        if (opts.respondPlannotator !== false) payload.respond?.({});
       },
     },
     sendUserMessage: (text: string, options?: unknown) => {
@@ -322,6 +335,7 @@ async function makePi(
     userMessages,
     messageOpts,
     planModeRequests,
+    busEvents,
     appendEntry: pi.appendEntry,
     setSessionName: pi.setSessionName,
   };
@@ -1713,7 +1727,7 @@ describe("/review programmatic pipeline", () => {
 describe("/review-quick programmatic pipeline", () => {
   it("runs exactly ONE REVIEW subagent; the follow-up message is its (sentinel-prefixed) report", async () => {
     runnerState.output["REVIEW"] = "QUICK-REPORT";
-    const { handlers, beforeAgentStart, userMessages, messageOpts } =
+    const { handlers, beforeAgentStart, userMessages, messageOpts, busEvents } =
       await makePi();
     const { ctx } = makeCtx();
     await handlers["review-quick"](undefined, ctx);
@@ -1741,11 +1755,26 @@ describe("/review-quick programmatic pipeline", () => {
     expect(userMessages[0]).toContain("QUICK-REPORT");
     expect(userMessages[0]).toContain("data to present");
     expect(messageOpts[0]).toEqual({ deliverAs: "followUp" });
+
+    // Delegation-timing signals (consumed by the invoiceninja extension to
+    // bill the subagent wall time of the run): exactly one start (when the
+    // run became live) and one end (terminal state), same run id.
+    const timing = busEvents
+      .filter((e) => e.channel === "little-coder:delegation-timing")
+      .map((e) => e.payload);
+    expect(timing.map((p) => p.kind)).toEqual(["start", "end"]);
+    expect(timing[0]).toMatchObject({
+      source: "pipeline",
+      command: "review-quick",
+      runId: expect.any(String),
+    });
+    expect(timing[1].runId).toBe(timing[0].runId);
   });
 
   it("reviewer failure -> error notify, no user message, mode not switched", async () => {
     runnerState.fail.add("REVIEW");
-    const { handlers, beforeAgentStart, userMessages } = await makePi();
+    const { handlers, beforeAgentStart, userMessages, busEvents } =
+      await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["review-quick"](undefined, ctx);
     // The run fails with the reviewer's error (and the recovery tail),
@@ -1758,6 +1787,52 @@ describe("/review-quick programmatic pipeline", () => {
           n.level === "error",
       ),
     ).toBe(true);
+    expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
+    // The failed run still signals start+end so a time tracker never
+    // keeps billing after the run is over.
+    const timing = busEvents
+      .filter((e) => e.channel === "little-coder:delegation-timing")
+      .map((e) => e.payload);
+    expect(timing.map((p) => p.kind)).toEqual(["start", "end"]);
+  });
+
+  it("a prologue throw (before the first phase) still finalizes the ledger with an end signal", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT";
+    const { handlers, beforeAgentStart, userMessages, busEvents } =
+      await makePi();
+    const { ctx, notifications } = makeCtx();
+    // Make the start notify — the first statement after ledger creation —
+    // throw: the backstop must still finalize the run (end emitted),
+    // otherwise a time tracker would bill forever for a dead run.
+    let thrown = false;
+    const originalNotify = ctx.ui.notify;
+    ctx.ui.notify = (text: string, level?: string) => {
+      if (!thrown) {
+        thrown = true;
+        throw new Error("simulated prologue blow-up");
+      }
+      originalNotify(text, level);
+    };
+    await expect(
+      handlers["review-quick"](undefined, ctx),
+    ).resolves.toBeUndefined();
+    expect(thrown).toBe(true);
+    const timing = busEvents
+      .filter((e) => e.channel === "little-coder:delegation-timing")
+      .map((e) => e.payload);
+    expect(timing.map((p) => p.kind)).toEqual(["start", "end"]);
+    expect(timing[1].runId).toBe(timing[0].runId);
+    // The backstop surfaced the failure to the user, and nothing was
+    // delivered (no report message, no mode switch).
+    expect(
+      notifications.some(
+        (n) =>
+          /quick code review failed unexpectedly: simulated prologue blow-up/.test(
+            n.text,
+          ) && n.level === "error",
+      ),
+    ).toBe(true);
+    expect(userMessages).toHaveLength(0);
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
   });
 

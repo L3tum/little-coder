@@ -80,6 +80,15 @@ import {
   splitValue,
   validateWorkflow,
 } from "../_shared/workflow-def.mjs";
+// Timing signals for the time-tracking extension (invoiceninja): a workflow
+// run works in subagent children while the parent sits in its command
+// handler — no agent run fires there, so the parent's task timer is driven
+// by these events instead (see _shared/delegation-timing.ts).
+import {
+  emitDelegationEnd,
+  emitDelegationStart,
+  emitDelegationWait,
+} from "../_shared/delegation-timing.ts";
 import { runCodeNode, type CodeNodeCtx } from "./code-sandbox.js";
 
 // ---------------------------------------------------------------------------
@@ -638,12 +647,19 @@ async function execGate(
   )}`;
 
   let choice: string | undefined;
+  // While the gate prompt is open the run blocks on HUMAN input rather than
+  // burning subagent time — the time-tracking extension pauses its timer
+  // for this run (the matching off comes from the finally below, on every
+  // path including an abort while the prompt is open).
+  emitDelegationWait(exec.pi, exec.runId, "workflow", true);
   try {
     choice = await select(title, ["Approve", "Reject"], {
       signal: exec.rootController.signal,
     });
   } catch {
     return { ok: true, value: src, rejected: true };
+  } finally {
+    emitDelegationWait(exec.pi, exec.runId, "workflow", false);
   }
   if (choice === "Approve") return { ok: true, value: src };
   return { ok: true, value: src, rejected: true };
@@ -1074,6 +1090,10 @@ export async function executeWorkflow(
     startedAt,
   });
   writeMarker();
+  // Timing signal (invoiceninja): every preflight gate passed — the run is
+  // live and will burn subagent wall time. Its matching end comes from the
+  // finally below on EVERY terminal path (ok/failed/rejected/aborted).
+  emitDelegationStart(pi, runId, "workflow", "workflow", name);
 
   const exec: Exec = {
     pi,
@@ -1315,6 +1335,9 @@ export async function executeWorkflow(
       finishedAt,
       phase: lastNode,
     });
+    // The run reached its terminal state → release the time-tracking
+    // extension's timer (the start signal went out after preflight).
+    emitDelegationEnd(pi, runId, "workflow");
 
     const resumeHint =
       status === "failed" && dir && completedCount > 0
