@@ -32,7 +32,9 @@ import {
   DEFAULT_MAX_SUBAGENTS_PER_RUN,
 } from "../_shared/workflow-def.mjs";
 import { CUSTOM_TYPE_WORKFLOW_RUN_STATE } from "../_shared/delegation-log.js";
-import extension from "./index.js";
+import extension, {
+  _clearWorkflowEditCompletionMemoForTests,
+} from "./index.js";
 
 // The runner does the real execution (subagents, fan-out, …) — index.ts
 // only wires the command line into it, so substitute a spy.
@@ -113,20 +115,48 @@ function makePi(seededCommands: string[] = []) {
   return { pi, commands, registeredCommands, registeredTools };
 }
 
-function makeCtx(cwd: string, sessionManager: unknown = null) {
+interface MakeCtxOpts {
+  mode?: "tui" | "rpc" | "json" | "print";
+  hasUI?: boolean;
+}
+
+function makeCtx(
+  cwd: string,
+  sessionManager: unknown = null,
+  opts: MakeCtxOpts = {},
+) {
   const notifications: { message: string; level?: string }[] = [];
+  const customCalls: ((
+    tui: unknown,
+    theme: unknown,
+    keybindings: unknown,
+    done: () => void,
+  ) => unknown)[] = [];
   const ctx = {
     cwd,
     sessionManager,
+    mode: opts.mode ?? "tui",
+    hasUI: opts.hasUI ?? true,
     ui: {
       notify: (message: string, level?: "info" | "warning" | "error") => {
         notifications.push({ message, level });
+      },
+      custom: (
+        factory: (
+          tui: unknown,
+          theme: unknown,
+          keybindings: unknown,
+          done: () => void,
+        ) => unknown,
+      ) => {
+        customCalls.push(factory);
       },
     },
   };
   return {
     ctx: ctx as unknown as ExtensionCommandContext,
     notifications,
+    customCalls,
   };
 }
 
@@ -1060,6 +1090,227 @@ describe("untrusted project-scope refusal (fail-closed trust gate)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Run trust gate on the OTHER runWorkflowByName surfaces (bound command /
+// bound tool) — the gate is checked AT RUN TIME, so a trust REVOCATION
+// after a binding was registered in a then-trusted project must still
+// refuse the run (registration visibility is not a run-time grant)
+// ---------------------------------------------------------------------------
+
+describe("run trust gate on bound surfaces (revoked after registration)", () => {
+  let tmp: string;
+  let wfDir: string;
+  let cwd: string;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(fixturesRoot, "lc-wf-runtrust-"));
+    wfDir = join(tmp, "workflows");
+    mkdirSync(wfDir, { recursive: true });
+    cwd = join(tmp, "project");
+    mkdirSync(cwd, { recursive: true });
+    process.env.LITTLE_CODER_WORKFLOWS_DIR = wfDir;
+    clearSubagentEnv();
+    executeWorkflowMock.mockReset();
+  });
+  afterEach(() => {
+    delete process.env.LITTLE_CODER_WORKFLOWS_DIR;
+    restoreSubagentEnv();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  async function loadExtension() {
+    const fakePi = makePi();
+    extension(fakePi.pi as unknown as ExtensionAPI);
+    return fakePi;
+  }
+
+  async function invoke(
+    fakePi: Awaited<ReturnType<typeof loadExtension>>,
+    command: string,
+    args: string,
+  ) {
+    const cmd = fakePi.commands.get(command)!;
+    const { ctx, notifications } = makeCtx(cwd);
+    await cmd.handler(args, ctx);
+    return notifications;
+  }
+
+  /** Revoke ALL trust by emptying the fixture agent dir's trust.json (the
+   *  canonical fixture-root entry, written with canonicalRepoKey in
+   *  beforeAll, is gone → the ancestor walk fails closed). Returns the
+   *  restore function: the trust fixture is file-wide, so the revocation
+   *  must not leak into later tests. */
+  function revokeFixtureTrust(): () => void {
+    const trustPath = join(agentDir, "trust.json");
+    const original = readFileSync(trustPath, "utf8");
+    writeFileSync(trustPath, JSON.stringify({}));
+    _clearTrustCacheForTests();
+    return () => {
+      writeFileSync(trustPath, original);
+      _clearTrustCacheForTests();
+    };
+  }
+
+  it("bound command: trust revoked after registration → the run is refused (no execute, a warning)", async () => {
+    writeWorkflow(wfDir, "wf1");
+    const fakePi = await loadExtension();
+    const notes = await invoke(
+      fakePi,
+      "register-workflow-command",
+      "wf1 mycmd",
+    );
+    expect(notes.at(-1)?.message).toContain("Registered /mycmd");
+
+    // Sanity: while the project is trusted, the bound command RUNS.
+    const bound = fakePi.commands.get("mycmd")!;
+    const run1 = makeCtx(cwd);
+    await bound.handler("hello", run1.ctx);
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
+
+    const restoreTrust = revokeFixtureTrust();
+    try {
+      // The SAME bound command, re-invoked: runWorkflowByName re-checks
+      // trust at RUN TIME, so the revocation (made after registration)
+      // must win over the binding's existence.
+      const run2 = makeCtx(cwd);
+      await bound.handler("hello again", run2.ctx);
+      expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
+      const warn = run2.notifications.find(
+        (n) => n.level === "warning" && n.message.includes("not trusted"),
+      );
+      expect(warn?.message).toContain('Workflow "wf1" is project-scoped');
+      expect(warn?.message).toContain(
+        "trust the project (/trust) to run project workflows.",
+      );
+    } finally {
+      restoreTrust();
+    }
+  });
+
+  it("bound tool: trust revoked after registration → the run is refused (isError result, no execute)", async () => {
+    writeWorkflow(wfDir, "wf1");
+    const fakePi = await loadExtension();
+    const notes = await invoke(
+      fakePi,
+      "register-workflow-tool",
+      "wf1 my_tool d",
+    );
+    expect(notes.at(-1)?.message).toContain("Registered tool my_tool");
+
+    // Sanity: while the project is trusted, the tool RUNS.
+    const resultFile = join(tmp, "result.md");
+    writeFileSync(resultFile, "WORKFLOW OUTPUT");
+    executeWorkflowMock.mockResolvedValue({
+      ok: true,
+      status: "ok",
+      runId: "r1",
+      resultPath: resultFile,
+    });
+    const def = fakePi.registeredTools[0];
+    const tctx = { cwd, sessionManager: null, ui: undefined };
+    const res1 = await def.execute(
+      "tc1",
+      { msg: "first" },
+      undefined,
+      null,
+      tctx,
+    );
+    expect(res1.isError).toBeUndefined();
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
+
+    const restoreTrust = revokeFixtureTrust();
+    try {
+      // Second invocation of the SAME tool: the run-time gate refuses.
+      const res2 = await def.execute(
+        "tc2",
+        { msg: "second" },
+        undefined,
+        null,
+        tctx,
+      );
+      expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
+      expect(res2.isError).toBe(true);
+      expect(res2.content[0].text).toContain("not trusted");
+      expect(res2.content[0].text).toContain(
+        'Workflow "wf1" is project-scoped',
+      );
+    } finally {
+      restoreTrust();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Untrusted shadow run-gate corner: the "run" rule keys off the project
+// file's DISK PRESENCE, not the effective scope — a MALFORMED project file
+// that shadows a loadable same-named GLOBAL workflow still refuses the
+// run. (The refusal describe's LITTLE_CODER_WORKFLOWS_DIR override mode is
+// single-dir and cannot shadow; this needs the two-dir project→global
+// layout, with the global dir redirected through a temp HOME — the
+// HOME-redirect pattern from workflow-editor.test.ts.)
+// ---------------------------------------------------------------------------
+
+describe("untrusted shadow run-gate corner (malformed project file shadows a loadable global)", () => {
+  let untrustedRoot: string;
+  let untrustedCwd: string;
+  let home: string;
+  let savedHome: string | undefined;
+
+  beforeEach(() => {
+    // A project OUTSIDE the trusted fixture root (same shape as the
+    // refusal describe): nothing trusts it — the decision fails closed.
+    untrustedRoot = mkdtempSync(join(tmpdir(), "lc-wf-shadow-"));
+    untrustedCwd = join(untrustedRoot, "project");
+    mkdirSync(untrustedCwd, { recursive: true });
+    // The malformed PROJECT-scope file: PRESENT on disk (the run gate's
+    // key) but unparseable (so it does not shadow the global's
+    // loadability — loadWorkflow falls through to the global def).
+    const projectWfDir = join(untrustedCwd, ".little-coder", "workflows");
+    mkdirSync(projectWfDir, { recursive: true });
+    writeFileSync(join(projectWfDir, "wf1.json"), "{ not json");
+    // The loadable same-named GLOBAL workflow in a redirected HOME (the
+    // file-wide PI_CODING_AGENT_DIR keeps the trust/settings store pinned
+    // to the fixture agent dir independently of HOME).
+    savedHome = process.env.HOME;
+    home = mkdtempSync(join(tmpdir(), "lc-wf-home-shadow-"));
+    process.env.HOME = home;
+    const globalWfDir = join(home, ".little-coder", "workflows");
+    mkdirSync(globalWfDir, { recursive: true });
+    writeWorkflow(globalWfDir, "wf1");
+    // NO LITTLE_CODER_WORKFLOWS_DIR: the single-dir override doubles as
+    // the project dir and cannot produce a project→global shadow.
+    delete process.env.LITTLE_CODER_WORKFLOWS_DIR;
+    clearSubagentEnv();
+    executeWorkflowMock.mockReset();
+  });
+  afterEach(() => {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    delete process.env.LITTLE_CODER_WORKFLOWS_DIR;
+    restoreSubagentEnv();
+    rmSync(untrustedRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("refuses the run of a loadable global SHADOWED by a malformed untrusted project file (the trust gate, not not-found)", async () => {
+    const fakePi = makePi();
+    extension(fakePi.pi as unknown as ExtensionAPI);
+    const cmd = fakePi.commands.get("workflow")!;
+    const { ctx, notifications } = makeCtx(untrustedCwd);
+    await cmd.handler("wf1 hello", ctx);
+    expect(executeWorkflowMock).not.toHaveBeenCalled();
+    const warn = notifications.find(
+      (n) => n.level === "warning" && n.message.includes("not trusted"),
+    );
+    expect(warn?.message).toContain('Workflow "wf1" is project-scoped');
+    // The global def IS loadable — the refusal must be the TRUST gate, not
+    // a "not found" (and not an arg-parsing or validation error).
+    expect(notifications.some((n) => n.message.includes("not found"))).toBe(
+      false,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
 // /workflow-stop — the handler reports how many runs the stop reached
 // ---------------------------------------------------------------------------
 
@@ -1256,5 +1507,181 @@ describe("trust-gated settings precedence (untrusted project cannot raise caps)"
         }),
       }),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /workflow-edit — the TUI editor entry (command-level gates)
+// ---------------------------------------------------------------------------
+
+describe("/workflow-edit command", () => {
+  let tmp: string; // untrusted area (os.tmpdir)
+  let trustedTmp: string; // under fixturesRoot → trusted
+  let wfDir: string;
+  let cwd: string;
+  let untrustedCwd: string;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "lc-wf-edit-cmd-"));
+    trustedTmp = mkdtempSync(join(fixturesRoot, "lc-wf-edit-"));
+    wfDir = join(tmp, "workflows");
+    mkdirSync(wfDir, { recursive: true });
+    cwd = join(trustedTmp, "project");
+    mkdirSync(cwd, { recursive: true });
+    untrustedCwd = join(tmp, "untrusted-project");
+    mkdirSync(untrustedCwd, { recursive: true });
+    process.env.LITTLE_CODER_WORKFLOWS_DIR = wfDir;
+    clearSubagentEnv();
+  });
+  afterEach(() => {
+    delete process.env.LITTLE_CODER_WORKFLOWS_DIR;
+    restoreSubagentEnv();
+    rmSync(tmp, { recursive: true, force: true });
+    rmSync(trustedTmp, { recursive: true, force: true });
+  });
+
+  function loadExtension() {
+    const fakePi = makePi();
+    extension(fakePi.pi as unknown as ExtensionAPI);
+    return fakePi;
+  }
+
+  it("is registered with trust-filtered name completions", () => {
+    // The module-level completion memo is shared across tests — clear for
+    // a cold start (a stale memo from an earlier test would mask the
+    // trust-filtering assertions).
+    _clearWorkflowEditCompletionMemoForTests();
+    writeWorkflow(wfDir, "wf-alpha");
+    writeWorkflow(wfDir, "wf-beta");
+    const fakePi = loadExtension();
+    const cmd: any = fakePi.commands.get("workflow-edit");
+    expect(cmd).toBeDefined();
+    expect(typeof cmd.getArgumentCompletions).toBe("function");
+    expect(cmd.getArgumentCompletions("wf-a")).toEqual([
+      { value: "wf-alpha", label: "wf-alpha" },
+    ]);
+    expect(cmd.getArgumentCompletions("zz")).toEqual([]);
+    // (Completions resolve against process.cwd() — the arg completer has no
+    //  command ctx; the per-project trust filter lives in the open/pick gates.)
+  });
+
+  it("completions: null for empty / whitespace-only / internal-space prefixes", () => {
+    // Same shared-memo hygiene as the completions test above.
+    _clearWorkflowEditCompletionMemoForTests();
+    const fakePi = loadExtension();
+    const cmd: any = fakePi.commands.get("workflow-edit");
+    expect(cmd.getArgumentCompletions("")).toBeNull();
+    expect(cmd.getArgumentCompletions("   ")).toBeNull();
+    expect(cmd.getArgumentCompletions("a b")).toBeNull();
+  });
+
+  it("completions: 2s TTL memo expires on the (fake) clock; the seam clears it early", () => {
+    writeWorkflow(wfDir, "wf-memo");
+    const fakePi = loadExtension();
+    const cmd: any = fakePi.commands.get("workflow-edit");
+    // The module-level memo is shared across tests — clear for a cold start.
+    _clearWorkflowEditCompletionMemoForTests();
+    // Deterministic clock: the memo's 2s TTL is Date.now()-based, and the
+    // fake clock starts at the real current time — expiry is
+    // vi.advanceTimersByTime away, never a wall-clock race (a slow CI pass
+    // taking >2s mid-test used to expire the memo and flake this test).
+    vi.useFakeTimers();
+    try {
+      expect(cmd.getArgumentCompletions("wf-memo")).toEqual([
+        { value: "wf-memo", label: "wf-memo" },
+      ]);
+      // A second workflow lands on disk, but the memo is still warm
+      // (2s TTL): the cold path was not re-run → the new name is NOT listed.
+      writeWorkflow(wfDir, "wf-memo2");
+      expect(cmd.getArgumentCompletions("wf-memo")).toEqual([
+        { value: "wf-memo", label: "wf-memo" },
+      ]);
+      // The TTL elapses (advance the fake clock 2s + 1ms) → the cold path
+      // re-runs; both names are listed.
+      vi.advanceTimersByTime(2_001);
+      expect(cmd.getArgumentCompletions("wf-memo")).toEqual([
+        { value: "wf-memo", label: "wf-memo" },
+        { value: "wf-memo2", label: "wf-memo2" },
+      ]);
+      // A third workflow lands while the FRESH memo is warm → NOT listed
+      // (a rebuilt memo is itself TTL-bound, not a forever cache).
+      writeWorkflow(wfDir, "wf-memo3");
+      expect(cmd.getArgumentCompletions("wf-memo")).toEqual([
+        { value: "wf-memo", label: "wf-memo" },
+        { value: "wf-memo2", label: "wf-memo2" },
+      ]);
+      // The seam drops the memo immediately (no wait for the TTL): the
+      // cold path re-runs and the third name appears.
+      _clearWorkflowEditCompletionMemoForTests();
+      expect(cmd.getArgumentCompletions("wf-memo")).toEqual([
+        { value: "wf-memo", label: "wf-memo" },
+        { value: "wf-memo2", label: "wf-memo2" },
+        { value: "wf-memo3", label: "wf-memo3" },
+      ]);
+    } finally {
+      vi.useRealTimers();
+      // Leave the shared module memo pristine for any later completion test.
+      _clearWorkflowEditCompletionMemoForTests();
+    }
+  });
+
+  it("no arg (TUI) opens the picker via ui.custom; named open too", async () => {
+    writeWorkflow(wfDir, "wf1");
+    const fakePi = loadExtension();
+    const cmd = fakePi.commands.get("workflow-edit")!;
+    const m1 = makeCtx(cwd);
+    await cmd.handler("", m1.ctx);
+    expect(m1.customCalls).toHaveLength(1);
+    const m2 = makeCtx(cwd);
+    await cmd.handler("wf1", m2.ctx);
+    expect(m2.customCalls).toHaveLength(1);
+  });
+
+  it("refuses a project-scoped open in an untrusted project (fail-closed)", async () => {
+    writeWorkflow(wfDir, "wf1");
+    const fakePi = loadExtension();
+    const cmd = fakePi.commands.get("workflow-edit")!;
+    const { ctx, notifications, customCalls } = makeCtx(untrustedCwd);
+    await cmd.handler("wf1", ctx);
+    expect(customCalls).toHaveLength(0);
+    expect(notifications.some((n) => n.message.includes("not trusted"))).toBe(
+      true,
+    );
+  });
+
+  it("non-TUI modes get a notify, no custom", async () => {
+    writeWorkflow(wfDir, "wf1");
+    const fakePi = loadExtension();
+    const cmd = fakePi.commands.get("workflow-edit")!;
+    const { ctx, notifications, customCalls } = makeCtx(cwd, null, {
+      mode: "rpc",
+    });
+    await cmd.handler("", ctx);
+    expect(customCalls).toHaveLength(0);
+    expect(notifications.some((n) => n.message.includes("web dashboard"))).toBe(
+      true,
+    );
+  });
+
+  it("is disabled in subagent mode", async () => {
+    writeWorkflow(wfDir, "wf1");
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    const fakePi = loadExtension();
+    const cmd = fakePi.commands.get("workflow-edit")!;
+    const { ctx, notifications, customCalls } = makeCtx(cwd);
+    await cmd.handler("", ctx);
+    expect(customCalls).toHaveLength(0);
+    expect(notifications.some((n) => n.message.includes("subagent"))).toBe(
+      true,
+    );
+  });
+
+  it("rejects a malformed name", async () => {
+    const fakePi = loadExtension();
+    const cmd = fakePi.commands.get("workflow-edit")!;
+    const { ctx, notifications, customCalls } = makeCtx(cwd);
+    await cmd.handler("Bad Name!", ctx);
+    expect(customCalls).toHaveLength(0);
+    expect(notifications.some((n) => n.message.includes("Usage"))).toBe(true);
   });
 });

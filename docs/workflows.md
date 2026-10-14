@@ -250,6 +250,93 @@ The workflow editor is a snapshot-based surface:
 - Loading a starter template or opening an existing workflow resets the
   history.
 
+## Editor (TUI)
+
+`/workflow-edit [name]` opens the full-screen TUI editor (no name → pick
+from the workflow list or start a new one from `empty` / the starter
+templates). It is the master-detail equivalent of the web editor — the web
+dashboard remains the spatial-graph surface; the TUI covers the same
+mutations in place (list of nodes/edges/args on the left, an inspector for
+the selection on the right, live validation + key help at the bottom).
+
+Keymap (shown in the help line): `q`/`escape` quit (confirm when
+unsaved), `↑`/`↓` move the list selection, `tab`/`shift-tab` cycle
+focus through the visible field rows (list → fields → list), `enter`
+open the focused picker/toggle (or commit the focused text field),
+`n` add node, `w` wire an edge from the selected node, `x` delete the
+selection (node/edge, or the focused case/arg row), `a` append an arg
+(workflow row selected) or a case (switch node selected), `u`/`i` move
+the focused switch case up/down, `c` change the focused case's operator,
+`d` duplicate-as a new name, `s` save, `r` run, `ctrl+z` undo,
+`ctrl+shift+z`/`ctrl+y` redo. Free-text fields (task, code, prompt,
+switch input) are real editable fields — type into them directly.
+
+Editor-specific notes:
+
+- **`ctrl+z` with a field focused** — undo/redo operate on the workflow
+  DOC, and only while no text field is focused. With a field focused,
+  every key but `tab`/`shift-tab`/`escape`/`enter` is handed to the field
+  (native editing), so `ctrl+z` is consumed at the field layer and does
+  not undo the doc (a no-op under the default keymap — pi-tui's own
+  in-field text undo is bound to `ctrl+-`). To undo a doc edit made
+  earlier, blur the field first (`escape`, `tab`, or `enter`) and press
+  `ctrl+z` again.
+- **Save is always project scope** — exactly like the web editor. Opening a
+  GLOBAL workflow and saving it writes a project-scope override
+  (`<project>/.little-coder/workflows/<name>.json`); the header flags this
+  ("global — save creates a project override").
+- **Bindings take effect at the next session load.** Saving with changed
+  `command`/`tool`/`toolDescription` fields notifies that the binding
+  change applies on the next load (use `/register-workflow-command` /
+  `/register-workflow-tool` to apply immediately). pi has no unregister
+  API, so a REMOVED binding stays live until then.
+- **Run requires a saved, valid def** — `r` refuses an unsaved or invalid
+  doc ("save first") because the runner executes the SAVED def. Plain runs
+  only: for run arguments quit and use `/workflow <name> <json-args>`.
+  A workflow containing a `gate` node cannot be run from the editor (the
+  gate's interactive approve/reject prompt needs the main session — it
+  would swap the editor surface out mid-run): quit and run it with
+  `/workflow <name>` instead.
+- **Switch case editing** — `a` (a switch node selected in the list)
+  appends a new `caseN` case with an empty `equals` value. `u`/`i` and
+  `c` act on the FOCUSED case row (tab to it): `u`/`i` move that case
+  up/down in the switch's case order (cases are tested in that order),
+  and `c` opens its operator menu — `equals`, `notEquals`, `contains`,
+  `matches`, or `default` (the previous value survives an operator
+  change). `x` on a focused case row (label/op/value) removes that case
+  — when a case's label/value text field is focused but still UNEDITED,
+  `x` deletes the case instead of typing; once you've typed into the
+  field, `x` just types.
+- **Duplicate (`d`)** — duplicates the SAVED def under a new name: with
+  unsaved changes `d` asks you to save first (the saved def is what gets
+  duplicated). It then opens a name prompt ("Duplicate as (name):") —
+  type the new name and press Enter (Esc cancels). The name is sanitized
+  (`[a-z0-9_-]`, must start with `[a-z0-9]`, at most 64 chars), must
+  differ from the current name, and must not already exist; the project
+  must be trusted. Only then is the copy validated and saved (project
+  scope), with a notification of the new name and path.
+- **Active run in flight** — the header notes it; mid-run editing is safe
+  because each run re-loads and re-validates the def fresh, so your save
+  applies to the next run.
+- **Trust** — in an untrusted project, project-scope workflows are hidden
+  from the picker and refused at open/save (fail-closed, same gate as
+  `/workflow`); global workflows remain openable. A brand-new empty
+  workflow opens RED ("at least one node") until you add a first node —
+  same as the web editor.
+
+**Project-agent trust at run time.** Pressing `r` pre-flights the doc's
+`subagent` nodes against the agent catalog. If any names a
+**project-sourced** agent whose source dir is not covered by the saved
+trust choice (the same state the subagent tool's trust flow saves, in
+`little_coder.trusted_project_agent_dirs`), the editor refuses with a
+status line naming the agent(s) — "cannot run — project agent(s) … not
+trusted; trust them via the subagent prompt flow (choice is saved), then
+re-run" — instead of opening the host's trust confirm inside the editor
+(the confirm would swap the editor container out from under the
+surface). Trust the agent(s) through the subagent flow (the choice is
+saved) and re-run; if the trust state itself cannot be verified, the run
+is refused fail-closed.
+
 ## Running a workflow
 
 - **Terminal / TUI**: `/workflow <name> [json-args | raw-arg]` (e.g.
@@ -396,6 +483,14 @@ first (an invalid document never touches disk). Running a workflow from the
 dashboard spawns a normal web-UI child — the existing spawn dir allowlist
 and owner gate apply unchanged.
 
+**Global-scope deletion is intentionally not trust-gated.** An untrusted
+project CAN delete a user-GLOBAL workflow from the TUI editor — only
+project-scope deletions are fail-closed. This is deliberate and NOT gated
+by project trust: the deletion requires two explicit keystrokes (select the
+workflow, then confirm the deletion prompt), it is confirmed interactively,
+and it only ever removes the user's own global-scope file
+(`~/.little-coder/workflows/`) — never a file of the current project.
+
 ## Testing
 
 - Unit: `workflow-def` (schema/validator, cycle detection), `code-sandbox`
@@ -406,6 +501,18 @@ and owner gate apply unchanged.
   `index.test.ts`).
 - Editor: `www/workflow.test.ts` (layout determinism, document round-trip,
   click-to-wire state machine — jsdom, same harness as `app.test.ts`).
+- Editor (TUI): `workflow-runner/workflow-editor.test.ts` (the
+  pick/edit/save/duplicate/delete/run flows driven through the real
+  component's key input, incl. the fail-closed trust gates).
+- Editor (model): `workflow-runner/workflow-editor-model.test.ts` (doc
+  mutations + undo/redo history).
+- Editor (parity): `webui/www/workflow-parity.test.ts` (the same mutation
+  sequence through both editors, asserting JSON-identical docs after every
+  step).
+- Trust policy: `workflow-runner/workflow-gates.test.ts` (fail-closed
+  fallbacks + the refusal matrix).
+- Editor (render): `workflow-runner/workflow-editor-render.test.ts`
+  (terminal-control stripping for rendered cell text).
 - E2E: `scripts/workflows-e2e.mjs` (`npm run workflows:e2e`, also in CI) — a
   real `--mode rpc` child driven through the rpc-children manager with a
   code→gate→code workflow (no LLM): the run marker reaches `ok`, `result.md`

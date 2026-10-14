@@ -145,11 +145,38 @@ export function workflowsDirs(cwd?: string): WorkflowDirs;
 export function listWorkflows(
   cwd?: string,
 ): { name: string; scope: "project" | "global" }[];
+/**
+ * listWorkflows WITH the parsed documents: the same {name, scope}
+ * projection as listWorkflows (same order, same labels, including the
+ * malformed-project/shadow rules), plus `doc` — the parsed document of
+ * the name's governing file, or null when that file is not loadable
+ * (malformed project entry with no loadable same-named global). Single
+ * pass: every workflow file is read+parsed at most once. Never throws.
+ */
+export function listWorkflowsWithDocs(cwd?: string): {
+  name: string;
+  scope: "project" | "global";
+  doc: Record<string, unknown> | null;
+}[];
 /** Load one workflow by name (project first-hit-wins), or null. */
 export function loadWorkflow(
   cwd: string | undefined,
   name: string,
 ): Record<string, unknown> | null;
+/**
+ * Load one workflow by name AND report the scope it resolved from — the
+ * single-pass equivalent of loadWorkflow + workflowScope (which otherwise
+ * read+parse the same file twice). Resolution is byte-for-byte
+ * loadWorkflow's; returns null when loadWorkflow would return null.
+ */
+export function loadWorkflowWithScope(
+  cwd: string | undefined,
+  name: string,
+): {
+  name: string;
+  scope: "project" | "global";
+  doc: Record<string, unknown>;
+} | null;
 /**
  * The storage scope loadWorkflow(cwd, name) would resolve `name` from, or
  * null when loadWorkflow would return null. Mirrors loadWorkflow's exact
@@ -168,10 +195,18 @@ export function saveWorkflow(
   doc: Record<string, unknown>,
   scope?: "project" | "global",
 ): { ok: true; path: string } | { ok: false; error: string };
-/** Delete a workflow from the scope loadWorkflow would resolve. Never throws. */
+/**
+ * Delete a workflow from the scope loadWorkflow would resolve (project
+ * first, then global). With an explicit `scope`, only that scope's file is
+ * a candidate (the TUI editor passes it so an UNTRUSTED project deleting a
+ * visible GLOBAL workflow never touches a hidden project-scope file of the
+ * same name); without it the historical first-hit-wins resolution applies.
+ * Never throws.
+ */
 export function deleteWorkflow(
   cwd: string | undefined,
   name: string,
+  scope?: "project" | "global",
 ): { ok: true } | { ok: false; error: string };
 
 // ---------------------------------------------------------------------------

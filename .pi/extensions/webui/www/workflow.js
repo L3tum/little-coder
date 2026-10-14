@@ -1178,4 +1178,24 @@ boot();
 
 // Test hooks (same pattern as app.js: the harness evals this classic
 // script with new Function(src)(), so expose the pure helper on window).
-window.__wf = { state, layoutGraph };
+window.__wf = {
+  state,
+  layoutGraph,
+  // The doc-mutation entry points — workflow-parity.test.ts drives the
+  // web model through these and asserts it converges to the same doc
+  // the TUI model (workflow-editor-model.js) produces for the same
+  // operation sequence.
+  ops: {
+    addNode,
+    deleteNode,
+    renameNode,
+    addEdge,
+    deleteEdge,
+    addCase,
+    deleteCase,
+    onFieldInput,
+    onCaseInput,
+    onArgInput,
+    onArgKeyChange,
+  },
+};

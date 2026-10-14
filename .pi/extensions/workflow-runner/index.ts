@@ -1,10 +1,11 @@
 /**
  * Workflow command surface — registers /workflows, /workflow,
- * /workflow-resume, /workflow-stop, and the workflow-as-command /
- * workflow-as-tool binding commands.
+ * /workflow-edit, /workflow-resume, /workflow-stop, and the
+ * workflow-as-command / workflow-as-tool binding commands.
  *
  *   /workflows                                list available workflows (project + global)
  *   /workflow <name> [json-args | raw-arg]    run a named workflow (interactive-only)
+ *   /workflow-edit [name]                     open the TUI workflow editor (no name: pick / new)
  *   /workflow-resume [runId]                  resume a stopped run
  *   /workflow-stop                            abort the in-flight run (user-stop)
  *   /register-workflow-command <wf> <cmd>     bind a workflow to a slash command
@@ -31,8 +32,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "@sinclair/typebox";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import {
   newestWorkflowRunMarker,
   readPhaseOutput,
@@ -42,171 +42,43 @@ import {
 } from "../_shared/delegation-log.js";
 import { isSubagentProcess } from "../_shared/subagent-process.js";
 import {
-  DEFAULT_CODE_NODE_TIMEOUT_MS,
-  DEFAULT_MAX_FAN_OUT,
-  DEFAULT_MAX_SUBAGENTS_PER_RUN,
   WORKFLOW_BINDING_NAME_RE,
-  listWorkflows,
+  isValidWorkflowName,
+  listWorkflowsWithDocs,
   loadWorkflow,
-  parseWorkflowArgs,
   saveWorkflow,
   validateWorkflow,
   workflowScope,
-  workflowsDirs,
 } from "../_shared/workflow-def.mjs";
-import {
-  resolveKey,
-  resolveLittleCoderSettings,
-} from "../_shared/little-coder-settings.mjs";
-import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 import {
   executeWorkflow,
   stopWorkflowRun,
   type WorkflowRunCtx,
-  type WorkflowRunSettings,
 } from "./runner.js";
+import {
+  resolveWorkflowSettings,
+  runWorkflowByName,
+  visibleWorkflows,
+  workflowGateRefusal,
+  type VisibleWorkflows,
+  workflowRunKey,
+} from "./workflow-gates.js";
+import { showWorkflowEditor } from "./workflow-editor.js";
 
-/** Coerce a settings value to a positive int, falling back when invalid. */
-function asPositiveInt(v: unknown, fallback: number): number {
-  if (typeof v === "number" && Number.isFinite(v) && v > 0)
-    return Math.trunc(v);
-  if (typeof v === "string") {
-    const n = Number.parseInt(v, 10);
-    if (Number.isFinite(n) && n > 0) return n;
-  }
-  return fallback;
-}
+/** TTL memo for workflow-edit arg completions — listWorkflows re-reads
+ *  every workflow file, and completions fire per keystroke. The trust
+ *  decision is deliberately NOT part of the memo: the cold pass re-checks
+ *  it, and the 2s TTL bounds how stale that decision can get. */
+let workflowEditCompletionMemo: {
+  at: number;
+  cwd: string;
+  names: string[];
+} | null = null;
+const WORKFLOW_EDIT_COMPLETION_TTL_MS = 2000;
 
-/**
- * Read the `little_coder.workflows.*` caps with the shared trust-gated
- * precedence (an untrusted repo cannot raise the fan-out/subagent caps).
- * Falls back to the workflow-def defaults on any read failure.
- */
-function resolveWorkflowSettings(cwd: string): WorkflowRunSettings {
-  const fallback: WorkflowRunSettings = {
-    maxFanOut: DEFAULT_MAX_FAN_OUT,
-    maxSubagentsPerRun: DEFAULT_MAX_SUBAGENTS_PER_RUN,
-    codeNodeTimeoutMs: DEFAULT_CODE_NODE_TIMEOUT_MS,
-  };
-  try {
-    const r = resolveLittleCoderSettings(cwd);
-    const trusted = isProjectTrustedFailClosed(cwd, r.defaultProjectTrust);
-    const workflows = (resolveKey(r, "workflows", trusted) ?? {}) as Record<
-      string,
-      unknown
-    >;
-    return {
-      maxFanOut: asPositiveInt(workflows.maxFanOut, fallback.maxFanOut),
-      maxSubagentsPerRun: asPositiveInt(
-        workflows.maxSubagentsPerRun,
-        fallback.maxSubagentsPerRun,
-      ),
-      codeNodeTimeoutMs: asPositiveInt(
-        workflows.codeNodeTimeoutMs,
-        fallback.codeNodeTimeoutMs,
-      ),
-    };
-  } catch {
-    return fallback;
-  }
-}
-
-/**
- * Fail-closed project trust decision for project-scope workflows: a
- * project's workflow defs run code the repo wrote, so an UNTRUSTED
- * project's project workflows never run. The stored trust.json decision
- * comes first (pi-exact), then the global defaultProjectTrust (see
- * isProjectTrustedFailClosed). Any read failure fails closed.
- */
-function projectWorkflowsTrusted(cwd: string): boolean {
-  try {
-    const { defaultProjectTrust } = resolveLittleCoderSettings(cwd);
-    return isProjectTrustedFailClosed(cwd, defaultProjectTrust);
-  } catch {
-    return false; // fail closed
-  }
-}
-
-/** The active-run registry key for this session (session id, or "default"). */
-function workflowRunKey(ctx: {
-  sessionManager?: { getHeader?: () => unknown } | null;
-}): string {
-  try {
-    const header = ctx.sessionManager?.getHeader?.();
-    const id = (header as { id?: unknown } | null)?.id;
-    if (typeof id === "string" && id) return id;
-  } catch {
-    /* fall through */
-  }
-  return "default";
-}
-
-/**
- * The user-facing refusal for running a PROJECT-scoped workflow from an
- * untrusted project (shared by the /workflow, /workflow-resume, and
- * workflow-as-tool paths — one message, three surfaces).
- */
-function untrustedProjectWorkflowMessage(name: string): string {
-  return `Workflow "${name}" is project-scoped and this project is not trusted — trust the project (/trust) to run project workflows.`;
-}
-
-/**
- * Shared run path for /workflow and the registered command bindings: load
- * the workflow by name, parse the raw trailing arguments (single-arg
- * shorthand or JSON — parseWorkflowArgs), resolve settings, and run
- * in-process. The web run path builds the child prompt as
- * `/workflow <name> <json>`, so it inherits the same behavior automatically.
- */
-async function runWorkflowByName(
-  pi: ExtensionAPI,
-  name: string,
-  rawRest: string,
-  ctx: ExtensionCommandContext,
-): Promise<void> {
-  const cwd = ctx.cwd ?? process.cwd();
-  const doc = loadWorkflow(cwd, name);
-  if (!doc) {
-    ctx.ui?.notify?.(`Workflow "${name}" not found. See /workflows.`, "error");
-    return;
-  }
-  // Fail-closed trust gate: a PROJECT-scoped def runs code the repo wrote,
-  // so an untrusted project's project workflows never run.
-  if (
-    existsSync(join(workflowsDirs(cwd).project, `${name}.json`)) &&
-    !projectWorkflowsTrusted(cwd)
-  ) {
-    ctx.ui?.notify?.(untrustedProjectWorkflowMessage(name), "warning");
-    return;
-  }
-  const declaredArgs = (doc.args ?? {}) as Record<string, unknown>;
-  const parsedArgs = parseWorkflowArgs(rawRest, Object.keys(declaredArgs));
-  if (parsedArgs.error) {
-    ctx.ui?.notify?.(`/workflow ${name}: ${parsedArgs.error}`, "error");
-    return;
-  }
-  const settings = resolveWorkflowSettings(cwd);
-  const runCtx: WorkflowRunCtx = {
-    cwd,
-    signal: ctx.signal,
-    delegationDir: sessionDelegationDir(ctx.sessionManager),
-    sessionManager: ctx.sessionManager,
-    ui: {
-      notify: ctx.ui?.notify,
-      setWorkingMessage: ctx.ui?.setWorkingMessage,
-      setWidget: ctx.ui?.setWidget,
-      select: ctx.ui?.select,
-      confirm: ctx.ui?.confirm,
-    },
-  };
-  await executeWorkflow({
-    pi,
-    ctx: runCtx,
-    name,
-    doc,
-    args: parsedArgs.args,
-    settings,
-    runKey: workflowRunKey(ctx),
-  });
+/** Test seam: drop the workflow-edit completion memo. */
+export function _clearWorkflowEditCompletionMemoForTests(): void {
+  workflowEditCompletionMemo = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -390,15 +262,13 @@ function buildWorkflowToolDefinition(
       }
       // Same fail-closed trust gate as the command path: an untrusted
       // project's project-scoped workflows are never run (tool or command).
-      if (
-        existsSync(join(workflowsDirs(cwd).project, `${name}.json`)) &&
-        !projectWorkflowsTrusted(cwd)
-      ) {
+      const refusal = workflowGateRefusal(cwd, name, "project", "run");
+      if (refusal) {
         return {
           content: [
             {
               type: "text",
-              text: untrustedProjectWorkflowMessage(name),
+              text: refusal,
             },
           ],
           details: {},
@@ -496,18 +366,16 @@ function registerWorkflowBindings(
 ): void {
   let list: { name: string; scope: "project" | "global" }[];
   try {
-    list = listWorkflows(cwd);
+    // Fail-closed trust gate (policy layer): an untrusted project's
+    // project-scope bindings are never registered at load (they cannot
+    // be run — see projectWorkflowsTrusted).
+    list = visibleWorkflows(cwd).visible;
   } catch {
     return;
   }
-  // Fail-closed trust gate: an untrusted project's project-scope bindings
-  // are never registered at load (they cannot be run — see
-  // projectWorkflowsTrusted).
-  const trusted = projectWorkflowsTrusted(cwd);
   const claimedCommands = new Set<string>();
   const claimedTools = new Set<string>();
   for (const { name, scope } of list) {
-    if (scope === "project" && !trusted) continue;
     try {
       const doc = loadWorkflow(cwd, name);
       if (!doc) continue; // malformed files are already filtered by listWorkflows
@@ -826,21 +694,18 @@ const extension = (pi: ExtensionAPI): void => {
       "List available workflows (project + global) with their node count",
     handler: async (_args, ctx) => {
       const cwd = ctx.cwd ?? process.cwd();
-      let list: { name: string; scope: "project" | "global" }[] = [];
+      // Fail-closed trust gate (policy layer): an untrusted project's
+      // project-scope workflows are hidden from the listing (they cannot
+      // run until trust — /trust).
+      let listing: VisibleWorkflows;
       try {
-        list = listWorkflows(cwd);
+        listing = visibleWorkflows(cwd);
       } catch {
         ctx.ui?.notify?.("Could not list workflows.", "error");
         return;
       }
-      // Fail-closed trust gate: an untrusted project's project-scope
-      // workflows are hidden from the listing (they cannot run until
-      // trust — /trust).
-      let hiddenProjectCount = 0;
-      if (!projectWorkflowsTrusted(cwd)) {
-        hiddenProjectCount = list.filter((w) => w.scope === "project").length;
-        list = list.filter((w) => w.scope !== "project");
-      }
+      const list = listing.visible;
+      const hiddenProjectCount = listing.hiddenProjectCount;
       if (list.length === 0 && hiddenProjectCount === 0) {
         ctx.ui?.notify?.(
           "No workflows found. Add one under .little-coder/workflows/ (project) or ~/.little-coder/workflows/ (global).",
@@ -848,11 +713,25 @@ const extension = (pi: ExtensionAPI): void => {
         );
         return;
       }
+      // Single pass: every workflow file is read+parsed at most once
+      // (listWorkflowsWithDocs), so the per-row node counts and bindings below
+      // never re-read a file visibleWorkflows already walked. A row's doc is
+      // null when its governing file is not loadable — same fallback as the
+      // old per-row loadWorkflow returned nothing.
+      let docs: Map<string, Record<string, unknown> | null>;
+      try {
+        docs = new Map(
+          listWorkflowsWithDocs(cwd).map((w) => [w.name, w.doc] as const),
+        );
+      } catch {
+        ctx.ui?.notify?.("Could not list workflows.", "error");
+        return;
+      }
       const lines = list.map((w) => {
         let count = 0;
         const bindings: string[] = [];
         try {
-          const doc = loadWorkflow(cwd, w.name);
+          const doc = docs.get(w.name) ?? null;
           if (doc && typeof doc === "object") {
             const nodes = (doc as { nodes?: unknown }).nodes;
             if (nodes && typeof nodes === "object")
@@ -913,6 +792,76 @@ const extension = (pi: ExtensionAPI): void => {
         return;
       }
       await runWorkflowByName(pi, name, rawRest, ctx);
+    },
+  });
+
+  pi.registerCommand("workflow-edit", {
+    description:
+      "Open the TUI workflow editor (no name: pick / new; with a name: edit that def)",
+    getArgumentCompletions: (prefix) => {
+      // (1) Compute the prefix; empty / whitespace-only → null.
+      const v = prefix.trim();
+      if (!v || /\s/.test(v)) return null;
+      // SEAM (ctx.cwd vs process.cwd()): the host's completion API is
+      // prefix-only — RegisteredCommand.getArgumentCompletions receives
+      // just the argumentPrefix string, no command ctx (so no ctx.cwd
+      // either) — while the handler/editor below key off ctx.cwd.
+      // process.cwd() is the only cwd the completer can see; it equals
+      // the session project dir for interactive sessions (the process
+      // starts in it — the same assumption registerWorkflowBindings
+      // makes at load time). If the host ever gains a ctx-aware
+      // completion signature, key off ctx.cwd here instead (the memo
+      // already includes cwd in its key).
+      let cwd: string;
+      try {
+        cwd = process.cwd();
+      } catch {
+        return null;
+      }
+      // (2) Memo hit on (cwd, within TTL) → serve the filtered memo. The
+      // trust check is deliberately NOT on this hot path (it reads
+      // settings + trust.json from disk per keystroke); the TTL bounds
+      // staleness — a /trust from another surface shows within 2s.
+      const memo = workflowEditCompletionMemo;
+      if (
+        memo &&
+        memo.cwd === cwd &&
+        Date.now() - memo.at < WORKFLOW_EDIT_COMPLETION_TTL_MS
+      ) {
+        return memo.names
+          .filter((n) => n.startsWith(v))
+          .map((n) => ({ value: n, label: n }));
+      }
+      // (3) Miss → cold path: trust check + disk listing (policy layer:
+      // project-scope names only when trusted).
+      let names: string[];
+      try {
+        names = visibleWorkflows(cwd).visible.map((w) => w.name);
+      } catch {
+        return null;
+      }
+      workflowEditCompletionMemo = { at: Date.now(), cwd, names };
+      return names
+        .filter((n) => n.startsWith(v))
+        .map((n) => ({ value: n, label: n }));
+    },
+    handler: async (args, ctx) => {
+      if (isSubagentProcess()) {
+        ctx.ui?.notify?.(
+          "/workflow-edit is interactive-only and is disabled in subagent mode.",
+          "warning",
+        );
+        return;
+      }
+      const name = String(args ?? "").trim() || null;
+      if (name !== null && !isValidWorkflowName(name)) {
+        ctx.ui?.notify?.(
+          `Usage: /workflow-edit [name]  (name: [a-z0-9][a-z0-9_-]*) — got "${name}"`,
+          "error",
+        );
+        return;
+      }
+      await showWorkflowEditor(pi, name, ctx);
     },
   });
 
@@ -1015,11 +964,9 @@ const extension = (pi: ExtensionAPI): void => {
       }
       // Same fail-closed trust gate as the run path: resuming cannot
       // bypass it.
-      if (
-        existsSync(join(workflowsDirs(cwd).project, `${name}.json`)) &&
-        !projectWorkflowsTrusted(cwd)
-      ) {
-        ctx.ui?.notify?.(untrustedProjectWorkflowMessage(name), "warning");
+      const refusal = workflowGateRefusal(cwd, name, "project", "run");
+      if (refusal) {
+        ctx.ui?.notify?.(refusal, "warning");
         return;
       }
       const settings = resolveWorkflowSettings(cwd);

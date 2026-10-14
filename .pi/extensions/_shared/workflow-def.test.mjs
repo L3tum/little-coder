@@ -26,7 +26,9 @@ import {
   isValidWorkflowName,
   joinValue,
   listWorkflows,
+  listWorkflowsWithDocs,
   loadWorkflow,
+  loadWorkflowWithScope,
   parseWorkflowArgs,
   planDualReviewFinalTemplate,
   renderTemplate,
@@ -781,6 +783,88 @@ describe("storage", () => {
     });
   });
 
+  it("scope candidates coincide under the LITTLE_CODER_WORKFLOWS_DIR override", () => {
+    // With the env override, project === global (ONE dir), so every
+    // candidate path for "ovr" is the same file: the 2-arg delete,
+    // explicit "project", and explicit "global" must each hit it.
+    process.env.LITTLE_CODER_WORKFLOWS_DIR = join(tmp, "ovr");
+    mkdirSync(join(tmp, "ovr"), { recursive: true });
+    const file = join(tmp, "ovr", "ovr.json");
+    const writeOvr = () =>
+      writeFileSync(file, JSON.stringify(baseDoc({ name: "ovr" })));
+    writeOvr();
+    // 2-arg (historical first-hit-wins) deletes the file.
+    expect(deleteWorkflow(tmp, "ovr")).toEqual({ ok: true });
+    expect(existsSync(file)).toBe(false);
+    // Explicit "project" scope hits the same single dir.
+    writeOvr();
+    expect(deleteWorkflow(tmp, "ovr", "project")).toEqual({ ok: true });
+    expect(existsSync(file)).toBe(false);
+    // Explicit "global" scope too (global path === override dir).
+    writeOvr();
+    expect(deleteWorkflow(tmp, "ovr", "global")).toEqual({ ok: true });
+    expect(existsSync(file)).toBe(false);
+    // File absent → not found.
+    expect(deleteWorkflow(tmp, "ovr", "global")).toEqual({
+      ok: false,
+      error: "not found",
+    });
+  });
+
+  it("scope 'global' deletes only the global file when a project file also exists", () => {
+    isolatedScopes(({ gDir, pDir, proj }) => {
+      writeFileSync(
+        join(pDir, "delscope.json"),
+        JSON.stringify(baseDoc({ name: "delscope" })),
+      );
+      writeFileSync(
+        join(gDir, "delscope.json"),
+        JSON.stringify(baseDoc({ name: "delscope" })),
+      );
+      expect(deleteWorkflow(proj, "delscope", "global").ok).toBe(true);
+      // Only the global file was removed — the project override survives.
+      expect(existsSync(join(gDir, "delscope.json"))).toBe(false);
+      expect(existsSync(join(pDir, "delscope.json"))).toBe(true);
+      // scope 'project' is the mirror image.
+      expect(deleteWorkflow(proj, "delscope", "project").ok).toBe(true);
+      expect(existsSync(join(pDir, "delscope.json"))).toBe(false);
+      expect(deleteWorkflow(proj, "delscope", "global")).toEqual({
+        ok: false,
+        error: "not found",
+      });
+    });
+  });
+
+  it("default (2-arg) delete is unchanged: project wins, else global, else not found", () => {
+    isolatedScopes(({ gDir, pDir, proj }) => {
+      // Project file present in both scopes → the project one is deleted
+      // and the global one is untouched.
+      writeFileSync(
+        join(pDir, "both.json"),
+        JSON.stringify(baseDoc({ name: "both" })),
+      );
+      writeFileSync(
+        join(gDir, "both.json"),
+        JSON.stringify(baseDoc({ name: "both" })),
+      );
+      expect(deleteWorkflow(proj, "both").ok).toBe(true);
+      expect(existsSync(join(pDir, "both.json"))).toBe(false);
+      expect(existsSync(join(gDir, "both.json"))).toBe(true);
+      // Global-only name → the global file is deleted.
+      writeFileSync(
+        join(gDir, "gonly.json"),
+        JSON.stringify(baseDoc({ name: "gonly" })),
+      );
+      expect(deleteWorkflow(proj, "gonly").ok).toBe(true);
+      expect(existsSync(join(gDir, "gonly.json"))).toBe(false);
+      // Neither scope has it → not found.
+      expect(deleteWorkflow(proj, "ghost")).toEqual({
+        ok: false,
+        error: "not found",
+      });
+    });
+  });
+
   it("rejects saving an invalid name", () => {
     const r = saveWorkflow(tmp, { ...baseDoc(), name: "Bad" });
     expect(r.ok).toBe(false);
@@ -1410,4 +1494,199 @@ describe("malformed project files do not shadow a loadable global", () => {
       });
     },
   );
+});
+
+// ---------------------------------------------------------------------------
+// loadWorkflowWithScope (single-pass loadWorkflow + workflowScope)
+// ---------------------------------------------------------------------------
+
+describe("loadWorkflowWithScope", () => {
+  /**
+   * Agreement matrix: loadWorkflowWithScope(cwd, name) must return exactly
+   * { name, scope: workflowScope(cwd, name), doc: loadWorkflow(cwd, name) }
+   * (or null where loadWorkflow is null and workflowScope is null) — it is
+   * the single-pass equivalent of calling both.
+   *
+   * @param {string} cwd
+   * @param {string} name
+   */
+  const expectAgrees = (cwd, name) => {
+    const doc = loadWorkflow(cwd, name);
+    const scope = workflowScope(cwd, name);
+    const r = loadWorkflowWithScope(cwd, name);
+    if (doc === null) {
+      expect(scope).toBeNull();
+      expect(r).toBeNull();
+    } else {
+      expect(scope).not.toBeNull();
+      expect(r).toEqual({ name, scope, doc });
+    }
+  };
+
+  it("valid project file (no global) → 'project' scope + the project doc", () => {
+    isolatedScopes(({ pDir, proj }) => {
+      const doc = baseDoc({ name: "solo-p", description: "project" });
+      writeFileSync(join(pDir, "solo-p.json"), JSON.stringify(doc));
+      expectAgrees(proj, "solo-p");
+      expect(loadWorkflowWithScope(proj, "solo-p")).toEqual({
+        name: "solo-p",
+        scope: "project",
+        doc,
+      });
+    });
+  });
+
+  it("malformed project file + valid same-named global → 'global' scope + the global doc", () => {
+    isolatedScopes(({ gDir, pDir, proj }) => {
+      const g = baseDoc({ name: "broken", description: "global" });
+      writeFileSync(join(pDir, "broken.json"), "{ no");
+      writeFileSync(join(gDir, "broken.json"), JSON.stringify(g));
+      expectAgrees(proj, "broken");
+      expect(loadWorkflowWithScope(proj, "broken")).toEqual({
+        name: "broken",
+        scope: "global",
+        doc: g,
+      });
+    });
+  });
+
+  it("malformed project file with no global → null", () => {
+    isolatedScopes(({ pDir, proj }) => {
+      writeFileSync(join(pDir, "lonely.json"), "{ no");
+      expectAgrees(proj, "lonely");
+      expect(loadWorkflowWithScope(proj, "lonely")).toBeNull();
+    });
+  });
+
+  it("valid project shadowing a valid global → 'project' scope + the project doc", () => {
+    isolatedScopes(({ gDir, pDir, proj }) => {
+      const p = baseDoc({ name: "shadow", description: "project" });
+      const g = baseDoc({ name: "shadow", description: "global" });
+      writeFileSync(join(pDir, "shadow.json"), JSON.stringify(p));
+      writeFileSync(join(gDir, "shadow.json"), JSON.stringify(g));
+      expectAgrees(proj, "shadow");
+      expect(loadWorkflowWithScope(proj, "shadow")).toEqual({
+        name: "shadow",
+        scope: "project",
+        doc: p,
+      });
+    });
+  });
+
+  it("array-JSON (non-object) project file falls through to the valid global", () => {
+    isolatedScopes(({ gDir, pDir, proj }) => {
+      const g = baseDoc({ name: "arr", description: "global" });
+      writeFileSync(join(pDir, "arr.json"), "[1,2]");
+      writeFileSync(join(gDir, "arr.json"), JSON.stringify(g));
+      expectAgrees(proj, "arr");
+      expect(loadWorkflowWithScope(proj, "arr")).toEqual({
+        name: "arr",
+        scope: "global",
+        doc: g,
+      });
+    });
+  });
+
+  it("invalid names → null (like loadWorkflow)", () => {
+    isolatedScopes(({ proj }) => {
+      for (const bad of ["UPPER", "has space", "", "a/b", "-lead"]) {
+        expectAgrees(proj, bad);
+        expect(loadWorkflowWithScope(proj, bad)).toBeNull();
+      }
+    });
+  });
+
+  it("under the LITTLE_CODER_WORKFLOWS_DIR override the single dir is 'project'", () => {
+    process.env.LITTLE_CODER_WORKFLOWS_DIR = join(tmp, "override-lws");
+    const d = join(tmp, "override-lws");
+    mkdirSync(d, { recursive: true });
+    const doc = baseDoc({ name: "ovr", description: "project" });
+    writeFileSync(join(d, "ovr.json"), JSON.stringify(doc));
+    expectAgrees(tmp, "ovr");
+    expect(loadWorkflowWithScope(tmp, "ovr")).toEqual({
+      name: "ovr",
+      scope: "project",
+      doc,
+    });
+    // Absent → null (single dir: no second scope to fall through to).
+    expectAgrees(tmp, "ghost");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// listWorkflowsWithDocs (single-pass listWorkflows + parsed docs)
+// ---------------------------------------------------------------------------
+
+describe("listWorkflowsWithDocs", () => {
+  it("projection deep-equals listWorkflows; doc non-null iff loadWorkflow non-null", () => {
+    isolatedScopes(({ gDir, pDir, proj }) => {
+      /** @param {string} name */
+      const gDoc = (name) => baseDoc({ name, description: "global" });
+      // Mixed fixture: valid project-only, malformed project + valid
+      // global, malformed project with NO global, valid project shadowing
+      // a valid global, global-only, and a malformed global with no
+      // project file (never listed).
+      const pAlpha = baseDoc({ name: "alpha", description: "project" });
+      const pShadow = baseDoc({ name: "shadow", description: "project" });
+      writeFileSync(join(pDir, "alpha.json"), JSON.stringify(pAlpha));
+      writeFileSync(join(pDir, "broken.json"), "{ no");
+      writeFileSync(join(pDir, "lonely.json"), "[1,2]");
+      writeFileSync(join(pDir, "shadow.json"), JSON.stringify(pShadow));
+      writeFileSync(join(gDir, "broken.json"), JSON.stringify(gDoc("broken")));
+      writeFileSync(join(gDir, "shadow.json"), JSON.stringify(gDoc("shadow")));
+      writeFileSync(
+        join(gDir, "onlyglobal.json"),
+        JSON.stringify(gDoc("onlyglobal")),
+      );
+      writeFileSync(join(gDir, "ghostglobal.json"), "{ no");
+
+      const withDocs = listWorkflowsWithDocs(proj);
+      const plain = listWorkflows(proj);
+      // Same {name, scope} projection — same order, same labels, including
+      // the malformed-project/shadow rules.
+      expect(withDocs.map(({ name, scope }) => ({ name, scope }))).toEqual(
+        plain,
+      );
+      expect(plain).toEqual([
+        { name: "alpha", scope: "project" },
+        { name: "broken", scope: "global" },
+        { name: "lonely", scope: "project" },
+        { name: "shadow", scope: "project" },
+        { name: "onlyglobal", scope: "global" },
+      ]);
+      // doc is non-null iff loadWorkflow(cwd, name) is non-null — and when
+      // non-null it is exactly that doc.
+      for (const entry of withDocs) {
+        const loaded = loadWorkflow(proj, entry.name);
+        if (loaded === null) expect(entry.doc).toBeNull();
+        else expect(entry.doc).toEqual(loaded);
+      }
+      const byName = Object.fromEntries(withDocs.map((e) => [e.name, e.doc]));
+      expect(byName.alpha).toEqual(pAlpha);
+      expect(byName.broken).toEqual(gDoc("broken"));
+      expect(byName.lonely).toBeNull(); // malformed project, no global
+      expect(byName.shadow).toEqual(pShadow);
+      expect(byName.onlyglobal).toEqual(gDoc("onlyglobal"));
+      expect("ghostglobal" in byName).toBe(false);
+    });
+  });
+
+  it("override mode: every scope is 'project', docs match loadWorkflow", () => {
+    process.env.LITTLE_CODER_WORKFLOWS_DIR = join(tmp, "override-list");
+    const d = join(tmp, "override-list");
+    mkdirSync(d, { recursive: true });
+    const good = baseDoc({ name: "good" });
+    writeFileSync(join(d, "good.json"), JSON.stringify(good));
+    writeFileSync(join(d, "bad.json"), "{ no"); // not listed (not loadable)
+
+    const withDocs = listWorkflowsWithDocs(tmp);
+    expect(withDocs.map(({ name, scope }) => ({ name, scope }))).toEqual(
+      listWorkflows(tmp),
+    );
+    expect(withDocs).toEqual([{ name: "good", scope: "project", doc: good }]);
+    for (const entry of withDocs) {
+      expect(entry.scope).toBe("project");
+      expect(entry.doc).toEqual(loadWorkflow(tmp, entry.name));
+    }
+  });
 });

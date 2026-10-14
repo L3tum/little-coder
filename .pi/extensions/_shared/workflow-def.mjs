@@ -270,6 +270,8 @@ function coerceValue(v) {
 export function unknownTemplateRefs(template, args, inputs, mapMode) {
   if (typeof template !== "string") return [];
   const unknown = [];
+  // Per-call local: the /g flag makes a regex stateful (lastIndex), so it
+  // is rebuilt on each call rather than shared with a lastIndex reset.
   const re = /\{\{\s*([^{}]+?)\s*\}\}/g;
   let m;
   while ((m = re.exec(template)) !== null) {
@@ -914,9 +916,9 @@ export function workflowsDirs(cwd) {
 
 /**
  * List the `.json` file names in ONE dir by PRESENCE: valid name + regular
- * file. Unlike listDirNames it does NOT parse — a malformed file still
- * counts as present (its name owns the listing slot and shadows the global
- * ENTRY); the loadability check is the caller's concern. Never throws.
+ * file. Does NOT parse — a malformed file still counts as present (its name
+ * owns the listing slot and shadows the global ENTRY); the loadability check
+ * is the caller's concern. Never throws.
  *
  * @param {string} dir
  * @returns {string[]}
@@ -944,30 +946,27 @@ function listDirFileNames(dir) {
 }
 
 /**
- * List the LOADABLE workflow names in ONE dir: must end in `.json`, have a
- * valid name, be a regular file, AND parse as a JSON object (malformed
- * files are SKIPPED, never fatal — the dashboard's `workflow.list` must
- * not crash on a half-written file).
+ * Read + parse ONE workflow file (`<dir>/<name>.json`) and return its
+ * document, or null when the file is absent, unparseable, or parses to a
+ * non-object (bare scalar / array) — the exact loadability predicate the
+ * storage walk uses. Each call touches at most one file. Never throws.
  *
  * @param {string} dir
- * @returns {string[]}
+ * @param {string} name
+ * @returns {object | null}
  */
-function listDirNames(dir) {
-  const names = [];
-  for (const name of listDirFileNames(dir)) {
-    try {
-      const parsed = JSON.parse(
-        readFileSync(join(dir, `${name}.json`), "utf-8"),
-      );
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        continue;
-      }
-    } catch {
-      continue;
+function readWorkflowDoc(dir, name) {
+  try {
+    const p = join(dir, `${name}.json`);
+    if (!existsSync(p)) return null;
+    const parsed = JSON.parse(readFileSync(p, "utf-8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
     }
-    names.push(name);
+    return parsed;
+  } catch {
+    return null;
   }
-  return names;
 }
 
 /**
@@ -1042,6 +1041,72 @@ export function parseWorkflowArgs(rawArgs, argNames = []) {
 }
 
 /**
+ * The ONE listing pass behind listWorkflows and listWorkflowsWithDocs —
+ * the two must never drift, so both project this single source. Walks
+ * project → global and yields, in listing order (project files by file
+ * PRESENCE first, then global files not owned by a project file), one
+ * entry per visible name:
+ *  - `scope`: the EFFECTIVE resolution loadWorkflow performs — "project"
+ *    when the project file loads, "global" when a malformed project copy
+ *    falls through to a loadable same-named global, and "project"
+ *    (degenerate — loading it fails with a clear error) when neither
+ *    loads; under the LITTLE_CODER_WORKFLOWS_DIR override the tree is a
+ *    single dir and every entry is "project"
+ *  - `doc`: the parsed document of the name's GOVERNING file (the one
+ *    loadWorkflow would return), or null when that governing file is not
+ *    loadable (a malformed project entry with no loadable same-named
+ *    global).
+ * Every workflow file is read+parsed AT MOST ONCE. Never throws.
+ *
+ * @param {string} [cwd]
+ * @returns {{name: string, scope: "project"|"global", doc: object | null}[]}
+ */
+function listWorkflowEntries(cwd) {
+  const dirs = workflowsDirs(cwd);
+  /** @type {{name: string, scope: "project"|"global", doc: object | null}[]} */
+  const out = [];
+  // Override: project===global — the loadable names of that single dir
+  // are the whole answer and every entry is "project" (no second dir to
+  // fall through to).
+  if (dirs.override) {
+    for (const name of listDirFileNames(dirs.project)) {
+      const doc = readWorkflowDoc(dirs.project, name);
+      if (doc === null) continue;
+      out.push({ name, scope: "project", doc });
+    }
+    return out;
+  }
+  // Project names are by file PRESENCE, so a malformed project file still
+  // owns its name in the listing.
+  const projectFiles = listDirFileNames(dirs.project);
+  const projectNames = new Set(projectFiles);
+  const globalFiles = listDirFileNames(dirs.global);
+  for (const name of projectFiles) {
+    // Label by effective resolution (must agree with loadWorkflow):
+    // "project" only when that file actually loads; a malformed project
+    // copy resolves to the loadable same-named global when one exists.
+    const doc = readWorkflowDoc(dirs.project, name);
+    if (doc !== null) {
+      out.push({ name, scope: "project", doc });
+      continue;
+    }
+    const globalDoc = readWorkflowDoc(dirs.global, name);
+    out.push(
+      globalDoc === null
+        ? { name, scope: "project", doc: null }
+        : { name, scope: "global", doc: globalDoc },
+    );
+  }
+  for (const name of globalFiles) {
+    if (projectNames.has(name)) continue; // project file owns the name
+    const doc = readWorkflowDoc(dirs.global, name);
+    if (doc === null) continue; // only loadable global names are listed
+    out.push({ name, scope: "global", doc });
+  }
+  return out;
+}
+
+/**
  * List all visible workflows: the union of project + global, project
  * first-hit-wins BY NAME (a `.json` file present in both owns the name —
  * even when the project copy is malformed). The scope label follows the
@@ -1055,93 +1120,43 @@ export function parseWorkflowArgs(rawArgs, argNames = []) {
  * @returns {{name: string, scope: "project"|"global"}[]}
  */
 export function listWorkflows(cwd) {
-  const dirs = workflowsDirs(cwd);
-  // Override: project===global — the base listing is the whole answer and
-  // every entry is "project" (single dir, no fallback to label against).
-  if (dirs.override) {
-    /** @type {{name: string, scope: "project"|"global"}[]} */
-    const out = listDirNames(dirs.project).map((name) => ({
-      name,
-      scope: "project",
-    }));
-    return out;
-  }
-  // Project names are by file PRESENCE (a superset of listDirNames), so a
-  // malformed project file still owns its name in the listing.
-  const projectFiles = listDirFileNames(dirs.project);
-  const projectNames = new Set(projectFiles);
-  const globalFiles = listDirNames(dirs.global);
-  const loadableProject = new Set(listDirNames(dirs.project));
-  const loadableGlobal = new Set(globalFiles);
-  /** @type {{name: string, scope: "project"|"global"}[]} */
-  const out = [];
-  for (const name of projectFiles) {
-    // Label by effective resolution (must agree with loadWorkflow):
-    // "project" only when that file actually loads; a malformed project
-    // copy resolves to the loadable same-named global when one exists.
-    const scope =
-      loadableProject.has(name) || !loadableGlobal.has(name)
-        ? "project"
-        : "global";
-    out.push({ name, scope });
-  }
-  for (const name of globalFiles) {
-    if (projectNames.has(name)) continue; // project file owns the name
-    out.push({ name, scope: "global" });
-  }
-  return out;
+  // The {name, scope} projection of the shared listing pass (the same
+  // pass listWorkflowsWithDocs returns with the docs attached).
+  return listWorkflowEntries(cwd).map(({ name, scope }) => ({ name, scope }));
 }
 
 /**
- * Load one workflow by name. Walks project → global (a single dir when the
- * LITTLE_CODER_WORKFLOWS_DIR override is set) and returns the first file
- * that exists AND parses to a non-array object. A project file that is
- * absent, unparseable, or parses to a non-object (bare scalar / array)
- * does NOT shadow: resolution continues to the global dir. Returns the
- * parsed document, or null when nothing loadable exists.
+ * listWorkflows WITH the parsed documents: the SAME {name, scope}
+ * projection as listWorkflows (same order, same labels, including the
+ * malformed-project/shadow rules) plus `doc` — the parsed document of the
+ * name's governing file, or null when that name's governing file is not
+ * loadable (a malformed project entry with no loadable same-named
+ * global). Single pass: every workflow file is read+parsed at most once.
+ * listWorkflows itself stays the cheap completion-path projection — it
+ * never parses more than the shared pass already must for the labels.
+ * Never throws.
  *
- * @param {string | undefined} cwd
- * @param {string} name
- * @returns {object | null}
+ * @param {string} [cwd]
+ * @returns {{name: string, scope: "project"|"global", doc: object | null}[]}
  */
-export function loadWorkflow(cwd, name) {
-  if (!isValidWorkflowName(name)) return null;
-  const dirs = workflowsDirs(cwd);
-  // With the env override, project===global — check that dir once.
-  const dirsToCheck = dirs.override
-    ? [dirs.project]
-    : [dirs.project, dirs.global];
-  for (const dir of dirsToCheck) {
-    const p = join(dir, `${name}.json`);
-    try {
-      if (!existsSync(p)) continue;
-      const parsed = JSON.parse(readFileSync(p, "utf-8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed;
-      }
-      // Unparseable or a non-object JSON value: treat as absent so a
-      // broken project file cannot shadow a loadable global.
-      continue;
-    } catch {
-      continue;
-    }
-  }
-  return null;
+export function listWorkflowsWithDocs(cwd) {
+  return listWorkflowEntries(cwd);
 }
 
 /**
- * The storage scope loadWorkflow(cwd, name) would resolve `name` from,
- * or null when loadWorkflow would return null: "project" when the
- * project-scope file is the one loadWorkflow would use (project
- * first-hit-wins), else "global". Mirrors loadWorkflow's exact
- * resolution — an absent, unparseable, or non-object project file falls
- * through to global — so the two never disagree.
+ * The single resolution pass shared by loadWorkflow, workflowScope, and
+ * loadWorkflowWithScope: walk project → global (a single dir when the
+ * LITTLE_CODER_WORKFLOWS_DIR override is set) and return the first file
+ * that exists AND parses to a non-array object, tagged with its scope. A
+ * project file that is absent, unparseable, or parses to a non-object
+ * (bare scalar / array) does NOT shadow: resolution continues to the
+ * global dir. Each file is read+parsed at most once. Never throws.
  *
  * @param {string | undefined} cwd
  * @param {string} name
- * @returns {"project" | "global" | null}
+ * @returns {{scope: "project"|"global", doc: object} | null}
  */
-export function workflowScope(cwd, name) {
+function resolveWorkflow(cwd, name) {
   if (!isValidWorkflowName(name)) return null;
   const dirs = workflowsDirs(cwd);
   // With the env override, project===global — check that dir once.
@@ -1153,21 +1168,68 @@ export function workflowScope(cwd, name) {
         ["global", dirs.global],
       ];
   for (const [scope, dir] of scopes) {
-    const p = join(dir, `${name}.json`);
-    try {
-      if (!existsSync(p)) continue;
-      const parsed = JSON.parse(readFileSync(p, "utf-8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return scope;
-      }
-      // Unparseable or a non-object JSON value: same fallthrough as
-      // loadWorkflow (never shadow a loadable global).
-      continue;
-    } catch {
-      continue;
-    }
+    const doc = readWorkflowDoc(dir, name);
+    if (doc !== null) return { scope, doc };
+    // Unparseable or a non-object JSON value: treat as absent so a
+    // broken project file cannot shadow a loadable global.
   }
   return null;
+}
+
+/**
+ * Load one workflow by name. Walks project → global (a single dir when the
+ * LITTLE_CODER_WORKFLOWS_DIR override is set) and returns the first file
+ * that exists AND parses to a non-array object. A project file that is
+ * absent, unparseable, or parses to a non-object (bare scalar / array)
+ * does NOT shadow: resolution continues to the global dir. Returns the
+ * parsed document, or null when nothing loadable exists. Delegates to
+ * resolveWorkflow (shared with workflowScope / loadWorkflowWithScope).
+ * Never throws.
+ *
+ * @param {string | undefined} cwd
+ * @param {string} name
+ * @returns {object | null}
+ */
+export function loadWorkflow(cwd, name) {
+  const resolved = resolveWorkflow(cwd, name);
+  return resolved ? resolved.doc : null;
+}
+
+/**
+ * The storage scope loadWorkflow(cwd, name) would resolve `name` from,
+ * or null when loadWorkflow would return null: "project" when the
+ * project-scope file is the one loadWorkflow would use (project
+ * first-hit-wins), else "global". Mirrors loadWorkflow's exact
+ * resolution — an absent, unparseable, or non-object project file falls
+ * through to global — so the two never disagree (they share
+ * resolveWorkflow). Never throws.
+ *
+ * @param {string | undefined} cwd
+ * @param {string} name
+ * @returns {"project" | "global" | null}
+ */
+export function workflowScope(cwd, name) {
+  const resolved = resolveWorkflow(cwd, name);
+  return resolved ? resolved.scope : null;
+}
+
+/**
+ * Load one workflow by name AND report the scope it came from — the
+ * single-pass equivalent of calling loadWorkflow(cwd, name) +
+ * workflowScope(cwd, name) (which otherwise walk the same dirs and
+ * read+parse the same file twice). Resolution is byte-for-byte
+ * loadWorkflow's: same name validation, same override handling, same
+ * project-first / broken-file-fallthrough. Returns the name as passed
+ * (validated) plus scope + doc, or null when loadWorkflow would return
+ * null. Never throws.
+ *
+ * @param {string | undefined} cwd
+ * @param {string} name
+ * @returns {{name: string, scope: "project"|"global", doc: object} | null}
+ */
+export function loadWorkflowWithScope(cwd, name) {
+  const resolved = resolveWorkflow(cwd, name);
+  return resolved ? { name, scope: resolved.scope, doc: resolved.doc } : null;
 }
 
 /**
@@ -1181,6 +1243,7 @@ export function workflowScope(cwd, name) {
  * @param {string | undefined} cwd
  * @param {object} doc
  * @param {"project"|"global"} [scope]
+ * @returns {{ok: true, path: string} | {ok: false, error: string}}
  */
 export function saveWorkflow(cwd, doc, scope = "project") {
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
@@ -1206,20 +1269,34 @@ export function saveWorkflow(cwd, doc, scope = "project") {
 
 /**
  * Delete a workflow from the scope that loadWorkflow would resolve (project
- * first, then global). Returns `{ ok: true }` when a file was removed,
- * `{ ok: false, error: "not found" }` when neither scope has it. Never throws.
+ * first, then global). With an explicit `scope` of "project" or "global"
+ * only that scope's file is a candidate (the TUI editor passes it so an
+ * UNTRUSTED project deleting a visible GLOBAL workflow never touches a
+ * hidden project-scope file of the same name); without it the historical
+ * first-hit-wins resolution applies, so existing two-argument callers
+ * (webui server, tests) are unchanged. Returns `{ ok: true }` when a file
+ * was removed, `{ ok: false, error: "not found" }` when no candidate has
+ * it. Never throws.
  *
  * @param {string | undefined} cwd
  * @param {string} name
+ * @param {"project"|"global"} [scope] restrict deletion to one scope
+ * @returns {{ok: true} | {ok: false, error: string}}
  */
-export function deleteWorkflow(cwd, name) {
+export function deleteWorkflow(cwd, name, scope) {
   if (!isValidWorkflowName(name)) {
     return { ok: false, error: "workflow name is invalid" };
   }
   const dirs = workflowsDirs(cwd);
-  const candidates = dirs.override
-    ? [join(dirs.project, `${name}.json`)]
-    : [join(dirs.project, `${name}.json`), join(dirs.global, `${name}.json`)];
+  const candidates =
+    scope === "project" || scope === "global"
+      ? [join(dirs[scope], `${name}.json`)]
+      : dirs.override
+        ? [join(dirs.project, `${name}.json`)]
+        : [
+            join(dirs.project, `${name}.json`),
+            join(dirs.global, `${name}.json`),
+          ];
   for (const p of candidates) {
     try {
       if (existsSync(p)) {
