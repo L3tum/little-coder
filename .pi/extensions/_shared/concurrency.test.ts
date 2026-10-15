@@ -676,6 +676,51 @@ describe("borrowSlot / unborrowSlot", () => {
     await releaseSlot(a.slotId);
   });
 
+  it("concurrent borrows from the SAME pid (parallel fan-out from one process): exactly ONE wins", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    // The parallel `tasks` subagent path runs every runAgent in the SAME
+    // parent process, so every sibling passes the same pid. The win must be
+    // attributed to the call that actually wrote the loan, not to "the loan
+    // currently names my pid" — which EVERY same-pid sibling would satisfy
+    // and which made a whole fan-out run against one pool slot.
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => borrowSlot(a.slotId!, process.pid)),
+    );
+    const winners = results.filter((r) => r.borrowed);
+    expect(winners).toHaveLength(1);
+    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.slots).toHaveLength(1);
+    expect(doc.slots[0].borrowedBy).toBe(process.pid);
+    await unborrowSlot(a.slotId!, process.pid);
+    await releaseSlot(a.slotId);
+  });
+
+  it("a same-pid re-borrow while the loan is live loses (the loan is not re-entrant)", async () => {
+    const a = await acquireSlot();
+    expect(await borrowSlot(a.slotId!, process.pid)).toEqual({
+      ok: true,
+      borrowed: true,
+    });
+    // While the loan is held, a second borrow by the same pid (a sibling
+    // runAgent of a parallel fan-out) must lose — otherwise parallel
+    // siblings would all share one pool slot.
+    expect(await borrowSlot(a.slotId!, process.pid)).toEqual({
+      ok: true,
+      borrowed: false,
+    });
+    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.slots[0].borrowedBy).toBe(process.pid);
+    // After the loan is returned, the same pid may borrow again.
+    await unborrowSlot(a.slotId!, process.pid);
+    expect(await borrowSlot(a.slotId!, process.pid)).toEqual({
+      ok: true,
+      borrowed: true,
+    });
+    await unborrowSlot(a.slotId!, process.pid);
+    await releaseSlot(a.slotId);
+  });
+
   it("re-borrow after unborrow: a new borrower can take the freed loan", async () => {
     const a = await acquireSlot();
     expect(a.slotId).toBeTruthy();

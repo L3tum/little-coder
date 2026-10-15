@@ -371,6 +371,15 @@ export function getProcessSlotId() {
  * session slot, exactly one borrows; the rest see `borrowedBy` already set
  * and fall back to acquireSlot (their own slot).
  *
+ * The WIN is detected by a flag the under-lock mutate sets when THIS call
+ * actually wrote the loan (the lock serializes callers, so at most one can
+ * ever set it). Re-reading the slot afterwards and comparing `borrowedBy`
+ * to borrowerPid would be wrong for same-process callers: a parallel
+ * `tasks` fan-out runs every runAgent in the SAME parent process, so each
+ * loser would read back the winner's loan (the shared pid) and report
+ * `borrowed: true` — the fan-out would then run N children against one pool
+ * slot (over-admission).
+ *
  * The slot stays in the pool — borrowing adds nothing, so it never needs
  * pool capacity and cannot over-admit. The owner pid is unchanged (the
  * entry is still reaped by the OWNER's liveness; an orphaned borrowed
@@ -392,6 +401,16 @@ export async function borrowSlot(slotId, borrowerPid) {
   if (typeof slotId !== "string" || !slotId) {
     return { ok: true, borrowed: false };
   }
+  // Whether THIS call won the loan, set by the under-lock mutate below.
+  // The win check must NOT re-read the slot after the RMW and compare
+  // `borrowedBy === borrowerPid`: parallel runAgents in ONE process all pass
+  // the same pid, so every sibling of the first writer would read the
+  // winner's own pid back and report `borrowed: true` — no sibling would
+  // fall through to acquireSlot and the whole parallel fan-out would run
+  // against ONE pool slot (over-admission). The mutate runs under the
+  // shared lock, so the flag it sets is authoritative: exactly one
+  // concurrent call can ever set it.
+  let wonLoan = false;
   try {
     const res = await updateSettingsFile(concurrencyStatePath(), (doc) => {
       const originalSlots = Array.isArray(doc.slots) ? doc.slots : [];
@@ -400,6 +419,7 @@ export async function borrowSlot(slotId, borrowerPid) {
       if (slot && !slot.borrowedBy) {
         slot.borrowedBy = borrowerPid;
         doc.slots = slots;
+        wonLoan = true;
         return;
       }
       // No borrow (unknown/released/already-borrowed slot): still persist a
@@ -411,14 +431,10 @@ export async function borrowSlot(slotId, borrowerPid) {
       }
       return false;
     });
+    // !res.ok: nothing was durably written by this call — even if the flag
+    // was set in memory, the loan does not exist on disk, so don't claim it.
     if (!res.ok) return { ok: true, borrowed: false };
-    const slots =
-      res.value && Array.isArray(res.value.slots) ? res.value.slots : [];
-    const slot = slots.find((s) => s && s.slotId === slotId);
-    return {
-      ok: true,
-      borrowed: Boolean(slot && slot.borrowedBy === borrowerPid),
-    };
+    return { ok: true, borrowed: wonLoan };
   } catch {
     return { ok: true, borrowed: false };
   }
