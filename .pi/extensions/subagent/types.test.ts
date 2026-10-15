@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   aggregateUsage,
+  applyAbortOutcome,
   emptyUsage,
   formatSubagentResult,
   formatSubagentResults,
@@ -593,6 +594,32 @@ describe("normalizeCompletedResult", () => {
     expect(r.stderr).toBe("Subagent was aborted.");
   });
 
+  it("aborted + stale sawAgentEnd + final-turn stopReason 'error' stays an error, not a success", () => {
+    // Regression pin for applyAbortOutcome's sawAgentEnd clear: an aborted
+    // run that had earlier assistant text AND an agent_end marker, whose
+    // final turn died with an LLM error, must stay an error end-to-end.
+    // The first gate (hasSemanticCompletion excludes stopReason "error")
+    // keeps it out of the success branch, but WITHOUT the clear the
+    // re-stamped stopReason "aborted" + sawAgentEnd + text would flip
+    // hasSemanticCompletion (hence isResultSuccess) back to true — hiding
+    // the abort behind stale partial text.
+    const r = makeResult({
+      exitCode: 130,
+      stopReason: "error" as const,
+      sawAgentEnd: true,
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "partial work from an earlier turn" }],
+        },
+      ],
+    });
+    normalizeCompletedResult(r, true);
+    expect(r.sawAgentEnd).toBe(false);
+    expect(isResultSuccess(r)).toBe(false);
+    expect(isResultError(r)).toBe(true);
+  });
+
   it("aborted + reason: the reason is surfaced in the message", () => {
     const r = makeResult({ exitCode: 130, messages: [] });
     normalizeCompletedResult(
@@ -697,6 +724,34 @@ describe("normalizeCompletedResult", () => {
     expect(r.exitCode).toBe(0);
     expect(r.stopReason).toBeUndefined();
     expect(r.errorMessage).toBeUndefined();
+  });
+
+  it("self-exited child with an aborted final turn: canonical abort outcome (lost loop line fallback)", () => {
+    // The child's own backstop (loop-guard tier 2) aborted it AND the
+    // loop_guard_abort reason line was lost in the stream: the parent sees
+    // exit 0 + agent_end + earlier assistant text + final stopReason
+    // "aborted". Without this branch hasSemanticCompletion would read the
+    // stale text as success (the pipeline's toPhaseOutcome would mark the
+    // phase ok while the subagent tool rendered an error). The final turn
+    // was cut off — the abort outcome stands.
+    const r = makeResult({
+      exitCode: 0,
+      stopReason: "aborted" as const,
+      sawAgentEnd: true,
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "almost done — writing the fix" }],
+        },
+      ],
+    });
+    normalizeCompletedResult(r, false);
+    expect(r.exitCode).toBe(130);
+    expect(r.stopReason).toBe("aborted");
+    expect(r.errorMessage).toBe("Subagent was aborted.");
+    expect(r.sawAgentEnd).toBe(false);
+    expect(isResultError(r)).toBe(true);
+    expect(isResultSuccess(r)).toBe(false);
   });
 });
 
@@ -897,5 +952,63 @@ describe("toPhaseOutcome", () => {
     const outcome = toPhaseOutcome(result);
     expect(outcome.ok).toBe(false);
     expect(outcome.error).toBe("TEST failed (exit -1)");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// applyAbortOutcome
+// ---------------------------------------------------------------------------
+
+describe("applyAbortOutcome", () => {
+  it("stamps the canonical abort outcome with the reason", () => {
+    const r = makeResult({ exitCode: 1, messages: [] });
+    applyAbortOutcome(r, "loop detected: period-2 rhythm");
+    expect(r.exitCode).toBe(130);
+    expect(r.stopReason).toBe("aborted");
+    expect(r.errorMessage).toBe(
+      "Subagent was aborted: loop detected: period-2 rhythm",
+    );
+    expect(r.stderr).toBe(
+      "Subagent was aborted: loop detected: period-2 rhythm",
+    );
+  });
+
+  it("blank/undefined reason → generic message; existing stderr preserved", () => {
+    const r = makeResult({
+      exitCode: 130,
+      stderr: "child stderr",
+      messages: [],
+    });
+    applyAbortOutcome(r, "   ");
+    expect(r.exitCode).toBe(130);
+    expect(r.stopReason).toBe("aborted");
+    expect(r.errorMessage).toBe("Subagent was aborted.");
+    expect(r.stderr).toBe("child stderr");
+
+    const r2 = makeResult({ exitCode: 130, messages: [] });
+    applyAbortOutcome(r2);
+    expect(r2.errorMessage).toBe("Subagent was aborted.");
+  });
+
+  it("overrides a semantically-successful result (the loop line is authoritative)", () => {
+    // The looped child narrated on an earlier turn AND emitted agent_end —
+    // normalizeCompletedResult would have left it as a success; the loop
+    // abort line must still force the error outcome so the PARENT model sees
+    // it as an error, not stale partial text.
+    const r = makeResult({
+      exitCode: 0,
+      sawAgentEnd: true,
+      messages: [
+        { role: "assistant", content: [{ type: "text", text: "done" }] },
+      ],
+    });
+    applyAbortOutcome(r, "loop detected: period-1 rhythm");
+    expect(r.exitCode).toBe(130);
+    expect(r.stopReason).toBe("aborted");
+    expect(r.errorMessage).toBe(
+      "Subagent was aborted: loop detected: period-1 rhythm",
+    );
+    expect(isResultError(r)).toBe(true);
+    expect(isResultSuccess(r)).toBe(false);
   });
 });

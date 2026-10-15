@@ -23,7 +23,7 @@ import {
   writeTaskToTempFile,
   computeRetryBackoffMs,
 } from "./runner.js";
-import { emptyUsage, type SingleResult } from "./types.js";
+import { emptyUsage, isResultError, type SingleResult } from "./types.js";
 
 // The node:fs namespace is non-redefinable, so vi.spyOn on writeFileSync
 // cannot work; a module mock with a runtime toggle is the seam for
@@ -2003,5 +2003,231 @@ describe("runAgent transcript sidecar (spawn mode)", () => {
       spawnMockState.behavior = undefined;
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runAgent: the child's loop_guard_abort line (loop-guard extension, tier 2)
+// ---------------------------------------------------------------------------
+
+describe("runAgent loop-guard abort line (loop_guard_abort)", () => {
+  const baseOpts: any = {
+    cwd: process.cwd(),
+    delegationMode: "spawn" as const,
+    parentDepth: 0,
+    parentAgentStack: [] as string[],
+    maxDepth: 3,
+    preventCycles: true,
+    signal: new AbortController().signal,
+    maxConcurrent: 2,
+    acquireSlot: acquireSlotMock,
+    releaseSlot: releaseSlotMock,
+  };
+  const testAgent = {
+    name: "LOOP-AGENT",
+    description: "test",
+    systemPrompt: "",
+    source: "user" as const,
+    filePath: "/tmp/loop-agent.md",
+  };
+
+  // The exact reason text the child's loop guard writes (buildLoopAbortReason).
+  const LOOP_REASON =
+    "loop detected: repeated the same step 2 times in a row (period-2 think→tool-call rhythm) despite a correction nudge — aborted to stop burning turns. Re-delegate with a different approach (different tools or arguments), not the same step.";
+
+  /** A realistic turn_end line: one [thinking] → one [tool call] step. */
+  const stepLine = (
+    thinking: string,
+    name: string,
+    args: Record<string, unknown>,
+  ) =>
+    JSON.stringify({
+      type: "turn_end",
+      turnIndex: 1,
+      message: {
+        role: "assistant",
+        model: "loop-test-model",
+        stopReason: "toolUse",
+        content: [
+          { type: "thinking", thinking },
+          { type: "toolCall", id: "1", name, arguments: args },
+        ],
+      },
+      toolResults: [],
+    });
+
+  beforeEach(() => {
+    acquireSlotMock.mockReset();
+    acquireSlotMock.mockResolvedValue({ ok: true, slotId: "loop-slot" });
+    releaseSlotMock.mockReset();
+    releaseSlotMock.mockResolvedValue(undefined);
+    startedSubprocesses.length = 0;
+    spawnMockState.behavior = undefined;
+  });
+
+  afterEach(() => {
+    spawnMockState.behavior = undefined;
+  });
+
+  it("period-2 cycle + loop_guard_abort line ⇒ abort outcome carrying the loop reason", async () => {
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        // The child's in-extension loop guard confirmed this A-B-A-B rhythm
+        // (two confirmations, one after a correction nudge), wrote the
+        // reason line, and self-aborted.
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            stepLine("Let me check the file", "read", { path: "a" }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            stepLine("Now let me write the fix", "write", { path: "b" }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            stepLine("Let me check that file", "read", { path: "a" }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            stepLine("Now let me write that fix", "write", { path: "b" }) +
+              "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({ type: "loop_guard_abort", reason: LOOP_REASON }) +
+              "\n",
+          ),
+        );
+        child.emit("close", 1, null);
+      });
+    };
+
+    const updates: unknown[] = [];
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "LOOP-AGENT",
+      task: "short task",
+      onUpdate: (u) => updates.push(u),
+    });
+
+    expect(result.exitCode).toBe(130);
+    expect(result.stopReason).toBe("aborted");
+    expect(result.errorMessage).toBe(`Subagent was aborted: ${LOOP_REASON}`);
+    expect(isResultError(result)).toBe(true);
+    // The runner marks the child as a subagent in its env — the glue the
+    // child's loop-guard tier-2 protocol keys its stdout reason line on
+    // (alongside the slot/depth plumbing). Without this pin, removing or
+    // renaming the env var in runner.ts would not fail any test.
+    expect(startedSubprocesses[0].env?.LITTLE_CODER_SUBAGENT).toBe("1");
+    // The failure cleared the trailing coalesced streaming update — no
+    // stale "in progress" state leaks to the parent UI.
+    await new Promise((r) => setTimeout(r, 350));
+    expect(updates).toHaveLength(0);
+  });
+
+  it("earlier assistant text (semantic completion) does not mask the loop abort", async () => {
+    // The child narrated on an earlier turn and even emitted agent_end with
+    // that stale text before it started looping. The loop_guard_abort line
+    // is authoritative: the result must still be an abort with the loop
+    // reason (hasSemanticCompletion's success-clear is deliberately not
+    // applied here — that behavior is pinned for non-loop aborts only).
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        const staleText = {
+          role: "assistant",
+          content: [{ type: "text", text: "I think the work is finished." }],
+        };
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({ type: "message_end", message: staleText }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({ type: "agent_end", messages: [staleText] }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({ type: "loop_guard_abort", reason: LOOP_REASON }) +
+              "\n",
+          ),
+        );
+        child.emit("close", 0, null);
+      });
+    };
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "LOOP-AGENT",
+      task: "short task",
+    });
+
+    expect(result.exitCode).toBe(130);
+    expect(result.stopReason).toBe("aborted");
+    expect(result.errorMessage).toBe(`Subagent was aborted: ${LOOP_REASON}`);
+    expect(isResultError(result)).toBe(true);
+  });
+
+  it("a clean stream without the loop line is unchanged (success)", async () => {
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        for (let i = 0; i < 4; i++) {
+          child.stdout.emit(
+            "data",
+            Buffer.from(
+              JSON.stringify({
+                type: "message_end",
+                message: {
+                  role: "assistant",
+                  content: [{ type: "text", text: `step ${i} of the work` }],
+                },
+              }) + "\n",
+            ),
+          );
+        }
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({
+              type: "agent_end",
+              messages: [
+                {
+                  role: "assistant",
+                  content: [{ type: "text", text: "done" }],
+                },
+              ],
+            }) + "\n",
+          ),
+        );
+        child.emit("close", 0, null);
+      });
+    };
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "LOOP-AGENT",
+      task: "short task",
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.loopAbortReason).toBeUndefined();
+    expect(result.errorMessage).toBeUndefined();
+    expect(isResultError(result)).toBe(false);
   });
 });

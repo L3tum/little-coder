@@ -32,6 +32,14 @@ export interface LittleCoderNamespace {
   /** false disables token-limit auto-continue (see token-limit-guard). */
   token_limit_auto_continue?: unknown;
   /**
+   * Safety-valve toggle for step-loop detection (loop-guard extension): when
+   * off, the "think → tool call" rhythm is never detected — no steer
+   * nudge, no in-run abort — in both main sessions and subagent children.
+   * Only a strict boolean `false` disables it (default ON, fail-open on
+   * settings-read errors).
+   */
+  loop_detection?: unknown;
+  /**
    * Global machine-wide cap on concurrent pi instances (default 8 — see
    * getMaxConcurrency). Read from the GLOBAL file only.
    */

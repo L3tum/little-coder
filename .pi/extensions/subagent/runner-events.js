@@ -3,6 +3,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { stableStringify } from "../_shared/stable-stringify.ts";
 
 // Cap for error text surfaced in tool results: a chatty child (stack-dump
 // loop, huge stderr) must not bloat the model's context with a multi-MB
@@ -31,31 +32,6 @@ function getSeenMessageSignatures(result) {
     });
   }
   return result.__seenMessageSignatures;
-}
-
-function stableStringify(value) {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
-  }
-
-  // Deterministic key order via codepoint comparison. (NOT localeCompare:
-  // this runs on every message_end/turn_end event for potentially huge
-  // messages, and localeCompare is orders of magnitude slower than `<` for
-  // the ASCII keys involved — the order only needs to be stable, not
-  // locale-aware.)
-  const entries = Object.entries(value).sort(([a], [b]) =>
-    a < b ? -1 : a > b ? 1 : 0,
-  );
-  return `{${entries
-    .map(
-      ([key, entryValue]) =>
-        `${JSON.stringify(key)}:${stableStringify(entryValue)}`,
-    )
-    .join(",")}}`;
 }
 
 function getMessageSignature(message) {
@@ -120,6 +96,17 @@ export function processPiEvent(event, result) {
     case "agent_end":
       result.sawAgentEnd = true;
       return addAssistantMessages(result, event.messages);
+
+    case "loop_guard_abort":
+      // Emitted by the child's loop-guard extension (tier-2 confirmation)
+      // BEFORE the child self-aborts: the authoritative reason this run is
+      // dying from a confirmed step loop. Stored for runSingleAttempt,
+      // which forces the abort outcome with this reason. Blank / non-string
+      // reasons are ignored (defensive — the child always writes a string).
+      if (typeof event.reason === "string" && event.reason.trim()) {
+        result.loopAbortReason = event.reason.trim();
+      }
+      return false;
 
     default:
       return false;

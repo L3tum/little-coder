@@ -117,3 +117,54 @@ describe("getResultSummaryText", () => {
     expect(getResultSummaryText(r)).toBe("(no output)");
   });
 });
+
+describe("loop_guard_abort", () => {
+  it("stores a non-blank string reason on the result", () => {
+    const result = runningResult() as SingleResult & {
+      loopAbortReason?: string;
+    };
+    const changed = processPiEvent(
+      {
+        type: "loop_guard_abort",
+        reason: "  loop detected: repeated the same step twice  ",
+      },
+      result,
+    );
+    expect(changed).toBe(false); // not an assistant message — no dedupe entry
+    expect(result.loopAbortReason).toBe(
+      "loop detected: repeated the same step twice",
+    );
+  });
+
+  it("ignores a blank reason", () => {
+    const result = runningResult() as SingleResult & {
+      loopAbortReason?: string;
+    };
+    processPiEvent({ type: "loop_guard_abort", reason: "   " }, result);
+    expect(result.loopAbortReason).toBeUndefined();
+  });
+
+  it("ignores a non-string reason (defensive)", () => {
+    const result = runningResult() as SingleResult & {
+      loopAbortReason?: string;
+    };
+    processPiEvent(
+      { type: "loop_guard_abort", reason: 42 },
+      result as SingleResult,
+    );
+    expect(result.loopAbortReason).toBeUndefined();
+  });
+
+  it("unknown event types still return false and touch nothing", () => {
+    const result = runningResult() as SingleResult & {
+      loopAbortReason?: string;
+    };
+    const changed = processPiEvent(
+      { type: "totally_unknown_type" },
+      result as SingleResult,
+    );
+    expect(changed).toBe(false);
+    expect(result.loopAbortReason).toBeUndefined();
+    expect(result.messages).toHaveLength(0);
+  });
+});

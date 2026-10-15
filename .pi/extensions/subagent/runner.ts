@@ -42,6 +42,7 @@ import {
   type DelegationMode,
   type SingleResult,
   type SubagentDetails,
+  applyAbortOutcome,
   describeAbortReason,
   emptyUsage,
   getFinalOutput,
@@ -1153,6 +1154,18 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       wasAborted,
       signal?.reason,
     );
+    // The child's loop_guard_abort line is authoritative: it exists only
+    // when the child's in-extension loop guard CONFIRMED a step loop twice
+    // (second confirmation, after a correction nudge) and self-aborted.
+    // Force the abort outcome with the loop reason — deliberately overriding
+    // the hasSemanticCompletion success-clear, since a looped child that
+    // narrated on an earlier turn would otherwise be read as "semantic
+    // success" with stale partial text. (hasSemanticCompletion itself is
+    // untouched: non-loop aborts keep the pinned "abort is noise after true
+    // semantic success" behavior.)
+    if (attemptResult.loopAbortReason) {
+      applyAbortOutcome(normalized, attemptResult.loopAbortReason);
+    }
     // Caller-owned sidecar: carry the attempt's ACTUAL path back (the runner
     // never deletes it — the `finally` below only cleans the *TmpDir locals).
     if (attemptTranscriptPath)

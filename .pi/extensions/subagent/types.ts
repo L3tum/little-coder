@@ -36,6 +36,16 @@ export interface SingleResult {
   errorMessage?: string;
   sawAgentEnd?: boolean;
   /**
+   * Set by the child's `loop_guard_abort` stdout line (loop-guard
+   * extension, tier-2 confirmation): the authoritative reason the child
+   * self-aborted on a CONFIRMED step loop. Consumed once in
+   * runSingleAttempt via applyAbortOutcome — the loop reason is
+   * authoritative there, overriding any hasSemanticCompletion
+   * success-clear (a looped child that narrated on an earlier turn would
+   * otherwise be read as "semantic success" with stale partial text).
+   */
+  loopAbortReason?: string;
+  /**
    * When the caller supplied a `transcriptPath` sidecar (spawn mode), the
    * ACTUAL path the LAST spawn attempt was given: a transient-retry respawn
    * uses `<base>-r<N>.jsonl` (attempt N ≥ 2) so a retried child never
@@ -148,6 +158,36 @@ export function describeAbortReason(reason: unknown): string | undefined {
 }
 
 /**
+ * Stamp a result with the canonical abort-without-success outcome:
+ * exitCode 130, stopReason "aborted", errorMessage
+ * "Subagent was aborted[: <reason>]" (the aborting reason's text, when it
+ * carries one), and a stderr fallback when stderr is empty. An aborted run
+ * did NOT semantically complete, so sawAgentEnd is cleared too — leaving
+ * the stale marker would keep hasSemanticCompletion (hence isResultSuccess)
+ * true, hiding the abort behind earlier partial text. Single source of
+ * truth for both abort paths: normalizeCompletedResult (parent-side
+ * aborts — a pipeline phase-watchdog abort surfaces its reason the same
+ * way) and runSingleAttempt when the child self-aborted on a confirmed
+ * loop (the loop_guard_abort line makes the loop reason authoritative even
+ * if an earlier turn looked semantically complete — the case where the
+ * sawAgentEnd clear actually matters).
+ */
+export function applyAbortOutcome(
+  result: SingleResult,
+  abortReason?: unknown,
+): void {
+  const reason = describeAbortReason(abortReason);
+  const message = reason
+    ? `Subagent was aborted: ${reason}`
+    : "Subagent was aborted.";
+  result.exitCode = 130;
+  result.stopReason = "aborted";
+  result.errorMessage = message;
+  if (!result.stderr.trim()) result.stderr = message;
+  result.sawAgentEnd = false;
+}
+
+/**
  * Reconcile process exit status with semantic completion observed from Pi's
  * event stream. `abortReason` (the aborting controller's `reason`) is
  * surfaced in the abort message when it carries text — so e.g. a pipeline
@@ -172,15 +212,23 @@ export function normalizeCompletedResult(
         result.errorMessage = undefined;
       }
     } else {
-      const reason = describeAbortReason(abortReason);
-      const message = reason
-        ? `Subagent was aborted: ${reason}`
-        : "Subagent was aborted.";
-      result.exitCode = 130;
-      result.stopReason = "aborted";
-      result.errorMessage = message;
-      if (!result.stderr.trim()) result.stderr = message;
+      applyAbortOutcome(result, abortReason);
     }
+    return result;
+  }
+
+  if (result.stopReason === "aborted") {
+    // A child that exited on its own with its FINAL turn aborted (its own
+    // extension backstop stopped the run — loop-guard tier 2 when the
+    // loop_guard_abort reason line was lost, token-limit-guard's abort
+    // path) did NOT semantically complete: the final turn was cut off, so
+    // any earlier assistant text + agent_end is stale. Stamp the canonical
+    // abort outcome so the pipeline's toPhaseOutcome and the subagent tool
+    // rendering agree on the error, instead of hasSemanticCompletion
+    // reading the stale shape as a success. Parent-side aborts (wasAborted)
+    // keep the pinned "abort after true completion is noise" behavior
+    // above — only a self-exited child reaches this branch.
+    applyAbortOutcome(result);
     return result;
   }
 

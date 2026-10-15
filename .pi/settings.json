@@ -7,6 +7,7 @@
   },
   "retry": { "enabled": true, "maxRetries": 2 },
   "little_coder": {
+    "loop_detection": true,
     "default_model_profile": {
       "max_tokens": 16384,
       "skill_token_budget": 300,
