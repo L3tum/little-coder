@@ -1,5 +1,8 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
+import type {
+  AgentToolResult,
+  ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
+import { Type, type Static } from "@sinclair/typebox";
 import { existsSync, readFileSync } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -108,6 +111,32 @@ function renderToolsListing(pi: ExtensionAPI): string {
   return lines.join("\n");
 }
 
+// Default vendor directory names to exclude from glob / findRead results.
+const DEFAULT_VENDOR_DIRS = ["node_modules", ".git", "vendor"];
+
+// Named (instead of inlined in the registerTool call below) so
+// prepareArguments can name the exact parameter type its casts must
+// satisfy (Static<typeof findReadParams>).
+const findReadParams = Type.Object({
+  pattern: Type.String({ description: "Glob pattern e.g. **/*.py" }),
+  path: Type.Optional(
+    Type.String({ description: "Base directory (default: cwd)" }),
+  ),
+  maxFiles: Type.Optional(
+    Type.Number({ description: "Max files to read (default 10, max 50)" }),
+  ),
+  maxCharacters: Type.Optional(
+    Type.Number({
+      description: "Max characters per file (default 4000, 0 = unlimited)",
+    }),
+  ),
+  ignoreDefaultExcludes: Type.Optional(
+    Type.Boolean({
+      description: `If true (default), skip common vendor directories (${DEFAULT_VENDOR_DIRS.join(", ")}). Set to false to include them.`,
+    }),
+  ),
+});
+
 export default function (pi: ExtensionAPI) {
   // ── /tools command ────────────────────────────────────────────────────
   pi.registerCommand("tools", {
@@ -135,9 +164,6 @@ export default function (pi: ExtensionAPI) {
       };
     },
   });
-
-  // Default vendor directory names to exclude from glob / findRead results.
-  const DEFAULT_VENDOR_DIRS = ["node_modules", ".git", "vendor"];
 
   // ── glob ────────────────────────────────────────────────────────────────
   pi.registerTool({
@@ -283,27 +309,10 @@ export default function (pi: ExtensionAPI) {
       "WARNING: this tool can easily overload the context window — always use the lowest maxFiles/maxCharacters that gets the job done.",
     promptSnippet:
       "findRead(pattern, path?, maxFiles?, maxCharacters?, ignoreDefaultExcludes?): glob + read in one call.",
-    parameters: Type.Object({
-      pattern: Type.String({ description: "Glob pattern e.g. **/*.py" }),
-      path: Type.Optional(
-        Type.String({ description: "Base directory (default: cwd)" }),
-      ),
-      maxFiles: Type.Optional(
-        Type.Number({ description: "Max files to read (default 10, max 50)" }),
-      ),
-      maxCharacters: Type.Optional(
-        Type.Number({
-          description: "Max characters per file (default 4000, 0 = unlimited)",
-        }),
-      ),
-      ignoreDefaultExcludes: Type.Optional(
-        Type.Boolean({
-          description: `If true (default), skip common vendor directories (${DEFAULT_VENDOR_DIRS.join(", ")}). Set to false to include them.`,
-        }),
-      ),
-    }),
+    parameters: findReadParams,
     prepareArguments(args) {
-      if (!args || typeof args !== "object") return args as any;
+      if (!args || typeof args !== "object")
+        return args as Static<typeof findReadParams>;
       const input = args as Record<string, unknown>;
       const maxCharacters =
         typeof input.maxCharacters === "number"
@@ -323,12 +332,12 @@ export default function (pi: ExtensionAPI) {
             : typeof input.ignore_default_excludes === "boolean"
               ? input.ignore_default_excludes
               : undefined,
-      } as any;
+      } as Static<typeof findReadParams>;
     },
     async execute(
       _id,
       { pattern, path, maxFiles, maxCharacters, ignoreDefaultExcludes },
-    ): Promise<any> {
+    ): Promise<AgentToolResult<unknown> & { isError?: boolean }> {
       const base = path || process.cwd();
       const limit = Math.min(maxFiles ?? 5, 50);
       const charLimit = maxCharacters ?? 4000;

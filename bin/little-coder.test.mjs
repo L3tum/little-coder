@@ -21,6 +21,7 @@ import {
   updateSettingsFile,
 } from "./launcher-internal.mjs";
 import lockfile from "proper-lockfile";
+import { acquireSettingsLock } from "../.pi/extensions/_shared/settings-write.mjs";
 
 // ---- readJson ----
 
@@ -792,6 +793,145 @@ describe("launcher integration", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  // ---- concurrent launcher instances: step-8 settings writes ----
+  // The step-8 stamps go through the shared locked writer
+  // (updateSettingsFile → <path>.lock sidecars). These e2e tests launch REAL
+  // launchers (real pi --help, ~1-2 s each) against a shared, pre-seeded
+  // agentDir so BOTH instances need BOTH stamps:
+  //   settings.json                      = {}  → missing quietStartup
+  //   extensions/pi-better-openai.json   = {}  → missing footer.mode
+
+  // Spawn a real launcher with --help against a private agentDir; resolves
+  // {status, stdout, stderr} on close. stdout/stderr are drained AND retained
+  // so a full pipe can never deadlock the child.
+  function spawnLauncherHelp(agentDir) {
+    return new Promise((resolve) => {
+      const child = spawn(
+        process.execPath,
+        [join(repoRoot, "bin", "little-coder.mjs"), "--help"],
+        {
+          cwd: repoRoot,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            LITTLE_CODER_NO_UPDATE_CHECK: "1",
+            PI_CODING_AGENT_DIR: agentDir,
+          },
+        },
+      );
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const settle = (value) => {
+        if (!settled) {
+          settled = true;
+          resolve(value);
+        }
+      };
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("error", (err) =>
+        settle({ status: null, stdout, stderr, error: String(err) }),
+      );
+      child.on("close", (status) => settle({ status, stdout, stderr }));
+    });
+  }
+
+  // Pre-seed the agentDir so BOTH step-8 writes are required (both files
+  // exist but miss the stamp the launcher would apply).
+  function seedAgentDirForWrites(agentDir) {
+    mkdirSync(join(agentDir, "extensions"), { recursive: true });
+    writeFileSync(join(agentDir, "settings.json"), "{}");
+    writeFileSync(join(agentDir, "extensions", "pi-better-openai.json"), "{}");
+  }
+
+  it(
+    "concurrent launcher instances wait on the settings lock and do not clobber",
+    { timeout: 60_000 },
+    async () => {
+      const tmp = mkdtempSync(join(tmpdir(), "lc-lock-e2e-"));
+      try {
+        const agentDir = join(tmp, "agent");
+        const settingsPath = join(agentDir, "settings.json");
+        const configPath = join(
+          agentDir,
+          "extensions",
+          "pi-better-openai.json",
+        );
+        seedAgentDirForWrites(agentDir);
+        const beforeSettings = readFileSync(settingsPath, "utf-8");
+        const beforeConfig = readFileSync(configPath, "utf-8");
+        // Hold BOTH step-8 locks (the same <path>.lock sidecars the shared
+        // writer takes) so the instances' writes can only observe ELOCKED.
+        const releaseSettings = await acquireSettingsLock(settingsPath);
+        const releaseConfig = await acquireSettingsLock(configPath);
+        try {
+          const [r1, r2] = await Promise.all([
+            spawnLauncherHelp(agentDir),
+            spawnLauncherHelp(agentDir),
+          ]);
+          // Both step-8 writes give up after the ~10×20 ms ELOCKED retry
+          // budget (the dedup behavior under contention) and startup
+          // continues → exit 0.
+          expect(r1.error).toBeUndefined();
+          expect(r2.error).toBeUndefined();
+          expect(r1.status).toBe(0);
+          expect(r2.status).toBe(0);
+        } finally {
+          // allSettled: a release failure must not mask a test failure.
+          await Promise.allSettled([releaseSettings(), releaseConfig()]);
+        }
+        // No clobber while the locks were held — byte-identical.
+        expect(readFileSync(settingsPath, "utf-8")).toBe(beforeSettings);
+        expect(readFileSync(configPath, "utf-8")).toBe(beforeConfig);
+        // Post-contention recovery: with the locks free, one more launch
+        // re-stamps the settings.
+        const r3 = await spawnLauncherHelp(agentDir);
+        expect(r3.status).toBe(0);
+        const settings = JSON.parse(readFileSync(settingsPath, "utf-8"));
+        expect(settings.quietStartup).toBe(true);
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "concurrent launcher instances serialize idempotent stamps",
+    { timeout: 60_000 },
+    async () => {
+      const tmp = mkdtempSync(join(tmpdir(), "lc-lock-e2e-"));
+      try {
+        const agentDir = join(tmp, "agent");
+        seedAgentDirForWrites(agentDir);
+        const [r1, r2] = await Promise.all([
+          spawnLauncherHelp(agentDir),
+          spawnLauncherHelp(agentDir),
+        ]);
+        expect(r1.error).toBeUndefined();
+        expect(r2.error).toBeUndefined();
+        expect(r1.status).toBe(0);
+        expect(r2.status).toBe(0);
+        // No external lock: the lock serializes the read-modify-writes and
+        // the stamps are idempotent, so the final state is correct
+        // regardless of interleaving.
+        const settings = JSON.parse(
+          readFileSync(join(agentDir, "settings.json"), "utf-8"),
+        );
+        expect(settings.quietStartup).toBe(true);
+        const config = JSON.parse(
+          readFileSync(
+            join(agentDir, "extensions", "pi-better-openai.json"),
+            "utf-8",
+          ),
+        );
+        expect(config.footer.mode).toBe("off");
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 // ---- fatal-signal propagation (child dies by signal → launcher exits

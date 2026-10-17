@@ -22,13 +22,19 @@ import { fileURLToPath } from "node:url";
 import openFn, { apps } from "open";
 import { canAccessPowerShell, isWsl } from "wsl-utils";
 import {
+  type BuildSystemPromptOptions,
   DefaultPackageManager,
   type ExtensionAPI,
+  type ExtensionContext,
   parseFrontmatter,
   type ResolvedResource,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { startSubprocess } from "../_shared/subprocess.js";
+import { pidAlive } from "../_shared/concurrency.mjs";
+// Same shared policy module the launcher and subagent runner use (see the
+// module header there for the env knob and machine-derived default cap).
+import { heapCapArg } from "../_shared/process-policy.mjs";
 
 const inspectPackageRoot = resolvePath(
   fileURLToPath(new URL("../../../node_modules/pi-inspect/", import.meta.url)),
@@ -42,10 +48,21 @@ const SNAP_DIR = joinPath(INSPECT_DIR, "snapshots");
 const INDEX_PATH = joinPath(SNAP_DIR, "index.json");
 const REQ_DIR = joinPath(INSPECT_DIR, "requests");
 const REQ_STALE_MS = 60 * 60 * 1000; // 1 hour
+// Grace between the session_shutdown SIGINT and the SIGKILL escalation —
+// exported so tests can fast-forward the fixed window under fake timers.
+export const SIGINT_GRACE_MS = 500;
 
 let child: ChildProcess | null = null;
 let lastStderr = "";
 let piRef: ExtensionAPI | null = null;
+// Auto-stop bookkeeping (session_shutdown): ONLY the server this process
+// actually spawned on a free port is killed at shutdown — never the result
+// of a port scan — so an externally started :5462 server is never touched.
+let startedByThisSession = false;
+let startedPid: number | null = null;
+// Wall-clock ms captured just before the spawn — lets session_shutdown
+// verify (via ps etime) the pid still hosts OUR server before SIGKILL.
+let spawnedAtMs: number | null = null;
 
 function probePort(p: number, timeoutMs = 250): Promise<boolean> {
   return new Promise((resolve) => {
@@ -91,12 +108,19 @@ function findPidsOnPort(p: number): number[] {
     .filter((n) => Number.isFinite(n) && n > 0);
 }
 
-function killPid(pid: number): void {
+function killPid(pid: number, signal: NodeJS.Signals = "SIGKILL"): void {
   if (process.platform === "win32") {
-    spawnSync("taskkill", ["/F", "/PID", String(pid)], { stdio: "ignore" });
+    // taskkill has no graceful signal: /F only for the hard kill
+    spawnSync(
+      "taskkill",
+      signal === "SIGKILL"
+        ? ["/F", "/PID", String(pid)]
+        : ["/PID", String(pid)],
+      { stdio: "ignore" },
+    );
   } else {
     try {
-      process.kill(pid, "SIGKILL");
+      process.kill(pid, signal);
     } catch {}
   }
 }
@@ -119,9 +143,13 @@ function readIndex(): IndexEntry[] {
       sessions?: IndexEntry[];
     };
     return Array.isArray(parsed.sessions) ? parsed.sessions : [];
-  } catch (e: any) {
-    if (e?.code !== "ENOENT")
-      console.warn(`pi-inspect: read index: ${e.message}`);
+  } catch (e: unknown) {
+    const code =
+      e instanceof Error ? (e as NodeJS.ErrnoException).code : undefined;
+    if (code !== "ENOENT")
+      console.warn(
+        `pi-inspect: read index: ${e instanceof Error ? e.message : String(e)}`,
+      );
     return [];
   }
 }
@@ -276,8 +304,12 @@ async function discoverFromPackages(
   let resolved;
   try {
     resolved = await pm.resolve(async () => "skip");
-  } catch (e: any) {
-    console.warn(`pi-inspect: package resolve failed: ${e?.message ?? e}`);
+  } catch (e: unknown) {
+    console.warn(
+      `pi-inspect: package resolve failed: ${
+        e instanceof Error ? e.message : String(e)
+      }`,
+    );
     return { disabled: [], pending: [] };
   }
 
@@ -360,6 +392,17 @@ function applyPattern(
   return filtered;
 }
 
+/** SettingsManager path setters keyed by resource kind and scope. */
+type SetterName =
+  | "setSkillPaths"
+  | "setProjectSkillPaths"
+  | "setPromptTemplatePaths"
+  | "setProjectPromptTemplatePaths"
+  | "setExtensionPaths"
+  | "setProjectExtensionPaths"
+  | "setThemePaths"
+  | "setProjectThemePaths";
+
 async function processToggleRequest(
   req: ToggleRequest,
   sessionCwd: string,
@@ -393,15 +436,14 @@ async function processToggleRequest(
       pkg = { source: pkg };
       packages[idx] = pkg;
     }
-    const arrayKey = req.resourceKind as keyof typeof pkg &
-      ("extensions" | "skills" | "prompts" | "themes");
-    const current = ((pkg as any)[arrayKey] as string[] | undefined) ?? [];
+    const arrayKey = req.resourceKind;
+    const current = pkg[arrayKey] ?? [];
     const updated = applyPattern(current, pattern, enabled);
-    (pkg as any)[arrayKey] = updated.length > 0 ? updated : undefined;
+    pkg[arrayKey] = updated.length > 0 ? updated : undefined;
     const hasFilters = (
       ["extensions", "skills", "prompts", "themes"] as const
-    ).some((k) => (pkg as any)[k] !== undefined);
-    if (!hasFilters) packages[idx] = (pkg as any).source;
+    ).some((k) => pkg[k] !== undefined);
+    if (!hasFilters) packages[idx] = pkg.source;
     if (scope === "project") sm.setProjectPackages(packages);
     else sm.setPackages(packages);
     await sm.flush();
@@ -413,10 +455,12 @@ async function processToggleRequest(
   const pattern = relativePath(baseDir, target.path);
   const settings =
     scope === "project" ? sm.getProjectSettings() : sm.getGlobalSettings();
-  const current =
-    ((settings as any)[req.resourceKind] as string[] | undefined) ?? [];
+  const current = settings[req.resourceKind] ?? [];
   const updated = applyPattern(current, pattern, enabled);
-  const setters: Record<ResourceKind, { user: string; project: string }> = {
+  const setters: Record<
+    ResourceKind,
+    { user: SetterName; project: SetterName }
+  > = {
     skills: { user: "setSkillPaths", project: "setProjectSkillPaths" },
     prompts: {
       user: "setPromptTemplatePaths",
@@ -428,16 +472,16 @@ async function processToggleRequest(
     },
     themes: { user: "setThemePaths", project: "setProjectThemePaths" },
   };
-  (sm as any)[setters[req.resourceKind][scope]](updated);
+  sm[setters[req.resourceKind][scope]](updated);
   await sm.flush();
 }
 
 type SessionCaptureState = {
-  systemPromptOptions?: any;
-  providerPayload?: any;
+  systemPromptOptions?: BuildSystemPromptOptions;
+  providerPayload?: unknown;
 };
 
-let lastCtx: any = null;
+let lastCtx: ExtensionContext | null = null;
 const captureStateBySession = new Map<string, SessionCaptureState>();
 let reqWatcher: FSWatcher | null = null;
 const recentlyHandled = new Set<string>();
@@ -457,8 +501,12 @@ async function handleRequestFile(full: string): Promise<void> {
   let req: ToggleRequest;
   try {
     req = JSON.parse(raw) as ToggleRequest;
-  } catch (e: any) {
-    console.warn(`pi-inspect: bad request file ${full}: ${e?.message ?? e}`);
+  } catch (e: unknown) {
+    console.warn(
+      `pi-inspect: bad request file ${full}: ${
+        e instanceof Error ? e.message : String(e)
+      }`,
+    );
     try {
       renameSync(full, `${full}.err.json`);
     } catch {}
@@ -472,12 +520,13 @@ async function handleRequestFile(full: string): Promise<void> {
       unlinkSync(full);
     } catch {}
     if (lastCtx) await captureSnapshot(lastCtx);
-  } catch (e: any) {
-    console.warn(`pi-inspect: toggle failed: ${e?.message ?? e}`);
+  } catch (e: unknown) {
+    const message = e instanceof Error ? e.message : String(e);
+    console.warn(`pi-inspect: toggle failed: ${message}`);
     try {
       writeFileSync(
         `${full}.err.json`,
-        JSON.stringify({ error: e?.message ?? String(e), req }, null, 2),
+        JSON.stringify({ error: message, req }, null, 2),
       );
       unlinkSync(full);
     } catch {}
@@ -515,8 +564,12 @@ function setupRequestWatcher(): void {
     // interactive session has other ref'd handles) but cannot keep a
     // print-mode child alive after its work is done.
     reqWatcher.unref();
-  } catch (e: any) {
-    console.warn(`pi-inspect: request watcher failed: ${e?.message ?? e}`);
+  } catch (e: unknown) {
+    console.warn(
+      `pi-inspect: request watcher failed: ${
+        e instanceof Error ? e.message : String(e)
+      }`,
+    );
   }
 }
 
@@ -533,9 +586,25 @@ function clearSessionCaptureState(id: string): void {
   captureStateBySession.set(id, {});
 }
 
+/**
+ * Minimal structural shape of the pi event/command context needed for
+ * snapshotting. The runtime context may expose more than the library's
+ * ExtensionContext type (e.g. getModel), so all access stays defensive.
+ */
+type SnapshotContext = {
+  sessionManager?: {
+    getSessionId?: () => string | undefined;
+    getCwd?: () => string | undefined;
+    getSessionName?: () => string | undefined;
+    getEntries?: () => unknown;
+  } | null;
+  getModel?: () => { id?: string } | null | undefined;
+  getSystemPrompt?: () => string;
+};
+
 async function captureSnapshot(
-  ctx: any,
-  extra: { systemPromptOptions?: any; providerPayload?: any } = {},
+  ctx: SnapshotContext,
+  extra: Partial<SessionCaptureState> = {},
 ): Promise<{ id: string; entry: IndexEntry } | null> {
   const sm = ctx.sessionManager;
   const id = sm?.getSessionId?.();
@@ -554,7 +623,7 @@ async function captureSnapshot(
     sessionState.providerPayload = extra.providerPayload;
   const systemPromptOptions = sessionState.systemPromptOptions ?? null;
   const providerPayload = sessionState.providerPayload ?? null;
-  const pi = piRef as any;
+  const pi = piRef;
   const commands =
     typeof pi?.getCommands === "function" ? pi.getCommands() : [];
   const tools = typeof pi?.getAllTools === "function" ? pi.getAllTools() : [];
@@ -593,8 +662,12 @@ async function captureSnapshot(
   try {
     writeSnapshot(id, snap);
     upsertIndex({ id, cwd, name, model, capturedAt });
-  } catch (e: any) {
-    console.warn(`pi-inspect: snapshot write failed: ${e?.message ?? e}`);
+  } catch (e: unknown) {
+    console.warn(
+      `pi-inspect: snapshot write failed: ${
+        e instanceof Error ? e.message : String(e)
+      }`,
+    );
     return null;
   }
   return { id, entry: { id, cwd, name, model, capturedAt } };
@@ -623,24 +696,75 @@ async function openAppTarget(target: string): Promise<"app" | "web" | null> {
   }
 }
 
-async function startServer(
+// In-flight start promise: overlapping calls (a re-typed `/inspect start`,
+// or `restart`→`start` within the ~0.5-2 s startup window) share ONE
+// attempt. Without this, two calls can both pass the free-port probe and
+// double-spawn: exactly one spawn dies with EADDRINUSE, and if the
+// RECORDED spawn is the loser its exit handler clears the bookkeeping —
+// leaving the surviving server unrecorded, so session_shutdown (which
+// kills only the recorded pid) kills nothing and the server outlives the
+// session.
+let starting: Promise<boolean> | null = null;
+
+export function startServer(
+  notify: (m: string, l?: "info" | "error") => void,
+): Promise<boolean> {
+  if (starting) return starting;
+  // Assigned synchronously before doStartServer suspends, so a second call
+  // in the same tick (or any later tick until the first settles) shares it.
+  starting = doStartServer(notify).finally(() => {
+    starting = null;
+  });
+  return starting;
+}
+
+async function doStartServer(
   notify: (m: string, l?: "info" | "error") => void,
 ): Promise<boolean> {
   if (await probePort(port)) return true;
   lastStderr = "";
-  child = startSubprocess(process.execPath, [serverPath], {
-    name: "pi-inspect server",
-    env: { ...process.env, PORT: String(port) },
-    stdio: ["ignore", "ignore", "pipe"],
-    detached: true,
-    windowsHide: true,
-  }).child;
+  // The server is the one node process spawned OUTSIDE the launcher/runner, so it takes the same resolved cap flag explicitly to keep the whole-tree cap claim in docs/architecture.md true.
+  const capArg = heapCapArg();
+  // Captured BEFORE startSubprocess so it predates the actual process start
+  // (the SIGKILL-escalation start-time check compares ps etime against it).
+  const spawnedAt = Date.now();
+  const spawned = startSubprocess(
+    process.execPath,
+    capArg ? [capArg, serverPath] : [serverPath],
+    {
+      name: "pi-inspect server",
+      env: { ...process.env, PORT: String(port) },
+      stdio: ["ignore", "ignore", "pipe"],
+      detached: true,
+      windowsHide: true,
+    },
+  ).child;
+  child = spawned;
   child.stderr?.on("data", (b) => {
     lastStderr += b.toString();
   });
-  child.on("exit", () => {
-    child = null;
+  spawned.on("exit", () => {
+    // The server died on its own (crash/OOM/manual stop): clear the auto-stop
+    // bookkeeping so session_shutdown never signals a stale pid — the OS may
+    // have recycled it, and the SIGKILL escalation would hit an unrelated
+    // process. Guarded on identity so a lingering server from a previous
+    // (re)start cannot clobber a newer server's bookkeeping.
+    if (child === spawned) child = null;
+    if (startedPid === spawned.pid) {
+      startedByThisSession = false;
+      startedPid = null;
+      spawnedAtMs = null;
+    }
   });
+  // Record the pid SEPARATELY from `child`: the exit handler above nulls
+  // `child`, and the session_shutdown kill path needs the pid afterwards.
+  // Only set on the free-port spawn path — a pre-existing server (early
+  // return above) is never recorded, hence never killed by us.
+  if (child?.pid !== undefined) {
+    startedByThisSession = true;
+    startedPid = child.pid;
+    spawnedAtMs = spawnedAt;
+  }
   if (!(await waitForPort(port))) {
     notify(
       `pi-inspect failed to start.\n${lastStderr.slice(-500) || "(no stderr)"}`,
@@ -665,6 +789,121 @@ async function stopServer(
     await new Promise((r) => setTimeout(r, 300));
   }
   notify("pi-inspect stopped");
+}
+
+/** ps(1) etime format: "[[dd-]hh:]mm:ss" — days optional, hours unbounded, minutes/seconds two digits. Returns whole seconds or null when unparseable. */
+export function parseEtimeSeconds(s: string): number | null {
+  const dayMatch = /^(\d+)-/.exec(s);
+  const rest = dayMatch ? s.slice(dayMatch[0].length) : s;
+  const parts = rest.split(":");
+  if (parts.length !== 2 && parts.length !== 3) return null;
+  if (!parts.every((p) => /^\d+$/.test(p))) return null;
+  const nums = parts.map(Number);
+  if (nums.length === 2) {
+    const [m, sec] = nums; // "mm:ss" — both 0..59
+    if (m >= 60 || sec >= 60) return null;
+    return m * 60 + sec;
+  }
+  const [h, m, sec] = nums; // "hh:mm:ss" — hours unbounded
+  if (m >= 60 || sec >= 60) return null;
+  const days = dayMatch ? Number(dayMatch[1]) : 0;
+  return ((days * 24 + h) * 60 + m) * 60 + sec;
+}
+
+const PID_START_TOLERANCE_MS = 5_000; // ps etime has 1s resolution + node spawn latency
+
+/**
+ * win32 start-time probe: PowerShell 5.1 ships with every supported
+ * Windows, and Get-Process reports the CURRENT process holding <pid> —
+ * the same "who owns this pid right now" signal the POSIX etime probe
+ * uses. Returns the process's start time (ms, UTC) or null: the pid is
+ * gone (catch -> exit 1 -> empty stdout), powershell is missing, or the
+ * output is unparseable. `pid` is a number taken from the recorded spawn
+ * (never user input), so string interpolation into the command is safe.
+ */
+function win32PidStartMs(pid: number): number | null {
+  const out = spawnSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `try { (Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString("o") } catch { exit 1 }`,
+    ],
+    { stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 },
+  );
+  const raw = out?.stdout?.toString().trim();
+  if (!raw) return null;
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Verify (best effort) that the pid still hosts the server THIS session
+ * spawned, before the SIGKILL escalation: after the server dies the OS
+ * may recycle the pid, and SIGKILL'ing an unrelated recycled process is
+ * worse than leaking a stubborn one. `ps -o etime=` (Linux/macOS) gives
+ * the elapsed time of whatever now holds <pid>; `powershell Get-Process`
+ * (win32) gives the start time of whatever now holds <pid>; in both
+ * cases, if the implied start time is farther than PID_START_TOLERANCE_MS
+ * from our recorded spawn time, it is not our server. Fails SAFE: pid
+ * gone / probe missing / unparseable output -> false (skip the kill,
+ * warn on unexpected failure).
+ */
+export function pidStartMatchesSpawn(
+  pid: number,
+  spawnedAtMs: number,
+): boolean {
+  if (process.platform === "win32") {
+    // Same fail-safe contract as the POSIX path below: any probe failure
+    // skips the kill rather than risking an unverified pid.
+    try {
+      const startMs = win32PidStartMs(pid);
+      if (startMs === null) return false;
+      return Math.abs(startMs - spawnedAtMs) <= PID_START_TOLERANCE_MS;
+    } catch (e) {
+      console.warn(
+        `pi-inspect: pid start-time check failed for pid ${pid}: ${
+          e instanceof Error ? e.message : String(e)
+        } — skipping SIGKILL escalation`,
+      );
+      return false;
+    }
+  }
+  try {
+    const out = spawnSync("ps", ["-o", "etime=", "-p", String(pid)], {
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2_000,
+    });
+    const raw = out?.stdout?.toString().trim();
+    if (!raw) return false; // the pid is already gone — nothing to kill
+    const secs = parseEtimeSeconds(raw);
+    if (secs === null) {
+      console.warn(
+        `pi-inspect: unrecognized ps etime output "${raw}" for pid ${pid} — skipping SIGKILL escalation`,
+      );
+      return false;
+    }
+    const approxStartMs = Date.now() - secs * 1000;
+    return Math.abs(approxStartMs - spawnedAtMs) <= PID_START_TOLERANCE_MS;
+  } catch (e) {
+    console.warn(
+      `pi-inspect: pid start-time check failed for pid ${pid}: ${
+        e instanceof Error ? e.message : String(e)
+      } — skipping SIGKILL escalation`,
+    );
+    return false;
+  }
+}
+
+/** Test hook: reset the auto-stop bookkeeping (session_shutdown tests). */
+export function __resetInspectForTests(): void {
+  child = null;
+  lastStderr = "";
+  startedByThisSession = false;
+  startedPid = null;
+  spawnedAtMs = null;
+  starting = null;
 }
 
 const SUBCOMMANDS = [
@@ -715,7 +954,7 @@ export default function inspectExtension(pi: ExtensionAPI) {
     const id = ctx.sessionManager?.getSessionId?.();
     if (id) {
       const state = stateForSession(id);
-      state.systemPromptOptions = (event as any).systemPromptOptions;
+      state.systemPromptOptions = event.systemPromptOptions;
       state.providerPayload = null;
     }
     await captureSnapshot(ctx);
@@ -723,10 +962,48 @@ export default function inspectExtension(pi: ExtensionAPI) {
   pi.on("before_provider_request", (event, ctx) => {
     lastCtx = ctx;
     const id = ctx.sessionManager?.getSessionId?.();
-    if (id) stateForSession(id).providerPayload = (event as any).payload;
-    void captureSnapshot(ctx).catch((e: any) => {
-      console.warn(`pi-inspect: provider snapshot failed: ${e?.message ?? e}`);
+    if (id) stateForSession(id).providerPayload = event.payload;
+    void captureSnapshot(ctx).catch((e: unknown) => {
+      console.warn(
+        `pi-inspect: provider snapshot failed: ${
+          e instanceof Error ? e.message : String(e)
+        }`,
+      );
     });
+  });
+
+  // Auto-stop on session end: kill ONLY the server this session spawned
+  // (the recorded pid — no port scan) so an externally started :5462 server
+  // is never touched. Manual /inspect stop keeps the port-scan backstop.
+  pi.on("session_shutdown", async () => {
+    if (!startedByThisSession) return;
+    const pid = startedPid;
+    const spawnedAt = spawnedAtMs;
+    startedByThisSession = false;
+    startedPid = null;
+    spawnedAtMs = null;
+    if (pid === null) return;
+    // Residual (accepted, reviewed): this SIGINT is not itself ps-etime
+    // verified. The main stale-pid case — the server dying mid-session — is
+    // already handled: the exit handler above clears startedByThisSession /
+    // startedPid on identity, so shutdown returns before any signal. What
+    // remains is the millisecond window between this read and the kill, in
+    // which the pid would have to die AND be recycled; SIGINT (a soft
+    // signal to a same-user process) is the least-impactful signal to send
+    // blind, and gating it on ps availability would risk leaking a real
+    // server where ps is broken. The harder SIGKILL below IS etime-verified.
+    killPid(pid, "SIGINT"); // SIGINT (taskkill on Windows) — the recorded pid, no port scan
+    await new Promise((r) => setTimeout(r, SIGINT_GRACE_MS)); // grace
+    // Escalate only if still alive AND (best effort) verified to still be
+    // our server: the OS may have recycled the pid in the meantime, and
+    // SIGKILL'ing an unrelated process is worse than leaking a stubborn one.
+    if (
+      pidAlive(pid) &&
+      spawnedAt !== null &&
+      pidStartMatchesSpawn(pid, spawnedAt)
+    ) {
+      killPid(pid, "SIGKILL"); // still alive AND verified to be our server: SIGKILL
+    }
   });
 
   pi.registerCommand("inspect", {

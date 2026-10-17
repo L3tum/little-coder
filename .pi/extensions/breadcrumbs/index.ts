@@ -1,4 +1,7 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentToolResult,
+  ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import {
   discoverSessionsAsync,
@@ -103,7 +106,7 @@ export default function (pi: ExtensionAPI) {
     async execute(
       _id,
       { session, cursor, maxTurns, maxCharacters, includeToolOutput },
-    ): Promise<any> {
+    ): Promise<AgentToolResult<unknown> & { isError?: boolean }> {
       const sessions = await discoverSessionsAsync();
       const found = sessions.find(
         (s) => s.id === session || s.path === session || s.id.endsWith(session),

@@ -42,6 +42,8 @@ import {
   type WorkspaceEdit,
   type CodeAction,
   type Command,
+  type InitializeResult,
+  type ServerCapabilities,
   DiagnosticSeverity,
   CodeActionKind,
   DocumentDiagnosticReportKind,
@@ -159,6 +161,15 @@ interface SyncedFile {
   contentHash: string;
 }
 
+/**
+ * Loose structural views of pull-diagnostics report shapes; servers may
+ * deviate from the spec, so consumers only check the fields they use.
+ */
+type DiagnosticReportLike = { kind?: unknown; items?: unknown };
+type WorkspaceDiagnosticReportItemLike = DiagnosticReportLike & {
+  uri?: unknown;
+};
+
 interface LSPClient {
   connection: MessageConnection;
   process: ChildProcessWithoutNullStreams;
@@ -167,7 +178,7 @@ interface LSPClient {
   synced: Map<string, SyncedFile>;
   listeners: Map<string, Array<() => void>>;
   stderr: string[];
-  capabilities?: any;
+  capabilities?: ServerCapabilities;
   root: string;
   closed: boolean;
 }
@@ -207,7 +218,7 @@ function which(cmd: string): string | undefined {
 function normalizeFsPath(p: string): string {
   try {
     // realpathSync.native is faster on some platforms, but not always present
-    const fn: any = (fs as any).realpathSync?.native || fs.realpathSync;
+    const fn: (p: string) => string = fs.realpathSync.native || fs.realpathSync;
     return fn(p);
   } catch {
     return p;
@@ -330,7 +341,7 @@ async function spawnChecked(
       child.once("error", onError);
 
       timer = setTimeout(() => finish(child), 200);
-      (timer as any).unref?.();
+      timer.unref?.();
     });
   } catch {
     return undefined;
@@ -464,7 +475,7 @@ async function ensureJetBrainsKotlinLspInstalled(): Promise<
       },
     );
     if (!res.ok) return undefined;
-    const release: any = await res.json();
+    const release = (await res.json()) as { name?: string; tag_name?: string };
     const versionRaw = (release?.name || release?.tag_name || "").toString();
     const version = versionRaw.replace(/^v/, "");
     if (!version) return undefined;
@@ -943,7 +954,7 @@ export class LSPManager {
       conn.listen();
 
       const initResult = await timeout(
-        conn.sendRequest(InitializeRequest.method, {
+        conn.sendRequest<InitializeResult>(InitializeRequest.method, {
           rootUri: pathToFileURL(root).href,
           rootPath: root,
           processId: process.pid,
@@ -973,7 +984,7 @@ export class LSPManager {
         `${config.id} init`,
       );
 
-      client.capabilities = (initResult as any)?.capabilities;
+      client.capabilities = initResult?.capabilities;
 
       // Fire-and-forget, but the returned promise MUST still be handled:
       // if the server process dies right after answering `initialize` (a
@@ -1305,11 +1316,11 @@ export class LSPManager {
 
         if (settleTimer) clearTimeout(settleTimer);
         settleTimer = setTimeout(() => finish(true), 2500);
-        (settleTimer as any).unref?.();
+        settleTimer.unref?.();
       };
 
       const timer = setTimeout(() => finish(false), timeoutMs);
-      (timer as any).unref?.();
+      timer.unref?.();
 
       const listeners = client.listeners.get(absPath) || [];
       listeners.push(listener);
@@ -1326,21 +1337,18 @@ export class LSPManager {
 
     // Only attempt Pull Diagnostics if the server advertises support.
     // (Some servers throw and log noisy errors if we call these methods.)
-    if (
-      !client.capabilities ||
-      !(client.capabilities as any).diagnosticProvider
-    ) {
+    if (!client.capabilities || !client.capabilities.diagnosticProvider) {
       return { diagnostics: [], responded: false };
     }
 
     // Prefer new Pull Diagnostics if supported by the server
     try {
-      const res: any = await client.connection.sendRequest(
+      const res = (await client.connection.sendRequest(
         DocumentDiagnosticRequest.method,
         {
           textDocument: { uri },
         },
-      );
+      )) as DiagnosticReportLike | null | undefined;
 
       if (res?.kind === DocumentDiagnosticReportKind.Full) {
         return {
@@ -1364,15 +1372,15 @@ export class LSPManager {
 
     // Fallback: some servers only support WorkspaceDiagnosticRequest
     try {
-      const res: any = await client.connection.sendRequest(
+      const res = (await client.connection.sendRequest(
         WorkspaceDiagnosticRequest.method,
         {
           previousResultIds: [],
         },
-      );
+      )) as { items?: WorkspaceDiagnosticReportItemLike[] } | null | undefined;
 
-      const items: any[] = res?.items || [];
-      const match = items.find((it: any) => it?.uri === uri);
+      const items: WorkspaceDiagnosticReportItemLike[] = res?.items || [];
+      const match = items.find((it) => it?.uri === uri);
       if (match?.kind === DocumentDiagnosticReportKind.Full) {
         return {
           diagnostics: Array.isArray(match.items) ? match.items : [],
@@ -2011,10 +2019,10 @@ export function collectSymbols(
   query?: string,
 ): string[] {
   for (const sym of symbols) {
-    const name = (sym as any)?.name ?? "<unknown>";
+    const name = sym?.name ?? "<unknown>";
     if (query && !name.toLowerCase().includes(query.toLowerCase())) {
-      if ((sym as any).children?.length)
-        collectSymbols((sym as any).children, depth + 1, lines, query);
+      if (sym?.children?.length)
+        collectSymbols(sym.children, depth + 1, lines, query);
       continue;
     }
     const startPos = sym?.selectionRange?.start ?? sym?.range?.start;
@@ -2022,8 +2030,8 @@ export function collectSymbols(
       ? `${startPos.line + 1}:${startPos.character + 1}`
       : "";
     lines.push(`${"  ".repeat(depth)}${name}${loc ? ` (${loc})` : ""}`);
-    if ((sym as any).children?.length)
-      collectSymbols((sym as any).children, depth + 1, lines, query);
+    if (sym?.children?.length)
+      collectSymbols(sym.children, depth + 1, lines, query);
   }
   return lines;
 }

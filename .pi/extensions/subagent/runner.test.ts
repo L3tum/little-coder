@@ -24,6 +24,7 @@ import {
   computeRetryBackoffMs,
 } from "./runner.js";
 import { emptyUsage, isResultError, type SingleResult } from "./types.js";
+import { defaultOldSpaceMb } from "../_shared/process-policy.mjs";
 
 // The node:fs namespace is non-redefinable, so vi.spyOn on writeFileSync
 // cannot work; a module mock with a runtime toggle is the seam for
@@ -2229,5 +2230,202 @@ describe("runAgent loop-guard abort line (loop_guard_abort)", () => {
     expect(result.loopAbortReason).toBeUndefined();
     expect(result.errorMessage).toBeUndefined();
     expect(isResultError(result)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runAgent per-process heap cap (LITTLE_CODER_MAX_OLD_SPACE_MB)
+// ---------------------------------------------------------------------------
+// Subagent children bypass the launcher (resolvePiSpawn() runs
+// `node <piEntry>` directly), so the runner must prepend the same
+// --max-old-space-size flag itself. The faked startSubprocess seam records
+// the FULL argv, so flag position (before the pi entry) and pi-entry
+// position are asserted by array equality.
+describe("runAgent per-process heap cap (LITTLE_CODER_MAX_OLD_SPACE_MB)", () => {
+  const baseOpts: any = {
+    cwd: process.cwd(),
+    delegationMode: "spawn" as const,
+    parentDepth: 0,
+    parentAgentStack: [] as string[],
+    maxDepth: 3,
+    preventCycles: true,
+    makeDetails: (results: SingleResult[]) => ({
+      mode: "single" as const,
+      delegationMode: "spawn" as const,
+      projectAgentsDir: null,
+      results,
+    }),
+  };
+  const testAgent = {
+    name: "HEAPCAP-AGENT",
+    description: "test",
+    systemPrompt: "",
+    source: "user" as const,
+    filePath: "/tmp/heapcap-agent.md",
+  };
+  let prevCap: string | undefined;
+
+  beforeEach(() => {
+    acquireSlotMock.mockReset();
+    acquireSlotMock.mockResolvedValue({ ok: true, slotId: "heapcap-slot" });
+    releaseSlotMock.mockReset();
+    releaseSlotMock.mockResolvedValue(undefined);
+    getProcessSlotIdMock.mockReset();
+    getProcessSlotIdMock.mockReturnValue(null);
+    borrowSlotMock.mockReset();
+    borrowSlotMock.mockResolvedValue({ ok: true, borrowed: false });
+    unborrowSlotMock.mockReset();
+    unborrowSlotMock.mockResolvedValue(undefined);
+    isSlotLendableMock.mockReset();
+    isSlotLendableMock.mockReturnValue(true);
+    delete process.env[SUBAGENT_SLOT_ENV];
+    delete process.env.LITTLE_CODER_SUBAGENT;
+    delete process.env.PI_SUBAGENT_DEPTH;
+    startedSubprocesses.length = 0;
+  });
+
+  afterEach(() => {
+    if (prevCap === undefined) delete process.env.LITTLE_CODER_MAX_OLD_SPACE_MB;
+    else process.env.LITTLE_CODER_MAX_OLD_SPACE_MB = prevCap;
+  });
+
+  it("env set: full argv is [--max-old-space-size=3000, <pi entry>, ...piArgs]", async () => {
+    prevCap = process.env.LITTLE_CODER_MAX_OLD_SPACE_MB;
+    process.env.LITTLE_CODER_MAX_OLD_SPACE_MB = "3000";
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "HEAPCAP-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(0);
+    expect(startedSubprocesses).toHaveLength(1);
+
+    const args = startedSubprocesses[0].args;
+    const entry = process.argv[1]; // the pi entry script this process runs
+    expect(args.length).toBeGreaterThan(2);
+    // The flag is the FIRST argv element (a Node V8 option position).
+    expect(args[0]).toBe("--max-old-space-size=3000");
+    // The pi entry follows immediately, then the pi argv.
+    expect(args[1]).toBe(entry);
+    expect(args[2]).toBe("--mode");
+    expect(args[3]).toBe("json");
+    expect(args[args.length - 1]).toBe("Task: short task");
+    // The flag appears exactly once.
+    expect(
+      args.filter((a) => a.startsWith("--max-old-space-size=")).length,
+    ).toBe(1);
+  });
+
+  it("env 0: full argv is [<pi entry>, ...piArgs] with no flag", async () => {
+    prevCap = process.env.LITTLE_CODER_MAX_OLD_SPACE_MB;
+    process.env.LITTLE_CODER_MAX_OLD_SPACE_MB = "0";
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "HEAPCAP-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(0);
+    expect(startedSubprocesses).toHaveLength(1);
+
+    const args = startedSubprocesses[0].args;
+    expect(args[0]).toBe(process.argv[1]);
+    expect(args[1]).toBe("--mode");
+    expect(args).not.toContain("--max-old-space-size=0");
+    expect(args.some((a) => a.startsWith("--max-old-space-size="))).toBe(false);
+  });
+
+  it("flag is prepended exactly once and the pi-argv tail is identical to the no-flag spawn", async () => {
+    // Capped run (3000).
+    prevCap = process.env.LITTLE_CODER_MAX_OLD_SPACE_MB;
+    process.env.LITTLE_CODER_MAX_OLD_SPACE_MB = "3000";
+    await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "HEAPCAP-AGENT",
+      task: "tail task",
+    });
+    const capped = [...startedSubprocesses[0].args];
+    // Disabled run (0).
+    process.env.LITTLE_CODER_MAX_OLD_SPACE_MB = "0";
+    await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "HEAPCAP-AGENT",
+      task: "tail task",
+    });
+    const uncapped = [...startedSubprocesses[1].args];
+
+    expect(capped[0]).toBe("--max-old-space-size=3000");
+    expect(capped[1]).toBe(uncapped[0]); // same pi entry in both runs
+    // FULL argv equality after the flag/entry prefix: the flag changes
+    // nothing about the pi argv itself.
+    expect(capped.slice(2)).toEqual(uncapped.slice(1));
+  });
+
+  it("invalid value fails safe to the machine-derived default cap", async () => {
+    prevCap = process.env.LITTLE_CODER_MAX_OLD_SPACE_MB;
+    process.env.LITTLE_CODER_MAX_OLD_SPACE_MB = "not-a-number";
+
+    await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "HEAPCAP-AGENT",
+      task: "short task",
+    });
+    const args = startedSubprocesses[0].args;
+    // Same os.totalmem() as the runner under test (same process).
+    expect(args[0]).toBe(`--max-old-space-size=${defaultOldSpaceMb()}`);
+  });
+
+  it("out-of-range 1e308 fails safe to the machine-derived default cap (Node exit 9 pre-fix)", async () => {
+    prevCap = process.env.LITTLE_CODER_MAX_OLD_SPACE_MB;
+    process.env.LITTLE_CODER_MAX_OLD_SPACE_MB = "1e308";
+
+    await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "HEAPCAP-AGENT",
+      task: "short task",
+    });
+    expect(startedSubprocesses).toHaveLength(1);
+    const args = startedSubprocesses[0].args;
+    expect(args[0]).toBe(`--max-old-space-size=${defaultOldSpaceMb()}`);
+  });
+
+  it("non-node execPath (packaged/bundled runner): heap flag suppressed, no pi-entry prefix", async () => {
+    prevCap = process.env.LITTLE_CODER_MAX_OLD_SPACE_MB;
+    process.env.LITTLE_CODER_MAX_OLD_SPACE_MB = "3000";
+    // Simulate a packaged/bundled runner: execPath is not `node`, so
+    // resolvePiSpawn() returns node:false — a V8 flag there would be an
+    // unknown argument to the runner binary, and there is no pi entry to
+    // prepend it before.
+    const originalExecPath = process.execPath;
+    Object.defineProperty(process, "execPath", {
+      value: "/usr/local/bin/little-coder-bundled",
+      configurable: true,
+    });
+    try {
+      await runAgent({
+        ...baseOpts,
+        agents: [testAgent],
+        agentName: "HEAPCAP-AGENT",
+        task: "short task",
+      });
+      expect(startedSubprocesses).toHaveLength(1);
+      const args = startedSubprocesses[0].args;
+      expect(args.some((a) => a.startsWith("--max-old-space-size="))).toBe(
+        false,
+      );
+      expect(args[0]).toBe("--mode"); // pi argv directly, no entry prefix
+    } finally {
+      Object.defineProperty(process, "execPath", {
+        value: originalExecPath,
+        configurable: true,
+      });
+    }
   });
 });

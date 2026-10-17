@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { KeyId } from "@earendil-works/pi-tui";
 import { PRESETS } from "./presets.ts";
 import {
   normalizePreset,
@@ -256,7 +257,7 @@ export function createCommandHandlers(
       },
     });
 
-    pi.registerShortcut(state.bashModeSettings.toggleShortcut as any, {
+    pi.registerShortcut(state.bashModeSettings.toggleShortcut as KeyId, {
       description: "Toggle bash mode",
       handler: async (ctx) => {
         if (!state.enabled || !ctx.hasUI) return;
@@ -264,7 +265,7 @@ export function createCommandHandlers(
       },
     });
 
-    pi.registerShortcut("alt+s" as any, {
+    pi.registerShortcut("alt+s", {
       description: "Stash/restore editor text",
       handler: async (ctx) => {
         if (!state.enabled || !ctx.hasUI) return;
@@ -272,7 +273,7 @@ export function createCommandHandlers(
       },
     });
 
-    pi.registerShortcut(state.resolvedShortcuts.stashHistory as any, {
+    pi.registerShortcut(state.resolvedShortcuts.stashHistory as KeyId, {
       description: "Open prompt history picker",
       handler: async (ctx) => {
         if (!state.enabled || !ctx.hasUI) return;
@@ -280,7 +281,7 @@ export function createCommandHandlers(
       },
     });
 
-    pi.registerShortcut(state.resolvedShortcuts.copyEditor as any, {
+    pi.registerShortcut(state.resolvedShortcuts.copyEditor as KeyId, {
       description: "Copy full editor text",
       handler: async (ctx) => {
         if (!state.enabled || !ctx.hasUI) return;
@@ -292,7 +293,7 @@ export function createCommandHandlers(
       },
     });
 
-    pi.registerShortcut(state.resolvedShortcuts.cutEditor as any, {
+    pi.registerShortcut(state.resolvedShortcuts.cutEditor as KeyId, {
       description: "Cut full editor text",
       handler: async (ctx) => {
         if (!state.enabled || !ctx.hasUI) return;
@@ -314,7 +315,7 @@ export function createCommandHandlers(
     });
 
     for (const { shortcutKey, description, action } of CHAT_JUMP_SHORTCUTS) {
-      pi.registerShortcut(state.resolvedShortcuts[shortcutKey] as any, {
+      pi.registerShortcut(state.resolvedShortcuts[shortcutKey] as KeyId, {
         description,
         handler: async (ctx) => {
           if (!state.enabled || !ctx.hasUI) return;

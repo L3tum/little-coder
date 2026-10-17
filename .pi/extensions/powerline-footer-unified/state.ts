@@ -2,7 +2,8 @@ import type {
   ExtensionContext,
   ReadonlyFooterDataProvider,
 } from "@earendil-works/pi-coding-agent";
-import type { TUI } from "@earendil-works/pi-tui";
+import type { Component, TUI } from "@earendil-works/pi-tui";
+import type { BashModeEditor } from "./bash-mode/editor.ts";
 import type { PowerlineConfig } from "./powerline-config.ts";
 import type { PowerlineShortcuts } from "./shortcuts-config.ts";
 import type { BashModeSettings } from "./bash-mode/types.ts";
@@ -53,10 +54,10 @@ export interface PowerlineState {
   tuiRef: TUI | null;
   restoreFooterStatusRepaintHook: (() => void) | null;
   fixedEditorCompositor: TerminalSplitCompositor | null;
-  fixedStatusContainer: any;
-  fixedEditorContainer: any;
-  fixedWidgetContainerAbove: any;
-  fixedWidgetContainerBelow: any;
+  fixedStatusContainer: Component | null;
+  fixedEditorContainer: Component | null;
+  fixedWidgetContainerAbove: Component | null;
+  fixedWidgetContainerBelow: Component | null;
   stashShortcutInputUnsubscribe: (() => void) | null;
   dismissWelcomeOverlay: (() => void) | null;
   welcomeHeaderActive: boolean;
@@ -65,7 +66,7 @@ export interface PowerlineState {
   showLastPrompt: boolean;
   stashedEditorText: string | null;
   stashedPromptHistory: string[];
-  currentEditor: any;
+  currentEditor: BashModeEditor | null;
   bashModeActive: boolean;
   bashTranscript: BashTranscriptStore;
   bashCompletionEngine: BashCompletionEngine;

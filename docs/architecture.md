@@ -71,6 +71,82 @@ resume). The composition mirrors the parent launcher (`bin/little-coder.mjs`):
   intentionally neither proxied nor captured; the runner composes each child's
   appends itself.
 
+## Memory & concurrency
+
+The launcher (`bin/little-coder.mjs`) is the process root of every tree:
+parent pi, subagent children, and the pi-inspect server all descend from it.
+Memory and long-lived processes are governed there:
+
+- **Per-process heap cap**: the launcher prepends
+  `--max-old-space-size=<N>` to the child pi argv, and the subagent runner
+  does the same for every delegated child (`.pi/extensions/subagent/runner.ts`).
+  Both resolve through the SAME shared policy module
+  (`.pi/extensions/_shared/process-policy.mjs`, re-exported by
+  `bin/launcher-helpers.mjs`), so no extension layer imports from `bin/`.
+  `LITTLE_CODER_MAX_OLD_SPACE_MB`: unset/empty/invalid/negative → the
+  machine-derived default `min(4096, max(512, ⌊totalRAM/4⌋))` MB (a quarter
+  of system RAM: four concurrently capped children fit in RAM; the floor keeps
+  small machines usable, the ceiling keeps any single process ≤ 4 GB),
+  `0` → disabled (fail-safe: capped). The launcher exports the RESOLVED value
+  to the child environment, so the whole tree — including nested subagent
+  depths and the pi-inspect server, which inherits the launcher env — resolves
+  one consistent cap. This is a per-process V8 old-space limit, NOT a
+  tree-wide cgroup budget: total memory still scales with concurrency
+  (`little_coder.max_concurrency`, default 8, lowered by
+  `effectiveMaxConcurrency` when free RAM is low) × per-process working set —
+  `/memory` surfaces the implied worst case (heap limit × max_concurrency)
+  so the operator can see the number before the tree OOMs.
+- **Browser session idle release**: the browser extension keeps one chromium
+  session per pi session (`LITTLE_CODER_SESSION_ID`, else a single
+  process-global key). When the LAST in-flight browser tool operation of a
+  session finishes, its per-key `.unref()` idle timer is (re)armed for
+  `LITTLE_CODER_BROWSER_IDLE_MINUTES` (default 5, `0` disables, invalid → 5)
+  — any new operation disarms it, so a long or concurrent operation can
+  never be torn down mid-flight, and the timer only resets the session
+  object it was armed for (identity-checked), never a fresh session that
+  replaced a detached one. When it fires, that session's browser is torn
+  down (page/context/browser close) and a later browser call relaunches it
+  lazily via `ensureSession`.
+- **pi-inspect auto-stop on session end**: the inspect extension records the
+  pid of a server it actually spawned on a free port. On `session_shutdown` it
+  kills ONLY that recorded pid — SIGINT, a 500 ms grace, then SIGKILL if the
+  pid is still alive — with NO port scan. A server that was already running on
+  `:5462` (started externally) is never touched at shutdown; the manual
+  `/inspect stop` keeps its port-scan backstop.
+- **Session-outline cache dedup**: pi's per-extension jiti loader gives each
+  importing extension its own module instance of `_shared/session-history.ts`
+  (breadcrumbs, reflect-skills, costs via cost-history). The outline cache
+  therefore lives on `globalThis.__littleCoderSessionOutlineCache` so all
+  instances share ONE store of full turn text instead of N copies.
+- **Subprocess registry dedup**: the same jiti split (plus the `--import`
+  preload, which loads its own native-ESM instance) meant the child-process
+  registry in `_shared/subprocess.ts` existed ×2, each instance blind to the
+  other's children. It now lives on
+  `globalThis.__littleCoderSubprocessRegistry` (`{processes: Map, nextId,
+childIds: WeakMap}`), so the preload, every extension, and `/memory` see ONE
+  registry; entries still self-remove on exit/error, so the shared map stays
+  bounded by the live child count.
+- **`/memory` command**: the session-store-meter extension (home of `/store`)
+  also registers `/memory` — one line each for `process.memoryUsage()` (rss,
+  heapUsed/heapTotal, external, arrayBuffers), the v8 `heap_size_limit` (shows
+  the effective `--max-old-space-size` cap), the same session-store estimate
+  `/store` shows, and the count + name/pid/elapsed of live tracked children
+  from the shared registry (no output contents). No new env vars; `/store`
+  remains the store-specific view.
+- **Compaction reservation**: `.pi/settings.json` pins
+  `compaction.reserveTokens: 16384` — pi-core's default, which was the
+  effective value all along (the earlier `compactPercent: 85` was a dead
+  key pi-core never reads). A larger fixed override (e.g. 20480) was
+  considered and rejected: pi-core compacts at
+  `contextWindow - reserveTokens`, so 20480 forces compaction at ~12.3k
+  tokens on the 32k-window profiles in `models.json` (~37% of the
+  window), while the protected summary write is capped at
+  `min(0.8 × reserve, model.maxTokens)` (≤ 8192 for every model here) —
+  the extra reserve buys nothing. 16384 keeps compaction headroom for
+  the summary write without starving the small local models. Follow-up:
+  a window-proportional reservation before targeting profiles below ~32k
+  context.
+
 ## Benchmarks
 
 Benchmark integration lives under `benchmarks/`.

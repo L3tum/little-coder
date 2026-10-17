@@ -17,6 +17,15 @@ describe("plan mode integration", () => {
     expect(pkg.dependencies["pi-ask-user"]).toBeDefined();
   });
 
+  it(".pi/settings.json pins compaction.reserveTokens at pi-core's 16384 default", () => {
+    // This pin changes compaction timing: pi-core compacts at
+    // contextWindow - reserveTokens, and the pi-vcc mirror patch reads the
+    // same value — a silent drift here shifts both. Full rationale:
+    // docs/architecture.md ("Compaction reservation").
+    const settings = JSON.parse(readFileSync(".pi/settings.json", "utf8"));
+    expect(settings.compaction.reserveTokens).toBe(16384);
+  });
+
   it("shared planning prompt prefers code-aware research and evidence", () => {
     expect(SHARED_PLANNING_GUIDANCE).not.toContain("code_search");
     expect(SHARED_PLANNING_GUIDANCE).toContain("lsp");

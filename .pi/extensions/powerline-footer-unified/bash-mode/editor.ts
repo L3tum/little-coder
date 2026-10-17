@@ -4,6 +4,8 @@ import {
   isKeyRelease,
   visibleWidth,
   truncateToWidth,
+  type EditorTheme,
+  type TUI,
 } from "@earendil-works/pi-tui";
 import type { KeybindingsManager } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteProvider } from "@earendil-works/pi-tui";
@@ -113,8 +115,8 @@ export class BashModeEditor extends CustomEditor {
   private ghostToken = 0;
 
   constructor(
-    tui: any,
-    theme: any,
+    tui: TUI,
+    theme: EditorTheme,
     keybindings: KeybindingsManager,
     options: BashModeEditorOptions,
   ) {
@@ -152,11 +154,12 @@ export class BashModeEditor extends CustomEditor {
     this.shellHistoryDraft = "";
     this.clearGhostSuggestion();
 
-    if (
-      "cancelAutocomplete" in this &&
-      typeof (this as any).cancelAutocomplete === "function"
-    ) {
-      (this as any).cancelAutocomplete();
+    if ("cancelAutocomplete" in this) {
+      const cancelAutocomplete = Reflect.get(this, "cancelAutocomplete") as
+        (() => void) | undefined;
+      if (typeof cancelAutocomplete === "function") {
+        cancelAutocomplete.call(this);
+      }
     }
     this.tui.requestRender();
   }
@@ -188,7 +191,7 @@ export class BashModeEditor extends CustomEditor {
       const oneOffBashCommand = !bashMode && this.isOneOffBashCommandContext();
 
       if (isCommandUndoShortcut(data)) {
-        (this as any).undo();
+        (Reflect.get(this, "undo") as () => void).call(this);
         this.shellHistoryIndex = -1;
         this.shellHistoryItems = [];
         this.shellHistoryDraft = "";

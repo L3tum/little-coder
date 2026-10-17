@@ -106,10 +106,10 @@ type TextOrImage = { type: string; text?: string };
 
 export default function (pi: ExtensionAPI) {
   pi.on("tool_result", async (event, ctx) => {
-    if (String((event as any).toolName ?? "").toLowerCase() !== "read") return;
-    if ((event as any).isError) return;
+    if (String(event.toolName ?? "").toLowerCase() !== "read") return;
+    if (event.isError) return;
 
-    const content = ((event as any).content ?? []) as TextOrImage[];
+    const content = (event.content ?? []) as TextOrImage[];
     if (content.length === 0) return;
     // Text-only: an image read can't be line-trimmed, leave it alone.
     if (content.some((c) => c.type !== "text")) return;

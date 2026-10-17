@@ -31,6 +31,18 @@ const MAX_CONSECUTIVE_CORRECTIONS = 2; // stop nudging after 2 failed correction
 // next turn instead.
 let suppressEmptyResponseAfterCompaction = false;
 
+// Minimal structural view of the assistant content blocks the turn_end
+// handler consumes: `text` blocks for the reply text and `toolCall` blocks
+// for the calls (some provider formats — and the unit-test mocks — spell the
+// call arguments `input` instead of `arguments`).
+interface ContentBlock {
+  type?: string;
+  text?: string;
+  name: string;
+  arguments?: unknown;
+  input?: unknown;
+}
+
 export default function (pi: ExtensionAPI) {
   // Seed known tools from the active tool registry (same source as /tools).
   // This ensures hallucination detection works from the very first turn,
@@ -38,16 +50,14 @@ export default function (pi: ExtensionAPI) {
   // to catch dynamically added tools (e.g. MCP) mid-session.
   const knownTools = new Set<string>();
   pi.on("tool_execution_start", async (event) => {
-    const name = (event as any).toolName;
+    const name = event.toolName;
     if (typeof name === "string") knownTools.add(name);
   });
 
   pi.on("session_start", async () => {
     knownTools.clear();
     const activeTools =
-      typeof (pi as any).getActiveTools === "function"
-        ? (pi as any).getActiveTools()
-        : [];
+      typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
     if (Array.isArray(activeTools)) {
       activeTools.forEach((name: unknown) => {
         if (typeof name === "string") knownTools.add(name);
@@ -67,7 +77,15 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("turn_end", async (event, ctx) => {
-    const message = (event as any).message;
+    // turn_end carries the assistant message that ended the turn; only the
+    // fields below are consumed, so narrow to that shape.
+    const message = event.message as
+      | {
+          content?: unknown;
+          stopReason?: string;
+          errorMessage?: string;
+        }
+      | undefined;
     if (!message) return;
 
     // Skip turns that were interrupted/aborted — by the user pressing ESC OR by
@@ -78,7 +96,7 @@ export default function (pi: ExtensionAPI) {
     // "respond now" at that point is noise and wastes the preserved tail.
     // Also clear the rolling state so the next completed turn doesn't inherit
     // stale repeat-loop context from an interrupted one.
-    const stopReason = (message as any).stopReason;
+    const stopReason = message.stopReason;
     if (stopReason === "aborted" || stopReason === "length") {
       previousToolCalls = [];
       previousTurnErrorTools = new Set();
@@ -87,20 +105,22 @@ export default function (pi: ExtensionAPI) {
     }
 
     // Extract assistant text + tool calls from pi's content-block format
-    const content = Array.isArray(message.content) ? message.content : [];
+    const content = (
+      Array.isArray(message.content) ? message.content : []
+    ) as ContentBlock[];
     const text = content
-      .filter((c: any) => c?.type === "text")
-      .map((c: any) => c.text ?? "")
+      .filter((c) => c?.type === "text")
+      .map((c) => c.text ?? "")
       .join("\n");
     const currentCalls: ToolCall[] = content
-      .filter((c: any) => c?.type === "toolCall")
-      .map((c: any) => ({ name: c.name, input: c.arguments ?? c.input ?? {} }));
+      .filter((c) => c?.type === "toolCall")
+      .map((c) => ({ name: c.name, input: c.arguments ?? c.input ?? {} }));
 
     // Turns that fail before completion should not seed repeat-loop detection.
     if (stopReason === "error") {
       // Token limit errors are handled by the token-limit-guard extension.
       // Skip correction logic to avoid duplicate messages.
-      if (isTokenLimitError((message as any).errorMessage)) {
+      if (isTokenLimitError(message.errorMessage)) {
         previousToolCalls = [];
         previousTurnErrorTools = new Set();
         consecutiveFailures = 0;
@@ -112,8 +132,8 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    const toolResults = Array.isArray((event as any).toolResults)
-      ? (event as any).toolResults
+    const toolResults = Array.isArray(event.toolResults)
+      ? event.toolResults
       : [];
 
     // Build the set of tool names that errored this turn.

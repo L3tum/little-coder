@@ -107,3 +107,94 @@ export function warnMessage(totalBytes: number, thresholdMB: number): string {
     `searchable via /pi-vcc-recall. Run /store for a breakdown.`
   );
 }
+
+// ---------------------------------------------------------------------------
+// /memory report formatting (pure — the command handler collects the data)
+// ---------------------------------------------------------------------------
+
+/** The process.memoryUsage() fields the report renders (all in bytes). */
+export interface MemoryUsageLike {
+  rss: number;
+  heapTotal: number;
+  heapUsed: number;
+  external: number;
+  arrayBuffers: number;
+}
+
+/** One tracked child for the /memory report (never any output contents). */
+export interface MemoryChildSummary {
+  name: string;
+  pid?: number;
+  /** How long the child has been running, in ms (age from the registry). */
+  elapsedMs: number;
+}
+
+/** Human-readable age: "45s", "2m05s", "1h07m". */
+function formatElapsedMs(ms: number): string {
+  const s = Math.floor((Number.isFinite(ms) && ms > 0 ? ms : 0) / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h${String(m % 60).padStart(2, "0")}m`;
+}
+
+/**
+ * Render the /memory report as lines.
+ *
+ * `memoryUsage` is process.memoryUsage(); `heapLimit` is
+ * v8.getHeapStatistics().heap_size_limit (the effective
+ * --max-old-space-size cap); `storeEstimate` is the session-store estimate
+ * the /store command shows (serialized live-entry bytes ×
+ * IN_MEMORY_ESTIMATE_FACTOR); `children` are the live tracked child
+ * processes (name + pid + age only — no output contents);
+ * `maxConcurrency` (the effective `little_coder.max_concurrency`) drives the
+ * worst-case line: heap limit × maxConcurrency is the memory every
+ * concurrent child could reach at the same per-process cap — the number an
+ * operator needs before the tree can OOM-kill (the parent's own heap is the
+ * "heapUsed"/"heap limit" lines above, so this covers the CHILDREN's share
+ * only).
+ */
+export function formatMemoryReport(
+  memoryUsage: MemoryUsageLike,
+  heapLimit: number,
+  storeEstimate: number,
+  children: readonly MemoryChildSummary[],
+  maxConcurrency?: number,
+): string[] {
+  const lines: string[] = [
+    "Memory (this pi process — the heap limit is the --max-old-space-size cap):",
+    `  rss            ${formatBytes(memoryUsage.rss).padStart(9)}`,
+    `  heapUsed       ${formatBytes(memoryUsage.heapUsed).padStart(9)}   (heapTotal ${formatBytes(memoryUsage.heapTotal)})`,
+    `  heap limit     ${formatBytes(heapLimit).padStart(9)}   (v8 heap_size_limit)`,
+    `  external       ${formatBytes(memoryUsage.external).padStart(9)}`,
+    `  arrayBuffers   ${formatBytes(memoryUsage.arrayBuffers).padStart(9)}`,
+    `  session store  ${formatBytes(storeEstimate).padStart(9)}   (estimated ×${IN_MEMORY_ESTIMATE_FACTOR} — /store for breakdown)`,
+  ];
+  if (children.length === 0) {
+    lines.push("  live children  0");
+  } else {
+    lines.push(`  live children  ${children.length}`);
+    for (const c of children) {
+      const pid = Number.isFinite(c.pid) ? String(c.pid) : "?";
+      lines.push(
+        `    ${c.name}  (pid ${pid}, up ${formatElapsedMs(c.elapsedMs)})`,
+      );
+    }
+  }
+  // The report's worst-case line (heap limit × max_concurrency), guarded
+  // so a non-integer/absent cap degrades to "line omitted".
+  const maxConc =
+    typeof maxConcurrency === "number" &&
+    Number.isInteger(maxConcurrency) &&
+    maxConcurrency > 0
+      ? maxConcurrency
+      : null;
+  if (heapLimit > 0 && maxConc !== null) {
+    const worstCaseBytes = heapLimit * maxConc;
+    lines.push(
+      `  worst case     ${formatBytes(worstCaseBytes).padStart(9)}   (heap limit × max_concurrency=${maxConc} — concurrent children at the cap)`,
+    );
+  }
+  return lines;
+}

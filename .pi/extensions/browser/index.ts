@@ -1,5 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Browser, BrowserContext, Page } from "playwright";
 import { Type } from "@sinclair/typebox";
+import { lookup } from "node:dns/promises";
 
 // Port of local/tools/browser.py. Playwright-powered Browser* tools with
 // per-session lazy Page launch, chunked Readability extract, history stack,
@@ -30,18 +32,25 @@ export function pushHistory(history: string[], url: string): void {
 
 /**
  * SSRF guard (Security M3): true when `host` is a local/private address the
- * agent browser must never be pointed at — loopback (127.0.0.0/8, ::1,
- * `localhost` and `*.localhost`), link-local (169.254.0.0/16, fe80::/16), or
+ * agent browser must never be pointed at — loopback (127.0.0.0/8, ::1),
+ * "this host"/unspecified (0.0.0.0/8, ::), `localhost` and `*.localhost`,
+ * link-local (169.254.0.0/16, fe80::/16), or
  * RFC1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), including
- * IPv4-mapped IPv6 forms (`::ffff:127.0.0.1`). Called with
- * `new URL(url).hostname` from the BrowserNavigate path.
+ * IPv4-mapped IPv6 forms (`::ffff:127.0.0.1`) and the deprecated
+ * IPv4-compatible `::/96` form (`::127.0.0.1`). Called with
+ * `new URL(url).hostname` from the BrowserNavigate path, and with every IP
+ * a public hostname RESOLVES to (see `resolvedRestrictedIp` below).
  *
  * A prompt-injected model must not be able to steer the browser at the
  * password-less loopback dashboard (or any other local service).
  *
- * NOTE: hostname → IP resolution is deliberately NOT checked — that would
- * require DNS, and public hostnames that resolve to local addresses (e.g.
- * `127.0.0.1.nip.io`) are out of scope for this guard.
+ * NOTE: the literal-IP check is only the first line — a public hostname can
+ * RESOLVE to a local address (the published `127.0.0.1.nip.io` /
+ * `*.sslip.io` services). `resolvedRestrictedIp` runs the OS resolver and
+ * re-applies THIS guard to every answer (failing closed); the residual
+ * DNS-rebinding TOCTOU (a name resolving differently between that check
+ * and Chromium's own lookup) needs socket-level pinning, which Playwright
+ * does not expose, so it is accepted and documented there.
  */
 export function isRestrictedLocalAddress(host: string): boolean {
   const h = (host ?? "")
@@ -59,6 +68,7 @@ export function isRestrictedLocalAddress(host: string): boolean {
     if (parts.some((p) => p > 255)) return false; // not a real IPv4 address
     const [a, b] = parts;
     return (
+      a === 0 || // 0.0.0.0/8 ("this host" — routes to the local machine)
       a === 127 || // 127.0.0.0/8 (loopback)
       (a === 169 && b === 254) || // 169.254.0.0/16 (link-local)
       a === 10 || // 10.0.0.0/8 (RFC1918)
@@ -91,11 +101,21 @@ export function isRestrictedLocalAddress(host: string): boolean {
       if (prefixZero && groups[7] === 1) return true;
       if (groups.every((g) => g === 0)) return true;
       if ((groups[0] & 0xffc0) === 0xfe80) return true;
+      // Deprecated IPv4-compatible form `::a.b.c.d` / `::x:y` (::/96):
+      // the last two groups carry an embedded IPv4 — same recovery as the
+      // ::ffff:/96 mapped case above (unroutable on modern stacks, but the
+      // check is one line and closes the form entirely).
+      if (groups.slice(0, 6).every((g) => g === 0)) {
+        return isRestrictedLocalAddress(
+          `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`,
+        );
+      }
     }
   }
 
-  // Public hostname (or an unparseable literal): allowed — see the DNS note
-  // above.
+  // Public hostname (or an unparseable literal): allowed at the literal-IP
+  // layer — the DNS layer (resolvedRestrictedIp) still checks where it
+  // resolves to.
   return false;
 }
 
@@ -108,13 +128,39 @@ function urlHostname(rawUrl: string): string {
   }
 }
 
-// Minimal structural typing for the Playwright route handler — avoids
-// requiring @types/playwright at build time (same reason as the `any`
-// cast on the dynamic import in ensureSession).
-interface RouteGuard {
-  request: () => { url: () => string };
-  abort: (reason?: string) => Promise<void>;
-  continue: () => Promise<void>;
+// DNS layer of the SSRF guard (best effort): resolves a PUBLIC hostname —
+// literals and localhost-style names are already rejected by
+// isRestrictedLocalAddress — and returns the first restricted IP among the
+// answers, so names that RESOLVE to loopback/link-local/RFC1918 (the
+// published 127.0.0.1.nip.io / *.sslip.io services and kin) are blocked
+// like literals. A resolver error fails CLOSED: Chromium could not connect
+// to an unresolvable name either, and a resolver outage must not become a
+// guard bypass. Residual (accepted, documented in isRestrictedLocalAddress):
+// DNS REBINDING — the name could resolve public here and local in
+// Chromium's later lookup; full protection needs socket-level pinning.
+const defaultDnsLookupAll = async (hostname: string): Promise<string[]> => {
+  const addrs = await lookup(hostname, { all: true });
+  return addrs.map((a) => a.address);
+};
+let dnsLookupAll: (hostname: string) => Promise<string[]> = defaultDnsLookupAll;
+
+/** Test hook: replace (or restore with null) the DNS resolver seam. */
+export function __setDnsLookupForTests(
+  fn: ((hostname: string) => Promise<string[]>) | null,
+): void {
+  dnsLookupAll = fn ?? defaultDnsLookupAll;
+}
+
+/**
+ * First restricted IP among `hostname`'s resolved addresses ("" when the
+ * name resolves only to public addresses). Throws (the resolver's error)
+ * when the name cannot be resolved — callers fail closed on that.
+ */
+async function resolvedRestrictedIp(hostname: string): Promise<string> {
+  for (const ip of await dnsLookupAll(hostname)) {
+    if (isRestrictedLocalAddress(ip)) return ip;
+  }
+  return "";
 }
 
 /** Expand an IPv6 literal (compressed `::` forms, optional zone id, and
@@ -190,65 +236,203 @@ function expandIpv6Groups(h: string): number[] | null {
   ];
 }
 
+// The extract functions below run inside the browser page via
+// page.evaluate (as real functions, not strings), where `document` exists
+// but the Node-side TypeScript environment has no DOM lib — so the minimal
+// structural shape of the DOM nodes they touch is declared here.
+interface PageElement {
+  remove(): void;
+}
+interface PageNodeList {
+  forEach(callback: (node: PageElement) => void): void;
+}
+interface PageBody extends PageElement {
+  cloneNode(deep: boolean): PageBody;
+  querySelectorAll(selector: string): PageNodeList;
+  innerText: string;
+}
+interface PageDocument {
+  body: PageBody;
+}
+
+/** The page's `document` (only defined when these functions run in-page). */
+function pageDocument(): PageDocument {
+  return (globalThis as typeof globalThis & { document: PageDocument })
+    .document;
+}
+
 // Inlined "Readability-lite": remove heavy structural nodes and collapse
 // whitespace. Passed to page.evaluate as a real function (not a string) —
 // Playwright silently returns undefined when given a string function literal
 // like `"() => {...}"` because it evaluates to a function *value*, not an
 // invocation. `document` is only defined in the page context.
 function readablePageText(): string {
-  const doc = (globalThis as any).document;
+  const doc = pageDocument();
   const clone = doc.body.cloneNode(true);
   const drop = clone.querySelectorAll(
     "script, style, noscript, iframe, nav, header, footer, aside, form",
   );
-  drop.forEach((n: any) => n.remove());
+  drop.forEach((n) => n.remove());
   const text = (clone.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
   return text;
 }
 function fallbackPageText(): string {
-  const doc = (globalThis as any).document;
+  const doc = pageDocument();
   return doc.body ? doc.body.innerText : "";
 }
 
 interface BrowserSession {
-  pw: any;
-  browser: any;
-  context: any;
-  page: any;
+  pw: typeof import("playwright") | null;
+  browser: Browser | null;
+  context: BrowserContext | null;
+  page: Page | null;
   history: string[];
   extractCache: Map<string, string>;
   error: string;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  /** In-flight tool-op count (beginOp/endOp); the idle timer only arms at 0. */
+  busy: number;
+  /** In-flight launch promise shared by concurrent callers — the race fix. */
+  launching: Promise<void> | null;
 }
 
 const sessions = new Map<string, BrowserSession>();
 
+/** The ARIA role literals playwright's `getByRole` accepts, extracted from
+ *  its own signature (BrowserClick takes the role as a user string; the
+ *  cast below is type-level only — invalid roles surface as tool errors). */
+type AriaRole = Parameters<Page["getByRole"]>[0];
+
 function sessionKey(): string {
   return process.env.LITTLE_CODER_SESSION_ID || "default";
+}
+
+// Idle release: a browser session with no tool use for
+// LITTLE_CODER_BROWSER_IDLE_MINUTES (default 5; 0 disables; invalid -> 5;
+// windows beyond the 2^31-1 ms setTimeout max, ~24.8 days, are clamped to
+// that max — see MAX_IDLE_TIMER_DELAY_MS below)
+// is torn down (resetBrowserSession) so the chromium process does not sit
+// resident for the whole pi session. Mirrors the LSP idle-shutdown idiom
+// (lsp/index.ts), where the shutdown timer is armed when activity
+// transitions TO idle: the timer is armed only when the session's in-flight
+// tool-op count drops back to 0 (the last handler's finally), and any new
+// operation disarms it — so an operation, however long (or concurrent with
+// another), can never outlive the window and get its page closed
+// mid-flight. The timer is also identity-aware: it only resets the session
+// OBJECT it was armed for, never a fresh session that replaced a detached
+// one (and resetBrowserSession nulls the handles on the detached object,
+// so a completion in flight at reset time can't re-arm a stale timer).
+// Cost of a reset: one lazy relaunch (~1-2s) on the next browser tool
+// call, through the existing ensureSession path.
+const BROWSER_IDLE_ENV = "LITTLE_CODER_BROWSER_IDLE_MINUTES";
+const DEFAULT_BROWSER_IDLE_MINUTES = 5;
+// Node does NOT merely clamp setTimeout delays above 2^31-1 ms: per Node's
+// timers docs, such a delay is SET TO 1 MS (the timer fires immediately).
+// The idle window is therefore clamped to this bound — without the clamp,
+// an absurdly large (but valid) LITTLE_CODER_BROWSER_IDLE_MINUTES value
+// would tear the session down ~1 ms after arming instead of degrading to
+// the maximum window.
+const MAX_IDLE_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/** Idle window in integer minutes; `0` disables, fractional/negative/invalid -> default 5. */
+export function browserIdleMinutes(): number {
+  const raw = process.env[BROWSER_IDLE_ENV];
+  if (raw === undefined || raw.trim() === "") {
+    return DEFAULT_BROWSER_IDLE_MINUTES;
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) return DEFAULT_BROWSER_IDLE_MINUTES;
+  return n; // 0 = disabled; minimum effective window is 1 minute
+}
+
+/**
+ * Mark the START of a browser tool operation: count it in-flight and
+ * disarm any armed idle timer, so the idle window never counts down while
+ * an operation is in flight (a long operation — or one running concurrently
+ * with another that finished earlier — can never outlive the window and
+ * get its page closed mid-flight).
+ */
+function beginOp(sess: BrowserSession): void {
+  sess.busy += 1;
+  if (sess.idleTimer) {
+    clearTimeout(sess.idleTimer);
+    sess.idleTimer = null;
+  }
+}
+
+/**
+ * Mark the END of a browser tool operation (each handler's finally). Once
+ * the LAST in-flight operation has finished, (re)arm the idle-reset timer —
+ * the window is measured from the last completion, and only starts counting
+ * when nothing is in flight. Arms only while THIS session object is still
+ * the one in the per-key map (a resetBrowserSession in flight detaches it)
+ * and its page is live, and the timer fires only for the same object — a
+ * detached session can never tear down a fresh one that took its key.
+ * The timer is .unref()'d so it never keeps a print-mode (subagent)
+ * process alive.
+ */
+function endOp(key: string, sess: BrowserSession): void {
+  sess.busy = Math.max(0, sess.busy - 1);
+  if (sess.busy > 0) return; // more ops in flight — the window starts later
+  if (sessions.get(key) !== sess) return; // detached by a reset — never re-arm
+  if (!sess.page) return;
+  if (sess.idleTimer) {
+    clearTimeout(sess.idleTimer);
+    sess.idleTimer = null;
+  }
+  const minutes = browserIdleMinutes();
+  if (minutes <= 0) return; // disabled
+  const timer = setTimeout(
+    () => {
+      sess.idleTimer = null;
+      if (sessions.get(key) !== sess) return; // replaced since arming
+      void resetBrowserSession(key);
+    },
+    Math.min(minutes * 60 * 1000, MAX_IDLE_TIMER_DELAY_MS),
+  );
+  timer.unref?.();
+  sess.idleTimer = timer;
 }
 
 function headful(): boolean {
   return !!process.env.BROWSER_HEADFUL;
 }
 
-async function ensureSession(): Promise<BrowserSession> {
-  const key = sessionKey();
-  let sess = sessions.get(key);
-  if (!sess) {
-    sess = {
-      pw: null,
-      browser: null,
-      context: null,
-      page: null,
-      history: [],
-      extractCache: new Map(),
-      error: "",
-    };
-    sessions.set(key, sess);
-  }
-  if (sess.page || sess.error) return sess;
+/** True when `e` is the module-resolution failure for a missing playwright
+ *  install (the same `code`/`message` checks the original catch made, on an
+ *  `unknown` value). */
+function isModuleNotFoundError(e: unknown): boolean {
+  if (typeof e !== "object" || e === null) return false;
+  const err = e as { code?: unknown; message?: unknown };
+  return (
+    err.code === "ERR_MODULE_NOT_FOUND" ||
+    (err.message !== null &&
+      err.message !== undefined &&
+      /Cannot find module 'playwright'/.test(String(err.message)))
+  );
+}
+
+/** Text form of a caught value for error messages: its `message` when
+ *  present, else its string form — the same output the previous
+ *  `${e?.message ?? e}` template produced. */
+function errorText(e: unknown): string {
+  const message = (e as { message?: unknown } | null)?.message;
+  return message !== null && message !== undefined
+    ? String(message)
+    : String(e);
+}
+
+/**
+ * Launch chromium + context + page and attach the handles onto `sess`
+ * (or set sess.error on failure). Extracted from ensureSession so
+ * concurrent callers can share a single in-flight launch via
+ * sess.launching instead of each launching a chromium (Performance P-4).
+ */
+async function launchInto(sess: BrowserSession): Promise<void> {
   try {
-    // Optional runtime dep; cast avoids requiring @types/playwright at build time
-    const playwright: any = await import("playwright" as any);
+    // Dynamic import: playwright is resolved at runtime, and a missing
+    // module is handled below (graceful degradation).
+    const playwright = await import("playwright");
     const browser = await playwright.chromium.launch({ headless: !headful() });
     const context = await browser.newContext({
       userAgent: "Mozilla/5.0 (little-coder research agent)",
@@ -261,7 +445,7 @@ async function ensureSession(): Promise<BrowserSession> {
     // local/private address. The up-front URL check in BrowserNavigate cannot
     // see where a public URL redirects to (or what the page fetches); this
     // closes that gap at the network layer.
-    await page.route("**/*", async (route: RouteGuard) => {
+    await page.route("**/*", async (route) => {
       const reqUrl: string = route.request().url();
       if (
         (reqUrl.startsWith("http://") || reqUrl.startsWith("https://")) &&
@@ -276,24 +460,89 @@ async function ensureSession(): Promise<BrowserSession> {
     sess.browser = browser;
     sess.context = context;
     sess.page = page;
-  } catch (e: any) {
-    if (
-      e?.code === "ERR_MODULE_NOT_FOUND" ||
-      /Cannot find module 'playwright'/.test(e?.message ?? "")
-    ) {
+  } catch (e: unknown) {
+    if (isModuleNotFoundError(e)) {
       sess.error =
         "Playwright is not installed. Run: npm install playwright && npx playwright install chromium";
     } else {
-      sess.error = `Browser launch failed: ${e?.message ?? e}`;
+      sess.error = `Browser launch failed: ${errorText(e)}`;
     }
   }
+}
+
+export async function ensureSession(): Promise<BrowserSession> {
+  const key = sessionKey();
+  let sess = sessions.get(key);
+  if (!sess) {
+    sess = {
+      pw: null,
+      browser: null,
+      context: null,
+      page: null,
+      history: [],
+      extractCache: new Map(),
+      error: "",
+      idleTimer: null,
+      busy: 0,
+      launching: null,
+    };
+    sessions.set(key, sess);
+  }
+  if (sess.page || sess.error) {
+    // The idle timer is re-armed on operation COMPLETION (each tool's
+    // finally, in endOp), not at ensureSession time.
+    return sess;
+  }
+  // Share the in-flight launch: concurrent callers await the SAME promise
+  // instead of each launching a chromium. The assignment happens in the
+  // synchronous prefix (before any await), so two callers in the same
+  // turn can never both see launching === null.
+  if (!sess.launching) {
+    sess.launching = launchInto(sess).finally(() => {
+      sess.launching = null;
+      // resetBrowserSession() can run while the launch is in flight
+      // (today only via session_shutdown): it detached this session from
+      // the map and closed only the handles it saw (still null mid-launch).
+      // Close whatever the launch just produced so the chromium process
+      // does not outlive the reset.
+      if (
+        sessions.get(key) !== sess &&
+        (sess.page || sess.context || sess.browser)
+      ) {
+        // Same .catch() treatment as the context/browser closes below: a
+        // rejecting page.close() must not surface as an unhandled rejection
+        // in the pi host (it can only be rejected asynchronously — a plain
+        // try/catch would not catch it).
+        try {
+          Promise.resolve(sess.page?.close()).catch(() => {});
+        } catch {}
+        Promise.resolve(sess.context?.close()).catch(() => {});
+        Promise.resolve(sess.browser?.close()).catch(() => {});
+      }
+    });
+  }
+  await sess.launching;
   return sess;
 }
 
+/** Test hook: the live per-key session map (idle-timeout assertions). */
+export function __getBrowserSessions(): Map<string, BrowserSession> {
+  return sessions;
+}
+
+// An in-flight launch on a RESET session completes against the detached
+// session object (the map entry is gone; the next ensureSession creates a
+// fresh session and launches fresh) — and ensureSession's launching
+// .finally notices the detach and closes whatever the launch produced, so
+// the chromium process does not outlive the reset.
 export async function resetBrowserSession(sessionId?: string): Promise<void> {
   const key = sessionId ?? sessionKey();
   const sess = sessions.get(key);
   if (!sess) return;
+  if (sess.idleTimer) {
+    clearTimeout(sess.idleTimer);
+    sess.idleTimer = null;
+  }
   sessions.delete(key);
   try {
     if (sess.page) await sess.page.close();
@@ -304,6 +553,16 @@ export async function resetBrowserSession(sessionId?: string): Promise<void> {
   try {
     if (sess.browser) await sess.browser.close();
   } catch {}
+  // Null the handles on the DETACHED object: a tool operation in flight at
+  // reset time settles later against this same object, and its finally
+  // (endOp) must not re-arm an idle timer for a session that is no longer
+  // in the map (endOp's !sess.page guard). A launch that settles AFTER the
+  // reset re-attaches fresh handles, which ensureSession's launching
+  // .finally then closes (a double close is a no-op, caught).
+  sess.pw = null;
+  sess.browser = null;
+  sess.context = null;
+  sess.page = null;
 }
 
 function errorResult(text: string) {
@@ -353,14 +612,39 @@ function registerBrowserTools(pi: ExtensionAPI): void {
             `address or hostname instead.`,
         );
       }
+      // SSRF guard (Security M3), second line: a public hostname can still
+      // RESOLVE to a local address (127.0.0.1.nip.io / *.sslip.io) — re-run
+      // the guard on every resolved IP before the first request. A resolver
+      // failure fails closed (an unresolvable name is not navigable anyway).
+      let resolvedIp: string;
+      try {
+        resolvedIp = await resolvedRestrictedIp(parsed.hostname);
+      } catch (e: unknown) {
+        return errorResult(
+          `Error: navigation to ${parsed.hostname} is blocked — the hostname ` +
+            `could not be resolved (${errorText(e)}). The SSRF guard fails ` +
+            `closed: an unresolvable name cannot be navigated anyway.`,
+        );
+      }
+      if (resolvedIp) {
+        return errorResult(
+          `Error: navigation to ${parsed.hostname} is blocked — it resolves ` +
+            `to a local/private address (${resolvedIp}), which is off-limits ` +
+            `for the agent browser under the same policy as literal local ` +
+            `addresses.`,
+        );
+      }
       const sess = await ensureSession();
       if (sess.error) return errorResult(`Error: ${sess.error}`);
+      beginOp(sess);
       try {
-        const resp = await sess.page.goto(u, { waitUntil: "domcontentloaded" });
+        const resp = await sess.page!.goto(u, {
+          waitUntil: "domcontentloaded",
+        });
         // Defense in depth: a redirect that lands on a local address must not
         // stick (the network guard aborts such requests; this catches any
         // residual case, e.g. a non-http landing URL the route never saw).
-        const finalUrl = sess.page.url();
+        const finalUrl = sess.page!.url();
         if (isRestrictedLocalAddress(urlHostname(finalUrl))) {
           return errorResult(
             `Error: navigation to ${u} was blocked — it redirected to a ` +
@@ -371,10 +655,12 @@ function registerBrowserTools(pi: ExtensionAPI): void {
         pushHistory(sess.history, finalUrl);
         sess.extractCache.clear();
         const status = resp ? resp.status() : "?";
-        const title = await sess.page.title();
+        const title = await sess.page!.title();
         return textResult(`[status=${status}] ${finalUrl}\ntitle: ${title}`);
-      } catch (e: any) {
-        return errorResult(`Error navigating to ${u}: ${e?.message ?? e}`);
+      } catch (e: unknown) {
+        return errorResult(`Error navigating to ${u}: ${errorText(e)}`);
+      } finally {
+        endOp(sessionKey(), sess);
       }
     },
   });
@@ -404,21 +690,24 @@ function registerBrowserTools(pi: ExtensionAPI): void {
       }
       const sess = await ensureSession();
       if (sess.error) return errorResult(`Error: ${sess.error}`);
+      beginOp(sess);
       try {
         const loc = r
           ? n
-            ? sess.page.getByRole(r, { name: n })
-            : sess.page.getByRole(r)
-          : sess.page.locator(sel);
+            ? sess.page!.getByRole(r as AriaRole, { name: n })
+            : sess.page!.getByRole(r as AriaRole)
+          : sess.page!.locator(sel);
         await loc.first().click();
-        await sess.page.waitForLoadState("domcontentloaded", {
+        await sess.page!.waitForLoadState("domcontentloaded", {
           timeout: 10_000,
         });
-        pushHistory(sess.history, sess.page.url());
+        pushHistory(sess.history, sess.page!.url());
         sess.extractCache.clear();
-        return textResult(`clicked. url=${sess.page.url()}`);
-      } catch (e: any) {
-        return errorResult(`Error clicking: ${e?.message ?? e}`);
+        return textResult(`clicked. url=${sess.page!.url()}`);
+      } catch (e: unknown) {
+        return errorResult(`Error clicking: ${errorText(e)}`);
+      } finally {
+        endOp(sessionKey(), sess);
       }
     },
   });
@@ -441,21 +730,24 @@ function registerBrowserTools(pi: ExtensionAPI): void {
       if (!sel) return errorResult("Error: selector is required");
       const sess = await ensureSession();
       if (sess.error) return errorResult(`Error: ${sess.error}`);
+      beginOp(sess);
       try {
-        await sess.page.fill(sel, t);
+        await sess.page!.fill(sel, t);
         if (submit) {
-          await sess.page.press(sel, "Enter");
-          await sess.page.waitForLoadState("domcontentloaded", {
+          await sess.page!.press(sel, "Enter");
+          await sess.page!.waitForLoadState("domcontentloaded", {
             timeout: 10_000,
           });
-          pushHistory(sess.history, sess.page.url());
+          pushHistory(sess.history, sess.page!.url());
           sess.extractCache.clear();
         }
         return textResult(
           `typed ${t.length} chars into ${sel}${submit ? " + Enter" : ""}`,
         );
-      } catch (e: any) {
-        return errorResult(`Error typing: ${e?.message ?? e}`);
+      } catch (e: unknown) {
+        return errorResult(`Error typing: ${errorText(e)}`);
+      } finally {
+        endOp(sessionKey(), sess);
       }
     },
   });
@@ -476,12 +768,15 @@ function registerBrowserTools(pi: ExtensionAPI): void {
       const amt = typeof amount === "number" ? amount : 800;
       const sess = await ensureSession();
       if (sess.error) return errorResult(`Error: ${sess.error}`);
+      beginOp(sess);
       const dy = dir === "down" ? amt : -amt;
       try {
-        await sess.page.evaluate(`window.scrollBy(0, ${dy})`);
+        await sess.page!.evaluate(`window.scrollBy(0, ${dy})`);
         return textResult(`scrolled ${dir} by ${amt}px`);
-      } catch (e: any) {
-        return errorResult(`Error scrolling: ${e?.message ?? e}`);
+      } catch (e: unknown) {
+        return errorResult(`Error scrolling: ${errorText(e)}`);
+      } finally {
+        endOp(sessionKey(), sess);
       }
     },
   });
@@ -500,10 +795,11 @@ function registerBrowserTools(pi: ExtensionAPI): void {
     async execute(_id, { cursor }) {
       const sess = await ensureSession();
       if (sess.error) return errorResult(`Error: ${sess.error}`);
+      beginOp(sess);
       try {
         if (!sess.extractCache.has("full")) {
-          let text: string = await sess.page.evaluate(readablePageText);
-          if (!text) text = await sess.page.evaluate(fallbackPageText);
+          let text: string = await sess.page!.evaluate(readablePageText);
+          if (!text) text = await sess.page!.evaluate(fallbackPageText);
           sess.extractCache.set(
             "full",
             (text ?? "").slice(0, EXTRACT_CACHE_MAX),
@@ -527,8 +823,10 @@ function registerBrowserTools(pi: ExtensionAPI): void {
         ];
         if (hasMore) footerBits.push("has_more=true");
         return textResult(`${chunk}\n[${footerBits.join(" ")}]`);
-      } catch (e: any) {
-        return errorResult(`Error extracting: ${e?.message ?? e}`);
+      } catch (e: unknown) {
+        return errorResult(`Error extracting: ${errorText(e)}`);
+      } finally {
+        endOp(sessionKey(), sess);
       }
     },
   });
@@ -541,12 +839,15 @@ function registerBrowserTools(pi: ExtensionAPI): void {
     async execute() {
       const sess = await ensureSession();
       if (sess.error) return errorResult(`Error: ${sess.error}`);
+      beginOp(sess);
       try {
-        await sess.page.goBack({ waitUntil: "domcontentloaded" });
+        await sess.page!.goBack({ waitUntil: "domcontentloaded" });
         sess.extractCache.clear();
-        return textResult(`back. url=${sess.page.url()}`);
-      } catch (e: any) {
-        return errorResult(`Error going back: ${e?.message ?? e}`);
+        return textResult(`back. url=${sess.page!.url()}`);
+      } catch (e: unknown) {
+        return errorResult(`Error going back: ${errorText(e)}`);
+      } finally {
+        endOp(sessionKey(), sess);
       }
     },
   });
@@ -559,12 +860,17 @@ function registerBrowserTools(pi: ExtensionAPI): void {
     async execute() {
       const sess = await ensureSession();
       if (sess.error) return errorResult(`Error: ${sess.error}`);
-      if (sess.history.length === 0)
-        return textResult("(no pages visited yet)");
-      const lines = sess.history
-        .slice(-HISTORY_LIMIT)
-        .map((u, i) => `${i + 1}. ${u}`);
-      return textResult(lines.join("\n"));
+      beginOp(sess);
+      try {
+        if (sess.history.length === 0)
+          return textResult("(no pages visited yet)");
+        const lines = sess.history
+          .slice(-HISTORY_LIMIT)
+          .map((u, i) => `${i + 1}. ${u}`);
+        return textResult(lines.join("\n"));
+      } finally {
+        endOp(sessionKey(), sess);
+      }
     },
   });
 }

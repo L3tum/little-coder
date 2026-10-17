@@ -1,4 +1,7 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import {
   createReadToolDefinition,
   createWriteToolDefinition,
@@ -35,6 +38,15 @@ function emptyStats(): CompatStats {
 function addNote(stats: CompatStats, note: string): void {
   stats.recentNotes.unshift(note);
   if (stats.recentNotes.length > 12) stats.recentNotes.length = 12;
+}
+
+/** Minimal shape of assistant message content blocks that the steer logic inspects. */
+interface MessageContentBlock {
+  type?: string;
+  text?: string;
+  name?: string;
+  arguments?: unknown;
+  input?: unknown;
 }
 
 function replaceObjectContents(
@@ -78,13 +90,15 @@ export default function (pi: ExtensionAPI) {
     // happens *before* the tool_call extension event, so the heuristic
     // rewrite in on("tool_call") never runs.  Workaround: wrap these tools
     // with a prepareArguments shim that applies the rewrite before validation.
-    const wrapPrepare = (def: any) => {
-      def.prepareArguments = (args: unknown) => {
+    const wrapPrepare = <TParams extends object, TDetails>(
+      def: ToolDefinition<TParams, TDetails>,
+    ): ToolDefinition<TParams, TDetails> => {
+      def.prepareArguments = ((args: unknown) => {
         if (!args || typeof args !== "object" || Array.isArray(args))
           return args;
         const out = rewriteValueToSchema(
           args as Record<string, unknown>,
-          def.parameters as any,
+          def.parameters,
         ) as {
           value: unknown;
           changed: boolean;
@@ -98,15 +112,11 @@ export default function (pi: ExtensionAPI) {
         )
           return args;
         return out.value;
-      };
+      }) as ToolDefinition<TParams>["prepareArguments"];
       return def;
     };
-    pi.registerTool(
-      wrapPrepare(createReadToolDefinition(process.cwd())) as any,
-    );
-    pi.registerTool(
-      wrapPrepare(createWriteToolDefinition(process.cwd())) as any,
-    );
+    pi.registerTool(wrapPrepare(createReadToolDefinition(process.cwd())));
+    pi.registerTool(wrapPrepare(createWriteToolDefinition(process.cwd())));
   });
 
   pi.registerCommand("compat-stats", {
@@ -125,10 +135,8 @@ export default function (pi: ExtensionAPI) {
       Array.isArray(event.input)
     )
       return;
-    const tool = (
-      pi.getAllTools() as Array<{ name: string; parameters?: unknown }>
-    ).find((t) => t.name === event.toolName);
-    const schema = tool?.parameters as any;
+    const tool = pi.getAllTools().find((t) => t.name === event.toolName);
+    const schema = tool?.parameters;
     if (!schema) return;
 
     const out = rewriteValueToSchema(event.input, schema) as {
@@ -168,10 +176,15 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("turn_end", async (event, ctx) => {
-    const message = (event as any).message;
-    if (!message || (message as any).stopReason !== "error") return;
+    const message = event.message;
+    if (
+      !message ||
+      !("stopReason" in message) ||
+      message.stopReason !== "error"
+    )
+      return;
 
-    const messageContent = Array.isArray(message.content)
+    const messageContent: MessageContentBlock[] = Array.isArray(message.content)
       ? message.content
       : [];
 
@@ -180,17 +193,15 @@ export default function (pi: ExtensionAPI) {
     if (isTokenLimitError(message.errorMessage)) return;
     if (
       messageContent.some(
-        (b: any) => b?.type === "text" && isTokenLimitError(b.text),
+        (b) => b?.type === "text" && isTokenLimitError(b.text),
       )
     )
       return;
 
-    const knownTools = new Set(
-      (pi.getAllTools() as Array<{ name: string }>).map((t) => t.name),
-    );
+    const knownTools = new Set(pi.getAllTools().map((t) => t.name));
     const calls = messageContent
-      .filter((block: any) => block?.type === "toolCall")
-      .map((block: any) => ({
+      .filter((block) => block?.type === "toolCall")
+      .map((block) => ({
         name: String(block.name ?? ""),
         input: block.arguments ?? block.input ?? {},
       }));
@@ -218,8 +229,8 @@ export default function (pi: ExtensionAPI) {
     }
 
     const rawText = messageContent
-      .filter((block: any) => block?.type === "text")
-      .map((block: any) => String(block.text ?? ""))
+      .filter((block) => block?.type === "text")
+      .map((block) => String(block.text ?? ""))
       .join("\n");
     const m = rawText.match(/Unknown tool:?\s*([^\s.,;!?)\]}]+)/i);
     const bad = m?.[1]?.trim();

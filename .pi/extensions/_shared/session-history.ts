@@ -23,6 +23,44 @@ export interface SessionOutline {
   turns: SessionTurn[];
 }
 
+/**
+ * Loose shape of one JSONL session event. Every field is read defensively
+ * (the files are written by pi versions that disagree on the exact schema),
+ * so JSON.parse output is asserted once against this shape and all accesses
+ * below are typed.
+ */
+interface RawSessionEvent {
+  cwd?: string;
+  projectCwd?: string;
+  session?: { cwd?: string };
+  project?: string;
+  projectName?: string;
+  timestamp?: string;
+  time?: string;
+  createdAt?: string;
+  role?: string;
+  type?: string;
+  toolName?: string;
+  name?: string;
+  tool?: { name?: string };
+  content?: unknown;
+  text?: unknown;
+  prompt?: unknown;
+  cost?: number;
+  usage?: { cost?: number };
+  provider?: string;
+  modelProvider?: string;
+  model?: string;
+  modelName?: string;
+  message?: {
+    role?: string;
+    cost?: number;
+    provider?: string;
+    model?: string;
+    content?: unknown;
+  };
+}
+
 export function agentDir(): string {
   return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
@@ -34,7 +72,7 @@ function walkJsonl(agentDir: string): string[] {
   return listSessionFiles(agentDir, { recursive: true }).map((f) => f.path);
 }
 
-function eventText(obj: any): string {
+function eventText(obj: RawSessionEvent): string {
   const c =
     obj?.content ?? obj?.message?.content ?? obj?.text ?? obj?.prompt ?? "";
   if (typeof c === "string") return c;
@@ -52,37 +90,116 @@ function eventText(obj: any): string {
 // line of every session JSONL on each call (summarizeCosts, /breadcrumbs,
 // reflect-skills, searchSessionsWithMode all pay it). The cache keys each
 // file by its lstat freshness (one syscall, no open/read): on hit the parse
-// is skipped entirely. Bounded at OUTLINE_CACHE_MAX entries with a full
-// clear when exceeded — outlines are small relative to the full JSONL they
-// replace, and the overflow check is one lstat per miss. Cache-hit entries
-// return the SAME outline object; all in-repo consumers treat outlines as
-// read-only (searchSessions spreads them, summarizeCosts only reads).
-const outlineCache = new Map<
-  string,
-  { key: string; outline: SessionOutline }
->();
+// is skipped entirely. Bounded at OUTLINE_CACHE_MAX entries with a TRUE
+// LRU: the Map's insertion order doubles as recency order — a hit, a
+// re-put (file changed), or the test hook below delete+re-inserts the
+// entry to move it to most-recent,
+// and an overflow evicts ONLY the least-recently-used entry instead of
+// clearing the whole cache (the old full clear was a re-parse storm).
+// Outlines are small relative to the full JSONL they replace, and the
+// overflow check is one lstat per miss. Cache-hit entries return the SAME
+// outline object; all in-repo consumers treat outlines as read-only
+// (searchSessions spreads them, summarizeCosts only reads).
 const OUTLINE_CACHE_MAX = 2000;
+
+// Cross-instance dedup (Lever 5): pi's per-extension jiti loader creates ONE
+// module instance per importing extension (breadcrumbs, reflect-skills and
+// costs via cost-history are three instances of this file), and each
+// instance used to carry its own copy of the full-turn-text cache. The
+// backing Map therefore lives on globalThis under the documented key
+// `__littleCoderSessionOutlineCache` (repo idiom: see
+// `__littleCoderSubprocessPreloadInstalled` in _shared/subprocess-preload.mjs
+// and `__lcLspRejectionGuard` in lsp-core.ts) so every instance shares ONE
+// store. Entries stay `{key, outline}` and the 2000-entry LRU bound is
+// unchanged (a hit or re-put refreshes recency; an overflow evicts the
+// single least-recently-used entry); cache-hit entries still return the
+// SAME outline object, which is exactly why consumers treat outlines as
+// read-only.
+const OUTLINE_CACHE_GLOBAL_KEY = "__littleCoderSessionOutlineCache";
+type OutlineCacheEntry = { key: string; outline: SessionOutline };
+type OutlineCacheStore = Map<string, OutlineCacheEntry>;
+
+function outlineCacheStore(): OutlineCacheStore {
+  const g = globalThis as Record<string, unknown>;
+  let store = g[OUTLINE_CACHE_GLOBAL_KEY] as OutlineCacheStore | undefined;
+  if (!store || !(store instanceof Map)) {
+    store = new Map();
+    g[OUTLINE_CACHE_GLOBAL_KEY] = store;
+  }
+  return store;
+}
+
+/**
+ * Test hook: the shared backing store — the identical object stored on
+ * `globalThis.__littleCoderSessionOutlineCache` (seed/assert the dedup).
+ */
+export function __getOutlineCacheStore(): OutlineCacheStore {
+  return outlineCacheStore();
+}
 
 /** Test helper: drop the session-outline freshness cache. */
 export function clearSessionOutlineCache(): void {
-  outlineCache.clear();
+  outlineCacheStore().clear();
 }
+
+/**
+ * Test hook (test-only): refresh the recency of an existing cache entry —
+ * the same delete+re-insert the sync/async hit paths perform on a valid
+ * hit — so tests can simulate a hit refresh deterministically (no real
+ * file needed). Returns true if the entry existed and was moved to the
+ * most-recent position; false if `path` was not in the cache.
+ */
+export function __touchOutlineCacheEntry(path: string): boolean {
+  const cache = outlineCacheStore();
+  const hit = cache.get(path);
+  if (!hit) return false;
+  cache.delete(path);
+  cache.set(path, hit);
+  return true;
+}
+
+/**
+ * Test hook (test-only): the same cachePut path the real parse seams use —
+ * including the LRU overflow eviction — so tests can drive an overflow
+ * deterministically without writing OUTLINE_CACHE_MAX+1 session files.
+ * Alias (identical signature to cachePut's public shape): a wrapper would
+ * just add an indirection the call sites never use.
+ */
+export const __outlineCachePutForTests = cachePut;
 
 function cachePut(
   path: string,
   key: string | null,
   outline: SessionOutline,
 ): void {
-  if (outlineCache.size >= OUTLINE_CACHE_MAX && !outlineCache.has(path)) {
-    outlineCache.clear();
+  const cache = outlineCacheStore();
+  if (cache.has(path)) {
+    // Re-put after a freshness-key change (file modified → re-parsed):
+    // a plain Map.set would update the value IN PLACE, leaving the entry
+    // at its stale recency position — delete + re-insert moves it to
+    // most-recent, keeping Map iteration order == LRU recency order.
+    cache.delete(path);
+  } else if (cache.size >= OUTLINE_CACHE_MAX) {
+    // LRU overflow: evict ONLY the least-recently-used entry (Map
+    // iteration order = insertion order, kept in recency order by the
+    // refresh-on-hit delete+re-insert) instead of a full clear.
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
   }
-  outlineCache.set(path, { key: key ?? "missing", outline });
+  cache.set(path, { key: key ?? "missing", outline });
 }
 
 function cachedParseSessionFile(path: string): SessionOutline | undefined {
   const key = fileFreshnessKey(path);
-  const hit = outlineCache.get(path);
-  if (hit && hit.key === key) return hit.outline;
+  const cache = outlineCacheStore();
+  const hit = cache.get(path);
+  if (hit && hit.key === key) {
+    // Refresh recency (LRU): re-insert to move this entry to the
+    // most-recent position. Same object, no copy.
+    cache.delete(path);
+    cache.set(path, hit);
+    return hit.outline;
+  }
   const outline = parseSessionFile(path);
   if (outline) cachePut(path, key, outline);
   return outline;
@@ -92,8 +209,15 @@ async function cachedParseSessionFileAsync(
   path: string,
 ): Promise<SessionOutline | undefined> {
   const key = fileFreshnessKey(path);
-  const hit = outlineCache.get(path);
-  if (hit && hit.key === key) return hit.outline;
+  const cache = outlineCacheStore();
+  const hit = cache.get(path);
+  if (hit && hit.key === key) {
+    // Refresh recency (LRU): re-insert to move this entry to the
+    // most-recent position. Same object, no copy.
+    cache.delete(path);
+    cache.set(path, hit);
+    return hit.outline;
+  }
   const outline = await parseSessionFileAsync(path);
   if (outline) cachePut(path, key, outline);
   return outline;
@@ -110,7 +234,7 @@ function parseSessionContent(
     let date: string | undefined;
     for (const line of content.split("\n")) {
       if (!line.trim()) continue;
-      let obj: any;
+      let obj: RawSessionEvent;
       try {
         obj = JSON.parse(line);
       } catch {
@@ -281,7 +405,10 @@ export async function searchSessionsWithMode(
       mode: "lexical",
     };
   try {
-    await import("@tobilu/qmd" as any);
+    // Widen to a plain string so TS treats this as an unresolvable optional
+    // module probe (the package is absent on most installs) instead of a
+    // literal import that would not typecheck.
+    await import("@tobilu/qmd" as string);
     return {
       rows: searchSessions(query, sessions, cwd, limit).map((r) => ({
         ...r,

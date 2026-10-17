@@ -17,6 +17,8 @@ import {
 import {
   discoverBundledExtensionArgs,
   formatLaunchTiming,
+  heapCapArg,
+  resolveMaxOldSpaceMb,
   shouldAppendSystemPrompt,
 } from "./launcher-helpers.mjs";
 import {
@@ -396,17 +398,32 @@ recordPhase("settings");
 // pi inherits the exact runtime that already passed our >= 22.19.0 preflight.
 // Passing piEntry as an argv element (not a shell string) avoids any
 // shell-injection / space-in-path classes on every platform.
+// Per-process Node heap cap (LITTLE_CODER_MAX_OLD_SPACE_MB; unset/empty or
+// invalid/negative fail safe to the machine-derived default — a quarter of
+// system RAM clamped to [512, 4096] MB; 0 disables). Prepend the resolved
+// --max-old-space-size flag as the FIRST argv element in BOTH branches — a
+// valid Node V8 option position, before --import and the entry script.
+// The subagent runner applies the same flag to its own spawns (its children
+// bypass this launcher); see docs/architecture.md ("Memory & concurrency").
+const heapCap = heapCapArg(); // string | null
+const capArgs = heapCap ? [heapCap] : [];
 const nodeArgs = existsSync(subprocessPreload)
-  ? ["--import", subprocessPreload, piEntry, ...piArgs]
-  : [piEntry, ...piArgs];
+  ? [...capArgs, "--import", subprocessPreload, piEntry, ...piArgs]
+  : [...capArgs, piEntry, ...piArgs];
+// Rebuild childEnv as a FRESH object — never hand the live process.env
+// reference to the child — and export the RESOLVED cap so every descendant
+// resolves the same value (an invalid input already failed safe to the
+// machine-derived default here, so a child's identical local parse can never
+// diverge).
+const childEnv = { ...process.env };
+childEnv.LITTLE_CODER_MAX_OLD_SPACE_MB = String(resolveMaxOldSpaceMb());
 // One knob drives both sides: with LITTLE_CODER_TIMING=1 the child also gets
 // PI_TIMING=1 (pi's own per-extension load timings — module import +
 // factory per extension — reported on stderr). Only set if not already
 // chosen by the user.
-const childEnv =
-  LAUNCH_TIMING && !process.env.PI_TIMING
-    ? { ...process.env, PI_TIMING: "1" }
-    : process.env;
+if (LAUNCH_TIMING && !process.env.PI_TIMING) {
+  childEnv.PI_TIMING = "1";
+}
 const child = spawn(process.execPath, nodeArgs, {
   stdio: subagentMode ? ["ignore", "pipe", "pipe"] : "inherit",
   cwd: process.cwd(),

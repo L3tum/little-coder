@@ -610,7 +610,9 @@ describe("normalizeCompletedResult", () => {
       messages: [
         {
           role: "assistant",
-          content: [{ type: "text", text: "partial work from an earlier turn" }],
+          content: [
+            { type: "text", text: "partial work from an earlier turn" },
+          ],
         },
       ],
     });

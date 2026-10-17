@@ -1,4 +1,17 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  BuildSystemPromptOptions,
+  ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
+import type { LittleCoderOptions } from "../_shared/little-coder-options.ts";
+
+/**
+ * systemPromptOptions as this extension writes it: pi's typed build options
+ * plus the `littleCoder` carrier bag published for the sibling extensions
+ * (see _shared/little-coder-options.ts).
+ */
+type LittleCoderSystemPromptOptions = BuildSystemPromptOptions & {
+  littleCoder?: LittleCoderOptions;
+};
 
 // Port of agent.py's _allowed_tools gate. When LITTLE_CODER_ALLOWED_TOOLS
 // is set (comma-separated), any tool_call not in the list is blocked with
@@ -39,10 +52,11 @@ export default function (pi: ExtensionAPI) {
     cachedAllowed = undefined; // Invalidate cache for new run
     const allowed = getAllowedTools();
     const eventAny = event as unknown as {
-      systemPromptOptions?: Record<string, any>;
+      systemPromptOptions?: LittleCoderSystemPromptOptions;
     };
     if (!allowed) return;
-    const opts = eventAny.systemPromptOptions ?? {};
+    const opts = (eventAny.systemPromptOptions ??
+      {}) as LittleCoderSystemPromptOptions;
     if (
       !opts.littleCoder ||
       typeof opts.littleCoder !== "object" ||

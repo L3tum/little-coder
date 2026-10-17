@@ -18,14 +18,14 @@
  */
 
 import * as path from "node:path";
-import { mutateLittleCoderSettings } from "./settings.js";
+import { mutateLittleCoderSettings, type PiSettings } from "./settings.js";
 import type { AgentConfig } from "./agents.js";
 
 function trustedProjectAgentsKey(projectAgentsDir: string): string {
   return path.resolve(projectAgentsDir);
 }
 
-export function getTrustedProjectAgentDirs(settings: any): string[] {
+export function getTrustedProjectAgentDirs(settings: PiSettings): string[] {
   const raw = settings?.little_coder?.trusted_project_agent_dirs;
   if (!Array.isArray(raw)) return [];
   return raw.filter(
@@ -35,7 +35,7 @@ export function getTrustedProjectAgentDirs(settings: any): string[] {
 }
 
 export function areProjectAgentsTrusted(
-  settings: any,
+  settings: PiSettings,
   projectAgentsDir: string | null,
 ): boolean {
   if (!projectAgentsDir) return false;

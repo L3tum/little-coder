@@ -48,12 +48,12 @@ jobs:
       - name: Prettier (format check)
         run: npm run format:check
 
-      # Gate hard errors; pre-existing `any`/style warning debt (203) is
-      # allowed, but any NEW warning past the budget fails the build. The
-      # budget equals the current baseline exactly (no drift room): ratchet it
-      # down as warnings are fixed, never up.
+      # Gate hard errors AND all warnings: the historical 203-warning debt
+      # is fully burned down, so the budget is 0 (enforced by the
+      # --max-warnings=0 in package.json's lint script) — any new warning
+      # fails the build. Keep the ratchet: no budget creep, no downgrades.
       - name: Lint
-        run: npm run lint -- --max-warnings 203
+        run: npm run lint
 
       # Python lint gate (ruff, config in ruff.toml): benchmarks/, skills/,
       # docs/figures/. Gated alongside the JS lint above.

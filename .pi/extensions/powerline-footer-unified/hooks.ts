@@ -5,6 +5,7 @@ import {
   detectCustomCompactionEnabled,
   getRecentAgentContext,
   getUsageTokenTotal,
+  isRecord,
   isSessionAssistantMessage,
   parseBashModeSettings,
   readPersistedStashHistory,
@@ -89,8 +90,8 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
       state.bashCompletionEngine = new BashCompletionEngine();
 
       state.getThinkingLevelFn =
-        typeof (ctx as any).thinkingLevel !== "undefined"
-          ? () => (ctx as any).thinkingLevel
+        typeof ctx.thinkingLevel !== "undefined"
+          ? () => ctx.thinkingLevel as string
           : null;
       state.currentThinkingLevel = state.getThinkingLevelFn?.() ?? null;
 
@@ -173,8 +174,8 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
     // Accumulate subagent usage so it shows in the footer
     pi.on("tool_result", async (event) => {
       if (event.toolName !== "subagent") return;
-      const details = (event as any).details;
-      if (!details || !Array.isArray(details.results)) return;
+      const details = event.details;
+      if (!isRecord(details) || !Array.isArray(details.results)) return;
       let input = 0,
         output = 0,
         cacheRead = 0,

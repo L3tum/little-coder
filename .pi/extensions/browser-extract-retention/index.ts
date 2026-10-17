@@ -1,4 +1,7 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  ContextEvent,
+  ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import { getSessionStore } from "../evidence/index.ts";
 
 // Post-turn pruning of BrowserExtract tool-result messages.
@@ -24,27 +27,48 @@ import { getSessionStore } from "../evidence/index.ts";
 
 const DEFAULT_RETAIN_RAW = 2; // keep this many newest BrowserExtract results raw
 
-function isToolResult(m: any): boolean {
+// Minimal structural view of the transcript messages this extension reads
+// and rewrites. The context event carries pi's full AgentMessage union
+// (including pi-coding-agent's custom message types); these helpers only
+// touch the fields below. Kept local because pi-agent-core is not a direct
+// dependency (same convention as subagent/runner.ts).
+type ContentBlock = {
+  type?: string;
+  text?: string;
+  name?: string;
+  arguments?: { url?: unknown };
+  input?: { url?: unknown };
+};
+
+/** Any transcript message. `content` is a plain string for user messages. */
+interface TranscriptMessage {
+  role?: string;
+  toolName?: string;
+  content?: string | ContentBlock[];
+}
+
+function isToolResult(m: TranscriptMessage): boolean {
   return m?.role === "toolResult";
 }
 
-function isBrowserExtractResult(m: any): boolean {
+function isBrowserExtractResult(m: TranscriptMessage): boolean {
   if (!isToolResult(m)) return false;
   return m.toolName === "BrowserExtract";
 }
 
-function contentText(m: any): string {
-  if (typeof m?.content === "string") return m.content;
-  if (Array.isArray(m?.content)) {
-    return m.content
-      .filter((c: any) => c?.type === "text")
-      .map((c: any) => c.text ?? "")
+function contentText(m: TranscriptMessage): string {
+  const content = m?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((c) => c?.type === "text")
+      .map((c) => c.text ?? "")
       .join("\n");
   }
   return "";
 }
 
-function isAlreadyPruned(m: any): boolean {
+function isAlreadyPruned(m: TranscriptMessage): boolean {
   return contentText(m).startsWith("[BrowserExtract tool-result pruned");
 }
 
@@ -54,7 +78,7 @@ function isAlreadyPruned(m: any): boolean {
  * Returns undefined if no navigation precedes this extract.
  */
 function findUrlForExtract(
-  messages: any[],
+  messages: TranscriptMessage[],
   extractIdx: number,
 ): string | undefined {
   for (let i = extractIdx - 1; i >= 0; i--) {
@@ -81,7 +105,10 @@ function findUrlForExtract(
  * Used to decide which are in the "retain raw" newest-N set and which get
  * pruned. The newest (highest index) is rank 0; older ones have higher rank.
  */
-function extractRankFromEnd(messages: any[], thisIdx: number): number {
+function extractRankFromEnd(
+  messages: TranscriptMessage[],
+  thisIdx: number,
+): number {
   let rank = 0;
   for (let i = thisIdx + 1; i < messages.length; i++) {
     if (isBrowserExtractResult(messages[i]) && !isAlreadyPruned(messages[i]))
@@ -127,10 +154,10 @@ export function buildPlaceholder(
 }
 
 export function pruneMessages(
-  messages: any[],
+  messages: TranscriptMessage[],
   retainRaw: number,
   evidenceStore: EvidenceEntry[],
-): { messages: any[]; prunedCount: number } {
+): { messages: TranscriptMessage[]; prunedCount: number } {
   const result = [...messages];
   let prunedCount = 0;
 
@@ -163,12 +190,15 @@ export default function (pi: ExtensionAPI) {
     const retainRaw = DEFAULT_RETAIN_RAW;
     const evidenceStore = getSessionStore() as EvidenceEntry[];
     const { messages, prunedCount } = pruneMessages(
-      (event as any).messages || [],
+      event.messages || [],
       retainRaw,
       evidenceStore,
     );
     if (prunedCount > 0) {
-      return { messages };
+      // Pruning only rewrites a toolResult's content to a single text block
+      // (all other fields are spread through), so the array is still pi's
+      // AgentMessage[] at runtime; assert that back for the event result.
+      return { messages: messages as ContextEvent["messages"] };
     }
   });
 }

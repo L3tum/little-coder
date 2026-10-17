@@ -55,7 +55,7 @@
     "test:session-delete-blocked-write": "node scripts/session-delete-blocked-write-e2e.mjs",
     "typecheck": "tsc --noEmit",
     "typecheck:checkjs": "tsc -p tsconfig.checkjs.json",
-    "lint": "eslint . --max-warnings=203",
+    "lint": "eslint . --max-warnings=0",
     "lint:python": "npx ruff@latest check .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",

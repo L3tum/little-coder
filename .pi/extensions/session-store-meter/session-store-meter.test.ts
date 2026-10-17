@@ -2,18 +2,24 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ChildProcess } from "node:child_process";
 
 import {
   IN_MEMORY_ESTIMATE_FACTOR,
   addEntries,
   emptyMeasure,
   formatBytes,
+  formatMemoryReport,
   measureEntries,
   shouldWarn,
   warnMessage,
 } from "./meter.ts";
 import { createMockPi } from "../_shared/test-mock.ts";
 import type { MockPi, EventHandler } from "../_shared/test-mock.ts";
+import {
+  registerChildProcess,
+  __resetForTests,
+} from "../_shared/subprocess.js";
 import sessionStoreMeter from "./index.ts";
 
 // ─────────────────────────── meter.ts (pure) ───────────────────────────
@@ -108,6 +114,55 @@ describe("warnMessage", () => {
     expect(msg).toContain("500MB");
     expect(msg).toContain("/new");
     expect(msg).toContain("/pi-vcc-recall");
+  });
+});
+
+// ─────────────────────── meter.ts (pure: /memory) ───────────────────────
+
+describe("formatMemoryReport", () => {
+  const usage = {
+    rss: 512 * 1024 * 1024,
+    heapTotal: 256 * 1024 * 1024,
+    heapUsed: 128 * 1024 * 1024,
+    external: 32 * 1024 * 1024,
+    arrayBuffers: 4 * 1024 * 1024,
+  };
+
+  it("renders the rss/heap/limit/external/arrayBuffers/store lines", () => {
+    const text = formatMemoryReport(
+      usage,
+      2 * 1024 * 1024 * 1024, // 2GB heap limit
+      84 * 1024 * 1024, // 84MB store estimate
+      [],
+    ).join("\n");
+    expect(text).toContain("512MB"); // rss
+    expect(text).toContain("128MB"); // heapUsed
+    expect(text).toContain("256MB"); // heapTotal
+    expect(text).toContain("heap limit");
+    expect(text).toContain("2GB"); // v8 heap_size_limit
+    expect(text).toContain("32MB"); // external
+    expect(text).toContain("4MB"); // arrayBuffers
+    expect(text).toContain("84MB"); // session-store estimate
+  });
+
+  it("lists live children with name, pid, and elapsed time", () => {
+    const children = [
+      { name: "subagent", pid: 1234, elapsedMs: 3200 },
+      { name: "lsp-server", elapsedMs: 65000 }, // pid missing → "?"
+    ];
+    const text = formatMemoryReport(usage, 0, 0, children).join("\n");
+    expect(text).toContain("live children  2");
+    expect(text).toContain("subagent");
+    expect(text).toContain("pid 1234");
+    expect(text).toContain("up 3s");
+    expect(text).toContain("lsp-server");
+    expect(text).toContain("pid ?");
+    expect(text).toContain("up 1m05s");
+  });
+
+  it("renders the zero-children case", () => {
+    const text = formatMemoryReport(usage, 0, 0, []).join("\n");
+    expect(text).toContain("live children  0");
   });
 });
 
@@ -373,6 +428,84 @@ describe("session-store-meter extension", () => {
     expect(text).toContain("message");
     expect(text).toContain("compaction");
     expect(text).toContain(file);
+  });
+
+  // ---------------------------------------------------------------------------
+  // /memory command (registration + handler render)
+  // ---------------------------------------------------------------------------
+
+  describe("/memory command", () => {
+    /** Minimal child-process stand-in for the shared registry. */
+    const childStub = (pid: number) =>
+      ({ pid, once: vi.fn() }) as unknown as ChildProcess;
+
+    let memoryUsageSpy: ReturnType<
+      typeof vi.spyOn<typeof process, "memoryUsage">
+    >;
+
+    beforeEach(() => {
+      memoryUsageSpy = vi.spyOn(process, "memoryUsage").mockReturnValue({
+        rss: 512 * 1024 * 1024,
+        heapTotal: 256 * 1024 * 1024,
+        heapUsed: 128 * 1024 * 1024,
+        external: 32 * 1024 * 1024,
+        arrayBuffers: 4 * 1024 * 1024,
+      });
+      // Seed the shared (globalThis-backed) subprocess registry with a live
+      // child — the same store every module instance reads.
+      registerChildProcess(childStub(7777), "probe-child", ["--flag"]);
+    });
+
+    afterEach(() => {
+      memoryUsageSpy.mockRestore();
+      __resetForTests();
+    });
+
+    it("is registered next to /store", () => {
+      const names = (mockPi.registerCommand?.mock.calls ?? []).map(
+        (c) => c[0] as string,
+      );
+      expect(names).toEqual(["store", "memory"]);
+    });
+
+    it("renders the report: mocked memoryUsage, store estimate, seeded-registry children", async () => {
+      const call = (mockPi.registerCommand?.mock.calls ?? []).find(
+        (c) => c[0] === "memory",
+      )!;
+      const { handler } = call[1] as {
+        description: string;
+        handler: (args: string, ctx: unknown) => Promise<void>;
+      };
+      const ctx = makeCtx(file, { entries: [entryOf(2048)] });
+      await handler("", ctx);
+
+      expect(memoryUsageSpy).toHaveBeenCalled();
+      expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
+      const [text, kind] = ctx.ui.notify.mock.calls[0];
+      expect(kind).toBe("info");
+      const out = String(text);
+      expect(out).toContain("512MB"); // rss (from the mocked memoryUsage)
+      expect(out).toContain("128MB"); // heapUsed
+      expect(out).toContain("heap limit");
+      expect(out).toContain("session store"); // same estimate path as /store
+      expect(out).toContain("probe-child"); // child from the seeded registry
+      expect(out).toContain("pid 7777");
+    });
+
+    it("renders zero live children when the registry is empty", async () => {
+      __resetForTests(); // drop the seeded child
+      const call = (mockPi.registerCommand?.mock.calls ?? []).find(
+        (c) => c[0] === "memory",
+      )!;
+      const { handler } = call[1] as {
+        description: string;
+        handler: (args: string, ctx: unknown) => Promise<void>;
+      };
+      const ctx = makeCtx(file, { entries: [entryOf(2048)] });
+      await handler("", ctx);
+      const out = String(ctx.ui.notify.mock.calls[0][0]);
+      expect(out).toContain("live children  0");
+    });
   });
 });
 

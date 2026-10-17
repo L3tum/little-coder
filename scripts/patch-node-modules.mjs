@@ -566,6 +566,10 @@ import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";`
  * Mirror pi-core's compaction.reserveTokens (settings-manager default
  * 16384, project overrides global). Used to detect when pi-core's own
  * _checkCompaction will fire on the same agent_end so we don't race it.
+ *
+ * Decision: .pi/settings.json pins reserveTokens at the pi-core DEFAULT
+ * 16384 (the larger 20480 override was considered and rejected — full
+ * rationale: the repo's docs/architecture.md, "Compaction reservation").
  */
 const readPiCoreReserveTokens = (projectCwd?: string): number => {
   const readReserve = (path: string): number | undefined => {

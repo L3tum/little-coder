@@ -23,9 +23,7 @@ describe("stableStringify", () => {
   });
 
   it("keeps array order (arrays are ordered, objects are not)", () => {
-    expect(stableStringify([2, 1, { b: 1, a: 2 }])).toBe(
-      '[2,1,{"a":2,"b":1}]',
-    );
+    expect(stableStringify([2, 1, { b: 1, a: 2 }])).toBe('[2,1,{"a":2,"b":1}]');
   });
 
   it("is deterministic across insertion orders of the same object", () => {

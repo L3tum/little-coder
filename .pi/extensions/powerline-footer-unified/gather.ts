@@ -17,6 +17,7 @@ import {
 } from "./powerline-config.ts";
 import type { StatusLinePreset } from "./types.ts";
 import type { PowerlineCtx } from "./state.ts";
+import type { BashModeEditor } from "./bash-mode/editor.ts";
 import type { BashModeSettings } from "./bash-mode/types.ts";
 import {
   parseShortcutOverride,
@@ -377,7 +378,10 @@ export function hasNonWhitespaceText(text: string): boolean {
   return text.trim().length > 0;
 }
 
-export function getCurrentEditorText(ctx: PowerlineCtx, editor: any): string {
+export function getCurrentEditorText(
+  ctx: PowerlineCtx,
+  editor: BashModeEditor | null | undefined,
+): string {
   return editor?.getExpandedText?.() ?? ctx.ui.getEditorText();
 }
 

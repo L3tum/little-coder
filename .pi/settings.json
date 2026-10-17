@@ -3,7 +3,7 @@
   "tuiMode": "fullscreen",
   "compaction": {
     "enabled": true,
-    "compactPercent": 85
+    "reserveTokens": 16384
   },
   "retry": { "enabled": true, "maxRetries": 2 },
   "little_coder": {

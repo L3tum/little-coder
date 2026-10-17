@@ -15,6 +15,10 @@ function makeMockChild(pid = 1234) {
   const onceHandlers: Record<string, Array<(...args: unknown[]) => void>> = {};
   return {
     pid,
+    // Mirror real ChildProcess: both null until the child exits (tests set
+    // them before firing the recorded close handler).
+    exitCode: null as number | null,
+    signalCode: null as string | null,
     kill: vi.fn(),
     on: vi.fn(),
     once: vi.fn((_event, handler) => {
@@ -35,6 +39,7 @@ import {
   stopSubprocess,
   stopAllSubprocesses,
   __resetForTests,
+  __getSubprocessRegistry,
 } from "./subprocess.js";
 
 describe("subprocess", () => {
@@ -99,6 +104,37 @@ describe("subprocess", () => {
       errorHandler(new Error("boom"));
 
       expect(listSubprocesses().length).toBe(initialLen);
+    });
+
+    it("re-registering an already-closed child returns a terminal entry, not a phantom 'running'", () => {
+      const child = makeMockChild(77);
+      const first = registerChildProcess(child, "test", ["arg"]);
+      const closeHandler = (child._onceHandlers?.close || [])[0];
+      child.exitCode = 0; // a real ChildProcess records this on close
+      closeHandler(0, null); // child exits -> entry self-removes
+      expect(listSubprocesses()).toHaveLength(0);
+
+      // Same child registered again (a late duplicate bookkeeping call):
+      // "close" will never fire again, so the registry must not
+      // resurrect a "running" entry no exit event will ever clear.
+      const again = registerChildProcess(child, "test", ["arg"]);
+      expect(again.status).toBe("exited");
+      expect(again.exitCode).toBe(0);
+      expect(again.id).toBe(1); // stable id for the same child
+      expect(again.startedAt).toBe(first.startedAt); // true lifetime, not ~0
+      expect(listSubprocesses()).toHaveLength(0); // stays out of the live map
+    });
+
+    it("re-registering an error-exited child reports 'error'", () => {
+      const child = makeMockChild(78);
+      registerChildProcess(child, "test", []);
+      const errorHandler = (child._onceHandlers?.error || [])[0];
+      errorHandler(new Error("spawn ENOENT")); // never started: no exit code
+      expect(listSubprocesses()).toHaveLength(0);
+
+      const again = registerChildProcess(child, "test", []);
+      expect(again.status).toBe("error");
+      expect(listSubprocesses()).toHaveLength(0);
     });
   });
 
@@ -208,5 +244,53 @@ describe("subprocess", () => {
       expect(child1.kill).toHaveBeenCalledWith("SIGTERM");
       expect(child2.kill).toHaveBeenCalledWith("SIGTERM");
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cross-instance dedup (Lever 5): the child registry lives on globalThis
+// (__littleCoderSubprocessRegistry) so EVERY instance of subprocess.ts — the
+// `--import` preload, each jiti-loaded extension, and the session-store-meter
+// /memory command — sees the SAME set of live children. A "second instance"
+// is simulated by reading the shared backing object straight off globalThis.
+// ---------------------------------------------------------------------------
+const SUBPROCESS_REGISTRY_GLOBAL_KEY = "__littleCoderSubprocessRegistry";
+
+describe("subprocess registry: globalThis cross-instance dedup", () => {
+  beforeEach(() => {
+    __resetForTests();
+  });
+
+  afterEach(() => {
+    delete (globalThis as Record<string, unknown>)[
+      SUBPROCESS_REGISTRY_GLOBAL_KEY
+    ];
+  });
+
+  it("__getSubprocessRegistry() is the same object as globalThis.__littleCoderSubprocessRegistry", () => {
+    const reg = __getSubprocessRegistry();
+    expect(reg.processes).toBeInstanceOf(Map);
+    expect(reg.childIds).toBeInstanceOf(WeakMap);
+    expect(reg.childStartedAt).toBeInstanceOf(WeakMap);
+    expect(typeof reg.nextId).toBe("number");
+    expect(
+      (globalThis as Record<string, unknown>)[SUBPROCESS_REGISTRY_GLOBAL_KEY],
+    ).toBe(reg);
+  });
+
+  it("a child registered via registerChildProcess is visible to listSubprocesses() AND the shared globalThis store", () => {
+    const child = makeMockChild(4321);
+    const entry = registerChildProcess(child, "dedup-probe", ["x"]);
+
+    // Visible to the listing accessor (what /subprocess and /memory read).
+    expect(listSubprocesses()).toContain(entry);
+
+    // The backing object is the shared store itself: a DIFFERENT module
+    // instance reading globalThis sees this very entry (same object).
+    const shared = (globalThis as Record<string, unknown>)[
+      SUBPROCESS_REGISTRY_GLOBAL_KEY
+    ] as { processes: Map<number, unknown> };
+    expect(shared).toBeDefined();
+    expect(shared.processes.get(entry.id)).toBe(entry);
   });
 });

@@ -17,11 +17,16 @@ import {
 } from "../_shared/concurrency.mjs";
 import { createTrailingThrottle } from "../_shared/throttle.mjs";
 import { isSubagentProcess } from "../_shared/subagent-process.ts";
-// Same base-vs-project AGENTS.md guard the top-level launcher applies when it
-// composes the parent's argv (bin/little-coder.mjs): children must get the
-// project AGENTS.md with the SAME behaviour the parent process had, so both
-// run this exact check instead of duplicating it.
-import { shouldAppendSystemPrompt } from "../../../bin/launcher-helpers.mjs";
+// Shared spawn/AGENTS.md policy (.pi/extensions/_shared/process-policy.mjs,
+// re-exported by bin/launcher-helpers.mjs for the launcher): same base-vs-
+// project AGENTS.md guard the top-level launcher applies when it composes
+// the parent's argv (bin/little-coder.mjs) and the SAME heap-cap parser it
+// uses, so children run the parent's exact behaviour and the two spawn
+// sites can never drift — and no extension layer imports from bin/.
+import {
+  shouldAppendSystemPrompt,
+  heapCapArg,
+} from "../_shared/process-policy.mjs";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -196,12 +201,20 @@ export function makeFailureResult(
  * Derive the spawn command from the current process context so child invocations
  * work on Unix and Windows without going through a shell wrapper.
  */
-function resolvePiSpawn(): { command: string; prefixArgs: string[] } {
+function resolvePiSpawn(): {
+  command: string;
+  prefixArgs: string[];
+  node: boolean;
+} {
   const isNode = /[\\/]node(?:\.exe)?$/i.test(process.execPath);
   if (isNode && process.argv[1]) {
-    return { command: process.execPath, prefixArgs: [process.argv[1]] };
+    return {
+      command: process.execPath,
+      prefixArgs: [process.argv[1]],
+      node: true,
+    };
   }
-  return { command: process.execPath, prefixArgs: [] };
+  return { command: process.execPath, prefixArgs: [], node: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,8 +1013,25 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       // feeds the cycle guard's "Current stack" display — entries must
       // read consistently across tool- and command-launched runs.
       const propagatedStack = [...parentAgentStack, agent.name];
-      const { command, prefixArgs } = resolvePiSpawn();
-      const proc = startSubprocess(command, [...prefixArgs, ...piArgs], {
+      const { command, prefixArgs, node } = resolvePiSpawn();
+      // Per-process Node heap cap for subagent children. Subagent spawns
+      // bypass the launcher (resolvePiSpawn() runs `node <piEntry>`
+      // directly), so the child needs its own flag — same shared policy
+      // module (heapCapArg/resolveMaxOldSpaceMb) the launcher uses, so the
+      // two spawn sites can never drift (machine-derived default cap;
+      // unset/invalid -> default, 0 -> disabled, see the module header).
+      // Node-only V8 option: prepended as the FIRST argv element, and only
+      // on real node spawns (a non-node command would reject it). The
+      // resolved value reaches nested subagents through the ...process.env
+      // spread at the spawn call below (and the launcher exports the
+      // resolved value to its own children), so every depth of the tree
+      // resolves the same cap. See docs/architecture.md ("Memory &
+      // concurrency").
+      const heapCap = node ? heapCapArg() : null;
+      const spawnArgs = heapCap
+        ? [heapCap, ...prefixArgs, ...piArgs]
+        : [...prefixArgs, ...piArgs];
+      const proc = startSubprocess(command, spawnArgs, {
         name: `subagent:${agent.name}`,
         cwd: taskCwd ?? cwd,
         shell: false,

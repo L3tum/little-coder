@@ -1,4 +1,7 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { getLittleCoderOptions } from "../_shared/little-coder-options.ts";
 import { Type } from "@sinclair/typebox";
 import {
@@ -105,6 +108,14 @@ function settingsPath(): string {
   // expansion), falling back to ~/.pi/agent when unset.
   return join(getAgentDir(), "settings.json");
 }
+
+// The global settings doc as consumed here: an arbitrary JSON object
+// carrying the `little_coder` namespace (guaranteed to be an object by
+// littleCoderSettings()).
+interface SettingsDoc {
+  little_coder: Record<string, unknown>;
+  [key: string]: unknown;
+}
 // Single shared freshness-cached reader (path-keyed mtime/size key, only
 // successful reads cached — see _shared/little-coder-settings.mjs
 // readGlobalSettingsDoc). It replaced this module's former local
@@ -112,11 +123,11 @@ function settingsPath(): string {
 // the same file. The `{}` fallback on a missing/malformed file is kept at
 // THIS boundary: the shared reader returns null, and `{}` is what the
 // littleCoderSettings()/persistedBudget() callers have always seen.
-function readSettings(): any {
+function readSettings(): Record<string, unknown> {
   return readGlobalSettingsDoc() ?? {};
 }
 async function writeSettings(
-  settings: any,
+  settings: SettingsDoc,
 ): Promise<{ ok: boolean; error?: string }> {
   // The shared locked writer (same proper-lockfile lock the launcher stamp
   // and permission-gate /allow take): the pre-migration version was an
@@ -126,15 +137,15 @@ async function writeSettings(
   });
   return res.ok ? { ok: true } : { ok: false, error: res.error };
 }
-function littleCoderSettings(): any {
+function littleCoderSettings(): SettingsDoc {
   const s = readSettings();
   s.little_coder ??= {};
-  return s;
+  return s as SettingsDoc;
 }
 function persistedBudget(
   key: "knowledgeTokenBudget" | "skillTokenBudget",
 ): number | undefined {
-  const lc = readSettings()?.little_coder ?? {};
+  const lc = (readSettings()?.little_coder ?? {}) as Record<string, unknown>;
   const snakeKey =
     key === "knowledgeTokenBudget"
       ? "knowledge_token_budget"
@@ -466,7 +477,10 @@ function listAllSkills(): string {
 export default function (pi: ExtensionAPI) {
   loadSkills();
 
-  const loadExplicitSkill = (skill: SkillEntry, ctx: any): void => {
+  const loadExplicitSkill = (
+    skill: SkillEntry,
+    ctx: ExtensionContext,
+  ): void => {
     pi.sendUserMessage(explicitSkillPrompt(skill), { deliverAs: "steer" });
     if (ctx.hasUI) ctx.ui.notify(`Loaded skill: ${skill.name}`, "info");
   };
@@ -638,7 +652,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_result", async (event) => {
-    const name = (event as any).toolName || (event as any).name;
+    const name = event.toolName || (event as { name?: string }).name;
     if (typeof name === "string") {
       const idx = recentToolCalls.indexOf(name);
       if (idx !== -1) recentToolCalls.splice(idx, 1);
@@ -646,7 +660,7 @@ export default function (pi: ExtensionAPI) {
       if (recentToolCalls.length > 8) recentToolCalls.length = 8;
     }
     lastFailedTool =
-      (event as any).isError === true && typeof name === "string" ? name : null;
+      event.isError === true && typeof name === "string" ? name : null;
   });
 
   pi.on("before_agent_start", async (event, ctx) => {

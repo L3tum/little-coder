@@ -1,8 +1,13 @@
 import type {
   KeybindingsManager,
   ReadonlyFooterDataProvider,
+  Theme,
 } from "@earendil-works/pi-coding-agent";
-import type { AutocompleteProvider, TUI } from "@earendil-works/pi-tui";
+import type {
+  AutocompleteProvider,
+  EditorTheme,
+  TUI,
+} from "@earendil-works/pi-tui";
 import {
   BashAutocompleteProvider,
   ModeAwareAutocompleteProvider,
@@ -94,7 +99,7 @@ export function createEditorSetup(
 
     const editorFactory = (
       tui: TUI,
-      editorTheme: any,
+      editorTheme: EditorTheme,
       keybindings: KeybindingsManager,
     ) => {
       const editor = new BashModeEditor(tui, editorTheme, keybindings, {
@@ -288,7 +293,7 @@ export function createEditorSetup(
     ctx.ui.setEditorComponent(editorFactory);
 
     ctx.ui.setFooter(
-      (tui: TUI, _theme: any, footerData: ReadonlyFooterDataProvider) => {
+      (tui: TUI, _theme: Theme, footerData: ReadonlyFooterDataProvider) => {
         state.footerDataRef = footerData;
         state.tuiRef = tui;
         deps.footerRepaint.install(footerData);

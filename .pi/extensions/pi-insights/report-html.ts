@@ -52,6 +52,7 @@ export function generateHTML(
           category: string;
           description: string;
           examples: string[];
+          severity?: string;
         }>;
         resolved?: Array<{ category: string; note: string }>;
         ongoing?: Array<{
@@ -305,7 +306,7 @@ ${
     ${(frictionSec?.ongoing ?? frictionSec?.categories ?? [])
       .map(
         (cat) => `<div class="friction-card">
-      <h3>${esc(cat.category)}${(cat as any).severity ? ` <span class="badge ${(cat as any).severity === "high" ? "red" : (cat as any).severity === "medium" ? "yellow" : "green"}">${(cat as any).severity}</span>` : ""}</h3>
+      <h3>${esc(cat.category)}${cat.severity === "high" || cat.severity === "medium" || cat.severity === "low" ? ` <span class="badge ${cat.severity === "high" ? "red" : cat.severity === "medium" ? "yellow" : "green"}">${esc(cat.severity)}</span>` : ""}</h3>
       <p>${esc(cat.description)}</p>
       <div class="examples">
         ${(cat.examples ?? []).map((ex) => `<div class="example">${esc(ex)}</div>`).join("")}

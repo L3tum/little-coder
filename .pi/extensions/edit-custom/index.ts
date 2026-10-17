@@ -1,8 +1,12 @@
 import {
   createEditToolDefinition,
+  type EditToolDetails,
+  type EditToolInput,
   type ExtensionAPI,
+  type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
+import type { Component } from "@earendil-works/pi-tui";
 
 export function normalizeEditArguments(args: unknown): unknown {
   if (!args || typeof args !== "object") return args;
@@ -77,50 +81,25 @@ export function normalizeEditArguments(args: unknown): unknown {
 export default function (pi: ExtensionAPI) {
   const base = createEditToolDefinition(process.cwd());
 
-  pi.registerTool({
-    ...base,
-    name: "edit",
-    label: "Edit",
-    description:
-      "Edit a single file using exact text replacement. Every edits[].old_string must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
-    promptSnippet:
-      "edit(path, edits): patch an existing file using exact old_string → new_string replacements.",
-    parameters: Type.Object({
-      path: Type.Optional(
-        Type.String({ description: "Path of the file to edit" }),
-      ),
-      file_path: Type.Optional(Type.String({ description: "Alias for path." })),
-      edits: Type.Optional(
-        Type.Array(
-          Type.Object({
-            old_string: Type.Optional(
-              Type.String({
-                description:
-                  "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].old_string in the same call.",
-              }),
-            ),
-            new_string: Type.Optional(
-              Type.String({
-                description: "Replacement text for this targeted edit.",
-              }),
-            ),
-            oldString: Type.Optional(Type.String()),
-            newString: Type.Optional(Type.String()),
-            old_text: Type.Optional(Type.String()),
-            new_text: Type.Optional(Type.String()),
-            oldText: Type.Optional(Type.String()),
-            newText: Type.Optional(Type.String()),
-          }),
-          {
-            description:
-              "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Alias keys oldString/old_text/oldText and newString/new_text/newText are accepted and normalized internally.",
-          },
-        ),
-      ),
-      edit: Type.Optional(
+  const editParams = Type.Object({
+    path: Type.Optional(
+      Type.String({ description: "Path of the file to edit" }),
+    ),
+    file_path: Type.Optional(Type.String({ description: "Alias for path." })),
+    edits: Type.Optional(
+      Type.Array(
         Type.Object({
-          old_string: Type.Optional(Type.String()),
-          new_string: Type.Optional(Type.String()),
+          old_string: Type.Optional(
+            Type.String({
+              description:
+                "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].old_string in the same call.",
+            }),
+          ),
+          new_string: Type.Optional(
+            Type.String({
+              description: "Replacement text for this targeted edit.",
+            }),
+          ),
           oldString: Type.Optional(Type.String()),
           newString: Type.Optional(Type.String()),
           old_text: Type.Optional(Type.String()),
@@ -128,33 +107,75 @@ export default function (pi: ExtensionAPI) {
           oldText: Type.Optional(Type.String()),
           newText: Type.Optional(Type.String()),
         }),
+        {
+          description:
+            "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Alias keys oldString/old_text/oldText and newString/new_text/newText are accepted and normalized internally.",
+        },
       ),
-      old_string: Type.Optional(Type.String()),
-      new_string: Type.Optional(Type.String()),
-      oldString: Type.Optional(Type.String()),
-      newString: Type.Optional(Type.String()),
-      old_text: Type.Optional(Type.String()),
-      new_text: Type.Optional(Type.String()),
-      oldText: Type.Optional(Type.String()),
-      newText: Type.Optional(Type.String()),
-    }),
+    ),
+    edit: Type.Optional(
+      Type.Object({
+        old_string: Type.Optional(Type.String()),
+        new_string: Type.Optional(Type.String()),
+        oldString: Type.Optional(Type.String()),
+        newString: Type.Optional(Type.String()),
+        old_text: Type.Optional(Type.String()),
+        new_text: Type.Optional(Type.String()),
+        oldText: Type.Optional(Type.String()),
+        newText: Type.Optional(Type.String()),
+      }),
+    ),
+    old_string: Type.Optional(Type.String()),
+    new_string: Type.Optional(Type.String()),
+    oldString: Type.Optional(Type.String()),
+    newString: Type.Optional(Type.String()),
+    old_text: Type.Optional(Type.String()),
+    new_text: Type.Optional(Type.String()),
+    oldText: Type.Optional(Type.String()),
+    newText: Type.Optional(Type.String()),
+  });
+
+  // Render-state type of the base edit tool (not re-exported from the package
+  // root), extracted from its renderResult context parameter.
+  type BaseRenderState = Parameters<
+    NonNullable<typeof base.renderResult>
+  >[3]["state"];
+  type CustomEditTool = ToolDefinition<
+    typeof editParams,
+    EditToolDetails | undefined,
+    BaseRenderState
+  >;
+
+  const customEditTool: CustomEditTool = {
+    ...base,
+    name: "edit",
+    label: "Edit",
+    description:
+      "Edit a single file using exact text replacement. Every edits[].old_string must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+    promptSnippet:
+      "edit(path, edits): patch an existing file using exact old_string → new_string replacements.",
+    parameters: editParams,
     prepareArguments(args: unknown) {
-      return normalizeEditArguments(args) as any;
+      return normalizeEditArguments(args) as EditToolInput;
     },
-    execute: base.execute as any,
-    renderCall(args: any, theme: any, context: any) {
-      const normalizedArgs = normalizeEditArguments(args) as any;
+    execute: base.execute as CustomEditTool["execute"],
+    renderCall(args, theme, context) {
+      const normalizedArgs = normalizeEditArguments(args) as EditToolInput;
       return base.renderCall?.(normalizedArgs, theme, {
         ...context,
         args: normalizedArgs,
-      });
+      }) as Component;
     },
-    renderResult(result: any, options: any, theme: any, context: any) {
-      const normalizedArgs = normalizeEditArguments(context.args) as any;
+    renderResult(result, options, theme, context) {
+      const normalizedArgs = normalizeEditArguments(
+        context.args,
+      ) as EditToolInput;
       return base.renderResult?.(result, options, theme, {
         ...context,
         args: normalizedArgs,
-      });
+      }) as Component;
     },
-  } as any);
+  };
+
+  pi.registerTool(customEditTool);
 }

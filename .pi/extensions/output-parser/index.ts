@@ -9,7 +9,18 @@ import { harnessIntervention } from "../_shared/intervention.ts";
 // extracted calls ARE detected, we log them via ctx.ui.notify and queue a
 // follow-up nudge for the next turn.
 
-function extractAssistantText(message: any): string {
+/** Minimal shape of a pi turn_end message that these helpers read: `content`
+ *  is either raw text or an array of content blocks (assistant messages
+ *  carry text/thinking/toolCall blocks; pi's full `TurnEndEvent["message"]`
+ *  union — including the UI-only custom message types — is assignable to
+ *  this, so no `any` is needed). */
+interface TurnMessage {
+  /** Present on every pi message type (user/assistant/toolResult/custom). */
+  role?: string;
+  content?: string | Array<{ type?: string; text?: string }>;
+}
+
+function extractAssistantText(message: TurnMessage | null | undefined): string {
   if (!message) return "";
   const content = message.content;
   if (typeof content === "string") return content;
@@ -22,15 +33,15 @@ function extractAssistantText(message: any): string {
   return "";
 }
 
-function hasNativeToolCalls(message: any): boolean {
+function hasNativeToolCalls(message: TurnMessage | null | undefined): boolean {
   const content = message?.content;
   if (!Array.isArray(content)) return false;
-  return content.some((c: any) => c?.type === "toolCall");
+  return content.some((c) => c?.type === "toolCall");
 }
 
 export default function (pi: ExtensionAPI) {
   pi.on("turn_end", async (event, ctx) => {
-    const message = (event as any).message;
+    const message = event.message;
     if (!message) return;
     // If pi already detected native tool calls, nothing to rescue.
     if (hasNativeToolCalls(message)) return;

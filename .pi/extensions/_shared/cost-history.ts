@@ -1,4 +1,4 @@
-import { discoverSessions } from "./session-history.ts";
+import { discoverSessions, type SessionTurn } from "./session-history.ts";
 
 export interface CostSummary {
   sessions: number;
@@ -17,11 +17,23 @@ export interface CostSummary {
   }>;
 }
 
+/**
+ * A SessionTurn plus the extra fields summarizeCosts reads defensively
+ * (parsed turns never carry them, but keeping the reads behavior-identical
+ * is cheaper than pruning them).
+ */
+type CostTurn = SessionTurn & {
+  usage?: { cost?: number };
+  message?: { cost?: number };
+  modelProvider?: string;
+  modelName?: string;
+};
+
 function numeric(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-function costFromTurn(turn: any): number {
+function costFromTurn(turn: CostTurn): number {
   return (
     numeric(turn.cost) ||
     numeric(turn.usage?.cost) ||
@@ -45,7 +57,7 @@ export function summarizeCosts(): CostSummary {
     const project = session.project || "unknown";
     projects[project] ??= { sessions: 0, cost: 0 };
     projects[project].sessions += 1;
-    for (const turn of session.turns as any[]) {
+    for (const turn of session.turns as CostTurn[]) {
       if (turn.toolName) {
         tools[turn.toolName] ??= { calls: 0 };
         tools[turn.toolName].calls += 1;

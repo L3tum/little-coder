@@ -41,18 +41,17 @@ export default tseslint.config(
       // Allow console (used in extensions for logging)
       "no-console": "off",
       // TypeScript-specific overrides
-      // no-explicit-any stays warn: 201 pre-existing violations make up the
-      // bulk of the 203-warning lint budget (see package.json / CI); the
-      // budget is ratcheted down as they are fixed, never up. ban-ts-comment
-      // currently fires zero but stays warn for the same ratchet reason.
-      // Both become error once existing violations are addressed.
+      // no-explicit-any and ban-ts-comment are error: the historical 203-
+      // warning budget (201 pre-existing anys + 2 unused vars) is fully
+      // burned down, so new violations are build-breaking from here on.
+      // Keep the ratchet: no budget creep, no rule downgrades.
       "@typescript-eslint/no-unused-vars": [
         "error",
         { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
       ],
-      "@typescript-eslint/no-explicit-any": "warn",
+      "@typescript-eslint/no-explicit-any": "error",
       "@typescript-eslint/no-require-imports": "error",
-      "@typescript-eslint/ban-ts-comment": "warn",
+      "@typescript-eslint/ban-ts-comment": "error",
       "@typescript-eslint/no-restricted-types": "off",
       "@typescript-eslint/no-unsafe-function-type": "error",
       "prefer-const": "error",

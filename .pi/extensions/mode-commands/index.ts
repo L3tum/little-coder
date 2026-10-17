@@ -404,7 +404,7 @@ export const DESLOP_HANDOFF_REMINDER =
   "POST-APPROVAL HANDOFF RULE in the deslop follow-up message above.";
 
 export default function (pi: ExtensionAPI) {
-  if (typeof (pi as any).on === "function") {
+  if (typeof pi.on === "function") {
     pi.on("before_agent_start", async () => {
       const handoffDue = handoffArmed && !handoffDelivered;
       // The handoff reminder must fire even when NO mode system prompt is

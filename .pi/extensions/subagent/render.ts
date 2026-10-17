@@ -71,6 +71,19 @@ function normalizeDelegationMode(raw: unknown): DelegationMode {
 
 type ThemeFg = (color: string, text: string) => string;
 
+/**
+ * The subagent tool args renderCall draws. Kept as a minimal structural
+ * shape (not the TypeBox schema's Static type) so render.ts stays import-
+ * independent of index.ts, which owns the schema. Satisfied structurally by
+ * Static<typeof SubagentParams> from the tool definition.
+ */
+interface SubagentCallArgs {
+  mode?: unknown;
+  agent?: string;
+  task?: string;
+  tasks?: Array<{ agent: string; task: string }>;
+}
+
 function formatToolCall(
   toolName: string,
   args: Record<string, unknown>,
@@ -185,7 +198,7 @@ function statusIcon(r: SingleResult, theme: { fg: ThemeFg }): string {
 // ---------------------------------------------------------------------------
 
 export function renderCall(
-  args: Record<string, any>,
+  args: SubagentCallArgs,
   theme: { fg: ThemeFg; bold: (s: string) => string },
   _context?: { state: Record<string, unknown>; invalidate: () => void },
 ): Text {

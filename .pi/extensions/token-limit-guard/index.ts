@@ -130,8 +130,8 @@ export function isTokenLimitError(message: string | undefined | null): boolean {
  *  stops are classified and compacted by pi-vcc's own overflow detection;
  *  `isTokenLimitError` (exported) remains the message matcher for those
  *  other error-turn consumers. */
-function isTokenLimitTurn(event: any): boolean {
-  const message = event?.message;
+function isTokenLimitTurn(event: { message?: object }): boolean {
+  const message = event?.message as { stopReason?: string } | undefined;
   if (!message) return false;
   return message.stopReason === "length";
 }

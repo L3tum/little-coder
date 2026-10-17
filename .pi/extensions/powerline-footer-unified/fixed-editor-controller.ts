@@ -1,4 +1,4 @@
-import type { TUI } from "@earendil-works/pi-tui";
+import type { Component, TUI } from "@earendil-works/pi-tui";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { renderFixedEditorCluster } from "./fixed-editor/cluster.ts";
 import type { FixedEditorClusterRender } from "./fixed-editor/cluster.ts";
@@ -20,13 +20,16 @@ export interface FixedEditorController {
 
 function findContainerWithChild(
   tui: TUI,
-  child: any,
-): { container: any; index: number } | null {
-  const children = Array.isArray(tui?.children) ? tui.children : [];
-  const index = children.findIndex(
-    (candidate: any) =>
-      Array.isArray(candidate?.children) && candidate.children.includes(child),
-  );
+  child: Component,
+): { container: Component; index: number } | null {
+  const children: Component[] = Array.isArray(tui?.children)
+    ? tui.children
+    : [];
+  const index = children.findIndex((candidate) => {
+    const nested = (candidate as { children?: unknown } | null | undefined)
+      ?.children;
+    return Array.isArray(nested) && nested.includes(child);
+  });
   if (index === -1) return null;
 
   return { container: children[index], index };
@@ -87,7 +90,11 @@ export function createFixedEditorController(
       );
     }
 
-    const tuiChildren = Array.isArray(tui.children) ? tui.children : [];
+    const tuiChildren: Array<Component | undefined> = Array.isArray(
+      tui.children,
+    )
+      ? tui.children
+      : [];
     state.fixedEditorContainer = editorContainerMatch.container;
     const statusContainerCandidate =
       tuiChildren[editorContainerMatch.index - 2] ?? null;

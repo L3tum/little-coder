@@ -4,8 +4,12 @@ import {
   DEFAULT_MAX_LINES,
   formatSize,
   truncateTail,
+  type TruncationResult,
 } from "@earendil-works/pi-coding-agent";
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+} from "@earendil-works/pi-coding-agent";
 import { randomBytes } from "node:crypto";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { tmpdir } from "node:os";
@@ -85,7 +89,7 @@ class OutputAccumulator {
     if (this.shouldUseTempFile()) this.ensureTempFile();
   }
 
-  snapshot(options: { persistIfTruncated?: boolean } = {}) {
+  snapshot(options: { persistIfTruncated?: boolean } = {}): OutputSnapshot {
     const tailTruncation = truncateTail(this.getSnapshotText(), {
       maxLines: this.maxLines,
       maxBytes: this.maxBytes,
@@ -198,6 +202,21 @@ class OutputAccumulator {
   }
 }
 
+/** Return shape of OutputAccumulator.snapshot(). */
+interface OutputSnapshot {
+  content: string;
+  truncation: TruncationResult;
+  fullOutputPath: string | undefined;
+}
+
+// Prepared bash tool arguments (matches the `parameters` schema of the
+// registered tool below).
+interface BashArgs {
+  command: string;
+  timeout?: number;
+  cwd?: string;
+}
+
 // ── configurable output limit ──────────────────────────────────────────────
 // `little_coder.bash_max_output_bytes` — max bytes of inline (tool-result)
 // bash output; beyond it the full output is persisted to a /tmp file. The
@@ -275,7 +294,7 @@ export function resolveWorkspaceCwd(
   return { ok: true, path: resolved };
 }
 
-export default function (pi: any) {
+export default function (pi: ExtensionAPI) {
   const base = createBashToolDefinition(process.cwd());
   const ops = createLocalBashOperations();
 
@@ -301,28 +320,27 @@ export default function (pi: any) {
         }),
       ),
     }),
-    prepareArguments(args: any) {
-      if (!args || typeof args !== "object") return args;
+    prepareArguments(args: unknown) {
+      if (!args || typeof args !== "object") return args as BashArgs;
+      const preparedArgs = args as Record<string, unknown>;
       return {
-        command: typeof args.command === "string" ? args.command : "",
-        timeout: typeof args.timeout === "number" ? args.timeout : undefined,
+        command:
+          typeof preparedArgs.command === "string" ? preparedArgs.command : "",
+        timeout:
+          typeof preparedArgs.timeout === "number"
+            ? preparedArgs.timeout
+            : undefined,
         cwd:
-          typeof args.cwd === "string"
-            ? args.cwd
-            : typeof args.workingDirectory === "string"
-              ? args.workingDirectory
-              : typeof args.working_directory === "string"
-                ? args.working_directory
+          typeof preparedArgs.cwd === "string"
+            ? preparedArgs.cwd
+            : typeof preparedArgs.workingDirectory === "string"
+              ? preparedArgs.workingDirectory
+              : typeof preparedArgs.working_directory === "string"
+                ? preparedArgs.working_directory
                 : undefined,
       };
     },
-    async execute(
-      _toolCallId: string,
-      input: any,
-      signal: AbortSignal,
-      onUpdate: any,
-      ctx: any,
-    ) {
+    async execute(_toolCallId, input, signal, onUpdate, ctx) {
       const chosenCwd = typeof input?.cwd === "string" ? input.cwd : "";
       const resolved = resolveWorkspaceCwd(chosenCwd, ctx.cwd);
       if (!resolved.ok) {
@@ -396,7 +414,10 @@ export default function (pi: any) {
         return snapshot;
       };
 
-      const formatOutput = (snapshot: any, emptyText = "(no output)") => {
+      const formatOutput = (
+        snapshot: OutputSnapshot,
+        emptyText = "(no output)",
+      ) => {
         const truncation = snapshot.truncation;
         let text = snapshot.content || emptyText;
         let details;

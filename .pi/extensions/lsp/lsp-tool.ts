@@ -26,8 +26,14 @@
  */
 
 import * as path from "node:path";
-import { StringEnum, Type, type Static } from "@earendil-works/pi-ai";
+import {
+  StringEnum,
+  Type,
+  type Static,
+  type TextContent,
+} from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { SignatureHelp } from "vscode-languageserver-protocol";
 import { Text } from "@earendil-works/pi-tui";
 import {
   getOrCreateManager,
@@ -166,12 +172,14 @@ type ExecuteArgs = {
 };
 
 function isAbortSignalLike(value: unknown): value is AbortSignal {
+  if (!value || typeof value !== "object") return false;
+  const signal = value as {
+    aborted?: unknown;
+    addEventListener?: unknown;
+  };
   return (
-    !!value &&
-    typeof value === "object" &&
-    "aborted" in value &&
-    typeof (value as any).aborted === "boolean" &&
-    typeof (value as any).addEventListener === "function"
+    typeof signal.aborted === "boolean" &&
+    typeof signal.addEventListener === "function"
   );
 }
 
@@ -179,7 +187,7 @@ function isContextLike(value: unknown): value is { cwd: string } {
   return (
     !!value &&
     typeof value === "object" &&
-    typeof (value as any).cwd === "string"
+    typeof (value as { cwd?: unknown }).cwd === "string"
   );
 }
 
@@ -231,15 +239,17 @@ function formatHover(contents: unknown): string {
   if (typeof contents === "string") return contents;
   if (Array.isArray(contents))
     return contents
-      .map((c) => (typeof c === "string" ? c : ((c as any)?.value ?? "")))
+      .map((c: unknown) =>
+        typeof c === "string" ? c : ((c as { value?: unknown })?.value ?? ""),
+      )
       .filter(Boolean)
       .join("\n\n");
   if (contents && typeof contents === "object" && "value" in contents)
-    return String((contents as any).value);
+    return String(contents.value);
   return "";
 }
 
-function formatSignature(help: any): string {
+function formatSignature(help: SignatureHelp | null | undefined): string {
   if (!help?.signatures?.length) return "No signature help available.";
   const sig = help.signatures[help.activeSignature ?? 0] ?? help.signatures[0];
   let text = sig.label ?? "Signature";
@@ -247,7 +257,7 @@ function formatSignature(help: any): string {
     text += `\n${typeof sig.documentation === "string" ? sig.documentation : (sig.documentation?.value ?? "")}`;
   if (sig.parameters?.length) {
     const params = sig.parameters
-      .map((p: any) =>
+      .map((p) =>
         typeof p.label === "string"
           ? p.label
           : Array.isArray(p.label)
@@ -260,7 +270,27 @@ function formatSignature(help: any): string {
   return text;
 }
 
-function formatWorkspaceEdit(edit: any, cwd?: string): string {
+/** Minimal structural view of a single WorkspaceEdit text edit. */
+type WorkspaceEditTextEdit = {
+  range: { start: { line: number; character: number } };
+  newText: string;
+};
+
+/**
+ * Minimal structural view of a WorkspaceEdit for display. The LSP
+ * `documentChanges` union also includes create/rename/delete entries,
+ * which the `textDocument?.uri` guard below skips.
+ */
+type WorkspaceEditLike = {
+  documentChanges?: Array<{
+    kind?: string;
+    textDocument?: { uri?: string };
+    edits?: WorkspaceEditTextEdit[];
+  }>;
+  changes?: { [uri: string]: WorkspaceEditTextEdit[] };
+};
+
+function formatWorkspaceEdit(edit: WorkspaceEditLike, cwd?: string): string {
   const lines: string[] = [];
 
   if (edit.documentChanges?.length) {
@@ -283,7 +313,7 @@ function formatWorkspaceEdit(edit: any, cwd?: string): string {
       const fp = uriToPath(uri);
       const display = cwd && path.isAbsolute(fp) ? path.relative(cwd, fp) : fp;
       lines.push(`${display}:`);
-      for (const e of edits as any[]) {
+      for (const e of edits) {
         const loc = `${e.range.start.line + 1}:${e.range.start.character + 1}`;
         lines.push(`  [${loc}] → "${e.newText}"`);
       }
@@ -293,9 +323,22 @@ function formatWorkspaceEdit(edit: any, cwd?: string): string {
   return lines.length ? lines.join("\n") : "No edits.";
 }
 
-function formatCodeActions(actions: any[]): string[] {
+/** Minimal structural view of a CodeAction or Command for display. */
+type CodeActionLike = {
+  title: string;
+  kind?: string;
+  isPreferred?: boolean;
+  command?: unknown;
+};
+
+function formatCodeActions(actions: CodeActionLike[]): string[] {
   return actions.map((a, i) => {
-    const title = a.title || a.command?.title || "Untitled action";
+    const command = a.command;
+    const commandTitle =
+      typeof command === "object" && command !== null
+        ? (command as { title?: string }).title
+        : undefined;
+    const title = a.title || commandTitle || "Untitled action";
     const kind = a.kind ? ` (${a.kind})` : "";
     const isPreferred = a.isPreferred ? " ★" : "";
     return `${i + 1}. ${title}${kind}${isPreferred}`;
@@ -462,8 +505,8 @@ Use bash to find files: find src -name "*.ts" -type f`,
               result.diagnostics,
               sevFilter,
             );
-            const payload = (result as any).unsupported
-              ? `Unsupported: ${(result as any).error || "No LSP for this file."}`
+            const payload = result.unsupported
+              ? `Unsupported: ${result.error || "No LSP for this file."}`
               : !result.receivedResponse
                 ? "Timeout: LSP server did not respond. Try again."
                 : filtered.length
@@ -618,8 +661,8 @@ Use bash to find files: find src -name "*.ts" -type f`,
       if (options.isPartial) return new Text("", 0, 0);
 
       const textContent =
-        (result.content?.find((c: any) => c.type === "text") as any)?.text ||
-        "";
+        result.content?.find((c): c is TextContent => c.type === "text")
+          ?.text || "";
       const lines = textContent.split("\n");
 
       let headerEnd = 0;

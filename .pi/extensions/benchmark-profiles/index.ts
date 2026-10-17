@@ -1,4 +1,7 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  BuildSystemPromptOptions,
+  ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 import { LittleCoderOptions } from "../_shared/little-coder-options.ts";
 import {
@@ -44,6 +47,16 @@ interface LittleCoderSettings {
   default_model_profile?: ModelProfile;
   model_profiles?: Record<string, ModelProfile>;
 }
+
+/**
+ * systemPromptOptions as this extension writes it: pi's typed build options
+ * plus the `littleCoder` carrier bag the sibling extensions read back (see
+ * _shared/little-coder-options.ts). The bag is written from user settings,
+ * so it stays unknown-indexed (the key-by-key fallback merge needs it).
+ */
+type LittleCoderSystemPromptOptions = BuildSystemPromptOptions & {
+  littleCoder?: LittleCoderOptions & Record<string, unknown>;
+};
 
 // Normalize the separator between model-name segments so a profile key written
 // with hyphens (`llamacpp/qwen3.6-35b-a3b`) matches a runtime model id that uses
@@ -281,14 +294,19 @@ export default function (pi: ExtensionAPI) {
     const profile = resolveProfileCached(key, cwd);
 
     const eventAny = event as unknown as {
-      systemPromptOptions?: Record<string, any>;
+      systemPromptOptions?: LittleCoderSystemPromptOptions;
     };
-    const opts = eventAny.systemPromptOptions ?? {};
+    const opts: LittleCoderSystemPromptOptions =
+      eventAny.systemPromptOptions ?? ({} as LittleCoderSystemPromptOptions);
     const resolved = toLittleCoderOptions(profile) as LittleCoderOptions;
 
     // Merge; existing (set by other extensions earlier) wins over defaults
     // from this profile, but undefined existing values fall back.
-    opts.littleCoder = { ...resolved, ...(opts.littleCoder ?? {}) };
+    const existingLittleCoder: Record<string, unknown> = opts.littleCoder ?? {};
+    opts.littleCoder = {
+      ...resolved,
+      ...existingLittleCoder,
+    } as LittleCoderOptions & Record<string, unknown>;
     // Re-copy so undefined existing values don't overwrite resolved values
     for (const [k, v] of Object.entries(resolved)) {
       if (opts.littleCoder[k] === undefined) opts.littleCoder[k] = v;
@@ -297,7 +315,7 @@ export default function (pi: ExtensionAPI) {
     // Context budget follows the model's live registered window (the same
     // window pi displays and read-guard reads), not a hardcoded settings value.
     // An explicit profile/benchmark context_limit still wins; 32k is the floor.
-    const modelWindow = Number((model as any)?.contextWindow);
+    const modelWindow = Number(model?.contextWindow);
     opts.littleCoder.contextLimit = resolveContextLimit(
       profile.context_limit,
       modelWindow,

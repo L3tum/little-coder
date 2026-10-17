@@ -43,8 +43,8 @@ function editRecipe(resolved: string): string {
 // instead so it applies regardless of which write implementation executes.
 export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
-    if (String((event as any).toolName ?? "").toLowerCase() !== "write") return;
-    const input = ((event as any).input ?? {}) as Record<string, unknown>;
+    if (String(event.toolName ?? "").toLowerCase() !== "write") return;
+    const input = (event.input ?? {}) as Record<string, unknown>;
     const key = pathKey(input);
     if (!key) return;
 

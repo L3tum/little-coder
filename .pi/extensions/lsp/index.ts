@@ -18,6 +18,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import { execFileSync } from "node:child_process";
 import {
+  type AgentEndEvent,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -258,6 +259,10 @@ export default function (pi: ExtensionAPI) {
     return MODE_LABELS[mode];
   }
 
+  // Minimal shape for a text content block; message content is duck-typed
+  // because custom messages may carry string-or-block content.
+  type TextBlockItem = { type?: string; text?: string };
+
   function messageContentToText(content: unknown): string {
     if (typeof content === "string") return content;
     if (Array.isArray(content)) {
@@ -266,8 +271,8 @@ export default function (pi: ExtensionAPI) {
           item &&
           typeof item === "object" &&
           "type" in item &&
-          (item as any).type === "text"
-            ? String((item as any).text ?? "")
+          (item as TextBlockItem).type === "text"
+            ? String((item as TextBlockItem).text ?? "")
             : "",
         )
         .filter(Boolean)
@@ -315,7 +320,7 @@ export default function (pi: ExtensionAPI) {
       void shutdownLspServersForIdle();
     }, LSP_IDLE_SHUTDOWN_MS);
 
-    (idleShutdownTimer as any).unref?.();
+    idleShutdownTimer.unref?.();
   }
 
   function updateLspStatus(): void {
@@ -685,15 +690,14 @@ export default function (pi: ExtensionAPI) {
     touchedFiles.clear();
   });
 
-  function agentWasAborted(event: any): boolean {
+  function agentWasAborted(event: AgentEndEvent): boolean {
     const messages = Array.isArray(event?.messages) ? event.messages : [];
     return messages.some(
-      (m: any) =>
+      (m) =>
         m &&
         typeof m === "object" &&
-        (m as any).role === "assistant" &&
-        ((m as any).stopReason === "aborted" ||
-          (m as any).stopReason === "error"),
+        m.role === "assistant" &&
+        (m.stopReason === "aborted" || m.stopReason === "error"),
     );
   }
 

@@ -13,7 +13,10 @@
  *   - fork: child gets a forked snapshot of current session context + task prompt.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentToolResult,
+  ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -311,6 +314,29 @@ function delegationErrorPreview(r: SingleResult): string | undefined {
   const text = (r.errorMessage ?? r.stderr ?? "").trim();
   return text ? text.slice(0, 200) : undefined;
 }
+
+/**
+ * Progress callback carried through the subagent tool's execute path.
+ * Uses the SDK's result shape at `unknown` details so the execute
+ * signature's AgentToolUpdateCallback<unknown> passes through as-is.
+ */
+type SubagentOnUpdate = (partial: AgentToolResult<unknown>) => void;
+
+/**
+ * Structural twin of the OnUpdateCallback runner.ts declares locally
+ * (runner.ts cannot import pi-agent-core — it is not always installed —
+ * so it defines a minimal AgentToolResult with optional details and a
+ * plain usage bag). That shape and the SDK's are mutually unassignable
+ * under strict mode (details optional vs required; usage bag vs Usage),
+ * so the callback is narrowed once at the runAgent boundary, where
+ * runner.ts only ever calls it with its own shape.
+ */
+type RunnerOnUpdate = (partial: {
+  content: Array<{ type: "text"; text: string }>;
+  details?: SubagentDetails;
+  isError?: boolean;
+  usage?: Record<string, number>;
+}) => void;
 
 function makeDetailsFactory(
   projectAgentsDir: string | null,
@@ -768,7 +794,8 @@ Use --spawn from a parent session, or re-run with the subagent tool (preventCycl
           ctx.sessionManager,
           ctx.signal,
           (partial) => {
-            const r = partial?.details?.results?.[0];
+            const r = (partial?.details as SubagentDetails | undefined)
+              ?.results?.[0];
             if (r) progress.activity(agent.name, activityLine(r));
           },
           makeDetails,
@@ -1304,7 +1331,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
     defaultCwd: string,
     sessionManager: SessionSnapshotSource,
     signal: AbortSignal | undefined,
-    onUpdate: ((partial: any) => void) | undefined,
+    onUpdate: SubagentOnUpdate | undefined,
     makeDetails: ReturnType<typeof makeDetailsFactory>,
   ): Promise<SingleResult> {
     // Spawn-mode sidecar transcript (undefined for fork / in-memory sessions);
@@ -1330,7 +1357,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
       maxDepth,
       preventCycles,
       signal,
-      onUpdate,
+      onUpdate: onUpdate as unknown as RunnerOnUpdate | undefined,
       makeDetails: makeDetails("single"),
     });
     // Classified once (the result object is immutable, so a second call would
@@ -1362,7 +1389,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
     defaultCwd: string,
     sessionManager: SessionSnapshotSource,
     signal: AbortSignal | undefined,
-    onUpdate: ((partial: any) => void) | undefined,
+    onUpdate: SubagentOnUpdate | undefined,
     makeDetails: ReturnType<typeof makeDetailsFactory>,
   ) {
     const result = await performSingleRun(
@@ -1410,7 +1437,7 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
     defaultCwd: string,
     sessionManager: SessionSnapshotSource,
     signal: AbortSignal | undefined,
-    onUpdate: ((partial: any) => void) | undefined,
+    onUpdate: SubagentOnUpdate | undefined,
     makeDetails: ReturnType<typeof makeDetailsFactory>,
   ) {
     if (tasks.length > MAX_SUBAGENT_PARALLEL_TASKS) {

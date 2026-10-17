@@ -3,15 +3,25 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { statSync } from "node:fs";
+import { getHeapStatistics } from "node:v8";
 
 import {
   IN_MEMORY_ESTIMATE_FACTOR,
+  emptyMeasure,
   formatBytes,
+  formatMemoryReport,
   measureEntries,
   shouldWarn,
   warnMessage,
+  type StoreMeasure,
 } from "./meter.ts";
+import { listSubprocesses } from "../_shared/subprocess.js";
 import { parseBoolean } from "../subagent/depth.js";
+// The effective child-process concurrency: the configured global cap
+// (little_coder.max_concurrency) lowered by the free-RAM budget. /memory
+// uses it to surface the worst-case tree (heap limit × concurrency).
+import { effectiveMaxConcurrency } from "../_shared/concurrency.mjs";
+import { getMaxConcurrency } from "../_shared/little-coder-settings.mjs";
 
 /**
  * session-store-meter
@@ -37,6 +47,11 @@ import { parseBoolean } from "../subagent/depth.js";
  *     store; history stays searchable via /pi-vcc-recall."
  *   - `/store` command: entry count, serialized vs in-memory size, per-type
  *     breakdown, session file path.
+ *   - `/memory` command: this process's memory (rss/heap/heap limit via
+ *     v8.heap_size_limit — shows the effective --max-old-space-size cap),
+ *     the same session-store estimate /store shows, and the live tracked
+ *     child processes (name/pid/age) from the shared subprocess registry
+ *     (`globalThis.__littleCoderSubprocessRegistry`). No new env vars.
  *
  * Opt out with LITTLE_CODER_NO_SESSION_STORE_METER=1.
  */
@@ -145,6 +160,21 @@ export default function (pi: ExtensionAPI): void {
     refresh(ctx, force);
   }
 
+  /**
+   * Measure the live session store (best-effort — never disturbs the agent).
+   * Shared estimate path for both /store and /memory: serialized bytes of
+   * the in-memory entries, × IN_MEMORY_ESTIMATE_FACTOR at the call site.
+   */
+  function measureStore(ctx: ExtensionContext): StoreMeasure {
+    try {
+      const entries = ctx.sessionManager.getEntries() as readonly unknown[];
+      if (Array.isArray(entries)) return measureEntries(entries);
+    } catch {
+      // measurement is best-effort
+    }
+    return emptyMeasure();
+  }
+
   pi.on("session_start", (_event, ctx) => reset(ctx, true));
 
   // Store only grows while entries land: update as tool results arrive
@@ -185,13 +215,7 @@ export default function (pi: ExtensionAPI): void {
         // leave zeros
       }
 
-      let entries: readonly unknown[] = [];
-      try {
-        entries = ctx.sessionManager.getEntries() as readonly unknown[];
-      } catch {
-        // measurement is best-effort
-      }
-      const m = measureEntries(entries);
+      const m = measureStore(ctx);
       const memEstimate = Math.round(m.bytes * IN_MEMORY_ESTIMATE_FACTOR);
 
       const byType = Object.entries(m.byType)
@@ -212,6 +236,45 @@ export default function (pi: ExtensionAPI): void {
         sessionFile ? `  file ${sessionFile}` : "  file (not available)",
         "  /new releases it; history stays searchable via /pi-vcc-recall.",
       ];
+      ctx.ui.notify(lines.join("\n"), "info");
+    },
+  });
+
+  pi.registerCommand("memory", {
+    description:
+      "Show this process's memory: rss/heap/heap limit, session-store estimate, and live tracked children",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) return;
+
+      const memoryUsage = process.memoryUsage();
+      let heapLimit = 0;
+      try {
+        heapLimit = getHeapStatistics().heap_size_limit;
+      } catch {
+        heapLimit = 0; // v8 should always be present; degrade gracefully
+      }
+
+      // Same estimate path as /store (live entries × IN_MEMORY_ESTIMATE_FACTOR).
+      const storeEstimate = Math.round(
+        measureStore(ctx).bytes * IN_MEMORY_ESTIMATE_FACTOR,
+      );
+
+      // Live children from the shared (globalThis-backed) subprocess
+      // registry: name + pid + elapsed only — never output contents.
+      const now = Date.now();
+      const children = listSubprocesses().map((e) => ({
+        name: e.name,
+        pid: e.pid,
+        elapsedMs: now - e.startedAt,
+      }));
+
+      const lines = formatMemoryReport(
+        memoryUsage,
+        heapLimit,
+        storeEstimate,
+        children,
+        effectiveMaxConcurrency(getMaxConcurrency()),
+      );
       ctx.ui.notify(lines.join("\n"), "info");
     },
   });

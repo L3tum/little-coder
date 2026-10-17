@@ -5,7 +5,6 @@ import { resolveDelegationDepthConfig } from "./depth.js";
 // single delegation gate; it resolves maxDepth with the precedence
 // argv > runtime flag > env > default, and currentDepth from the env the
 // runner propagates to children.
-type FakePi = { getFlag: (name: string) => unknown };
 
 const ENV_KEYS = [
   "PI_SUBAGENT_DEPTH",

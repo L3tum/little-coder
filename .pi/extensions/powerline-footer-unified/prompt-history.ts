@@ -10,6 +10,15 @@ const PROMPT_HISTORY_STATE_KEY = Symbol.for("powerlinePromptHistoryState");
 
 type PromptHistoryState = { savedPromptHistory: string[] };
 
+// Structural surface of the editor needed by the prompt-history helpers.
+// pi's Editor keeps `history`/`addToHistory` private, so the helpers work
+// against this minimal shape instead of the class type.
+interface PromptHistoryEditor {
+  history?: unknown;
+  addToHistory?: (text: string) => void;
+  [key: symbol]: unknown;
+}
+
 function isPromptHistoryState(value: unknown): value is PromptHistoryState {
   return (
     isRecord(value) &&
@@ -29,8 +38,8 @@ export function getPromptHistoryState(): PromptHistoryState {
   return state;
 }
 
-export function readPromptHistory(editor: any): string[] {
-  const history = editor?.history;
+export function readPromptHistory(editor: unknown): string[] {
+  const history = (editor as PromptHistoryEditor | null | undefined)?.history;
   if (!Array.isArray(history)) return [];
 
   const normalized: string[] = [];
@@ -47,35 +56,38 @@ export function readPromptHistory(editor: any): string[] {
   return normalized;
 }
 
-export function snapshotPromptHistory(editor: any): void {
+export function snapshotPromptHistory(editor: unknown): void {
   const history = readPromptHistory(editor);
   if (history.length > 0) {
     getPromptHistoryState().savedPromptHistory = [...history];
   }
 }
 
-export function restorePromptHistory(editor: any): void {
+export function restorePromptHistory(editor: unknown): void {
   const { savedPromptHistory } = getPromptHistoryState();
-  if (!savedPromptHistory.length || typeof editor?.addToHistory !== "function")
-    return;
+  const addToHistory = (editor as PromptHistoryEditor | null | undefined)
+    ?.addToHistory;
+  if (!savedPromptHistory.length || typeof addToHistory !== "function") return;
 
   for (let i = savedPromptHistory.length - 1; i >= 0; i--) {
-    editor.addToHistory(savedPromptHistory[i]);
+    addToHistory(savedPromptHistory[i]);
   }
 }
 
-export function trackPromptHistory(editor: any): void {
-  if (!editor || typeof editor.addToHistory !== "function") return;
-  if (editor[PROMPT_HISTORY_TRACKED]) {
+export function trackPromptHistory(editor: unknown): void {
+  if (!editor) return;
+  const target = editor as PromptHistoryEditor;
+  if (typeof target.addToHistory !== "function") return;
+  if (target[PROMPT_HISTORY_TRACKED]) {
     snapshotPromptHistory(editor);
     return;
   }
 
-  const originalAddToHistory = editor.addToHistory.bind(editor);
-  editor.addToHistory = (text: string) => {
+  const originalAddToHistory = target.addToHistory.bind(target);
+  target.addToHistory = (text: string) => {
     originalAddToHistory(text);
     snapshotPromptHistory(editor);
   };
-  editor[PROMPT_HISTORY_TRACKED] = true;
+  target[PROMPT_HISTORY_TRACKED] = true;
   snapshotPromptHistory(editor);
 }

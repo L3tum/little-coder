@@ -1,5 +1,21 @@
-import { existsSync, realpathSync, readdirSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+// ---------------------------------------------------------------------------
+// Shared spawn/AGENTS.md policy
+// ---------------------------------------------------------------------------
+// The heap cap (LITTLE_CODER_MAX_OLD_SPACE_MB) and the base-vs-project
+// AGENTS.md guard live in .pi/extensions/_shared/process-policy.mjs — a
+// neutral shared module so NO extension layer imports from bin/ (the old
+// runner/inspect -> bin/launcher-helpers.mjs imports were a layering
+// inversion). Re-exported here so the launcher's import surface is
+// unchanged.
+export {
+  defaultOldSpaceMb,
+  heapCapArg,
+  resolveMaxOldSpaceMb,
+  shouldAppendSystemPrompt,
+} from "../.pi/extensions/_shared/process-policy.mjs";
 
 // Renders the LITTLE_CODER_TIMING=1 launcher phase line:
 //   little-coder launch timing: discovery=3ms updatecheck=0ms updateprompt=0ms settings=1ms spawn=5ms total=12ms
@@ -34,16 +50,6 @@ export function isBrandingExtensionPath(path) {
   return /(?:^|[/\\])\.pi[/\\]extensions[/\\]branding[/\\]index\.ts$/.test(
     path,
   );
-}
-
-export function shouldAppendSystemPrompt(systemPromptPath, appendPromptPath) {
-  if (!appendPromptPath || !existsSync(appendPromptPath)) return false;
-  if (!systemPromptPath || !existsSync(systemPromptPath)) return true;
-  try {
-    return realpathSync(systemPromptPath) !== realpathSync(appendPromptPath);
-  } catch {
-    return resolve(systemPromptPath) !== resolve(appendPromptPath);
-  }
 }
 
 export function discoverBundledExtensionArgs(
