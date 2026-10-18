@@ -116,7 +116,7 @@ export interface DelegationEntryData {
 /** Data shape of a `pipeline:run-state` entry. */
 export interface RunStateEntryData {
   runId: string;
-  /** Command discriminator: "review" | "review-quick" | "review-focused" | "review-project" | "deep-plan". */
+  /** Command discriminator: "review" | "review-quick" | "review-project" | "deep-plan" (legacy ledger runs of the removed /review-focused command may still say "review-focused"). */
   command: string;
   /** "start" | a phase label | "resume" | "end". */
   phase: string;
@@ -1148,9 +1148,9 @@ export function ensureDelegationDir(
 
 /** Facts a recovery notice needs (the in-session and on-restart sites). */
 export interface PipelineRecoveryFacts {
-  /** Ledger command: "deep-plan" | "review" | "review-quick" | "review-focused" | "review-project" | "workflow". */
+  /** Ledger command: "deep-plan" | "review" | "review-quick" | "review-project" | "workflow" (legacy ledger runs of the removed /review-focused command may still say "review-focused"). */
   command: string;
-  /** Display label: the deep-plan prompt preview / focus preview / "themed code review". */
+  /** Display label: the deep-plan prompt preview / focused-review label ("focused themed code review on: ...") / "themed code review" / "quick code review". */
   label?: string;
   runId: string;
   /** Last phase reached: "start" (nothing completed) or a phase label. */
@@ -1188,15 +1188,29 @@ export function freshRestartCommand(
   command: string,
   commandArgs?: string,
 ): string {
-  if (command === "deep-plan" || command === "review-focused") {
-    const arg = (commandArgs ?? "").trim();
+  const arg = (commandArgs ?? "").trim();
+  // The former /review-focused command was merged into /review with an
+  // optional focus: legacy ledger runs of it restart with the merged form.
+  const restart = command === "review-focused" ? "review" : command;
+  // deep-plan's prompt and (legacy) review-focused's focus are REQUIRED
+  // arguments; /review and /review-quick take the focus OPTIONALLY. Embed
+  // the recorded argument (previewed — a truncated preview is still
+  // recognizable, and the primary recovery path is the resume, which never
+  // needs the argument typed); a run recorded before resume support (no
+  // argument) gets a placeholder instead. Runs whose command takes no
+  // argument restart bare.
+  if (
+    command === "deep-plan" ||
+    command === "review-focused" ||
+    ((command === "review" || command === "review-quick") && arg)
+  ) {
     if (!arg)
-      return `/${command} <${command === "deep-plan" ? "prompt" : "focus"}>`;
+      return `/${restart} <${command === "deep-plan" ? "prompt" : "focus"}>`;
     const preview =
       arg.length <= RECOVERY_ARGS_PREVIEW_MAX
         ? arg
         : arg.slice(0, RECOVERY_ARGS_PREVIEW_MAX) + "…";
-    return `/${command} "${preview}"`;
+    return `/${restart} "${preview}"`;
   }
   // The deslop scope is recorded in commandArgs; map it back to the command
   // that reproduces it (an unknown/missing value fails safe to the
@@ -1219,15 +1233,23 @@ function recoveryDisplay(command: string, label?: string): string {
     case "deep-plan":
       return label ? `Deep plan "${label}"` : "Deep plan";
     case "review-focused":
+      // Legacy: the removed /review-focused command (merged into /review
+      // <focus>); old ledger runs still display with the former label.
       return label
         ? `Focused themed review on: "${label}"`
         : "Focused themed review";
     case "review-project":
       return "Project-wide themed review";
     case "review-quick":
-      return "Quick code review";
+      // A focused /review-quick run records label "focused quick code
+      // review on: ..." — show it (a bare run's label is "quick code
+      // review", indistinguishable from the fallback).
+      return label?.startsWith("focused") ? label : "Quick code review";
     case "review":
-      return "Themed code review";
+      // A focused /review run records label "focused themed code review
+      // on: ..." — show it (a bare run's label is "themed code review",
+      // indistinguishable from the fallback).
+      return label?.startsWith("focused") ? label : "Themed code review";
     case "workflow":
       return label ? `Workflow "${label}"` : "Workflow";
     default:

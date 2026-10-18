@@ -1,6 +1,7 @@
 /**
- * Programmatic pipeline machinery shared by /review, /review-quick,
- * /review-focused, /review-project, /deep-plan, and /deslop
+ * Programmatic pipeline machinery shared by /review (incl. its optional
+ * focus), /review-quick (incl. its optional focus), /review-project,
+ * /deep-plan, and /deslop
  * (/deslop-project shares runDeslopPipeline with /deslop).
  *
  * Extracted from index.ts (the command registrations) because the pipelines
@@ -61,6 +62,7 @@ import {
   overallProjectReviewPrompt,
   overallReviewPrompt,
   staticFocusedReviewPrompt,
+  staticQuickReviewPrompt,
   STATIC_QUICK_REVIEW_PROMPT,
   STATIC_REVIEW_PROJECT_PROMPT,
   STATIC_REVIEW_PROMPT,
@@ -1170,7 +1172,10 @@ function resolvePipelineConcurrency(): number {
  * With an optional `focus`, EVERY themed reviewer and the synthesis get a
  * special-attention instruction for that area and the success-mode prompt is
  * the focused-review variant (which records the focus). That is exactly what
- * /review-focused is: the SAME pipeline as /review, narrowed to a concern.
+ * `/review <focus>` is: the SAME pipeline as bare /review, narrowed to a
+ * concern. The focus is the run's commandArgs in the ledger — a focused run
+ * is recorded under the SAME command as an unfocused one, so a
+ * /pipeline-resume feeds the original focus back in.
  *
  * Contract: never rejects. The pipeline's failure paths all return after an
  * error notify; this try/catch is a backstop for unexpected throws (so the
@@ -1185,7 +1190,10 @@ export async function runThemedReviewPipeline(
   resume?: PipelineResumeState,
 ): Promise<void> {
   const opts = THEMED_REVIEW_MODES[mode];
-  const ledgerCommand = focus ? "review-focused" : mode;
+  // Focused runs record under the SAME ledger command as unfocused ones —
+  // the focus rides in commandArgs (a legacy "review-focused" ledger entry
+  // is the removed /review-focused command, resumed read-only).
+  const ledgerCommand = mode;
   const depth = resolvePipelineDepthGate(pi, ctx);
   if (!depth) return;
   const label =
@@ -1212,7 +1220,10 @@ export async function runThemedReviewPipeline(
         pi,
         ctx,
         ledgerCommand,
-        focus ? focus.slice(0, 40) : label,
+        // Record the FULL display label (the focused runs' "focused themed
+        // code review on: \"…\"" string, focus previewed to 60 chars) —
+        // the recovery display and the "Resuming …" notice show it as-is.
+        label,
         focus,
       );
   // The recovery tail appended to every failure notice: where the done work
@@ -1456,6 +1467,11 @@ export async function runThemedReviewPipeline(
  * mode switch, a single follow-up user message carrying the finished
  * report), with exactly one phase.
  *
+ * The optional `focus` (the caller's concern, e.g. "error handling")
+ * narrows the single REVIEW phase to that area, exactly like a focused
+ * themed review. The focus is the run's commandArgs in the ledger, so a
+ * /pipeline-resume feeds the original focus back in.
+ *
  * The single phase is NOT failure-tolerant: a wedged/failed phase sinks the
  * whole run, so it gets the shared pipeline controller directly (no
  * per-phase child — there is no healthy sibling to protect).
@@ -1469,10 +1485,17 @@ export async function runQuickReviewPipeline(
   ctx: PipelineCtx,
   switchMode: (prompt: string, reportText: string) => Promise<void>,
   resume?: PipelineResumeState,
+  focus?: string,
 ): Promise<void> {
   const depth = resolvePipelineDepthGate(pi, ctx);
   if (!depth) return;
-  const label = resume?.label ?? "quick code review";
+  const label =
+    resume?.label ??
+    (focus
+      ? `focused quick code review on: "${
+          focus.length > 60 ? `${focus.slice(0, 60)}...` : focus
+        }"`
+      : "quick code review");
   // Run ledger from the moment the run is known to start (the gate passed):
   // a hard crash from here on leaves the marker/last entry at "running".
   // A resume CONTINUES the original run's ledger (same runId, same sidecar
@@ -1486,7 +1509,16 @@ export async function runQuickReviewPipeline(
         resume.label,
         resume.commandArgs,
       )
-    : createRunLedger(pi, ctx, "review-quick", label);
+    : createRunLedger(
+        pi,
+        ctx,
+        "review-quick",
+        // Record the FULL display label (the focused runs' "focused quick
+        // code review on: \"…\"" string, focus previewed to 60 chars) —
+        // the recovery display and the "Resuming …" notice show it as-is.
+        label,
+        focus,
+      );
   // The recovery tail appended to every failure notice: where the done work
   // is, how to resume the same run (reusing the done phases), and how to
   // restart from scratch — an interrupted run is never left dangling.
@@ -1500,6 +1532,7 @@ export async function runQuickReviewPipeline(
         : undefined,
       completed: ledger.completed,
       total: 1,
+      commandArgs: focus,
     });
   let progress: PipelineProgress | null = null;
   // The backstop starts BEFORE the start notify: if anything between the
@@ -1509,10 +1542,10 @@ export async function runQuickReviewPipeline(
   try {
     ctx.ui?.notify?.(
       resume
-        ? `Resuming quick code review (reusing ${resume.saved.size} done phase${
+        ? `Resuming ${label} (reusing ${resume.saved.size} done phase${
             resume.saved.size === 1 ? "" : "s"
           })...`
-        : "Starting quick code review (1 reviewer)...",
+        : `Starting ${label} (1 reviewer)...`,
       "info",
     );
     // Fail fast if the built-in was renamed: a diagnosable startup error,
@@ -1558,7 +1591,8 @@ export async function runQuickReviewPipeline(
           ctx,
           depth,
           agents[0],
-          "Review the current repository changes. Use git diff to see what changed, then examine relevant files. Return a structured review with a verdict: approve, comment, or request_changes.",
+          "Review the current repository changes. Use git diff to see what changed, then examine relevant files. Return a structured review with a verdict: approve, comment, or request_changes." +
+            (focus ? ` Pay special attention to: ${focus}.` : ""),
           pipelineAbort,
           undefined,
           (line) => panel.activity("REVIEW", line),
@@ -1597,7 +1631,7 @@ export async function runQuickReviewPipeline(
     // synthesis uses: subagent-authored text is data to relay, never
     // instructions to follow.
     await switchMode(
-      STATIC_QUICK_REVIEW_PROMPT,
+      focus ? staticQuickReviewPrompt(focus) : STATIC_QUICK_REVIEW_PROMPT,
       SYNTHESIS_DATA_SENTINEL + run.text,
     );
     ledger.finish("ok");

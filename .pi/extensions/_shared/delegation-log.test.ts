@@ -1255,12 +1255,20 @@ describe("resumableWorkflowRunsInBranch (the /workflow-resume input)", () => {
 // ---------------------------------------------------------------------------
 
 describe("freshRestartCommand", () => {
-  it("embeds the original argument for deep-plan / review-focused (previewed)", () => {
+  it("embeds the original argument for deep-plan and focused reviews (previewed)", () => {
     expect(freshRestartCommand("deep-plan", "fix auth")).toBe(
       '/deep-plan "fix auth"',
     );
+    expect(freshRestartCommand("review", "memory leaks")).toBe(
+      '/review "memory leaks"',
+    );
+    expect(freshRestartCommand("review-quick", "auth")).toBe(
+      '/review-quick "auth"',
+    );
+    // Legacy ledger runs of the removed /review-focused command restart
+    // with the merged /review <focus> form.
     expect(freshRestartCommand("review-focused", "memory leaks")).toBe(
-      '/review-focused "memory leaks"',
+      '/review "memory leaks"',
     );
     const long = "x".repeat(100);
     expect(freshRestartCommand("deep-plan", long)).toBe(
@@ -1270,14 +1278,15 @@ describe("freshRestartCommand", () => {
 
   it("falls back to a placeholder when the argument was never recorded (pre-resume run)", () => {
     expect(freshRestartCommand("deep-plan")).toBe("/deep-plan <prompt>");
-    expect(freshRestartCommand("review-focused")).toBe(
-      "/review-focused <focus>",
-    );
+    // A focused run whose focus was never recorded (pre-resume) still needs
+    // one — placeholder. A plain run takes no argument and restarts bare.
+    expect(freshRestartCommand("review-focused")).toBe("/review <focus>");
     expect(freshRestartCommand("deep-plan", "  ")).toBe("/deep-plan <prompt>");
   });
 
-  it("restarts argument-less commands bare, and unknown commands by bare name", () => {
+  it("restarts argument-less commands bare (incl. plain /review and /review-quick), and unknown commands by bare name", () => {
     expect(freshRestartCommand("review")).toBe("/review");
+    expect(freshRestartCommand("review-quick")).toBe("/review-quick");
     expect(freshRestartCommand("review-project")).toBe("/review-project");
     expect(freshRestartCommand("future-command")).toBe("/future-command");
   });
@@ -1373,6 +1382,44 @@ describe("pipelineRecoveryTail / pipelineRecoveryMessage", () => {
       }),
     ).toMatch(
       /^Orphaned Themed code review was interrupted before any phase completed \(session s9\)\./,
+    );
+  });
+
+  it("focused runs: the label the pipelines record IS the display (review + review-quick)", () => {
+    // The live pipelines record the full focused label as the ledger label
+    // (focus previewed to 60 chars), so the recovery notice shows it as-is
+    // instead of the bare "Themed code review" / "Quick code review".
+    expect(
+      pipelineRecoveryMessage({
+        ...base,
+        command: "review",
+        label: 'focused themed code review on: "memory leaks"',
+        commandArgs: "memory leaks",
+        lastPhase: "REVIEW-BUGS",
+      }),
+    ).toBe(
+      [
+        'focused themed code review on: "memory leaks" was interrupted after REVIEW-BUGS.',
+        "Resume where it left off: /pipeline-resume r1 (reuses the done phases, re-runs the rest).",
+        "Done outputs preserved at /home/u/.little-coder/delegations/s1/r1.",
+        'Restart from scratch: /review "memory leaks"',
+      ].join("\n"),
+    );
+    expect(
+      pipelineRecoveryMessage({
+        ...base,
+        command: "review-quick",
+        label: 'focused quick code review on: "error handling"',
+        commandArgs: "error handling",
+        lastPhase: "start",
+      }),
+    ).toBe(
+      [
+        'focused quick code review on: "error handling" was interrupted before any phase completed.',
+        "Resume where it left off: /pipeline-resume r1 (reuses the done phases, re-runs the rest).",
+        "Done outputs preserved at /home/u/.little-coder/delegations/s1/r1.",
+        'Restart from scratch: /review-quick "error handling"',
+      ].join("\n"),
     );
   });
 

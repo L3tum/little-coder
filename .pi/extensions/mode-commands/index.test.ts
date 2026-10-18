@@ -504,7 +504,8 @@ describe("mode-commands command registration", () => {
     expect(commands).toContain("execute");
     expect(commands).toContain("review");
     expect(commands).toContain("review-quick");
-    expect(commands).toContain("review-focused");
+    // Merged into /review (optional focus) — no longer registered.
+    expect(commands).not.toContain("review-focused");
     expect(commands).toContain("review-project");
     expect(commands).toContain("deep-plan");
     expect(commands).toContain("mode");
@@ -548,7 +549,6 @@ describe("/mode command (footer + manual mode switching)", () => {
       "execution",
       "review",
       "review-quick",
-      "review-focused",
       "review-project",
       "explore",
       "autoresearch",
@@ -556,6 +556,8 @@ describe("/mode command (footer + manual mode switching)", () => {
     ]) {
       expect(listing, `listing should mention ${m}`).toContain(m);
     }
+    // Merged into /review (optional focus) — no longer a separate mode.
+    expect(listing).not.toContain("review-focused");
     // After switching, the listing reflects the active mode.
     await handlers["mode"]("explore", ctx);
     await handlers["mode"](undefined, ctx);
@@ -639,16 +641,18 @@ describe("/mode command (footer + manual mode switching)", () => {
     expect(statusCalls.at(-1)).toEqual({ key: "mode", text: undefined });
   });
 
-  it("unknown mode warns with the listing; review-focused without a focus asks for usage", async () => {
+  it("unknown mode warns with the listing (incl. the removed review-focused)", async () => {
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["mode"]("bogus", ctx);
     expect(notifications[0].level).toBe("warning");
     expect(notifications[0].text).toContain("Unknown mode");
     expect(notifications[0].text).toContain("deep-plan");
+    // The removed /review-focused focus moved to /review <focus> — the
+    // separate mode is gone, so this is now an unknown mode.
     await handlers["mode"]("review-focused", ctx);
     expect(notifications[1].level).toBe("warning");
-    expect(notifications[1].text).toContain("Usage: /mode review-focused");
+    expect(notifications[1].text).toContain("Unknown mode");
     // Neither warning entered a mode.
     expect(userMessages).toHaveLength(0);
   });
@@ -739,7 +743,6 @@ describe("deep-plan handoff lifecycle", () => {
       "plan-prompt",
       "execute",
       "review",
-      "review-focused",
       "review-project",
       "autoresearch",
     ] as const;
@@ -792,7 +795,7 @@ describe("deep-plan handoff lifecycle", () => {
 });
 
 describe("interactive pipeline commands are interactive-only (subagent-mode guard)", () => {
-  it("/review, /review-quick, /review-project, and /review-focused all bail out in subagent mode", async () => {
+  it("/review, /review-quick, /review-project, and /mode all bail out in subagent mode", async () => {
     vi.stubEnv("LITTLE_CODER_SUBAGENT", "1");
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
@@ -800,7 +803,6 @@ describe("interactive pipeline commands are interactive-only (subagent-mode guar
       "review",
       "review-quick",
       "review-project",
-      "review-focused",
       "mode",
     ] as const) {
       await handlers[mode]("x", ctx);
@@ -1771,6 +1773,44 @@ describe("/review-quick programmatic pipeline", () => {
     expect(timing[1].runId).toBe(timing[0].runId);
   });
 
+  it("with a focus: the REVIEW task gets the special-attention line and the mode prompt records the focus", async () => {
+    runnerState.output["REVIEW"] = "QUICK-REPORT-FOC";
+    const { handlers, beforeAgentStart, userMessages, appendEntry } =
+      await makePi();
+    const { ctx } = makeCtx();
+    await handlers["review-quick"]("error handling in auth", ctx);
+
+    // One child, and its task carries the focus (the former /review-focused
+    // style narrowing, now an optional /review-quick argument).
+    expect(runnerState.calls).toHaveLength(1);
+    expect(runnerState.calls[0].agent).toBe("REVIEW");
+    expect(runnerState.calls[0].task).toContain(
+      "Pay special attention to: error handling in auth.",
+    );
+
+    // Success-gated mode switch into the quick-review prompt (which records
+    // the focus) and the (sentinel-prefixed) report as a follow-up message.
+    const modeResult: any = await beforeAgentStart["before_agent_start"]();
+    expect(modeResult.systemPrompt).toContain("Quick Code Review");
+    expect(modeResult.systemPrompt).toContain("error handling in auth");
+
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("QUICK-REPORT-FOC");
+    expect(userMessages[0]).toContain("data to present");
+
+    // The ledger start entry records the FULL focused label (the recovery
+    // display and the "Resuming …" notice show it as-is) plus the focus as
+    // the restartable commandArgs.
+    const start = (appendEntry.mock.calls as unknown[][])
+      .filter((c) => c[0] === "pipeline:run-state")
+      .map((c) => c[1] as any)
+      .find((e) => e.phase === "start");
+    expect(start.label).toBe(
+      'focused quick code review on: "error handling in auth"',
+    );
+    expect(start.commandArgs).toBe("error handling in auth");
+  });
+
   it("reviewer failure -> error notify, no user message, mode not switched", async () => {
     runnerState.fail.add("REVIEW");
     const { handlers, beforeAgentStart, userMessages, busEvents } =
@@ -1849,7 +1889,7 @@ describe("/review-quick programmatic pipeline", () => {
   });
 });
 
-describe("/review-focused programmatic pipeline", () => {
+describe("/review with a focus argument (the former /review-focused)", () => {
   const FOCUSED_THEMES: Record<string, string> = {
     "REVIEW-SECURITY": "SEC-OUT",
     "REVIEW-ARCHITECTURE": "ARCH-OUT",
@@ -1863,10 +1903,15 @@ describe("/review-focused programmatic pipeline", () => {
   it("runs the SAME 7 themed reviewers + synthesis as /review, with the focus threaded into every task", async () => {
     Object.assign(runnerState.output, FOCUSED_THEMES);
     runnerState.output["REVIEW-SYNTHESIS"] = "SYNTH-REPORT";
-    const { handlers, beforeAgentStart, userMessages, messageOpts } =
-      await makePi();
+    const {
+      handlers,
+      beforeAgentStart,
+      userMessages,
+      messageOpts,
+      appendEntry,
+    } = await makePi();
     const { ctx } = makeCtx();
-    await handlers["review-focused"]("memory leaks in cache handling", ctx);
+    await handlers["review"]("memory leaks in cache handling", ctx);
 
     const agents = runnerState.calls.map((c) => c.agent);
     expect(agents).toHaveLength(8); // 7 themes + 1 synthesis — same fan-out as /review
@@ -1886,9 +1931,9 @@ describe("/review-focused programmatic pipeline", () => {
     // The findings are wrapped in the untrusted-data fence (nonce-terminated).
     expect(synth.task).toMatch(/<review-findings nonce="[0-9a-f]+">/);
 
-    // Success-gated mode switch into the focused review mode prompt (which
-    // records the focus), and the report is delivered as a data-fenced
-    // follow-up message.
+    // Success-gated mode switch into the review mode under the focused
+    // prompt (which records the focus), and the report is delivered as a
+    // data-fenced follow-up message.
     const modeResult: any = await beforeAgentStart["before_agent_start"]();
     expect(modeResult.systemPrompt).toContain("Focused Code Review");
     expect(modeResult.systemPrompt).toContain("memory leaks in cache handling");
@@ -1898,6 +1943,18 @@ describe("/review-focused programmatic pipeline", () => {
     expect(userMessages[0]).toContain("SYNTH-REPORT");
     expect(userMessages[0]).toContain("data to present");
     expect(messageOpts[0]).toEqual({ deliverAs: "followUp" });
+
+    // The ledger start entry records the FULL focused label (the recovery
+    // display and the "Resuming …" notice show it as-is) plus the focus as
+    // the restartable commandArgs.
+    const start = (appendEntry.mock.calls as unknown[][])
+      .filter((c) => c[0] === "pipeline:run-state")
+      .map((c) => c[1] as any)
+      .find((e) => e.phase === "start");
+    expect(start.label).toBe(
+      'focused themed code review on: "memory leaks in cache handling"',
+    );
+    expect(start.commandArgs).toBe("memory leaks in cache handling");
   });
 
   it("synthesis failure -> error notify, no user message, mode not switched", async () => {
@@ -1905,9 +1962,9 @@ describe("/review-focused programmatic pipeline", () => {
     runnerState.fail.add("REVIEW-SYNTHESIS");
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
-    await handlers["review-focused"]("auth", ctx);
+    await handlers["review"]("auth", ctx);
     // Themes succeeded but synthesis failed: no report is delivered and the
-    // focused-review mode prompt is NOT switched.
+    // review mode prompt is NOT switched.
     expect(userMessages).toHaveLength(0);
     expect(
       notifications.some(
@@ -1921,7 +1978,7 @@ describe("/review-focused programmatic pipeline", () => {
     for (const name of Object.keys(FOCUSED_THEMES)) runnerState.fail.add(name);
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
-    await handlers["review-focused"]("auth", ctx);
+    await handlers["review"]("auth", ctx);
     expect(userMessages).toHaveLength(0);
     expect(runnerState.calls.some((c) => c.agent === "REVIEW-SYNTHESIS")).toBe(
       false,
@@ -1929,16 +1986,21 @@ describe("/review-focused programmatic pipeline", () => {
     expect(notifications.some((n) => n.level === "error")).toBe(true);
   });
 
-  it("warns with usage and runs nothing without a focus argument", async () => {
+  it("a whitespace-only focus runs the plain pipeline (no special-attention line)", async () => {
+    Object.assign(runnerState.output, FOCUSED_THEMES);
+    runnerState.output["REVIEW-SYNTHESIS"] = "SYNTH-REPORT";
     const { handlers, userMessages } = await makePi();
-    const { ctx, notifications } = makeCtx();
-    await handlers["review-focused"]("   ", ctx);
-    await handlers["review-focused"](undefined, ctx);
-    expect(
-      notifications.filter((n) => n.text.includes("Usage: /review-focused")),
-    ).toHaveLength(2);
-    expect(userMessages).toHaveLength(0);
-    expect(runnerState.calls).toHaveLength(0);
+    const { ctx } = makeCtx();
+    // The focus is now OPTIONAL: an empty/whitespace argument is a plain
+    // change-scoped review (no usage warning, no special-attention line).
+    await handlers["review"]("   ", ctx);
+
+    expect(runnerState.calls).toHaveLength(8); // 7 themes + 1 synthesis
+    for (const c of runnerState.calls)
+      expect(c.task).not.toContain("Pay special attention to");
+
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("SYNTH-REPORT");
   });
 });
 
@@ -3434,6 +3496,92 @@ describe("/pipeline-resume command", () => {
     // Exactly one phase runs (no synthesis, no themed fan-out), and the
     // report is delivered as a follow-up user message.
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW"]);
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("OUTPUT-REVIEW");
+  });
+
+  it("legacy review-focused run (removed command): resumes with the recorded focus under the review mode", async () => {
+    // Pre-merge ledger runs recorded the command "review-focused". They must
+    // still resume: the SAME change-scoped themed pipeline, narrowed to the
+    // original focus (and the mode is "review" — the separate
+    // review-focused mode is gone).
+    const { ctx, host } = seedRunCtx("r7", "review-focused", {
+      label: 'focused themed code review on: "auth"',
+      commandArgs: "auth",
+      completed: { "REVIEW-SECURITY": "SAVED-SECURITY-OUT" },
+    });
+    const { handlers, userMessages, beforeAgentStart } = await makePi({ host });
+    await handlers["pipeline-resume"]("r7", ctx);
+
+    // The missing six themes + synthesis re-run, every task carrying the
+    // original focus (the themed reviewers via the special-attention line,
+    // the synthesis via its focus-weighing wording), and the synthesis
+    // weighs the SAVED security findings.
+    expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "REVIEW-ARCHITECTURE",
+      "REVIEW-TESTS",
+      "REVIEW-BUGS",
+      "REVIEW-PERFORMANCE",
+      "REVIEW-LINTING",
+      "REVIEW-PONYTAIL",
+      "REVIEW-SYNTHESIS",
+    ]);
+    for (const c of runnerState.calls) expect(c.task).toContain("auth");
+    expect(runnerState.calls[0].task).toContain(
+      "Pay special attention to: auth.",
+    );
+    const synthesis = runnerState.calls[runnerState.calls.length - 1];
+    expect(synthesis.task).toContain("SAVED-SECURITY-OUT");
+
+    // The resumed focused run enters the "review" mode with the focused
+    // prompt (which records the focus), and the report is delivered.
+    const modeResult: any = await beforeAgentStart["before_agent_start"]();
+    expect(modeResult.systemPrompt).toContain("Focused Code Review");
+    expect(modeResult.systemPrompt).toContain("auth");
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("OUTPUT-REVIEW-SYNTHESIS");
+  });
+
+  it("focused review run (post-merge: command 'review' + recorded focus): resumes with the focus", async () => {
+    const { ctx, host } = seedRunCtx("r8", "review", {
+      label: 'focused themed code review on: "memory leaks"',
+      commandArgs: "memory leaks",
+      completed: { "REVIEW-SECURITY": "SAVED-SECURITY-OUT" },
+    });
+    const { handlers, userMessages, beforeAgentStart } = await makePi({ host });
+    await handlers["pipeline-resume"]("r8", ctx);
+
+    // The re-run phases (six themes + synthesis) all carry the focus (the
+    // themed reviewers via the special-attention line, the synthesis via its
+    // focus-weighing wording).
+    expect(runnerState.calls.length).toBe(7);
+    for (const c of runnerState.calls) expect(c.task).toContain("memory leaks");
+    expect(runnerState.calls[0].task).toContain(
+      "Pay special attention to: memory leaks.",
+    );
+
+    const modeResult: any = await beforeAgentStart["before_agent_start"]();
+    expect(modeResult.systemPrompt).toContain("Focused Code Review");
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("OUTPUT-REVIEW-SYNTHESIS");
+  });
+
+  it("focused review-quick run (command 'review-quick' + recorded focus): the re-run REVIEW phase keeps the focus", async () => {
+    const { ctx, host } = seedRunCtx("r10", "review-quick", {
+      label: 'focused quick code review on: "error handling"',
+      commandArgs: "error handling",
+      completed: {},
+    });
+    const { handlers, userMessages, beforeAgentStart } = await makePi({ host });
+    await handlers["pipeline-resume"]("r10", ctx);
+
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW"]);
+    expect(runnerState.calls[0].task).toContain(
+      "Pay special attention to: error handling.",
+    );
+    const modeResult: any = await beforeAgentStart["before_agent_start"]();
+    expect(modeResult.systemPrompt).toContain("Quick Code Review");
+    expect(modeResult.systemPrompt).toContain("error handling");
     expect(userMessages).toHaveLength(1);
     expect(userMessages[0]).toContain("OUTPUT-REVIEW");
   });

@@ -540,24 +540,30 @@ export const STATIC_REVIEW_PROJECT_PROMPT = staticReviewPrompt("project");
 // Short STATIC mode prompt for /review-quick. Like the other pipeline review
 // prompts it only points at the report user message (which carries the
 // finished report); the scope is a SINGLE REVIEW subagent over the current
-// changes (no themed fan-out, no synthesis). Carrier-agnostic wording (system
-// prompt or appended user message). Same deep-plan contract: must
+// changes (no themed fan-out, no synthesis). With an optional `focus` (the
+// caller's concern, e.g. "error handling") the prompt additionally records
+// what the reviewer paid special attention to. Carrier-agnostic wording
+// (system prompt or appended user message). Same deep-plan contract: must
 // NOT contain "Deep Plan Pipeline" (entering any other mode leaves the
 // deep-plan prompt behind).
-export function staticQuickReviewPrompt(): string {
+export function staticQuickReviewPrompt(focus?: string): string {
+  const focusNote = focus
+    ? ` The reviewer was given special attention to: "${focus}".`
+    : "";
   return `## Quick Code Review
 
-The quick code review ran programmatically as a single REVIEW subagent over the current changes (no themed fan-out, no synthesis). The finished review report will arrive as its own user message (data-fenced by the pipeline). When it arrives, present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the review; do not implement fixes unless asked.`;
+The quick code review ran programmatically as a single REVIEW subagent over the current changes (no themed fan-out, no synthesis).${focusNote} The finished review report will arrive as its own user message (data-fenced by the pipeline). When it arrives, present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the review; do not implement fixes unless asked.`;
 }
 export const STATIC_QUICK_REVIEW_PROMPT = staticQuickReviewPrompt();
 
-// Short STATIC mode prompt for /review-focused. Like the themed-review
-// prompts it only points at the report user message (which carries the
-// finished report); the focus is embedded so the mode records what was
-// reviewed. /review-focused runs the SAME themed pipeline as /review (7
-// themed reviewers + one synthesis), just with every phase given special
-// attention to the focus. Same deep-plan contract: must NOT contain
-// "Deep Plan Pipeline".
+// Short STATIC mode prompt for a focused themed review (/review <focus> —
+// the former /review-focused, merged into /review with an optional focus
+// message). Like the themed-review prompt it only points at the report user
+// message (which carries the finished report); the focus is embedded so the
+// mode records what was reviewed. /review <focus> runs the SAME themed
+// pipeline as /review (7 themed reviewers + one synthesis), just with every
+// phase given special attention to the focus. Same deep-plan contract: must
+// NOT contain "Deep Plan Pipeline".
 export function staticFocusedReviewPrompt(focusText: string): string {
   return `## Focused Code Review
 

@@ -12,7 +12,6 @@ import {
   executionModePrompt,
   exploreModePrompt,
   planModePrompt,
-  staticFocusedReviewPrompt,
   STATIC_QUICK_REVIEW_PROMPT,
   STATIC_REVIEW_PROJECT_PROMPT,
   STATIC_REVIEW_PROMPT,
@@ -469,11 +468,9 @@ export default function (pi: ExtensionAPI) {
     code: "default — leaves any active mode (original system prompt)",
     plan: "interactive planning, no implementation (same as /plan-prompt)",
     execution: "implement the latest plan (same as /execute)",
-    review: "present the finished themed review report (post /review)",
+    review: "present the finished themed review report (post /review [focus])",
     "review-quick":
-      "present the finished quick review report (post /review-quick)",
-    "review-focused":
-      "present the finished focused review report (post /review-focused): /mode review-focused <focus>",
+      "present the finished quick review report (post /review-quick [focus])",
     "review-project":
       "present the finished project-wide review report (post /review-project)",
     explore: "read-only codebase exploration",
@@ -493,7 +490,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("mode", {
     description:
-      "Show the current agent mode, or switch: /mode <code|plan|execution|review|review-quick|review-focused <focus>|review-project|explore|autoresearch|deep-plan|deslop>",
+      "Show the current agent mode, or switch: /mode <code|plan|execution|review|review-quick|review-project|explore|autoresearch|deep-plan|deslop>",
     handler: async (args, ctx) => {
       if (isSubagentProcess()) {
         ctx.ui?.notify?.(
@@ -507,8 +504,9 @@ export default function (pi: ExtensionAPI) {
         ctx.ui?.notify?.(modeListText(), "info");
         return;
       }
-      const [rawName, ...rest] = arg.split(/\s+/);
-      const name = (rawName ?? "").toLowerCase();
+      // Only the first word is the mode name (trailing words are ignored).
+      const rawName = arg.split(/\s+/)[0] ?? "";
+      const name = rawName.toLowerCase();
       if (!(name in MODES)) {
         ctx.ui?.notify?.(
           `Unknown mode "${rawName}".\n${modeListText()}`,
@@ -521,23 +519,6 @@ export default function (pi: ExtensionAPI) {
         ctx.ui?.notify?.(
           "Mode: code (default) — any active mode cleared.",
           "info",
-        );
-        return;
-      }
-      if (name === "review-focused") {
-        const focus = rest.join(" ").trim();
-        if (!focus) {
-          ctx.ui?.notify?.(
-            "Usage: /mode review-focused <focus> — the concern the review runs against.",
-            "warning",
-          );
-          return;
-        }
-        await switchMode(
-          pi,
-          ctx,
-          "review-focused",
-          staticFocusedReviewPrompt(focus),
         );
         return;
       }
@@ -588,8 +569,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("review", {
     description:
-      "Run themed code review with the 7 themed subagents (security, architecture, tests, bugs, performance, linting, ponytail) + one synthesis",
-    handler: async (_args, ctx) => {
+      "Run themed code review with the 7 themed subagents (security, architecture, tests, bugs, performance, linting, ponytail) + one synthesis. Optional: a focus message every reviewer pays special attention to (e.g. /review memory leaks)",
+    handler: async (args, ctx) => {
       if (isSubagentProcess()) {
         ctx.ui?.notify?.(
           "/review is interactive-only and is disabled in subagent mode.",
@@ -598,20 +579,24 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      // The optional focus (the former /review-focused) narrows every themed
+      // reviewer and the synthesis to the caller's concern.
+      const focus = args?.trim() || undefined;
       await runThemedReviewPipeline(
         pi,
         pipelineCtx(ctx, ctx.sessionManager),
         "review",
         (prompt, reportText) =>
           switchModeAndDeliverReport(pi, ctx, "review", prompt, reportText),
+        focus,
       );
     },
   });
 
   pi.registerCommand("review-quick", {
     description:
-      "Quick review: run ONE built-in REVIEW subagent over the current changes (no themed fan-out, no synthesis) — the fast /review",
-    handler: async (_args, ctx) => {
+      "Quick review: run ONE built-in REVIEW subagent over the current changes (no themed fan-out, no synthesis) — the fast /review. Optional: a focus message the reviewer pays special attention to (e.g. /review-quick error handling)",
+    handler: async (args, ctx) => {
       if (isSubagentProcess()) {
         ctx.ui?.notify?.(
           "/review-quick is interactive-only and is disabled in subagent mode.",
@@ -620,6 +605,9 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      // The optional focus narrows the single REVIEW subagent to the
+      // caller's concern (the former /review-focused style).
+      const focus = args?.trim() || undefined;
       await runQuickReviewPipeline(
         pi,
         pipelineCtx(ctx, ctx.sessionManager),
@@ -631,46 +619,8 @@ export default function (pi: ExtensionAPI) {
             prompt,
             reportText,
           ),
-      );
-    },
-  });
-
-  pi.registerCommand("review-focused", {
-    description:
-      "Run the same themed code review pipeline as /review (7 themed subagents + synthesis), with every reviewer given special attention to a specific concern (e.g., memory leaks, error handling, auth)",
-    handler: async (args, ctx) => {
-      if (isSubagentProcess()) {
-        ctx.ui?.notify?.(
-          "/review-focused is interactive-only and is disabled in subagent mode.",
-          "warning",
-        );
-        return;
-      }
-
-      const focusText = args?.trim();
-      if (!focusText) {
-        ctx.ui?.notify?.(
-          "Usage: /review-focused <what to review, e.g. 'memory leaks', 'error handling in auth'>",
-          "warning",
-        );
-        return;
-      }
-
-      // The SAME themed pipeline as /review (change-scoped mode "review"),
-      // with the focus threaded into every themed reviewer and the synthesis.
-      await runThemedReviewPipeline(
-        pi,
-        pipelineCtx(ctx, ctx.sessionManager),
-        "review",
-        (prompt, reportText) =>
-          switchModeAndDeliverReport(
-            pi,
-            ctx,
-            "review-focused",
-            prompt,
-            reportText,
-          ),
-        focusText,
+        undefined,
+        focus,
       );
     },
   });
@@ -934,42 +884,50 @@ export default function (pi: ExtensionAPI) {
           );
           return;
         case "review-focused":
+          // Legacy ledger runs of the removed /review-focused command (merged
+          // into /review with an optional focus): the SAME change-scoped
+          // themed pipeline, narrowed to the original focus (threaded into
+          // every reviewer + synthesis). A focused run of the merged command
+          // is recorded under "review" with commandArgs = focus instead.
           if (!state.commandArgs) {
             ctx.ui?.notify?.(
-              "This run predates resume support: its original focus is not recorded in the ledger. Restart it with /review-focused <focus> instead.",
+              "This run predates resume support: its original focus is not recorded in the ledger. Restart it with /review <focus> instead.",
               "warning",
             );
             return;
           }
-          // The SAME change-scoped themed pipeline as /review, narrowed to
-          // the original focus (threaded into every reviewer + synthesis).
-          await runThemedReviewPipeline(
-            pi,
-            pctx,
-            "review",
-            switchToReviewMode("review-focused"),
-            state.commandArgs,
-            state,
-          );
-          return;
-        case "review":
           await runThemedReviewPipeline(
             pi,
             pctx,
             "review",
             switchToReviewMode("review"),
-            undefined,
+            state.commandArgs,
+            state,
+          );
+          return;
+        case "review":
+          // The focus, when the run was focused (/review <focus>), is the
+          // run's commandArgs — it re-enters every themed reviewer and the
+          // synthesis exactly as in the original run.
+          await runThemedReviewPipeline(
+            pi,
+            pctx,
+            "review",
+            switchToReviewMode("review"),
+            state.commandArgs || undefined,
             state,
           );
           return;
         case "review-quick":
           // Single-phase run: a completed REVIEW phase means the run already
           // delivered its report, so a resume re-runs at most the one phase.
+          // The focus, when the run was focused, is the run's commandArgs.
           await runQuickReviewPipeline(
             pi,
             pctx,
             switchToReviewMode("review-quick"),
             state,
+            state.commandArgs || undefined,
           );
           return;
         case "review-project":
