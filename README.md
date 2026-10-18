@@ -352,7 +352,7 @@ committed into your working tree.
     "bash_allow": {
       // per-repo map (what /allow writes)
       "global": ["make "], // reserved key = applies everywhere
-      "/home/tom/workspace/little-coder": ["docker compose ps "]
+      "/path/to/little-coder": ["docker compose ps "]
     }
   }
 }

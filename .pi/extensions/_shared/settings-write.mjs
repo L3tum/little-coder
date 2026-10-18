@@ -141,10 +141,13 @@ export async function acquireSettingsLock(settingsPath, opts = {}) {
  * receives the parsed top-level JSON document (a plain object; {} when the
  * file does not exist yet) and may modify it in place. Idempotent mutates
  * are applied to a FRESH under-lock read, so a concurrent writer's change
- * is not clobbered. Returning `false` from `mutate` skips the write
- * entirely (no-op update — e.g. an /allow of an already-allowed prefix):
- * the file's mtime is left untouched and the result is still
- * `{ ok: true, … }` with the read document.
+ * is not clobbered. `mutate` may be SYNC or ASYNC: an async settle is
+ * awaited WHILE the lock is held, so a mutate that consults async state
+ * (e.g. the outbox reaper's non-blocking recycled-pid probe) cannot race
+ * a second writer — the read-modify-write stays atomic. Returning `false`
+ * from `mutate` skips the write entirely (no-op update — e.g. an /allow of
+ * an already-allowed prefix): the file's mtime is left untouched and the
+ * result is still `{ ok: true, … }` with the read document.
  *
  * `opts` (optional) = `{ staleMs?, maxRetries?, retryDelayMs? }` tunes the
  * lock retry budget (production defaults in DEFAULT_LOCK_OPTS); primarily
@@ -200,7 +203,9 @@ export async function updateSettingsFile(settingsPath, mutate, opts = {}) {
     }
     // A mutate that returns false is a no-op (nothing changed under the
     // lock): skip the write so the file's mtime is left untouched.
-    const skipWrite = mutate(doc) === false;
+    // `await` also settles an ASYNC mutate under the lock (a sync mutate
+    // costs one microtask — behavior unchanged).
+    const skipWrite = (await mutate(doc)) === false;
     if (!skipWrite) atomicWriteJson(settingsPath, doc);
     return { ok: true, path: settingsPath, value: doc };
   } catch (err) {

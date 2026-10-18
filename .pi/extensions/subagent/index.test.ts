@@ -318,6 +318,189 @@ describe("subagent project-agent trust helpers", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Tool-path trust gate — the model-visible confirmProjectAgents param must
+// select HOW the trust grant is obtained, never WHETHER it is required.
+// Pre-tightening, `false` skipped the gate entirely: a model in an untrusted
+// repo could self-authorize its repo-controlled agents. These tests pin the
+// fail-closed shape end-to-end through the registered tool's execute().
+// ---------------------------------------------------------------------------
+describe("subagent tool trust gate (confirmProjectAgents cannot bypass)", () => {
+  let tmp: string;
+  let oldConfigDir: string | undefined;
+
+  const projectAgentsDir = () => join(tmp, ".pi", "agents");
+
+  function registerTool(): { execute: (...args: any[]) => Promise<unknown> } {
+    const tools: Array<{
+      name: string;
+      execute: (...args: any[]) => Promise<unknown>;
+    }> = [];
+    const { pi } = createMockPi();
+    const p: any = pi;
+    p.registerFlag = vi.fn();
+    p.registerCommand = vi.fn();
+    p.getFlag = vi.fn(() => undefined);
+    p.registerTool = (def: {
+      name: string;
+      execute: (...args: any[]) => Promise<unknown>;
+    }) => tools.push(def);
+    subagentExtension(p as never);
+    return tools.find((t) => t.name === "subagent")!;
+  }
+
+  const text = (out: any): string =>
+    out.content.find((c: any) => c.type === "text").text;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "lc-subagent-trust-gate-"));
+    oldConfigDir = process.env.PI_CODING_AGENT_DIR;
+    // User-scope settings (the trust store) live under the temp agent dir;
+    // mkdir it so the grant write has a parent dir.
+    mkdirSync(join(tmp, "user-config"), { recursive: true });
+    process.env.PI_CODING_AGENT_DIR = join(tmp, "user-config");
+    // A project-local agent in the (temp) repo — the repo-controlled
+    // prompt the gate protects against.
+    mkdirSync(join(tmp, ".pi", "agents"), { recursive: true });
+    writeFileSync(
+      join(tmp, ".pi", "agents", "repo-agent.md"),
+      [
+        "---",
+        "name: repo-agent",
+        "description: repo controlled",
+        "---",
+        "Do the thing.",
+      ].join("\n"),
+    );
+    __resetAgentDiscoveryCache();
+    __subagentTest.__resetSettingsCache();
+    mockRunAgentState.calls.length = 0;
+    mockRunAgentState.behavior = async (opts) => result(opts.agentName, 0);
+  });
+
+  afterEach(() => {
+    if (oldConfigDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldConfigDir;
+    rmSync(tmp, { recursive: true, force: true });
+    __resetAgentDiscoveryCache();
+    __subagentTest.__resetSettingsCache();
+    mockRunAgentState.calls.length = 0;
+    mockRunAgentState.behavior = undefined;
+    settingsReaderSeam.staleDoc = undefined;
+  });
+
+  it("blocks an untrusted project agent with confirmProjectAgents: false — the param no longer self-authorizes", async () => {
+    const tool = registerTool();
+    const out = await tool.execute(
+      "call-1",
+      { agent: "repo-agent", task: "t", confirmProjectAgents: false },
+      undefined, // signal
+      undefined, // onUpdate
+      { cwd: tmp, hasUI: false },
+    );
+    expect(out.isError).toBe(true);
+    expect(text(out)).toContain("trust is not persisted");
+    expect(mockRunAgentState.calls).toHaveLength(0); // never spawned
+  });
+
+  it("still blocks an untrusted project agent headless in the default (prompt) path", async () => {
+    const tool = registerTool();
+    const out = await tool.execute(
+      "call-2",
+      { agent: "repo-agent", task: "t" },
+      undefined,
+      undefined,
+      { cwd: tmp, hasUI: false },
+    );
+    expect(out.isError).toBe(true);
+    expect(text(out)).toContain("confirmation is required in non-UI mode");
+    expect(mockRunAgentState.calls).toHaveLength(0);
+  });
+
+  it("runs an untrusted project agent in a UI session only after the interactive grant (and persists it)", async () => {
+    const tool = registerTool();
+    const ctx: any = {
+      cwd: tmp,
+      hasUI: true,
+      ui: { confirm: vi.fn(async () => true) },
+    };
+    const out = await tool.execute(
+      "call-3",
+      { agent: "repo-agent", task: "t" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+    expect(out.isError).not.toBe(true); // success (absent, not false)
+    expect(mockRunAgentState.calls).toHaveLength(1);
+    // The grant landed in the (temp) user settings — a persisted human
+    // decision, not a per-call model choice.
+    expect(
+      areProjectAgentsTrusted(
+        __subagentTest.readSettings(),
+        projectAgentsDir(),
+      ),
+    ).toBe(true);
+  });
+
+  it("a REJECTED interactive grant (confirm: false) blocks without a spawn and persists NO grant", async () => {
+    // The user-rejection arm of the trust gate: every other test in this
+    // suite answers `confirm: true`, but the gate's contract is symmetric —
+    // a refusal must block the run AND not persist trust (a rejection is
+    // not a decision to grant; the next call prompts again).
+    const tool = registerTool();
+    const ctx: any = {
+      cwd: tmp,
+      hasUI: true,
+      ui: { confirm: vi.fn(async () => false) },
+    };
+    const out = await tool.execute(
+      "call-5",
+      { agent: "repo-agent", task: "t" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+    expect(text(out)).toBe("Canceled: project-local agents not approved.");
+    expect(mockRunAgentState.calls).toHaveLength(0); // never spawned
+    // No grant persisted: the (temp) user settings still hold no trusted
+    // project-agent dir, so the NEXT call would prompt again.
+    expect(
+      areProjectAgentsTrusted(
+        __subagentTest.readSettings(),
+        projectAgentsDir(),
+      ),
+    ).toBe(false);
+  });
+
+  it("honors a PERSISTED grant: confirmProjectAgents: false runs without prompting", async () => {
+    // The persisted-grant state the interactive path above produces
+    // (settingsReaderSeam pins the reader — the same seam the lost-update
+    // pin uses — so this exercises the tool path's trust check directly).
+    settingsReaderSeam.staleDoc = {
+      little_coder: { trusted_project_agent_dirs: [projectAgentsDir()] },
+    };
+    const tool = registerTool();
+    const ctx: any = {
+      cwd: tmp,
+      hasUI: true,
+      ui: { confirm: vi.fn(async () => true) },
+    };
+    const out = await tool.execute(
+      "call-4",
+      { agent: "repo-agent", task: "t", confirmProjectAgents: false },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(ctx.ui.confirm).not.toHaveBeenCalled();
+    expect(out.isError).not.toBe(true); // success (absent, not false)
+    expect(mockRunAgentState.calls).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // trustProjectAgents lost-update pin — the writer must seed its set from
 // the LOCKED doc, never from the freshness-cached reader.
 // ---------------------------------------------------------------------------

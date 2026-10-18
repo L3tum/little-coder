@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import {
   applySubAgentEnv,
   discoverBundledExtensionArgs,
+  shouldAppendAgentsMd,
   shouldAppendSystemPrompt,
   isBrandingExtensionPath,
   formatLaunchTiming,
@@ -67,10 +68,17 @@ describe("launcher helpers", () => {
     try {
       const agents = join(tmp, "AGENTS.md");
       writeFileSync(agents, "prompt\n");
-      expect(shouldAppendSystemPrompt(agents, agents)).toBe(false);
+      expect(shouldAppendAgentsMd(agents, agents)).toBe(false);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("keeps shouldAppendSystemPrompt as a deprecated alias of shouldAppendAgentsMd", () => {
+    // Back-compat seam for out-of-tree importers of the shipped bin/
+    // helpers across the rename — the alias must stay pinned to the exact
+    // same function (an alias that drifts to a copy would silently diverge).
+    expect(shouldAppendSystemPrompt).toBe(shouldAppendAgentsMd);
   });
 
   it("appends different existing system prompt paths", () => {
@@ -80,10 +88,8 @@ describe("launcher helpers", () => {
       const append = join(tmp, "append.md");
       writeFileSync(base, "base\n");
       writeFileSync(append, "append\n");
-      expect(shouldAppendSystemPrompt(base, append)).toBe(true);
-      expect(shouldAppendSystemPrompt(base, join(tmp, "missing.md"))).toBe(
-        false,
-      );
+      expect(shouldAppendAgentsMd(base, append)).toBe(true);
+      expect(shouldAppendAgentsMd(base, join(tmp, "missing.md"))).toBe(false);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -96,7 +102,7 @@ describe("launcher helpers", () => {
       const link = join(tmp, "LINK.md");
       writeFileSync(agents, "prompt\n");
       symlinkSync(agents, link);
-      expect(shouldAppendSystemPrompt(agents, link)).toBe(false);
+      expect(shouldAppendAgentsMd(agents, link)).toBe(false);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

@@ -26,7 +26,7 @@ import { spawn } from "node:child_process";
 // The server is mocked so no test ever binds a real port (15151 or any).
 vi.mock("./server.mjs", () => ({
   startWebUiServer: vi.fn(),
-  buildFleetSnapshot: vi.fn(() => ({ owner: null, members: [] })),
+  buildFleetSnapshot: vi.fn(async () => ({ owner: null, members: [] })),
   DEFAULT_FLEET_POLL_MS: 1000,
 }));
 

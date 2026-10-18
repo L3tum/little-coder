@@ -307,7 +307,7 @@ describe("workflowGateRefusal (null / refusal string / rethrow)", () => {
     expect(workflowGateRefusal(cwd, "wf1", "project", "duplicate")).toBeNull();
     expect(workflowGateRefusal(cwd, "wf1", "project", "delete")).toBeNull();
     // "run" is keyed off the project file's disk presence — absent here.
-    expect(workflowGateRefusal(cwd, "wf1", "project", "run")).toBeNull();
+    expect(workflowGateRefusal(cwd, "wf1", "run")).toBeNull();
   });
 
   it("returns null for global-scope open/delete on an UNTRUSTED cwd (project file absent)", () => {
@@ -344,25 +344,25 @@ describe("workflowGateRefusal (null / refusal string / rethrow)", () => {
 
   it("returns the exact run refusal when the project file EXISTS on disk", () => {
     writeWorkflow(wfDir, "wf1");
-    expect(workflowGateRefusal(untrustedCwd, "wf1", "project", "run")).toBe(
+    expect(workflowGateRefusal(untrustedCwd, "wf1", "run")).toBe(
       `Workflow "wf1" is project-scoped and this project is not trusted — trust the project (/trust) to run project workflows.`,
     );
   });
 
   it("RETHROWS a non-trust error instead of returning a refusal string", () => {
     gatesMockState.workflowsDirsFail = true;
-    expect(() =>
-      workflowGateRefusal(untrustedCwd, "wf1", "project", "run"),
-    ).toThrowError("disk on fire");
+    expect(() => workflowGateRefusal(untrustedCwd, "wf1", "run")).toThrowError(
+      "disk on fire",
+    );
   });
 
   it("RETHROWS the same non-trust error through assertWorkflowActionable (not a WorkflowTrustError)", () => {
     gatesMockState.workflowsDirsFail = true;
     expect(() =>
-      assertWorkflowActionable(untrustedCwd, "wf1", "project", "run"),
+      assertWorkflowActionable(untrustedCwd, "wf1", "run"),
     ).toThrowError("disk on fire");
     try {
-      assertWorkflowActionable(untrustedCwd, "wf1", "project", "run");
+      assertWorkflowActionable(untrustedCwd, "wf1", "run");
       expect.unreachable("expected assertWorkflowActionable to throw");
     } catch (e) {
       expect(e).not.toBeInstanceOf(WorkflowTrustError);
@@ -422,27 +422,19 @@ describe("canWorkflowAction policy matrix (untrusted fail-closed)", () => {
     }
   });
 
-  it("untrusted: run allowed while the project file is ABSENT from disk, refused once it exists (scope not consulted)", () => {
-    expect(canWorkflowAction(untrustedCwd, "wf1", "project", "run")).toBe(true);
+  it("untrusted: run allowed while the project file is ABSENT from disk, refused once it exists (scope not in the contract)", () => {
+    expect(canWorkflowAction(untrustedCwd, "wf1", "run")).toBe(true);
     writeWorkflow(wfDir, "wf1");
-    expect(canWorkflowAction(untrustedCwd, "wf1", "project", "run")).toBe(
-      false,
-    );
-    // The disk-presence rule does not look at the scope argument either.
-    expect(canWorkflowAction(untrustedCwd, "wf1", "global", "run")).toBe(false);
+    expect(canWorkflowAction(untrustedCwd, "wf1", "run")).toBe(false);
   });
 
   it("trusted: every action is allowed (project scope, project file present)", () => {
     writeWorkflow(wfDir, "wf1");
-    for (const action of [
-      "open",
-      "run",
-      "save",
-      "duplicate",
-      "delete",
-    ] as const) {
+    for (const action of ["open", "save", "duplicate", "delete"] as const) {
       expect(canWorkflowAction(cwd, "wf1", "project", action)).toBe(true);
     }
+    // "run" has no scope argument by design — the type system enforces it.
+    expect(canWorkflowAction(cwd, "wf1", "run")).toBe(true);
   });
 });
 
@@ -484,7 +476,7 @@ describe("canWorkflowAction: run keys off the project file's disk presence (two-
 
   it("allows run: project file ABSENT, even with a loadable same-named global file", () => {
     writeWorkflow(globalWfDir, "wf1");
-    expect(canWorkflowAction(untrustedCwd, "wf1", "project", "run")).toBe(true);
+    expect(canWorkflowAction(untrustedCwd, "wf1", "run")).toBe(true);
   });
 
   it("refuses run: a project file on disk blocks it even when a loadable same-named global exists", () => {
@@ -492,8 +484,6 @@ describe("canWorkflowAction: run keys off the project file's disk presence (two-
     const projectWfDir = join(untrustedCwd, ".little-coder", "workflows");
     mkdirSync(projectWfDir, { recursive: true });
     writeWorkflow(projectWfDir, "wf1");
-    expect(canWorkflowAction(untrustedCwd, "wf1", "project", "run")).toBe(
-      false,
-    );
+    expect(canWorkflowAction(untrustedCwd, "wf1", "run")).toBe(false);
   });
 });

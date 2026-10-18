@@ -131,13 +131,17 @@ export function registerChildProcess(
       if (typeof options.cwd === "string") existing.cwd = options.cwd;
       return existing;
     }
-    // Re-registration of an already-finalized child (its entry self-removed
-    // on close/error): "close" will never fire again, so a fresh "running"
-    // entry would leak as running forever. Return a terminal bookkeeping
-    // entry instead — kept OUT of the live map (which stays bounded by live
-    // children) and without re-attaching exit listeners. startedAt is
-    // carried over from the ORIGINAL registration (childStartedAt) so the
-    // terminal entry reports the process's true lifetime, not ~0.
+    // API defense (unreachable in the current call graph): re-registration of an
+    // already-finalized child. The preload registers each child exactly once at
+    // spawn, and startSubprocess's follow-up registration runs back-to-back while
+    // the child is still live (hitting the live-entry branch above) — so no
+    // caller today can present a finished child here. Kept as a guard for any
+    // future re-registration: "close" will never fire again, so a fresh "running"
+    // entry would leak as running forever. Return a terminal bookkeeping entry
+    // instead — kept OUT of the live map (which stays bounded by live children)
+    // and without re-attaching exit listeners. startedAt is carried over from the
+    // ORIGINAL registration (childStartedAt) so the terminal entry reports the
+    // process's true lifetime, not ~0.
     const entry: ManagedSubprocess = {
       id: existingId, // stable: the original id for this child
       name: options.name || command,

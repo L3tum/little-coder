@@ -64,6 +64,7 @@
 // extensions can import it (same constraint as settings-write.mjs).
 
 import { readFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { freemem } from "node:os";
@@ -284,6 +285,360 @@ export function pidAlive(pid) {
   } catch (err) {
     return err !== null && typeof err === "object" && err.code === "EPERM";
   }
+}
+
+/**
+ * ps(1) etime format: "[[dd-]hh:]mm:ss" — days part optional, hours
+ * unbounded, minutes/seconds digits. Returns whole seconds, or null when
+ * unparseable. Exported (and table-tested in concurrency.test.ts) because
+ * it gates pending-prompt RECOVERY via pidStartedAfter — a wider blast
+ * radius than its old SIGKILL-only role in inspect.
+ * @param {string} s
+ * @returns {number | null}
+ */
+export function parseEtimeSeconds(s) {
+  const str = String(s ?? "").trim();
+  const dayMatch = /^(\d+)-/.exec(str);
+  const rest = dayMatch ? str.slice(dayMatch[0].length) : str;
+  const parts = rest.split(":");
+  if (parts.length !== 2 && parts.length !== 3) return null;
+  if (!parts.every((p) => /^\d+$/.test(p))) return null;
+  const nums = parts.map(Number);
+  if (nums.length === 2) {
+    // "mm:ss" — both 0..59. A days prefix on a 2-part shape is not
+    // producible by ps(1) (days always imply "dd-hh:mm:ss"), so reject
+    // it instead of silently dropping the days (harden, don't guess).
+    if (dayMatch) return null;
+    const [m, sec] = nums;
+    if (m >= 60 || sec >= 60) return null;
+    return m * 60 + sec;
+  }
+  const [h, m, sec] = nums; // "hh:mm:ss" — hours unbounded
+  if (m >= 60 || sec >= 60) return null;
+  const days = dayMatch ? Number(dayMatch[1]) : 0;
+  return ((days * 24 + h) * 60 + m) * 60 + sec;
+}
+
+// The probe's blind spot: ps etime has 1 s resolution (+ a short spawn
+// latency), so a probe within 5 s of submission could flag a LEGITIMATE
+// owner that started in the same second as the submission — the window is
+// deliberately wider than the etime granularity so the margin is always
+// covered. Within it, a recycled-pid entry is not recovered until it ages
+// out (at most one reaper pass late — the fail-safe direction: a late
+// recovery, never a wrong one); the outbox's 7-day TTL
+// (PENDING_PROMPT_TTL_MS) reaps it unconditionally if it never ages in.
+const PID_START_TOLERANCE_MS = 5_000;
+
+// Short-TTL memo shared by BOTH probe variants (pidStartedAfter sync /
+// pidStartedAfterAsync async): the pending-prompt reaper (settings-file
+// lock), the webui 1 Hz fleet-snapshot rebuild and the SSE initial frame
+// all ask about the SAME (pid, recorded-at) pair within the same second,
+// and each answer costs a `ps`/powershell spawn (a few ms). Memo the
+// verdict per pair for PID_START_MEMO_TTL_MS so each pair is probed at
+// most once per second — and a verdict the locked reaper just paid for is
+// free on the next 1 Hz fleet tick (both variants read this SAME memo).
+const PID_START_MEMO_TTL_MS = 1_000;
+/**
+ * Bound on the pidStartedAfter probe memo: a hostile state file with many
+ * unique (pid, recorded-at) pairs must not grow it without limit. Eviction
+ * is oldest-first (LRU, see pidStartedAfter), not all-or-nothing — a pair
+ * of distinct keys costs at most one evicted entry per insert. Exported so
+ * tests can fill the memo to the cap without knowing the internal size.
+ */
+export const PID_START_MEMO_MAX = 4_096;
+const pidStartMemo = new Map();
+/** In-flight ASYNC probes (key → Promise): dedupes CONCURRENT callers
+ *  (the 1 Hz poll and an ops request in the same tick) onto ONE spawn. */
+const pidStartInflight = new Map();
+
+/**
+ * One (pid, submittedAt) → verdict cache write shared by both probe
+ * variants: evict oldest-first at the cap (Map insertion order is the LRU
+ * order), then re-insert fresh at the MRU end (delete + set moves a stale
+ * re-probed key instead of leaving it at its original position).
+ * @param {string} key
+ * @param {boolean} result
+ * @param {number} at
+ */
+function memoizePidStartVerdict(key, result, at) {
+  if (pidStartMemo.size >= PID_START_MEMO_MAX) {
+    // Map iteration order is insertion order → the first key is the
+    // least recently used entry.
+    pidStartMemo.delete(pidStartMemo.keys().next().value);
+  }
+  pidStartMemo.delete(key);
+  pidStartMemo.set(key, { at, result });
+}
+
+/**
+ * The probe command for `pid` — the SINGLE source of truth for the
+ * platform command + its timeout, so the sync and async variants can
+ * never drift. Returns null on platforms this probe does not know how to
+ * ask (the caller degrades to plain liveness).
+ * @param {number} pid
+ * @returns {{ cmd: string, args: string[], timeoutMs: number } | null}
+ */
+function pidStartProbeCommand(pid) {
+  if (process.platform === "win32") {
+    // powershell.exe, not pwsh: every Windows install has it (pwsh is
+    // optional); -NoProfile -NonInteractive keep it fast and headless.
+    // (Get-Process -Id).StartTime is wall time — formatted as ISO ("o")
+    // so the verdict compares it via Date.parse.
+    return {
+      cmd: "powershell.exe",
+      args: [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `try { (Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString("o") } catch { exit 1 }`,
+      ],
+      timeoutMs: 5_000,
+    };
+  }
+  if (process.platform === "linux" || process.platform === "darwin") {
+    // etime (elapsed time) — GNU ps, BSD ps (macOS) and busybox ps all
+    // support `ps -o etime=`. Format: [[DD-]HH:]MM:SS (parseEtimeSeconds).
+    return {
+      cmd: "ps",
+      args: ["-o", "etime=", "-p", String(pid)],
+      timeoutMs: 2_000,
+    };
+  }
+  return null;
+}
+
+/**
+ * The platform verdict from one probe's raw stdout: true when the process
+ * at `pid` demonstrably started after `sinceMs` (a recycled pid), false
+ * for everything else (genuinely old, or the output was empty/unparseable
+ * — the never-fail direction).
+ * @param {string} raw
+ * @param {number} sinceMs
+ * @returns {boolean}
+ */
+function pidStartProbeVerdict(raw, sinceMs) {
+  if (!raw) return false;
+  if (process.platform === "win32") {
+    const ms = Date.parse(raw);
+    if (Number.isNaN(ms)) return false;
+    return ms > sinceMs + PID_START_TOLERANCE_MS;
+  }
+  const etimeSec = parseEtimeSeconds(raw);
+  if (etimeSec === null) return false;
+  // The original owner started at or before sinceMs (it had to exist to
+  // have submitted the prompt), so a process whose AGE exceeds
+  // (now - sinceMs) + tolerance started after the submission.
+  return Date.now() - sinceMs > etimeSec * 1000 + PID_START_TOLERANCE_MS;
+}
+
+/**
+ * Non-blocking probe child: spawns pidStartProbeCommand's command for
+ * `pid` and resolves with the verdict from its stdout; resolves false on
+ * ANY failure (spawn error, timeout kill, empty output, a platform with
+ * no probe). Never rejects; the timeout is unref'd so a hung probe never
+ * pins the event loop.
+ * @param {number} pid
+ * @param {number} sinceMs
+ * @returns {Promise<boolean>}
+ */
+function runPidStartProbe(pid, sinceMs) {
+  return new Promise((resolve) => {
+    const probe = pidStartProbeCommand(pid);
+    if (!probe) return resolve(false);
+    let child;
+    try {
+      child = spawn(probe.cmd, probe.args, {
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      return resolve(false);
+    }
+    let settled = false;
+    const settle = (v) => {
+      if (!settled) {
+        settled = true;
+        resolve(v);
+      }
+    };
+    // Probe budget: a hung probe (ps wedged on a broken /proc) must not
+    // pin the loop — SIGKILL after timeoutMs and degrade to liveness.
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* already gone */
+      }
+      settle(false);
+    }, probe.timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+    let out = "";
+    child.stdout.on("data", (chunk) => {
+      out += chunk;
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      settle(false);
+    });
+    child.on("close", () => {
+      clearTimeout(timer);
+      settle(pidStartProbeVerdict(out.trim(), sinceMs));
+    });
+  });
+}
+
+/**
+ * Test helper: drop the pidStartedAfter probe memo (forces re-probing on
+ * the next call, e.g. after a mocked ps changes its answer) AND the
+ * in-flight async probe registry.
+ */
+export function __resetPidStartMemo() {
+  pidStartMemo.clear();
+  pidStartInflight.clear();
+}
+
+/**
+ * Non-BLOCKING recycled-pid probe: same (pid, submittedAt) → "definitely
+ * a different process" contract as pidStartedAfter, but resolves via
+ * child_process.spawn (non-blocking) instead of spawnSync. For the hot
+ * fleet path (1 Hz webui poll / SSE initial frame / ops requests) AND the
+ * settings-LOCKED outbox reaper (record/clear — updateSettingsFile settles
+ * an async mutate under the lock, so the reap pass probes non-blockingly,
+ * in parallel per pass, bounded by ONE probe timeout instead of
+ * N×timeout). A hung ps can add at most its timeout to ONE snapshot or
+ * reap pass — never to the event loop.
+ *
+ * Same guards, same memo (shared with the sync variant), plus in-flight
+ * dedup: two callers for the same (pid, submittedAt) in one tick share
+ * ONE probe. Never rejects; degrades to plain liveness exactly like the
+ * sync variant (false = "cannot prove recycled" = treat as possibly still
+ * owned). The input guards and the liveness/tolerance skips never memo
+ * (they are syscall-cheap; their answer cannot change on the 1 s scale).
+ * @param {unknown} pid
+ * @param {unknown} sinceMs epoch ms (Date.parse of the entry's submittedAt)
+ * @returns {Promise<boolean>}
+ */
+export function pidStartedAfterAsync(pid, sinceMs) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return Promise.resolve(false);
+  }
+  if (typeof sinceMs !== "number" || !Number.isFinite(sinceMs)) {
+    return Promise.resolve(false);
+  }
+  // Younger than the tolerance ⇒ never "demonstrably recycled" — skip the
+  // probe (also keeps fresh records fast; no spawn per 1 s fleet poll).
+  if (Date.now() - sinceMs <= PID_START_TOLERANCE_MS) {
+    return Promise.resolve(false);
+  }
+  if (!pidAlive(pid)) return Promise.resolve(false);
+  const key = pid + ":" + sinceMs;
+  const now = Date.now();
+  const hit = pidStartMemo.get(key);
+  if (hit && now - hit.at <= PID_START_MEMO_TTL_MS) {
+    // LRU recency update (same as the sync variant): the verdict's TTL is
+    // measured from the probe that produced it (hit.at is not refreshed).
+    pidStartMemo.delete(key);
+    pidStartMemo.set(key, hit);
+    return Promise.resolve(hit.result);
+  }
+  const inFlight = pidStartInflight.get(key);
+  if (inFlight) return inFlight;
+  const pending = runPidStartProbe(pid, sinceMs).then((result) => {
+    pidStartInflight.delete(key);
+    memoizePidStartVerdict(key, result, now);
+    return result;
+  });
+  pidStartInflight.set(key, pending);
+  return pending;
+}
+
+/**
+ * Whether the process CURRENTLY holding `pid` demonstrably started AFTER
+ * `sinceMs` — i.e. `pid` has been recycled and its current holder is not
+ * the original process that recorded something at/after `sinceMs` (the
+ * original necessarily started before it recorded anything). The
+ * one-directional comparison is sound: the original owner's start is
+ * always ≤ `sinceMs`, so it can never be misclassified — this can only
+ * ever demote a live-but-recycled pid to "gone", never the reverse.
+ *
+ * TOLERANCE (the 5 s blind spot): a probe within PID_START_TOLERANCE_MS
+ * of submission is skipped entirely — ps etime has 1 s resolution, so an
+ * early probe could flag a legitimate owner that started in the same
+ * second as the submission. A recycled-pid entry submitted in the last 5 s
+ * is therefore not recovered until it ages out of the tolerance (at most
+ * one reaper pass late — the fail-safe direction: a late recovery, never
+ * a wrong one); the outbox's 7-day TTL (PENDING_PROMPT_TTL_MS) reaps it
+ * unconditionally if it never ages in.
+ *
+ * Best effort, never throws. Every probe failure (pid already gone,
+ * ps/powershell missing, unparseable output) returns false, degrading to
+ * plain pidAlive liveness (the pre-existing behavior), so a probe problem
+ * can never surface a healthy entry as lost. Probes follow the same
+ * pattern as pi-inspect's shutdown guard:
+ *   - POSIX: `ps -o etime= -p <pid>` — the holder's elapsed time; started
+ *     after `sinceMs` ⟺ holder age < sinceMs age (minus tolerance).
+ *   - win32: `powershell Get-Process` — the holder's start time.
+ *
+ * PROBE COST: this SYNC variant is a synchronous spawn (a few ms); it
+ * remains for non-async callers (scripts, one-shot checks). The hot
+ * consumers — the 1 Hz fleet path (webui poll / SSE initial frame / ops
+ * requests) and the settings-LOCKED outbox reaper — use the non-BLOCKING
+ * twin pidStartedAfterAsync (child_process.spawn), so neither blocks the
+ * event loop (the locked reap pass settles under the lock via
+ * updateSettingsFile's async mutate). Hot paths ask about the same
+ * (pid, sinceMs) pair repeatedly — so a positive/negative verdict is
+ * memoized per pair for
+ * PID_START_MEMO_TTL_MS (1 s; the memo — shared by both variants — is the
+ * ONLY cross-call state here, and a stale verdict lives at most one memo
+ * cycle before the 7-day TTL reaping / owner-clear backstops re-decide
+ * the entry's fate). The input guards and the liveness/tolerance skips
+ * below the memo line never memo (they are syscall-cheap and their answer
+ * cannot change on the 1 s scale).
+ * @param {unknown} pid
+ * @param {unknown} sinceMs
+ * @returns {boolean}
+ */
+export function pidStartedAfter(pid, sinceMs) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  if (typeof sinceMs !== "number" || !Number.isFinite(sinceMs)) return false;
+  // Younger than the tolerance ⇒ never "demonstrably recycled" — skip the
+  // probe (also keeps fresh records fast; no spawn per 1 s fleet poll).
+  if (Date.now() - sinceMs <= PID_START_TOLERANCE_MS) return false;
+  if (!pidAlive(pid)) return false;
+  const key = pid + ":" + sinceMs;
+  const now = Date.now();
+  const hit = pidStartMemo.get(key);
+  if (hit && now - hit.at <= PID_START_MEMO_TTL_MS) {
+    // LRU recency update: re-insert so a HOT key (the 1 Hz fleet snapshot
+    // re-asks about the same entries every cycle) survives the size cap.
+    // The verdict's TTL is unchanged — it is still measured from the
+    // probe that produced it (hit.at is not refreshed).
+    pidStartMemo.delete(key);
+    pidStartMemo.set(key, hit);
+    return hit.result;
+  }
+  let result = false;
+  try {
+    const probe = pidStartProbeCommand(pid);
+    if (probe) {
+      const out = spawnSync(probe.cmd, probe.args, {
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: probe.timeoutMs,
+      });
+      result = pidStartProbeVerdict(out?.stdout?.toString().trim(), sinceMs);
+    }
+  } catch {
+    result = false;
+  }
+  // Memo AFTER the probe settles (including the catch): a probe failure
+  // is as safe to memo as an answer (it degrades to plain liveness for
+  // at most one TTL cycle, and re-probing a broken ps every call would
+  // re-contend the lock). Eviction/recency are in
+  // memoizePidStartVerdict (oldest-first at the cap; delete + set moves
+  // a stale re-probed key to the MRU end).
+  memoizePidStartVerdict(key, result, now);
+  return result;
 }
 
 /**

@@ -24,7 +24,7 @@ import { isSubagentProcess } from "../_shared/subagent-process.ts";
 // uses, so children run the parent's exact behaviour and the two spawn
 // sites can never drift — and no extension layer imports from bin/.
 import {
-  shouldAppendSystemPrompt,
+  shouldAppendAgentsMd,
   heapCapArg,
 } from "../_shared/process-policy.mjs";
 import { randomBytes } from "node:crypto";
@@ -163,7 +163,9 @@ const SIGNAL_MAP: Record<string, number> = {
   SIGXFSZ: 25,
 };
 
-type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
+export type OnUpdateCallback = (
+  partial: AgentToolResult<SubagentDetails>,
+) => void;
 
 /**
  * Build the canonical failure SingleResult. Single source of shape for every
@@ -420,7 +422,7 @@ export function resolveChildAgentsMdPath(opts: {
     if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
       return null;
     }
-    if (!shouldAppendSystemPrompt(baseSystemPromptPath, candidate)) return null;
+    if (!shouldAppendAgentsMd(baseSystemPromptPath, candidate)) return null;
     return candidate;
   } catch {
     return null;

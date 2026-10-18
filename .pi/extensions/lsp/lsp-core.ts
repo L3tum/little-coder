@@ -69,7 +69,11 @@ import {
 // crash-on-real-bug behavior (uncaughtException → clean terminal restore).
 // It is defense in depth: it also covers any other (future) leak path in
 // the JSON-RPC stack if the node_modules patch is ever skipped on an
-// upstream text change.
+// upstream text change. Accepted residual (reviewed): matching on the
+// message/stack text class means a NON-LSP stream rejection whose message
+// happens to match (e.g. another "write after end") is also swallowed. A
+// vscode-jsonrpc stack-frame check would be tighter, but would drop the
+// future-leak coverage this guard exists for, so the broader class is kept.
 // ---------------------------------------------------------------------------
 const JSONRPC_DEAD_PIPE_RE =
   /EPIPE|ECONNRESET|ERR_STREAM_|write after end|Stream has been destroyed|Stream closed|Connection is (closed|disposed)|Pending response rejected|MessageWriteError/i;

@@ -71,10 +71,14 @@ export interface SettingsFileUpdateResult {
  * receives the parsed top-level JSON document and may modify it in place;
  * returning `false` from `mutate` skips the write (no-op update — the
  * file's mtime is left untouched) and still resolves `{ ok: true, … }`.
+ * `mutate` may be ASYNC: the settle is awaited while the lock is held, so
+ * a mutate that consults async state (e.g. the outbox reaper's
+ * non-blocking recycled-pid probe) cannot race a second writer — the
+ * read-modify-write stays atomic.
  * NEVER rejects: every failure is returned as `{ ok: false, path, error }`.
  */
 export function updateSettingsFile(
   settingsPath: string,
-  mutate: (doc: Record<string, unknown>) => void | false,
+  mutate: (doc: Record<string, unknown>) => void | false | Promise<void | false>,
   opts?: SettingsLockOptions,
 ): Promise<SettingsFileUpdateResult>;

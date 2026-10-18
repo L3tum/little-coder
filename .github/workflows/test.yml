@@ -83,6 +83,23 @@ jobs:
       - name: Run concurrency cross-process E2E
         run: node scripts/concurrency-cross-process-e2e.mjs
 
+      # Hermetic (dead localhost endpoint, no external network): drives a
+      # REAL pi process + real slot manager + real pending-prompt outbox and
+      # kill -9s it WHILE ITS PROMPT IS QUEUED — pins that the durable outbox
+      # entry (prompt text + session file) outlives the crash and surfaces via
+      # lostPendingPrompts()/the fleet snapshot (the seam the unit tests mock
+      # away). ~30 s.
+      - name: Run concurrency queued-crash E2E
+        run: node scripts/concurrency-queued-crash-e2e.mjs
+
+      # Hermetic (127.0.0.1 mock model, no network): drives a real --mode rpc
+      # pi child through gate-blocked and failed writes and pins the
+      # "blocked/failed writes are never tracked" invariant at the JSONL
+      # level (the delete-tool contract rests on it; unit tests only pin the
+      # tracker's fail-closed shape, not the loop seam). ~20–40 s.
+      - name: Run session-delete blocked-write E2E
+        run: node scripts/session-delete-blocked-write-e2e.mjs
+
       - name: Web UI browser smoke (headless chromium)
         run: node scripts/webui-browser-smoke.mjs
 

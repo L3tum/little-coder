@@ -789,3 +789,46 @@ describe("editor: undo/redo (history integration)", () => {
     expect(ta2.value.endsWith("// edited")).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// esc fallback parity — workflow.js resolves esc LAZILY (window.esc once
+// the deferred esc.js module has loaded, its inline fallback in the
+// module-load gap). The fallback is what ran in the browser before the
+// lazy-bind fix, so its output must stay byte-identical to the canonical
+// esc.js — pinned differentially here over the full 5-char set (a drift is
+// attribute breakout on the webui surface).
+// ---------------------------------------------------------------------------
+describe("editor: esc fallback parity (workflow.js vs esc.js)", () => {
+  const SAMPLES = [
+    "&",
+    "<",
+    ">",
+    '"',
+    "'",
+    `a&b <c> d"e" f'g'`,
+    "/plain/path with spaces",
+    "",
+  ];
+
+  it("matches the canonical esc.js with and without window.esc (the module-load gap)", async () => {
+    await loadEditor();
+    const w = window as unknown as {
+      esc?: (s: unknown) => string;
+      __wf: { esc: (s: unknown) => string };
+    };
+    // The harness evals esc.js before workflow.js, so window.esc is the
+    // canonical module implementation (the browser steady state).
+    expect(typeof w.esc).toBe("function");
+    const canonical = w.esc!;
+    // Steady state: the editor's esc IS the canonical one.
+    for (const s of SAMPLES) expect(w.__wf.esc(s)).toBe(canonical(s));
+    // Module-load gap (the browser's top-level moment): window.esc absent →
+    // the inline fallback must produce byte-identical output.
+    delete w.esc;
+    try {
+      for (const s of SAMPLES) expect(w.__wf.esc(s)).toBe(canonical(s));
+    } finally {
+      w.esc = canonical;
+    }
+  });
+});

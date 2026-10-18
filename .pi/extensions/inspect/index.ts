@@ -31,7 +31,6 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { startSubprocess } from "../_shared/subprocess.js";
-import { pidAlive } from "../_shared/concurrency.mjs";
 // Same shared policy module the launcher and subagent runner use (see the
 // module header there for the env knob and machine-derived default cap).
 import { heapCapArg } from "../_shared/process-policy.mjs";
@@ -55,14 +54,16 @@ export const SIGINT_GRACE_MS = 500;
 let child: ChildProcess | null = null;
 let lastStderr = "";
 let piRef: ExtensionAPI | null = null;
-// Auto-stop bookkeeping (session_shutdown): ONLY the server this process
-// actually spawned on a free port is killed at shutdown — never the result
-// of a port scan — so an externally started :5462 server is never touched.
-let startedByThisSession = false;
-let startedPid: number | null = null;
-// Wall-clock ms captured just before the spawn — lets session_shutdown
-// verify (via ps etime) the pid still hosts OUR server before SIGKILL.
-let spawnedAtMs: number | null = null;
+// Auto-stop bookkeeping (session_shutdown): the ChildProcess handle of the
+// server this process actually spawned on a free port — never the result
+// of a port scan — so session_shutdown signals ONLY that process and an
+// externally started :5462 server is never touched. The handle IS the
+// process identity: the OS recycles a pid only after its owner exits, and
+// the exit handler below clears the record on exit — so a non-null record
+// at shutdown time necessarily still points at OUR server. No ps/PowerShell
+// start-time verification (and no leaked server when those probes are
+// missing or unparseable) is needed.
+let startedChild: ChildProcess | null = null;
 
 function probePort(p: number, timeoutMs = 250): Promise<boolean> {
   return new Promise((resolve) => {
@@ -702,8 +703,8 @@ async function openAppTarget(target: string): Promise<"app" | "web" | null> {
 // double-spawn: exactly one spawn dies with EADDRINUSE, and if the
 // RECORDED spawn is the loser its exit handler clears the bookkeeping —
 // leaving the surviving server unrecorded, so session_shutdown (which
-// kills only the recorded pid) kills nothing and the server outlives the
-// session.
+// kills only the recorded server handle) kills nothing and the server
+// outlives the session.
 let starting: Promise<boolean> | null = null;
 
 export function startServer(
@@ -725,9 +726,6 @@ async function doStartServer(
   lastStderr = "";
   // The server is the one node process spawned OUTSIDE the launcher/runner, so it takes the same resolved cap flag explicitly to keep the whole-tree cap claim in docs/architecture.md true.
   const capArg = heapCapArg();
-  // Captured BEFORE startSubprocess so it predates the actual process start
-  // (the SIGKILL-escalation start-time check compares ps etime against it).
-  const spawnedAt = Date.now();
   const spawned = startSubprocess(
     process.execPath,
     capArg ? [capArg, serverPath] : [serverPath],
@@ -745,26 +743,19 @@ async function doStartServer(
   });
   spawned.on("exit", () => {
     // The server died on its own (crash/OOM/manual stop): clear the auto-stop
-    // bookkeeping so session_shutdown never signals a stale pid — the OS may
-    // have recycled it, and the SIGKILL escalation would hit an unrelated
-    // process. Guarded on identity so a lingering server from a previous
-    // (re)start cannot clobber a newer server's bookkeeping.
+    // record so session_shutdown never signals a dead process (whose pid the
+    // OS may since have recycled). Guarded on identity so a lingering server
+    // from a previous (re)start cannot clobber a newer server's record.
     if (child === spawned) child = null;
-    if (startedPid === spawned.pid) {
-      startedByThisSession = false;
-      startedPid = null;
-      spawnedAtMs = null;
-    }
+    if (startedChild === spawned) startedChild = null;
   });
-  // Record the pid SEPARATELY from `child`: the exit handler above nulls
-  // `child`, and the session_shutdown kill path needs the pid afterwards.
-  // Only set on the free-port spawn path — a pre-existing server (early
-  // return above) is never recorded, hence never killed by us.
-  if (child?.pid !== undefined) {
-    startedByThisSession = true;
-    startedPid = child.pid;
-    spawnedAtMs = spawnedAt;
-  }
+  // Record the handle SEPARATELY from `child`: both the manual stop and the
+  // exit handler null `child`, but session_shutdown kills via the recorded
+  // handle. Only set on the free-port spawn path — a pre-existing server
+  // (early return above) is never recorded, hence never killed by us. The
+  // handle (not a pid number) is safe to keep even before the child's pid
+  // is assigned: kill() on an unspawned/exited child is a no-op.
+  startedChild = spawned;
   if (!(await waitForPort(port))) {
     notify(
       `pi-inspect failed to start.\n${lastStderr.slice(-500) || "(no stderr)"}`,
@@ -791,118 +782,11 @@ async function stopServer(
   notify("pi-inspect stopped");
 }
 
-/** ps(1) etime format: "[[dd-]hh:]mm:ss" — days optional, hours unbounded, minutes/seconds two digits. Returns whole seconds or null when unparseable. */
-export function parseEtimeSeconds(s: string): number | null {
-  const dayMatch = /^(\d+)-/.exec(s);
-  const rest = dayMatch ? s.slice(dayMatch[0].length) : s;
-  const parts = rest.split(":");
-  if (parts.length !== 2 && parts.length !== 3) return null;
-  if (!parts.every((p) => /^\d+$/.test(p))) return null;
-  const nums = parts.map(Number);
-  if (nums.length === 2) {
-    const [m, sec] = nums; // "mm:ss" — both 0..59
-    if (m >= 60 || sec >= 60) return null;
-    return m * 60 + sec;
-  }
-  const [h, m, sec] = nums; // "hh:mm:ss" — hours unbounded
-  if (m >= 60 || sec >= 60) return null;
-  const days = dayMatch ? Number(dayMatch[1]) : 0;
-  return ((days * 24 + h) * 60 + m) * 60 + sec;
-}
-
-const PID_START_TOLERANCE_MS = 5_000; // ps etime has 1s resolution + node spawn latency
-
-/**
- * win32 start-time probe: PowerShell 5.1 ships with every supported
- * Windows, and Get-Process reports the CURRENT process holding <pid> —
- * the same "who owns this pid right now" signal the POSIX etime probe
- * uses. Returns the process's start time (ms, UTC) or null: the pid is
- * gone (catch -> exit 1 -> empty stdout), powershell is missing, or the
- * output is unparseable. `pid` is a number taken from the recorded spawn
- * (never user input), so string interpolation into the command is safe.
- */
-function win32PidStartMs(pid: number): number | null {
-  const out = spawnSync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `try { (Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString("o") } catch { exit 1 }`,
-    ],
-    { stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 },
-  );
-  const raw = out?.stdout?.toString().trim();
-  if (!raw) return null;
-  const ms = Date.parse(raw);
-  return Number.isNaN(ms) ? null : ms;
-}
-
-/**
- * Verify (best effort) that the pid still hosts the server THIS session
- * spawned, before the SIGKILL escalation: after the server dies the OS
- * may recycle the pid, and SIGKILL'ing an unrelated recycled process is
- * worse than leaking a stubborn one. `ps -o etime=` (Linux/macOS) gives
- * the elapsed time of whatever now holds <pid>; `powershell Get-Process`
- * (win32) gives the start time of whatever now holds <pid>; in both
- * cases, if the implied start time is farther than PID_START_TOLERANCE_MS
- * from our recorded spawn time, it is not our server. Fails SAFE: pid
- * gone / probe missing / unparseable output -> false (skip the kill,
- * warn on unexpected failure).
- */
-export function pidStartMatchesSpawn(
-  pid: number,
-  spawnedAtMs: number,
-): boolean {
-  if (process.platform === "win32") {
-    // Same fail-safe contract as the POSIX path below: any probe failure
-    // skips the kill rather than risking an unverified pid.
-    try {
-      const startMs = win32PidStartMs(pid);
-      if (startMs === null) return false;
-      return Math.abs(startMs - spawnedAtMs) <= PID_START_TOLERANCE_MS;
-    } catch (e) {
-      console.warn(
-        `pi-inspect: pid start-time check failed for pid ${pid}: ${
-          e instanceof Error ? e.message : String(e)
-        } — skipping SIGKILL escalation`,
-      );
-      return false;
-    }
-  }
-  try {
-    const out = spawnSync("ps", ["-o", "etime=", "-p", String(pid)], {
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 2_000,
-    });
-    const raw = out?.stdout?.toString().trim();
-    if (!raw) return false; // the pid is already gone — nothing to kill
-    const secs = parseEtimeSeconds(raw);
-    if (secs === null) {
-      console.warn(
-        `pi-inspect: unrecognized ps etime output "${raw}" for pid ${pid} — skipping SIGKILL escalation`,
-      );
-      return false;
-    }
-    const approxStartMs = Date.now() - secs * 1000;
-    return Math.abs(approxStartMs - spawnedAtMs) <= PID_START_TOLERANCE_MS;
-  } catch (e) {
-    console.warn(
-      `pi-inspect: pid start-time check failed for pid ${pid}: ${
-        e instanceof Error ? e.message : String(e)
-      } — skipping SIGKILL escalation`,
-    );
-    return false;
-  }
-}
-
 /** Test hook: reset the auto-stop bookkeeping (session_shutdown tests). */
 export function __resetInspectForTests(): void {
   child = null;
   lastStderr = "";
-  startedByThisSession = false;
-  startedPid = null;
-  spawnedAtMs = null;
+  startedChild = null;
   starting = null;
 }
 
@@ -973,36 +857,58 @@ export default function inspectExtension(pi: ExtensionAPI) {
   });
 
   // Auto-stop on session end: kill ONLY the server this session spawned
-  // (the recorded pid — no port scan) so an externally started :5462 server
-  // is never touched. Manual /inspect stop keeps the port-scan backstop.
+  // (via the retained ChildProcess handle — no pid lookup, no port scan) so
+  // an externally started :5462 server is never touched. Manual /inspect
+  // stop keeps the port-scan backstop.
   pi.on("session_shutdown", async () => {
-    if (!startedByThisSession) return;
-    const pid = startedPid;
-    const spawnedAt = spawnedAtMs;
-    startedByThisSession = false;
-    startedPid = null;
-    spawnedAtMs = null;
-    if (pid === null) return;
-    // Residual (accepted, reviewed): this SIGINT is not itself ps-etime
-    // verified. The main stale-pid case — the server dying mid-session — is
-    // already handled: the exit handler above clears startedByThisSession /
-    // startedPid on identity, so shutdown returns before any signal. What
-    // remains is the millisecond window between this read and the kill, in
-    // which the pid would have to die AND be recycled; SIGINT (a soft
-    // signal to a same-user process) is the least-impactful signal to send
-    // blind, and gating it on ps availability would risk leaking a real
-    // server where ps is broken. The harder SIGKILL below IS etime-verified.
-    killPid(pid, "SIGINT"); // SIGINT (taskkill on Windows) — the recorded pid, no port scan
-    await new Promise((r) => setTimeout(r, SIGINT_GRACE_MS)); // grace
-    // Escalate only if still alive AND (best effort) verified to still be
-    // our server: the OS may have recycled the pid in the meantime, and
-    // SIGKILL'ing an unrelated process is worse than leaking a stubborn one.
+    const proc = startedChild;
+    startedChild = null;
+    if (!proc) return; // nothing spawned, or the server already exited (the
+    // exit handler cleared the record on identity)
+    // The retained handle IS the process identity: it is bound to the
+    // specific process we spawned, not to a reusable pid number. The OS
+    // recycles a pid only after its owner exits — at which point our exit
+    // handler clears `startedChild` once the exit event is processed — so
+    // a non-null handle here points at OUR server except for the
+    // millisecond-scale event gap (acknowledged at the escalation below).
+    // No ps/PowerShell start-time probe (and no leaked server where those
+    // probes are missing/unparseable).
+    // First stage: a graceful close with a grace window. On POSIX the
+    // retained handle delivers a real SIGINT. On Windows
+    // ChildProcess.kill() is an unconditional terminate (there is no
+    // graceful signal), so the first stage routes through killPid's
+    // taskkill (no /F) branch instead — otherwise the SIGINT_GRACE_MS
+    // window below would be a no-op there. proc.pid is still bound to OUR
+    // server: the exit handler clears startedChild once the exit event is
+    // processed, and the escalation below re-checks the handle's exit
+    // state. Residual (accepted, same class as the old ps-gated SIGINT
+    // note): exitCode/signalCode are set only when the async exit event is
+    // processed, so a kill fired in the millisecond-scale gap between the
+    // child's real exit and that event targets the raw pid — if the OS
+    // recycled it inside the gap, the signal could reach the new holder.
+    // Requires immediate recycling — far tighter than the old ps gate, which
+    // leaked the real server whenever ps was broken.
+    const pid = proc.pid; // hoisted: TS drops property-path narrowing across calls
     if (
-      pidAlive(pid) &&
-      spawnedAt !== null &&
-      pidStartMatchesSpawn(pid, spawnedAt)
+      process.platform === "win32" &&
+      typeof pid === "number" &&
+      Number.isInteger(pid)
     ) {
-      killPid(pid, "SIGKILL"); // still alive AND verified to be our server: SIGKILL
+      killPid(pid, "SIGINT"); // taskkill (no /F) on Windows
+    } else {
+      proc.kill("SIGINT");
+    }
+    await new Promise((r) => setTimeout(r, SIGINT_GRACE_MS)); // grace
+    // Escalate only if it is still running. The handle's own exit state is
+    // authoritative (exitCode/signalCode are null while alive). If the
+    // check is stale — the child exited but the exit event is not yet
+    // processed — the SIGKILL targets the raw pid: a no-op while the pid
+    // is still ours or free, and (accepted residual, millisecond-scale gap
+    // requiring immediate recycling) a possible hit on a recycled holder.
+    // The old ps-etime gate traded that gap for leaking the real server
+    // systematically wherever ps was missing or unparseable.
+    if (proc.exitCode === null && proc.signalCode === null) {
+      proc.kill("SIGKILL"); // still alive: hard kill via the same handle
     }
   });
 

@@ -50,7 +50,7 @@ export function heapCapArg(
  * is missing or the two resolve to different real files (symlink-aware, so
  * a cwd AGENTS.md symlinked to the bundled one is not loaded twice).
  */
-export function shouldAppendSystemPrompt(
+export function shouldAppendAgentsMd(
   systemPromptPath: string | undefined | null,
   appendPromptPath: string | undefined | null,
 ): boolean;

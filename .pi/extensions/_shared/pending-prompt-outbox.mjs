@@ -30,6 +30,27 @@
 // rejects; a failure forfeits the recovery affordance, never blocks the
 // session).
 //
+// "Owner gone" (the lost set) = the owner pid is DEAD, or the pid has been
+// RECYCLED — the process now holding it demonstrably started after the
+// entry was recorded (the original owner necessarily started before
+// recording, so a recycled holder is never the owner). Recycled-pid
+// entries count as gone for BOTH the lost set and TTL reaping, so a prompt
+// whose owner died and whose pid was reused cannot masquerade as
+// in-flight forever (probe failures degrade to plain liveness — see
+// pidStartedAfter in concurrency.mjs). The rule is the exported
+// isPendingPromptOwnerGone (single implementation — the session-start
+// recovery path and the fleet view apply the SAME rule, no drift), and
+// its ASYNC TWINS (isPendingPromptOwnerGoneAsync / listPendingPromptsAsync
+// / lostPendingPromptsAsync / reapPendingPromptsAsync) apply the same rule
+// with the NON-BLOCKING probe, so the 1 Hz webui fleet path never blocks
+// the event loop and the locked reaper's probe settles while
+// updateSettingsFile awaits an async mutate under the lock.
+//
+// Reaping is ONE-PASS (single read, single verdict per entry — the same
+// O(n) pass the concurrency state-file reaper gets): the reaper returns
+// the verdict (kept + gone-ids) and lostPendingPrompts filters by it
+// instead of re-probing every kept entry.
+//
 // LOCATION: _shared/ must stay under .pi/extensions/ so jiti-loaded TS
 // extensions can import it (same constraint as concurrency.mjs).
 //
@@ -40,16 +61,17 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { getAgentDir } from "./little-coder-settings.mjs";
 import { updateSettingsFile } from "./settings-write.mjs";
-import { pidAlive } from "./concurrency.mjs";
+import { pidAlive, pidStartedAfter, pidStartedAfterAsync } from "./concurrency.mjs";
 
 /** State file name (sibling of settings.json in the agent dir). */
 export const PENDING_PROMPT_STATE_FILE = "little-coder-pending-prompts.json";
 
 /**
- * TTL for entries whose owner pid is DEAD: after this, the session is
- * considered abandoned and the entry is reaped (the file must stay bounded
- * for sessions nobody reopens). Live-pid entries are never TTL-reaped
- * (the owner clears them on settle/abort, or dies and starts the clock).
+ * TTL for entries whose owner is GONE (dead or recycled pid): after this,
+ * the session is considered abandoned and the entry is reaped (the file
+ * must stay bounded for sessions nobody reopens). Live-owner entries are
+ * never TTL-reaped (the owner clears them on settle/abort, or dies and
+ * starts the clock).
  * 7 days: long enough for a user to come back, bounded enough that a
  * machine with many crashed queued prompts never accumulates megabytes.
  */
@@ -60,8 +82,10 @@ export const PENDING_PROMPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
  * @typedef {object} PendingPromptEntry
  * @property {string} id random entry id (clear target).
  * @property {number} pid owner process (the pi process holding the prompt
- *   in preflight). Liveness decides whether the entry is "in flight" (live
- *   — the owner will clear it) or "lost" (dead — recovery candidate).
+ *   in preflight). Owner liveness (dead pid, or recycled pid — current
+ *   holder started after this entry was recorded) decides whether the
+ *   entry is "in flight" (the owner will clear it) or "lost" (recovery
+ *   candidate).
  * @property {string} prompt the raw user prompt text (after expansion —
  *   exactly what the run would have sent; images are NOT persisted, the
  *   text is the recoverable payload).
@@ -99,20 +123,144 @@ function isEntry(e) {
 }
 
 /**
- * Drop malformed entries + DEAD-pid entries older than the TTL. Live-pid
- * entries are always kept (the owner is responsible for clearing them;
- * reaping them would lose in-flight recovery data). Never throws.
+ * Lock-free snapshot read of the raw entries (the rename-based atomic
+ * write in updateSettingsFile guarantees a consistent read). Malformed /
+ * missing file → []. Never throws.
+ * @returns {unknown[]}
+ */
+function readEntries() {
+  try {
+    const doc = JSON.parse(readFileSync(pendingPromptStatePath(), "utf-8"));
+    return doc && Array.isArray(doc.entries) ? doc.entries : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether this entry's owner is demonstrably GONE: the pid is dead, or the
+ * pid was recycled — the process now holding it demonstrably started after
+ * the entry was recorded (best effort; probe failures degrade to plain
+ * liveness, see pidStartedAfter in concurrency.mjs). `submittedAt` is the
+ * recorded-at time, which the original owner necessarily predates.
+ *
+ * Exported so the session-start recovery path (concurrency extension) and
+ * the fleet view apply the SAME owner-gone rule as the reaper — one
+ * implementation, no drift.
+ * @param {PendingPromptEntry} e
+ * @returns {boolean}
+ */
+export function isPendingPromptOwnerGone(e) {
+  return !pidAlive(e.pid) || pidStartedAfter(e.pid, Date.parse(e.submittedAt));
+}
+
+/**
+ * Non-blocking twin of isPendingPromptOwnerGone: same dead-OR-recycled
+ * rule, but the recycled-pid probe resolves via child_process.spawn
+ * (non-blocking) instead of spawnSync — for the 1 Hz fleet path and the
+ * locked reaper's async settle. Shares the probe memo (and in-flight
+ * dedup) with the sync variant, so a verdict the locked reaper just paid
+ * for is free on the next fleet tick. Never rejects; degrades to plain
+ * liveness exactly like the sync variant. A dead pid resolves true
+ * WITHOUT any probe (liveness is synchronous and authoritative).
+ * @param {PendingPromptEntry} e
+ * @returns {Promise<boolean>}
+ */
+export async function isPendingPromptOwnerGoneAsync(e) {
+  if (!pidAlive(e.pid)) return true;
+  return pidStartedAfterAsync(e.pid, Date.parse(e.submittedAt));
+}
+
+/**
+ * Reap in ONE pass, returning the surviving entries plus the ids whose
+ * owner was judged GONE during this pass (the verdict).
+ *
+ * The verdict exists so callers that need BOTH views (lostPendingPrompts:
+ * kept entries that are ALSO gone-owner) can filter by the verdict instead
+ * of re-running isPendingPromptOwnerGone per entry — a second `ps` spawn
+ * per entry per fleet snapshot (the probe itself memoizes per (pid,
+ * recorded-at) for ~1 s as well; the verdict makes the second evaluation
+ * structurally impossible).
+ * Never throws.
  * @param {unknown} entries
+ * @param {number} [now]
+ * @returns {{kept: Array<PendingPromptEntry>, goneIds: Set<string>}}
+ */
+function reapPendingPromptsWithVerdict(entries, now = Date.now()) {
+  const kept = [];
+  const goneIds = new Set();
+  if (!Array.isArray(entries)) return { kept, goneIds };
+  for (const e of entries) {
+    if (!isEntry(e)) continue;
+    const gone = isPendingPromptOwnerGone(e);
+    if (gone) goneIds.add(e.id);
+    const at = Date.parse(e.submittedAt);
+    if (gone && Number.isFinite(at) && now - at > PENDING_PROMPT_TTL_MS) {
+      continue; // gone-owner AND past the TTL → reaped
+    }
+    kept.push(e);
+  }
+  return { kept, goneIds };
+}
+
+/**
+ * Non-blocking twin of reapPendingPromptsWithVerdict: the SAME one-pass
+ * reap + verdict, but every owner-gone judgment awaits
+ * isPendingPromptOwnerGoneAsync (non-blocking probe). The probes for the
+ * pass's distinct non-fresh (pid, submittedAt) pairs are memoized /
+ * in-flight-deduped process-wide (see concurrency.mjs), so this pass
+ * costs at most one ps spawn per distinct crashed owner per second and —
+ * on the 1 Hz fleet path — never blocks the event loop. Never rejects.
+ * @param {unknown} entries
+ * @param {number} [now]
+ * @returns {Promise<{kept: Array<PendingPromptEntry>, goneIds: Set<string>}>}
+ */
+async function reapPendingPromptsWithVerdictAsync(entries, now = Date.now()) {
+  const kept = [];
+  const goneIds = new Set();
+  if (!Array.isArray(entries)) return { kept, goneIds };
+  // Settle every judgment in parallel: each probe is bounded (memo /
+  // in-flight dedup / probe timeout), and a hung probe can only delay
+  // this one reap pass, never block the loop.
+  const judgments = await Promise.all(
+    entries.map(async (e) => {
+      if (!isEntry(e)) return null;
+      return { e, gone: await isPendingPromptOwnerGoneAsync(e) };
+    }),
+  );
+  for (const j of judgments) {
+    if (!j) continue;
+    const { e, gone } = j;
+    if (gone) goneIds.add(e.id);
+    const at = Date.parse(e.submittedAt);
+    if (gone && Number.isFinite(at) && now - at > PENDING_PROMPT_TTL_MS) {
+      continue; // gone-owner AND past the TTL → reaped
+    }
+    kept.push(e);
+  }
+  return { kept, goneIds };
+}
+
+/**
+ * Drop malformed entries + gone-owner entries older than the TTL.
+ * In-flight (live-owner) entries are always kept (the owner is responsible
+ * for clearing them; reaping them would lose in-flight recovery data).
+ * Never throws.
+ * @param {unknown} entries
+ * @param {number} [now]
  * @returns {Array<PendingPromptEntry>}
  */
 export function reapPendingPrompts(entries, now = Date.now()) {
-  if (!Array.isArray(entries)) return [];
-  return entries.filter((e) => {
-    if (!isEntry(e)) return false;
-    if (pidAlive(e.pid)) return true;
-    const at = Date.parse(e.submittedAt);
-    return !(Number.isFinite(at) && now - at > PENDING_PROMPT_TTL_MS);
-  });
+  return reapPendingPromptsWithVerdict(entries, now).kept;
+}
+
+/**
+ * Non-blocking twin of reapPendingPrompts (same kept-set semantics, async
+ * verdict). @param {unknown} entries @param {number} [now]
+ * @returns {Promise<Array<PendingPromptEntry>>}
+ */
+export async function reapPendingPromptsAsync(entries, now = Date.now()) {
+  return (await reapPendingPromptsWithVerdictAsync(entries, now)).kept;
 }
 
 /**
@@ -134,8 +282,11 @@ export function reapPendingPrompts(entries, now = Date.now()) {
 export async function recordPendingPrompt({ prompt, sessionFile }) {
   const id = randomBytes(4).toString("hex");
   try {
-    const res = await updateSettingsFile(pendingPromptStatePath(), (doc) => {
-      const entries = reapPendingPrompts(doc.entries);
+    const res = await updateSettingsFile(pendingPromptStatePath(), async (doc) => {
+      // Async reap under the lock: the recycled-pid probe is non-blocking
+      // (updateSettingsFile settles an async mutate while the lock is
+      // held, so the read-modify-write stays atomic).
+      const entries = await reapPendingPromptsAsync(doc.entries);
       const entry = {
         id,
         pid: process.pid,
@@ -164,12 +315,21 @@ export async function recordPendingPrompt({ prompt, sessionFile }) {
 export async function clearPendingPrompt(id) {
   if (typeof id !== "string" || !id) return;
   try {
-    await updateSettingsFile(pendingPromptStatePath(), (doc) => {
-      const entries = reapPendingPrompts(doc.entries);
-      const remaining = entries.filter((e) => e.id !== id);
-      if (remaining.length === entries.length) return false;
-      doc.entries = remaining;
-    });
+    await updateSettingsFile(
+      pendingPromptStatePath(),
+      // Annotated: without the type, the async inference widens
+      // `return false` → `Promise<boolean>` (no contextual typing through
+      // the `Promise<void | false>` union) and misses the skip-write
+      // contract the writer's type encodes.
+      /** @type {(doc: Record<string, unknown>) => Promise<void | false>} */
+      (async (doc) => {
+        // Async reap under the lock (see recordPendingPrompt).
+        const entries = await reapPendingPromptsAsync(doc.entries);
+        const remaining = entries.filter((e) => e.id !== id);
+        if (remaining.length === entries.length) return false;
+        doc.entries = remaining;
+      }),
+    );
   } catch {
     // fail-safe: clearing must never throw (the reaper is the backstop)
   }
@@ -183,23 +343,44 @@ export async function clearPendingPrompt(id) {
  * @returns {Array<PendingPromptEntry>}
  */
 export function listPendingPrompts() {
-  try {
-    const doc = JSON.parse(readFileSync(pendingPromptStatePath(), "utf-8"));
-    return reapPendingPrompts(
-      doc && Array.isArray(doc.entries) ? doc.entries : [],
-    );
-  } catch {
-    return [];
-  }
+  return reapPendingPrompts(readEntries());
 }
 
 /**
- * Entries whose owner pid is DEAD — the "lost while queued" set (recovery
- * candidates / the webui fleet view's lost-prompts list). Liveness rule
- * lives here (single implementation, same rule as the slot reaper).
- * Never throws.
+ * Non-blocking twin of listPendingPrompts (same kept-set semantics, async
+ * verdict) — for the 1 Hz fleet path.
+ * @returns {Promise<Array<PendingPromptEntry>>}
+ */
+export async function listPendingPromptsAsync() {
+  return reapPendingPromptsAsync(readEntries());
+}
+
+/**
+ * Entries whose owner is GONE (dead pid, or recycled pid — see ownerGone)
+ * — the "lost while queued" set (recovery candidates / the webui fleet
+ * view's lost-prompts list). Liveness rule lives here (single
+ * implementation, same rule as the slot reaper). Uses the reaper's
+ * ONE-PASS verdict (kept ∩ gone-owner) — no second liveness probe per
+ * entry on top of the reap. Never throws.
  * @returns {Array<PendingPromptEntry>}
  */
 export function lostPendingPrompts() {
-  return listPendingPrompts().filter((e) => !pidAlive(e.pid));
+  const { kept, goneIds } = reapPendingPromptsWithVerdict(readEntries());
+  return kept.filter((e) => goneIds.has(e.id));
+}
+
+/**
+ * Non-blocking twin of lostPendingPrompts — the "lost while queued" set
+ * with the async (non-blocking) verdict: the 1 Hz webui fleet path's
+ * source (consumed by buildFleetSnapshot) and what session-start recovery
+ * uses (filtered by session file). Uses the reaper's ONE-PASS verdict
+ * (kept ∩ gone-owner) — no second probe per entry on top of the reap.
+ * Never rejects.
+ * @returns {Promise<Array<PendingPromptEntry>>}
+ */
+export async function lostPendingPromptsAsync() {
+  const { kept, goneIds } = await reapPendingPromptsWithVerdictAsync(
+    readEntries(),
+  );
+  return kept.filter((e) => goneIds.has(e.id));
 }

@@ -7,14 +7,13 @@ import {
   acquireSlot,
   getProcessSlotId,
   isSlotBorrowed,
-  pidAlive,
   readUserWaitTools,
   releaseSlot,
   setProcessSlotId,
 } from "../_shared/concurrency.mjs";
 import {
   clearPendingPrompt,
-  listPendingPrompts,
+  lostPendingPromptsAsync,
   recordPendingPrompt,
 } from "../_shared/pending-prompt-outbox.mjs";
 import { isSubagentProcess } from "../_shared/subagent-process.ts";
@@ -534,13 +533,15 @@ export default function (pi: ExtensionAPI) {
     if (isSubagentProcess()) return;
     const file = getSessionFilePath(ctx);
     if (!file) return; // in-memory session: nothing to match against
-    // DEAD-pid entries for THIS session file = the crash candidates. A
-    // live pid still owns its entry (it clears on settle/abort) and is
-    // never shown to a sibling process.
+    // GONE-owner entries (dead pid, or recycled pid — the outbox's
+    // NON-BLOCKING lost set: the SAME rule the fleet view applies, no
+    // drift) for THIS session file = the crash candidates. An in-flight
+    // owner (live, unrecycled pid) still owns its entry (it clears on
+    // settle/abort) and never appears in the lost set.
     let entries;
     try {
-      entries = listPendingPrompts().filter(
-        (e) => !pidAlive(e.pid) && e.sessionFile === file,
+      entries = (await lostPendingPromptsAsync()).filter(
+        (e) => e.sessionFile === file,
       );
     } catch {
       return; // recovery must never break session start

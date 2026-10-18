@@ -13,9 +13,9 @@
 /** State file name (sibling of settings.json in the agent dir). */
 export const PENDING_PROMPT_STATE_FILE: string;
 /**
- * TTL (ms) for entries whose owner pid is DEAD — after this the session is
- * considered abandoned and the entry is reaped. Live-pid entries are never
- * TTL-reaped.
+ * TTL (ms) for entries whose owner is GONE (dead or recycled pid) — after
+ * this the session is considered abandoned and the entry is reaped.
+ * In-flight (live-owner) entries are never TTL-reaped.
  */
 export const PENDING_PROMPT_TTL_MS: number;
 
@@ -38,18 +38,45 @@ export interface PendingPromptEntry {
 }
 
 /**
+ * Whether this entry's owner is demonstrably GONE: the pid is dead, or the
+ * pid was recycled — the process now holding it demonstrably started after
+ * the entry was recorded (best effort; probe failures degrade to plain
+ * liveness). Exported so the session-start recovery path and the fleet
+ * view apply the SAME owner-gone rule as the reaper (one implementation).
+ */
+export function isPendingPromptOwnerGone(e: PendingPromptEntry): boolean;
+/**
+ * Non-blocking twin of isPendingPromptOwnerGone: same dead-OR-recycled
+ * rule, but the recycled-pid probe resolves via child_process.spawn
+ * (non-blocking). Shares the probe memo (and in-flight dedup) with the
+ * sync variant. Never rejects; degrades to plain liveness exactly like
+ * the sync variant. A dead pid resolves true without any probe.
+ */
+export function isPendingPromptOwnerGoneAsync(
+  e: PendingPromptEntry,
+): Promise<boolean>;
+
+/**
  * Path of the shared pending-prompt state file
  * (`$PI_CODING_AGENT_DIR/little-coder-pending-prompts.json`).
  */
 export function pendingPromptStatePath(): string;
 /**
- * Drop malformed entries + DEAD-pid entries older than the TTL. Live-pid
- * entries are always kept. Never throws.
+ * Drop malformed entries + gone-owner entries older than the TTL.
+ * In-flight (live-owner) entries are always kept. Never throws.
  */
 export function reapPendingPrompts(
   entries: unknown,
   now?: number,
 ): PendingPromptEntry[];
+/**
+ * Non-blocking twin of reapPendingPrompts (same kept-set semantics, async
+ * verdict). Never rejects.
+ */
+export function reapPendingPromptsAsync(
+  entries: unknown,
+  now?: number,
+): Promise<PendingPromptEntry[]>;
 /**
  * Record that THIS process's prompt is held in preflight. MUST be awaited
  * before the slot wait begins (durability). One entry per pid (a re-record
@@ -73,7 +100,20 @@ export function clearPendingPrompt(
  */
 export function listPendingPrompts(): PendingPromptEntry[];
 /**
- * Entries whose owner pid is DEAD — the "lost while queued" set (recovery
- * candidates / the webui fleet view's lost-prompts list). Never throws.
+ * Non-blocking twin of listPendingPrompts (same kept-set semantics, async
+ * verdict) — for the 1 Hz fleet path.
+ */
+export function listPendingPromptsAsync(): Promise<PendingPromptEntry[]>;
+/**
+ * Entries whose owner is GONE (dead pid, or recycled pid) — the "lost while
+ * queued" set (recovery candidates / the webui fleet view's lost-prompts
+ * list). Never throws.
  */
 export function lostPendingPrompts(): PendingPromptEntry[];
+/**
+ * Non-blocking twin of lostPendingPrompts — the "lost while queued" set
+ * with the async (non-blocking) verdict: the 1 Hz webui fleet path's
+ * source (consumed by buildFleetSnapshot) and what session-start recovery
+ * uses (filtered by session file). Never rejects.
+ */
+export function lostPendingPromptsAsync(): Promise<PendingPromptEntry[]>;

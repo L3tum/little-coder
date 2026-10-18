@@ -167,7 +167,11 @@ async function main() {
     });
 
     browser = await chromium.launch();
-    const memberRow = 'tr[data-pid="' + dummyPid + '"]';
+    // The wall renders one `article.card[data-pid]` per fleet member (the
+    // round-8 CCTV-wall redesign replaced the old `tr[data-pid]` fleet
+    // TABLE ROW — the card is what app.test.ts pins and what clicking
+    // opens the tail pane for).
+    const memberRow = '.card[data-pid="' + dummyPid + '"]';
     const entriesHas = (marker) =>
       document.getElementById("entries")?.innerText.includes(marker);
 
@@ -180,7 +184,7 @@ async function main() {
 
     await pageA.goto(baseA);
     await pageA.waitForSelector(memberRow, { timeout: 10000 });
-    pass("fleet member row rendered (pid " + dummyPid + ")");
+    pass("fleet member card rendered (pid " + dummyPid + ")");
 
     // Click the fleet item → opens the tail pane → bounded history loads.
     await pageA.click(memberRow);

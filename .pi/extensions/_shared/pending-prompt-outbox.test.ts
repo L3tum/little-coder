@@ -9,6 +9,11 @@ import {
   listPendingPrompts,
   lostPendingPrompts,
   reapPendingPrompts,
+  isPendingPromptOwnerGone,
+  listPendingPromptsAsync,
+  lostPendingPromptsAsync,
+  reapPendingPromptsAsync,
+  isPendingPromptOwnerGoneAsync,
   pendingPromptStatePath,
   PENDING_PROMPT_STATE_FILE,
   PENDING_PROMPT_TTL_MS,
@@ -35,6 +40,19 @@ function getDeadPid(): Promise<number> {
     });
     child.on("exit", () => resolve(child.pid as number));
   });
+}
+
+/** A valid entry whose live pid is RECYCLED: holder (this test process)
+ *  demonstrably started 24 h after the recorded `submittedAt`. */
+function recycledEntry(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "recycled-1",
+    pid: process.pid, // live — but the holder predates nothing 24 h old
+    prompt: "recycled-pid prompt",
+    sessionFile: "/tmp/s.jsonl",
+    submittedAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+    ...overrides,
+  };
 }
 
 beforeEach(() => {
@@ -137,21 +155,202 @@ describe("listPendingPrompts / lostPendingPrompts", () => {
     expect(lost[0].prompt).toBe("lost prompt");
     expect(lost[0].pid).toBe(deadPid);
   });
+
+  it("treats a recycled pid (holder started after the entry was recorded) as lost", () => {
+    const path = pendingPromptStatePath();
+    writeFileSync(path, JSON.stringify({ entries: [recycledEntry()] }));
+    expect(listPendingPrompts()).toHaveLength(1);
+    const lost = lostPendingPrompts();
+    expect(lost).toHaveLength(1);
+    expect(lost[0].id).toBe("recycled-1");
+  });
+});
+
+describe("async twins (non-blocking verdict)", () => {
+  it("lostPendingPromptsAsync == lostPendingPrompts: dead + recycled lost, live-owner kept but not lost", async () => {
+    const deadPid = await getDeadPid();
+    const path = pendingPromptStatePath();
+    writeFileSync(
+      path,
+      JSON.stringify({
+        entries: [
+          recycledEntry(),
+          {
+            id: "dead-1",
+            pid: deadPid,
+            prompt: "lost prompt",
+            sessionFile: "/tmp/s.jsonl",
+            submittedAt: new Date().toISOString(),
+          },
+          {
+            id: "live-1",
+            pid: process.pid,
+            prompt: "in flight",
+            sessionFile: null,
+            submittedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+    );
+
+    const lostAsync = await lostPendingPromptsAsync();
+    const lostSync = lostPendingPrompts();
+    expect(lostAsync.map((e) => e.id).sort()).toEqual([
+      "dead-1",
+      "recycled-1",
+    ]);
+    // One rule, two verdict paths — the sync and async verdicts agree.
+    expect(lostSync.map((e) => e.id).sort()).toEqual(
+      lostAsync.map((e) => e.id).sort(),
+    );
+    // The live in-flight owner's entry is kept (not reaped) but NOT lost.
+    const kept = await listPendingPromptsAsync();
+    expect(kept.map((e) => e.id).sort()).toEqual([
+      "dead-1",
+      "live-1",
+      "recycled-1",
+    ]);
+  });
+
+  it("reapPendingPromptsAsync reaps recycled entries past the TTL (same as sync)", async () => {
+    const stale = new Date(Date.now() - PENDING_PROMPT_TTL_MS - 1000)
+      .toISOString();
+    const out = await reapPendingPromptsAsync([
+      recycledEntry({ id: "young" }),
+      recycledEntry({ id: "old", submittedAt: stale }),
+    ]);
+    expect(out.map((e) => e.id)).toEqual(["young"]);
+  });
+
+  it("isPendingPromptOwnerGoneAsync matches the sync rule (dead / recycled / in-flight)", async () => {
+    const deadPid = await getDeadPid();
+    const fresh = new Date().toISOString();
+    const base = { id: "x", prompt: "p", sessionFile: null };
+    expect(
+      await isPendingPromptOwnerGoneAsync({
+        ...base,
+        pid: deadPid,
+        submittedAt: fresh,
+      }),
+    ).toBe(true); // dead — no probe needed
+    expect(
+      await isPendingPromptOwnerGoneAsync({
+        ...base,
+        pid: process.pid,
+        submittedAt: recycledEntry().submittedAt,
+      }),
+    ).toBe(true); // recycled — holder demonstrably younger
+    expect(
+      await isPendingPromptOwnerGoneAsync({
+        ...base,
+        pid: process.pid,
+        submittedAt: fresh,
+      }),
+    ).toBe(false); // in-flight (within the tolerance window)
+  });
+
+  it("the locked reaper (async mutate under the lock) reaps recycled+stale on record", async () => {
+    const deadPid = await getDeadPid();
+    const stale = new Date(Date.now() - PENDING_PROMPT_TTL_MS - 1000)
+      .toISOString();
+    const fresh = new Date().toISOString();
+    writeFileSync(
+      pendingPromptStatePath(),
+      JSON.stringify({
+        entries: [
+          // recycled holder + past TTL → reaped by the async verdict
+          recycledEntry({ id: "recycled-junk", submittedAt: stale }),
+          // dead + past TTL → reaped (the sync-covered rule, same pass)
+          {
+            id: "dead-junk",
+            pid: deadPid,
+            prompt: "junk",
+            sessionFile: null,
+            submittedAt: stale,
+          },
+          // dead but fresh → kept
+          {
+            id: "dead-fresh",
+            pid: deadPid,
+            prompt: "kept",
+            sessionFile: null,
+            submittedAt: fresh,
+          },
+        ],
+      }),
+    );
+    const res = await recordPendingPrompt({ prompt: "new" });
+    expect(res.ok).toBe(true);
+    const ids = readRaw()
+      .entries.map((e) => e.id)
+      .sort();
+    expect(ids).toEqual(["dead-fresh", (res as { id: string }).id].sort());
+  });
+});
+
+describe("isPendingPromptOwnerGone", () => {
+  it("dead pid → gone; live in-flight owner → not gone", async () => {
+    const deadPid = await getDeadPid();
+    expect(
+      isPendingPromptOwnerGone({
+        id: "a",
+        pid: deadPid,
+        prompt: "p",
+        sessionFile: null,
+        submittedAt: new Date().toISOString(),
+      }),
+    ).toBe(true);
+    expect(
+      isPendingPromptOwnerGone({
+        id: "b",
+        pid: process.pid,
+        prompt: "p",
+        sessionFile: null,
+        submittedAt: new Date().toISOString(), // just recorded — in flight
+      }),
+    ).toBe(false);
+  });
+
+  it("recycled pid (holder demonstrably younger than the entry) → gone", () => {
+    expect(isPendingPromptOwnerGone(recycledEntry())).toBe(true);
+  });
 });
 
 describe("reapPendingPrompts (TTL + liveness)", () => {
-  it("keeps live-pid entries regardless of age", () => {
-    const old = new Date(Date.now() - PENDING_PROMPT_TTL_MS * 2).toISOString();
+  it("keeps a live-owner entry even past the TTL (the owner necessarily predates its own entry)", () => {
+    // A live holder that predates `submittedAt` can always still be the
+    // original owner, so TTL never applies to it. The fixture expresses
+    // "holder predates submittedAt" with a submittedAt the (young) test
+    // process demonstrably predates — its start is before any future
+    // timestamp — which keeps the TTL-elapsed branch under test.
+    const future = new Date(
+      Date.now() + PENDING_PROMPT_TTL_MS * 2,
+    ).toISOString();
     const out = reapPendingPrompts([
       {
         id: "x",
         pid: process.pid,
-        prompt: "old but live",
+        prompt: "live owner",
         sessionFile: null,
-        submittedAt: old,
+        submittedAt: future,
       },
     ]);
     expect(out).toHaveLength(1);
+  });
+
+  it("a recycled pid past the TTL is reaped (a reused pid must not pin the entry forever)", () => {
+    // 24 h old: inside the 7 d recovery window → kept even though the pid
+    // is demonstrably recycled.
+    const young = reapPendingPrompts([recycledEntry({ id: "young" })]);
+    expect(young).toHaveLength(1);
+    // OLDER than the TTL: gone-owner + stale → reaped.
+    const stale = new Date(
+      Date.now() - PENDING_PROMPT_TTL_MS - 1000,
+    ).toISOString();
+    const old = reapPendingPrompts([
+      recycledEntry({ id: "old", submittedAt: stale }),
+    ]);
+    expect(old).toHaveLength(0);
   });
 
   it("drops dead-pid entries older than the TTL", async () => {

@@ -15,6 +15,13 @@ export const CONCURRENCY_STATE_FILE: string;
 /** Poll interval (ms) between slot-wait retries while the pool is full. */
 export const DEFAULT_SLOT_WAIT_MS: number;
 /**
+ * Bound on the pidStartedAfter probe memo (a hostile state file with many
+ * unique (pid, recorded-at) pairs must not grow it without limit). Eviction
+ * is oldest-first (LRU), not all-or-nothing. Exported so tests can fill the
+ * memo to the cap without knowing the internal size.
+ */
+export const PID_START_MEMO_MAX: number;
+/**
  * Bounded queue wait (ms) — the DEFAULT when the optional
  * `little_coder.concurrency_queue_max_wait_ms` setting is missing/invalid.
  * After this long of unsuccessful polling, acquire degrades to run-anyway
@@ -124,6 +131,56 @@ export function effectiveMaxConcurrency(configuredMax?: number): number;
  * EPERM → true, non-numeric → false).
  */
 export function pidAlive(pid: unknown): boolean;
+
+/**
+ * Parse a ps(1) etime string ("[[dd-]hh:]mm:ss") into whole seconds; null
+ * when unparseable (including a days prefix on a 2-part shape, which ps
+ * never produces). Exported as the test seam for the table pinned in
+ * concurrency.test.ts — pidStartedAfter uses it to gate pending-prompt
+ * recovery, so the parse must stay pinned.
+ */
+export function parseEtimeSeconds(s: string): number | null;
+
+/**
+ * Whether the process currently holding `pid` demonstrably started AFTER
+ * `sinceMs` (i.e. the pid has been recycled and its holder is not the
+ * original process that recorded something at/after `sinceMs`). Best
+ * effort, never throws; any probe failure returns false (degrades to
+ * plain pidAlive liveness). This SYNC variant (a synchronous spawn) is for
+ * non-async callers (scripts, one-shot checks); the hot consumers — the 1
+ * Hz fleet path and the settings-LOCKED outbox reaper (via
+ * updateSettingsFile's async mutate) — use the non-BLOCKING twin
+ * pidStartedAfterAsync. The verdict is memoized per (pid, sinceMs) for ~1 s
+ * (SHARED by both variants — a verdict one consumer just paid for is free
+ * for the other), in a memo capped at PID_START_MEMO_MAX with oldest-first
+ * (LRU) eviction. `sinceMs` is typed `unknown` on purpose: callers pass
+ * `Date.parse(...)` of a recorded timestamp, and any non-finite value
+ * fails safe to false (liveness-only behavior). Entries within the 5 s
+ * tolerance window of `sinceMs` are never probed (ps etime has 1 s
+ * resolution — the probe's documented blind spot; the outbox's 7-day TTL
+ * is the backstop).
+ */
+export function pidStartedAfter(pid: unknown, sinceMs: unknown): boolean;
+
+/**
+ * Non-BLOCKING recycled-pid probe: same (pid, sinceMs) → "definitely a
+ * different process" contract as pidStartedAfter, but resolves via
+ * child_process.spawn instead of spawnSync — for the hot fleet path (1 Hz
+ * webui poll / SSE initial frame / ops requests) so it never blocks the
+ * event loop. Same guards, same shared memo, plus in-flight dedup
+ * (concurrent callers for the same pair share ONE probe). Never rejects;
+ * degrades to plain liveness exactly like the sync variant.
+ */
+export function pidStartedAfterAsync(
+  pid: unknown,
+  sinceMs: unknown,
+): Promise<boolean>;
+
+/**
+ * Test helper: drop the pidStartedAfter probe memo (forces re-probing on
+ * the next call) AND the in-flight async probe registry.
+ */
+export function __resetPidStartMemo(): void;
 
 /**
  * Test helper: drop this process's owned-slot tracking without touching the

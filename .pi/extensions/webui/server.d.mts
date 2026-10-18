@@ -45,11 +45,11 @@ export interface FleetSnapshot {
   members: FleetMember[];
   /**
    * Prompts that were QUEUED for a concurrency slot when their process
-   * crashed and have not been recovered yet (dead owner pid in the shared
-   * pending-prompt outbox — plans/pending-prompt-outbox.md). The fleet
-   * view renders this as its own section (the operator path; the TUI
-   * session_start handler owns restore-to-editor). Empty when nothing is
-   * unrecovered.
+   * crashed and have not been recovered yet (gone owner pid — dead OR
+   * recycled — in the shared pending-prompt outbox,
+   * plans/pending-prompt-outbox.md). The fleet view renders this as its
+   * own section (the operator path; the TUI session_start handler owns
+   * restore-to-editor). Empty when nothing is unrecovered.
    */
   lostPrompts: Array<{
     pid: number;
@@ -178,9 +178,11 @@ export interface WebUiServerOpts {
 /**
  * Build the current fleet snapshot for `fleet.update` (live owner + live
  * members with `slotHeld` merged from the concurrency file, plus
- * `lostPrompts` from the pending-prompt outbox). Never throws.
+ * `lostPrompts` from the pending-prompt outbox). ASYNC — the lost-prompts
+ * verdict uses the non-blocking recycled-pid probe; never rejects (every
+ * failure degrades — liveness-only lost set, members/owner intact).
  */
-export function buildFleetSnapshot(): FleetSnapshot;
+export function buildFleetSnapshot(): Promise<FleetSnapshot>;
 
 /** One SSE connection tracked by the backpressure registry. */
 export interface SseConn {

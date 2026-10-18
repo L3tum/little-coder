@@ -13,46 +13,6 @@
  * `ai 1h 24m (€89.00)` (spinner frame in front of the label while
  * tracking).
  *
- * CONFIGURATION — in <agent dir>/settings.json (user scope), like all other
- * little_coder settings (hot-reloaded; no restart needed):
- *
- *   {
- *     "little_coder": {
- *       "invoiceninja": {
- *         "enabled": true,                          // opt-in — off unless explicitly true
- *         "api_base": "https://in.mortimer.website", // required (fallback: $IN_API_BASE) — /invoiceninja base <url>
- *         "api_key": "<IN v5 API token>",            // required (fallback: $IN_AI_API_KEY) — /invoiceninja token <token>
- *         "projects": {                             // cwd path prefix -> project NAME
- *           "/home/tom/workspace/little-coder": "Little Coder",
- *           "/home/tom/workspace/something-else": { "client": "Acme", "project": "General" }
- *         },
- *         "task_prefix": "AI",                       // optional, default "AI"
- *         "display": {
- *           "period": "today",                       // today | week | month | overall
- *           "include_billed": false                  // also count already-invoiced time
- *         }
- *       }
- *     }
- *   }
- *
- * CONFIG PRECEDENCE — per key, first scope that HAS the key wins:
- *   - api_key / api_base: $IN_AI_API_KEY / $IN_API_BASE env vars first, then
- *     the USER (agent-dir) scope, then the pkg-shipped scope — NEVER the
- *     per-repo scope. A trusted repo can therefore not redirect our API
- *     token at a host of its choice (api_base) nor borrow user-scope
- *     credentials through its own settings file (api_key). There is NO
- *     built-in default for api_base — without a base (and a key) the
- *     extension stays off (footer: `ai: no base` / `ai: no key`).
- *   - enabled / projects / task_prefix / display: per key, first scope that
- *     HAS the key wins, in house resolver order — trusted-repo scope → user
- *     (agent-dir) scope → pkg-shipped scope (repo scope only when the
- *     project is trusted, resolved fail-closed via the shared
- *     isProjectTrustedFailClosed matrix — an untrusted repo's invoiceninja
- *     block is ignored entirely).
- *   Resolution is per key, so a repo that defines only
- *   `invoiceninja.projects` does NOT silently drop the user-scope
- *   api_key / api_base (and vice versa).
- *
  * HOW THE MAPPING WORKS
  *   - cwd → longest configured path prefix (exact match works too) → project
  *     NAME. The name is matched case-insensitively against
@@ -106,8 +66,6 @@
  *     env/user-scope credentials (fail-safe, never throws). If no
  *     credentials are available at all, the server-side timer keeps
  *     running until the next session_start crash heal closes it.
- *   - Time lands in the task's time_log: [[start, end, desc, billable], …]
- *     (end = 0 → entry still running).
  *
  * DISPLAY (footer key "store-ai" → renders right after the `store`
  * display — pi sorts footer keys alphabetically, and "store-ai" > "store")
@@ -118,12 +76,12 @@
  *     re-renders the footer with the open run extrapolated from the local
  *     start clock (clamped to the period) — no API traffic. When the
  *     timer is stopped the footer is plain text (the server value).
- *   - Period total = CLOSED time_log entries clamped to the period
- *     (today = local midnight, week = Monday 00:00 local, month = 1st),
- *     refreshed from the API every 30 s. The in-progress entry (end = 0)
- *     lands in time_log with its end time at stop; while we own the run
- *     the footer shows it live (base + local elapsed) and it snaps to
- *     the server value at stop / next refresh.
+ *   - Period total = the task's CLOSED time_log entries, clamped to the
+ *     configured period (period semantics in display.ts), refreshed from
+ *     the API every 30 s. The in-progress entry (end = 0) lands in
+ *     time_log with its end time at stop; while we own the run the footer
+ *     shows it live (base + local elapsed) and it snaps to the server
+ *     value at stop / next refresh.
  *   - Cash = hours × rate (task.rate, else project.task_rate, else 0;
  *     symbol from the client's currency via GET /api/v1/statics,
  *     best-effort). The currency id comes from the client object embedded
@@ -140,18 +98,19 @@
  *   - Project trust is fail-closed (shared isProjectTrustedFailClosed:
  *     trust.json decision first, then defaultProjectTrust "always";
  *     "ask"/"never"/unknown fail closed).
- *   - api_key / api_base never come from the per-repo scope (see above).
+ *   - api_key / api_base never come from the per-repo scope (see the
+ *     CONFIGURATION / CONFIG PRECEDENCE docs in config.ts).
  *   - API responses are bounded (~1 MiB) and every request is timed out
  *     (10 s).
  *
- * IN v5 API — verified 2026-10-06 against in.mortimer.website + v5 source:
- *   - Auth header: X-Api-Token: <token>  (X-Api-Key → 403!)
- *   - start/stop: POST /api/v1/tasks/bulk {"action":"start|stop","ids":[id]}
- *     (there is no per-task start/stop route)
- *   - GET /api/v1/tasks/{id} returns the task object (client + project
- *     embedded); entity IDs are STRINGS ("Opnel5aKBz"), not numbers
- *   - task rate: task.rate > 0, else project.task_rate > 0 (Task::getRate)
- *   - /api/v1/statics → { currencies: [{id, code, symbol, …}], … }
+ * MODULES (this directory)
+ *   - config.ts  — config types + parsing; the CONFIGURATION and CONFIG
+ *                  PRECEDENCE docs live in its header
+ *   - api.ts     — IN v5 API client; the "IN v5 API — verified" notes
+ *                  live in its header
+ *   - display.ts — pure time / format helpers for the footer
+ *   - index.ts   — this file: the stateful extension entry (timers,
+ *                  events, /invoiceninja command)
  *
  * Manual override: /invoiceninja status | add [project name] | on | off
  *                     | token <IN v5 API token> | base <url> | test (read-only API check)
@@ -162,19 +121,11 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import {
-  closeSync,
-  existsSync,
-  openSync,
-  readSync,
-  readdirSync,
-  statSync,
-} from "node:fs";
+import { statSync } from "node:fs";
 import path from "node:path";
 import { readUserWaitTools } from "../_shared/concurrency.mjs";
 import {
   clearGlobalSettingsDocCache,
-  getAgentDir,
   resolveLittleCoderSettings,
   updateGlobalSettings,
 } from "../_shared/little-coder-settings.mjs";
@@ -184,6 +135,62 @@ import {
   DELEGATION_TIMING_CHANNEL,
   parseDelegationTimingEvent,
 } from "../_shared/delegation-timing.ts";
+import {
+  InApiError,
+  backfillClientCurrencyId,
+  clientCurrencyId,
+  describeApiError,
+  effectiveTaskRate,
+  fetchTaskById,
+  inFetch,
+  inListAll,
+  prefixMatch,
+  shortErr,
+  type ListResponse,
+} from "./api.ts";
+import {
+  inNameEq,
+  isPlainObject,
+  matchProjectForCwd,
+  matchProjectOrClient,
+  parseInvoiceNinjaConfig,
+  stripTrailingSlashes,
+  type InClient,
+  type InProject,
+  type InTask,
+  type InvoiceNinjaConfig,
+  type ProjectMapEntry,
+} from "./config.ts";
+import {
+  estimateLastActivityMs,
+  fmtDuration,
+  formatMoney,
+  liveRunSeconds,
+  openEntrySinceSec,
+  parseTimeLog,
+  periodStartSec,
+  sumPeriodSeconds,
+} from "./display.ts";
+
+// Re-exports: index.test.ts imports the pure helpers (and the
+// ProjectMapEntry type) from this entry point — keep them re-exported
+// whenever a helper moves or changes name.
+export {
+  matchProjectForCwd,
+  matchProjectOrClient,
+  parseInvoiceNinjaConfig,
+  type ProjectMapEntry,
+};
+export {
+  estimateLastActivityMs,
+  fmtDuration,
+  formatMoney,
+  liveRunSeconds,
+  openEntrySinceSec,
+  parseTimeLog,
+  periodStartSec,
+  sumPeriodSeconds,
+};
 
 // ─────────────────────────── constants ───────────────────────────
 
@@ -199,66 +206,6 @@ const REFRESH_MS = 30_000;
 const RESOLVE_TTL_MS = 10 * 60_000;
 /** How long the statics (currency) cache stays fresh. */
 const STATIC_TTL_MS = 60 * 60_000;
-/** Per-request API timeout. */
-const API_TIMEOUT_MS = 10_000;
-/** Hard cap on a response body (read in chunks; abort when exceeded). */
-const MAX_BODY_BYTES = 1024 * 1024;
-/** Hard page cap for list pagination (20 × 200 = 4000 items). */
-const MAX_PAGES = 20;
-
-export type Period = "today" | "week" | "month" | "overall";
-const PERIODS: readonly Period[] = ["today", "week", "month", "overall"];
-
-export interface InvoiceNinjaConfig {
-  enabled: boolean;
-  /** No built-in default — required for any operation. */
-  apiBase: string | null;
-  apiKey: string;
-  /** cwd path prefix (or exact cwd) → project name, or a client-qualified pin. */
-  projects: Record<string, ProjectMapEntry>;
-  taskPrefix: string;
-  period: Period;
-  includeBilled: boolean;
-  /** Leading footer label (default "ai"). */
-  label: string;
-}
-
-/**
- * A `projects` map entry: a plain project name, or a client-qualified pin
- * (needed when the same project name exists under several clients).
- */
-export type ProjectMapEntry = string | { client: string; project: string };
-
-interface InProject {
-  id: string;
-  name?: string;
-  is_deleted?: boolean;
-  task_rate?: number;
-  client_id?: string;
-}
-
-interface InClient {
-  id: string;
-  name?: string;
-  is_deleted?: boolean;
-  currency_id?: number;
-  settings?: { currency_id?: number };
-}
-
-interface InTask {
-  id: string;
-  description?: string;
-  rate?: number;
-  is_running?: boolean;
-  is_deleted?: boolean;
-  invoice_id?: string;
-  client_id?: string;
-  project_id?: string;
-  time_log?: unknown;
-  client?: InClient;
-  /** Single-task responses embed the parent project (list items may not). */
-  project?: InProject;
-}
 
 interface ResolvedTarget {
   taskId: string;
@@ -293,161 +240,6 @@ type DisplayState =
     }
   | { kind: "error"; message: string };
 
-// ─────────────────── pure helpers (unit-tested) ───────────────────
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function stripTrailingSlashes(v: string): string {
-  return v.replace(/\/+$/, "");
-}
-
-function parsePeriod(v: unknown): Period {
-  return typeof v === "string" && (PERIODS as readonly string[]).includes(v)
-    ? (v as Period)
-    : "today";
-}
-
-/**
- * Parse the `little_coder.invoiceninja` config block. Fail-safe: every
- * invalid/missing field falls back to a default; never throws.
- */
-export function parseInvoiceNinjaConfig(raw: unknown): InvoiceNinjaConfig {
-  const o = isPlainObject(raw) ? raw : {};
-  const display = isPlainObject(o.display) ? o.display : {};
-  const rawProjects = isPlainObject(o.projects) ? o.projects : {};
-  const projects: Record<string, ProjectMapEntry> = {};
-  for (const [k, v] of Object.entries(rawProjects)) {
-    if (!k.trim()) continue;
-    if (typeof v === "string" && v.trim()) {
-      projects[k.trim()] = v.trim();
-    } else if (isPlainObject(v)) {
-      const project =
-        typeof v["project"] === "string" ? v["project"].trim() : "";
-      const client = typeof v["client"] === "string" ? v["client"].trim() : "";
-      if (project) projects[k.trim()] = client ? { client, project } : project;
-    }
-  }
-  // No built-in default: the user must set api_base explicitly
-  // (/invoiceninja base <url> or $IN_API_BASE).
-  const apiBase =
-    typeof o.api_base === "string" && o.api_base.trim()
-      ? stripTrailingSlashes(o.api_base.trim())
-      : null;
-  return {
-    // Opt-in: a fresh invoiceninja block (no explicit `enabled: true`) is
-    // entirely off — only the literal boolean true enables the extension.
-    enabled: o.enabled === true,
-    apiBase,
-    apiKey: typeof o.api_key === "string" ? o.api_key.trim() : "",
-    projects,
-    taskPrefix:
-      typeof o.task_prefix === "string" && o.task_prefix.trim()
-        ? o.task_prefix.trim()
-        : "AI",
-    period: parsePeriod(display.period),
-    includeBilled: display.include_billed === true,
-    label:
-      typeof display.label === "string" && display.label.trim()
-        ? display.label.trim().slice(0, 12)
-        : "ai",
-  };
-}
-
-/**
- * Match cwd against the projects map: exact match or longest configured
- * path prefix (keys and cwd are resolved to absolute paths first).
- * Returns the entry's project name plus the client pin when the entry is
- * client-qualified.
- */
-export function matchProjectForCwd(
-  projects: Record<string, ProjectMapEntry>,
-  cwd: string,
-): { key: string; name: string; client?: string } | null {
-  let absCwd: string;
-  try {
-    absCwd = path.resolve(cwd);
-  } catch {
-    return null;
-  }
-  let best: { key: string; absKey: string; entry: ProjectMapEntry } | null =
-    null;
-  for (const [key, entry] of Object.entries(projects)) {
-    let absKey: string;
-    try {
-      absKey = path.resolve(key);
-    } catch {
-      continue;
-    }
-    const hit = absCwd === absKey || absCwd.startsWith(absKey + path.sep);
-    if (hit && (!best || absKey.length > best.absKey.length)) {
-      best = { key, absKey, entry };
-    }
-  }
-  if (!best) return null;
-  return typeof best.entry === "string"
-    ? { key: best.key, name: best.entry }
-    : { key: best.key, name: best.entry.project, client: best.entry.client };
-}
-
-/** Case/space-insensitive IN name comparison ("General " == "general"). */
-function inNameEq(a: string | undefined | null, b: string): boolean {
-  return (a ?? "").trim().toLowerCase() === b.trim().toLowerCase();
-}
-
-/**
- * Resolve a candidate name against the live projects — and, when it is no
- * project name, against the live clients (the common "every project is
- * called General, so the client is the identity" layout):
- *  - project:        exact (case-insensitive) project name match
- *  - client-single:  name is a client with exactly ONE live project
- *  - client-multi:   name is a client with several live projects
- *  - none:           no usable match (incl. qualified pins whose client or
- *                    project name is unknown)
- * Inputs must already be filtered to non-deleted items.
- */
-export function matchProjectOrClient(
-  projects: InProject[],
-  clients: InClient[],
-  name: string,
-  clientName?: string,
-):
-  | {
-      kind: "project";
-      project: InProject;
-    }
-  | {
-      kind: "client-single";
-      client: InClient;
-      project: InProject;
-    }
-  | {
-      kind: "client-multi";
-      client: InClient;
-      projects: InProject[];
-    }
-  | { kind: "none" } {
-  if (clientName) {
-    const client = clients.find((c) => inNameEq(c.name, clientName));
-    if (!client) return { kind: "none" };
-    const under = projects.filter((p) => p.client_id === client.id);
-    const project = under.find((p) => inNameEq(p.name, name));
-    return project ? { kind: "project", project } : { kind: "none" };
-  }
-  const project = projects.find((p) => inNameEq(p.name, name));
-  if (project) return { kind: "project", project };
-  const matching = clients.filter((c) => inNameEq(c.name, name));
-  if (matching.length === 1) {
-    const under = projects.filter((p) => p.client_id === matching[0].id);
-    if (under.length === 1)
-      return { kind: "client-single", client: matching[0], project: under[0] };
-    if (under.length > 1)
-      return { kind: "client-multi", client: matching[0], projects: under };
-  }
-  return { kind: "none" };
-}
-
 /** Synchronous directory check for the `add <path> …` explicit form. */
 function isExistingDir(p: string): boolean {
   try {
@@ -455,410 +247,6 @@ function isExistingDir(p: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** Unix seconds at which the configured period began (local time; week = Monday). */
-export function periodStartSec(
-  period: Period,
-  nowMs: number = Date.now(),
-): number {
-  if (period === "overall") return 0;
-  const d = new Date(nowMs);
-  d.setHours(0, 0, 0, 0);
-  if (period === "week") {
-    const day = d.getDay(); // 0 = Sunday … 6 = Saturday
-    d.setDate(d.getDate() - ((day + 6) % 7));
-  } else if (period === "month") {
-    d.setDate(1);
-  }
-  return Math.floor(d.getTime() / 1000);
-}
-
-export type TimeLogEntry = readonly unknown[];
-
-/** Parse a task's time_log (JSON string or array) into a safe entry list. */
-export function parseTimeLog(raw: unknown): TimeLogEntry[] {
-  let arr: unknown = raw;
-  if (typeof raw === "string") {
-    try {
-      arr = JSON.parse(raw);
-    } catch {
-      return [];
-    }
-  }
-  if (!Array.isArray(arr)) return [];
-  return arr.filter(
-    (e): e is TimeLogEntry => Array.isArray(e) && e.length >= 2,
-  );
-}
-
-/**
- * Total seconds of logged [start, end] intervals within [fromSec, nowSec]
- * (clamped). Running entries (end === 0) contribute 0; invalid or negative
- * intervals are ignored. A 5-minute slack is allowed for clock skew.
- */
-export function sumPeriodSeconds(
-  log: readonly TimeLogEntry[],
-  fromSec: number,
-  nowSec: number,
-): number {
-  let total = 0;
-  for (const e of log) {
-    const start = Number(e[0]);
-    if (!Number.isFinite(start) || start <= 0) continue;
-    if (e[1] === 0) continue; // still running
-    const end = Number(e[1]);
-    if (!Number.isFinite(end)) continue;
-    const s = Math.max(start, fromSec);
-    const t = Math.min(end, nowSec + 300);
-    if (t > s) total += t - s;
-  }
-  return Math.max(0, Math.round(total));
-}
-
-/**
- * Live display seconds for the open (in-progress) run: local wall-clock
- * elapsed since the run started, clamped so a run spanning the period
- * boundary only counts from the period start (exact to the second —
- * floor of the elapsed, not of each endpoint). Purely local — the
- * authoritative server value re-snaps at stop / next refresh.
- */
-export function liveRunSeconds(
-  startedAtMs: number,
-  nowMs: number = Date.now(),
-  periodStart: number = 0,
-): number {
-  const effStartMs = Math.max(startedAtMs, periodStart * 1000);
-  return Math.max(0, Math.floor((nowMs - effStartMs) / 1000));
-}
-
-/**
- * "1d 2h" / "2h 05m" / "45m" / "0m" — and when `live` (a run is being
- * extrapolated locally, see effectiveState) the seconds are included so
- * the footer ticks: "1h 05m 12s" / "45m 07s" / "0m 45s".
- */
-export function fmtDuration(totalSec: number, live = false): string {
-  const sec = Math.max(0, Math.floor(totalSec));
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  const pad = (n: number): string => String(n).padStart(2, "0");
-  if (d > 0) return live ? `${d}d ${h}h ${pad(m)}m` : `${d}d ${h}h`;
-  if (h > 0) return live ? `${h}h ${pad(m)}m ${pad(s)}s` : `${h}h ${pad(m)}m`;
-  return live ? `${m}m ${pad(s)}s` : `${m}m`;
-}
-
-export function formatMoney(amount: number, symbol: string): string {
-  return `${symbol}${amount.toFixed(2)}`;
-}
-
-/**
- * Start timestamp (epoch seconds) of the most recent still-open time_log
- * entry (end === 0 / null), or null when there is none.
- */
-export function openEntrySinceSec(raw: unknown): number | null {
-  let since: number | null = null;
-  for (const e of parseTimeLog(raw)) {
-    if (e[1] !== 0 && e[1] !== null && e[1] !== undefined) continue;
-    const start = Number(e[0]);
-    if (!Number.isFinite(start) || start <= 0) continue;
-    since = start;
-  }
-  return since;
-}
-
-/** First (header) line of a session JSONL file, or null. */
-function sessionFirstLine(file: string): string | null {
-  let fd: number | null = null;
-  try {
-    fd = openSync(file, "r");
-    const buf = Buffer.alloc(8192);
-    const n = readSync(fd, buf, 0, buf.length, 0);
-    const text = buf.subarray(0, n).toString("utf8");
-    const i = text.indexOf("\n");
-    return i >= 0 ? text.slice(0, i) : text;
-  } catch {
-    return null;
-  } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // already closed
-      }
-    }
-  }
-}
-
-/**
- * Estimate when the last pi session in `cwd` actually ended (epoch ms):
- * the newest `<agent dir>/sessions/<sanitized cwd>/*.jsonl` file that
- * predates `beforeMs` by at least 30 s (so the just-started session's file
- * does not count) and whose header line confirms the cwd. Suggests the
- * likely real end time for a dangling entry closed after a crash.
- * Returns null when unknown.
- */
-export function estimateLastActivityMs(
-  cwd: string,
-  beforeMs: number,
-): number | null {
-  let best: number | null = null;
-  try {
-    // Mirror pi's session-dir encoding EXACTLY (pi-coding-agent
-    // dist/core/session-manager.js, getDefaultSessionDirPath):
-    //   safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`
-    // i.e. double dashes at BOTH ends: /home/tom → "--home-tom--".
-    // Do not "simplify" this — pi will not find the dir on drift.
-    const safePath = `--${path
-      .resolve(cwd)
-      .replace(/^[/\\]/, "")
-      .replace(/[/\\:]/g, "-")}--`;
-    const dir = path.join(getAgentDir(), "sessions", safePath);
-    if (!existsSync(dir)) return null;
-    for (const name of readdirSync(dir)) {
-      if (!name.endsWith(".jsonl")) continue;
-      const file = path.join(dir, name);
-      const st = statSync(file);
-      if (st.mtimeMs >= beforeMs - 30_000) continue;
-      const head = sessionFirstLine(file);
-      if (!head) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(head);
-      } catch {
-        continue;
-      }
-      if (!isPlainObject(parsed) || parsed["cwd"] !== cwd) continue;
-      if (best === null || st.mtimeMs > best) best = st.mtimeMs;
-    }
-  } catch {
-    return null;
-  }
-  return best;
-}
-
-// ─────────────────────── IN v5 API client ───────────────────────
-
-class InApiError extends Error {
-  status: number;
-  constructor(status: number, detail?: string) {
-    super(detail || `HTTP ${status}`);
-    this.name = "InApiError";
-    this.status = status;
-  }
-}
-
-/** Human-facing diagnosis for the /invoiceninja test command. */
-function describeApiError(e: unknown): string {
-  if (e instanceof InApiError) {
-    if (e.status === 401 || e.status === 403)
-      return `credentials rejected (HTTP ${e.status}) — check the API key`;
-    if (e.status === 404)
-      return "HTTP 404 — check api_base (IN v5 expected, e.g. https://app.invoiceninja.org)";
-    return `HTTP ${e.status}`;
-  }
-  return `network: ${shortErr(e)}`;
-}
-
-interface ListResponse {
-  data?: unknown;
-  meta?: { pagination?: { total_pages?: unknown } };
-}
-
-/**
- * Read a response body as text, bounded at MAX_BODY_BYTES: read in chunks
- * and abort once the cap is exceeded (a hostile/misconfigured endpoint
- * cannot exhaust memory with an unbounded body).
- */
-async function readBoundedBody(res: Response): Promise<string> {
-  const body = res.body as
-    | (ReadableStream<Uint8Array> & { getReader?: () => unknown })
-    | null
-    | undefined;
-  const reader =
-    body && typeof body.getReader === "function"
-      ? (body.getReader() as ReadableStreamDefaultReader<Uint8Array>)
-      : undefined;
-  if (!reader) return res.text();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let oversized = false;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > MAX_BODY_BYTES) {
-          oversized = true;
-          break;
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    try {
-      // Release the socket instead of letting it linger until GC.
-      if (oversized && typeof reader.cancel === "function") {
-        await reader.cancel().catch(() => undefined);
-      }
-    } catch {
-      // best-effort
-    }
-    try {
-      reader.releaseLock();
-    } catch {
-      // already released
-    }
-  }
-  if (oversized) throw new InApiError(0, "response too large");
-  const bytes = Buffer.concat(
-    chunks.map((c) => Buffer.from(c)),
-    total,
-  );
-  return bytes.toString("utf8");
-}
-
-async function inFetch(
-  cfg: InvoiceNinjaConfig,
-  method: "GET" | "POST",
-  apiPath: string,
-  body?: unknown,
-): Promise<unknown> {
-  if (!cfg.apiBase) {
-    throw new Error("no api_base configured — /invoiceninja base <url>");
-  }
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
-  try {
-    const res = await fetch(`${cfg.apiBase}${apiPath}`, {
-      method,
-      headers: {
-        "X-Api-Token": cfg.apiKey, // v5: X-Api-Key → 403!
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: ctrl.signal,
-    });
-    const text = await readBoundedBody(res);
-    if (!res.ok) {
-      throw new InApiError(res.status, text.slice(0, 200));
-    }
-    return JSON.parse(text);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** Page through a list endpoint (per_page=200), capped at MAX_PAGES. */
-async function inListAll(
-  cfg: InvoiceNinjaConfig,
-  apiPath: string,
-): Promise<Record<string, unknown>[]> {
-  const out: Record<string, unknown>[] = [];
-  const sep = apiPath.includes("?") ? "&" : "?";
-  for (let page = 1; page <= MAX_PAGES; page++) {
-    const data = (await inFetch(
-      cfg,
-      "GET",
-      `${apiPath}${sep}per_page=200&page=${page}`,
-    )) as ListResponse;
-    const items = Array.isArray(data?.data) ? data.data : [];
-    out.push(...(items as Record<string, unknown>[]));
-    const totalPages = Number(data?.meta?.pagination?.total_pages ?? 1);
-    if (items.length === 0 || page >= Math.min(totalPages || 1, MAX_PAGES)) {
-      break;
-    }
-  }
-  return out;
-}
-
-/**
- * Fetch one task by id (the hot path — replaces the old paginated list
- * walk). The response is a bare task object with `client`/`project`
- * embedded; a `{data: …}` wrapper is also accepted (same unwrap as
- * create). Returns null on a malformed (non-task) payload.
- */
-async function fetchTaskById(
-  cfg: InvoiceNinjaConfig,
-  taskId: string,
-): Promise<InTask | null> {
-  const raw = await inFetch(
-    cfg,
-    "GET",
-    `/api/v1/tasks/${encodeURIComponent(taskId)}`,
-  );
-  return unwrapTask(raw);
-}
-
-function unwrapTask(raw: unknown): InTask | null {
-  const t =
-    isPlainObject(raw) && isPlainObject(raw["data"]) ? raw["data"] : raw;
-  if (!isPlainObject(t) || typeof t["id"] !== "string" || !t["id"]) return null;
-  return t as unknown as InTask;
-}
-
-function prefixMatch(description: string | undefined, prefix: string): boolean {
-  return (description ?? "")
-    .trim()
-    .toLowerCase()
-    .startsWith(prefix.toLowerCase());
-}
-
-function clientCurrencyId(client: InClient | undefined): number | undefined {
-  const c = client?.currency_id ?? client?.settings?.currency_id;
-  return typeof c === "number" && c > 0 ? c : undefined;
-}
-
-/** client_id → currency_id recovered via a client-show (0 = confirmed
- * absent). The backfill is attempted once per client per process. */
-const clientCurrencyBackfill = new Map<string, number>();
-
-/**
- * One-time GET /api/v1/clients/{id} to recover the client's currency id
- * when neither the task snapshot's embedded client (include=client) nor
- * the resolved client object carried one. Best-effort: any failure just
- * means "no currency" (the amount renders without a symbol).
- */
-async function backfillClientCurrencyId(
-  cfg: InvoiceNinjaConfig,
-  clientId: string,
-): Promise<number | undefined> {
-  if (clientCurrencyBackfill.has(clientId)) {
-    const v = clientCurrencyBackfill.get(clientId)!;
-    return v > 0 ? v : undefined;
-  }
-  let v = 0;
-  try {
-    const c = (await inFetch(
-      cfg,
-      "GET",
-      `/api/v1/clients/${encodeURIComponent(clientId)}`,
-    )) as InClient;
-    v = clientCurrencyId(c) ?? 0;
-  } catch {
-    // best effort — no currency symbol
-  }
-  clientCurrencyBackfill.set(clientId, v);
-  return v > 0 ? v : undefined;
-}
-
-/** Effective rate of a fetched task: task.rate, else its embedded project's
- * task_rate, else the resolve-time fallback. */
-function effectiveTaskRate(task: InTask, fallback: number): number {
-  const r = Number(task.rate);
-  if (Number.isFinite(r) && r > 0) return r;
-  const pr = Number(task.project?.task_rate);
-  if (Number.isFinite(pr) && pr > 0) return pr;
-  return fallback;
-}
-
-function shortErr(e: unknown): string {
-  if (e instanceof InApiError) return `api ${e.status}`;
-  if (e instanceof Error && e.name === "AbortError") return "timeout";
-  return "error";
 }
 
 // Subagent child processes (isSubagentProcess, _shared/subagent-process.ts):

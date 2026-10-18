@@ -14,8 +14,16 @@ export {
   defaultOldSpaceMb,
   heapCapArg,
   resolveMaxOldSpaceMb,
-  shouldAppendSystemPrompt,
+  shouldAppendAgentsMd,
 } from "../.pi/extensions/_shared/process-policy.mjs";
+
+/**
+ * @deprecated Renamed to `shouldAppendAgentsMd` (the identical function,
+ * same import). Kept only as a back-compat seam so out-of-tree importers
+ * of the shipped `bin/` helpers keep working across the rename — the
+ * launcher itself uses the new name.
+ */
+export { shouldAppendAgentsMd as shouldAppendSystemPrompt } from "../.pi/extensions/_shared/process-policy.mjs";
 
 // Renders the LITTLE_CODER_TIMING=1 launcher phase line:
 //   little-coder launch timing: discovery=3ms updatecheck=0ms updateprompt=0ms settings=1ms spawn=5ms total=12ms

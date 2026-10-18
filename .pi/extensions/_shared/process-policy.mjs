@@ -102,7 +102,7 @@ export function heapCapArg(env = process.env, totalMemBytes = totalmem()) {
  * the SAME check so children get the project AGENTS.md with the parent's
  * exact behaviour instead of a duplicated (driftable) copy.
  */
-export function shouldAppendSystemPrompt(systemPromptPath, appendPromptPath) {
+export function shouldAppendAgentsMd(systemPromptPath, appendPromptPath) {
   if (!appendPromptPath || !existsSync(appendPromptPath)) return false;
   if (!systemPromptPath || !existsSync(systemPromptPath)) return true;
   try {

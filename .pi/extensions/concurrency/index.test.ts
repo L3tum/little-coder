@@ -18,7 +18,6 @@ vi.mock("../_shared/concurrency.mjs", () => ({
   getProcessSlotId: vi.fn(() => null),
   isSlotBorrowed: vi.fn(() => false),
   readUserWaitTools: vi.fn(() => ["ask_user", "plannotator_submit_plan"]),
-  pidAlive: vi.fn(() => true),
   DEFAULT_MAX_WAIT_MS: 10 * 60 * 1000,
 }));
 
@@ -27,7 +26,10 @@ vi.mock("../_shared/concurrency.mjs", () => ({
 vi.mock("../_shared/pending-prompt-outbox.mjs", () => ({
   recordPendingPrompt: vi.fn(),
   clearPendingPrompt: vi.fn(),
-  listPendingPrompts: vi.fn(() => []),
+  // The async LOST SET (dead-OR-recycled owner, verdict included) is what
+  // the recovery path consumes — the sync probe variants are the module's
+  // own concern (covered by its own suite).
+  lostPendingPromptsAsync: vi.fn(async () => []),
 }));
 
 // Locked-writer seam for the REAL slot-wait loop tests below: the whole
@@ -66,18 +68,16 @@ import { freemem } from "node:os";
 import { readFileSync as readFileSyncSpy } from "node:fs";
 import {
   clearPendingPrompt,
-  listPendingPrompts,
+  lostPendingPromptsAsync,
   recordPendingPrompt,
 } from "../_shared/pending-prompt-outbox.mjs";
-import { pidAlive } from "../_shared/concurrency.mjs";
 
 const rmwMock = vi.mocked(updateSettingsFile);
 const freememMock = vi.mocked(freemem);
 const readFileSyncMock = vi.mocked(readFileSyncSpy);
 const recordPromptMock = vi.mocked(recordPendingPrompt);
 const clearPromptMock = vi.mocked(clearPendingPrompt);
-const listPromptsMock = vi.mocked(listPendingPrompts);
-const pidAliveMock = vi.mocked(pidAlive);
+const lostPromptsMock = vi.mocked(lostPendingPromptsAsync);
 
 import extension from "./index.ts";
 import {
@@ -163,14 +163,12 @@ beforeEach(() => {
     "ask_user",
     "plannotator_submit_plan",
   ]);
-  pidAliveMock.mockReset();
-  pidAliveMock.mockReturnValue(true);
   recordPromptMock.mockReset();
   recordPromptMock.mockResolvedValue({ ok: true, id: "outbox-1" });
   clearPromptMock.mockReset();
   clearPromptMock.mockResolvedValue(undefined);
-  listPromptsMock.mockReset();
-  listPromptsMock.mockReturnValue([]);
+  lostPromptsMock.mockReset();
+  lostPromptsMock.mockResolvedValue([]);
   // Slot state lives inside the extension closure, and each test constructs
   // a FRESH pi mock + fresh extension instance via setup(), so no module-
   // level reset is needed — state is isolated per test.
@@ -987,8 +985,7 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
   });
 
   it("recovery: dead-pid entry for this session + empty editor → restored to the editor + warning + entry dropped", async () => {
-    listPromptsMock.mockReturnValue([lostEntry()]);
-    pidAliveMock.mockReturnValue(false);
+    lostPromptsMock.mockResolvedValue([lostEntry()]);
     const { sessionStart } = setup();
     const ctx = makeCtx();
     await sessionStart({}, ctx);
@@ -1001,8 +998,7 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
   });
 
   it("recovery: text already in the transcript → dropped silently (crash after persist), editor untouched", async () => {
-    listPromptsMock.mockReturnValue([lostEntry()]);
-    pidAliveMock.mockReturnValue(false);
+    lostPromptsMock.mockResolvedValue([lostEntry()]);
     const { sessionStart } = setup();
     const ctx = makeCtx({
       sessionManager: {
@@ -1017,7 +1013,7 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
   });
 
   it("recovery: multiple unrecovered entries join oldest-first", async () => {
-    listPromptsMock.mockReturnValue([
+    lostPromptsMock.mockResolvedValue([
       lostEntry({
         id: "b",
         prompt: "newer",
@@ -1029,7 +1025,6 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
         submittedAt: "2026-01-01T00:00:00.000Z",
       }),
     ]);
-    pidAliveMock.mockReturnValue(false);
     const { sessionStart } = setup();
     const ctx = makeCtx();
     await sessionStart({}, ctx);
@@ -1043,8 +1038,7 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
   });
 
   it("recovery: editor already has text → entry kept + info notice (no clobber)", async () => {
-    listPromptsMock.mockReturnValue([lostEntry()]);
-    pidAliveMock.mockReturnValue(false);
+    lostPromptsMock.mockResolvedValue([lostEntry()]);
     const { sessionStart } = setup();
     const ctx = makeCtx({
       ui: {
@@ -1064,8 +1058,7 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
   });
 
   it("recovery: non-TUI mode → no editor restore, entry kept + info notice", async () => {
-    listPromptsMock.mockReturnValue([lostEntry()]);
-    pidAliveMock.mockReturnValue(false);
+    lostPromptsMock.mockResolvedValue([lostEntry()]);
     const { sessionStart } = setup();
     const ctx = makeCtx({ mode: "rpc" });
     await sessionStart({}, ctx);
@@ -1077,9 +1070,8 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
     );
   });
 
-  it("recovery: LIVE-pid entries are ignored (the owner still holds them)", async () => {
-    listPromptsMock.mockReturnValue([lostEntry()]);
-    pidAliveMock.mockReturnValue(true);
+  it("recovery: LIVE-owner entries are never in the lost set (the owner still holds them)", async () => {
+    lostPromptsMock.mockResolvedValue([]);
     const { sessionStart } = setup();
     const ctx = makeCtx();
     await sessionStart({}, ctx);
@@ -1089,10 +1081,9 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
   });
 
   it("recovery: entries for a DIFFERENT session file are ignored", async () => {
-    listPromptsMock.mockReturnValue([
+    lostPromptsMock.mockResolvedValue([
       lostEntry({ sessionFile: "/other/session.jsonl" }),
     ]);
-    pidAliveMock.mockReturnValue(false);
     const { sessionStart } = setup();
     const ctx = makeCtx();
     await sessionStart({}, ctx);
@@ -1102,16 +1093,14 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
 
   it("recovery: subagent process → no outbox interaction at all", async () => {
     process.env.LITTLE_CODER_SUBAGENT = "1";
-    listPromptsMock.mockReturnValue([lostEntry()]);
-    pidAliveMock.mockReturnValue(false);
+    lostPromptsMock.mockResolvedValue([lostEntry()]);
     const { sessionStart } = setup();
     await sessionStart({}, makeCtx());
-    expect(listPromptsMock).not.toHaveBeenCalled();
+    expect(lostPromptsMock).not.toHaveBeenCalled();
   });
 
   it("recovery: no file-backed session → no-op", async () => {
-    listPromptsMock.mockReturnValue([lostEntry()]);
-    pidAliveMock.mockReturnValue(false);
+    lostPromptsMock.mockResolvedValue([lostEntry()]);
     const { sessionStart } = setup();
     const ctx = makeCtx({
       sessionManager: {
@@ -1120,7 +1109,7 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
       },
     });
     await expect(sessionStart({}, ctx)).resolves.toBeUndefined();
-    expect(listPromptsMock).not.toHaveBeenCalled();
+    expect(lostPromptsMock).not.toHaveBeenCalled();
   });
 });
 

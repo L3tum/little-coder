@@ -154,33 +154,54 @@ export class WorkflowTrustError extends Error {
  * closed: an untrusted project passes only the rules in the section
  * header.
  *
- * `scope` is the storage scope the surface resolved for `name`
- * (workflowScope at open time; the editor's governing scope). It is NOT
- * consulted for "run" (see the run branch) — run call sites pass
- * "project".
+ * Self-documenting signature: the "run" overload takes NO `scope`
+ * argument — the run rule does not consult the storage scope at all (it
+ * keys off the project file's disk presence), so the uniform 4-arg shape
+ * was renamed into two contracts the type system enforces:
+ * scope-dependent actions take the caller-resolved scope; run takes none.
+ * The rule itself lives in canWorkflowActionCore (the single home for the
+ * fail-closed rules); the overloads below are the typed public surface.
  */
+function canWorkflowActionCore(
+  cwd: string,
+  name: string,
+  scope: WorkflowScope | "run",
+  action?: Exclude<WorkflowAction, "run">,
+): boolean {
+  const trusted = projectWorkflowsTrusted(cwd);
+  if (trusted) return true;
+  if (scope === "run") {
+    // Do not "simplify" run to use a scope: the run gate keys off the
+    // project file's disk presence (a broken project file must not
+    // shadow a loadable same-named global into runnability).
+    return !existsSync(join(workflowsDirs(cwd).project, `${name}.json`));
+  }
+  if (action === "open" || action === "delete") {
+    return isWorkflowVisible(trusted, scope);
+  }
+  // "save" / "duplicate" — and, unreachable through the overloads, a
+  // missing action — are refused by an untrusted project: fail-closed.
+  return false;
+}
+
 export function canWorkflowAction(
   cwd: string,
   name: string,
   scope: WorkflowScope,
-  action: WorkflowAction,
+  action: Exclude<WorkflowAction, "run">,
+): boolean;
+export function canWorkflowAction(
+  cwd: string,
+  name: string,
+  action: "run",
+): boolean;
+export function canWorkflowAction(
+  cwd: string,
+  name: string,
+  scopeOrAction: WorkflowScope | "run",
+  action?: Exclude<WorkflowAction, "run">,
 ): boolean {
-  const trusted = projectWorkflowsTrusted(cwd);
-  if (trusted) return true;
-  switch (action) {
-    case "open":
-    case "delete":
-      return isWorkflowVisible(trusted, scope);
-    case "run":
-      // Do not "simplify" run to use `scope`: the run gate keys off the
-      // project file's disk presence (a broken project file must not
-      // shadow a loadable same-named global into runnability), so run
-      // call sites pass "project".
-      return !existsSync(join(workflowsDirs(cwd).project, `${name}.json`));
-    case "save":
-    case "duplicate":
-      return false;
-  }
+  return canWorkflowActionCore(cwd, name, scopeOrAction, action);
 }
 
 /**
@@ -194,10 +215,26 @@ export function assertWorkflowActionable(
   cwd: string,
   name: string,
   scope: WorkflowScope,
-  action: WorkflowAction,
+  action: Exclude<WorkflowAction, "run">,
+): void;
+export function assertWorkflowActionable(
+  cwd: string,
+  name: string,
+  action: "run",
+): void;
+export function assertWorkflowActionable(
+  cwd: string,
+  name: string,
+  scopeOrAction: WorkflowScope | "run",
+  action?: Exclude<WorkflowAction, "run">,
 ): void {
-  if (!canWorkflowAction(cwd, name, scope, action)) {
-    throw new WorkflowTrustError(name, action);
+  if (!canWorkflowActionCore(cwd, name, scopeOrAction, action)) {
+    throw new WorkflowTrustError(
+      name,
+      scopeOrAction === "run"
+        ? "run"
+        : (action as Exclude<WorkflowAction, "run">),
+    );
   }
 }
 
@@ -207,15 +244,38 @@ export function assertWorkflowActionable(
  * refuses it. Non-trust errors (unexpected — e.g. a throwing disk
  * check) are rethrown, never swallowed. Call sites keep their own
  * surfacing channel (notify / editor status line / tool error result).
+ * Overload shape mirrors canWorkflowAction (run takes no scope).
  */
 export function workflowGateRefusal(
   cwd: string,
   name: string,
   scope: WorkflowScope,
-  action: WorkflowAction,
+  action: Exclude<WorkflowAction, "run">,
+): string | null;
+export function workflowGateRefusal(
+  cwd: string,
+  name: string,
+  action: "run",
+): string | null;
+export function workflowGateRefusal(
+  cwd: string,
+  name: string,
+  scopeOrAction: WorkflowScope | "run",
+  action?: Exclude<WorkflowAction, "run">,
 ): string | null {
   try {
-    assertWorkflowActionable(cwd, name, scope, action);
+    // Narrow before dispatching so each overload is called with its own
+    // exact shape (the union argument would match neither).
+    if (scopeOrAction === "run") {
+      assertWorkflowActionable(cwd, name, "run");
+    } else {
+      assertWorkflowActionable(
+        cwd,
+        name,
+        scopeOrAction,
+        action as Exclude<WorkflowAction, "run">,
+      );
+    }
     return null;
   } catch (e) {
     if (e instanceof WorkflowTrustError) return e.message;
@@ -316,9 +376,9 @@ export async function runWorkflowByName(
   }
   // Fail-closed trust gate: a PROJECT-scoped def runs code the repo wrote,
   // so an untrusted project's project workflows never run (the "run" rule
-  // keys off the project file's disk presence — scope not consulted).
+  // keys off the project file's disk presence — scope not in the contract).
   try {
-    assertWorkflowActionable(cwd, name, "project", "run");
+    assertWorkflowActionable(cwd, name, "run");
   } catch (e) {
     if (e instanceof WorkflowTrustError) {
       ctx.ui?.notify?.(e.message, "warning");

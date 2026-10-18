@@ -14,21 +14,34 @@
 
 // ── tiny dom/post helpers ─────────────────────────────────────────────────
 const $ = (id) => document.getElementById(id);
-const esc =
-  typeof window.esc === "function"
-    ? (s) => window.esc(String(s))
-    : (s) =>
-        String(s).replace(
-          /[&<>"']/g,
-          (c) =>
-            ({
-              "&": "&amp;",
-              "<": "&lt;",
-              ">": "&gt;",
-              '"': "&quot;",
-              "'": "&#39;",
-            })[c],
-        );
+// HTML escaping — resolved LAZILY at call time (the same pattern app.js
+// uses for its bare-name `esc` global): the CANONICAL implementation is the
+// esc.js module, loaded as a DEFERRED <script type="module"> in
+// workflow.html. Module scripts evaluate after the document parses, while
+// this classic script runs eagerly — a top-level bind would therefore see
+// `window.esc` undefined and freeze the inline fallback for the life of the
+// page, even though the canonical module loads moments later. Lazy
+// resolution means the browser uses esc.js for every real call (the first
+// `esc` call needs boot's fetch round-trip, which is strictly after module
+// evaluation), and the fallback below covers only the module-load gap.
+// The fallback MUST keep producing the SAME output as esc.js for the same
+// input — the same 5-char set (& < > " '); esc.js is pinned by its node
+// unit test and the fallback's parity by the differential test in
+// workflow.test.ts.
+const fallbackEsc = (s) =>
+  String(s).replace(
+    /[&<>"']/g,
+    (c) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[c],
+  );
+const esc = (s) =>
+  typeof window.esc === "function" ? window.esc(s) : fallbackEsc(s);
 const AUTH_PASSWORD_KEY = "webuiAuthPassword"; // same key app.js uses
 
 function postOp(op) {
@@ -1181,6 +1194,10 @@ boot();
 window.__wf = {
   state,
   layoutGraph,
+  // The editor's esc (lazy: window.esc when the module has loaded,
+  // fallbackEsc otherwise) — the differential parity test in
+  // workflow.test.ts drives BOTH arms through this.
+  esc,
   // The doc-mutation entry points — workflow-parity.test.ts drives the
   // web model through these and asserts it converges to the same doc
   // the TUI model (workflow-editor-model.js) produces for the same

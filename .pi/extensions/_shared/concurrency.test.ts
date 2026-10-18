@@ -7,7 +7,7 @@ import {
   vi,
   type MockInstance,
 } from "vitest";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   writeFileSync,
@@ -33,6 +33,11 @@ import {
   isSlotLendable,
   isSlotBorrowed,
   pidAlive,
+  pidStartedAfter,
+  pidStartedAfterAsync,
+  parseEtimeSeconds,
+  PID_START_MEMO_MAX,
+  __resetPidStartMemo,
   DEFAULT_MAX_CONCURRENCY,
   DEFAULT_MAX_WAIT_MS,
   MAX_QUEUE_WAIT_MS,
@@ -52,6 +57,20 @@ import { freemem } from "node:os";
 vi.mock("node:os", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:os")>();
   return { ...actual, freemem: vi.fn(actual.freemem) };
+});
+
+// Same pattern for node:child_process: pidStartedAfter probes via
+// spawnSync (a real `ps` spawn) — the fail-safe cases below steer it with
+// mockImplementationOnce. `spawn` keeps its real implementation (the
+// getDeadPid helper and the ASYNC probe need it) but is counted so the
+// async probe's memo / in-flight-dedup behavior is observable.
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    spawnSync: vi.fn(actual.spawnSync),
+    spawn: vi.fn(actual.spawn as never) as never,
+  };
 });
 
 const tmpRoots: string[] = [];
@@ -219,6 +238,277 @@ describe("pidAlive", () => {
     expect(pidAlive(0)).toBe(false);
     expect(pidAlive(-5)).toBe(false);
     expect(pidAlive(NaN)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// parseEtimeSeconds — the parse table the deleted inspect suite pinned
+// (migrated here when the function moved private into this module and its
+// blast radius widened: it now gates pending-prompt RECOVERY via
+// pidStartedAfter, not just the SIGKILL escalation).
+// ---------------------------------------------------------------------------
+describe("parseEtimeSeconds", () => {
+  const cases: Array<[string, number | null]> = [
+    ["00:00:02", 2],
+    ["05:11", 311],
+    ["02:05:11", 7511],
+    ["1-02:05:11", 93911],
+    ["23:59:59", 86399],
+    ["abc", null],
+    ["", null],
+    ["1:2:3:4", null],
+    ["99:00:00", 356400],
+    // A days prefix on a 2-part shape is not producible by ps(1) (days
+    // always imply "dd-hh:mm:ss") — rejected, not silently dropped.
+    ["1-05:11", null],
+  ];
+  it.each(cases)("parses %j", (input, expected) => {
+    expect(parseEtimeSeconds(input)).toBe(expected);
+  });
+});
+
+describe("pidStartedAfter", () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const HOUR_MS = 60 * 60 * 1000;
+
+  beforeEach(() => {
+    __resetPidStartMemo();
+  });
+
+  it("flags a live pid whose holder started after `sinceMs` (recycled pid)", () => {
+    // The test process cannot have been alive 24 h: a pid held by a
+    // process started before `sinceMs` is NOT flagged — the positive case
+    // here is that the current (young) holder IS flagged for a 24 h-old
+    // reference time, i.e. the recycled-pid signal the outbox needs.
+    expect(pidStartedAfter(process.pid, Date.now() - DAY_MS)).toBe(true);
+  });
+
+  it("keeps a live pid whose holder predates `sinceMs` (the original owner)", () => {
+    // A `sinceMs` in the future is after any real start time: the current
+    // holder necessarily started before it (sound one-directional check).
+    expect(pidStartedAfter(process.pid, Date.now() + 60 * 60 * 1000)).toBe(
+      false,
+    );
+    // And within the tolerance window the probe is skipped entirely.
+    expect(pidStartedAfter(process.pid, Date.now() - 1000)).toBe(false);
+  });
+
+  it("returns false for dead pids and bad inputs", async () => {
+    const deadPid = await getDeadPid();
+    expect(pidStartedAfter(deadPid, Date.now() - DAY_MS)).toBe(false);
+    expect(pidStartedAfter("123", Date.now() - DAY_MS)).toBe(false);
+    expect(pidStartedAfter(0, Date.now() - DAY_MS)).toBe(false);
+    expect(pidStartedAfter(process.pid, NaN)).toBe(false);
+    expect(pidStartedAfter(process.pid, "x")).toBe(false);
+  });
+
+  // ------------------------------------------------------------------
+  // Probe fail-safe cases — the SIGKILL-escalation fail-safe table the
+  // deleted inspect suite pinned ("never flag an unverified pid"), now
+  // exercised against pidStartedAfter: every probe failure mode resolves
+  // to false (degrade to plain liveness), never to a false "recycled".
+  // ------------------------------------------------------------------
+  const HOUR_OLD = Date.now() - HOUR_MS; // older than the 5 s tolerance
+
+  it("flags a holder whose probed start is younger than `sinceMs` (recycled pid)", () => {
+    vi.mocked(spawnSync).mockImplementationOnce(((cmd: string) => {
+      if (String(cmd) === "ps")
+        return { stdout: "00:00:02", stderr: "", status: 0 };
+      return {};
+    }) as never);
+    expect(pidStartedAfter(process.pid, HOUR_OLD)).toBe(true);
+  });
+
+  it("keeps a holder whose probed start predates `sinceMs` (the original owner)", () => {
+    vi.mocked(spawnSync).mockImplementationOnce(((cmd: string) => {
+      if (String(cmd) === "ps")
+        return { stdout: "99-00:00:00", stderr: "", status: 0 };
+      return {};
+    }) as never);
+    expect(pidStartedAfter(process.pid, HOUR_OLD)).toBe(false);
+  });
+
+  it("false: the pid is already gone (empty ps stdout)", () => {
+    vi.mocked(spawnSync).mockImplementationOnce(((cmd: string) => {
+      if (String(cmd) === "ps") return { stdout: "", stderr: "", status: 1 };
+      return {};
+    }) as never);
+    expect(pidStartedAfter(process.pid, HOUR_OLD)).toBe(false);
+  });
+
+  it("false: ps is missing (spawn error, null stdout)", () => {
+    const err: NodeJS.ErrnoException = new Error("spawn ps ENOENT");
+    err.code = "ENOENT";
+    vi.mocked(spawnSync).mockImplementationOnce(((cmd: string) => {
+      if (String(cmd) === "ps")
+        return {
+          stdout: null,
+          stderr: "",
+          status: null,
+          error: err,
+        };
+      return {};
+    }) as never);
+    expect(pidStartedAfter(process.pid, HOUR_OLD)).toBe(false);
+  });
+
+  it("false: unparseable etime output (degrades to liveness)", () => {
+    vi.mocked(spawnSync).mockImplementationOnce(((cmd: string) => {
+      if (String(cmd) === "ps")
+        return { stdout: "garbage", stderr: "", status: 0 };
+      return {};
+    }) as never);
+    expect(pidStartedAfter(process.pid, HOUR_OLD)).toBe(false);
+  });
+
+  it("false: the ps invocation itself throws (degrades to liveness)", () => {
+    vi.mocked(spawnSync).mockImplementationOnce(((cmd: string) => {
+      if (String(cmd) === "ps") throw new Error("boom");
+      return {};
+    }) as never);
+    expect(pidStartedAfter(process.pid, HOUR_OLD)).toBe(false);
+  });
+
+  it("memoizes the probe verdict per (pid, sinceMs): same pair within the TTL spawns once", () => {
+    const impl = ((cmd: string) => {
+      if (String(cmd) === "ps")
+        return { stdout: "00:00:02", stderr: "", status: 0 };
+      return {};
+    }) as unknown as typeof spawnSync;
+    const spy = vi.mocked(spawnSync).mockImplementation(impl);
+    const sinceMs = Date.now() - HOUR_MS; // a FIXED value (stable memo key)
+    expect(pidStartedAfter(process.pid, sinceMs)).toBe(true);
+    expect(pidStartedAfter(process.pid, sinceMs)).toBe(true);
+    expect(pidStartedAfter(process.pid, sinceMs)).toBe(true);
+    // Three calls, one spawn — the 1 Hz fleet snapshot / SSE initial frame
+    // / locked reaper asking about the same entry share the verdict.
+    expect(spy.mock.calls.filter((c) => String(c[0]) === "ps")).toHaveLength(1);
+    // A different recorded-at time is a different key → re-probe.
+    expect(pidStartedAfter(process.pid, sinceMs - 1)).toBe(true);
+    expect(spy.mock.calls.filter((c) => String(c[0]) === "ps")).toHaveLength(2);
+    // The test helper forces a re-probe of the SAME key (a mocked ps that
+    // changed its answer in the meantime must be honored).
+    spy.mockReset();
+    spy.mockImplementation(impl);
+    __resetPidStartMemo();
+    expect(pidStartedAfter(process.pid, sinceMs)).toBe(true);
+    expect(spy.mock.calls.filter((c) => String(c[0]) === "ps")).toHaveLength(1);
+  });
+
+  it("memo eviction is oldest-first (LRU), not all-or-nothing", () => {
+    // A hostile state file with many distinct (pid, recorded-at) pairs
+    // must cost at most ONE evicted entry per insert at the cap — the
+    // old all-or-nothing clear() would have re-probed EVERY key after
+    // each insert (clear-per-entry thrash on the 1 Hz snapshot path).
+    const impl = ((cmd: string) => {
+      if (String(cmd) === "ps")
+        return { stdout: "99-00:00:00", stderr: "", status: 0 };
+      return {};
+    }) as unknown as typeof spawnSync;
+    const spy = vi.mocked(spawnSync).mockImplementation(impl);
+    const psCalls = () =>
+      spy.mock.calls.filter((c) => String(c[0]) === "ps").length;
+    const sinceBase = Date.now() - HOUR_MS; // a FIXED value (stable keys)
+    // Fill the memo to the cap (one probe per distinct pair).
+    for (let i = 0; i < PID_START_MEMO_MAX; i++) {
+      pidStartedAfter(process.pid, sinceBase + i);
+    }
+    expect(psCalls()).toBe(PID_START_MEMO_MAX);
+    // One more pair evicts exactly the OLDEST entry...
+    pidStartedAfter(process.pid, sinceBase + PID_START_MEMO_MAX);
+    expect(psCalls()).toBe(PID_START_MEMO_MAX + 1);
+    // ...so the evicted (first) pair re-probes...
+    pidStartedAfter(process.pid, sinceBase);
+    expect(psCalls()).toBe(PID_START_MEMO_MAX + 2);
+    // ...while a key inserted late in the fill loop is still memoized
+    // (no re-probe — the all-or-nothing clear() would have wiped it).
+    pidStartedAfter(process.pid, sinceBase + PID_START_MEMO_MAX - 1);
+    expect(psCalls()).toBe(PID_START_MEMO_MAX + 2);
+  });
+});
+
+describe("pidStartedAfterAsync (non-blocking probe)", () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const HOUR_MS = 60 * 60 * 1000;
+
+  beforeEach(() => {
+    __resetPidStartMemo();
+    vi.mocked(spawn).mockClear();
+  });
+
+  /** Count of async probe spawns (the `ps` command, not node children). */
+  function probeCalls(): number {
+    return vi.mocked(spawn).mock.calls.filter(
+      (c) => String(c[0]) === "ps",
+    ).length;
+  }
+
+  it("flags a live pid whose holder started after `sinceMs` (recycled pid)", async () => {
+    // Same positive-case logic as the sync twin: the (young) test process
+    // demonstrably started less than 24 h ago, so a 24 h-old reference
+    // time is "after" its start → recycled.
+    expect(
+      await pidStartedAfterAsync(process.pid, Date.now() - DAY_MS),
+    ).toBe(true);
+    expect(probeCalls()).toBe(1);
+  });
+
+  it("false: future `sinceMs`, tolerance window, dead pid, bad inputs — and those paths never spawn", async () => {
+    const deadPid = await getDeadPid(); // node spawn, not a ps probe
+    expect(probeCalls()).toBe(0);
+    expect(await pidStartedAfterAsync(process.pid, Date.now() - 1000)).toBe(
+      false,
+    ); // tolerance window
+    expect(
+      await pidStartedAfterAsync(process.pid, Date.now() + HOUR_MS),
+    ).toBe(false); // future reference
+    expect(
+      await pidStartedAfterAsync(deadPid, Date.now() - HOUR_MS),
+    ).toBe(false); // dead — liveness short-circuits before the probe
+    expect(await pidStartedAfterAsync("123", Date.now() - HOUR_MS)).toBe(
+      false,
+    );
+    expect(await pidStartedAfterAsync(0, Date.now() - HOUR_MS)).toBe(false);
+    expect(await pidStartedAfterAsync(process.pid, NaN)).toBe(false);
+    expect(await pidStartedAfterAsync(process.pid, "x")).toBe(false);
+    expect(probeCalls()).toBe(0); // none of the false paths probed
+  });
+
+  it("shares the memo with the sync variant: a verdict the sync probe just paid for is free async", async () => {
+    const sinceMs = Date.now() - HOUR_MS; // a FIXED value (stable memo key)
+    expect(pidStartedAfter(process.pid, sinceMs)).toBe(true); // sync probe
+    expect(await pidStartedAfterAsync(process.pid, sinceMs)).toBe(true);
+    expect(probeCalls()).toBe(0); // async call hit the shared memo
+  });
+
+  it("dedupes in-flight callers: two concurrent probes for the same pair share ONE spawn", async () => {
+    const sinceMs = Date.now() - HOUR_MS;
+    const [a, b] = await Promise.all([
+      pidStartedAfterAsync(process.pid, sinceMs),
+      pidStartedAfterAsync(process.pid, sinceMs),
+    ]);
+    expect(a).toBe(true);
+    expect(b).toBe(true);
+    expect(probeCalls()).toBe(1);
+  });
+
+  it("degrades to liveness (false) when the async probe child errors", async () => {
+    const { EventEmitter } = await import("node:events");
+    const fake = new EventEmitter() as unknown as {
+      stdout: EventEmitter;
+      kill: () => boolean;
+      on: (ev: string, fn: () => void) => unknown;
+      emit: (ev: string, err: Error) => boolean;
+    };
+    fake.stdout = new EventEmitter() as unknown as typeof fake.stdout;
+    fake.kill = () => true;
+    // The probe's child fails to spawn — the never-reject contract:
+    // resolve false (degrade to plain liveness), never throw.
+    vi.mocked(spawn).mockImplementationOnce(() => fake as never);
+    setTimeout(() => fake.emit("error", new Error("boom")), 5);
+    expect(await pidStartedAfterAsync(process.pid, Date.now() - HOUR_MS)).toBe(
+      false,
+    );
   });
 });
 

@@ -19,7 +19,7 @@ import {
   formatLaunchTiming,
   heapCapArg,
   resolveMaxOldSpaceMb,
-  shouldAppendSystemPrompt,
+  shouldAppendAgentsMd,
 } from "./launcher-helpers.mjs";
 import {
   bundledPackageArgs,
@@ -215,7 +215,7 @@ recordPhase("updateprompt");
 const userArgs = rawUserArgs.filter((a) => a !== "--no-update-check");
 const agentsMd = join(pkgRoot, "AGENTS.md");
 const cwdAgentsMd = join(process.cwd(), "AGENTS.md");
-const appendCwdAgents = shouldAppendSystemPrompt(agentsMd, cwdAgentsMd);
+const appendCwdAgents = shouldAppendAgentsMd(agentsMd, cwdAgentsMd);
 
 const piArgs = [
   "--no-context-files",

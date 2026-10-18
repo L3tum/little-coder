@@ -262,7 +262,7 @@ function buildWorkflowToolDefinition(
       }
       // Same fail-closed trust gate as the command path: an untrusted
       // project's project-scoped workflows are never run (tool or command).
-      const refusal = workflowGateRefusal(cwd, name, "project", "run");
+      const refusal = workflowGateRefusal(cwd, name, "run");
       if (refusal) {
         return {
           content: [
@@ -964,7 +964,7 @@ const extension = (pi: ExtensionAPI): void => {
       }
       // Same fail-closed trust gate as the run path: resuming cannot
       // bypass it.
-      const refusal = workflowGateRefusal(cwd, name, "project", "run");
+      const refusal = workflowGateRefusal(cwd, name, "run");
       if (refusal) {
         ctx.ui?.notify?.(refusal, "warning");
         return;

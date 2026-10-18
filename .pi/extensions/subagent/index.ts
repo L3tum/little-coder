@@ -91,6 +91,7 @@ import {
   writeForkSessionToTempFile,
   MAX_SUBAGENT_PARALLEL_TASKS,
   DEFAULT_SUBAGENT_CONCURRENCY,
+  type OnUpdateCallback,
 } from "./runner.js";
 import {
   type DelegationMode,
@@ -179,7 +180,7 @@ const SubagentParams = Type.Object({
   confirmProjectAgents: Type.Optional(
     Type.Boolean({
       description:
-        "Whether to prompt the user before running project-local agents. Default: true.",
+        "Whether to prompt the user before running project-local agents. Default: true. Selects HOW the trust grant is obtained, never WHETHER it is required: true prompts (persisting the grant on approval); false skips the prompt and runs ONLY if the project's agents dir is already trusted (a persisted grant) — otherwise the call is blocked.",
       default: true,
     }),
   ),
@@ -323,20 +324,16 @@ function delegationErrorPreview(r: SingleResult): string | undefined {
 type SubagentOnUpdate = (partial: AgentToolResult<unknown>) => void;
 
 /**
- * Structural twin of the OnUpdateCallback runner.ts declares locally
- * (runner.ts cannot import pi-agent-core — it is not always installed —
- * so it defines a minimal AgentToolResult with optional details and a
- * plain usage bag). That shape and the SDK's are mutually unassignable
- * under strict mode (details optional vs required; usage bag vs Usage),
- * so the callback is narrowed once at the runAgent boundary, where
+ * The runAgent boundary callback, aliased from runner.ts's OnUpdateCallback
+ * so the 4-field partial-result shape is defined ONCE (runner.ts's
+ * AgentToolResult — runner.ts cannot import pi-agent-core, which is not
+ * always installed, so it declares a minimal AgentToolResult with optional
+ * details and a plain usage bag). That shape and the SDK's are mutually
+ * unassignable under strict mode (details optional vs required; usage bag vs
+ * Usage), so the callback is narrowed once at the runAgent boundary, where
  * runner.ts only ever calls it with its own shape.
  */
-type RunnerOnUpdate = (partial: {
-  content: Array<{ type: "text"; text: string }>;
-  details?: SubagentDetails;
-  isError?: boolean;
-  usage?: Record<string, number>;
-}) => void;
+type RunnerOnUpdate = OnUpdateCallback;
 
 function makeDetailsFactory(
   projectAgentsDir: string | null,
@@ -745,7 +742,7 @@ Use --spawn from a parent session, or re-run with the subagent tool (preventCycl
           }
         } else {
           ctx.ui?.notify?.(
-            `Blocked: project-local agent confirmation is required in non-UI mode.\nAgent: ${agent.name}\nSource: ${projectAgentsDir ?? "(unknown)"}\nUse the subagent tool (confirmProjectAgents: false) only if this repository is trusted.`,
+            `Blocked: project-local agent confirmation is required in non-UI mode.\nAgent: ${agent.name}\nSource: ${projectAgentsDir ?? "(unknown)"}\nGrant trust once in a UI session (the grant is persisted); the tool path cannot self-authorize either.`,
             "error",
           );
           return;
@@ -1206,9 +1203,31 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
           readSettings(),
           discovery.projectAgentsDir,
         );
-        const shouldConfirmProjectAgents =
-          !projectAgentsTrusted && (params.confirmProjectAgents ?? true);
-        if (requestedProjectAgents.length > 0 && shouldConfirmProjectAgents) {
+        // Trust gate (fail-closed): project-local agents run only after a
+        // persisted trust grant for their agents dir. The model-visible
+        // `confirmProjectAgents` param selects HOW the grant is obtained,
+        // never WHETHER it is required:
+        //   - true (default): interactive — prompt the user (persists the
+        //     grant on approval); blocked in non-UI mode.
+        //   - false: non-interactive — no prompt; the run proceeds ONLY if
+        //     a grant is already persisted, else it is blocked. (Before the
+        //     tightening, `false` skipped the gate entirely, so a model in an
+        //     untrusted repo could self-authorize its repo's agents.)
+        if (requestedProjectAgents.length > 0 && !projectAgentsTrusted) {
+          const names = requestedProjectAgents.map((a) => a.name).join(", ");
+          const dir = discovery.projectAgentsDir ?? "(unknown)";
+          if (params.confirmProjectAgents === false) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Blocked: project-local agent trust is not persisted and confirmProjectAgents: false skips the prompt, so there is no way to grant it here.\nAgents: ${names}\nSource: ${dir}\n\nRe-run with the default (confirmProjectAgents: true) in a UI session to grant trust once, or persist a grant; the param only skips the prompt, it never waives the requirement.`,
+                },
+              ],
+              details: makeDetails(hasTasks ? "parallel" : "single")([]),
+              isError: true,
+            };
+          }
           if (ctx.hasUI) {
             const approved = await confirmProjectAgentsIfNeeded(
               requestedProjectAgents,
@@ -1227,13 +1246,11 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
               };
             }
           } else {
-            const names = requestedProjectAgents.map((a) => a.name).join(", ");
-            const dir = discovery.projectAgentsDir ?? "(unknown)";
             return {
               content: [
                 {
                   type: "text",
-                  text: `Blocked: project-local agent confirmation is required in non-UI mode.\nAgents: ${names}\nSource: ${dir}\n\nRe-run with confirmProjectAgents: false only if this repository is trusted.`,
+                  text: `Blocked: project-local agent confirmation is required in non-UI mode.\nAgents: ${names}\nSource: ${dir}\n\nGrant trust once in a UI session (or set little_coder.trusted_project_agent_dirs); the tool path cannot self-authorize.`,
                 },
               ],
               details: makeDetails(hasTasks ? "parallel" : "single")([]),

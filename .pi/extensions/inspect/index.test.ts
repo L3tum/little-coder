@@ -34,8 +34,12 @@ const mockState = vi.hoisted(() => ({
   lastChild: null as any,
   nextPid: 424242,
   // When true, the next spawned child has NO pid (spawn before the pid is
-  // assigned) — exercises the "nothing recorded, nothing killed" path.
+  // assigned) — exercises the "record the handle anyway (kill via the
+  // handle is a safe no-op until the process exists)" path.
   skipPid: false,
+  // The fake server's SIGINT behavior: true = it dies on SIGINT (normal);
+  // false = it ignores SIGINT (stubborn — exercises the SIGKILL escalation).
+  dieOnSigint: true,
 }));
 
 // Port probe seam: createConnection reports the current mockState.portOpen
@@ -73,6 +77,12 @@ vi.mock("../_shared/subprocess.js", async (importOriginal) => {
       const child: any = {
         pid: mockState.skipPid ? undefined : mockState.nextPid++,
         stdout: null,
+        // The handle's own exit state — the extension's SIGKILL-escalation
+        // gate reads these (null while the process is alive).
+        exitCode: null,
+        signalCode: null,
+        // Signals delivered to the handle (asserted by the tests).
+        killed: [] as Array<string | undefined>,
         stderr: {
           on: () => {},
           removeAllListeners: () => {},
@@ -86,7 +96,17 @@ vi.mock("../_shared/subprocess.js", async (importOriginal) => {
           return child;
         },
         unref: () => {},
-        kill: () => {},
+        kill: (signal?: NodeJS.Signals) => {
+          child.killed.push(signal);
+          if (signal === "SIGINT" && mockState.dieOnSigint) {
+            // SIGINT took: report the exit on the handle (the real
+            // process would emit 'exit' and Node would set these).
+            child.exitCode = 0;
+            child.signalCode = "SIGINT";
+            child.exitHandler?.();
+          }
+          return true;
+        },
       };
       mockState.started.push({ command, args: [...args] });
       mockState.portOpen = true;
@@ -106,8 +126,6 @@ import inspectExtension, {
   startServer,
   SIGINT_GRACE_MS,
   __resetInspectForTests,
-  parseEtimeSeconds,
-  pidStartMatchesSpawn,
 } from "./index.ts";
 import { defaultOldSpaceMb } from "../_shared/process-policy.mjs";
 
@@ -180,9 +198,11 @@ describe("inspect extension process lifetime", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Auto-stop on session_shutdown: kill ONLY the recorded pid of a server
-// THIS session spawned (SIGINT → 500ms grace → SIGKILL if still alive).
-// A pre-occupied port (someone else's server) is never killed and the auto
+// Auto-stop on session_shutdown: kill ONLY the server THIS session spawned,
+// via the retained ChildProcess handle (SIGINT → 500ms grace → SIGKILL if
+// still alive). The handle is the process identity — no pid lookup, no
+// ps/PowerShell probe, and a reused pid number can never mislead it. A
+// pre-occupied port (someone else's server) is never killed and the auto
 // path never port-scans.
 // ---------------------------------------------------------------------------
 describe("pi-inspect auto-stop on session_shutdown", () => {
@@ -237,21 +257,12 @@ describe("pi-inspect auto-stop on session_shutdown", () => {
     mockState.lastChild = null;
     mockState.nextPid = 424242;
     mockState.skipPid = false;
+    mockState.dieOnSigint = true;
     loadExtension();
-    // The recorded pid: deliverable for real signals, but DEAD for the
-    // liveness probe (signal 0 throws ESRCH) — so no SIGKILL escalation
-    // after the SIGINT in the first two tests.
-    killSpy = vi.spyOn(process, "kill").mockImplementation(((
-      _pid: number,
-      signal?: NodeJS.Signals | number,
-    ) => {
-      if (signal === 0) {
-        const err: any = new Error("kill ESRCH");
-        err.code = "ESRCH";
-        throw err;
-      }
-      return true;
-    }) as any);
+    // Canary: the handle-based auto-stop path must NEVER signal via a raw
+    // pid number (process.kill) — only via the retained ChildProcess
+    // handle, which cannot hit a recycled pid.
+    killSpy = vi.spyOn(process, "kill");
   });
 
   afterEach(() => {
@@ -259,15 +270,17 @@ describe("pi-inspect auto-stop on session_shutdown", () => {
     __resetInspectForTests();
   });
 
-  it("kills the recorded pid (SIGINT, no escalation, no port scan) when this session started the server", async () => {
+  it("kills the recorded server (SIGINT, no escalation, no port scan) when this session started the server", async () => {
     const ok = await startServer(() => {});
     expect(ok).toBe(true);
     expect(mockState.started).toHaveLength(1);
+    const server = mockState.lastChild;
 
     await fireShutdown();
 
-    expect(killSpy).toHaveBeenCalledWith(424242, "SIGINT");
-    expect(killSpy).not.toHaveBeenCalledWith(424242, "SIGKILL");
+    // The default fake server dies on SIGINT → no escalation.
+    expect(server.killed).toEqual(["SIGINT"]);
+    expect(killSpy).not.toHaveBeenCalled(); // no raw-pid signaling
     expect(await portScanCalls()).toHaveLength(0);
   });
 
@@ -276,6 +289,7 @@ describe("pi-inspect auto-stop on session_shutdown", () => {
     const ok = await startServer(() => {});
     expect(ok).toBe(true);
     expect(mockState.started).toHaveLength(0); // we spawned nothing
+    expect(mockState.lastChild).toBeNull(); // nothing recorded
 
     await fireShutdown();
 
@@ -283,55 +297,47 @@ describe("pi-inspect auto-stop on session_shutdown", () => {
     expect(await portScanCalls()).toHaveLength(0);
   });
 
-  it("escalates to SIGKILL when the recorded pid survives the SIGINT grace", async () => {
-    (killSpy as any).mockImplementation(() => true); // pid stays alive
-    // The SIGKILL escalation first verifies via `ps -o etime=` that the pid
-    // still hosts a process started ~now (our server); report 2s elapsed.
-    const cp = await import("node:child_process");
-    (cp.spawnSync as any).mockImplementation(((
-      cmd: string,
-      _args?: readonly string[],
-    ) => {
-      if (String(cmd) === "ps")
-        return { stdout: "00:00:02", stderr: "", status: 0, error: undefined };
-      return {};
-    }) as any);
+  it("escalates to SIGKILL when the server survives the SIGINT grace", async () => {
+    mockState.dieOnSigint = false; // the server ignores SIGINT
     await startServer(() => {});
+    const server = mockState.lastChild;
     await fireShutdown();
-    expect(killSpy).toHaveBeenCalledWith(424242, "SIGINT");
-    expect(killSpy).toHaveBeenCalledWith(424242, "SIGKILL");
-  });
-
-  it("skips SIGKILL when the pid is alive but started well before our spawn (recycled pid)", async () => {
-    (killSpy as any).mockImplementation(() => true); // pid stays alive
-    // The pid now hosts a process that has been running 99 days — long
-    // before our spawn: the OS recycled it, so the escalation must stand down.
-    const cp = await import("node:child_process");
-    (cp.spawnSync as any).mockImplementation(((
-      cmd: string,
-      _args?: readonly string[],
-    ) => {
-      if (String(cmd) === "ps")
-        return {
-          stdout: "99-00:00:00",
-          stderr: "",
-          status: 0,
-          error: undefined,
-        };
-      return {};
-    }) as any);
-    await startServer(() => {});
-    await fireShutdown();
-    expect(killSpy).toHaveBeenCalledWith(424242, "SIGINT");
-    expect(killSpy).not.toHaveBeenCalledWith(424242, "SIGKILL");
+    expect(server.killed).toEqual(["SIGINT", "SIGKILL"]);
+    expect(killSpy).not.toHaveBeenCalled();
     expect(await portScanCalls()).toHaveLength(0);
   });
 
-  it("never signals a stale pid after the server died mid-session", async () => {
+  it("signals only the CURRENT server's handle when its pid number was reused", async () => {
+    // A: our first server. It dies mid-session — after which the OS may
+    // hand its pid number to any new process.
+    await startServer(() => {});
+    const a = mockState.lastChild;
+    mockState.portOpen = false; // A released the port
+    a.exitHandler(); // A exits (clears its own bookkeeping)
+    // B: a new server whose fake pid allocator reuses the SAME number —
+    // same number, different process. A pid-based kill would be ambiguous.
+    mockState.nextPid = a.pid;
+    await startServer(() => {});
+    const b = mockState.lastChild;
+    expect(b.pid).toBe(a.pid);
+    expect(a).not.toBe(b);
+
+    await fireShutdown();
+
+    // Only B's handle is signaled — A's exited handle is never touched,
+    // even though both share a pid number.
+    expect(b.killed).toEqual(["SIGINT"]);
+    expect(a.killed).toEqual([]);
+    expect(killSpy).not.toHaveBeenCalled();
+    expect(await portScanCalls()).toHaveLength(0);
+  });
+
+  it("never signals after the server died mid-session", async () => {
     await startServer(() => {});
     mockState.portOpen = false; // server released the port
     mockState.lastChild.exitHandler(); // server process exits on its own
     await fireShutdown();
+    expect(mockState.lastChild.killed).toEqual([]);
     expect(killSpy).not.toHaveBeenCalled();
     expect(await portScanCalls()).toHaveLength(0);
   });
@@ -347,9 +353,9 @@ describe("pi-inspect auto-stop on session_shutdown", () => {
     expect(b.pid).toBe(bPid);
     a.exitHandler(); // late duplicate exit event for A
     await fireShutdown();
-    expect(killSpy).toHaveBeenCalledWith(b.pid, "SIGINT");
-    expect(killSpy).not.toHaveBeenCalledWith(a.pid, "SIGINT");
-    expect(killSpy).not.toHaveBeenCalledWith(a.pid, "SIGKILL");
+    expect(b.killed).toEqual(["SIGINT"]);
+    expect(a.killed).toEqual([]);
+    expect(killSpy).not.toHaveBeenCalled();
   });
 
   it("concurrent startServer calls share one in-flight start (double-spawn race)", async () => {
@@ -366,18 +372,23 @@ describe("pi-inspect auto-stop on session_shutdown", () => {
     // session_shutdown would kill nothing.)
     expect(mockState.started).toHaveLength(1);
     await fireShutdown();
-    expect(killSpy).toHaveBeenCalledWith(424242, "SIGINT");
-    expect(killSpy).not.toHaveBeenCalledWith(424242, "SIGKILL");
+    expect(mockState.lastChild.killed).toEqual(["SIGINT"]);
+    expect(killSpy).not.toHaveBeenCalled();
   });
 
-  it("records nothing when the spawn has no pid (never kills an unknown pid)", async () => {
+  it("records the handle even when the spawn has no pid (kill via the handle is a safe no-op)", async () => {
     mockState.skipPid = true; // child.pid is undefined at record time
     const ok = await startServer(() => {});
     expect(ok).toBe(true); // the (mock) server bound the port
     expect(mockState.started).toHaveLength(1);
+    const server = mockState.lastChild;
+    expect(server.pid).toBeUndefined();
 
     await fireShutdown();
 
+    // The handle was recorded and signaled — a raw-pid path would have had
+    // nothing to target here (the old "never kill an unknown pid" case).
+    expect(server.killed).toEqual(["SIGINT"]);
     expect(killSpy).not.toHaveBeenCalled();
     expect(await portScanCalls()).toHaveLength(0);
   });
@@ -407,94 +418,4 @@ describe("pi-inspect auto-stop on session_shutdown", () => {
       else process.env.LITTLE_CODER_MAX_OLD_SPACE_MB = saved;
     }
   });
-});
-
-describe("parseEtimeSeconds", () => {
-  const cases: Array<[string, number | null]> = [
-    ["00:00:02", 2],
-    ["05:11", 311],
-    ["02:05:11", 7511],
-    ["1-02:05:11", 93911],
-    ["23:59:59", 86399],
-    ["abc", null],
-    ["", null],
-    ["1:2:3:4", null],
-    ["99:00:00", 356400],
-  ];
-  it.each(cases)("parses %j", (input, expected) => {
-    expect(parseEtimeSeconds(input)).toBe(expected);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// pidStartMatchesSpawn — the fail-safe gating the SIGKILL escalation
-// ("never SIGKILL a recycled pid"). Every failure mode must resolve to
-// false (skip the kill), never to a kill of an unverified process.
-// ---------------------------------------------------------------------------
-describe("pidStartMatchesSpawn (SIGKILL escalation fail-safe)", () => {
-  const expectFalse = async (impl: (cmd: string) => unknown) => {
-    const cp = await import("node:child_process");
-    (cp.spawnSync as any).mockImplementation(impl);
-    expect(pidStartMatchesSpawn(424242, Date.now())).toBe(false);
-  };
-
-  it("true: ps etime within tolerance of the recorded spawn time", async () => {
-    const cp = await import("node:child_process");
-    (cp.spawnSync as any).mockImplementation(((cmd: string) => {
-      if (String(cmd) === "ps")
-        return { stdout: "00:00:02", stderr: "", status: 0 };
-      return {};
-    }) as any);
-    expect(pidStartMatchesSpawn(424242, Date.now())).toBe(true);
-  });
-
-  it("false: the pid is already gone (empty ps stdout)", () =>
-    expectFalse(((cmd: string) => {
-      if (String(cmd) === "ps") return { stdout: "", stderr: "", status: 1 };
-      return {};
-    }) as any));
-
-  it("false: ps is missing (spawn error, null stdout)", () => {
-    const err: any = new Error("spawn ps ENOENT");
-    err.code = "ENOENT";
-    return expectFalse(((cmd: string) => {
-      if (String(cmd) === "ps")
-        return { stdout: null, stderr: "", status: null, error: err };
-      return {};
-    }) as any);
-  });
-
-  it("false: unparseable etime output (warns, skips the kill)", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      await expectFalse(((cmd: string) => {
-        if (String(cmd) === "ps")
-          return { stdout: "garbage", stderr: "", status: 0 };
-        return {};
-      }) as any);
-      expect(warn).toHaveBeenCalled();
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
-  it("false: the ps invocation itself throws (warns, skips the kill)", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      await expectFalse(((cmd: string) => {
-        if (String(cmd) === "ps") throw new Error("boom");
-        return {};
-      }) as any);
-      expect(warn).toHaveBeenCalled();
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
-  it("false: etime far outside tolerance (the OS recycled the pid)", () =>
-    expectFalse(((cmd: string) => {
-      if (String(cmd) === "ps")
-        return { stdout: "99-00:00:00", stderr: "", status: 0 };
-      return {};
-    }) as any));
 });

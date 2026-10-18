@@ -280,12 +280,58 @@ describe("session-store-meter extension", () => {
     const ctx = makeCtx(file, { entries: [entryOf(2048)] });
     writeSize(2048);
     fire("session_start", ctx);
-    const grown = [entryOf(4096)];
+    // The store is append-only: a new turn APPENDS an entry (it never
+    // rewrites an existing one) — the meter measures the new suffix.
+    const grown = [entryOf(2048), entryOf(4096)];
     ctx.__setEntries!(grown);
     fire("turn_end", ctx);
     expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "session-store",
       storeLabel(liveBytes(grown)),
+    );
+  });
+
+  it("measures only appended entries (incremental, no full re-serialize)", () => {
+    // Pin the performance contract: a forced refresh with no new entries
+    // must NOT re-serialize the store (O(store) every turn is O(n²) over
+    // a long session), and a refresh after an append serializes only the
+    // suffix. Count serializations via a toJSON hook (JSON.stringify calls
+    // it once per measured entry).
+    let serializations = 0;
+    const counting = (contentLen: number) => ({
+      type: "message",
+      toJSON() {
+        serializations += 1;
+        return {
+          type: "message",
+          message: { role: "user", content: "x".repeat(contentLen) },
+        };
+      },
+    });
+    const first = counting(1024);
+    const ctx = makeCtx(file, { entries: [first] });
+    writeSize(2048);
+    fire("session_start", ctx); // full measure: 1 entry serialized
+    expect(serializations).toBe(1);
+
+    // Forced refreshes while nothing was appended: zero new serializations.
+    fire("turn_end", ctx);
+    fire("turn_end", ctx);
+    expect(serializations).toBe(1);
+
+    // Append an entry: exactly ONE new serialization (the suffix).
+    const second = counting(2048);
+    ctx.__setEntries!([first, second]);
+    fire("turn_end", ctx);
+    expect(serializations).toBe(2);
+
+    // The footer still reflects the FULL store (both entries).
+    const expected =
+      (JSON.stringify(first)?.length ?? 0) +
+      (JSON.stringify(second)?.length ?? 0);
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
+      "session-store",
+      storeLabel(expected),
     );
   });
 
@@ -346,12 +392,13 @@ describe("session-store-meter extension", () => {
     const mock2 = createMockPi();
     const h2 = mock2.handlers;
     sessionStoreMeter(mock2.pi as Parameters<typeof sessionStoreMeter>[0]);
-    const small = [entryOf(100 * 1024)]; // ×2.5 → 250KB < 1MB
+    const small = [entryOf(100 * 1024)]; // ×2.5 → ~256KB < 1MB
     const ctx = makeCtx(file, { entries: small });
     for (const h of h2["session_start"] ?? [])
       h({ type: "session_start" }, ctx);
     expect(ctx.ui.notify).not.toHaveBeenCalled();
-    const big = [entryOf(512 * 1024)]; // crosses
+    // Append-only growth: the crossing entry is a NEW turn's entry.
+    const big = [small[0], entryOf(412 * 1024)]; // total ×2.5 → ~1.3MB ≥ 1MB
     ctx.__setEntries!(big);
     for (const h of h2["turn_end"] ?? []) h({ type: "turn_end" }, ctx);
     expect(ctx.ui.notify).toHaveBeenCalledTimes(1);

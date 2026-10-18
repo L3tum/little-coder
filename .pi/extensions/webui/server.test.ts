@@ -676,7 +676,9 @@ describe("startWebUiServer", () => {
       // still show the member as live and take the live-tail path).
       process.kill(memberPid, "SIGKILL");
       const start = Date.now();
-      while (buildFleetSnapshot().members.some((m) => m.pid === memberPid)) {
+      while (
+        (await buildFleetSnapshot()).members.some((m) => m.pid === memberPid)
+      ) {
         if (Date.now() - start > 5000) throw new Error("member not reaped");
         await new Promise((r) => setTimeout(r, 25));
       }
@@ -754,7 +756,9 @@ describe("startWebUiServer", () => {
       // 2-line replay test).
       process.kill(memberPid, "SIGKILL");
       const start = Date.now();
-      while (buildFleetSnapshot().members.some((m) => m.pid === memberPid)) {
+      while (
+        (await buildFleetSnapshot()).members.some((m) => m.pid === memberPid)
+      ) {
         if (Date.now() - start > 5000) throw new Error("member not reaped");
         await new Promise((r) => setTimeout(r, 25));
       }
@@ -995,7 +999,7 @@ describe("startWebUiServer", () => {
         },
       ],
     });
-    let snap = buildFleetSnapshot();
+    let snap = await buildFleetSnapshot();
     expect(snap.members[0].slotHeld).toBe(false);
     const sub = snap.members.find((m) => m.subagent === true);
     expect(sub?.subagent).toBe(true);
@@ -1015,14 +1019,14 @@ describe("startWebUiServer", () => {
         ],
       }),
     );
-    snap = buildFleetSnapshot();
+    snap = await buildFleetSnapshot();
     expect(snap.members[0].slotHeld).toBe(true);
     // A dead slot pid never marks a member as running.
     writeFileSync(
       concPath,
       JSON.stringify({ slots: [{ pid: 99999999, acquiredAt: 1 }] }),
     );
-    snap = buildFleetSnapshot();
+    snap = await buildFleetSnapshot();
     expect(snap.members[0].slotHeld).toBe(false);
     // slotDegraded: a LIVE degraded pid is flagged "uncounted"…
     writeFileSync(
@@ -1032,7 +1036,7 @@ describe("startWebUiServer", () => {
         degraded: [{ pid: process.pid, at: 1, reason: "queue-timeout" }],
       }),
     );
-    snap = buildFleetSnapshot();
+    snap = await buildFleetSnapshot();
     expect(snap.members[0].slotHeld).toBe(false);
     expect(snap.members[0].slotDegraded).toBe(true);
     // …but a DEAD degraded pid is not (degradedPids filters by liveness).
@@ -1043,7 +1047,7 @@ describe("startWebUiServer", () => {
         degraded: [{ pid: 99999999, at: 1, reason: "queue-timeout" }],
       }),
     );
-    snap = buildFleetSnapshot();
+    snap = await buildFleetSnapshot();
     expect(snap.members[0].slotDegraded).toBe(false);
     // Independence of the two flags: a member can hold a slot AND be
     // degraded at the same time (the subagent-degrade-while-parent-holds-
@@ -1056,7 +1060,7 @@ describe("startWebUiServer", () => {
         degraded: [{ pid: process.pid, at: 1, reason: "queue-timeout" }],
       }),
     );
-    snap = buildFleetSnapshot();
+    snap = await buildFleetSnapshot();
     expect(snap.members[0].slotHeld).toBe(true);
     expect(snap.members[0].slotDegraded).toBe(true);
   });

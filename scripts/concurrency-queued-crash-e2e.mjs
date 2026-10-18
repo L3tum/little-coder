@@ -311,7 +311,7 @@ try {
       `Q3 FAIL: lostPendingPrompts() does not report the crashed entry — ` +
         `dead-pid filtering is wrong (entries: ${JSON.stringify(lost.map((e) => e.id))})`,
     );
-  const snapLost = buildFleetSnapshot().lostPrompts;
+  const snapLost = (await buildFleetSnapshot()).lostPrompts;
   if (!snapLost.some((e) => e.pid === entry.pid && e.prompt === PROMPT))
     fail(
       `Q3 FAIL: the webui fleet snapshot lostPrompts does not report the ` +

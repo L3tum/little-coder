@@ -19,7 +19,7 @@ Subagent runs are detected with `LITTLE_CODER_SUBAGENT` or `PI_SUBAGENT_DEPTH`. 
 
 - `applySubAgentEnv(env)` sets quiet/offline subagent environment variables.
 - `discoverBundledExtensionArgs(extDir, options)` enumerates bundled extensions and skips branding in subagent mode.
-- `shouldAppendSystemPrompt(base, append)` avoids loading the same prompt twice, including symlink-equivalent paths.
+- `shouldAppendAgentsMd(base, append)` avoids loading the same prompt twice, including symlink-equivalent paths.
 
 ## Extension model
 
@@ -59,7 +59,7 @@ resume). The composition mirrors the parent launcher (`bin/little-coder.mjs`):
   PARENT's AGENTS.md while it works in the parent's cwd (same project — the
   same file, so a fork continues the parent's project context), and gets its
   OWN `<cwd>/AGENTS.md` in a different cwd. Both go through the launcher's
-  `shouldAppendSystemPrompt` dedupe (file exists and resolves to a different
+  `shouldAppendAgentsMd` dedupe (file exists and resolves to a different
   file than the base; symlink-aware, so running from the package root does
   not load the bundled AGENTS.md twice).
 - **per-agent prompt**: spawn children get it via
@@ -70,6 +70,41 @@ resume). The composition mirrors the parent launcher (`bin/little-coder.mjs`):
   and the task text. The parent's own `--append-system-prompt` flags are
   intentionally neither proxied nor captured; the runner composes each child's
   appends itself.
+
+## Cross-extension channels
+
+Most extension-to-extension coordination is shared code under `_shared/`
+(imported, not evented). One exception is the **delegation-timing** event
+channel — the only cross-extension event wire in the bundle:
+
+- **Channel**: `little-coder:delegation-timing` (`DELEGATION_TIMING_CHANNEL`,
+  `_shared/delegation-timing.ts`). The host's EventBus is synchronous (a
+  plain EventEmitter wrapper), so a listener sees `start`/`wait`/`end`
+  strictly in the order the run produced them.
+- **Wire format**: `{ kind: "start" | "end" | "wait", runId: string,
+source: "pipeline" | "workflow" }`. `start` may carry display-only
+  `command` / `label` (each truncated to 200 chars); `wait` carries
+  `on: boolean` (true = the run now blocks on human input, false = it works
+  again). The subscriber treats the payload as untrusted input:
+  `parseDelegationTimingEvent` validates it and returns `null` for anything
+  malformed, so a bad payload can never crash the listener or desync its
+  per-run depth counters.
+- **Why it exists**: the /review-*, /deep-plan, /deslop, and /workflow
+  commands do their work in isolated pi subagent processes while the parent
+  sits in its command handler — no `agent_start` / `agent_settled` fires in
+  the parent during the run, so a "AI working" time tracker sees nothing
+  without this channel.
+- **Emitters**: `mode-commands/pipeline.ts` emits `start` once all preflight
+  gates pass and `end` when the run reaches its terminal state
+  (ok/failed/rejected); `workflow-runner/runner.ts` emits the same pair plus
+  `wait` around human gate prompts.
+- **Subscriber**: the `invoiceninja` time-tracking extension keeps its task
+  timer running for the subagent wall time (as it does for an agent run),
+  pausing it — like a user-wait — while every active run waits on the human.
+- **Fail-safe semantics**: emission is fire-and-forget and never throws (a
+  timing listener must never break a run); a host without an event bus
+  degrades to a no-op; a run with no subscriber (or with unparseable events)
+  behaves exactly as it did before the channel existed.
 
 ## Memory & concurrency
 
@@ -167,6 +202,20 @@ npm run typecheck
 ```
 
 and inspect patch test failures before publishing.
+
+## Known limitations
+
+- **Browser SSRF guard, request level** (`.pi/extensions/browser/index.ts`,
+  Security M3): the navigate-time guard is fail-closed and re-checks every
+  answer the OS resolver returns, but the request-level interceptor only
+  matches literal IP addresses — Chromium performs its own DNS lookup, so
+  the check-then-fetch TOCTOU is real, and a public page's subresource or
+  redirect to a hostname that resolves locally (e.g. `127.0.0.1.nip.io`)
+  gets no DNS re-check. Accepted residual: Playwright exposes no socket
+  pinning to close it, and the agent browser is a single-user
+  research/automation browser, not an adversarial input channel. The full
+  guard semantics and the TOCTOU note live in the header comments of
+  `isRestrictedLocalAddress` / `resolvedRestrictedIp` in that file.
 
 ## Validation checklist
 

@@ -7,6 +7,7 @@ import { getHeapStatistics } from "node:v8";
 
 import {
   IN_MEMORY_ESTIMATE_FACTOR,
+  addEntries,
   emptyMeasure,
   formatBytes,
   formatMemoryReport,
@@ -82,6 +83,23 @@ export default function (pi: ExtensionAPI): void {
   let hasWarned = false;
   let hasSeenSession = false;
 
+  // Incremental measurement cache: the live store is APPEND-ONLY between
+  // the reset points below (session_start / session_compact / switch /
+  // shutdown), so a refresh re-serializes only the entries appended since
+  // the last measurement (O(new), not O(store) — a full re-measure every
+  // forced refresh is O(n²) over a long session, peaking exactly at the
+  // warn threshold this meter exists for). session_compact resets the
+  // cache because the store-prune patch empties pre-boundary payloads IN
+  // PLACE (same entries, smaller bytes — the cached baseline would then
+  // overestimate until the next reset).
+  let measuredCount = 0; // entries folded into measuredBaseline
+  let measuredBaseline = emptyMeasure();
+
+  function resetMeasureCache(): void {
+    measuredCount = 0;
+    measuredBaseline = emptyMeasure();
+  }
+
   /** Stat the current session file; fall back to the last known size. */
   function currentFileBytes(ctx: ExtensionContext): number {
     try {
@@ -100,12 +118,25 @@ export default function (pi: ExtensionAPI): void {
    * pre-compaction payloads in memory without touching the file, so after
    * a compaction this is (much) smaller than the file. Returns 0 when the
    * entries cannot be measured (caller falls back to the file proxy).
+   *
+   * Incremental: between reset points the store is append-only, so only
+   * the suffix appended since the last call is serialized (see the cache
+   * note above). A shrink (store replaced without a reset event) or a
+   * fresh reset forces a one-time full re-measure.
    */
   function currentLiveBytes(ctx: ExtensionContext): number {
     try {
       const entries = ctx.sessionManager.getEntries() as readonly unknown[];
       if (!Array.isArray(entries) || entries.length === 0) return 0;
-      return measureEntries(entries).bytes;
+      if (entries.length < measuredCount) {
+        // Shrank without a reset event (defensive) — re-measure from zero.
+        resetMeasureCache();
+      }
+      if (entries.length > measuredCount) {
+        addEntries(measuredBaseline, entries.slice(measuredCount));
+        measuredCount = entries.length;
+      }
+      return measuredBaseline.bytes;
     } catch {
       return 0; // best-effort — the meter must never disturb the agent
     }
@@ -157,6 +188,7 @@ export default function (pi: ExtensionAPI): void {
     lastShown = "";
     hasWarned = false;
     hasSeenSession = false;
+    resetMeasureCache();
     refresh(ctx, force);
   }
 
@@ -181,11 +213,24 @@ export default function (pi: ExtensionAPI): void {
   // (throttled) and always at the quiet points.
   pi.on("tool_result", (_event, ctx) => refresh(ctx, false));
   pi.on("turn_end", (_event, ctx) => refresh(ctx, true));
-  pi.on("session_compact", (_event, ctx) => refresh(ctx, true));
+  // Compaction prunes pre-boundary payloads IN PLACE (entries keep their
+  // positions, their content shrinks) — reset the incremental cache so the
+  // pruned store is measured once in full, then incrementally again.
+  // ORDERING PIN: any FUTURE patch that mutates entry contents in place
+  // without a count change MUST resetMeasureCache() before (or with) the
+  // mutation — the shrink guard in currentLiveBytes catches entry-COUNT
+  // decreases only, not same-count content shrinkage. A missed reset leaves
+  // a stale OVER-estimate in measuredBaseline (the meter warns earlier,
+  // never under-reports) — cosmetic, not correctness.
+  pi.on("session_compact", (_event, ctx) => {
+    resetMeasureCache();
+    refresh(ctx, true);
+  });
 
-  // A session switch replaces the store — clear the stale value; the new
-  // session's session_start re-arms the meter.
+  // A session switch replaces the store — clear the stale value and the
+  // measurement cache; the new session's session_start re-arms the meter.
   pi.on("session_before_switch", (_event, ctx) => {
+    resetMeasureCache();
     if (ctx.hasUI && lastShown) {
       ctx.ui.setStatus(STATUS_KEY, undefined);
       lastShown = "";
@@ -194,6 +239,7 @@ export default function (pi: ExtensionAPI): void {
 
   // Quit / reload / session replacement tears the runtime down — clear.
   pi.on("session_shutdown", (_event, ctx) => {
+    resetMeasureCache();
     if (ctx.hasUI && lastShown) {
       ctx.ui.setStatus(STATUS_KEY, undefined);
       lastShown = "";

@@ -55,7 +55,7 @@ import {
   degradedPids,
   pidAlive,
 } from "../_shared/concurrency.mjs";
-import { lostPendingPrompts } from "../_shared/pending-prompt-outbox.mjs";
+import { lostPendingPromptsAsync } from "../_shared/pending-prompt-outbox.mjs";
 import { tailWindowEntries } from "../_shared/entry-stream.mjs";
 import { createSessionTailers } from "./fleet-bridge.mjs";
 import {
@@ -76,9 +76,15 @@ const WWW_DIR = join(dirname(fileURLToPath(import.meta.url)), "www");
 
 // checkjs: with strictNullChecks off, boolean-discriminant narrowing does not
 // hold for the .d.mts-declared result unions (validateWorkflow / saveWorkflow
-// / deleteWorkflow); this unwraps the member the preceding `!x.ok` check
-// already pinned down. Identity at runtime.
-const unwrap = (v) => v;
+// deleteWorkflow). The `!x.ok` check immediately before each call already pins
+// the failure arm, so this hands that arm back with its declared type
+// (identity at runtime — the cast is the type-level contract).
+/**
+ * @template {any} T
+ * @param {T} v
+ * @returns {Extract<T, { ok: false }>}
+ */
+const asFailure = (v) => /** @type {Extract<T, { ok: false }>} */ (v);
 
 const CONTENT_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -277,17 +283,50 @@ const CHILD_OPS = {
 };
 
 /**
+ * One fleet snapshot: the live owner, live members (dead pids filtered)
+ * with `slotHeld`/`slotDegraded`/instance `token` merged from the
+ * concurrency file, and `lostPrompts` — the pending-prompt outbox entries
+ * whose owner is gone (dead OR recycled pid).
+ * @typedef {{
+ *   owner: { pid: number, [k: string]: unknown } | null,
+ *   members: Array<{
+ *     pid: number,
+ *     startedAt: unknown,
+ *     cwd: unknown,
+ *     sessionFile: string | null,
+ *     sessionName: string | null,
+ *     mode: unknown,
+ *     parentPid: unknown,
+ *     subagent: boolean,
+ *     slotHeld: boolean,
+ *     slotDegraded: boolean,
+ *     token: string
+ *   }>,
+ *   lostPrompts: Array<{
+ *     pid: number,
+ *     sessionFile: string | null,
+ *     submittedAt: string,
+ *     prompt: string
+ *   }>
+ * }} FleetSnapshot
+ */
+
+/**
  * Build the current fleet snapshot for `fleet.update`: the live owner +
  * live members (dead pids filtered) with `slotHeld` merged in from the
  * concurrency file (running/idle display — read-only, no separate state
  * channel), plus `lostPrompts` — the pending-prompt outbox entries whose
- * owner pid is DEAD (plans/pending-prompt-outbox.md): prompts that were
- * queued for a concurrency slot when their process crashed and have not
- * been recovered yet (the fleet view is the operator path; the TUI
- * session_start handler owns restore-to-editor). Read once per snapshot,
- * like the other state files. Never throws.
+ * owner is GONE (dead pid OR recycled pid — the non-blocking probe;
+ * plans/pending-prompt-outbox.md): prompts that were queued for a
+ * concurrency slot when their process crashed and have not been recovered
+ * yet (the fleet view is the operator path; the TUI session_start handler
+ * owns restore-to-editor). Read once per snapshot, like the other state
+ * files. ASYNC (the lost-prompts verdict is the non-blocking probe); never
+ * rejects (every failure degrades — liveness-only lost set, members/owner
+ * intact).
+ * @returns {Promise<FleetSnapshot>}
  */
-export function buildFleetSnapshot() {
+export async function buildFleetSnapshot() {
   const state = readWebUiState();
   const owner = state && state.owner ? { ...state.owner } : null;
   // Read each state file ONCE per snapshot, not once per member: N members
@@ -321,13 +360,15 @@ export function buildFleetSnapshot() {
       // and any local process can already read the state file.
       token: m.token,
     }));
-  // Lost-while-queued prompts (dead owner pids — the crash-recovery set).
-  // One shared read per snapshot (listPendingPrompts is a single
-  // readFileSync+parse); the fleet view renders it as its own section so
-  // an operator can see/re-copy a lost prompt even when no TUI reopens
-  // the crashed session. Live-pid entries are excluded (the owner is
-  // still holding them in preflight — not lost).
-  const lostPrompts = lostPendingPrompts().map((e) => ({
+  // Lost-while-queued prompts (gone owner pids — dead OR recycled — the
+  // crash-recovery set). One shared read + one NON-BLOCKING verdict pass
+  // per snapshot (the probe is memoized / in-flight-deduped process-wide:
+  // at most one ps per distinct crashed owner per second); the fleet view
+  // renders it as its own section so an operator can see/re-copy a lost
+  // prompt even when no TUI reopens the crashed session. Live-owner
+  // entries are excluded (the owner is still holding them in preflight —
+  // not lost).
+  const lostPrompts = (await lostPendingPromptsAsync()).map((e) => ({
     pid: e.pid,
     sessionFile: e.sessionFile,
     submittedAt: e.submittedAt,
@@ -582,7 +623,7 @@ export function startWebUiServer(opts = {}) {
    * Is `ownerPid` the recorded live owner within `snap`? The per-request
    * snapshot is built ONCE at the top of the ops request path (B4) and
    * shared — ownership is decided from that same read.
-   * @param {ReturnType<typeof buildFleetSnapshot>} snap
+   * @param {FleetSnapshot} snap
    */
   function isOwnerNow(snap) {
     return snap.owner !== null && snap.owner.pid === ownerPid;
@@ -600,7 +641,7 @@ export function startWebUiServer(opts = {}) {
    * Expand + allowlist-check a workflow op's `cwd` (the B5 dir policy for
    * workflow files: the browser must not read/write workflow JSON in
    * arbitrary local dirs). Throws 400 on a missing/foreign dir.
-   * @param {ReturnType<typeof buildFleetSnapshot>} snap
+   * @param {FleetSnapshot} snap
    * @param {unknown} raw the raw `body.cwd` value
    * @returns {string} the expanded, allowlist-verified cwd
    */
@@ -687,26 +728,41 @@ export function startWebUiServer(opts = {}) {
   // it rebuilds. 250 ms bounds ops-path staleness to a quarter of the ≤1 Hz
   // poll tick while collapsing bursty request bursts (N near-simultaneous
   // /api/ops reads the state file once, not N times). The initial SSE
-  // fleet.update frame and the poll broadcast stay FRESH (see their call sites
-  // — they call buildFleetSnapshot() directly); this cache only dedupes the
-  // per-request read + the poll's read of the SAME underlying state.
+  // fleet.update frame stays FRESH (its call site builds directly, never from
+  // the cache); this cache dedupes the per-request read + the poll's read of
+  // the SAME underlying state. The rebuild is ASYNC (the non-blocking
+  // recycled-pid probe) and in-flight deduped: concurrent callers in the same
+  // tick share ONE build instead of stacking state reads + probes.
   const SNAPSHOT_FRESH_MS = 250;
-  /** @type {{at: number, snap: ReturnType<typeof buildFleetSnapshot>} | null} */
+  /** @type {{at: number, snap: FleetSnapshot} | null} */
   let snapshotCache = null;
+  /** @type {Promise<FleetSnapshot> | null} */
+  let snapshotBuildInFlight = null;
   /**
    * The fleet snapshot, reusing the last build when it is still fresh
-   * (< SNAPSHOT_FRESH_MS old), otherwise rebuilding. Never throws (the poll
-   * caller keeps its own guard; the per-request caller is wrapped by the
-   * ops handler). @returns {ReturnType<typeof buildFleetSnapshot>}
+   * (< SNAPSHOT_FRESH_MS old), otherwise rebuilding — the rebuild is
+   * NON-BLOCKING (the lost-prompts verdict awaits the recycled-pid probe)
+   * and in-flight deduped (concurrent callers share one build). Never
+   * rejects (the poll caller keeps its own guard; the per-request caller
+   * is wrapped by the ops handler).
+   * @returns {Promise<FleetSnapshot>}
    */
-  function getFleetSnapshot() {
+  async function getFleetSnapshot() {
     const now = Date.now();
     if (snapshotCache !== null && now - snapshotCache.at <= SNAPSHOT_FRESH_MS) {
       return snapshotCache.snap;
     }
-    const snap = buildFleetSnapshot();
-    snapshotCache = { at: now, snap };
-    return snap;
+    if (snapshotBuildInFlight) return snapshotBuildInFlight;
+    snapshotBuildInFlight = (async () => {
+      try {
+        const snap = await buildFleetSnapshot();
+        snapshotCache = { at: Date.now(), snap };
+        return snap;
+      } finally {
+        snapshotBuildInFlight = null;
+      }
+    })();
+    return snapshotBuildInFlight;
   }
   // Session tailers (P2): live entry stream for the tailed set. Entries
   // are broadcast to ALL SSE clients (single-user loopback; the browser
@@ -941,10 +997,21 @@ export function startWebUiServer(opts = {}) {
     });
     const conn = registry.add(res);
     registry.send(conn, ": ok\n\n");
-    registry.send(
-      conn,
-      `event: fleet.update\ndata: ${JSON.stringify(buildFleetSnapshot())}\n\n`,
-    );
+    // Initial frame: built ASYNC (the lost-prompts verdict is the
+    // non-blocking recycled-pid probe) and sent as soon as it settles —
+    // still the FIRST event on the stream (": ok" is an SSE comment, not
+    // an event). If the client disconnects before it settles, the send is
+    // a safe no-op (the conn was removed/dropped by the "close" handler).
+    buildFleetSnapshot()
+      .then((snap) => {
+        registry.send(
+          conn,
+          `event: fleet.update\ndata: ${JSON.stringify(snap)}\n\n`,
+        );
+      })
+      .catch(() => {
+        // buildFleetSnapshot never rejects — belt and braces.
+      });
     const heartbeat = setInterval(() => {
       registry.send(conn, ": ping\n\n");
     }, HEARTBEAT_MS);
@@ -1021,10 +1088,9 @@ export function startWebUiServer(opts = {}) {
     // (each used to call buildFleetSnapshot() — 2 sync state reads + 2
     // parses + N kill(0) + a concurrency-file read per call). getFleetSnapshot
     // (P6) reuses the last build when it is < SNAPSHOT_FRESH_MS old, so a burst
-    // of requests reads the state file once. The ≤1 Hz fleet-poll broadcast
-    // and the initial SSE fleet.update frame stay FRESH (they are not
-    // per-request).
-    const snap = getFleetSnapshot();
+    // of requests reads the state file once. The initial SSE fleet.update
+    // frame stays FRESH (it builds directly, not from the cache).
+    const snap = await getFleetSnapshot();
     const childOp = CHILD_OPS[body.op];
     if (childOp) {
       // child_spawn / child_resume failures embed the child's stderr tail
@@ -1438,7 +1504,7 @@ export function startWebUiServer(opts = {}) {
                 ? body.maxFanOut
                 : DEFAULT_MAX_FAN_OUT,
           });
-          if (!v.ok) throw new Error(unwrap(v).errors.join("; "));
+          if (!v.ok) throw new Error(asFailure(v).errors.join("; "));
           return { ok: true, workflow: v.workflow };
         });
       case "workflow.save":
@@ -1453,12 +1519,12 @@ export function startWebUiServer(opts = {}) {
                 ? body.maxFanOut
                 : DEFAULT_MAX_FAN_OUT,
           });
-          if (!v.ok) throw new Error(unwrap(v).errors.join("; "));
+          if (!v.ok) throw new Error(asFailure(v).errors.join("; "));
           const name = requireWorkflowName(body);
           // The file is always written under the validated name; the doc's
           // own `name` field is normalized to it so path and doc agree.
           const saved = saveWorkflow(cwd, { ...body.doc, name });
-          if (!saved.ok) throw new Error(unwrap(saved).error);
+          if (!saved.ok) throw new Error(asFailure(saved).error);
           return { ok: true, path: saved.path };
         });
       case "workflow.delete":
@@ -1467,7 +1533,7 @@ export function startWebUiServer(opts = {}) {
           const cwd = requireWorkflowCwd(snap, body.cwd);
           const name = requireWorkflowName(body);
           const del = deleteWorkflow(cwd, name);
-          if (!del.ok) throw new Error(unwrap(del).error);
+          if (!del.ok) throw new Error(asFailure(del).error);
           return { ok: true };
         });
       case "workflow.agents":
@@ -1688,12 +1754,14 @@ export function startWebUiServer(opts = {}) {
       const addr = server.address();
       actualPort = typeof addr === "object" && addr !== null ? addr.port : port;
       lastSnapshotJson = "";
-      pollTimer = setInterval(() => {
+      pollTimer = setInterval(async () => {
         let snap;
         try {
           // P6: share the per-request freshness cache — a recent request
-          // snapshot is reused here rather than re-read.
-          snap = getFleetSnapshot();
+          // snapshot is reused here rather than re-read (the rebuild is
+          // async + in-flight deduped, so a burst of requests in the same
+          // tick costs ONE build).
+          snap = await getFleetSnapshot();
         } catch {
           return; // snapshot read must never kill the fan-out loop
         }
