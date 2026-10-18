@@ -430,6 +430,7 @@ function makeCtx(
   const notifications: { text: string; level?: string }[] = [];
   const widgetCalls: { key: string; content: unknown }[] = [];
   const statusCalls: { key: string; text: string | undefined }[] = [];
+  const workingMessages: (string | undefined)[] = [];
   const cwd = opts.cwd ?? makeTempCwd();
   const ctx: any = {
     ui: {
@@ -444,6 +445,9 @@ function makeCtx(
       // "mode: <name>" status here (undefined clears it).
       setStatus: (key: string, text: string | undefined) =>
         statusCalls.push({ key, text }),
+      // Recording setWorkingMessage: pins the run-level status line
+      // (shared pipeline message -> phase announce -> restore -> clear).
+      setWorkingMessage: (m: string | undefined) => workingMessages.push(m),
     },
     cwd,
   };
@@ -461,7 +465,7 @@ function makeCtx(
     };
     if (opts.host) ctx.isIdle = () => true;
   }
-  return { ctx, notifications, cwd, widgetCalls, statusCalls };
+  return { ctx, notifications, cwd, widgetCalls, statusCalls, workingMessages };
 }
 
 beforeEach(() => {
@@ -1647,22 +1651,37 @@ describe("/review programmatic pipeline", () => {
     "REVIEW-PONYTAIL": "PON-OUT",
   };
 
-  it("runs 7 themed reviewers + 1 synthesis; synthesis task carries all findings; message is the synthesis report", async () => {
+  it("runs 1 explore + 7 themed reviewers + 1 synthesis; every reviewer task carries the explore report; message is the synthesis report", async () => {
     Object.assign(runnerState.output, THEMES);
+    runnerState.output["REVIEW-EXPLORE"] = "EXPLORE-OUT";
     runnerState.output["REVIEW-SYNTHESIS"] = "SYNTH-REPORT";
     const { handlers, beforeAgentStart, userMessages, messageOpts } =
       await makePi();
-    const { ctx } = makeCtx();
+    const { ctx, workingMessages } = makeCtx();
     await handlers["review"](undefined, ctx);
 
     const agents = runnerState.calls.map((c) => c.agent);
-    expect(agents).toHaveLength(8); // 7 themes + 1 synthesis
+    expect(agents).toHaveLength(9); // explore + 7 themes + 1 synthesis
+    // The explore scout runs FIRST, before any themed reviewer.
+    expect(agents[0]).toBe("REVIEW-EXPLORE");
     for (const name of Object.keys(THEMES)) expect(agents).toContain(name);
     expect(agents.filter((a) => a === "REVIEW-SYNTHESIS")).toHaveLength(1);
+
+    // The explore report is injected AFTER each themed reviewer's command
+    // prompt as a fenced, nonce-terminated untrusted-data block (the same
+    // security framing the phase threading uses).
+    for (const name of Object.keys(THEMES)) {
+      const call = runnerState.calls.find((c) => c.agent === name)!;
+      expect(call.task).toMatch(
+        /<explore-report nonce="[0-9a-f]+">[\s\S]*EXPLORE-OUT[\s\S]*<\/explore-report nonce="[0-9a-f]+">\s*$/,
+      );
+    }
 
     const synth = runnerState.calls.find(
       (c) => c.agent === "REVIEW-SYNTHESIS",
     )!;
+    // The synthesis is threaded the themed findings, NOT the explore report.
+    expect(synth.task).not.toContain("<explore-report");
     for (const out of Object.values(THEMES)) expect(synth.task).toContain(out);
     // The findings are wrapped in the untrusted-data fence (nonce-terminated).
     expect(synth.task).toMatch(/<review-findings nonce="[0-9a-f]+">/);
@@ -1680,6 +1699,53 @@ describe("/review programmatic pipeline", () => {
     expect(userMessages[0]).toContain("SYNTH-REPORT");
     expect(userMessages[0]).toContain("data to present");
     expect(messageOpts[0]).toEqual({ deliverAs: "followUp" });
+
+    // The run-level status line: the shared message is set, the explore
+    // phase (announce) temporarily takes it over and clears it, then the
+    // shared message is RESTORED for the themed fan-out (the longest phase),
+    // the fan-out's finally clears it, synthesis announces itself, and its
+    // run finally clears it. (The fan-out passes announce: false, so the
+    // 7 reviewers never flap the line.)
+    expect(workingMessages).toEqual([
+      "Running themed code review (explore + 7 themed reviews)...",
+      "Running REVIEW-EXPLORE...",
+      undefined,
+      "Running themed code review (explore + 7 themed reviews)...",
+      undefined,
+      "Running REVIEW-SYNTHESIS...",
+      undefined,
+    ]);
+  });
+
+  it("explore failure -> warning, reviewers proceed WITHOUT the report, run still succeeds", async () => {
+    Object.assign(runnerState.output, THEMES);
+    runnerState.output["REVIEW-SYNTHESIS"] = "SYNTH-REPORT";
+    runnerState.fail.add("REVIEW-EXPLORE");
+    const { handlers, userMessages } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["review"](undefined, ctx);
+
+    // The scout failed, but every reviewer + the synthesis still ran.
+    const agents = runnerState.calls.map((c) => c.agent);
+    expect(agents).toHaveLength(9);
+    expect(agents[0]).toBe("REVIEW-EXPLORE");
+    for (const name of Object.keys(THEMES)) expect(agents).toContain(name);
+
+    // A warning (not an error) tells the user the reviewers go unoriented.
+    expect(
+      notifications.some(
+        (n) => n.level === "warning" && /explore phase failed/.test(n.text),
+      ),
+    ).toBe(true);
+    expect(notifications.some((n) => n.level === "error")).toBe(false);
+
+    // No themed task carries an explore fence, and the run still delivers.
+    for (const name of Object.keys(THEMES)) {
+      const call = runnerState.calls.find((c) => c.agent === name)!;
+      expect(call.task).not.toContain("<explore-report");
+    }
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("SYNTH-REPORT");
   });
 
   it("one failed theme -> FAILED note in synthesis input, still one message", async () => {
@@ -1914,14 +1980,21 @@ describe("/review with a focus argument (the former /review-focused)", () => {
     await handlers["review"]("memory leaks in cache handling", ctx);
 
     const agents = runnerState.calls.map((c) => c.agent);
-    expect(agents).toHaveLength(8); // 7 themes + 1 synthesis — same fan-out as /review
+    expect(agents).toHaveLength(9); // explore + 7 themes + 1 synthesis
+    expect(agents[0]).toBe("REVIEW-EXPLORE"); // the scout runs before the fan-out
     for (const name of Object.keys(FOCUSED_THEMES))
       expect(agents).toContain(name);
     expect(agents.filter((a) => a === "REVIEW-SYNTHESIS")).toHaveLength(1);
 
-    // The focus is threaded into EVERY themed reviewer task AND the synthesis.
-    for (const c of runnerState.calls)
+    // The focus is threaded into EVERY themed reviewer task AND the synthesis
+    // (the explore scout gets no focus — it orients, it does not review).
+    for (const c of runnerState.calls) {
+      if (c.agent === "REVIEW-EXPLORE") continue;
       expect(c.task).toContain("memory leaks in cache handling");
+    }
+    expect(
+      runnerState.calls.find((c) => c.agent === "REVIEW-EXPLORE")!.task,
+    ).not.toContain("memory leaks in cache handling");
 
     const synth = runnerState.calls.find(
       (c) => c.agent === "REVIEW-SYNTHESIS",
@@ -1995,7 +2068,7 @@ describe("/review with a focus argument (the former /review-focused)", () => {
     // change-scoped review (no usage warning, no special-attention line).
     await handlers["review"]("   ", ctx);
 
-    expect(runnerState.calls).toHaveLength(8); // 7 themes + 1 synthesis
+    expect(runnerState.calls).toHaveLength(9); // explore + 7 themes + 1 synthesis
     for (const c of runnerState.calls)
       expect(c.task).not.toContain("Pay special attention to");
 
@@ -2034,8 +2107,9 @@ describe("pipeline live progress panel", () => {
       fg: (_c: string, t: string) => t,
       bold: (t: string) => t,
     }).render(200);
-    expect(lines[0]).toContain("all 8 phases done");
+    expect(lines[0]).toContain("all 9 phases done");
     for (const name of [
+      "REVIEW-EXPLORE",
       "REVIEW-SECURITY",
       "REVIEW-ARCHITECTURE",
       "REVIEW-TESTS",
@@ -2162,8 +2236,14 @@ describe("/review-project programmatic pipeline", () => {
     const { ctx } = makeCtx();
     await handlers["review-project"](undefined, ctx);
 
+    // The scout explores the same scope as the reviewers: a project-wide
+    // run has no diff, so the project explore task must NOT ask the scout
+    // to start from git diff.
+    expect(runnerState.calls[0].agent).toBe("REVIEW-EXPLORE");
+    expect(runnerState.calls[0].task).not.toContain("git diff HEAD");
+
     const agents = runnerState.calls.map((c) => c.agent);
-    expect(agents).toHaveLength(8);
+    expect(agents).toHaveLength(9); // explore + 7 themes + 1 synthesis
     for (const t of themes) expect(agents).toContain(`REVIEW-PROJECT-${t}`);
     // /review-project reuses the one shared synthesis agent (not a duplicate).
     expect(agents.filter((a) => a === "REVIEW-SYNTHESIS")).toHaveLength(1);
@@ -2540,6 +2620,37 @@ describe("deep-plan failure paths", () => {
     }
   });
 
+  it("review fail-fast: renamed explore agent -> startup error, no runs", async () => {
+    vi.doMock("../subagent/agents.js", async (importOriginal) => {
+      const actual =
+        await importOriginal<typeof import("../subagent/agents.js")>();
+      return {
+        ...actual,
+        builtInLittleCoderAgents: () =>
+          actual
+            .builtInLittleCoderAgents()
+            .filter((a) => a.name !== "REVIEW-EXPLORE"),
+      };
+    });
+    try {
+      const { handlers, userMessages } = await makePi();
+      const { ctx, notifications } = makeCtx();
+      await handlers["review"](undefined, ctx);
+      expect(userMessages).toHaveLength(0);
+      expect(runnerState.calls).toHaveLength(0);
+      expect(
+        notifications.some(
+          (n) =>
+            n.text.includes("REVIEW-EXPLORE") &&
+            n.text.includes("unknown built-in agent(s)") &&
+            n.level === "error",
+        ),
+      ).toBe(true);
+    } finally {
+      vi.doUnmock("../subagent/agents.js");
+    }
+  });
+
   it("review fail-fast: renamed themed reviewer -> startup error, no runs", async () => {
     vi.doMock("../subagent/agents.js", async (importOriginal) => {
       const actual =
@@ -2728,7 +2839,7 @@ describe("pipeline run ledger (custom entries + state.json marker)", () => {
     expect(st.finishedAt).toBeTruthy();
   });
 
-  it("themed review: start + 7 themes + synthesis + end; state.json ok", async () => {
+  it("themed review: start + explore + 7 themes + synthesis + end; state.json ok", async () => {
     for (const t of THEMES) runnerState.output[t] = `OUT-${t}`;
     runnerState.output["REVIEW-SYNTHESIS"] = "SYNTH";
     const { handlers, appendEntry, setSessionName } = await makePi();
@@ -2738,6 +2849,7 @@ describe("pipeline run ledger (custom entries + state.json marker)", () => {
     const entries = runStateEntries(appendEntry);
     expect(entries.map((e) => `${e.phase}:${e.status}`)).toEqual([
       "start:running",
+      "REVIEW-EXPLORE:ok",
       ...THEMES.map((t) => `${t}:ok`),
       "REVIEW-SYNTHESIS:ok",
       "end:ok",
@@ -2764,6 +2876,7 @@ describe("pipeline run ledger (custom entries + state.json marker)", () => {
     const entries = runStateEntries(appendEntry);
     expect(entries.map((e) => `${e.phase}:${e.status}`)).toEqual([
       "start:running",
+      "REVIEW-EXPLORE:ok",
       ...THEMES.map((t) => `${t}:ok`),
       "REVIEW-SYNTHESIS:ok",
       "end:ok",
@@ -3467,7 +3580,11 @@ describe("/pipeline-resume command", () => {
     const { handlers, userMessages } = await makePi({ host });
     await handlers["pipeline-resume"]("r2", ctx);
 
+    // The seeded run predates the explore phase, so the scout runs fresh
+    // first (its report threads into the re-run themes), then the six
+    // missing themes + the synthesis.
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "REVIEW-EXPLORE",
       "REVIEW-ARCHITECTURE",
       "REVIEW-TESTS",
       "REVIEW-BUGS",
@@ -3513,11 +3630,13 @@ describe("/pipeline-resume command", () => {
     const { handlers, userMessages, beforeAgentStart } = await makePi({ host });
     await handlers["pipeline-resume"]("r7", ctx);
 
-    // The missing six themes + synthesis re-run, every task carrying the
-    // original focus (the themed reviewers via the special-attention line,
-    // the synthesis via its focus-weighing wording), and the synthesis
-    // weighs the SAVED security findings.
+    // The missing six themes + synthesis re-run (and, because the seeded run
+    // predates the explore phase, the scout runs fresh first — 9 child runs),
+    // every themed task carrying the original focus (the themed reviewers via
+    // the special-attention line, the synthesis via its focus-weighing
+    // wording), and the synthesis weighs the SAVED security findings.
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "REVIEW-EXPLORE",
       "REVIEW-ARCHITECTURE",
       "REVIEW-TESTS",
       "REVIEW-BUGS",
@@ -3526,8 +3645,11 @@ describe("/pipeline-resume command", () => {
       "REVIEW-PONYTAIL",
       "REVIEW-SYNTHESIS",
     ]);
-    for (const c of runnerState.calls) expect(c.task).toContain("auth");
-    expect(runnerState.calls[0].task).toContain(
+    for (const c of runnerState.calls) {
+      if (c.agent === "REVIEW-EXPLORE") continue;
+      expect(c.task).toContain("auth");
+    }
+    expect(runnerState.calls[1].task).toContain(
       "Pay special attention to: auth.",
     );
     const synthesis = runnerState.calls[runnerState.calls.length - 1];
@@ -3553,10 +3675,15 @@ describe("/pipeline-resume command", () => {
 
     // The re-run phases (six themes + synthesis) all carry the focus (the
     // themed reviewers via the special-attention line, the synthesis via its
-    // focus-weighing wording).
-    expect(runnerState.calls.length).toBe(7);
-    for (const c of runnerState.calls) expect(c.task).toContain("memory leaks");
-    expect(runnerState.calls[0].task).toContain(
+    // focus-weighing wording); the seeded run predates the explore phase, so
+    // the scout runs fresh first — 8 child runs, scout first.
+    expect(runnerState.calls.length).toBe(8);
+    expect(runnerState.calls[0].agent).toBe("REVIEW-EXPLORE");
+    for (const c of runnerState.calls) {
+      if (c.agent === "REVIEW-EXPLORE") continue;
+      expect(c.task).toContain("memory leaks");
+    }
+    expect(runnerState.calls[1].task).toContain(
       "Pay special attention to: memory leaks.",
     );
 
@@ -3564,6 +3691,31 @@ describe("/pipeline-resume command", () => {
     expect(modeResult.systemPrompt).toContain("Focused Code Review");
     expect(userMessages).toHaveLength(1);
     expect(userMessages[0]).toContain("OUTPUT-REVIEW-SYNTHESIS");
+  });
+
+  it("review: a run whose explore phase completed reuses the saved report (no re-run)", async () => {
+    const { ctx, host } = seedRunCtx("r11", "review", {
+      completed: { "REVIEW-EXPLORE": "SAVED-EXPLORE-REPORT" },
+    });
+    const { handlers } = await makePi({ host });
+    await handlers["pipeline-resume"]("r11", ctx);
+
+    // The explore is REUSED (no scout spawn) — only the 7 themes + synthesis
+    // run, and every re-run theme carries the SAVED orientation report.
+    expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "REVIEW-SECURITY",
+      "REVIEW-ARCHITECTURE",
+      "REVIEW-TESTS",
+      "REVIEW-BUGS",
+      "REVIEW-PERFORMANCE",
+      "REVIEW-LINTING",
+      "REVIEW-PONYTAIL",
+      "REVIEW-SYNTHESIS",
+    ]);
+    for (const c of runnerState.calls) {
+      if (c.agent === "REVIEW-SYNTHESIS") continue;
+      expect(c.task).toContain("SAVED-EXPLORE-REPORT");
+    }
   });
 
   it("focused review-quick run (command 'review-quick' + recorded focus): the re-run REVIEW phase keeps the focus", async () => {

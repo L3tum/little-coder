@@ -531,7 +531,7 @@ export function staticReviewPrompt(scope: "code" | "project"): string {
       : "7 themed reviewers";
   return `## ${heading}
 
-The themed ${scope === "project" ? "project-wide " : ""}code review pipeline ran programmatically in subagents (${scopePhrase}, then one synthesis). The finished synthesis report will arrive as its own user message (data-fenced by the pipeline). When it arrives, present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
+The themed ${scope === "project" ? "project-wide " : ""}code review pipeline ran programmatically in subagents (an explore context pass, ${scopePhrase}, then one synthesis). The finished synthesis report will arrive as its own user message (data-fenced by the pipeline). When it arrives, present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
 }
 
 export const STATIC_REVIEW_PROMPT = staticReviewPrompt("code");
@@ -561,13 +561,13 @@ export const STATIC_QUICK_REVIEW_PROMPT = staticQuickReviewPrompt();
 // message). Like the themed-review prompt it only points at the report user
 // message (which carries the finished report); the focus is embedded so the
 // mode records what was reviewed. /review <focus> runs the SAME themed
-// pipeline as /review (7 themed reviewers + one synthesis), just with every
-// phase given special attention to the focus. Same deep-plan contract: must
-// NOT contain "Deep Plan Pipeline".
+// pipeline as /review (an explore context pass + 7 themed reviewers + one
+// synthesis), just with every phase given special attention to the focus.
+// Same deep-plan contract: must NOT contain "Deep Plan Pipeline".
 export function staticFocusedReviewPrompt(focusText: string): string {
   return `## Focused Code Review
 
-The focused code review pipeline ran programmatically in subagents (the same 7 themed reviewers as /review, all given special attention to: "${focusText}", then one synthesis). The finished synthesis report will arrive as its own user message (data-fenced by the pipeline). When it arrives, present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
+The focused code review pipeline ran programmatically in subagents (an explore context pass, then the same 7 themed reviewers as /review, all given special attention to: "${focusText}", then one synthesis). The finished synthesis report will arrive as its own user message (data-fenced by the pipeline). When it arrives, present it to the user as rendered Markdown, NOT inside a code block. Do not re-run the reviews; do not implement fixes unless asked.`;
 }
 
 /**

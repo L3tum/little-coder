@@ -569,7 +569,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("review", {
     description:
-      "Run themed code review with the 7 themed subagents (security, architecture, tests, bugs, performance, linting, ponytail) + one synthesis. Optional: a focus message every reviewer pays special attention to (e.g. /review memory leaks)",
+      "Run themed code review: an explore context pass (git history, relevant paths), then the 7 themed subagents (security, architecture, tests, bugs, performance, linting, ponytail) + one synthesis. Optional: a focus message every reviewer pays special attention to (e.g. /review memory leaks)",
     handler: async (args, ctx) => {
       if (isSubagentProcess()) {
         ctx.ui?.notify?.(
@@ -627,7 +627,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("review-project", {
     description:
-      "Run themed project-wide code review across the entire codebase (not just changes)",
+      "Run themed project-wide code review across the entire codebase (not just changes): an explore context pass, then the 7 themed subagents + one synthesis",
     handler: async (_args, ctx) => {
       if (isSubagentProcess()) {
         ctx.ui?.notify?.(

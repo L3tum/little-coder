@@ -1113,6 +1113,13 @@ const THEMED_REVIEW_MODES = {
     themePrefix: "REVIEW-",
     themeTask: (theme: string) =>
       `Review the current repository changes. Use git diff to see what changed, then examine relevant files. Focus specifically on ${theme} concerns and return a structured report with findings sorted by severity.`,
+    exploreTask: `Explore the repository and produce the codebase orientation report in your Output Format.
+
+Scope: the current repository changes. Start with \`git status\` and \`git diff HEAD\` for the tracked changes, and \`git ls-files --others --exclude-standard\` for the untracked files, then:
+- Relevant paths: the changed files plus their direct neighbors (imports, callers, tests, configs) that a reviewer will need.
+- Relevant git history: \`git log --oneline -15 -- <changed file paths>\`, substituting the actual changed-file paths (never the placeholder verbatim), plus \`git log --oneline -20\` for context — the recent commits that shaped exactly this surface.
+- Project shape: language(s), build/test/lint commands, the layout around the change.
+The themed reviewers will use this report to start their review immediately — make it orientation, not analysis.`,
     overallPrompt: overallReviewPrompt,
   },
   "review-project": {
@@ -1121,6 +1128,13 @@ const THEMED_REVIEW_MODES = {
     themePrefix: "REVIEW-PROJECT-",
     themeTask: (theme: string) =>
       `Review the entire project codebase. Use lsp and glob to explore the codebase structure, then examine relevant files. Focus specifically on ${theme} concerns and return a structured report with findings sorted by severity.`,
+    exploreTask: `Explore the repository and produce the codebase orientation report in your Output Format.
+
+Scope: the ENTIRE codebase (there is no diff to start from):
+- Relevant paths: the top-level layout, entry points, and the core directories/files a project-wide review will touch (use ls and lsp symbols to map them).
+- Relevant git history: \`git log --oneline -30\` — the recent commits that shaped the codebase.
+- Project shape: languages, build/test/lint commands, notable dependencies.
+The themed reviewers will use this report to start their review immediately — make it orientation, not analysis.`,
     overallPrompt: overallProjectReviewPrompt,
   },
 } as const;
@@ -1157,10 +1171,17 @@ function resolvePipelineConcurrency(): number {
 }
 
 /**
- * Run the themed review pipeline: 7 themed reviewers in parallel (bounded at
- * the pipeline fan-out cap — see resolvePipelineConcurrency) → combined
- * findings → one synthesis run → a single follow-up user message with the
- * finished report. Any phase failure → error notify, no message. The (short static) review mode prompt is
+ * Run the themed review pipeline: one explore phase (REVIEW-EXPLORE, a fast
+ * read-only scout that maps the review scope — relevant git commits, relevant
+ * paths, project shape — into a compact orientation report) → 7 themed
+ * reviewers in parallel (bounded at the pipeline fan-out cap — see
+ * resolvePipelineConcurrency), each with the explore report appended after
+ * its command prompt → combined findings → one synthesis run → a single
+ * follow-up user message with the finished report. Any phase failure → error
+ * notify, no message; a FAILED explore is the exception — it degrades to
+ * "reviewers without the report" (a warning, not a failure) so one flaky
+ * scout never sinks the rest of the run (the 7 reviewers + the synthesis).
+ * The (short static) review mode prompt is
  * switched to ONLY when the run succeeds (a failed run leaves no stale
  * prompt and does not clear an armed deep-plan handoff), and — now that
  * delivery is deterministic (ensureDelivered) — BEFORE the report is sent,
@@ -1175,7 +1196,9 @@ function resolvePipelineConcurrency(): number {
  * `/review <focus>` is: the SAME pipeline as bare /review, narrowed to a
  * concern. The focus is the run's commandArgs in the ledger — a focused run
  * is recorded under the SAME command as an unfocused one, so a
- * /pipeline-resume feeds the original focus back in.
+ * /pipeline-resume feeds the original focus back in. The explore phase
+ * participates in the resume contract like any other (a completed explore's
+ * preserved report is reused, not re-run).
  *
  * Contract: never rejects. The pipeline's failure paths all return after an
  * error notify; this try/catch is a backstop for unexpected throws (so the
@@ -1238,7 +1261,7 @@ export async function runThemedReviewPipeline(
         ? join(ctx.delegationDir, ledger.runId)
         : undefined,
       completed: ledger.completed,
-      total: THEMED_REVIEW_THEMES.length + 1,
+      total: THEMED_REVIEW_THEMES.length + 2, // explore + 7 themes + synthesis
       commandArgs: focus,
     });
   let progress: PipelineProgress | null = null;
@@ -1252,7 +1275,7 @@ export async function runThemedReviewPipeline(
         ? `Resuming ${label} (reusing ${resume.saved.size} done phase${
             resume.saved.size === 1 ? "" : "s"
           })...`
-        : `Starting ${label} (7 focused reviews)...`,
+        : `Starting ${label} (explore + 7 focused reviews)...`,
       "info",
     );
     const themeAgents = THEMED_REVIEW_THEMES.map((theme) => ({
@@ -1263,6 +1286,7 @@ export async function runThemedReviewPipeline(
     // error, not a silent per-theme "FAILED" degradation.
     const { agents, missing } = resolvePipelineAgents([
       ...themeAgents.map((t) => t.name),
+      "REVIEW-EXPLORE",
       "REVIEW-SYNTHESIS",
     ]);
     if (missing.length > 0) {
@@ -1284,10 +1308,11 @@ export async function runThemedReviewPipeline(
     const byName = new Map(agents.map((a) => [a.name, a]));
 
     // Live progress panel: command handlers have no in-flight tool rendering
-    // (unlike the subagent tool), so without this a 7-phase run is silent.
-    // One row per phase + synthesis; cleared on EVERY exit path by the
-    // finally below.
+    // (unlike the subagent tool), so without this a multi-phase run is
+    // silent. One row per phase + synthesis; cleared on EVERY exit path by
+    // the finally below.
     progress = createPipelineProgress(ctx, label, [
+      "REVIEW-EXPLORE",
       ...themeAgents.map((t) => t.name),
       "REVIEW-SYNTHESIS",
     ]);
@@ -1295,7 +1320,74 @@ export async function runThemedReviewPipeline(
 
     const pipelineAbort = createPipelineController(ctx);
     const nonce = createFenceNonce();
-    ctx.ui?.setWorkingMessage?.(`Running ${label} (7 themed reviews)...`);
+    const sharedWorkingMessage = `Running ${label} (explore + 7 themed reviews)...`;
+    ctx.ui?.setWorkingMessage?.(sharedWorkingMessage);
+
+    // Phase 0 — context exploration (the shared preliminary pass): a fast
+    // read-only scout maps the review scope (relevant git commits, relevant
+    // paths, project shape) BEFORE the themed fan-out, so the 7 reviewers
+    // start from one orientation report instead of each re-doing the same
+    // preliminary discovery. Failure-tolerant like a theme: a failed explore
+    // degrades to "reviewers without the report" — the review still runs.
+    panel.start("REVIEW-EXPLORE");
+    let exploreText: string | undefined;
+    let exploreError: string | undefined;
+    const savedExplore = resume?.saved.get("REVIEW-EXPLORE");
+    if (savedExplore !== undefined) {
+      // Resume: reuse the preserved report — no child spawn, no ledger
+      // re-record (the original attempt already recorded the phase).
+      exploreText = savedExplore;
+    } else {
+      // Its own child controller: this pipeline tolerates per-phase failure,
+      // so one wedged scout's watchdog must abort only itself — never the
+      // pipeline controller the themed fan-out is about to share. A user
+      // cancel on the parent still propagates down to every phase.
+      const exploreAbort = childPipelineController(pipelineAbort);
+      const explore = await runPipelineAgent(
+        ctx,
+        depth,
+        byName.get("REVIEW-EXPLORE")!,
+        opts.exploreTask,
+        exploreAbort,
+        true,
+        (line) => panel.activity("REVIEW-EXPLORE", line),
+        ledger.phaseTranscriptPath("REVIEW-EXPLORE"),
+      );
+      if (explore.ok) {
+        exploreText = explore.text;
+      } else {
+        exploreError = explore.error;
+        ctx.ui?.notify?.(
+          `${label}: explore phase failed — reviewers proceed without the orientation report: ${explore.error ?? "unknown error"}`,
+          "warning",
+        );
+      }
+      ledger.phase("REVIEW-EXPLORE", explore.ok ? "ok" : "failed", {
+        transcriptPath: explore.transcriptPath,
+        error: explore.error,
+        output: explore.ok ? explore.text : undefined,
+      });
+      // The explore run (announce: true) showed its own "Running
+      // REVIEW-EXPLORE..." status and clears the working message in its
+      // finally — restore the shared run-level message so the status line
+      // persists across the themed fan-out (the longest phase of the run).
+      // The saved-resume branch above spawned no scout, so it never cleared
+      // the message and needs no re-set.
+      ctx.ui?.setWorkingMessage?.(sharedWorkingMessage);
+    }
+    panel.finish("REVIEW-EXPLORE", exploreText !== undefined, exploreError);
+    // The orientation report is agent-authored, repository-derived data:
+    // thread it into EVERY themed reviewer's task as a fenced, truncated,
+    // untrusted block (the same budget + per-run nonce as the other phase
+    // outputs), appended after the reviewer's own command prompt.
+    const exploreReport =
+      exploreText !== undefined
+        ? untrustedData(
+            "explore-report",
+            truncateForThreading(exploreText),
+            nonce,
+          )
+        : undefined;
     let themeRuns: { name: string; run: PhaseOutcome }[];
     try {
       themeRuns = await mapConcurrent(
@@ -1323,9 +1415,12 @@ export async function runThemedReviewPipeline(
             byName.get(t.name)!,
             // The focus is threaded into EVERY themed reviewer (and later the
             // synthesis), so a focused run is the same fan-out as an unfocused
-            // one — just narrowed to the caller's concern.
+            // one — just narrowed to the caller's concern. The explore
+            // report (when the explore phase produced one) is appended AFTER
+            // the command prompt: shared orientation data, fenced.
             opts.themeTask(t.theme) +
-              (focus ? ` Pay special attention to: ${focus}.` : ""),
+              (focus ? ` Pay special attention to: ${focus}.` : "") +
+              (exploreReport ? `\n\n${exploreReport}` : ""),
             phaseAbort,
             false,
             (line) => panel.activity(t.name, line),

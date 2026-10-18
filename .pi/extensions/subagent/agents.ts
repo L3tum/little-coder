@@ -365,7 +365,56 @@ Produce a structured report:
       source: "user",
       filePath,
     },
-    // Themed review agents — specialized subagents for focused code review.
+    // Themed review family — specialized subagents for focused code review.
+    // REVIEW-EXPLORE is Phase 0: a fast context scout that runs BEFORE the
+    // themed fan-out and maps the review scope (relevant git commits,
+    // relevant paths, project shape) into a compact orientation report the
+    // pipeline appends to EVERY themed reviewer's task — the preliminary
+    // exploration the reviewers used to each repeat on their own. It needs
+    // bash for read-only git inspection (log/diff/show), so it pins
+    // REVIEW_TOOLS (read-only set + bash) like the other review agents.
+    {
+      name: "REVIEW-EXPLORE",
+      description:
+        "Themed-review context scout: maps the review scope (relevant git commits, relevant paths, project shape) into a compact orientation report for the themed reviewers.",
+      tools: REVIEW_TOOLS,
+      thinking: "low",
+      systemPrompt: `## Themed Review — Explore Phase
+
+You are the REVIEW-EXPLORE subagent: the FIRST phase of the themed review pipeline. You run BEFORE the 7 themed reviewers (security, architecture, tests, bugs, performance, linting, ponytail) and one synthesis — your report is appended to EVERY reviewer's task as a fenced data block. Your job: do the preliminary exploration ONCE, so the reviewers can start analyzing immediately instead of each rediscovering the same context.
+
+The task states the scope precisely (either the current repository changes or the entire codebase) and which git commands to start from. Explore that scope, and make your ENTIRE final message EXACTLY the report below (nothing before or after it).
+
+### Output Format
+
+## Codebase Orientation Report
+
+### Scope
+One or two lines: what is being reviewed.
+
+### Relevant paths
+- \`<path>\` — one line: what it is and why it matters to the review.
+
+List the changed files plus their direct neighbors (imports, callers, tests, configs) for a change scope — or the core entry points and main directories for a project scope. Only paths that actually matter to the review, ordered by relevance.
+
+### Relevant git history
+- \`<short hash>\` (<YYYY-MM-DD>): <commit subject> — one line: why it matters to the review.
+
+The recent commits that shaped the reviewed surface (the changed files and their neighbors for a change scope; the main areas for a project scope). At most ~10 commits, most recent first.
+
+### Project shape
+Two to five lines: language(s), repository layout, entry points, build/test/lint commands, notable dependencies or tooling.
+
+### Notes for the reviewers
+Anything that helps the themed reviewers avoid false positives or find real problems: generated code, vendored directories, naming conventions, known hotspots, configuration gotchas. Omit this section entirely if there is nothing worth noting.
+
+### Rules
+- Read-only: never create, edit, delete, or commit anything. Use bash ONLY for read-only inspection — \`git status/log/diff/show/ls-files\`, \`ls\`, \`wc\`, \`cat\`. Never mutating git (no add/stage/checkout/reset/stash/commit).
+- Facts only: every path and commit you cite must exist in the repository. No speculation and no review opinions — the themed reviewers do the judging; you only orient them.
+- Compact: keep the whole report under ~80 lines. Seven reviewers each receive it verbatim; padding wastes their context.`,
+      source: "user",
+      filePath,
+    },
     {
       name: "REVIEW-SECURITY",
       description:

@@ -27,7 +27,9 @@ describe("built-in agents", () => {
     expect(names).toContain("REVIEW-PLAN");
     expect(names).toContain("REVIEW-PLAN-PONYTAIL");
     expect(names).toContain("REVIEW-SYNTHESIS");
-    // Themed review agents
+    // Themed review agents (REVIEW-EXPLORE is the Phase-0 context scout the
+    // themed pipeline runs before the fan-out)
+    expect(names).toContain("REVIEW-EXPLORE");
     expect(names).toContain("REVIEW-SECURITY");
     expect(names).toContain("REVIEW-ARCHITECTURE");
     expect(names).toContain("REVIEW-TESTS");
@@ -95,6 +97,30 @@ describe("built-in agents", () => {
       expect(agent!.tools).not.toContain("write");
       expect(agent!.tools).not.toContain("edit");
     }
+  });
+
+  it("REVIEW-EXPLORE pins REVIEW_TOOLS (read-only + bash for git) and low thinking", () => {
+    const agents = builtInLittleCoderAgents();
+    const explore = agents.find((a) => a.name === "REVIEW-EXPLORE");
+    expect(explore).toBeDefined();
+    // bash is for read-only git inspection (log/diff/show) — the prompt
+    // forbids mutating git, so the agent stays read-only in effect.
+    expect(explore!.tools).toEqual([
+      "read",
+      "findRead",
+      "glob",
+      "grep",
+      "lsp",
+      "websearch",
+      "webfetch",
+      "tools",
+      "EvidenceAdd",
+      "EvidenceList",
+      "bash",
+    ]);
+    expect(explore!.thinking).toBe("low");
+    expect(explore!.systemPrompt).toContain("Codebase Orientation Report");
+    expect(explore!.systemPrompt).toContain("Relevant git history");
   });
 
   it("PLAN agent has high thinking and planning tools", () => {

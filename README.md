@@ -79,7 +79,7 @@ In the TUI you can use `/tools` to list loaded tools and `/skills` to list avail
 
 Use `/plan` to enter browser-reviewed planning mode before implementation.
 Use `/deep-plan` for a subagent-focused planning pipeline: RESEARCH, COMPOSE (draft), dual parallel review (REVIEW-PLAN fact-check + REVIEW-PLAN-PONYTAIL lazy-engineering), and COMPOSE (final). After approval a fresh EXECUTION subagent implements the plan instead of the main agent.
-Use `/review` (changes only, optional: a focus message every reviewer pays special attention to, e.g. `/review memory leaks`), `/review-project`, or the fast single-subagent `/review-quick [focus]` for a subagent focused reviewing pipeline including 7 different subagents.
+Use `/review` (changes only, optional: a focus message every reviewer pays special attention to, e.g. `/review memory leaks`), `/review-project`, or the fast single-subagent `/review-quick [focus]` for a subagent focused reviewing pipeline: an explore context pass (relevant git history + relevant paths) followed by 7 different themed reviewers and a synthesis.
 Use `/deslop` (changes only) or `/deslop-project` (entire codebase) to scan for AI-generated “slop” (the tells a human coder would never write), plan a behavior-preserving cleanup, and apply it only after you approve the plan in the browser. Like the other pipelines, deslop phases run with NO time watchdog by default (a wedged phase is stopped only by cancelling the run); set `LITTLE_CODER_PIPELINE_PHASE_TIMEOUT_MS` to a positive value in milliseconds to enable one — `/deslop-project` (the whole-codebase scan) is the main beneficiary.
 
 ### Ralph loop — `--fresh` multi-agent research & implementation runs
