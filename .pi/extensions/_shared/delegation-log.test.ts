@@ -32,6 +32,7 @@ import {
   readPhaseOutput,
   readRunState,
   resumableRunsInBranch,
+  completedRunsInBranch,
   resumableWorkflowRunsInBranch,
   scanDelegations,
   safeFilePart,
@@ -1108,6 +1109,104 @@ describe("resumableRunsInBranch", () => {
         outcome: "interrupted",
       },
     ]);
+  });
+});
+
+describe("completedRunsInBranch", () => {
+  it("empty/malformed branches -> empty array (never throws)", () => {
+    expect(completedRunsInBranch([])).toEqual([]);
+    expect(
+      completedRunsInBranch([
+        null,
+        "garbage",
+        { type: "message", role: "user" },
+        { type: "custom", customType: CUSTOM_TYPE_RUN_STATE, data: null },
+      ]),
+    ).toEqual([]);
+  });
+
+  it("lists completed pipeline runs (terminal end ok) with command and label", () => {
+    const branch = [
+      {
+        type: "custom",
+        customType: CUSTOM_TYPE_RUN_STATE,
+        data: {
+          runId: "r1",
+          command: "review",
+          phase: "start",
+          status: "running",
+          label: "themed code review",
+        },
+      },
+      runStateEntry("r1", "REVIEW-BUGS", "ok", "review"),
+      runStateEntry("r1", "end", "ok", "review"),
+    ];
+    expect(completedRunsInBranch(branch)).toEqual([
+      { runId: "r1", command: "review", label: "themed code review" },
+    ]);
+  });
+
+  it("excludes failed runs (terminal end failed)", () => {
+    const branch = [
+      runStateEntry("r1", "start", "running", "review"),
+      runStateEntry("r1", "end", "failed", "review"),
+    ];
+    expect(completedRunsInBranch(branch)).toEqual([]);
+  });
+
+  it("excludes interrupted runs (no terminal end entry)", () => {
+    const branch = [
+      runStateEntry("r1", "start", "running", "review"),
+      runStateEntry("r1", "RESEARCH", "ok", "review"),
+    ];
+    expect(completedRunsInBranch(branch)).toEqual([]);
+  });
+
+  it("a run reopened by a resume counts when its LAST end entry is ok (last entry wins)", () => {
+    const branch = [
+      runStateEntry("r1", "start", "running", "review"),
+      runStateEntry("r1", "end", "failed", "review"),
+      runStateEntry("r1", "resume", "running", "review"),
+      runStateEntry("r1", "end", "ok", "review"),
+    ];
+    expect(completedRunsInBranch(branch)).toEqual([
+      { runId: "r1", command: "review", label: undefined },
+    ]);
+  });
+
+  it("multiple completed runs -> all, in first-seen order", () => {
+    const branch = [
+      runStateEntry("r1", "start", "running", "review"),
+      runStateEntry("r2", "start", "running", "review-quick"),
+      runStateEntry("r1", "end", "ok", "review"),
+      runStateEntry("r2", "end", "ok", "review-quick"),
+    ];
+    expect(completedRunsInBranch(branch)).toEqual([
+      { runId: "r1", command: "review", label: undefined },
+      { runId: "r2", command: "review-quick", label: undefined },
+    ]);
+  });
+
+  it("ALWAYS excludes workflow runs, even a workflow named \"review\" with a terminal end ok", () => {
+    const branch = [
+      {
+        type: "custom",
+        customType: CUSTOM_TYPE_WORKFLOW_RUN_STATE,
+        data: {
+          runId: "w1",
+          command: "workflow",
+          phase: "start",
+          status: "running",
+          commandArgs: "review",
+        },
+      },
+      {
+        type: "custom",
+        customType: CUSTOM_TYPE_WORKFLOW_RUN_STATE,
+        data: { runId: "w1", command: "workflow", phase: "end", status: "ok" },
+      },
+    ];
+    expect(completedRunsInBranch(branch)).toEqual([]);
   });
 });
 

@@ -1067,6 +1067,31 @@ export function resumableRunsInBranch(
 }
 
 /**
+ * A COMPLETED pipeline run (terminal end "ok") — the inverse filter of
+ * resumableRunsInBranch, for consumers that need to know a run FINISHED in a
+ * branch (e.g. /fix-review's preflight: "is there a review report in this
+ * session" — a completed review run is exactly one that delivered its
+ * report). WORKFLOW runs are ALWAYS excluded, like in resumableRunsInBranch:
+ * a user workflow named e.g. "review" is a different run family and must
+ * never count as a pipeline report. `label` comes from the run's first
+ * entry when it carries one. Never throws on malformed entries.
+ */
+export interface CompletedRun {
+  runId: string;
+  command: string;
+  /** Display label from the run's start entry (prompt preview, …). */
+  label?: string;
+}
+
+export function completedRunsInBranch(
+  branch: readonly unknown[],
+): CompletedRun[] {
+  return scanRunsInBranch(branch)
+    .filter((r) => r.terminalStatus === "ok" && !r.isWorkflow)
+    .map(({ runId, command, label }) => ({ runId, command, label }));
+}
+
+/**
  * A WORKFLOW run /workflow-resume can continue: its ledger run is not `ok`
  * (interrupted / failed / rejected / crashed-still-running), its
  * `state.json` marker — when present — is not `ok` either (the marker
