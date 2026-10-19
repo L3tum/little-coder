@@ -20,9 +20,11 @@ export interface SettingsLockOptions {
 }
 
 /**
- * Acquire the shared settings lock (resource = the settings DIRECTORY,
- * sidecar lockfile at `<settingsPath>.lock`, realpath: false, explicit
- * stale). `opts` tunes the retry budget (see SettingsLockOptions).
+ * Acquire the shared settings lock (resource = the settings FILE PATH —
+ * never the directory, so two files in the same dir can be locked
+ * concurrently in-process — sidecar lockfile at `<settingsPath>.lock`,
+ * realpath: false, explicit stale). `opts` tunes the retry budget (see
+ * SettingsLockOptions).
  *
  * ASYNC retry loop on ELOCKED (no busy-wait); non-ELOCKED
  * errors and exhaustion reject — exhaustion names the lock path.
@@ -32,6 +34,15 @@ export interface SettingsLockOptions {
  * try { … } finally { await release(); }`. (An acquired async lock also
  * refreshes the sidecar lockfile's dir mtime on an unref'd timer until
  * released — harmless for process-lifetime and session writers.)
+ *
+ * `onCompromised` is a no-op: the library's default THROWS from that same
+ * unref'd refresh timer — the ECOMPROMISED sibling of the in-process
+ * registry-clobber crash (an uncaughtException that kills pi). It fires
+ * when the sidecar vanishes while we hold the lock, which only happens
+ * after a >`staleMs` event-loop stall (another process's reaper took it)
+ * or a manual rm; cross-process exclusion is already best-effort at that
+ * point, so the compromise is absorbed (refresh chain stops, release
+ * stays clean) and the stale-reaper cleans up the dead-holder sidecar.
  */
 export function acquireSettingsLock(
   settingsPath: string,

@@ -23,10 +23,19 @@
 //
 // Protocol (parity with the old duplicated writers):
 //   1. the ENTIRE read-modify-write runs under a proper-lockfile lock on the
-//      settings DIRECTORY with a sidecar lockfile at <settings.json>.lock
-//      (realpath: false) — two little-coder processes (a session's /allow
-//      vs the launcher's quietStartup stamp) cannot clobber each other, and
-//      the re-read under the lock prevents a lost update;
+//      settings FILE PATH — the resource key must be the file, NOT its
+//      directory: proper-lockfile keeps a module-global in-process registry
+//      keyed on the resource, and a directory key makes two different files
+//      in the same dir (settings.json + the little-coder-*.json sidecars) one
+//      shared slot — the second in-process lock() overwrites the first's
+//      registry entry, either release deletes the still-armed lock's entry,
+//      and its mtime-refresh timer then throws `TypeError … reading
+//      'updateTimeout'` as an uncaughtException (process death). Cross-
+//      process exclusion is the per-file sidecar on disk, unchanged — with a
+//      sidecar lockfile at <settings.json>.lock (realpath: false) two
+//      little-coder processes (a session's /allow vs the launcher's
+//      quietStartup stamp) cannot clobber each other, and the re-read under
+//      the lock prevents a lost update;
 //   2. retries on ELOCKED are a MANUAL 10 × ~20 ms ASYNC loop (proper-
 //      lockfile's sync API refuses `retries`, and the async `retries`
 //      option would pull in a second retry implementation — the manual
@@ -85,9 +94,19 @@ const DEFAULT_LOCK_OPTS = {
 const errMsg = (err) => (err instanceof Error ? err.message : String(err));
 
 /**
- * Acquire the settings lock ASYNC (resource = the settings DIRECTORY,
- * sidecar lockfile at <settings.json>.lock, realpath: false, explicit
- * stale). Retries ELOCKED (default 10 × ~20 ms, injectable via `opts`);
+ * Acquire the settings lock ASYNC (resource = the settings FILE PATH, sidecar
+ * lockfile at <settings.json>.lock, realpath: false, explicit stale).
+ *
+ * The resource key is the file path, deliberately NOT the directory: two
+ * different files in the same dir (settings.json vs the little-coder-*.json
+ * sidecars in the agent dir) must be holdable CONCURRENTLY within one
+ * process. proper-lockfile's in-process registry is keyed on the resource,
+ * so a directory key lets the second lock() overwrite the first's entry and
+ * the first release delete the second's — the orphaned lock's refresh timer
+ * then crashes the process (`reading 'updateTimeout'`). Cross-process
+ * exclusion still comes from the per-file sidecar on disk.
+ *
+ * Retries ELOCKED (default 10 × ~20 ms, injectable via `opts`);
  * non-ELOCKED errors reject immediately; exhaustion rejects with an error
  * naming the lock path.
  *
@@ -108,10 +127,25 @@ export async function acquireSettingsLock(settingsPath, opts = {}) {
     try {
       // proper-lockfile 4.x: `await lock(file, options)` resolves to the
       // (not-yet-invoked) release function; calling it unlocks.
-      return await lockfile.lock(dir, {
+      //
+      // RESOURCE = the file path itself (see the docstring): the in-process
+      // registry key must be per-file, or two files in the same dir clobber
+      // each other's entries and an orphaned refresh timer kills the
+      // process. The sidecar below is what makes the lock cross-process.
+      return await lockfile.lock(settingsPath, {
         realpath: false,
         lockfilePath: lockPath,
         stale: staleMs,
+        // Never crash a session on an ECOMPROMISED throw: proper-lockfile's
+        // DEFAULT onCompromised throws, and its mtime-refresh timers are
+        // unref'd — a throw there lands as an uncaughtException and kills
+        // the process. Compromise only happens after a >staleMs event-loop
+        // stall (another process's reaper took our sidecar) or a manual rm,
+        // where cross-process exclusion is already best-effort; absorbing
+        // it (refresh chain stops, release stays clean) is strictly safer
+        // than dying mid-RMW. The stale-reaper on the acquire path is the
+        // recovery route for the dead-holder sidecar this can leave.
+        onCompromised: () => { /* absorbed — see comment above */ },
       });
     } catch (error) {
       const code =

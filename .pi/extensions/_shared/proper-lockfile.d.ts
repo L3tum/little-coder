@@ -6,6 +6,12 @@ declare module "proper-lockfile" {
     lockfilePath?: string;
     stale?: number;
     fs?: unknown;
+    // little-coder's writers pass a NO-OP here: the library default THROWS
+    // from an unref'd refresh timer (uncaughtException → kills the session
+    // mid-RMW). Compromise is only reachable after a >staleMs event-loop
+    // stall (foreign reaper took our sidecar) or a manual rm, where the
+    // stale-reaper on acquire is the recovery path.
+    onCompromised?: (err: Error) => void;
     // retries intentionally omitted: proper-lockfile throws ESYNC if retries
     // are passed to the sync API, and little-coder's writers use their own
     // (async, 10 × ~20 ms) ELOCKED retry loop instead — as pi does.

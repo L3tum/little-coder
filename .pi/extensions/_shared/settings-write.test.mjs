@@ -347,6 +347,104 @@ describe("settings-write.mjs (shared locked atomic writer)", () => {
     }
   });
 
+  it("W7: two DIFFERENT files in the SAME dir locked concurrently in-process do not corrupt the lock registry (regression: updateLock TypeError 'updateTimeout')", async () => {
+    // proper-lockfile keeps a module-global `locks` map keyed by the
+    // RESOURCE path. With the old dir-keyed resource, settings.json and a
+    // little-coder-*.json sidecar in the agent dir shared ONE registry
+    // entry: the second in-process lock() overwrote the first's entry, and
+    // either release then deleted the still-armed lock's entry — whose
+    // mtime-refresh timer (min 1 s) threw `TypeError: Cannot read
+    // properties of undefined (reading 'updateTimeout')` from the unref'd
+    // setTimeout, killing pi with an uncaughtException.
+    const root = mkTmp("w7");
+    const caught = [];
+    const onUncaught = (err) => caught.push(err);
+    process.on("uncaughtException", onUncaught);
+    try {
+      const a = join(root, "settings.json");
+      const b = join(root, "little-coder-concurrency.json");
+      // staleMs: 2000 is proper-lockfile's stale floor and drives the
+      // refresh interval to its own 1000 ms floor, so an orphaned refresh
+      // timer fires inside the wait budget below.
+      const opts = { staleMs: 2000, maxRetries: 50, retryDelayMs: 5 };
+      const hold = (ms) => new Promise((r) => setTimeout(r, ms));
+      // Both RMWs hold the lock long enough (40 ms) that BOTH locks are
+      // held concurrently in this process — the overlap that clobbered the
+      // shared registry entry under the old dir key.
+      const [ra, rb] = await Promise.all([
+        updateSettingsFile(
+          a,
+          async (doc) => {
+            await hold(40);
+            doc.a = 1;
+          },
+          opts,
+        ),
+        updateSettingsFile(
+          b,
+          async (doc) => {
+            await hold(40);
+            doc.b = 1;
+          },
+          opts,
+        ),
+      ]);
+      expect(ra.ok).toBe(true);
+      expect(rb.ok).toBe(true);
+      // Both sidecars removed by the clean unlocks — a corrupt release
+      // leaks the OTHER file's sidecar (the crash's on-disk fingerprint:
+      // a stale <...>.json.lock dir left in the agent directory).
+      expect(existsSync(`${a}.lock`)).toBe(false);
+      expect(existsSync(`${b}.lock`)).toBe(false);
+      // Wait past the 1000 ms refresh floor: pre-fix, the orphaned refresh
+      // timer fires during this window and throws the TypeError (or the
+      // ECOMPROMISED onCompromised throw for the rmdir'd sibling's timer).
+      await hold(1400);
+      expect(caught).toEqual([]);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("W8: a reaped sidecar mid-hold does not throw (no-op onCompromised absorbs ECOMPROMISED)", async () => {
+    const root = mkTmp("w8");
+    const f = join(root, "settings.json");
+    const caught = [];
+    const onUncaught = (err) => caught.push(err);
+    process.on("uncaughtException", onUncaught);
+    try {
+      const release = await acquireSettingsLock(f, { staleMs: 2000, maxRetries: 50, retryDelayMs: 5 });
+      // Simulate another process's stale reaper (or a manual rm): the
+      // sidecar vanishes while we still hold the logical lock.
+      rmSync(`${f}.lock`, { recursive: true, force: true });
+      // staleMs 2000 → refresh floor 1000 ms: the armed refresh tick
+      // fires in this window, stats the gone sidecar (ENOENT) and routes
+      // through onCompromised — pre-hardening that throw was an
+      // uncaughtException from an unref'd timer (ECOMPROMISED sibling of
+      // the W7 crash).
+      await new Promise((r) => setTimeout(r, 1400));
+      // The compromise already released the lock INSIDE the library
+      // (setLockAsCompromised: released=true, refresh timer cleared,
+      // registry entry deleted) — the explicit release() therefore
+      // settles with the library's ERELEASED marker instead of throwing
+      // an uncaughtException; updateSettingsFile's best-effort finally
+      // already absorbs exactly that. Production RMWs never see a throw.
+      let releaseErr;
+      try {
+        await release();
+      } catch (err) {
+        releaseErr = err;
+      }
+      expect(releaseErr?.code).toBe("ERELEASED");
+      expect(existsSync(`${f}.lock`)).toBe(false);
+      expect(caught).toEqual([]);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("sanity: lockfile.lockSync on the same sidecar blocks updateSettingsFile (shared lockfile)", async () => {
     const root = mkTmp("sanity");
     try {
