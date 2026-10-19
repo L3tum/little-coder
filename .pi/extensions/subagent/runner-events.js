@@ -108,6 +108,17 @@ export function processPiEvent(event, result) {
       }
       return false;
 
+    case "tool_timeout_abort":
+      // Emitted by the child's tool-timeout extension BEFORE the child
+      // self-aborts: the authoritative reason this run is dying from a tool
+      // call that outlived the per-call timeout (default 30 minutes). Same
+      // store-and-force pattern as loop_guard_abort. Blank / non-string
+      // reasons are ignored (defensive — the child always writes a string).
+      if (typeof event.reason === "string" && event.reason.trim()) {
+        result.toolTimeoutAbortReason = event.reason.trim();
+      }
+      return false;
+
     default:
       return false;
   }

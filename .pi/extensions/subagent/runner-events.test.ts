@@ -168,3 +168,50 @@ describe("loop_guard_abort", () => {
     expect(result.messages).toHaveLength(0);
   });
 });
+
+describe("tool_timeout_abort", () => {
+  it("stores a non-blank string reason on the result", () => {
+    const result = runningResult();
+    const changed = processPiEvent(
+      {
+        type: "tool_timeout_abort",
+        reason:
+          '  tool call "bash" ran longer than the 30-minute tool-call timeout  ',
+      },
+      result,
+    );
+    expect(changed).toBe(false); // not an assistant message — no dedupe entry
+    expect(result.toolTimeoutAbortReason).toBe(
+      'tool call "bash" ran longer than the 30-minute tool-call timeout',
+    );
+  });
+
+  it("ignores a blank reason", () => {
+    const result = runningResult();
+    processPiEvent({ type: "tool_timeout_abort", reason: "   " }, result);
+    expect(result.toolTimeoutAbortReason).toBeUndefined();
+  });
+
+  it("ignores a non-string reason (defensive)", () => {
+    const result = runningResult();
+    processPiEvent(
+      { type: "tool_timeout_abort", reason: 42 },
+      result as SingleResult,
+    );
+    expect(result.toolTimeoutAbortReason).toBeUndefined();
+  });
+
+  it("coexists with loop_abort without clobbering", () => {
+    const result = runningResult();
+    processPiEvent(
+      { type: "loop_guard_abort", reason: "loop detected: x" },
+      result,
+    );
+    processPiEvent(
+      { type: "tool_timeout_abort", reason: "tool call x timed out" },
+      result,
+    );
+    expect(result.loopAbortReason).toBe("loop detected: x");
+    expect(result.toolTimeoutAbortReason).toBe("tool call x timed out");
+  });
+});

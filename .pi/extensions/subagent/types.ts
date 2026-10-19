@@ -46,6 +46,17 @@ export interface SingleResult {
    */
   loopAbortReason?: string;
   /**
+   * Set by the child's `tool_timeout_abort` stdout line (tool-timeout
+   * extension): the authoritative reason the child self-aborted because a
+   * tool call ran longer than the per-call timeout (default 30 minutes).
+   * Consumed once in runSingleAttempt via applyAbortOutcome — like
+   * loopAbortReason the timeout reason is authoritative, overriding any
+   * hasSemanticCompletion success-clear (a child that narrated on an
+   * earlier turn before its call hung would otherwise be read as "semantic
+   * success" with stale partial text).
+   */
+  toolTimeoutAbortReason?: string;
+  /**
    * When the caller supplied a `transcriptPath` sidecar (spawn mode), the
    * ACTUAL path the LAST spawn attempt was given: a transient-retry respawn
    * uses `<base>-r<N>.jsonl` (attempt N ≥ 2) so a retried child never
@@ -165,12 +176,12 @@ export function describeAbortReason(reason: unknown): string | undefined {
  * did NOT semantically complete, so sawAgentEnd is cleared too — leaving
  * the stale marker would keep hasSemanticCompletion (hence isResultSuccess)
  * true, hiding the abort behind earlier partial text. Single source of
- * truth for both abort paths: normalizeCompletedResult (parent-side
+ * truth for all abort outcomes: normalizeCompletedResult (parent-side
  * aborts — a pipeline phase-watchdog abort surfaces its reason the same
- * way) and runSingleAttempt when the child self-aborted on a confirmed
- * loop (the loop_guard_abort line makes the loop reason authoritative even
- * if an earlier turn looked semantically complete — the case where the
- * sawAgentEnd clear actually matters).
+ * way) and runSingleAttempt when the child self-aborted (the
+ * loop_guard_abort / tool_timeout_abort reason lines make the child's guard
+ * reason authoritative even if an earlier turn looked semantically complete
+ * — the case where the sawAgentEnd clear actually matters).
  */
 export function applyAbortOutcome(
   result: SingleResult,

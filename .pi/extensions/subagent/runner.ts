@@ -1198,6 +1198,16 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     if (attemptResult.loopAbortReason) {
       applyAbortOutcome(normalized, attemptResult.loopAbortReason);
     }
+    // The child's tool_timeout_abort line is authoritative the same way: it
+    // exists only when the child's tool-timeout extension fired (a tool
+    // call outlived the per-call limit) and the child self-aborted. A
+    // child whose call hung is not a success even if an earlier turn
+    // narrated — force the abort outcome with the timeout reason so the
+    // PARENT model can adapt (narrower command, own timeout) instead of
+    // re-delegating the same hung call.
+    if (attemptResult.toolTimeoutAbortReason) {
+      applyAbortOutcome(normalized, attemptResult.toolTimeoutAbortReason);
+    }
     // Caller-owned sidecar: carry the attempt's ACTUAL path back (the runner
     // never deletes it — the `finally` below only cleans the *TmpDir locals).
     if (attemptTranscriptPath)

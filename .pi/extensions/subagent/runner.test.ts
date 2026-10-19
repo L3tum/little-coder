@@ -2234,6 +2234,165 @@ describe("runAgent loop-guard abort line (loop_guard_abort)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// runAgent: the child's tool_timeout_abort line (tool-timeout extension)
+// ---------------------------------------------------------------------------
+
+describe("runAgent tool-timeout abort line (tool_timeout_abort)", () => {
+  const baseOpts: any = {
+    cwd: process.cwd(),
+    delegationMode: "spawn" as const,
+    parentDepth: 0,
+    parentAgentStack: [] as string[],
+    maxDepth: 3,
+    preventCycles: true,
+    signal: new AbortController().signal,
+    maxConcurrent: 2,
+    acquireSlot: acquireSlotMock,
+    releaseSlot: releaseSlotMock,
+  };
+  const testAgent = {
+    name: "TIMEOUT-AGENT",
+    description: "test",
+    systemPrompt: "",
+    source: "user" as const,
+    filePath: "/tmp/timeout-agent.md",
+  };
+
+  // The exact reason text the child's tool-timeout extension writes.
+  const TIMEOUT_REASON =
+    'tool call "bash" exceeded the 30-minute tool-call timeout';
+
+  beforeEach(() => {
+    acquireSlotMock.mockReset();
+    acquireSlotMock.mockResolvedValue({ ok: true, slotId: "timeout-slot" });
+    releaseSlotMock.mockReset();
+    releaseSlotMock.mockResolvedValue(undefined);
+    startedSubprocesses.length = 0;
+    spawnMockState.behavior = undefined;
+  });
+
+  afterEach(() => {
+    spawnMockState.behavior = undefined;
+  });
+
+  it("self-exited child + tool_timeout_abort line ⇒ abort outcome carrying the timeout reason", async () => {
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({
+              type: "message_end",
+              message: {
+                role: "assistant",
+                model: "timeout-test-model",
+                stopReason: "toolUse",
+                content: [
+                  { type: "thinking", thinking: "Let me run it" },
+                  {
+                    type: "toolCall",
+                    id: "1",
+                    name: "bash",
+                    arguments: { command: "sleep forever" },
+                  },
+                ],
+              },
+            }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({
+              type: "tool_timeout_abort",
+              reason: TIMEOUT_REASON,
+            }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({
+              type: "agent_end",
+              messages: [
+                {
+                  role: "assistant",
+                  model: "timeout-test-model",
+                  stopReason: "aborted",
+                  content: [],
+                },
+              ],
+            }) + "\n",
+          ),
+        );
+        child.emit("close", 0, null);
+      });
+    };
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "TIMEOUT-AGENT",
+      task: "short task",
+    });
+
+    expect(result.exitCode).toBe(130);
+    expect(result.stopReason).toBe("aborted");
+    expect(result.errorMessage).toBe(`Subagent was aborted: ${TIMEOUT_REASON}`);
+    expect(isResultError(result)).toBe(true);
+  });
+
+  it("earlier assistant text (semantic completion) does not mask the timeout abort", async () => {
+    // The child narrated on an earlier turn and emitted agent_end with that
+    // stale text before its call hung. The tool_timeout_abort line is
+    // authoritative: the result must still be an abort with the timeout
+    // reason.
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        const staleText = {
+          role: "assistant",
+          content: [{ type: "text", text: "I think the work is finished." }],
+        };
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({ type: "message_end", message: staleText }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({ type: "agent_end", messages: [staleText] }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({
+              type: "tool_timeout_abort",
+              reason: TIMEOUT_REASON,
+            }) + "\n",
+          ),
+        );
+        child.emit("close", 0, null);
+      });
+    };
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "TIMEOUT-AGENT",
+      task: "short task",
+    });
+
+    expect(result.exitCode).toBe(130);
+    expect(result.stopReason).toBe("aborted");
+    expect(result.errorMessage).toBe(`Subagent was aborted: ${TIMEOUT_REASON}`);
+    expect(isResultError(result)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // runAgent per-process heap cap (LITTLE_CODER_MAX_OLD_SPACE_MB)
 // ---------------------------------------------------------------------------
 // Subagent children bypass the launcher (resolvePiSpawn() runs
