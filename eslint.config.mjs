@@ -74,6 +74,16 @@ export default tseslint.config(
     },
   },
 
+  // CommonJS scripts (node --require preloads, diagnostics) legitimately
+  // use require() — the rule targets TS/ESM module style, and .cjs files
+  // are CommonJS by definition.
+  {
+    files: ["**/*.cjs"],
+    rules: {
+      "@typescript-eslint/no-require-imports": "off",
+    },
+  },
+
   // Relax rules for test files
   {
     files: ["**/*.test.ts", "**/*.test.mjs"],

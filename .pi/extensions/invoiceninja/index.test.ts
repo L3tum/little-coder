@@ -552,6 +552,14 @@ describe("event flow", () => {
   let networkDown: boolean;
   let authFail: boolean;
   let twoPages: boolean;
+  /** Count of POST /tasks/bulk calls that should fail with `bulkFailStatus`. */
+  let bulkFailures: number;
+  /** HTTP status used for the simulated POST /tasks/bulk failures. */
+  let bulkFailStatus: number;
+  /** When true, every POST /tasks/bulk fails with `bulkFailStatus` (never recovers). */
+  let bulkFailForever: boolean;
+  /** Artificial latency (ms) applied to POST /tasks/bulk calls. */
+  let bulkDelayMs: number;
   let mockProjects: Array<Record<string, unknown>>;
   let mockClients: Array<Record<string, unknown>>;
   let clientsDown: boolean;
@@ -604,6 +612,10 @@ describe("event flow", () => {
     networkDown = false;
     authFail = false;
     twoPages = false;
+    bulkFailures = 0;
+    bulkFailStatus = 500;
+    bulkFailForever = false;
+    bulkDelayMs = 0;
     calls = [];
     tasks = [baseTask()];
     mockProjects = [mockProjectRow];
@@ -714,6 +726,18 @@ describe("event flow", () => {
           return json({ currencies: [{ id: 2, symbol: "€" }] });
         }
         if (method === "POST" && path === "/tasks/bulk") {
+          if (bulkDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, bulkDelayMs));
+          }
+          if (bulkFailForever || bulkFailures > 0) {
+            if (!bulkFailForever) bulkFailures--;
+            return {
+              ok: false,
+              status: bulkFailStatus,
+              json: async () => ({}),
+              text: async () => "server error",
+            };
+          }
           return json({ data: [] });
         }
         if (method === "POST" && path === "/tasks/create") {
@@ -862,6 +886,298 @@ describe("event flow", () => {
     // remembered task id after the settled-stop already cleared tracking).
     await waitForIdle(() => bulkActions().length);
     expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+  });
+
+  it("session replacement while safeResolve is in flight does not crash the process (stale ctx)", async () => {
+    // Regression: pi registers NO unhandledRejection handler, so an
+    // unhandled rejection escalates to uncaughtException and the whole
+    // little-coder process exits ("pi exiting due to uncaughtException:
+    // Error: This extension ctx is stale after session replacement or
+    // reload..."). The startRunTimer IIFE awaits safeResolve (network)
+    // and re-reads ctx getters after the gap; a /clear, tree switch or
+    // /resume in that window invalidates the captured ctx. The IIFE must
+    // swallow the stale-ctx throw — billing is best-effort.
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on("unhandledRejection", onRejection);
+    try {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+
+      // A ctx that goes STALE on demand — mirroring pi's real ctx
+      // getters, which call assertActive() and throw "stale after
+      // session replacement" once the runner is invalidated (dispose
+      // runs right after session_shutdown).
+      let stale = false;
+      const staleErr = () =>
+        new Error(
+          "This extension ctx is stale after session replacement or reload.",
+        );
+      const ctx = {
+        get cwd() {
+          if (stale) throw staleErr();
+          return projCwd;
+        },
+        get hasUI() {
+          if (stale) throw staleErr();
+          return true;
+        },
+        ui: { setStatus: vi.fn(), notify: vi.fn() },
+      };
+
+      await fire(handlers, "session_start", ctx);
+      await fire(handlers, "agent_start", ctx);
+
+      // The startRunTimer IIFE is now awaiting safeResolve — proven by
+      // the resolution's first API traffic. While it is in flight,
+      // simulate the session replacement: the old runner is invalidated.
+      await waitFor(() => calls.some((c) => c.path.includes("projects")));
+      stale = true;
+
+      // Let every in-flight IIFE resume against the stale ctx, finish
+      // (or die in) the remaining ops, and settle. The extra tick lets
+      // a would-be unhandled rejection surface as a process event.
+      await waitForIdle(() => calls.length);
+      await new Promise((r) => setTimeout(r, 250));
+
+      // Pre-fix: the IIFE re-reads ctx getters (ctx.cwd / applyStatus /
+      // notifyOnce) after the await and the stale-ctx throw escapes as
+      // an UNHANDLED REJECTION — fatal in the real process. Post-fix:
+      // swallowed; no rejection of any kind may escape.
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+    }
+  });
+
+  it("a transiently failing start is retried and eventually opens the entry", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    // The FIRST bulk start fails (5xx → transient → retried), the second
+    // succeeds.
+    bulkFailures = 1;
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+
+    // Both attempts land on the wire (attempt 2 after the 500 ms backoff),
+    // and the entry ends up started.
+    await waitFor(
+      () => bulkActions().filter((b) => b?.action === "start").length >= 2,
+    );
+    await waitFor(() =>
+      footerTexts(ctx).some((t) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] ai/.test(t)),
+    );
+
+    await fire(handlers, "agent_settled", ctx);
+    await fire(handlers, "session_shutdown", ctx);
+    await waitForIdle(() => bulkActions().length);
+    expect(bulkActions().map((b) => b?.action)).toEqual([
+      "start",
+      "start",
+      "stop",
+    ]);
+  });
+
+  it("a transiently failing stop is retried and eventually closes the entry", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+    await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+
+    // The FIRST bulk stop fails (5xx → transient → retried), the second
+    // succeeds — the remembered task id is only cleared on SUCCESS, so a
+    // permanently failing stop would also be re-issued by the next stop.
+    bulkFailures = 1;
+
+    await fire(handlers, "agent_settled", ctx);
+    await waitFor(
+      () => bulkActions().filter((b) => b?.action === "stop").length >= 2,
+    );
+    // No error notification: the retry healed it.
+    expect(notifyMessages(ctx).some((m) => /stop failed/.test(m))).toBe(false);
+
+    await fire(handlers, "session_shutdown", ctx);
+    await waitForIdle(() => bulkActions().length);
+    // Exactly two stops (the retried pair) — the shutdown stop is a no-op
+    // because the successful retry already cleared the remembered id.
+    expect(bulkActions().map((b) => b?.action)).toEqual([
+      "start",
+      "stop",
+      "stop",
+    ]);
+  });
+
+  it("a rate-limited (429) start is retried and eventually opens the entry", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    // 429 is transient (the server says "try again") — the first bulk
+    // start is rate-limited, the second succeeds.
+    bulkFailStatus = 429;
+    bulkFailures = 1;
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+
+    await waitFor(
+      () => bulkActions().filter((b) => b?.action === "start").length >= 2,
+    );
+    await waitFor(() =>
+      footerTexts(ctx).some((t) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] ai/.test(t)),
+    );
+
+    await fire(handlers, "agent_settled", ctx);
+    await fire(handlers, "session_shutdown", ctx);
+    await waitForIdle(() => bulkActions().length);
+    expect(bulkActions().map((b) => b?.action)).toEqual([
+      "start",
+      "start",
+      "stop",
+    ]);
+  });
+
+  it("a deterministic 4xx start is NOT retried — it surfaces immediately", async () => {
+    const { pi, handlers } = createMockPi();
+    invoiceninjaExtension(pi);
+    const ctx = makeMockCtx(projCwd);
+
+    // 403 is deterministic (auth/permission) — retrying will not heal it,
+    // so the start must give up after ONE attempt and notify.
+    bulkFailStatus = 403;
+    bulkFailures = 1;
+
+    await fire(handlers, "session_start", ctx);
+    await fire(handlers, "agent_start", ctx);
+
+    await waitFor(() =>
+      notifyMessages(ctx).some((m) => /start failed/.test(m)),
+    );
+    // No spinner: the entry never opened.
+    await new Promise((r) => setTimeout(r, 600));
+    expect(bulkActions().filter((b) => b?.action === "start").length).toBe(1);
+    expect(footerTexts(ctx).some((t) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] ai/.test(t))).toBe(false);
+
+    // The remembered task id is kept: the settle stop still re-issues a
+    // stop for the (possibly dangling) entry, and it succeeds — clearing
+    // the id so the shutdown stop is a no-op.
+    await fire(handlers, "agent_settled", ctx);
+    await fire(handlers, "session_shutdown", ctx);
+    await waitForIdle(() => bulkActions().length);
+    expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+  });
+
+  it("a stop queued at session_shutdown reaches the API even when the ctx goes stale behind it", async () => {
+    // The core "running timer that's supposed to stop" case: the start op
+    // is in flight on the serialized op chain when /clear lands;
+    // session_shutdown (ctx still LIVE at handler time) queues the stop
+    // BEHIND the start op; the runner is then invalidated (ctx → stale).
+    // The stop op must still execute its API stop — the display side
+    // (setSpinner → applyStatus → ctx.hasUI) is now stale-tolerant.
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on("unhandledRejection", onRejection);
+    try {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+
+      let stale = false;
+      const staleErr = () =>
+        new Error(
+          "This extension ctx is stale after session replacement or reload.",
+        );
+      const ctx = {
+        get cwd() {
+          if (stale) throw staleErr();
+          return projCwd;
+        },
+        get hasUI() {
+          if (stale) throw staleErr();
+          return true;
+        },
+        ui: { setStatus: vi.fn(), notify: vi.fn() },
+      };
+
+      // Keep the start op's bulk call in flight so the shutdown-queued
+      // stop op cannot overtake it.
+      bulkDelayMs = 200;
+
+      await fire(handlers, "session_start", ctx);
+      await fire(handlers, "agent_start", ctx);
+      // The start op must have COMMITTED its API start (resolve done,
+      // bulk start on the wire — lastStartTaskId set) before the clear:
+      // otherwise the start IIFE would see runActive=false at its
+      // re-check and correctly never open the entry at all.
+      await waitFor(() => bulkActions().some((b) => b?.action === "start"));
+      await fire(handlers, "session_shutdown", ctx); // live ctx, stop queued
+      stale = true; // runner invalidated right after shutdown
+
+      // The stop op runs against the stale ctx — but the API stop lands.
+      await waitFor(() => bulkActions().some((b) => b?.action === "stop"));
+      await waitForIdle(() => bulkActions().length);
+
+      expect(bulkActions().map((b) => b?.action)).toEqual(["start", "stop"]);
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+    }
+  });
+
+  it("a failed start during a quiet run is retried by the reconcile nudge", async () => {
+    // The "stopped timer that's supposed to start" case: the start op
+    // exhausts its retries (API down) and the run keeps going with no
+    // further events (one long tool call). The refresh tick must notice
+    // the divergence (shouldTrack && !tracking) and re-issue the start —
+    // bounded by opChain idleness + the nudge cooldown.
+    const oldRefresh = process.env.IN_AI_REFRESH_MS;
+    const oldNudge = process.env.IN_AI_SYNC_NUDGE_MS;
+    process.env.IN_AI_REFRESH_MS = "50";
+    process.env.IN_AI_SYNC_NUDGE_MS = "1500";
+    try {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      // The bulk start NEVER recovers.
+      bulkFailForever = true;
+
+      await fire(handlers, "session_start", ctx);
+      await fire(handlers, "agent_start", ctx);
+
+      // Burst 1: the start op's own 3 attempts. Then the op gives up and
+      // the run sits quiet — the 50 ms refresh ticks see the divergence
+      // (desired: on, owned: off) and the first cooldown-eligible tick
+      // re-issues the start (burst 2 = attempt #4).
+      await waitFor(
+        () => bulkActions().filter((b) => b?.action === "start").length >= 4,
+        10_000,
+      );
+      // The nudge must have used the remembered/cached target — the same
+      // task id on every attempt, no duplicate tasks created.
+      const startIds = bulkActions()
+        .filter((b) => b?.action === "start")
+        .map((b) => b?.ids?.[0]);
+      expect(new Set(startIds).size).toBe(1);
+
+      // Recover the API, then settle: the pending nudge op's next attempt
+      // succeeds (or the settled-stop closes what it opened), and the
+      // shutdown stop drains cleanly — no long tail of 5xx retries.
+      bulkFailForever = false;
+      await fire(handlers, "agent_settled", ctx);
+      await fire(handlers, "session_shutdown", ctx);
+      await waitForIdle(() => bulkActions().length, 100, 15_000);
+    } finally {
+      if (oldRefresh === undefined) delete process.env.IN_AI_REFRESH_MS;
+      else process.env.IN_AI_REFRESH_MS = oldRefresh;
+      if (oldNudge === undefined) delete process.env.IN_AI_SYNC_NUDGE_MS;
+      else process.env.IN_AI_SYNC_NUDGE_MS = oldNudge;
+    }
   });
 
   it("uses display.label for the footer label", async () => {

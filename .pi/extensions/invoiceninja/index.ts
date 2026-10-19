@@ -204,6 +204,12 @@ const SPINNER_MS = 500;
 const REFRESH_MS = 30_000;
 /** How long a resolved project/task target stays cached. */
 const RESOLVE_TTL_MS = 10 * 60_000;
+
+/**
+ * Max interval between reconcile nudges (failed start/stop recovery).
+ * A permanently broken API costs at most one attempt burst per minute.
+ */
+const SYNC_NUDGE_COOLDOWN_MS = 60_000;
 /** How long the statics (currency) cache stays fresh. */
 const STATIC_TTL_MS = 60 * 60_000;
 
@@ -299,6 +305,10 @@ export default function (pi: ExtensionAPI): void {
   let refreshQueued = false;
   /** Serialized timer operations (start/stop can never interleave). */
   let opChain: Promise<unknown> = Promise.resolve();
+  /** Number of op callbacks currently executing (for the reconcile nudge). */
+  let opDepth = 0;
+  /** Timestamp of the last reconcile nudge (cooldown bookkeeping). */
+  let lastSyncNudgeAt = 0;
   const resolutionCache = new Map<string, ResolvedTarget>();
   const currencyCache = { at: 0, map: new Map<number, string>() };
   const notifiedOnce = new Set<string>();
@@ -306,7 +316,14 @@ export default function (pi: ExtensionAPI): void {
   const resolving = new Map<string, Promise<ResolvedTarget | null>>();
 
   function timerOp<T>(fn: () => Promise<T>): Promise<T> {
-    const run = opChain.then(fn);
+    const run = opChain.then(async () => {
+      opDepth++;
+      try {
+        return await fn();
+      } finally {
+        opDepth--;
+      }
+    });
     opChain = run.then(
       () => undefined,
       () => undefined,
@@ -652,18 +669,61 @@ export default function (pi: ExtensionAPI): void {
     await inFetch(cfg, "POST", "/api/v1/tasks/bulk", { action, ids: [taskId] });
   }
 
+  /**
+   * Transient = network-level failure (fetch error, timeout abort), a 5xx,
+   * or a 429 rate-limit (the server explicitly says "try again", and the
+   * 500 ms / 2 s backoff clears typical rate windows). Deterministic API
+   * errors (401/403 auth, 404 gone, other 4xx) will not heal by retrying —
+   * surface them immediately.
+   */
+  function isTransientApiFailure(e: unknown): boolean {
+    return !(e instanceof InApiError) || e.status === 429 || e.status >= 500;
+  }
+
+  /**
+   * Bounded retry for the AUTHORITATIVE server-side write (the bulk
+   * start/stop). The ops are idempotent (start: same-task no-op; stop on
+   * a closed entry: no-op), so re-sending after a timeout is safe. The
+   * display side never gates this write: a stale-ctx death upstream must
+   * not leave the server's time entry in the wrong state. A permanent
+   * failure still throws — callers keep their existing error display /
+   * remembered-id re-attempt paths (the next settle/shutdown re-issues
+   * the stop; the next session_start heal closes any dangling entry).
+   */
+  async function bulkActionWithRetry(
+    cfg: InvoiceNinjaConfig,
+    action: "start" | "stop",
+    taskId: string,
+  ): Promise<void> {
+    const delays = [500, 2_000];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await bulkAction(cfg, action, taskId);
+        return;
+      } catch (e) {
+        if (attempt >= delays.length || !isTransientApiFailure(e)) throw e;
+        await new Promise((r) => setTimeout(r, delays[attempt]));
+      }
+    }
+  }
+
   function notifyOnce(
     ctx: ExtensionContext,
     key: string,
     message: string,
     type: "info" | "warning" | "error",
   ): void {
-    if (!ctx.hasUI || notifiedOnce.has(key)) return;
-    notifiedOnce.add(key);
+    if (notifiedOnce.has(key)) return;
     try {
+      // NOTE: `ctx.hasUI` is a stale-ctx-checking getter (assertActive) —
+      // it must be INSIDE the try: a session replacement (/clear, tree
+      // switch, /resume) can invalidate the ctx between this call site
+      // and here, and the throw must stay swallowed like any UI hiccup.
+      if (!ctx.hasUI) return;
+      notifiedOnce.add(key);
       ctx.ui.notify(message, type);
     } catch {
-      // UI hiccup — never disturb the agent
+      // UI hiccup (or stale ctx) — never disturb the agent
     }
   }
 
@@ -704,7 +764,13 @@ export default function (pi: ExtensionAPI): void {
       // The close happens at heal time, so a long gap means the entry's end
       // now over-counts: suggest the likely real end (last pi session in
       // this cwd) to make fixing it in the InvoiceNinja UI a one-line edit.
-      const est = estimateLastActivityMs(ctx.cwd, closedAt);
+      let est: number | null = null;
+      try {
+        est = estimateLastActivityMs(ctx.cwd, closedAt);
+      } catch {
+        // Stale ctx — the hint is best-effort; the close itself already
+        // succeeded and the notify below is stale-safe.
+      }
       const estText =
         est !== null
           ? ` — estimated actual end ≈ ${new Date(est).toLocaleString()}`
@@ -737,7 +803,7 @@ export default function (pi: ExtensionAPI): void {
         target,
         ctx,
       );
-      await bulkAction(cfg, "start", target.taskId);
+      await bulkActionWithRetry(cfg, "start", target.taskId);
       tracking = { taskId: target.taskId, startedAt: Date.now() };
       // The footer spinner reflects `tracking`, which is set here
       // (optimistic, pre-API) — the server's authoritative state is only
@@ -757,19 +823,29 @@ export default function (pi: ExtensionAPI): void {
       const wasTracking = tracking?.taskId === id;
       const startedAt = tracking?.startedAt;
       tracking = null;
-      setSpinner(ctx, false);
       try {
-        await bulkAction(cfg, "stop", id);
+        setSpinner(ctx, false);
+      } catch {
+        // Stale ctx (session replacement landed while this op was queued
+        // behind an in-flight network op): the footer is gone, but the
+        // API stop below MUST still run — a dead session must not leave
+        // the server's entry running.
+      }
+      try {
+        await bulkActionWithRetry(cfg, "stop", id);
         // A SUCCESSFUL stop clears the remembered task id so the
         // fire-and-forget session_shutdown stop (or a later op) is a
         // no-op — exactly one bulk stop per run.
         lastStartTaskId = null;
       } catch (e) {
+        // Retries exhausted (or a deterministic API error): keep
+        // lastStartTaskId so the next stop (settle/shutdown) re-issues
+        // it, and the next session_start heal closes any dangling entry.
         if (wasTracking) {
           notifyOnce(
             ctx,
             `stopfail:${id}:${startedAt}`,
-            `invoiceninja: stop failed: ${shortErr(e)} — the AI task may still be running`,
+            `invoiceninja: stop failed: ${shortErr(e)} — the AI task may still be running; will retry on the next stop`,
             "error",
           );
         }
@@ -990,8 +1066,50 @@ export default function (pi: ExtensionAPI): void {
     if (refreshTimer) return;
     refreshTimer = setInterval(() => {
       void refreshDisplay(ctx).catch(() => undefined);
-    }, REFRESH_MS);
+      reconcileTimer(ctx);
+    }, refreshPeriodMs());
     (refreshTimer as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * RECONCILIATION: the op chain is the only writer to the server's timer
+   * state, and a write can fail AFTER its caller has moved on (transient
+   * API error, stale-ctx death mid-op). The event-driven re-sync (settle /
+   * shutdown / user-wait resume) only fires on further activity — a long,
+   * quiet run (one 10-minute tool call) has no more events, so a FAILED
+   * START would otherwise never be retried within the run, and a FAILED
+   * STOP would leave the entry running until the next session_start heal.
+   * Re-sync whenever the DESIRED state (shouldTrack) and the OWNED state
+   * (tracking) diverge. Bounded: never while an op is executing (opDepth —
+   * no duplicate/in-flight interleaving, the ops are idempotent anyway),
+   * and at most once per cooldown, so a permanently broken API costs at
+   * most one attempt burst per minute and heals within a minute of
+   * recovery. A stale ctx makes readConfig fail-safe to "off" — the nudge
+   * then no-ops and the next session's timer owns the state.
+   */
+  function reconcileTimer(ctx: ExtensionContext): void {
+    try {
+      if (opDepth > 0) return;
+      if (shouldTrack() === (tracking !== null)) return;
+      const cooldown = nudgeCooldownMs();
+      if (Date.now() - lastSyncNudgeAt < cooldown) return;
+      lastSyncNudgeAt = Date.now();
+      syncTimer(ctx);
+    } catch {
+      // Stale ctx / config death — nothing to reconcile on a dead session.
+    }
+  }
+
+  /** Refresh period; env-overridable for tests (lazy read, ms). */
+  function refreshPeriodMs(): number {
+    const v = Number(process.env.IN_AI_REFRESH_MS);
+    return Number.isFinite(v) && v > 0 ? v : REFRESH_MS;
+  }
+
+  /** Reconcile-nudge cooldown; env-overridable for tests (lazy read, ms). */
+  function nudgeCooldownMs(): number {
+    const v = Number(process.env.IN_AI_SYNC_NUDGE_MS);
+    return Number.isFinite(v) && v > 0 ? v : SYNC_NUDGE_COOLDOWN_MS;
   }
 
   function stopRefreshTimer(): void {
@@ -1013,7 +1131,16 @@ export default function (pi: ExtensionAPI): void {
       spinFrame = 0;
       spinTimer = setInterval(() => {
         spinFrame += 1;
-        applyStatus(ctx);
+        try {
+          applyStatus(ctx);
+        } catch {
+          // Stale ctx: the captured ctx goes stale after a session
+          // replacement (/clear, tree switch, /resume). session_shutdown
+          // clears this timer before the runner is invalidated, so this
+          // catch is the backstop for any in-flight tick — a stale tick
+          // must not take the process down (interval callbacks have no
+          // other error sink).
+        }
       }, SPINNER_MS);
       (spinTimer as { unref?: () => void }).unref?.();
     } else if (!on && spinTimer) {
@@ -1087,6 +1214,15 @@ export default function (pi: ExtensionAPI): void {
    * agent is working again).
    */
   function startRunTimer(ctx: ExtensionContext, myGen: number): void {
+    // Fire-and-forget; the .catch is LOAD-BEARING: this IIFE awaits
+    // safeResolve (a network round-trip) and re-reads ctx getters
+    // (ctx.cwd / applyStatus / notifyOnce) after the gap. A session
+    // replacement (/clear, tree switch, /resume, /fork) invalidates the
+    // captured ctx mid-flight, the getters throw "stale after session
+    // replacement", and without the catch the rejection is UNHANDLED —
+    // pi registers no unhandledRejection handler, so Node escalates it
+    // to uncaughtException and the whole process exits. The work is
+    // best-effort billing; dropping it for a dead session is correct.
     void (async () => {
       const { cfg } = readConfig(ctx);
       if (!cfg) return;
@@ -1119,7 +1255,7 @@ export default function (pi: ExtensionAPI): void {
           "error",
         );
       }
-    })();
+    })().catch(() => undefined);
   }
 
   /**
@@ -1130,13 +1266,14 @@ export default function (pi: ExtensionAPI): void {
    * user-wait call of the run ends.
    */
   function stopRunTimerForUserWait(ctx: ExtensionContext, myGen: number): void {
+    // .catch is load-bearing — same stale-ctx rationale as startRunTimer.
     void (async () => {
       if (myGen !== runGen || !runActive) return;
       const stopCfg = readConfig(ctx).cfg ?? stopCredentialsCfg(ctx);
       if (!stopCfg) return;
       await stopTimerOp(stopCfg, ctx).catch(() => undefined);
       void refreshDisplay(ctx).catch(() => undefined);
-    })();
+    })().catch(() => undefined);
   }
 
   pi.on("session_start", (_event, ctx) => {
@@ -1152,6 +1289,9 @@ export default function (pi: ExtensionAPI): void {
     // time entry open — no in-process hook can run at crash time, so close
     // the dangling entry at launch instead (it is re-checked before every
     // start as well).
+    // .catch is load-bearing — same stale-ctx rationale as startRunTimer
+    // (a fast /resume or double /clear can invalidate this ctx while the
+    // heal's resolve is in flight).
     void (async () => {
       const { cfg } = readConfig(ctx);
       if (!cfg) return;
@@ -1164,7 +1304,7 @@ export default function (pi: ExtensionAPI): void {
       await closeDanglingIfRunning(cfg, ctx.cwd, match.name, target, ctx).catch(
         () => undefined,
       );
-    })();
+    })().catch(() => undefined);
   });
 
   // Agent actually starts working → own the task timer for the run.
@@ -1252,7 +1392,6 @@ export default function (pi: ExtensionAPI): void {
     stopRefreshTimer();
     setSpinner(ctx, false);
     if (isSubagentProcess()) return; // subagent: the parent owns the timer
-    sessionCtx = ctx;
     runActive = false;
     userWaitDepth = 0;
     userWaitCalls.clear();
@@ -1260,6 +1399,12 @@ export default function (pi: ExtensionAPI): void {
     // never outlive its session) so nothing session-scoped can linger after
     // the timer is released below.
     delegationRuns.clear();
+    // Drop the captured session ctx: this runner is about to be invalidated
+    // (dispose → invalidate lands right after session_shutdown), and the
+    // delegation-timing listener must see a NULL ctx rather than a stale
+    // one between this shutdown and the next session_start.
+    sessionCtx = null;
+    // .catch is load-bearing — same stale-ctx rationale as startRunTimer.
     void (async () => {
       const { cfg } = readConfig(ctx);
       if (cfg) {
@@ -1267,7 +1412,7 @@ export default function (pi: ExtensionAPI): void {
       } else {
         stopIfTrackingMidDisable(ctx);
       }
-    })();
+    })().catch(() => undefined);
   });
 
   // Delegated-run (pipeline/workflow) timer signals — the parent owns the
