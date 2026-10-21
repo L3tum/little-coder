@@ -25,7 +25,8 @@ import {
 } from "../_shared/little-coder-settings.mjs";
 import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 
-const BASH_MAX_BYTES_DEFAULT = 4096;
+/** Bounded bash output limit default (bytes) — see BASH_MAX_BYTES_MIN/MAX. */
+export const BASH_MAX_BYTES_DEFAULT = 4096;
 const BASH_MAX_BYTES_MIN = 256;
 const BASH_MAX_BYTES_MAX = 1048576;
 const BASH_MAX_BYTES_KEY = "bash_max_output_bytes";
@@ -40,7 +41,13 @@ function byteLength(text: string): number {
   return Buffer.byteLength(text, "utf-8");
 }
 
-class OutputAccumulator {
+/**
+ * Streaming output accumulator with bounded memory (rolling tail +
+ * overflow-to-/tmp persistence) — the same bounded pattern the bash tool
+ * uses, exported so other executors (permission-gate's dangerous_tool)
+ * truncate identically instead of buffering unbounded.
+ */
+export class OutputAccumulator {
   private readonly maxLines: number;
   private readonly maxBytes: number;
   private readonly maxRollingBytes: number;
@@ -203,7 +210,7 @@ class OutputAccumulator {
 }
 
 /** Return shape of OutputAccumulator.snapshot(). */
-interface OutputSnapshot {
+export interface OutputSnapshot {
   content: string;
   truncation: TruncationResult;
   fullOutputPath: string | undefined;

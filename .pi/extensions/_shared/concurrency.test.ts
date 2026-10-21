@@ -438,18 +438,17 @@ describe("pidStartedAfterAsync (non-blocking probe)", () => {
 
   /** Count of async probe spawns (the `ps` command, not node children). */
   function probeCalls(): number {
-    return vi.mocked(spawn).mock.calls.filter(
-      (c) => String(c[0]) === "ps",
-    ).length;
+    return vi.mocked(spawn).mock.calls.filter((c) => String(c[0]) === "ps")
+      .length;
   }
 
   it("flags a live pid whose holder started after `sinceMs` (recycled pid)", async () => {
     // Same positive-case logic as the sync twin: the (young) test process
     // demonstrably started less than 24 h ago, so a 24 h-old reference
     // time is "after" its start → recycled.
-    expect(
-      await pidStartedAfterAsync(process.pid, Date.now() - DAY_MS),
-    ).toBe(true);
+    expect(await pidStartedAfterAsync(process.pid, Date.now() - DAY_MS)).toBe(
+      true,
+    );
     expect(probeCalls()).toBe(1);
   });
 
@@ -459,15 +458,13 @@ describe("pidStartedAfterAsync (non-blocking probe)", () => {
     expect(await pidStartedAfterAsync(process.pid, Date.now() - 1000)).toBe(
       false,
     ); // tolerance window
-    expect(
-      await pidStartedAfterAsync(process.pid, Date.now() + HOUR_MS),
-    ).toBe(false); // future reference
-    expect(
-      await pidStartedAfterAsync(deadPid, Date.now() - HOUR_MS),
-    ).toBe(false); // dead — liveness short-circuits before the probe
-    expect(await pidStartedAfterAsync("123", Date.now() - HOUR_MS)).toBe(
+    expect(await pidStartedAfterAsync(process.pid, Date.now() + HOUR_MS)).toBe(
       false,
-    );
+    ); // future reference
+    expect(await pidStartedAfterAsync(deadPid, Date.now() - HOUR_MS)).toBe(
+      false,
+    ); // dead — liveness short-circuits before the probe
+    expect(await pidStartedAfterAsync("123", Date.now() - HOUR_MS)).toBe(false);
     expect(await pidStartedAfterAsync(0, Date.now() - HOUR_MS)).toBe(false);
     expect(await pidStartedAfterAsync(process.pid, NaN)).toBe(false);
     expect(await pidStartedAfterAsync(process.pid, "x")).toBe(false);
@@ -1145,10 +1142,11 @@ describe("readUserWaitTools", () => {
   const settingsPath = () =>
     join(process.env.PI_CODING_AGENT_DIR!, "settings.json");
 
-  it("defaults to ask_user + plannotator_submit_plan when the setting is missing", () => {
+  it("defaults to ask_user + plannotator_submit_plan + dangerous_tool when the setting is missing", () => {
     expect(readUserWaitTools()).toEqual([
       "ask_user",
       "plannotator_submit_plan",
+      "dangerous_tool",
     ]);
   });
 
@@ -1201,6 +1199,7 @@ describe("readUserWaitTools", () => {
       expect(readUserWaitTools()).toEqual([
         "ask_user",
         "plannotator_submit_plan",
+        "dangerous_tool",
       ]);
     }
   });
@@ -1210,6 +1209,7 @@ describe("readUserWaitTools", () => {
     expect(readUserWaitTools()).toEqual([
       "ask_user",
       "plannotator_submit_plan",
+      "dangerous_tool",
     ]);
   });
 });

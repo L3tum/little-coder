@@ -71,6 +71,10 @@ import {
   lostPendingPromptsAsync,
   recordPendingPrompt,
 } from "../_shared/pending-prompt-outbox.mjs";
+// The REAL (file-backed, per-pid) human-wait marker: the gate watcher's
+// seam. PI_CODING_AGENT_DIR is pointed at a scratch dir per test so the
+// marker file is hermetic.
+import { beginHumanWait, endHumanWait } from "../_shared/human-wait.mjs";
 
 const rmwMock = vi.mocked(updateSettingsFile);
 const freememMock = vi.mocked(freemem);
@@ -864,6 +868,173 @@ describe("concurrency extension: user-wait slot release / re-acquire", () => {
     // a phantom late end must not re-acquire
     await toolEnd({ toolCallId: "call-1", toolName: "ask_user" }, makeCtx());
     expect(acquireMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("concurrency extension: gate-prompt (dangerous_tool) slot release / re-acquire", () => {
+  // The dangerous_tool's user wait lands MID-CALL (the tool prompts, then
+  // executes), so the slot handling is marker-driven: a tick watches the
+  // per-process human-wait marker (written by the permission-gate prompt
+  // under the in-flight toolCallId) and releases the slot only while the
+  // prompt is up, re-acquiring when it resolves.
+  //
+  // GATE_WAIT_TICK_MS (extension-internal): the watcher's tick period.
+  const GATE_WAIT_TICK_MS = 1000;
+  let agentDir: string;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    agentDir = mkdtempSync(join(tmpdir(), "conc-gate-"));
+    vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+    // the gate watcher keys off the real (file-backed) human-wait marker
+    readUserWaitToolsMock.mockReturnValue([
+      "ask_user",
+      "plannotator_submit_plan",
+      "dangerous_tool",
+    ]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+
+  function mirrorProcessSlotRegistry() {
+    let currentProcessSlotId: string | null = null;
+    setProcessSlotIdMock.mockImplementation((id) => {
+      currentProcessSlotId = id ?? null;
+    });
+    getProcessSlotIdMock.mockImplementation(() => currentProcessSlotId);
+    return () => currentProcessSlotId;
+  }
+
+  it("releases the slot ONLY while the confirm prompt is up, then re-acquires", async () => {
+    const { before, toolStart, toolEnd, settled } = setup();
+    const getProcessSlotId = mirrorProcessSlotRegistry();
+    const ctx = makeCtx();
+    await before({}, ctx);
+    expect(getProcessSlotId()).toBe("session-slot");
+
+    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    // start: the wait is MID-call → the slot is held (the prompt is not up yet)
+    expect(releaseMock).not.toHaveBeenCalled();
+
+    // the gate's 'Dangerous Command, Execute?' prompt goes up
+    beginHumanWait("call-gate");
+    await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS); // tick: marker seen
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+    expect(releaseMock).toHaveBeenCalledWith("session-slot");
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("concurrency slot released"),
+      "info",
+    );
+    expect(getProcessSlotId()).toBeNull(); // no longer lendable
+
+    // the human approves; the prompt owner clears the marker in its finally
+    endHumanWait("call-gate");
+    await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS); // tick: re-acquire
+    expect(acquireMock).toHaveBeenCalledTimes(2);
+    expect(getProcessSlotId()).toBe("session-slot");
+
+    // the tool's end event arrives: the re-acquire is already in flight /
+    // done (claimed state) → no double acquire; settle releases exactly it
+    await toolEnd({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    expect(acquireMock).toHaveBeenCalledTimes(2);
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(2);
+    expect(releaseMock).toHaveBeenLastCalledWith("session-slot");
+  });
+
+  it("never releases when the prompt never appears (no-UI early-error path)", async () => {
+    const { before, toolStart, toolEnd, settled } = setup();
+    await before({}, makeCtx());
+    const ctx = makeCtx();
+    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    // several ticks with no marker: holding is the safe direction
+    await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS * 3);
+    expect(releaseMock).not.toHaveBeenCalled();
+    // the call ends (no-UI denial): nothing to re-acquire
+    await toolEnd({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    expect(acquireMock).toHaveBeenCalledTimes(1); // initial acquire only
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(1); // the settle frees the held slot
+    expect(releaseMock).toHaveBeenCalledWith("session-slot");
+  });
+
+  it("a prompt that resolves before the first tick never releases the slot", async () => {
+    const { before, toolStart, toolEnd, settled } = setup();
+    await before({}, makeCtx());
+    const ctx = makeCtx();
+    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    beginHumanWait("call-gate");
+    endHumanWait("call-gate"); // super-fast resolution, before any tick
+    await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS * 2);
+    expect(releaseMock).not.toHaveBeenCalled();
+    await toolEnd({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    expect(acquireMock).toHaveBeenCalledTimes(1);
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("piggybacks when an earlier user-wait call already released the slot", async () => {
+    const { before, toolStart, toolEnd, settled } = setup();
+    await before({}, makeCtx());
+    const ctx = makeCtx();
+    // an ask_user in the same turn releases the slot first
+    await toolStart({ toolCallId: "call-ask", toolName: "ask_user" }, ctx);
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+    // then the gate-prompt call starts while the slot is already gone
+    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    beginHumanWait("call-gate");
+    await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS); // tick: piggybacked
+    expect(releaseMock).toHaveBeenCalledTimes(1); // no double release
+    // the gate prompt resolves: still nothing (it rides the ask_user re-acquire)
+    endHumanWait("call-gate");
+    await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS);
+    expect(acquireMock).toHaveBeenCalledTimes(1);
+    // the ORIGINAL user-wait call ends → the single re-acquire
+    await toolEnd({ toolCallId: "call-ask", toolName: "ask_user" }, ctx);
+    expect(acquireMock).toHaveBeenCalledTimes(2);
+    // the gate call's end: piggybacked → no second re-acquire
+    await toolEnd({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    expect(acquireMock).toHaveBeenCalledTimes(2);
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("defers the release while the slot is on loan to a subagent", async () => {
+    isSlotBorrowedMock.mockReturnValue(true);
+    const { before, toolStart, settled } = setup();
+    await before({}, makeCtx());
+    const ctx = makeCtx();
+    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    beginHumanWait("call-gate");
+    await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS);
+    expect(releaseMock).not.toHaveBeenCalled(); // on loan: keep holding
+    // the borrow ends (the subagent finished); the next tick releases
+    isSlotBorrowedMock.mockReturnValue(false);
+    await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS);
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+    expect(releaseMock).toHaveBeenCalledWith("session-slot");
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledTimes(1); // marker is null — nothing to free
+  });
+
+  it("agent_settled mid-prompt drops the gate entry (no late re-acquire)", async () => {
+    const { before, toolStart, settled } = setup();
+    await before({}, makeCtx());
+    const ctx = makeCtx();
+    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    beginHumanWait("call-gate");
+    await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS); // released for the prompt
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+    await settled({}); // the run was aborted while the prompt was up
+    expect(acquireMock).toHaveBeenCalledTimes(1);
+    // the prompt owner finally clears the marker; the watcher is gone
+    endHumanWait("call-gate");
+    await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS * 2);
+    expect(acquireMock).toHaveBeenCalledTimes(1); // no late re-acquire
   });
 });
 

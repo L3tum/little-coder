@@ -53,8 +53,8 @@ export interface LittleCoderNamespace {
   /**
    * Array of tool names that block on human feedback; while blocked the
    * concurrency extension releases the session's slot (default
-   * ["ask_user", "plannotator_submit_plan"] — see getUserWaitTools). Read
-   * from the GLOBAL file only.
+   * ["ask_user", "plannotator_submit_plan", "dangerous_tool"] — see
+   * getUserWaitTools). Read from the GLOBAL file only.
    */
   concurrency_user_wait_tools?: unknown;
   /**
@@ -158,7 +158,7 @@ export const DEFAULT_MAX_CONCURRENCY: number;
 export const DEFAULT_QUEUE_MAX_WAIT_MS: number;
 /** Hard cap on the bounded queue wait (ms) — 1 hour. */
 export const MAX_QUEUE_WAIT_MS: number;
-/** Default user-wait tool names (["ask_user", "plannotator_submit_plan"]). */
+/** Default user-wait tool names (["ask_user", "plannotator_submit_plan", "dangerous_tool"]). */
 export const DEFAULT_USER_WAIT_TOOLS: string[];
 
 /**
@@ -220,3 +220,14 @@ export interface SettingsUpdateResult {
 export function updateGlobalSettings(
   mutate: (doc: Record<string, unknown>) => void,
 ): Promise<SettingsUpdateResult>;
+
+/**
+ * Read pi's own (non-`little_coder`) top-level settings keys
+ * `shellPath` / `shellCommandPrefix` — the same two values pi's settings
+ * manager feeds to the built-in bash tool. Precedence: project
+ * (`<cwd>/.pi/settings.json`) beats global (`<agentDir>/settings.json`).
+ * Never throws; missing/malformed files contribute nothing.
+ */
+export function readShellSettings(
+  cwd?: string,
+): { shellPath?: string; shellCommandPrefix?: string };

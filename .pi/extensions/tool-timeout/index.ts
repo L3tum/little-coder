@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { harnessIntervention } from "../_shared/intervention.ts";
 import { isSubagentProcess } from "../_shared/subagent-process.ts";
+import { humanWaitActiveFor } from "../_shared/human-wait.mjs";
 
 // Per-tool-call timeout: every tool call that runs longer than the limit
 // (default 30 minutes) stops the run via ctx.abort() — the same harness
@@ -24,6 +25,18 @@ import { isSubagentProcess } from "../_shared/subagent-process.ts";
 //                          blocked/aborted immediate-error paths — the agent
 //                          loop emits start and end as a pair around
 //                          prepareToolCall/executePreparedToolCall)
+//   human-wait re-arm    → a FIRED timer that finds its call blocked on a
+//                          HUMAN (the per-process human-wait marker, written
+//                          by the sandbox gate prompt / dangerous_tool
+//                          confirmation under the in-flight toolCallId) does
+//                          not abort: it re-arms for another full limit. A
+//                          human wait is unbounded BY design (the same
+//                          reason ask_user itself is excluded by name);
+//                          the re-check happens at every firing, so a call
+//                          that is CPU-busy before the wait is still capped
+//                          for the busy part, and the wait stops counting
+//                          the moment the prompt is up (and the execution
+//                          after the prompt counts again).
 //   agent_settled        → clear ALL pending (fires exactly once per request
 //                          on every exit path — success, error, abort — so a
 //                          timer can never outlive its run; the belt for the
@@ -58,8 +71,10 @@ import { isSubagentProcess } from "../_shared/subagent-process.ts";
 //
 // Excluded by default (the call blocks on something other than THIS
 // process's own tool work, so the cap would kill legitimate waits):
-//   - ask_user, plannotator_submit_plan: human feedback — unbounded BY
-//     DESIGN (the same set the concurrency user-wait release uses);
+//   - ask_user, plannotator_submit_plan, dangerous_tool: human feedback —
+//     unbounded BY DESIGN (the same set the concurrency user-wait release
+//     uses; dangerous_tool's 'Dangerous Command, Execute?' prompt waits for
+//     a human before it executes anything);
 //   - subagent: a parent-side delegation span lasting the WHOLE child
 //     session. The child is a full pi process loading this SAME extension,
 //     so every tool call inside it is capped at its own level — the real
@@ -82,7 +97,12 @@ const DEFAULT_TIMEOUT_MINUTES = 30;
 const TIMEOUT_ENV = "LITTLE_CODER_TOOL_TIMEOUT_MINUTES";
 const EXCLUDE_ENV = "LITTLE_CODER_TOOL_TIMEOUT_EXCLUDE";
 
-const DEFAULT_EXCLUDED = ["ask_user", "plannotator_submit_plan", "subagent"];
+const DEFAULT_EXCLUDED = [
+  "ask_user",
+  "plannotator_submit_plan",
+  "subagent",
+  "dangerous_tool",
+];
 
 /**
  * Resolve the per-call limit in ms from a raw env value.
@@ -231,11 +251,25 @@ export default function (pi: ExtensionAPI) {
     if (!toolCallId || !toolName) return; // malformed event: never arm
     if (excludedNames().has(toolName)) return;
     clearCall(toolCallId); // defensive: never double-arm one id
+    // Shared timer body: drop the handle (already done by the caller),
+    // then either re-arm (human wait in progress — see module doc) or fire.
+    const fire = (timerHandle: ReturnType<typeof setTimeout>) => {
+      if (humanWaitActiveFor(toolCallId)) {
+        const rearm = setTimeout(() => {
+          timers.delete(rearm);
+          fire(rearm);
+        }, limitMs);
+        rearm.unref?.();
+        timers.set(rearm, toolCallId);
+        return;
+      }
+      onTimeout(toolCallId, toolName, limitMs, ctx);
+    };
     const timer = setTimeout(() => {
       // Drop the timer handle first, then act (onTimeout drops the tracked
       // entry) — after the callback the id has no armed timer at all.
       timers.delete(timer);
-      onTimeout(toolCallId, toolName, limitMs, ctx);
+      fire(timer);
     }, limitMs);
     timer.unref?.();
     timers.set(timer, toolCallId);

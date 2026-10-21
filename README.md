@@ -247,14 +247,14 @@ You can also set `little_coder.web_ui: true` in the global `~/.pi/agent/settings
 
 ## Permissions
 
-little-coder gates `Bash` tool calls against a built-in safe-prefix whitelist (`ls`, `cat`, `head`, `tail`, `git log/status/diff`, `find`, `grep`, `cp`, `mv`, `mkdir`, `touch`, etc.) before pi's own confirmation flow ever sees them. `rm` and `sudo` are intentionally not on the list — add them via `LITTLE_CODER_BASH_ALLOW` per deployment if you really need them.
+little-coder gates `Bash` tool calls against a built-in safe-prefix whitelist (`ls`, `cat`, `head`, `tail`, `git log/status/diff`, `find`, `grep`, `cp`, `mv`, `mkdir`, `touch`, etc.) before pi's own confirmation flow ever sees them. Commands the whitelist does not pre-approve (including `rm` and `sudo`, which are intentionally not on the list) are held by the **sandbox policies**: by default every one of them prompts the user with “Dangerous Command, Execute?” — see [Sandbox policies](#sandbox-policies-sandbox-and-the-ask-prompt).
 
 Two env vars control the gate:
 
-| Env var                        | Values                                       | Effect                                                                                                                                                                                                               |
-| ------------------------------ | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `LITTLE_CODER_PERMISSION_MODE` | `auto` _(default)_ / `accept-all` / `manual` | `auto`: block any bash command not on the whitelist. `accept-all`: skip the gate entirely, every bash call passes (the benchmark runner sets this). `manual`: same as `auto` but with a different rejection message. |
-| `LITTLE_CODER_BASH_ALLOW`      | comma-separated prefixes                     | Extra allow-prefixes merged with the built-in list. **Trailing whitespace is meaningful**: `"make "` allows `make test` but not `makefoo`; `"make"` allows both.                                                     |
+| Env var                        | Values                                       | Effect                                                                                                                                                                                                                                                                                        |
+| ------------------------------ | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LITTLE_CODER_PERMISSION_MODE` | `auto` _(default)_ / `accept-all` / `manual` | `auto`: gate any bash command not on the whitelist per the sandbox policies (default: prompt). `accept-all`: skip the gate entirely, every bash call passes (the benchmark runner sets this) — it does **not** skip the security layer (destructive-pattern confirms + protected-path write blocks) or `dangerous_tool`’s own prompt, which are independent of the permission mode. `manual`: same as `auto` but nothing not pre-approved runs or prompts — it is blocked outright. |
+| `LITTLE_CODER_BASH_ALLOW`      | comma-separated prefixes                     | Extra allow-prefixes merged with the built-in list. **Trailing whitespace is meaningful**: `"make "` allows `make test` but not `makefoo`; `"make"` allows both.                                                                                                                              |
 
 Examples:
 
@@ -382,6 +382,136 @@ emptied again the value collapses back to an array.
   the global entry instead).
 - The writer is fail-safe: a malformed `settings.json` is never clobbered;
   the command reports the error and leaves the file untouched.
+
+### Sandbox policies: `/sandbox` and the `ask` prompt
+
+The allowlist decides _what_ is pre-approved; sandbox policies decide _what
+happens to the rest_ — and can tighten even the pre-approved language
+families:
+
+| Scope        | Covers                                                                                                             | Default |
+| ------------ | ------------------------------------------------------------------------------------------------------------------ | ------- |
+| `python`     | the `python` / `python3` / `pytest` family (allowlist entries that run Python code)                                | `ask`   |
+| `typescript` | `tsc`, `jest`, and the TS diagnostics (`npm [run] typecheck`, `npm test`, `npx tsc …`, `npx vitest run`, …)        | `ask`   |
+| `dangerous`  | everything else that matches no valid allowlist prefix (the old “not in SAFE_PREFIXES” catch-all, incl. operators) | `ask`   |
+
+Out of the box, **all three scopes default to `ask`**: anything the allowlist
+does not pre-approve — including the python/TS families, which used to run
+silently — is user-confirmed before it executes.
+
+**Why is there no `node` scope?** `node`/`npm`/`npx` (except the TS
+diagnostics, which fall under `typescript`) are pre-approved by the
+SAFE_PREFIXES allowlist and are never re-gated by policy: the scopes exist
+only for the two interpreter families that execute code (`python`,
+`typescript`). Everything that matches no allowlist prefix at all lands in
+`dangerous`.
+
+Policy values:
+
+- `allow` — pre-approved, runs as usual.
+- `deny` — blocked; the block message tells the agent to call
+  `dangerous_tool` (see below).
+- `ask` — the call is held and the user gets the **“Dangerous Command,
+  Execute?”** prompt with the same bell/attention cue as `ask_user`. An
+  approved call runs through the normal bash path; a denied call is blocked
+  with a `user denied execution` reason. With no UI available (headless),
+  `ask` fails closed. While the prompt is open the session is in the same
+  _user-wait_ state as `ask_user`: the tool call’s timeout re-arms and the
+  session’s concurrency slot is released until the prompt resolves.
+
+Precedence (highest wins, resolved **per scope** — so `python`, `typescript`
+and `dangerous` can each come from a different level):
+session override → env var → trusted repo settings → user settings → default.
+
+1. `/sandbox-session` override (in-memory, this session only — see below)
+2. `LITTLE_CODER_SANDBOX_PYTHON` / `LITTLE_CODER_SANDBOX_TYPESCRIPT` /
+   `LITTLE_CODER_SANDBOX_DANGEROUS` (`allow` | `deny` | `ask`)
+3. `<repo>/.pi/settings.json` → `little_coder.sandbox` — **only when the
+   project is trusted** (fail-closed, same trust gate as `bash_allow`)
+4. `~/.pi/agent/settings.json` → `little_coder.sandbox`
+5. the defaults above
+
+```json
+{
+  "little_coder": {
+    "sandbox": { "python": "ask", "typescript": "deny", "dangerous": "ask" }
+  }
+}
+```
+
+Or interactively: `/sandbox python ask` — persisted to the user settings
+file and effective on the very next command (no reload). Bare `/sandbox`
+prints the effective policies and where each one comes from (a
+session-scoped override is labeled `[session]`); a bad arg gets a usage
+error.
+
+#### Session-scoped overrides: `/sandbox-session`
+
+`/sandbox-session` does the same thing as `/sandbox` **without touching any
+settings file** — the override lives in memory for the current session only
+and is the highest-precedence level (it beats env vars and settings for this
+session):
+
+- `/sandbox-session python ask` — override `python` for this session
+  (effective on the very next command)
+- `/sandbox-session python default` — remove that one override (falls back
+  to env/settings/default)
+- `/sandbox-session reset` — clear all session overrides
+- bare `/sandbox-session` — show the active session overrides and the
+  resulting effective policies
+
+A forked or new session has a different session id, so it inherits none of
+them; they are also dropped when the session shuts down. Use it to relax or
+tighten a scope for the duration of a task (e.g. `/sandbox-session python
+allow` while driving an interactive interpreter) without rewriting your
+settings. `manual` mode still blocks anything not pre-approved outright.
+
+**Policies only tighten, never loosen.** A `deny`/`ask` family policy
+overrides even explicit `/allow` entries for that family — `/allow "python3 "`
+cannot resurrect python execution that the policy denies. `manual`
+permission mode still blocks anything not pre-approved outright (policies
+never loosen the gate, so no prompt is shown there).
+
+### `dangerous_tool` — the execution channel for denied commands
+
+When the gate blocks a bash call, the block message now directs the agent: _to
+have the user execute this command, call the tool `dangerous_tool` with the
+same command — it prompts 'Dangerous Command, Execute?' and, if approved,
+executes the command and returns its output._ (The old wording told agents to
+`ask_user`; that only asks, it never executes.)
+
+- `dangerous_tool { command, timeout? }` — prompts with the same **“Dangerous
+  Command, Execute?”** title and rings the same attention bell as `ask_user`;
+  on approval it runs the command via pi's standard local shell operations
+  (identical shell/env semantics to the bash tool) and returns the output,
+  tail-truncated exactly like the bash tool (the full output is saved to a
+  file in `/tmp` and the truncation footer names it). Execution is capped at
+  30 minutes unless a shorter `timeout` (seconds) is given. Non-zero exits,
+  denials, and execution failures come back as tool errors so the agent
+  adapts instead of retrying.
+- The command is re-checked by the security extension's gates exactly like a
+  bash call: destructive patterns still prompt/block, and writes to protected
+  paths (`.env`, keys, `.git`, …) are blocked — the tool's own approval does
+  not weaken them. A command that matches a destructive pattern gets the
+  security layer's confirm **and** this tool's prompt — two prompts, exactly
+  as the same command would get via `bash`.
+- Headless (no UI): the tool fails with an explicit error and does NOT
+  execute — approval is the point.
+- **Subagents have no UI either**, so `dangerous_tool` fails closed in child
+  runs (and an `ask` policy on a bash call does the same): a delegated run
+  cannot surface a prompt, and its model must route around the blocked
+  command. For delegation-heavy workflows (subagent pipelines, CI, e2e),
+  pre-approve the families the children actually need —
+  `little_coder.sandbox.python` / `typescript` set to `allow` in the global
+  settings, or `LITTLE_CODER_SANDBOX_PYTHON=allow` /
+  `LITTLE_CODER_SANDBOX_TYPESCRIPT=allow` in the environment — instead of
+  letting children dead-end on `ask`.
+- While the prompt is open the session is in the same _user-wait_ state as
+  `ask_user`: the concurrency extension releases the session slot while the
+  prompt is up (the wait lands mid-call — it is marker-driven, re-acquiring
+  the slot when the prompt resolves; if the prompt never appears the slot is
+  simply kept) and the tool is on the tool-timeout's human-wait exclusion
+  list (waiting on a human is not waiting on CPU).
 
 ---
 

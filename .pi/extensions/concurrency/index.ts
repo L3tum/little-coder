@@ -16,6 +16,7 @@ import {
   lostPendingPromptsAsync,
   recordPendingPrompt,
 } from "../_shared/pending-prompt-outbox.mjs";
+import { humanWaitActiveFor } from "../_shared/human-wait.mjs";
 import { isSubagentProcess } from "../_shared/subagent-process.ts";
 
 // Global max-concurrency gate for TOP-LEVEL session requests.
@@ -47,6 +48,21 @@ import { isSubagentProcess } from "../_shared/subagent-process.ts";
 //   - the marker's userWaitDepth counts in-flight user-wait calls (parallel
 //     tool calls in one turn): the slot is released at the FIRST start and
 //     re-acquired only when the LAST of them ends.
+//
+// GATE-PROMPT TOOLS (dangerous_tool): the wait lands MID-CALL — the tool
+// prompts, then EXECUTES (up to 30 minutes). Releasing at start would
+// under-count the pool while the approved command runs; holding until end
+// would hold a slot through a human wait that is unbounded by design. So
+// these tools go through the GATE WATCHER instead of the immediate start
+// release: a 1 s tick (unref'd, only armed while such a call is pending)
+// checks the per-process human-wait marker (the shared marker file the
+// prompt owner writes around its confirm, keyed by this toolCallId) and
+// releases the slot the moment the prompt is UP, then re-acquires it the
+// moment the prompt RESOLVES (marker cleared) — so the slot is free exactly
+// while the run blocks on a human, and held for the whole execution phase
+// after. If the prompt never goes up (no-UI early error, or a prompt that
+// resolved before the first tick) the slot was never released and the call
+// simply ends as usual (conservative: holding is always safe).
 //
 // The slot owner pid is THIS (top-level) pi process. A subagent process's
 // own work is already counted by its PARENT's runAgent subagent slot, so
@@ -343,69 +359,68 @@ export default function (pi: ExtensionAPI) {
   // ── user-wait slot release / re-acquire ──────────────────────────────────
   // See the module header: while the run blocks on a user-wait tool call
   // (human feedback pending) it holds NO slot; the slot comes back (bounded
-  // queue wait) when the call returns. Both handlers are awaited by pi's
-  // event dispatch, so the re-acquire genuinely holds the run back until a
-  // slot frees (or the bounded wait degrades to run-anyway).
+  // queue wait) when the call returns (or — for gate-prompt tools — when
+  // the PROMPT resolves). Both handlers are awaited by pi's event dispatch,
+  // so the re-acquire genuinely holds the run back until a slot frees (or
+  // the bounded wait degrades to run-anyway).
 
-  pi.on("tool_execution_start", async (event, ctx) => {
-    // Subagent processes hold no session slot (same guard as
-    // before_agent_start) — nothing to release here.
-    if (isSubagentProcess()) return;
-    const toolName = typeof event.toolName === "string" ? event.toolName : "";
-    // Re-read the setting on every call (unmemoized, like the other
-    // concurrency readers): a live settings edit applies to the NEXT
-    // user-wait tool call, not just the next process start.
-    if (!readUserWaitTools().includes(toolName)) return;
-    // The ACTIVE run is the stack's TOP (see the heldSlots note above: a
-    // phantom overlap run acquires LAST and settles FIRST, so any in-flight
-    // tool call belongs to the top marker).
-    const marker = heldSlots[heldSlots.length - 1];
-    if (!marker) return;
-    if (marker.slotId === null) {
-      // Holds nothing: either already released for an EARLIER user-wait
-      // call in this run (a parallel tool call in the same turn — count
-      // this one so the re-acquire waits for IT too) or a degraded run
-      // (depth 0 — nothing was ever released, track nothing).
-      if (marker.userWaitDepth > 0) {
-        marker.userWaitDepth += 1;
-        userWaitCalls.set(event.toolCallId, marker);
-      }
-      return;
-    }
-    if (marker.userWaitDepth > 0) return; // invariant: depth > 0 ⟺ slotId null
-    // The slot is on LOAN to a subagent (a parallel fan-out): releasing it
-    // would drop the child's accounting (the child would run uncounted).
-    // Keep holding — the release is simply skipped (conservative; it only
-    // forgoes the optimization in that rare parallel case). Known accepted
-    // race: this lock-free check and the locked releaseSlot below are not
-    // atomic, so a sibling process could win the borrow in that gap and the
-    // release would then drop the whole entry — the child runs uncounted
-    // (under-count, the safe direction), same advisory class as
-    // isSlotLendable.
-    if (isSlotBorrowed(marker.slotId)) return;
-    // Synchronous claim BEFORE the first await (single-threaded → atomic):
-    // a parallel user-wait start can only ever see the released state, so
-    // two starts can never double-release (releaseSlot would be a no-op on
-    // the second, but the depth bookkeeping must be exact).
-    marker.userWaitDepth = 1;
-    userWaitCalls.set(event.toolCallId, marker);
-    const slotId = marker.slotId;
-    marker.slotId = null;
-    repointLendableSlot(slotId);
-    await releaseSlot(slotId);
-    if (ctx.hasUI) {
-      ctx.ui.notify(
-        `Waiting for user feedback (${toolName}) — concurrency slot released; re-acquiring when the tool returns.`,
-        "info",
-      );
-    }
-  });
+  // Gate-prompt tools: the user wait lands MID-CALL (the tool prompts, then
+  // executes). Their slot handling goes through the gate watcher below
+  // instead of the immediate start-release — see the header's GATE-PROMPT
+  // TOOLS note. (dangerous_tool's prompt is written by the permission-gate
+  // extension's human-wait marker, keyed by this toolCallId.)
+  const GATE_PROMPT_TOOLS: ReadonlySet<string> = new Set(["dangerous_tool"]);
+  const GATE_WAIT_TICK_MS = 1000;
 
-  pi.on("tool_execution_end", async (event, ctx) => {
-    if (isSubagentProcess()) return;
-    const marker = userWaitCalls.get(event.toolCallId);
-    if (!marker) return; // start was not counted (see userWaitCalls note)
-    userWaitCalls.delete(event.toolCallId);
+  /**
+   * A registered gate-prompt call. `state` transitions (every transition is
+   * a SYNCHRONOUS claim — single-threaded → atomic, so the tick and the end
+   * handler can never both release or both re-acquire for one call):
+   *   awaiting-prompt → prompt-released  (the tick saw the human-wait marker
+   *                                            and claimed the release)
+   *   awaiting-prompt → piggybacked      (the slot was already released for an
+   *                                            EARLIER user-wait call in this
+   *                                            run — this one rides its re-acquire)
+   *   prompt-released → reacquiring      (the prompt resolved — marker cleared
+   *                                            by the prompt owner — or the end
+   *                                            event arrived; the re-acquire
+   *                                            is in flight)
+   */
+  interface GateWaitCall {
+    toolCallId: string;
+    toolName: string;
+    marker: HeldSlot;
+    ctx: ExtensionContext;
+    state: "awaiting-prompt" | "prompt-released" | "piggybacked" | "reacquiring";
+  }
+  const gateWaitCalls = new Map<string, GateWaitCall>();
+  let gateWaitTimer: ReturnType<typeof setInterval> | undefined;
+
+  function startGateTick(): void {
+    if (gateWaitTimer) return;
+    gateWaitTimer = setInterval(() => tickGateWaits(), GATE_WAIT_TICK_MS);
+    gateWaitTimer.unref?.();
+  }
+
+  function stopGateTickIfIdle(): void {
+    if (gateWaitCalls.size === 0 && gateWaitTimer) {
+      clearInterval(gateWaitTimer);
+      gateWaitTimer = undefined;
+    }
+  }
+
+  /**
+   * The re-acquire half of the user-wait release (extracted from the end
+   * handler): decodes the depth bookkeeping, then queues behind other
+   * agents for the slot until the bounded wait gives up (degrade to
+   * run-anyway). The CALLER has already claimed the transition
+   * synchronously (depth is this call's to release); a run that settled
+   * mid-queue drops the fresh slot (nobody would release it).
+   */
+  async function reacquireAfterUserWait(
+    marker: HeldSlot,
+    ctx: ExtensionContext,
+  ): Promise<void> {
     // The run settled while the tool was in flight (an abort): its marker is
     // off the stack and no settle is left to release anything we re-acquire
     // — skip, or the fresh slot would leak until process death.
@@ -449,6 +464,169 @@ export default function (pi: ExtensionAPI) {
     // until process death reaps the stale entry by pid liveness. Rare ×
     // rare; it shrinks pool capacity rather than over-admitting or hanging
     // (same backstop class as the dead-pid reaper documented module-wide).
+  }
+
+  /**
+   * One gate-watcher tick: for each registered gate-prompt call, check the
+   * per-process human-wait marker (the file the prompt owner writes around
+   * its confirm, keyed by the toolCallId) and move the call along:
+   *   - prompt appeared  → release the slot (the run holds nothing while the
+   *                        human decides);
+   *   - prompt resolved  (marker cleared) → re-acquire the slot (the
+   *                        execution phase after an approval is held work,
+   *                        and a denial ends the call on the next tick's end
+   *                        event anyway).
+   * If the marker never appears (no-UI early error, or a prompt that
+   * resolved before the first tick) the slot was never released — the end
+   * handler finishes the bookkeeping, and holding is always safe.
+   */
+  function tickGateWaits(): void {
+    for (const call of [...gateWaitCalls.values()]) {
+      // The run settled (abort/settle popped its marker): nothing to release
+      // or re-acquire — agent_settled's cleanup owns the rest.
+      if (!heldSlots.includes(call.marker)) {
+        gateWaitCalls.delete(call.toolCallId);
+        continue;
+      }
+      if (call.state === "awaiting-prompt") {
+        if (!humanWaitActiveFor(call.toolCallId)) continue; // prompt not up yet
+        const m = call.marker;
+        if (m.userWaitDepth > 0 || m.slotId === null) {
+          // The slot is already released for an EARLIER user-wait call in
+          // this run (or this is a degraded run that never held one) — ride
+          // that call's re-acquire; release nothing, re-acquire nothing.
+          call.state = "piggybacked";
+          continue;
+        }
+        // Still on LOAN to a subagent this tick: releasing would drop the
+        // child's accounting — retry on the NEXT tick instead (a borrow can
+        // end mid-prompt, and holding is the safe direction). Same advisory
+        // race class as the start handler's lock-free borrow check.
+        if (isSlotBorrowed(m.slotId)) continue;
+        // Synchronous claim BEFORE any await (single-threaded → atomic): the
+        // end handler can only ever see a post-claim state, so release and
+        // re-acquire each happen exactly once.
+        m.userWaitDepth = 1;
+        const slotId = m.slotId;
+        m.slotId = null;
+        call.state = "prompt-released";
+        repointLendableSlot(slotId);
+        void releaseSlot(slotId).catch(() => {
+          /* release failures degrade to over-holding — the safe direction */
+        });
+        if (call.ctx.hasUI) {
+          call.ctx.ui.notify(
+            `Waiting for user feedback (${call.toolName}) — concurrency slot released; re-acquiring when the prompt resolves.`,
+            "info",
+          );
+        }
+      } else if (call.state === "prompt-released") {
+        // The marker is gone: the prompt owner cleared it in its finally
+        // (approved, denied, or aborted — the wait is over either way).
+        if (humanWaitActiveFor(call.toolCallId)) continue;
+        call.state = "reacquiring"; // synchronous claim — the end event now no-ops
+        void reacquireAfterUserWait(call.marker, call.ctx).catch(() => {
+          /* a failed re-acquire degrades to running uncounted (acquireSlot never throws: it degrades) */
+        });
+      }
+      // "piggybacked" / "reacquiring": nothing to do this tick.
+    }
+    stopGateTickIfIdle();
+  }
+
+  pi.on("tool_execution_start", async (event, ctx) => {
+    // Subagent processes hold no session slot (same guard as
+    // before_agent_start) — nothing to release here.
+    if (isSubagentProcess()) return;
+    const toolName = typeof event.toolName === "string" ? event.toolName : "";
+    // Re-read the setting on every call (unmemoized, like the other
+    // concurrency readers): a live settings edit applies to the NEXT
+    // user-wait tool call, not just the next process start.
+    if (!readUserWaitTools().includes(toolName)) return;
+    // The ACTIVE run is the stack's TOP (see the heldSlots note above: a
+    // phantom overlap run acquires LAST and settles FIRST, so any in-flight
+    // tool call belongs to the top marker).
+    const marker = heldSlots[heldSlots.length - 1];
+    if (!marker) return;
+    // GATE-PROMPT TOOLS: the wait is mid-call — register with the watcher
+    // instead of releasing now (see the header's GATE-PROMPT TOOLS note).
+    if (GATE_PROMPT_TOOLS.has(toolName)) {
+      if (gateWaitCalls.has(event.toolCallId))
+        return; // defensive: never double-register
+      gateWaitCalls.set(event.toolCallId, {
+        toolCallId: event.toolCallId,
+        toolName,
+        marker,
+        ctx,
+        state: "awaiting-prompt",
+      });
+      startGateTick();
+      return;
+    }
+    if (marker.slotId === null) {
+      // Holds nothing: either already released for an EARLIER user-wait
+      // call in this run (a parallel tool call in the same turn — count
+      // this one so the re-acquire waits for IT too) or a degraded run
+      // (depth 0 — nothing was ever released, track nothing).
+      if (marker.userWaitDepth > 0) {
+        marker.userWaitDepth += 1;
+        userWaitCalls.set(event.toolCallId, marker);
+      }
+      return;
+    }
+    if (marker.userWaitDepth > 0) return; // invariant: depth > 0 ⟺ slotId null
+    // The slot is on LOAN to a subagent (a parallel fan-out): releasing it
+    // would drop the child's accounting (the child would run uncounted).
+    // Keep holding — the release is simply skipped (conservative; it only
+    // forgoes the optimization in that rare parallel case). Known accepted
+    // race: this lock-free check and the locked releaseSlot below are not
+    // atomic, so a sibling process could win the borrow in that gap and the
+    // release would then drop the whole entry — the child runs uncounted
+    // (under-count, the safe direction), same advisory class as
+    // isSlotLendable.
+    if (isSlotBorrowed(marker.slotId)) return;
+    // Synchronous claim BEFORE the first await (single-threaded → atomic):
+    // a parallel user-wait start can only ever see the released state, so
+    // two starts can never double-release (releaseSlot would be a no-op on
+    // the second, but the depth bookkeeping must be exact).
+    marker.userWaitDepth = 1;
+    userWaitCalls.set(event.toolCallId, marker);
+    const slotId = marker.slotId;
+    marker.slotId = null;
+    repointLendableSlot(slotId);
+    await releaseSlot(slotId);
+    if (ctx.hasUI) {
+      ctx.ui.notify(
+        `Waiting for user feedback (${toolName}) — concurrency slot released; re-acquiring when the tool returns.`,
+        "info",
+      );
+    }
+  });
+
+  pi.on("tool_execution_end", async (event, ctx) => {
+    if (isSubagentProcess()) return;
+    const gateCall = gateWaitCalls.get(event.toolCallId);
+    if (gateCall) {
+      gateWaitCalls.delete(event.toolCallId);
+      // The call finished: the prompt owner has already cleared the marker
+      // in its finally (approved, denied, or aborted — endHumanWait runs on
+      // every path), or the prompt never went up. If we released the slot
+      // for the prompt, claim the re-acquire now (the tick no-ops on the
+      // claimed state); if the prompt never appeared, the slot was never
+      // released — nothing to do (conservative). "reacquiring" means the
+      // tick already claimed it — the re-acquire is in flight; "piggybacked"
+      // rides the earlier call's re-acquire.
+      if (gateCall.state === "prompt-released") {
+        gateCall.state = "reacquiring";
+        await reacquireAfterUserWait(gateCall.marker, gateCall.ctx);
+      }
+      stopGateTickIfIdle();
+      return;
+    }
+    const marker = userWaitCalls.get(event.toolCallId);
+    if (!marker) return; // start was not counted (see userWaitCalls note)
+    userWaitCalls.delete(event.toolCallId);
+    await reacquireAfterUserWait(marker, ctx);
   });
 
   pi.on("agent_settled", async () => {
@@ -461,6 +639,14 @@ export default function (pi: ExtensionAPI) {
       for (const [id, marker] of userWaitCalls) {
         if (marker === held) userWaitCalls.delete(id);
       }
+      // Same for gate-prompt calls: a settled run's pending gate watcher
+      // entries are dead (its marker is off the stack, so there is nothing
+      // to release or re-acquire — the tick's heldSlots check would drop
+      // them within a second, but a settle is the authoritative point).
+      for (const [id, call] of gateWaitCalls) {
+        if (call.marker === held) gateWaitCalls.delete(id);
+      }
+      stopGateTickIfIdle();
       // Pending-prompt outbox: a SETTLED run definitely persisted its user
       // message (the message_end dispatch — the only persistence point —
       // precedes any model work), so the durable record is done: clear it.

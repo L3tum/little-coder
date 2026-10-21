@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   mkdtempSync,
+  mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -9,6 +11,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// Shared human-wait marker (per-process, file-backed): the dangerous_tool
+// prompt must leave no stale wait behind, and the marker is the seam the
+// tool-timeout / concurrency extensions react to.
+import { readHumanWaits } from "../_shared/human-wait.mjs";
+
+// Audio is never allowed to touch real terminals/sound devices in tests:
+// the bell + attention cue is asserted on the mocked playCue instead.
+vi.mock("../audio-clues/index.ts", () => ({
+  playCue: vi.fn(),
+  readAudioCluesSettings: vi.fn(() => ({})),
+}));
+import * as audio from "../audio-clues/index.ts";
 
 // Factory-level tests: invoke the default export with a fake
 // ExtensionAPI and drive the registered commands/handlers end-to-end.
@@ -25,20 +39,54 @@ describe("permission-gate factory (extension registration + handlers)", () => {
   let pi: any;
   let handlers: Map<string, any[]>;
   let commands: Record<string, any>;
+  let tools: Record<string, any>;
   let agentDir: string;
   let pkgRoot: string;
   let projectCwd: string;
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
   const prevPkgRoot = process.env.LITTLE_CODER_PKG_ROOT;
   const prevEnv = process.env.LITTLE_CODER_BASH_ALLOW;
+  // Hermetic sandbox policies: the tests assert the stock defaults, so any
+  // outer LITTLE_CODER_SANDBOX_* (e.g. a CI run with =allow) must not leak
+  // in — snapshotted here, deleted in beforeEach, restored in afterEach.
+  const SANDBOX_ENV_KEYS = [
+    "LITTLE_CODER_SANDBOX_PYTHON",
+    "LITTLE_CODER_SANDBOX_TYPESCRIPT",
+    "LITTLE_CODER_SANDBOX_DANGEROUS",
+  ] as const;
+  const prevSandboxEnv: Record<string, string | undefined> = {};
+  for (const k of SANDBOX_ENV_KEYS) prevSandboxEnv[k] = process.env[k];
+
+  // Minimal structural mock: callable + the vitest mock surface the tests
+  // touch (`.mock.calls`, `mockClear()`, `mockResolvedValue()`) — a vitest
+  // `vi.fn()` satisfies it (no vitest Mock generic needed). Annotated so
+  // the test-only `ctx.mode = "tui"` (and friends) pass the LSP/typecheck.
+  type TestFn = {
+    (...args: any[]): any;
+    mock: { calls: unknown[][] };
+    mockClear: () => void;
+    mockResolvedValue: (value: any) => any;
+  };
 
   function makeCtx(
     options: {
       hasUI?: boolean;
       messages?: string[];
+      sessionId?: string;
     } = {},
-  ) {
+  ): {
+    cwd: string;
+    hasUI: boolean;
+    mode?: string;
+    ui: { notify: TestFn; confirm: TestFn; select: TestFn };
+    sessionManager: {
+      getSessionId: () => string;
+      getCwd: () => string;
+      getSessionFile: () => null;
+    };
+  } {
     const messages = options.messages ?? [];
+    const sessionId = options.sessionId ?? "session-1";
     return {
       cwd: projectCwd,
       hasUI: options.hasUI ?? true,
@@ -46,6 +94,11 @@ describe("permission-gate factory (extension registration + handlers)", () => {
         notify: vi.fn((message: string) => messages.push(message)),
         confirm: vi.fn().mockResolvedValue(false),
         select: vi.fn().mockResolvedValue(null),
+      },
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getCwd: () => projectCwd,
+        getSessionFile: () => null,
       },
     };
   }
@@ -61,6 +114,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     process.env.PI_CODING_AGENT_DIR = agentDir;
     process.env.LITTLE_CODER_PKG_ROOT = pkgRoot;
     if (prevEnv === undefined) delete process.env.LITTLE_CODER_BASH_ALLOW;
+    for (const k of SANDBOX_ENV_KEYS) delete process.env[k];
 
     vi.resetModules();
     mod = await import("./index.js");
@@ -69,12 +123,16 @@ describe("permission-gate factory (extension registration + handlers)", () => {
 
     handlers = new Map();
     commands = {};
+    tools = {};
     pi = {
       on: vi.fn((event: string, handler: any) => {
         handlers.set(event, [...(handlers.get(event) ?? []), handler]);
       }),
       registerCommand: vi.fn((name: string, def: any) => {
         commands[name] = def;
+      }),
+      registerTool: vi.fn((tool: any) => {
+        tools[tool.name] = tool;
       }),
       sendUserMessage: vi.fn(),
     };
@@ -88,23 +146,36 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
     if (prevEnv === undefined) delete process.env.LITTLE_CODER_BASH_ALLOW;
     else process.env.LITTLE_CODER_BASH_ALLOW = prevEnv;
+    for (const k of SANDBOX_ENV_KEYS)
+      if (prevSandboxEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = prevSandboxEnv[k];
     rmSync(agentDir, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
 
-  it("registers the three commands and session_start + tool_call handlers", () => {
+  it("registers the five commands, the dangerous_tool tool, and the session/tool handlers", () => {
     extension(pi);
     expect(Object.keys(commands).sort()).toEqual([
       "allow",
       "deny",
+      "sandbox",
+      "sandbox-session",
       "workspace-permissions",
     ]);
+    expect(Object.keys(tools).sort()).toEqual(["dangerous_tool"]);
     expect(handlers.get("session_start")).toHaveLength(1);
+    expect(handlers.get("session_shutdown")).toHaveLength(1);
     expect(handlers.get("tool_call")).toHaveLength(1);
   });
 
   it("tool_call auto mode: blocks non-whitelisted bash, passes builtin ls", async () => {
+    // dangerous: deny (the pre-ask default) — the out-of-box behavior is
+    // now 'ask', which is covered in the sandbox describe below.
+    writeFileSync(
+      join(agentDir, "settings.json"),
+      JSON.stringify({ little_coder: { sandbox: { dangerous: "deny" } } }),
+    );
     extension(pi);
     const ctx = makeCtx();
     const toolCall = handlers.get("tool_call")![0];
@@ -510,6 +581,794 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       const { w, d } = await classifyBoth({ file_path: externalPath });
       expect(w).toMatchObject({ block: true });
       expect(d).toMatchObject({ block: true });
+    });
+  });
+
+  describe("sandbox policies end-to-end (handler level)", () => {
+    function writeGlobalSettings(obj: unknown): void {
+      writeFileSync(join(agentDir, "settings.json"), JSON.stringify(obj));
+    }
+
+    it("auto mode: the stock default (no settings) is ask for every scope", async () => {
+      // no settings file — DEFAULT_SANDBOX_POLICIES is all-ask
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const toolCall = handlers.get("tool_call")![0];
+      expect(await fireToolCall(toolCall, "python3 x.py", ctx)).toBeUndefined();
+      expect(await fireToolCall(toolCall, "tsc --noEmit", ctx)).toBeUndefined();
+      expect(await fireToolCall(toolCall, "rm -rf /", ctx)).toBeUndefined();
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(3);
+      expect(ctx.ui.confirm).toHaveBeenCalledWith(
+        "Dangerous Command, Execute?",
+        expect.stringContaining("$ python3 x.py"),
+      );
+      // pre-approved builtins still run without a prompt
+      expect(await fireToolCall(toolCall, "git status", ctx)).toBeUndefined();
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(3);
+    });
+
+    it("auto mode: dangerous=ask prompts 'Dangerous Command, Execute?' and lets an approved command through", async () => {
+      writeGlobalSettings({
+        little_coder: { sandbox: { dangerous: "ask" } },
+      });
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const toolCall = handlers.get("tool_call")![0];
+      const res = await fireToolCall(toolCall, "rm -rf /", ctx);
+      expect(res).toBeUndefined(); // not blocked → pi will execute
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+      expect(ctx.ui.confirm).toHaveBeenCalledWith(
+        "Dangerous Command, Execute?",
+        expect.stringContaining("$ rm -rf /"),
+      );
+    });
+
+    it("auto mode: the ask prompt rings the same attention cue as ask_user (TUI only)", async () => {
+      writeGlobalSettings({
+        little_coder: { sandbox: { dangerous: "ask" } },
+      });
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(false);
+      const toolCall = handlers.get("tool_call")![0];
+      await fireToolCall(toolCall, "rm -rf /", ctx);
+      expect(audio.playCue).toHaveBeenCalledWith(
+        "attention",
+        expect.anything(),
+        ctx,
+      );
+      // non-TUI (e.g. headless renderers): no cue attempt
+      (audio.playCue as ReturnType<typeof vi.fn>).mockClear();
+      const ctx2 = makeCtx();
+      ctx2.ui.confirm = vi.fn().mockResolvedValue(false);
+      await fireToolCall(toolCall, "rm -rf /", ctx2);
+      expect(audio.playCue).not.toHaveBeenCalled();
+    });
+
+    it("auto mode: dangerous=ask denied → blocked with a user-denied reason", async () => {
+      writeGlobalSettings({
+        little_coder: { sandbox: { dangerous: "ask" } },
+      });
+      extension(pi);
+      const ctx = makeCtx(); // confirm → false by default
+      const toolCall = handlers.get("tool_call")![0];
+      const res = await fireToolCall(toolCall, "rm -rf /", ctx);
+      expect(res).toMatchObject({ block: true });
+      expect(res.reason).toContain("user denied execution");
+    });
+
+    it("auto mode: dangerous=ask with no UI → fail-closed block (no prompt possible)", async () => {
+      writeGlobalSettings({
+        little_coder: { sandbox: { dangerous: "ask" } },
+      });
+      extension(pi);
+      const ctx = makeCtx({ hasUI: false });
+      const toolCall = handlers.get("tool_call")![0];
+      const res = await fireToolCall(toolCall, "rm -rf /", ctx);
+      expect(res).toMatchObject({ block: true });
+      expect(res.reason).toContain("no UI available");
+    });
+
+    it("auto mode: python=deny blocks python3 with a policy reason pointing at dangerous_tool", async () => {
+      writeGlobalSettings({
+        little_coder: { sandbox: { python: "deny" } },
+      });
+      extension(pi);
+      const ctx = makeCtx();
+      const toolCall = handlers.get("tool_call")![0];
+      const res = await fireToolCall(toolCall, "python3 x.py", ctx);
+      expect(res).toMatchObject({ block: true });
+      expect(res.reason).toContain("python sandbox policy");
+      expect(res.reason).toContain("dangerous_tool");
+      // the rest of the safe list is untouched
+      expect(await fireToolCall(toolCall, "ls", ctx)).toBeUndefined();
+    });
+
+    it("manual mode: policies never loosen the gate — ask does not prompt", async () => {
+      writeGlobalSettings({
+        little_coder: { sandbox: { dangerous: "ask" } },
+      });
+      process.env.LITTLE_CODER_PERMISSION_MODE = "manual";
+      try {
+        extension(pi);
+        const ctx = makeCtx();
+        const toolCall = handlers.get("tool_call")![0];
+        const res = await fireToolCall(toolCall, "rm -rf /", ctx);
+        expect(res).toMatchObject({ block: true });
+        expect(res.reason).toContain("manual permission mode");
+        expect(ctx.ui.confirm).not.toHaveBeenCalled();
+      } finally {
+        delete process.env.LITTLE_CODER_PERMISSION_MODE;
+      }
+    });
+
+    it("non-default policies get a one-time transparency notice (per session)", async () => {
+      writeGlobalSettings({
+        little_coder: { sandbox: { typescript: "deny" } },
+      });
+      extension(pi);
+      const ctx = makeCtx();
+      const messages: string[] = [];
+      ctx.ui.notify = vi.fn((m: string) => messages.push(m));
+      const toolCall = handlers.get("tool_call")![0];
+      await fireToolCall(toolCall, "git status", ctx);
+      await fireToolCall(toolCall, "git status", ctx); // same session → no repeat
+      const notices = messages.filter((m) =>
+        m.includes("sandbox policies active"),
+      );
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toContain("typescript=deny");
+    });
+
+    it("stock (default) policies stay quiet — no notice", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      const messages: string[] = [];
+      ctx.ui.notify = vi.fn((m: string) => messages.push(m));
+      const toolCall = handlers.get("tool_call")![0];
+      await fireToolCall(toolCall, "git status", ctx);
+      expect(messages.some((m) => m.includes("sandbox policies active"))).toBe(
+        false,
+      );
+    });
+  });
+
+  describe("/sandbox command", () => {
+    it("persists the policy to the global settings file and applies it immediately", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      await commands.sandbox.handler("python deny", ctx);
+      const raw = JSON.parse(
+        readFileSync(join(agentDir, "settings.json"), "utf-8"),
+      );
+      expect(raw.little_coder.sandbox.python).toBe("deny");
+      // no reload needed: the very next bash call uses the new policy
+      const toolCall = handlers.get("tool_call")![0];
+      const res = await fireToolCall(toolCall, "python3 x.py", ctx);
+      expect(res).toMatchObject({ block: true });
+      expect(res.reason).toContain("python sandbox policy");
+    });
+
+    it("supports typescript and dangerous scopes and the allow value", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      await commands.sandbox.handler("typescript ask", ctx);
+      await commands.sandbox.handler("dangerous allow", ctx);
+      const raw = JSON.parse(
+        readFileSync(join(agentDir, "settings.json"), "utf-8"),
+      );
+      expect(raw.little_coder.sandbox).toEqual({
+        typescript: "ask",
+        dangerous: "allow",
+      });
+    });
+
+    it("rejects unknown scopes and values with a usage error", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      await commands.sandbox.handler("ruby allow", ctx);
+      expect(ctx.ui.notify).toHaveBeenCalledWith(
+        expect.stringContaining("Usage: /sandbox"),
+        "error",
+      );
+      await commands.sandbox.handler("python sometimes", ctx);
+      expect(ctx.ui.notify).toHaveBeenCalledWith(
+        expect.stringContaining("Usage: /sandbox"),
+        "error",
+      );
+      expect(existsSync(join(agentDir, "settings.json"))).toBe(false);
+    });
+
+    it("with no args, prints the effective policies and their sources", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      await commands.sandbox.handler("", ctx);
+      const shown = ctx.ui.notify.mock.calls[0]?.[0] as string;
+      expect(shown).toContain("sandbox policies:");
+      expect(shown).toContain("python=ask [default]");
+      expect(shown).toContain("typescript=ask [default]");
+      expect(shown).toContain("dangerous=ask [default]");
+    });
+  });
+
+  describe("/sandbox-session: session-scoped overrides", () => {
+    it("python allow (session) stops the ask prompt for the python family only", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      await commands["sandbox-session"].handler("python allow", ctx);
+      const toolCall = handlers.get("tool_call")![0];
+      // python family: pre-approved now — no prompt
+      expect(await fireToolCall(toolCall, "python3 x.py", ctx)).toBeUndefined();
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
+      // dangerous scope: stock ask default still prompts
+      expect(await fireToolCall(toolCall, "rm -rf /", ctx)).toBeUndefined();
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+      expect(ctx.ui.confirm).toHaveBeenCalledWith(
+        "Dangerous Command, Execute?",
+        expect.stringContaining("$ rm -rf /"),
+      );
+    });
+
+    it("is NOT persisted and does not leak to other sessions", async () => {
+      extension(pi);
+      const ctx = makeCtx(); // session-1
+      await commands["sandbox-session"].handler("python allow", ctx);
+      expect(existsSync(join(agentDir, "settings.json"))).toBe(false);
+      // a different session in the same process does not inherit the override
+      const other = makeCtx({ sessionId: "session-2" });
+      other.mode = "tui";
+      other.ui.confirm = vi.fn().mockResolvedValue(true);
+      const toolCall = handlers.get("tool_call")![0];
+      expect(
+        await fireToolCall(toolCall, "python3 x.py", other),
+      ).toBeUndefined();
+      expect(other.ui.confirm).toHaveBeenCalledTimes(1); // still asks
+    });
+
+    it("beats env vars for this session (session > env > settings > default)", async () => {
+      process.env.LITTLE_CODER_SANDBOX_PYTHON = "deny";
+      try {
+        extension(pi);
+        const ctx = makeCtx();
+        ctx.mode = "tui";
+        ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+        await commands["sandbox-session"].handler("python ask", ctx);
+        const toolCall = handlers.get("tool_call")![0];
+        // env says deny (would block) — the session override wins → prompt,
+        // approved → runs
+        expect(
+          await fireToolCall(toolCall, "python3 x.py", ctx),
+        ).toBeUndefined();
+        expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+      } finally {
+        delete process.env.LITTLE_CODER_SANDBOX_PYTHON;
+      }
+    });
+
+    it("'default' removes one override; reset clears all", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const toolCall = handlers.get("tool_call")![0];
+      await commands["sandbox-session"].handler("python allow", ctx);
+      await commands["sandbox-session"].handler("typescript allow", ctx);
+      expect(await fireToolCall(toolCall, "python3 x.py", ctx)).toBeUndefined();
+      expect(await fireToolCall(toolCall, "tsc --noEmit", ctx)).toBeUndefined();
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
+      // clear one scope → that family asks again, the other stays allowed
+      await commands["sandbox-session"].handler("python default", ctx);
+      ctx.ui.confirm.mockClear();
+      expect(await fireToolCall(toolCall, "python3 x.py", ctx)).toBeUndefined();
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+      expect(await fireToolCall(toolCall, "tsc --noEmit", ctx)).toBeUndefined();
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+      // reset all → everything back to the stock ask default
+      await commands["sandbox-session"].handler("reset", ctx);
+      ctx.ui.confirm.mockClear();
+      expect(await fireToolCall(toolCall, "tsc --noEmit", ctx)).toBeUndefined();
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+    });
+
+    it("status: /sandbox-session reports overrides; /sandbox labels them [session]", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      await commands["sandbox-session"].handler("python allow", ctx);
+      await commands["sandbox-session"].handler("", ctx);
+      let shown = ctx.ui.notify.mock.calls.at(-1)?.[0] as string;
+      expect(shown).toContain("session overrides active: python=allow");
+      expect(shown).toContain("python=allow [session]");
+      expect(shown).toContain("typescript=ask [default]");
+      await commands.sandbox.handler("", ctx);
+      shown = ctx.ui.notify.mock.calls.at(-1)?.[0] as string;
+      expect(shown).toContain("python=allow [session]");
+      expect(shown).toContain("dangerous=ask [default]");
+    });
+
+    it("rejects bad args and never mutates on error", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      await commands["sandbox-session"].handler("python", ctx);
+      expect(ctx.ui.notify).toHaveBeenCalledWith(
+        expect.stringContaining("Usage:"),
+        "error",
+      );
+      await commands["sandbox-session"].handler("java allow", ctx);
+      expect(ctx.ui.notify).toHaveBeenLastCalledWith(
+        expect.stringContaining("Usage:"),
+        "error",
+      );
+      await commands["sandbox-session"].handler("python sometimes", ctx);
+      expect(ctx.ui.notify).toHaveBeenLastCalledWith(
+        expect.stringContaining("Usage:"),
+        "error",
+      );
+      await commands["sandbox-session"].handler("", ctx);
+      const shown = ctx.ui.notify.mock.calls.at(-1)?.[0] as string;
+      expect(shown).toContain("no session overrides");
+    });
+
+    it("session_shutdown drops the session's overrides", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      await commands["sandbox-session"].handler("python allow", ctx);
+      await handlers.get("session_shutdown")![0]({}, ctx);
+      await commands["sandbox-session"].handler("", ctx);
+      const shown = ctx.ui.notify.mock.calls.at(-1)?.[0] as string;
+      expect(shown).toContain("no session overrides");
+    });
+  });
+
+  describe("dangerous_tool", () => {
+    it("approval executes the command (real shell) and returns its output", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const res: any = await tools.dangerous_tool.execute(
+        "id1",
+        { command: "echo sandbox-tool-ok" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(res.isError).toBeFalsy();
+      expect(res.content[0].text).toContain("sandbox-tool-ok");
+      expect(ctx.ui.confirm).toHaveBeenCalledWith(
+        "Dangerous Command, Execute?",
+        expect.stringContaining("$ echo sandbox-tool-ok"),
+      );
+    });
+
+    it("denial → error result, command not executed", async () => {
+      extension(pi);
+      const ctx = makeCtx(); // confirm → false
+      const marker = join(projectCwd, "denied-marker.txt");
+      const res: any = await tools.dangerous_tool.execute(
+        "id2",
+        { command: `touch ${marker}` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(res.isError).toBe(true);
+      expect(res.content[0].text).toContain("denied");
+      expect(existsSync(marker)).toBe(false);
+    });
+
+    it("no UI (headless) → error result, command not executed", async () => {
+      extension(pi);
+      const ctx = makeCtx({ hasUI: false });
+      const res: any = await tools.dangerous_tool.execute(
+        "id3",
+        { command: "echo should-not-run" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(res.isError).toBe(true);
+      expect(res.content[0].text).toContain("no UI available");
+    });
+
+    it("missing command → error result", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      const res: any = await tools.dangerous_tool.execute(
+        "id4",
+        {},
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(res.isError).toBe(true);
+      expect(res.content[0].text).toContain("command is required");
+    });
+
+    it("non-zero exit → error result with the exit code", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const res: any = await tools.dangerous_tool.execute(
+        "id5",
+        { command: "exit 3" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(res.isError).toBe(true);
+      expect(String(res.content[0].text)).toBe(
+        "Command exited with code 3",
+      );
+    });
+
+    it("execution is capped by the per-call timeout (timeout:1 vs sleep 5)", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const res: any = await tools.dangerous_tool.execute(
+        "id-to",
+        { command: "sleep 5", timeout: 1 },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(res.isError).toBe(true);
+      expect(res.content[0].text).toContain(
+        "Command timed out after 1 seconds",
+      );
+    });
+
+    it("invalid timeout values fail with a clear message (not exec's 'Invalid timeout')", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      for (const bad of [0, -5]) {
+        const res: any = await tools.dangerous_tool.execute(
+          "id-badto",
+          { command: "echo should-not-run", timeout: bad },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(res.isError).toBe(true);
+        expect(res.content[0].text).toContain(
+          "timeout must be a finite number of seconds > 0",
+        );
+      }
+    });
+
+    it("truncated output persists the full log to /tmp and says so", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const res: any = await tools.dangerous_tool.execute(
+        "id-trunc",
+        { command: "seq 1 20000" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(res.isError).toBeFalsy();
+      expect(res.details.truncation).toBeTruthy();
+      expect(res.details.fullOutputPath).toBeTruthy();
+      expect(existsSync(res.details.fullOutputPath)).toBe(true);
+      const full = readFileSync(res.details.fullOutputPath, "utf-8");
+      expect(full).toContain("20000");
+      expect(res.content[0].text).toContain("Full output:");
+    });
+
+    it("empty output reports (no output)", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const res: any = await tools.dangerous_tool.execute(
+        "id-empty",
+        { command: "true" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(res.isError).toBeFalsy();
+      expect(res.content[0].text).toBe("(no output)");
+    });
+
+    it("PI_* session env + pi bin dir on PATH (bash-tool spawn parity)", async () => {
+      extension(pi);
+      const ctx = makeCtx(); // sessionManager.getSessionId() → "session-1"
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const res: any = await tools.dangerous_tool.execute(
+        "id-env",
+        { command: `echo "PI=$PI_SESSION_ID"; echo "FIRSTPATH=$(echo \"$PATH\" | cut -d: -f1)"` },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(res.isError).toBeFalsy();
+      const text = res.content[0].text;
+      expect(text).toContain("PI=session-1");
+      expect(text).toContain(`FIRSTPATH=${join(agentDir, "bin")}`);
+    });
+
+    it("honors the user's pi-settings shellCommandPrefix (bash-tool parity)", async () => {
+      mkdirSync(join(projectCwd, ".pi"), { recursive: true });
+      writeFileSync(
+        join(projectCwd, ".pi", "settings.json"),
+        JSON.stringify({ shellCommandPrefix: "export PREFIX_MARKER=from-settings" }),
+      );
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const res: any = await tools.dangerous_tool.execute(
+        "id-prefix",
+        { command: "echo $PREFIX_MARKER" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(res.isError).toBeFalsy();
+      expect(res.content[0].text).toContain("from-settings");
+    });
+
+    it("an exec failure (bad shellPath) surfaces as a tool error (execError branch)", async () => {
+      mkdirSync(join(projectCwd, ".pi"), { recursive: true });
+      const settingsPath = join(projectCwd, ".pi", "settings.json");
+      const previous = existsSync(settingsPath)
+        ? readFileSync(settingsPath, "utf8")
+        : null;
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({ shellPath: "/nonexistent/definitely-missing-shell" }),
+      );
+      try {
+        extension(pi);
+        const ctx = makeCtx();
+        ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+        const res: any = await tools.dangerous_tool.execute(
+          "id-badshell",
+          { command: "echo never-runs" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(res.isError).toBe(true);
+        // the spawn failure is surfaced verbatim (ENOENT names the shell)
+        expect(String(res.content[0].text)).toContain(
+          "/nonexistent/definitely-missing-shell",
+        );
+      } finally {
+        if (previous === null) rmSync(settingsPath, { force: true });
+        else writeFileSync(settingsPath, previous);
+      }
+    });
+
+    it("writes + clears the human-wait marker around the confirm prompt", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      let resolveConfirm: (v: boolean) => void;
+      ctx.ui.confirm = vi.fn(
+        () => new Promise<boolean>((r) => { resolveConfirm = r; }),
+      );
+      const p = tools.dangerous_tool.execute(
+        "mw-approved",
+        { command: "echo hi" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      // while the prompt is up, the marker names this in-flight call
+      await vi.waitFor(() => {
+        expect(readHumanWaits()?.waitIds).toContain("mw-approved");
+      });
+      resolveConfirm!(true);
+      await p;
+      const marker = readHumanWaits();
+      expect(marker === null || !marker.waitIds.includes("mw-approved")).toBe(
+        true,
+      );
+    });
+
+    it("clears the human-wait marker on denial too", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      let resolveConfirm: (v: boolean) => void;
+      ctx.ui.confirm = vi.fn(
+        () => new Promise<boolean>((r) => { resolveConfirm = r; }),
+      );
+      const p = tools.dangerous_tool.execute(
+        "mw-denied",
+        { command: "echo hi" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      await vi.waitFor(() => {
+        expect(readHumanWaits()?.waitIds).toContain("mw-denied");
+      });
+      resolveConfirm!(false);
+      const res: any = await p;
+      expect(res.isError).toBe(true);
+      const marker = readHumanWaits();
+      expect(marker === null || !marker.waitIds.includes("mw-denied")).toBe(
+        true,
+      );
+    });
+  });
+
+  describe("sandbox per-scope resolution (regression: whole-object shadowing)", () => {
+    function writeGlobalSandbox(sandbox: Record<string, string>) {
+      writeFileSync(
+        join(agentDir, "settings.json"),
+        JSON.stringify({ little_coder: { sandbox } }),
+      );
+    }
+    function writeProjectSandbox(sandbox: Record<string, string>) {
+      mkdirSync(join(projectCwd, ".pi"), { recursive: true });
+      writeFileSync(
+        join(projectCwd, ".pi", "settings.json"),
+        JSON.stringify({ little_coder: { sandbox } }),
+      );
+    }
+    function trustProject() {
+      writeFileSync(
+        join(agentDir, "trust.json"),
+        JSON.stringify({ [realpathSync(projectCwd)]: true }),
+      );
+    }
+    async function statusLine(): Promise<string> {
+      // the /sandbox status view: effective policies + per-scope sources
+      const messages: string[] = [];
+      const ctx = makeCtx({ messages });
+      await commands.sandbox.handler("", ctx);
+      return messages.find((m) => m.startsWith("sandbox policies:")) ?? "";
+    }
+
+    it("merges scopes PER SCOPE: project python + global dangerous apply independently", async () => {
+      writeGlobalSandbox({ dangerous: "deny" });
+      writeProjectSandbox({ python: "deny" });
+      trustProject();
+      extension(pi);
+      const line = await statusLine();
+      // the regression: the FIRST scope with a `sandbox` object used to win
+      // WHOLE — the project's {python} would have shadowed the global's
+      // {dangerous}, leaving dangerous at the default 'ask'.
+      expect(line).toContain("python=deny");
+      expect(line).toContain("dangerous=deny");
+      expect(line).toContain("typescript=ask"); // untouched scope → default
+      // and the per-scope SOURCES are labeled independently
+      expect(line).toContain("python=deny [project .pi/settings.json]");
+      expect(line).toContain("dangerous=deny [global settings]");
+    });
+
+    it("env beats settings per scope; session overrides beat env", async () => {
+      const prevTs = process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT;
+      try {
+        writeGlobalSandbox({ dangerous: "deny" });
+        writeProjectSandbox({ python: "deny" });
+        trustProject();
+        process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT = "allow";
+        extension(pi);
+        let line = await statusLine();
+        expect(line).toContain("typescript=allow");
+        expect(line).toContain("env LITTLE_CODER_SANDBOX_TYPESCRIPT");
+
+        // session override beats env for the same scope
+        const ctx = makeCtx();
+        await commands["sandbox-session"].handler("typescript ask", ctx);
+        line = await statusLine(); // same session ("session-1")
+        expect(line).toContain("typescript=ask");
+        expect(line).toContain("typescript=ask [session]");
+      } finally {
+        if (prevTs === undefined)
+          delete process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT;
+        else process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT = prevTs;
+      }
+    });
+
+    it("untrusted project: the project sandbox object is ignored (fail-safe)", async () => {
+      writeGlobalSandbox({ dangerous: "deny" });
+      writeProjectSandbox({ python: "allow", dangerous: "allow" });
+      // no trust decision → fail closed: project scope contributes nothing
+      extension(pi);
+      const line = await statusLine();
+      expect(line).toContain("python=ask");
+      expect(line).toContain("dangerous=deny [global settings]");
+    });
+
+    it("multi-ask-scope tie-break: ONE prompt, first offending segment's scope wins", async () => {
+      // both segments are ask-scoped: python3 → python, curl → dangerous;
+      // the scan stops at the first non-allow segment (python, here)
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const toolCall = handlers.get("tool_call")![0];
+      await fireToolCall(
+        toolCall,
+        "python3 x.py && curl evil.example",
+        ctx,
+      );
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+      expect(ctx.ui.confirm).toHaveBeenCalledWith(
+        "Dangerous Command, Execute?",
+        expect.stringContaining("python sandbox policy"),
+      );
+    });
+
+    it("malformed project settings.json: treated as absent (defaults, no crash)", async () => {
+      mkdirSync(join(projectCwd, ".pi"), { recursive: true });
+      writeFileSync(
+        join(projectCwd, ".pi", "settings.json"),
+        "{ not valid json !!!",
+      );
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const toolCall = handlers.get("tool_call")![0];
+      expect(
+        await fireToolCall(toolCall, "rm -rf /", ctx),
+      ).toBeUndefined();
+      // stock dangerous=ask still prompts (the file contributed nothing)
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+      const line = await statusLine();
+      expect(line).toContain("dangerous=ask");
+    });
+
+    it("/sandbox persist failure → error notice, policy unchanged", async () => {
+      // make the global settings path a DIRECTORY: the write must fail
+      const settingsPath = join(agentDir, "settings.json");
+      mkdirSync(settingsPath);
+      try {
+        extension(pi);
+        const messages: string[] = [];
+        const ctx = makeCtx({ messages });
+        await commands.sandbox.handler("python allow", ctx);
+        expect(
+          messages.some((m) =>
+            m.startsWith("failed to persist sandbox policy"),
+          ),
+        ).toBe(true);
+        // effective policy is unchanged (still the default ask)
+        const line = await statusLine();
+        expect(line).toContain("python=ask");
+      } finally {
+        rmSync(settingsPath, { recursive: true });
+      }
+    });
+
+    it("no session id: /sandbox-session set is a clear error, reset a no-op notice", async () => {
+      extension(pi);
+      const messages: string[] = [];
+      const ctx = makeCtx({ sessionId: "", messages });
+      await commands["sandbox-session"].handler("python allow", ctx);
+      expect(
+        messages.some((m) => m.includes("no session id")),
+      ).toBe(true);
+      await commands["sandbox-session"].handler("reset", ctx);
+      expect(messages.some((m) => m.includes("nothing to reset"))).toBe(true);
+    });
+
+    it("the one-time non-default notice re-fires after session_start (reset)", async () => {
+      writeGlobalSandbox({ python: "deny" }); // non-default → notice fires
+      extension(pi);
+      const messages: string[] = [];
+      const ctx = makeCtx({ messages });
+      const toolCall = handlers.get("tool_call")![0];
+      const notices = () =>
+        messages.filter((m) =>
+          m.includes("sandbox policies active (non-default)"),
+        );
+      await fireToolCall(toolCall, "python3 x.py", ctx);
+      expect(notices()).toHaveLength(1);
+      await fireToolCall(toolCall, "python3 y.py", ctx);
+      expect(notices()).toHaveLength(1); // once per session…
+      await handlers.get("session_start")![0]({}, ctx); // …session_start resets…
+      await fireToolCall(toolCall, "python3 z.py", ctx);
+      expect(notices()).toHaveLength(2); // …so a new session re-fires
     });
   });
 });

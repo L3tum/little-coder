@@ -311,12 +311,16 @@ export const DEFAULT_QUEUE_MAX_WAIT_MS = 10 * 60 * 1000;
 export const MAX_QUEUE_WAIT_MS = 60 * 60 * 1000;
 /**
  * Default "user-wait" tool names: tool calls that block until a HUMAN
- * responds (an interactive question, or a plan review in the browser). While
- * a top-level session is blocked on such a call it does no work, so the
- * concurrency extension releases the session's slot and re-acquires it when
- * the call returns.
+ * responds (an interactive question, a plan review in the browser, or a
+ * 'Dangerous Command, Execute?' sandbox prompt). While a top-level session
+ * is blocked on such a call it does no work, so the concurrency extension
+ * releases the session's slot and re-acquires it when the call returns.
  */
-export const DEFAULT_USER_WAIT_TOOLS = ["ask_user", "plannotator_submit_plan"];
+export const DEFAULT_USER_WAIT_TOOLS = [
+  "ask_user",
+  "plannotator_submit_plan",
+  "dangerous_tool",
+];
 
 /**
  * Read `little_coder.max_concurrency` (global machine-wide cap on
@@ -433,4 +437,51 @@ export async function updateGlobalSettings(mutate) {
   } catch (err) {
     return { ok: false, path, error: settingsErrMsg(err) };
   }
+}
+
+/**
+ * Read pi's OWN (non-`little_coder`) top-level settings keys `shellPath` /
+ * `shellCommandPrefix` — the same two values pi's settings manager feeds
+ * to the built-in bash tool (`getShellPath()` / `getShellCommandPrefix()`).
+ *
+ * Precedence matches pi's settings manager exactly: project
+ * (`<cwd>/.pi/settings.json`) deep-merged OVER global
+ * (`<agentDir>/settings.json`) — for two scalar string keys, "project wins
+ * when present". A missing file, malformed JSON, or non-string value
+ * contributes nothing; the result is always a plain object (never throws).
+ *
+ * Used by permission-gate's dangerous_tool so an approved command runs
+ * with the SAME shell semantics as the built-in bash tool (a user who
+ * configured `shellPath` / `shellCommandPrefix` in settings gets both here
+ * too — without this, the approval would execute under the stock shell
+ * and silently drop their venv-activation prefix).
+ *
+ * @param {string} [cwd] defaults to process.cwd()
+ * @returns {{shellPath?: string, shellCommandPrefix?: string}}
+ */
+export function readShellSettings(cwd) {
+  const out = {};
+  const effectiveCwd = cwd ?? process.cwd();
+  // Highest precedence first (project beats global, like pi's merge).
+  const scopes = [
+    join(effectiveCwd, ".pi", "settings.json"),
+    join(getAgentDir(), "settings.json"),
+  ];
+  for (const key of ["shellPath", "shellCommandPrefix"]) {
+    for (const path of scopes) {
+      try {
+        if (!existsSync(path)) continue;
+        const raw = JSON.parse(readFileSync(path, "utf-8"));
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+        const v = raw[key];
+        if (typeof v === "string" && v.trim() !== "") {
+          out[key] = v;
+          break;
+        }
+      } catch {
+        // missing/malformed file — contributes nothing (fail-safe)
+      }
+    }
+  }
+  return out;
 }

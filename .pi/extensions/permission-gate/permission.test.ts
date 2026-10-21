@@ -17,11 +17,15 @@ import {
   BASH_ALLOW_GLOBAL_KEY,
   buildBashAllow,
   canonicalRepoKey,
+  CLASSIC_GATE_POLICIES,
   clearBashAllowCache,
   denyBashPrefix,
+  DEFAULT_SANDBOX_POLICIES,
   ensureBashAllowLoaded,
+  evaluateBashGated,
   _getBashAllowCacheKeysForTests,
   getExternalWorkspaceAccess,
+  isNonTsDiagnosticCommand,
   _getLoadedBashAllowPrefixesForTests,
   _getLoadedBashAllowRepoPrefixCountForTests,
   _getLoadedSafePrefixesForTests,
@@ -29,14 +33,18 @@ import {
   hasParentTraversal,
   isNoopCd,
   isSafeBash,
+  isTypescriptDiagnosticCommand,
   isWithinWorkspace,
   normalizeAllowPrefix,
   parseBashAllow,
   parseExtraPrefixes,
+  parseSandboxPolicy,
+  resolveSandboxPolicies,
   resolveWorkspacePath,
   sanitizeBashAllowEntries,
   scanBashSegments,
   splitGlobalFlag,
+  type SandboxPolicies,
 } from "./index.ts";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -432,10 +440,14 @@ describe("bashBlockReason", () => {
       "rm -rf .",
     );
   });
-  it("keeps the standard advisory suffix", () => {
+  it("points denied commands at the dangerous_tool execution channel", () => {
     expect(bashBlockReason("sudo rm -rf /")).toContain(
-      "Ask the user to execute this command instead.",
+      "call the tool 'dangerous_tool' with the same command",
     );
+    expect(bashBlockReason("sudo rm -rf /")).toContain(
+      "Dangerous Command, Execute?",
+    );
+    expect(bashBlockReason("sudo rm -rf /")).toContain("/sandbox");
   });
   it("names the forbidden shell operator instead of the first token", () => {
     // `;` chains now name the unsafe segment, not the operator
@@ -453,6 +465,443 @@ describe("bashBlockReason", () => {
     expect(
       bashBlockReason('git commit -m "fix: x\n\nbody with ; and && inside"'),
     ).toBeNull();
+  });
+});
+
+describe("sandbox policies: parse + diagnostics", () => {
+  it("parseSandboxPolicy: accepts the three policies, rejects everything else", () => {
+    expect(parseSandboxPolicy("allow")).toBe("allow");
+    expect(parseSandboxPolicy("deny")).toBe("deny");
+    expect(parseSandboxPolicy("ask")).toBe("ask");
+    expect(parseSandboxPolicy("ALLOW")).toBeNull();
+    expect(parseSandboxPolicy("sometimes")).toBeNull();
+    expect(parseSandboxPolicy(42)).toBeNull();
+    expect(parseSandboxPolicy(null)).toBeNull();
+    expect(parseSandboxPolicy(undefined)).toBeNull();
+    expect(parseSandboxPolicy("")).toBeNull();
+  });
+
+  it("isTypescriptDiagnosticCommand: only the TS-code-executing whitelists", () => {
+    expect(isTypescriptDiagnosticCommand("npm run typecheck")).toBe(true);
+    expect(isTypescriptDiagnosticCommand("npm typecheck")).toBe(true);
+    expect(isTypescriptDiagnosticCommand("npx tsc --noEmit")).toBe(true);
+    expect(isTypescriptDiagnosticCommand("npx tsc --noEmit --strict")).toBe(
+      true,
+    );
+    expect(isTypescriptDiagnosticCommand("npm test")).toBe(true);
+    expect(isTypescriptDiagnosticCommand("npm test -- --coverage")).toBe(true);
+    expect(isTypescriptDiagnosticCommand("npx vitest run")).toBe(true);
+    // read-only / non-TS
+    expect(isTypescriptDiagnosticCommand("npm list")).toBe(false);
+    expect(isTypescriptDiagnosticCommand("npm view pkg")).toBe(false);
+    expect(isTypescriptDiagnosticCommand("npx skills")).toBe(false);
+    expect(isTypescriptDiagnosticCommand("node x.js")).toBe(false);
+    expect(isTypescriptDiagnosticCommand("python x.py")).toBe(false);
+  });
+
+  it("isTypescriptDiagnosticCommand: rejects chains, substitutions, newlines", () => {
+    expect(isTypescriptDiagnosticCommand("npm test && rm -rf /")).toBe(false);
+    expect(isTypescriptDiagnosticCommand("npm test | grep x")).toBe(false);
+    expect(isTypescriptDiagnosticCommand("npm test\nrm -rf /")).toBe(false);
+    expect(isTypescriptDiagnosticCommand("npm $(test)")).toBe(false);
+    expect(isTypescriptDiagnosticCommand("")).toBe(false);
+  });
+
+  it("isNonTsDiagnosticCommand: only the non-executing whitelists", () => {
+    expect(isNonTsDiagnosticCommand("npm list")).toBe(true);
+    expect(isNonTsDiagnosticCommand("npm ls --depth=0")).toBe(true);
+    expect(isNonTsDiagnosticCommand("npm view pkg")).toBe(true);
+    expect(isNonTsDiagnosticCommand("npx skills")).toBe(true);
+    expect(isNonTsDiagnosticCommand("npx skills find foo")).toBe(true);
+    // executing or unknown
+    expect(isNonTsDiagnosticCommand("npm test")).toBe(false);
+    expect(isNonTsDiagnosticCommand("npm install")).toBe(false);
+    expect(isNonTsDiagnosticCommand("npx tsc --noEmit")).toBe(false);
+    expect(isNonTsDiagnosticCommand("")).toBe(false);
+  });
+});
+
+describe("evaluateBashGated (sandbox policies)", () => {
+  const P = (o: Partial<SandboxPolicies> = {}): SandboxPolicies => ({
+    ...DEFAULT_SANDBOX_POLICIES,
+    ...o,
+  });
+
+  it("defaults: ask for every scope (nothing unlisted runs silently)", () => {
+    expect(evaluateBashGated("ls")).toMatchObject({ kind: "allow" });
+    const py = evaluateBashGated("python3 x.py");
+    expect(py).toMatchObject({ kind: "ask", scope: "python" });
+    const ts = evaluateBashGated("npx tsc --noEmit");
+    expect(ts).toMatchObject({ kind: "ask", scope: "typescript" });
+    const danger = evaluateBashGated("rm -rf /");
+    expect(danger).toMatchObject({ kind: "ask", scope: "dangerous" });
+    expect(danger.reason).toContain("not in SAFE_PREFIXES");
+    // the ask reason carries no tool hint — the prompt itself is the gate
+    expect(danger.reason).not.toContain("dangerous_tool");
+    expect(danger.segment).toBe("rm -rf /");
+  });
+
+  it("the classic allow/deny gate is still reachable via CLASSIC_GATE_POLICIES", () => {
+    const blocked = evaluateBashGated(
+      "rm -rf /",
+      undefined,
+      CLASSIC_GATE_POLICIES,
+    );
+    expect(blocked).toMatchObject({ kind: "block", scope: "dangerous" });
+    expect(blocked.reason).toContain("not in SAFE_PREFIXES");
+    expect(blocked.reason).toContain("dangerous_tool");
+    expect(blocked.reason).toContain("Dangerous Command, Execute?");
+    expect(
+      evaluateBashGated("python3 x.py", undefined, CLASSIC_GATE_POLICIES).kind,
+    ).toBe("allow");
+    expect(
+      evaluateBashGated("npx tsc --noEmit", undefined, CLASSIC_GATE_POLICIES)
+        .kind,
+    ).toBe("allow");
+  });
+
+  it("isSafeBash/bashBlockReason keep the historical allow/deny semantics", () => {
+    expect(isSafeBash("git status")).toBe(true);
+    expect(isSafeBash("rm -rf /")).toBe(false);
+    expect(bashBlockReason("ls")).toBeNull();
+    expect(bashBlockReason("rm -rf /")).not.toBeNull();
+  });
+
+  it("python: deny blocks the python family with a policy reason", () => {
+    const p: SandboxPolicies = {
+      python: "deny",
+      typescript: "allow",
+      dangerous: "allow",
+    };
+    const d = evaluateBashGated("python3 x.py", undefined, p);
+    expect(d).toMatchObject({ kind: "block", scope: "python" });
+    expect(d.reason).toContain("python sandbox policy");
+    expect(d.reason).toContain("dangerous_tool");
+    // the whole family is gated, not just the literal builtin entry
+    expect(evaluateBashGated("pytest tests/", undefined, p).kind).toBe("block");
+    expect(evaluateBashGated("python x.py", undefined, p).kind).toBe("block");
+    // other families + safe list untouched
+    expect(evaluateBashGated("ls", undefined, p).kind).toBe("allow");
+    expect(evaluateBashGated("npx tsc --noEmit", undefined, p).kind).toBe(
+      "allow",
+    );
+    // node is NOT in the python family (unchanged behavior)
+    expect(evaluateBashGated("node x.js", undefined, p).kind).toBe("allow");
+  });
+
+  it("python: ask yields an ask decision (reason names the scope + segment)", () => {
+    const d = evaluateBashGated(
+      "python3 x.py",
+      undefined,
+      P({ python: "ask" }),
+    );
+    expect(d).toMatchObject({ kind: "ask", scope: "python" });
+    expect(d.reason).toContain("python sandbox policy");
+    expect(d.segment).toBe("python3 x.py");
+    expect(evaluateBashGated("ls", undefined, P({ python: "ask" })).kind).toBe(
+      "allow",
+    );
+    // chained: safe segment + ask segment → ask
+    expect(
+      evaluateBashGated(
+        "git status && python3 x.py",
+        undefined,
+        P({ python: "ask" }),
+      ),
+    ).toMatchObject({ kind: "ask", scope: "python" });
+  });
+
+  it("python: deny wins over allowlist entries (a /allow 'python3 ' does not resurrect execution)", () => {
+    const d = evaluateBashGated(
+      "python3 x.py",
+      ["python3 "],
+      P({ python: "deny" }),
+    );
+    expect(d).toMatchObject({ kind: "block", scope: "python" });
+  });
+
+  it("typescript: deny blocks tsc/jest AND the TS diagnostics", () => {
+    const deny: SandboxPolicies = {
+      python: "allow",
+      typescript: "deny",
+      dangerous: "allow",
+    };
+    for (const cmd of [
+      "tsc",
+      "tsc --noEmit",
+      "jest",
+      "jest foo",
+      "npm run typecheck",
+      "npx tsc --noEmit",
+      "npm test",
+      "npx vitest run",
+    ]) {
+      const d = evaluateBashGated(cmd, undefined, deny);
+      expect(d, cmd).toMatchObject({ kind: "block", scope: "typescript" });
+    }
+    // non-TS diagnostics + the rest of the safe list stay allowed
+    for (const cmd of [
+      "npm list",
+      "npm view pkg",
+      "npx skills",
+      "ls",
+      "python3 x.py",
+    ]) {
+      expect(evaluateBashGated(cmd, undefined, deny).kind, cmd).toBe("allow");
+    }
+  });
+
+  it("typescript: ask prompts for TS diagnostics too", () => {
+    const d = evaluateBashGated(
+      "npx tsc --noEmit",
+      undefined,
+      P({ typescript: "ask" }),
+    );
+    expect(d).toMatchObject({ kind: "ask", scope: "typescript" });
+    expect(d.reason).toContain("typescript sandbox policy");
+  });
+
+  it("dangerous: allow pre-approves everything the allowlist misses", () => {
+    const allow: SandboxPolicies = {
+      python: "allow",
+      typescript: "allow",
+      dangerous: "allow",
+    };
+    for (const cmd of [
+      "rm -rf /",
+      "curl http://example.com",
+      "rm -rf / && python3 x.py",
+      "echo $(ls)",
+      "ls > out.txt",
+    ]) {
+      expect(evaluateBashGated(cmd, undefined, allow).kind, cmd).toBe("allow");
+    }
+  });
+
+  it("dangerous: ask prompts for unlisted commands and operators", () => {
+    const d = evaluateBashGated("rm -rf /", undefined, P({ dangerous: "ask" }));
+    expect(d).toMatchObject({ kind: "ask", scope: "dangerous" });
+    expect(d.reason).toContain("not in SAFE_PREFIXES");
+    expect(d.segment).toBe("rm -rf /");
+    const op = evaluateBashGated(
+      "ls > out.txt",
+      undefined,
+      P({ dangerous: "ask" }),
+    );
+    expect(op).toMatchObject({ kind: "ask", scope: "dangerous" });
+    expect(op.reason).toContain('">"');
+    expect(
+      evaluateBashGated("git status", undefined, P({ dangerous: "ask" })).kind,
+    ).toBe("allow");
+  });
+
+  it("deny in one scope wins over ask in another (no prompt escapes a deny)", () => {
+    const mixed = P({ python: "ask", dangerous: "deny" });
+    expect(
+      evaluateBashGated("rm -rf / && python3 x.py", undefined, mixed),
+    ).toMatchObject({ kind: "block", scope: "dangerous" });
+    expect(
+      evaluateBashGated("python3 x.py && rm -rf /", undefined, mixed),
+    ).toMatchObject({ kind: "block", scope: "dangerous" });
+    // and ask still fires when the command contains only ask-scoped segments
+    expect(evaluateBashGated("python3 x.py", undefined, mixed)).toMatchObject({
+      kind: "ask",
+      scope: "python",
+    });
+  });
+
+  it("custom allowlist entries: dangerous scope applies only to unlisted segments", () => {
+    // a /allow'd "rm -rf " stays pre-approved under dangerous: deny —
+    // explicit user grants are not revoked by the catch-all policy
+    expect(evaluateBashGated("rm -rf x", ["rm -rf "])).toMatchObject({
+      kind: "allow",
+    });
+    // but an unlisted segment still blocks
+    expect(
+      evaluateBashGated(
+        "sudo apt install x",
+        ["rm -rf "],
+        P({ dangerous: "deny" }),
+      ),
+    ).toMatchObject({ kind: "block", scope: "dangerous" });
+    // …and asks when dangerous: ask (which is the default)
+    expect(evaluateBashGated("sudo apt install x", ["rm -rf "])).toMatchObject({
+      kind: "ask",
+      scope: "dangerous",
+    });
+  });
+
+  it("empty / malformed commands go through the dangerous scope", () => {
+    expect(
+      evaluateBashGated("", undefined, P({ dangerous: "deny" })),
+    ).toMatchObject({
+      kind: "block",
+      scope: "dangerous",
+    });
+    expect(evaluateBashGated("")).toMatchObject({
+      kind: "ask",
+      scope: "dangerous",
+    });
+  });
+
+  it("cd-chain semantics survive the policy rewrite (no-op cd strip, then re-gate)", () => {
+    const cwd = "/home/u/proj";
+    expect(
+      evaluateBashGated(`cd ${cwd} && git status`, undefined, undefined, cwd),
+    ).toMatchObject({ kind: "allow" });
+    expect(
+      evaluateBashGated(
+        `cd ${cwd} && rm -rf /`,
+        undefined,
+        P({ dangerous: "deny" }),
+        cwd,
+      ).kind,
+    ).toBe("block");
+    expect(
+      evaluateBashGated(
+        `cd ${cwd} && python3 x.py`,
+        undefined,
+        P({ python: "deny" }),
+        cwd,
+      ).scope,
+    ).toBe("python");
+  });
+});
+
+describe("resolveSandboxPolicies (settings + env + trust)", () => {
+  let agentDir: string;
+  let pkgRoot: string;
+  let projectCwd: string;
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevPkgRoot = process.env.LITTLE_CODER_PKG_ROOT;
+  const prevEnvPython = process.env.LITTLE_CODER_SANDBOX_PYTHON;
+  const prevEnvTs = process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT;
+  const prevEnvDangerous = process.env.LITTLE_CODER_SANDBOX_DANGEROUS;
+
+  beforeEach(() => {
+    agentDir = mkdtempSync(join(tmpdir(), "pg-sbx-agent-"));
+    pkgRoot = mkdtempSync(join(tmpdir(), "pg-sbx-pkg-")); // empty: no shadowing
+    projectCwd = mkdtempSync(join(tmpdir(), "pg-sbx-cwd-"));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.LITTLE_CODER_PKG_ROOT = pkgRoot;
+    // Hermetic: these tests assert the resolution against a KNOWN env
+    // (the stock default unless a test sets one explicitly), so an outer
+    // LITTLE_CODER_SANDBOX_* must not leak in. Restored in afterEach.
+    delete process.env.LITTLE_CODER_SANDBOX_PYTHON;
+    delete process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT;
+    delete process.env.LITTLE_CODER_SANDBOX_DANGEROUS;
+  });
+
+  afterEach(() => {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
+    else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
+    if (prevEnvPython === undefined)
+      delete process.env.LITTLE_CODER_SANDBOX_PYTHON;
+    else process.env.LITTLE_CODER_SANDBOX_PYTHON = prevEnvPython;
+    if (prevEnvTs === undefined)
+      delete process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT;
+    else process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT = prevEnvTs;
+    if (prevEnvDangerous === undefined)
+      delete process.env.LITTLE_CODER_SANDBOX_DANGEROUS;
+    else process.env.LITTLE_CODER_SANDBOX_DANGEROUS = prevEnvDangerous;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(pkgRoot, { recursive: true, force: true });
+    rmSync(projectCwd, { recursive: true, force: true });
+  });
+
+  function writeGlobalSettings(obj: unknown): void {
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(obj));
+  }
+  function writeProjectSettings(obj: unknown): void {
+    mkdirSync(join(projectCwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(projectCwd, ".pi", "settings.json"),
+      JSON.stringify(obj),
+    );
+  }
+  // trust.json keys are canonicalized (realpath) cwd paths.
+  function writeTrust(decision: boolean): void {
+    writeFileSync(
+      join(agentDir, "trust.json"),
+      JSON.stringify({ [realpathSync(projectCwd)]: decision }),
+    );
+  }
+
+  it("defaults when no settings exist (ask for every scope)", () => {
+    expect(resolveSandboxPolicies(projectCwd)).toEqual({
+      python: "ask",
+      typescript: "ask",
+      dangerous: "ask",
+    });
+  });
+
+  it("reads little_coder.sandbox from the global settings file", () => {
+    writeGlobalSettings({
+      little_coder: {
+        sandbox: { python: "ask", typescript: "deny", dangerous: "ask" },
+      },
+    });
+    expect(resolveSandboxPolicies(projectCwd)).toEqual({
+      python: "ask",
+      typescript: "deny",
+      dangerous: "ask",
+    });
+  });
+
+  it("invalid values fall through to the next level (fail-safe defaults)", () => {
+    writeGlobalSettings({
+      little_coder: {
+        sandbox: { python: "sometimes", typescript: "deny" },
+      },
+    });
+    expect(resolveSandboxPolicies(projectCwd)).toEqual({
+      python: "ask", // "sometimes" invalid → default
+      typescript: "deny",
+      dangerous: "ask",
+    });
+    // a non-object sandbox block is ignored entirely
+    writeGlobalSettings({ little_coder: { sandbox: "ask" } });
+    expect(resolveSandboxPolicies(projectCwd)).toEqual(
+      DEFAULT_SANDBOX_POLICIES,
+    );
+  });
+
+  it("project settings override the global file ONLY when the repo is trusted (fail closed)", () => {
+    writeProjectSettings({
+      little_coder: { sandbox: { python: "deny" } },
+    });
+    // untrusted: project value is ignored
+    expect(resolveSandboxPolicies(projectCwd).python).toBe("ask");
+    writeTrust(true);
+    expect(resolveSandboxPolicies(projectCwd).python).toBe("deny");
+  });
+
+  it("project settings are ignored for explicitly untrusted repos (decision=false)", () => {
+    writeProjectSettings({
+      little_coder: { sandbox: { python: "deny" } },
+    });
+    writeTrust(false); // explicit distrust in the trust record
+    expect(resolveSandboxPolicies(projectCwd).python).toBe("ask");
+  });
+
+  it("defaultProjectTrust=always trusts repos without a trust record", () => {
+    writeProjectSettings({
+      little_coder: { sandbox: { python: "deny" } },
+    });
+    writeGlobalSettings({ defaultProjectTrust: "always" });
+    expect(resolveSandboxPolicies(projectCwd).python).toBe("deny");
+  });
+
+  it("env vars take precedence over settings (and are validated)", () => {
+    writeGlobalSettings({
+      little_coder: { sandbox: { python: "ask" } },
+    });
+    process.env.LITTLE_CODER_SANDBOX_PYTHON = "deny";
+    expect(resolveSandboxPolicies(projectCwd).python).toBe("deny");
+    process.env.LITTLE_CODER_SANDBOX_PYTHON = "bogus";
+    expect(resolveSandboxPolicies(projectCwd).python).toBe("ask");
   });
 });
 

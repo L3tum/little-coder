@@ -209,6 +209,50 @@ describe("security extension", () => {
     });
   });
 
+  describe("dangerous_tool channel (the approved path must be re-checked)", () => {
+    beforeEach(() => extension(pi));
+
+    function fireDangerous(command: string, ctx2: any = ctx) {
+      return handlers.get("tool_call")[0](
+        { toolName: "dangerous_tool", input: { command } },
+        ctx2,
+      );
+    }
+
+    it("blocks destructive dangerous_tool commands and prompts (denied → block)", async () => {
+      confirmMock.mockResolvedValue(false);
+      const result = await fireDangerous("rm -rf /tmp/data");
+      expect(result.block).toBe(true);
+      expect(ctx.ui.confirm).toHaveBeenCalled();
+    });
+
+    it("approves a benign dangerous_tool command (no block, no security confirm)", async () => {
+      confirmMock.mockResolvedValue(true);
+      const result = await fireDangerous("echo hello && date");
+      expect(result).toBeUndefined(); // no block
+      // no dangerous pattern → the security layer stays silent; the
+      // dangerous_tool's OWN "Dangerous Command, Execute?" prompt (in
+      // permission-gate's execute) is the gate for benign-but-denied commands
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
+    });
+
+    it("blocks dangerous_tool without UI (no way to confirm)", async () => {
+      const noUiCtx = { hasUI: false };
+      const result = await fireDangerous("rm -rf /tmp/data", noUiCtx);
+      expect(result.block).toBe(true);
+      expect(result.reason).toContain("no UI");
+    });
+
+    it("re-checks dangerous_tool for writes to protected paths", async () => {
+      const result = await fireDangerous("echo secret > .env");
+      expect(result.block).toBe(true);
+      expect(ctx.ui.notify).toHaveBeenCalledWith(
+        "Blocked dangerous_tool write to protected path",
+        "warning",
+      );
+    });
+  });
+
   describe("direct write/edit to protected paths", () => {
     beforeEach(() => extension(pi));
 

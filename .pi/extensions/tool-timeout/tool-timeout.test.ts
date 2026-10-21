@@ -1,9 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  mkdtempSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import setupToolTimeout, {
   parseTimeoutMs,
   parseExcludedTools,
   formatDuration,
 } from "./index.ts";
+// The REAL human-wait marker module (file-backed, per-pid): the re-arm
+// decision reads exactly what the permission-gate prompt writes.
+import { beginHumanWait, endHumanWait } from "../_shared/human-wait.mjs";
 
 const TIMEOUT_ENV = "LITTLE_CODER_TOOL_TIMEOUT_MINUTES";
 const EXCLUDE_ENV = "LITTLE_CODER_TOOL_TIMEOUT_EXCLUDE";
@@ -122,6 +131,73 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("human-wait re-arm (prompt up → the clock stops)", () => {
+  let agentDir: string;
+
+  beforeEach(() => {
+    // the marker file lives in the (scratch) agent dir
+    agentDir = mkdtempSync(join(tmpdir(), "tt-agent-"));
+    vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  });
+
+  afterEach(() => {
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+
+  it("a timer that fires while a human wait is active re-arms instead of aborting", () => {
+    const s = setup();
+    const { notifications, aborts, ctx } = makeCtx();
+
+    s.start("call-1", "bash", ctx);
+    vi.advanceTimersByTime(DEFAULT_MS - 10);
+    expect(aborts).toHaveLength(0);
+
+    // the 'Dangerous Command, Execute?' prompt goes up just under the cap
+    beginHumanWait("call-1");
+    vi.advanceTimersByTime(10); // timer fires WHILE the human is being waited on
+    expect(aborts).toHaveLength(0);
+    expect(notifications).toHaveLength(0);
+
+    // still well into the (re-armed) second limit: no abort
+    vi.advanceTimersByTime(DEFAULT_MS - 5);
+    expect(aborts).toHaveLength(0);
+
+    // the human answers; the execution after the prompt counts again
+    endHumanWait("call-1");
+    vi.advanceTimersByTime(5); // re-armed timer fires with no active wait
+    expect(aborts).toHaveLength(1);
+    expect(notifications[0]).toContain('tool call "bash" exceeded the');
+  });
+
+  it("the re-armed limit is a FULL limit from the re-arm (not the remainder)", () => {
+    const s = setup();
+    const { aborts, ctx } = makeCtx();
+
+    s.start("call-1", "bash", ctx);
+    vi.advanceTimersByTime(DEFAULT_MS - 10);
+    beginHumanWait("call-1");
+    vi.advanceTimersByTime(10); // fires → re-arms for another FULL 30 min
+
+    // the wait lasted "minutes", yet only a sliver of wall time passed:
+    // no abort before the full re-armed limit elapses
+    vi.advanceTimersByTime(DEFAULT_MS - 1);
+    expect(aborts).toHaveLength(0);
+    endHumanWait("call-1");
+    vi.advanceTimersByTime(1);
+    expect(aborts).toHaveLength(1);
+  });
+
+  it("a human wait for ANOTHER call does not pause this timer", () => {
+    const s = setup();
+    const { aborts, ctx } = makeCtx();
+
+    s.start("call-1", "bash", ctx);
+    beginHumanWait("call-other"); // e.g. a parallel ask_user-style prompt
+    vi.advanceTimersByTime(DEFAULT_MS);
+    expect(aborts).toHaveLength(1);
+  });
+});
+
 describe("tool-timeout extension", () => {
   it("registers the expected handlers only", () => {
     const s = setup();
@@ -168,7 +244,12 @@ describe("tool-timeout extension", () => {
     const s = setup();
     const { aborts, ctx } = makeCtx();
 
-    for (const name of ["ask_user", "plannotator_submit_plan", "subagent"]) {
+    for (const name of [
+      "ask_user",
+      "plannotator_submit_plan",
+      "subagent",
+      "dangerous_tool",
+    ]) {
       s.start(`call-${name}`, name, ctx);
     }
     vi.advanceTimersByTime(DEFAULT_MS * 2);

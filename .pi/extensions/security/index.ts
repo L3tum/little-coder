@@ -1,6 +1,6 @@
 // Source: https://github.com/michalvavra/agents/blob/main/agents/pi/extensions/security.ts
 // Integrated for little-coder; keep this source marker for future updates.
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as path from "node:path";
 import { getToolPath } from "../_shared/get-tool-path.ts";
 
@@ -107,35 +107,60 @@ export default function (pi: ExtensionAPI) {
     ),
   ];
 
-  pi.on("tool_call", async (event, ctx) => {
-    if (event.toolName === "bash") {
-      const command = event.input.command as string;
-      for (const { pattern, desc } of dangerousCommands) {
-        if (pattern.test(command)) {
-          if (!ctx.hasUI)
-            return {
-              block: true,
-              reason: `Blocked ${desc} (no UI to confirm)`,
-            };
-          const ok = await ctx.ui.confirm(
-            `Dangerous command: ${desc}`,
-            command,
-          );
-          if (!ok) return { block: true, reason: `Blocked ${desc} by user` };
-          break;
-        }
-      }
-      for (const pattern of dangerousBashWrites) {
-        if (pattern.test(command)) {
-          if (ctx.hasUI)
-            ctx.ui.notify("Blocked bash write to protected path", "warning");
+  /**
+   * The shell-command checks (dangerous command patterns + the
+   * unconditional protected-path write block) applied to ANY channel that
+   * runs shell commands: the `bash` tool AND the gate's `dangerous_tool`
+   * execution channel (same `command` input field). Both are unconditional
+   * — the dangerous_tool's own user confirmation does NOT weaken the
+   * protected-path block (H1: an approved `dangerous_tool { command:
+   * "echo x > .env" }` would otherwise route around it).
+   *
+   * @param {"bash" | "dangerous_tool"} toolName
+   */
+  const checkShellCommand = async (
+    toolName: "bash" | "dangerous_tool",
+    command: string,
+    ctx: ExtensionContext,
+  ) => {
+    for (const { pattern, desc } of dangerousCommands) {
+      if (pattern.test(command)) {
+        if (!ctx.hasUI)
           return {
             block: true,
-            reason: "Bash command writes to protected path",
+            reason: `Blocked ${desc} (no UI to confirm)`,
           };
-        }
+        const ok = await ctx.ui.confirm(
+          `Dangerous command: ${desc}`,
+          command,
+        );
+        if (!ok) return { block: true, reason: `Blocked ${desc} by user` };
+        break;
       }
-      return undefined;
+    }
+    for (const pattern of dangerousBashWrites) {
+      if (pattern.test(command)) {
+        if (ctx.hasUI)
+          ctx.ui.notify(`Blocked ${toolName} write to protected path`, "warning");
+        return {
+          block: true,
+          reason: "Bash command writes to protected path",
+        };
+      }
+    }
+    return undefined;
+  };
+
+  pi.on("tool_call", async (event, ctx) => {
+    if (event.toolName === "bash" || event.toolName === "dangerous_tool") {
+      const input = event.input as { command?: unknown };
+      const command = typeof input?.command === "string" ? input.command : "";
+      if (command === "") return undefined;
+      return await checkShellCommand(
+        event.toolName as "bash" | "dangerous_tool",
+        command,
+        ctx,
+      );
     }
 
     if (

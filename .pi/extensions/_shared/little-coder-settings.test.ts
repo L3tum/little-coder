@@ -495,8 +495,12 @@ describe("getQueueMaxWaitMs (canonical queue-wait reader)", () => {
 describe("getUserWaitTools (canonical user-wait tools reader)", () => {
   const settingsPath = () => join(getAgentDir(), "settings.json");
 
-  it("defaults to ask_user + plannotator_submit_plan when the setting is missing", () => {
-    expect(getUserWaitTools()).toEqual(["ask_user", "plannotator_submit_plan"]);
+  it("defaults to ask_user + plannotator_submit_plan + dangerous_tool when the setting is missing", () => {
+    expect(getUserWaitTools()).toEqual([
+      "ask_user",
+      "plannotator_submit_plan",
+      "dangerous_tool",
+    ]);
     expect(getUserWaitTools()).toEqual(DEFAULT_USER_WAIT_TOOLS);
   });
 
@@ -540,13 +544,18 @@ describe("getUserWaitTools (canonical user-wait tools reader)", () => {
       expect(getUserWaitTools()).toEqual([
         "ask_user",
         "plannotator_submit_plan",
+        "dangerous_tool",
       ]);
     }
   });
 
   it("falls back to the default on a malformed settings file", () => {
     writeRaw(settingsPath(), "{not-json");
-    expect(getUserWaitTools()).toEqual(["ask_user", "plannotator_submit_plan"]);
+    expect(getUserWaitTools()).toEqual([
+      "ask_user",
+      "plannotator_submit_plan",
+      "dangerous_tool",
+    ]);
   });
 });
 

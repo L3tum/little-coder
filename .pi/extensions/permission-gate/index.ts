@@ -2,6 +2,12 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import {
+  createLocalBashOperations,
+  DEFAULT_MAX_LINES,
+  formatSize,
+  type BashOperations,
+} from "@earendil-works/pi-coding-agent";
 import { realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import {
@@ -12,12 +18,30 @@ import {
   join,
   basename,
   dirname,
+  delimiter,
 } from "node:path";
 import { homedir, tmpdir } from "node:os";
+import { Type } from "@sinclair/typebox";
+// The attention cue (terminal bell + optional audio) — the SAME mechanism
+// that rings for ask_user; used by the sandbox 'ask' policy prompt so a
+// 'Dangerous Command, Execute?' prompt gets the same bell as ask_user.
+import { playCue, readAudioCluesSettings } from "../audio-clues/index.ts";
+// Reuse the bash tool's configured inline-output byte limit (little-coder
+// .bash_max_output_bytes), its bounded streaming accumulator and its
+// default limit, so dangerous_tool output is bounded and truncates exactly
+// like the bash tool's.
+import {
+  BASH_MAX_BYTES_DEFAULT,
+  OutputAccumulator,
+  type OutputSnapshot,
+  resolveBashMaxBytes,
+} from "../bash-cwd/index.ts";
 import { normalizeWritePath } from "../_shared/normalize-write-path.ts";
 import { getToolPath } from "../_shared/get-tool-path.ts";
 import {
   getAgentDir,
+  pkgSettingsRoot,
+  readShellSettings,
   resolveLittleCoderSettings,
   updateGlobalSettings,
 } from "../_shared/little-coder-settings.mjs";
@@ -29,6 +53,11 @@ import {
 } from "../_shared/project-trust.mjs";
 // mtime-gated trust recheck: cheap lstat freshness keys (see freshness.mjs).
 import { fileFreshnessKey } from "../_shared/freshness.mjs";
+// Per-process human-wait marker (shared with the tool-timeout and
+// concurrency extensions): the gate prompt and the dangerous_tool
+// confirmation mark the in-flight call as "blocked on a human" for the
+// duration of the prompt, so limits stop counting against it.
+import { beginHumanWait, endHumanWait } from "../_shared/human-wait.mjs";
 // Re-exported for existing importers/tests (permission.test.ts imports
 // canonicalRepoKey from ./index.ts).
 export { canonicalRepoKey, isProjectTrustedFailClosed };
@@ -807,20 +836,60 @@ export function hasShellControlOperator(command: string): boolean {
   return /[;&|`$<>]/.test(command) || /\$\(|\n|\r/.test(command);
 }
 
-function isSafeSingleDiagnosticCommand(command: string): boolean {
+/**
+ * Diagnostic-whitelist patterns that execute repo code through the TS
+ * toolchain — governed by the `typescript` sandbox policy (allow → safe;
+ * deny/ask → classified as "typescript").
+ */
+export const TYPESCRIPT_DIAGNOSTIC_PATTERNS: readonly RegExp[] = [
+  /^npm\s+(?:run\s+)?typecheck(?:\s+--\s+(?:--?[\w:-]+(?:[= ][\w:./-]+)?\s*)*)?$/,
+  /^npm\s+(?:run\s+)?lint(?:\s+--\s+(?:--?[\w:-]+(?:[= ][\w:./-]+)?\s*)*)?$/,
+  /^npm\s+(?:run\s+)?test(?:\s+(?:--|run|--?[\w:-]+(?:[= ][\w:./@-]+)?|[\w@./:-]+))*$/,
+  /^npx\s+(?:--yes\s+)?tsc\s+--noEmit(?:\s+--?[\w:-]+(?:[= ][\w:./-]+)?)*$/,
+  /^npx\s+(?:--yes\s+)?vitest(?:\s+(?:run|--?[\w:-]+(?:[= ][\w:./@-]+)?|[\w@./:-]+))*$/,
+];
+
+/**
+ * Diagnostic-whitelist patterns that do NOT execute repo code (dependency
+ * tree display, registry queries, skill discovery) — unconditionally safe,
+ * outside every sandbox policy's scope.
+ */
+export const NON_TS_DIAGNOSTIC_PATTERNS: readonly RegExp[] = [
+  /^npm\s+(?:list|ls)(?:\s+(?:--?[\w:-]+(?:[= ][\w:./@-]+)?|[\w@./-]+))*$/,
+  /^npm\s+(?:view|info)\s+[\w@./-]+(?:\s+[\w.-]+)?(?:\s+--json)?$/,
+  /^npx\s+(?:--yes\s+)?skills(?:\s+(?:--help|-h|find|list|show|info|search)(?:\s+[\w@./:,-]+)*)?$/,
+];
+
+function isSingleDiagnosticCommand(
+  command: string,
+  patterns: readonly RegExp[],
+): boolean {
+  if (typeof command !== "string" || command.length === 0) return false;
+  // A raw newline in the ORIGINAL (pre-collapse) command means the input
+  // spans lines, so it cannot be a SINGLE diagnostic command: the collapse
+  // below would otherwise hide `npm test\nrm -rf /` as the single
+  // `npm test rm -rf /`. Newline-separated diagnostics are still allowed —
+  // evaluateBashGated's segment scan checks each line independently (each
+  // must itself be a diagnostic or a safe-prefix command), the same
+  // semantics as `&&`.
+  if (/\n/.test(command)) return false;
   const c = command.trim().replace(/\s+/g, " ");
   if (hasShellControlOperator(c)) return false;
+  return patterns.some((pattern) => pattern.test(c));
+}
 
-  return [
-    /^npm\s+(?:run\s+)?typecheck(?:\s+--\s+(?:--?[\w:-]+(?:[= ][\w:./-]+)?\s*)*)?$/,
-    /^npm\s+(?:run\s+)?lint(?:\s+--\s+(?:--?[\w:-]+(?:[= ][\w:./-]+)?\s*)*)?$/,
-    /^npm\s+(?:run\s+)?test(?:\s+(?:--|run|--?[\w:-]+(?:[= ][\w:./@-]+)?|[\w@./:-]+))*$/,
-    /^npm\s+(?:list|ls)(?:\s+(?:--?[\w:-]+(?:[= ][\w:./@-]+)?|[\w@./-]+))*$/,
-    /^npm\s+(?:view|info)\s+[\w@./-]+(?:\s+[\w.-]+)?(?:\s+--json)?$/,
-    /^npx\s+(?:--yes\s+)?tsc\s+--noEmit(?:\s+--?[\w:-]+(?:[= ][\w:./-]+)?)*$/,
-    /^npx\s+(?:--yes\s+)?vitest(?:\s+(?:run|--?[\w:-]+(?:[= ][\w:./@-]+)?|[\w@./:-]+))*$/,
-    /^npx\s+(?:--yes\s+)?skills(?:\s+(?:--help|-h|find|list|show|info|search)(?:\s+[\w@./:,-]+)*)?$/,
-  ].some((pattern) => pattern.test(c));
+export function isTypescriptDiagnosticCommand(command: string): boolean {
+  return isSingleDiagnosticCommand(command, TYPESCRIPT_DIAGNOSTIC_PATTERNS);
+}
+
+export function isNonTsDiagnosticCommand(command: string): boolean {
+  return isSingleDiagnosticCommand(command, NON_TS_DIAGNOSTIC_PATTERNS);
+}
+
+function isSafeSingleDiagnosticCommand(command: string): boolean {
+  return (
+    isTypescriptDiagnosticCommand(command) || isNonTsDiagnosticCommand(command)
+  );
 }
 
 function isSafeDiagnosticCommand(command: string): boolean {
@@ -829,7 +898,7 @@ function isSafeDiagnosticCommand(command: string): boolean {
   // spans lines, so it cannot be a SINGLE diagnostic command: the collapse
   // above would otherwise hide `npm test\nrm -rf /` as the single
   // `npm test rm -rf /`. Newline-separated diagnostics are still allowed —
-  // evaluateBash's segment scan then checks each line independently (each
+  // evaluateBashGated's segment scan then checks each line independently (each
   // must itself be a diagnostic or a safe-prefix command), the same
   // semantics as `&&`.
   if (/\n/.test(command)) return false;
@@ -1059,7 +1128,7 @@ export function scanBashSegments(command: string): string[] | null {
  * after `cd` (or its whitespace) terminates the cd parse — the next line is
  * NOT the target (it is a separate segment, re-checked below). The `s` flag
  * lets the chained remainder span multiple lines — the recursive
- * evaluateBash re-scans it, so a multi-line remainder is still checked
+ * evaluateBashGated re-scans it, so a multi-line remainder is still checked
  * segment-by-segment and nothing smuggles through.
  */
 function stripLeadingCdChain(command: string): string {
@@ -1069,32 +1138,385 @@ function stripLeadingCdChain(command: string): string {
   return m?.[2] ?? "";
 }
 
-const ADVISORY_SUFFIX = "Ask the user to execute this command instead.";
+const ADVISORY_SUFFIX =
+  "To have the user execute this command, call the tool 'dangerous_tool' " +
+  "with the same command (and an optional timeout) — it prompts " +
+  "'Dangerous Command, Execute?' and, if approved, executes the command and " +
+  "returns its output. Do not use ask_user for this.\n" +
+  "Use /sandbox <python|typescript|dangerous> <allow|deny|ask> to change a " +
+  "sandbox policy";
 
-interface BashGateResult {
-  safe: boolean;
-  reason: string | null;
+// ─────────────────────────────────────────────────────────────────────────────
+// Sandbox policies: allow / deny / ask for language families + the catch-all
+// "dangerous" scope (everything the safe-prefix allowlist does not
+// pre-approve).
+//
+//   little_coder.sandbox = { "python": "ask", "typescript": "deny",
+//                            "dangerous": "allow" }
+//
+// Precedence (per scope, fail-safe). Each scope is resolved INDEPENDENTLY
+// — a partial `little_coder.sandbox` object in one level only wins for the
+// scopes it actually defines; a scope the level does not define (or whose
+// value does not parse) falls through to the next level for THAT scope:
+// env var (LITTLE_CODER_SANDBOX_PYTHON / LITTLE_CODER_SANDBOX_TYPESCRIPT /
+// LITTLE_CODER_SANDBOX_DANGEROUS) → trust-gated settings (project scope
+// only when the repo is trusted, then global, then pkg-shipped — the
+// standard resolveLittleCoderSettings sources) → defaults (all three
+// scopes: ask — nothing the allowlist does not pre-approve runs silently).
+// A settings hiccup must never break the gate (worst case: defaults).
+//
+// Scope semantics for a command whose segments classify into a scope:
+//   allow — the scope's whitelisted entries stay pre-approved (opt-in:
+//           set it with /sandbox or a settings file);
+//   deny  — blocked, with a reason pointing the agent at dangerous_tool;
+//   ask   — a 'Dangerous Command, Execute?' prompt (bell, like ask_user);
+//           approved → the command executes, denied → blocked (the default).
+//
+// The python scope covers the whitelisted entries that run python code
+// (python / python3 / pytest); the typescript scope covers the whitelisted
+// TS toolchain entries (tsc / jest) plus the TS diagnostics that execute
+// repo code (npx tsc --noEmit, npx vitest, npm run typecheck|lint|test).
+// `npm list`/`npm view` and `npx skills` are read-only diagnostics and stay
+// unconditionally safe. A policy governs its whole family regardless of
+// where an allow entry came from (a /allow "python3 " does NOT resurrect
+// execution while python: deny — the stricter, more explicit policy wins).
+//
+// The dangerous scope is the catch-all: any segment that matches NO
+// effective prefix (built-in ∪ env ∪ settings), and any forbidden shell
+// operator / malformed command. Its default is ask, so out of the box every
+// command the allowlist does not pre-approve is user-confirmed.
+export type SandboxPolicy = "allow" | "deny" | "ask";
+export type SandboxScope = "python" | "typescript" | "dangerous";
+
+export interface SandboxPolicies {
+  python: SandboxPolicy;
+  typescript: SandboxPolicy;
+  dangerous: SandboxPolicy;
 }
 
-function evaluateBash(
+export const DEFAULT_SANDBOX_POLICIES: SandboxPolicies = {
+  python: "ask",
+  typescript: "ask",
+  dangerous: "ask",
+};
+
+/**
+ * The pre-policy allow/deny gate (python/typescript allowed, dangerous
+ * denied) — the classic SAFE_PREFIXES whitelist. isSafeBash/bashBlockReason
+ * keep reporting against this classic view: they answer "does the allowlist
+ * pre-approve this command?", independent of the interactive defaults.
+ */
+export const CLASSIC_GATE_POLICIES: SandboxPolicies = {
+  python: "allow",
+  typescript: "allow",
+  dangerous: "deny",
+};
+
+export const SANDBOX_SCOPES: readonly SandboxScope[] = [
+  "python",
+  "typescript",
+  "dangerous",
+];
+
+const SANDBOX_POLICY_VALUES: readonly string[] = ["allow", "deny", "ask"];
+
+const SANDBOX_ENV: Record<SandboxScope, string> = {
+  python: "LITTLE_CODER_SANDBOX_PYTHON",
+  typescript: "LITTLE_CODER_SANDBOX_TYPESCRIPT",
+  dangerous: "LITTLE_CODER_SANDBOX_DANGEROUS",
+};
+
+export function parseSandboxPolicy(value: unknown): SandboxPolicy | null {
+  return typeof value === "string" && SANDBOX_POLICY_VALUES.includes(value)
+    ? (value as SandboxPolicy)
+    : null;
+}
+
+/** Whitelisted entries that run python code (interpreter + test runner). */
+export const PYTHON_SAFE_PREFIXES: readonly string[] = [
+  "python ",
+  "python3 ",
+  "pytest",
+  "pytest ",
+];
+
+/** Whitelisted entries that run the TS toolchain (compiler + test runner). */
+export const TYPESCRIPT_SAFE_PREFIXES: readonly string[] = [
+  "tsc",
+  "tsc ",
+  "jest",
+  "jest ",
+];
+
+/** The level that supplied a scope's policy (for the status views). */
+export type SandboxPolicySource =
+  | "default"
+  | "env"
+  | "project"
+  | "global"
+  | "pkg"
+  | "session";
+
+/** Result of per-scope sandbox policy resolution, with per-scope sources. */
+export interface SandboxPolicyResolution {
+  policies: SandboxPolicies;
+  sources: Record<SandboxScope, SandboxPolicySource>;
+}
+
+type SettingsNamespaces = {
+  project: Record<string, unknown> | null;
+  global: Record<string, unknown> | null;
+  pkg: Record<string, unknown> | null;
+};
+
+type SettingsLevel = "project" | "global" | "pkg";
+
+/**
+ * First settings level (trusted project → global → pkg) whose
+ * `sandbox[scope]` value PARSES — a per-scope walk, so a partial object at
+ * one level never shadows other scopes at a lower level. Returns null when
+ * no level supplies a valid value for this scope.
+ */
+function resolveSettingsPolicyForScope(
+  r: SettingsNamespaces,
+  trusted: boolean,
+  scope: SandboxScope,
+): [SandboxPolicy, SettingsLevel] | null {
+  const candidates: Array<[SettingsLevel, Record<string, unknown> | null]> = [];
+  if (trusted && r.project) candidates.push(["project", r.project]);
+  if (r.global) candidates.push(["global", r.global]);
+  if (r.pkg) candidates.push(["pkg", r.pkg]);
+  for (const [level, ns] of candidates) {
+    const sandbox = ns ? (ns as Record<string, unknown>)["sandbox"] : undefined;
+    if (sandbox && typeof sandbox === "object" && !Array.isArray(sandbox)) {
+      const parsed = parseSandboxPolicy((sandbox as Record<string, unknown>)[scope]);
+      if (parsed) return [parsed, level];
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve the effective sandbox policies for `cwd` (see the section header):
+ * per-scope env var → settings (first parseable value, trusted project →
+ * global → pkg) → defaults. Never throws; a settings read failure simply
+ * contributes nothing (env/default still apply).
+ */
+export function resolveSandboxPoliciesDetailed(
+  cwd: string,
+): SandboxPolicyResolution {
+  const policies: SandboxPolicies = { ...DEFAULT_SANDBOX_POLICIES };
+  const sources: Record<SandboxScope, SandboxPolicySource> = {
+    python: "default",
+    typescript: "default",
+    dangerous: "default",
+  };
+  let r: SettingsNamespaces | null = null;
+  let trusted = false;
+  try {
+    const resolved = resolveLittleCoderSettings(cwd);
+    r = {
+      project: resolved.project,
+      global: resolved.global,
+      pkg: resolved.pkg,
+    };
+    trusted = isProjectTrustedFailClosed(cwd, resolved.defaultProjectTrust);
+  } catch {
+    // settings hiccup — settings levels contribute nothing
+  }
+  for (const scope of SANDBOX_SCOPES) {
+    const fromEnv = parseSandboxPolicy(process.env[SANDBOX_ENV[scope]]);
+    if (fromEnv) {
+      policies[scope] = fromEnv;
+      sources[scope] = "env";
+      continue;
+    }
+    if (r) {
+      const hit = resolveSettingsPolicyForScope(r, trusted, scope);
+      if (hit) {
+        policies[scope] = hit[0];
+        sources[scope] = hit[1];
+        continue;
+      }
+    }
+  }
+  return { policies, sources };
+}
+
+/**
+ * Policies only (back-compat entry point for existing importers/tests).
+ * @see resolveSandboxPoliciesDetailed for the per-scope sources.
+ */
+export function resolveSandboxPolicies(cwd: string): SandboxPolicies {
+  return resolveSandboxPoliciesDetailed(cwd).policies;
+}
+
+// ── freshness-keyed memo (the per-bash-call hot path) ─────────────────────
+// The gate resolves the policies once per bash call; without a memo that
+// means up to three full settings-file reads + the trust store on EVERY
+// shell command. The memo keys on lstat `${mtimeMs}:${size}` freshness of
+// every file the resolution can read (project/global/pkg settings + the
+// trust store) plus the three sandbox env vars — so a /sandbox edit,
+// settings change, trust change or env change flips the key and the next
+// call re-resolves (no reload), while steady-state calls are lstat-only.
+// Same pattern as bash-cwd's bash_max_output_bytes limit and the
+// settings module's fileFreshnessKey.
+let sandboxPolicyMemo: {
+  key: string;
+  resolution: SandboxPolicyResolution;
+} | null = null;
+
+/** Test helper: drop the freshness-keyed resolution memo. */
+export function resetSandboxPolicyMemo(): void {
+  sandboxPolicyMemo = null;
+}
+
+function sandboxPolicyMemoKey(cwd: string): string {
+  return [
+    `sandbox|${cwd}|`,
+    fileFreshnessKey(join(cwd, ".pi", "settings.json")) ?? "-",
+    fileFreshnessKey(join(getAgentDir(), "settings.json")) ?? "-",
+    fileFreshnessKey(join(pkgSettingsRoot(), ".pi", "settings.json")) ?? "-",
+    fileFreshnessKey(join(getAgentDir(), "trust.json")) ?? "-",
+    process.env[SANDBOX_ENV["python"]] ?? "-",
+    process.env[SANDBOX_ENV["typescript"]] ?? "-",
+    process.env[SANDBOX_ENV["dangerous"]] ?? "-",
+  ].join("|");
+}
+
+/**
+ * Per-scope resolution (see resolveSandboxPoliciesDetailed), memoized on
+ * the freshness key above. Never throws (falls through to the uncached
+ * resolver, which is itself fail-safe). The returned resolution object is
+ * memoized by reference — treat it as read-only.
+ */
+export function resolveSandboxPoliciesDetailedCached(
+  cwd: string,
+): SandboxPolicyResolution {
+  const key = sandboxPolicyMemoKey(cwd);
+  if (sandboxPolicyMemo && sandboxPolicyMemo.key === key)
+    return sandboxPolicyMemo.resolution;
+  const resolution = resolveSandboxPoliciesDetailed(cwd);
+  sandboxPolicyMemo = { key, resolution };
+  return resolution;
+}
+
+/**
+ * Decision for a bash command under the sandbox gate.
+ * - allow: the command is pre-approved (every segment is safe under the
+ *   given policies) — execute as-is.
+ * - ask: some segment (or the command's shell structure) is governed by a
+ *   policy set to 'ask' — the caller prompts the user ('Dangerous Command,
+ *   Execute?'); approved → execute, denied → block.
+ * - block: a 'deny' policy applies — the command is blocked with `reason`
+ *   (which points the agent at the dangerous_tool tool).
+ */
+export interface BashGateDecision {
+  kind: "allow" | "ask" | "block";
+  /** Human-readable explanation (ask/block). Empty for allow. */
+  reason: string;
+  /** The sandbox scope whose policy decided this (ask/block). */
+  scope?: SandboxScope;
+  /** The offending segment, if any (ask/block). */
+  segment?: string;
+}
+
+type SegmentClass = "safe" | SandboxScope;
+
+function matchesAnyPrefix(
   command: string,
   prefixes: readonly string[],
-  cwd?: string,
-): BashGateResult {
-  const c = command.trim();
-  if (isSafeDiagnosticCommand(c)) return { safe: true, reason: null };
+): boolean {
+  return prefixes.some((p) => matchesSafePrefix(command, p));
+}
 
-  // `cd <target> && …` / `cd <target> ; …` is allowed only when the cd target
-  // itself contains no shell metacharacters, resolves inside the workspace,
-  // and the chained command is itself safe. Without the chain check, any
-  // `cd subdir && …` bypasses the whitelist entirely.
+/** Prefix-list match only (no diagnostic shortcut): the raw segment or its
+ *  cargo-normalized form against the effective allowlist. */
+function matchesAllowList(
+  segment: string,
+  prefixes: readonly string[],
+): boolean {
+  const normalized = normalizeCargoCommand(segment);
+  return (
+    matchesAnyPrefix(segment, prefixes) ||
+    (normalized !== segment && matchesAnyPrefix(normalized, prefixes))
+  );
+}
+
+/**
+ * Classify one scanned segment against the sandbox policies:
+ * - non-TS diagnostics (npm list/view, npx skills) are unconditionally safe;
+ * - a TS diagnostic / python-family / TS-family match is safe only when its
+ *   policy is 'allow' (a deny/ask policy overrides ANY allowlist entry for
+ *   that family — the stricter, explicit policy wins);
+ * - any other effective-prefix match (built-in ∪ env ∪ settings) is safe;
+ * - otherwise it's the catch-all "dangerous" scope.
+ */
+function classifySegment(
+  segment: string,
+  prefixes: readonly string[],
+  policies: SandboxPolicies,
+): SegmentClass {
+  const c = segment.trim().replace(/\s+/g, " ");
+  if (c.length === 0) return "dangerous";
+  if (isNonTsDiagnosticCommand(c)) return "safe";
+  if (isTypescriptDiagnosticCommand(c))
+    return policies.typescript === "allow" ? "safe" : "typescript";
+  if (matchesAnyPrefix(c, PYTHON_SAFE_PREFIXES))
+    return policies.python === "allow" ? "safe" : "python";
+  if (matchesAnyPrefix(c, TYPESCRIPT_SAFE_PREFIXES))
+    return policies.typescript === "allow" ? "safe" : "typescript";
+  if (matchesAllowList(c, prefixes)) return "safe";
+  return "dangerous";
+}
+
+function scopeBaseReason(scope: SegmentClass, segment?: string): string {
+  switch (scope) {
+    case "python":
+      return `python sandbox policy: segment "${segment}" would run python code, which is not pre-approved by policy`;
+    case "typescript":
+      return `typescript sandbox policy: segment "${segment}" would run the TS toolchain, which is not pre-approved by policy`;
+    default:
+      return `bash whitelist: "${segment}" is not in SAFE_PREFIXES`;
+  }
+}
+
+function policyDecision(
+  scope: SandboxScope,
+  policies: SandboxPolicies,
+  baseReason: string,
+  segment?: string,
+): BashGateDecision {
+  const policy = policies[scope];
+  if (policy === "allow") return { kind: "allow", reason: "" };
+  if (policy === "ask")
+    return { kind: "ask", reason: baseReason, scope, segment };
+  return {
+    kind: "block",
+    reason: `${baseReason}. ${ADVISORY_SUFFIX}`,
+    scope,
+    segment,
+  };
+}
+
+export function evaluateBashGated(
+  command: string,
+  prefixes: readonly string[] = getSafePrefixes(),
+  policies: SandboxPolicies = DEFAULT_SANDBOX_POLICIES,
+  cwd?: string,
+): BashGateDecision {
+  const c = (command ?? "").trim();
+  // `cd <target> && …` / `cd <target> ; …` is allowed only when the cd
+  // target itself contains no shell metacharacters, resolves inside the
+  // workspace, and the chained command is itself safe. Without the chain
+  // check, any `cd subdir && …` bypasses the whitelist entirely.
   if (cwd && /^cd(\s|$)/.test(c)) {
     const cdHead = c.split(/\s*(?:&&|;|\n)/)[0];
     const cdSegments = scanBashSegments(cdHead);
     if (cdSegments !== null && cdSegments.length === 1 && isNoopCd(c, cwd)) {
       const remainder = stripLeadingCdChain(c);
-      if (remainder.trim() === "") return { safe: true, reason: null };
-      return evaluateBash(remainder, prefixes, cwd);
+      if (remainder.trim() === "") return { kind: "allow", reason: "" };
+      return evaluateBashGated(remainder, prefixes, policies, cwd);
     }
   }
 
@@ -1109,26 +1531,36 @@ function evaluateBash(
   if (scan.kind === "forbidden") {
     // Name the offending operator instead of blaming the first command
     // (e.g. "cargo clippy ... || echo none" must not report on "cargo").
-    return {
-      safe: false,
-      reason: `bash whitelist: shell operator "${scan.operator}" is not allowed in pre-approved bash commands. ${ADVISORY_SUFFIX}`,
-    };
+    // The operator violation is structural, so it always falls under the
+    // catch-all "dangerous" scope.
+    return policyDecision(
+      "dangerous",
+      policies,
+      `bash whitelist: shell operator "${scan.operator}" is not allowed in pre-approved bash commands`,
+    );
   }
   if (scan.kind === "malformed" || scan.segments.length === 0) {
-    return {
-      safe: false,
-      reason: `bash whitelist: command is empty or has an empty segment after a shell operator. ${ADVISORY_SUFFIX}`,
-    };
+    return policyDecision(
+      "dangerous",
+      policies,
+      "bash whitelist: command is empty or has an empty segment after a shell operator",
+    );
   }
+  let firstAsk: BashGateDecision | null = null;
   for (const segment of scan.segments) {
-    if (!isSafePrefixCommand(segment, prefixes)) {
-      return {
-        safe: false,
-        reason: `bash whitelist: "${segment}" is not in SAFE_PREFIXES. ${ADVISORY_SUFFIX}`,
-      };
-    }
+    const cls = classifySegment(segment, prefixes, policies);
+    if (cls === "safe") continue;
+    const decision = policyDecision(
+      cls,
+      policies,
+      scopeBaseReason(cls, segment),
+      segment,
+    );
+    if (decision.kind === "block") return decision;
+    if (decision.kind === "ask" && !firstAsk) firstAsk = decision;
   }
-  return { safe: true, reason: null };
+  if (firstAsk) return firstAsk;
+  return { kind: "allow", reason: "" };
 }
 
 export function isSafeBash(
@@ -1136,7 +1568,12 @@ export function isSafeBash(
   prefixes: readonly string[] = getSafePrefixes(),
   cwd?: string,
 ): boolean {
-  return evaluateBash(command, prefixes, cwd).safe;
+  // Classic allowlist view (see CLASSIC_GATE_POLICIES): allow vs block,
+  // independent of the interactive (ask-default) policies.
+  return (
+    evaluateBashGated(command, prefixes, CLASSIC_GATE_POLICIES, cwd).kind ===
+    "allow"
+  );
 }
 
 export function bashBlockReason(
@@ -1144,8 +1581,13 @@ export function bashBlockReason(
   prefixes: readonly string[] = getSafePrefixes(),
   cwd?: string,
 ): string | null {
-  const result = evaluateBash(command, prefixes, cwd);
-  return result.safe ? null : result.reason;
+  const result = evaluateBashGated(
+    command,
+    prefixes,
+    CLASSIC_GATE_POLICIES,
+    cwd,
+  );
+  return result.kind === "allow" ? null : result.reason;
 }
 
 function getPermissionMode(): "auto" | "accept-all" | "manual" {
@@ -1321,9 +1763,548 @@ export function getExternalWorkspaceAccess(
   return null;
 }
 
+/**
+ * Ring the attention bell (+ optional audio) for an interactive prompt —
+ * the SAME audio-clues cue that fires for ask_user (which is on the
+ * concurrency user-wait list), so a 'Dangerous Command, Execute?' prompt
+ * gets exactly the same notification as an ask_user question. Fails safe:
+ * audio must never break the gate.
+ */
+function playAttentionCue(cwd: string, ctx: ExtensionContext): void {
+  try {
+    if (ctx.mode !== "tui") return;
+    playCue("attention", readAudioCluesSettings(cwd), ctx);
+  } catch (err) {
+    console.debug(
+      `[permission-gate] attention cue failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+// ───────────────────────────────────────────────────────────────────────
+// dangerous_tool: the execution channel for commands the sandbox gate
+// denied.
+//
+// The block reason for a denied bash call tells the agent to call THIS
+// tool with the same command. The tool prompts the user ('Dangerous
+// Command, Execute?') and, on approval, executes the command with pi's
+// standard local shell operations (same shell/env semantics as the bash
+// tool) and returns the output. It is on the concurrency user-wait list
+// (DEFAULT_USER_WAIT_TOOLS), so while the prompt is up the process
+// releases its session slot AND audio-clues plays the attention cue — the
+// same bell + audio the ask_user tool gets. It is also excluded from the
+// tool-call timeout (tool-timeout's human-wait exclusion): the wait is
+// for a human, not for CPU. The EXECUTION phase after approval is still
+// bounded (DEFAULT_DANGEROUS_EXEC_TIMEOUT_SEC) — the exclusion only
+// covers the human wait.
+
+/**
+ * Default cap on the EXECUTION phase of an approved dangerous_tool call
+ * (seconds). The human wait (the confirm prompt) is unbounded BY design
+ * (user-wait: slot released, tool-timeout excluded), but once approved the
+ * command runs like a bash call — and bash calls are bounded
+ * (tool-timeout's 30-minute default). dangerous_tool is on tool-timeout's
+ * exclusion list, so its name-based exemption covers the WHOLE call;
+ * without this cap an approved `sleep infinity` would hang with nothing
+ * left to abort it. A per-call `timeout` param still shortens/extends it.
+ */
+export const DEFAULT_DANGEROUS_EXEC_TIMEOUT_SEC = 30 * 60;
+
+/**
+ * ops.exec's timeout unit is SECONDS (pi's own bash tool passes its
+ * "Timeout in seconds" param straight through); its internal ceiling is
+ * the ms timer's 2_147_483_647 ms expressed in seconds (2147.483647) —
+ * clamped to the same value so a huge user value never trips ops.exec's
+ * "Invalid timeout: maximum is …" throw.
+ */
+const MAX_DANGEROUS_EXEC_TIMEOUT_SEC = 2_147_483_647 / 1000;
+
+/** Live output-update throttle for onUpdate (identical to the bash tool). */
+const DANGEROUS_UPDATE_THROTTLE_MS = 100;
+
+// One local shell-operations instance per resolved shellPath (default: a
+// shared singleton). createLocalBashOperations does no I/O at creation,
+// but re-creating it per call would defeat the per-shell caching of pi's
+// shell-config resolution.
+const dangerousBashOpsByShell = new Map<string, BashOperations>();
+
+function getDangerousBashOps(shellPath?: string): BashOperations {
+  const key = shellPath ?? "";
+  let ops = dangerousBashOpsByShell.get(key);
+  if (!ops) {
+    ops = createLocalBashOperations(shellPath ? { shellPath } : undefined);
+    dangerousBashOpsByShell.set(key, ops);
+  }
+  return ops;
+}
+
+/**
+ * Build the same spawn environment the built-in bash tool uses (pi's
+ * resolveSpawnContext): the process env with pi's bin dir prepended to
+ * PATH (the getShellEnv equivalent), plus the PI_* session metadata
+ * (exposeSessionEnvironment defaults to true for the bash tool).
+ * Inherited PI_* values are deleted first — a stale value from a parent
+ * process must not masquerade as THIS session's identity. Best-effort:
+ * missing session metadata just runs the command without it.
+ */
+function buildDangerousEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
+  const binDir = join(getAgentDir(), "bin");
+  const pathKey =
+    Object.keys(process.env).find((k) => k.toLowerCase() === "path") ??
+    "PATH";
+  const currentPath = process.env[pathKey] ?? "";
+  const pathEntries = currentPath.split(delimiter).filter(Boolean);
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    [pathKey]: pathEntries.includes(binDir)
+      ? currentPath
+      : [binDir, currentPath].filter(Boolean).join(delimiter),
+  };
+  delete env.PI_SESSION_ID;
+  delete env.PI_SESSION_FILE;
+  delete env.PI_PROVIDER;
+  delete env.PI_MODEL;
+  delete env.PI_REASONING_LEVEL;
+  try {
+    const sm = ctx.sessionManager;
+    const sessionId = sm?.getSessionId?.();
+    if (typeof sessionId === "string" && sessionId !== "")
+      env.PI_SESSION_ID = sessionId;
+    const sessionFile = sm?.getSessionFile?.();
+    if (typeof sessionFile === "string" && sessionFile !== "")
+      env.PI_SESSION_FILE = sessionFile;
+    const model = ctx.model as { provider?: string; id?: string } | undefined;
+    if (model?.provider) env.PI_PROVIDER = model.provider;
+    if (model?.id) env.PI_MODEL = model.id;
+    if (typeof ctx.thinkingLevel === "string")
+      env.PI_REASONING_LEVEL = ctx.thinkingLevel;
+  } catch {
+    // session metadata is best-effort — the command runs without it
+  }
+  return env;
+}
+
+/**
+ * Execute an approved command with pi's local shell operations and shape
+ * the result EXACTLY like the bash tool does:
+ *   - bounded memory (the bash tool's OutputAccumulator — rolling tail +
+ *     overflow-to-/tmp persistence, not an unbounded in-memory buffer);
+ *   - the SAME `bash_max_output_bytes` limit the bash tool uses
+ *     (/bash-limit), with the same tail-truncation footers;
+ *   - the user's pi settings shellPath + shellCommandPrefix (the built-in
+ *     bash tool honors both; dangerous_tool now honors both too);
+ *   - the same spawn env (process env + pi bin dir on PATH + PI_* session
+ *     metadata — see buildDangerousEnv);
+ *   - a default execution-phase timeout (DEFAULT_DANGEROUS_EXEC_TIMEOUT_SEC)
+ *     with a per-call override, and the same "Command aborted" /
+ *     "Command timed out after N seconds" / "Command exited with code N"
+ *     error shapes.
+ */
+async function executeApprovedBash(
+  command: string,
+  cwd: string,
+  timeoutSec: number | undefined,
+  signal: AbortSignal | undefined,
+  ctx: ExtensionContext,
+  onUpdate?: (
+    partial: {
+      content: { type: "text"; text: string }[];
+      details?: { truncation?: unknown; fullOutputPath?: string };
+    },
+  ) => void,
+): Promise<{
+  content: { type: "text"; text: string }[];
+  details: { truncation?: unknown; fullOutputPath?: string };
+  isError?: boolean;
+}> {
+  let maxBytes = BASH_MAX_BYTES_DEFAULT;
+  try {
+    maxBytes = resolveBashMaxBytes(cwd);
+  } catch {
+    // keep the default limit — the output must still be bounded
+  }
+  const output = new OutputAccumulator({
+    maxLines: DEFAULT_MAX_LINES,
+    maxBytes,
+    tempFilePrefix: "pi-bash",
+  });
+
+  // Shell/env parity with the built-in bash tool: the user's pi-settings
+  // shellPath + shellCommandPrefix (project beats global, like pi's
+  // settings manager) — a stock shell when neither is configured.
+  let shellPath: string | undefined;
+  let commandPrefix: string | undefined;
+  try {
+    const shellSettings = readShellSettings(cwd);
+    shellPath = shellSettings.shellPath;
+    commandPrefix = shellSettings.shellCommandPrefix;
+  } catch {
+    // stock shell — a settings hiccup must not block an approved command
+  }
+  const resolvedCommand =
+    typeof commandPrefix === "string" && commandPrefix !== ""
+      ? `${commandPrefix}\n${command}`
+      : command;
+
+  // The timeout param is in SECONDS (ops.exec's unit — pi's own bash tool
+  // passes it through). Reject ≤0/non-finite here with a clear message
+  // instead of surfacing ops.exec's "Invalid timeout" from the
+  // exec-error branch, and clamp the huge-value ceiling.
+  let execTimeout: number;
+  if (timeoutSec !== undefined) {
+    if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error: timeout must be a finite number of seconds > 0 (got ${timeoutSec})`,
+          },
+        ],
+        details: {},
+        isError: true,
+      };
+    }
+    execTimeout = Math.min(timeoutSec, MAX_DANGEROUS_EXEC_TIMEOUT_SEC);
+  } else {
+    execTimeout = DEFAULT_DANGEROUS_EXEC_TIMEOUT_SEC;
+  }
+
+  // Live output updates (throttled, like the bash tool): while the command
+  // runs the TUI shows streaming output instead of a frozen pane.
+  let updateTimer: ReturnType<typeof setTimeout> | undefined;
+  let updateDirty = false;
+  let lastUpdateAt = 0;
+  const emitOutputUpdate = () => {
+    if (!onUpdate || !updateDirty) return;
+    updateDirty = false;
+    lastUpdateAt = Date.now();
+    const snapshot = output.snapshot({ persistIfTruncated: true });
+    onUpdate({
+      content: [{ type: "text", text: snapshot.content || "" }],
+      details: {
+        truncation: snapshot.truncation.truncated
+          ? snapshot.truncation
+          : undefined,
+        fullOutputPath: snapshot.fullOutputPath,
+      },
+    });
+  };
+  const clearUpdateTimer = () => {
+    if (updateTimer) {
+      clearTimeout(updateTimer);
+      updateTimer = undefined;
+    }
+  };
+  const scheduleOutputUpdate = () => {
+    if (!onUpdate) return;
+    updateDirty = true;
+    const delay = DANGEROUS_UPDATE_THROTTLE_MS - (Date.now() - lastUpdateAt);
+    if (delay <= 0) {
+      clearUpdateTimer();
+      emitOutputUpdate();
+      return;
+    }
+    updateTimer ??= setTimeout(() => {
+      updateTimer = undefined;
+      emitOutputUpdate();
+    }, delay);
+  };
+  if (onUpdate) onUpdate({ content: [], details: undefined });
+
+  const finishOutput = async (): Promise<OutputSnapshot> => {
+    output.finish();
+    clearUpdateTimer();
+    emitOutputUpdate();
+    const snapshot = output.snapshot({ persistIfTruncated: true });
+    await output.closeTempFile();
+    return snapshot;
+  };
+
+  const formatOutput = (
+    snapshot: OutputSnapshot,
+    emptyText = "(no output)",
+  ): {
+    text: string;
+    details: { truncation?: unknown; fullOutputPath?: string };
+  } => {
+    const truncation = snapshot.truncation;
+    let text = snapshot.content || emptyText;
+    let details: { truncation?: unknown; fullOutputPath?: string };
+    if (truncation.truncated) {
+      details = { truncation, fullOutputPath: snapshot.fullOutputPath };
+      const startLine = truncation.totalLines - truncation.outputLines + 1;
+      const endLine = truncation.totalLines;
+      if (truncation.lastLinePartial) {
+        const lastLineSize = formatSize(output.getLastLineBytes());
+        text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${endLine} (line is ${lastLineSize}). Full output: ${snapshot.fullOutputPath}]`;
+      } else if (truncation.truncatedBy === "lines") {
+        text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. Full output: ${snapshot.fullOutputPath}]`;
+      } else {
+        text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(truncation.maxBytes)} limit). Full output: ${snapshot.fullOutputPath}]`;
+      }
+    } else {
+      details = { fullOutputPath: snapshot.fullOutputPath };
+    }
+    return { text, details };
+  };
+
+  const appendStatus = (text: string, status: string) =>
+    `${text ? `${text}\n\n` : ""}${status}`;
+
+  let execError: unknown;
+  let exitCode: number | null = null;
+  try {
+    const result = await getDangerousBashOps(shellPath).exec(
+      resolvedCommand,
+      cwd,
+      {
+        onData: (data) => {
+          output.append(data);
+          scheduleOutputUpdate();
+        },
+        signal,
+        timeout: execTimeout,
+        env: buildDangerousEnv(ctx),
+      },
+    );
+    exitCode = result.exitCode;
+  } catch (err) {
+    execError = err;
+  } finally {
+    clearUpdateTimer();
+  }
+
+  const snapshot = await finishOutput();
+  if (execError) {
+    const msg = execError instanceof Error ? execError.message : String(execError);
+    let status = msg;
+    if (msg === "aborted") status = "Command aborted";
+    else if (msg.startsWith("timeout:"))
+      status = `Command timed out after ${msg.split(":")[1]} seconds`;
+    const { text: outText, details } = formatOutput(snapshot, "");
+    return {
+      content: [{ type: "text", text: appendStatus(outText, status) }],
+      details,
+      isError: true,
+    };
+  }
+  const { text: outputText, details } = formatOutput(snapshot);
+  if (exitCode !== null && exitCode !== 0) {
+    return {
+      content: [
+        {
+          type: "text",
+          text: appendStatus(
+            outputText === "(no output)" ? "" : outputText,
+            `Command exited with code ${exitCode}`,
+          ),
+        },
+      ],
+      details,
+      isError: true,
+    };
+  }
+  return { content: [{ type: "text", text: outputText }], details };
+}
+
 export default function (pi: ExtensionAPI) {
   let config: WorkspaceBoundaryConfig = { ...DEFAULT_CONFIG };
   let configLoadPromise: Promise<void> | null = null;
+  // One-time "non-default sandbox policies" notice: at most one per session
+  // (session_start resets it). Set only when a policy actually differs from
+  // the defaults, so stock sessions stay quiet.
+  let sandboxPoliciesNotified = false;
+
+  // ── Session-scoped sandbox overrides (/sandbox-session) ──────────────
+  // In-memory, per-session, NOT persisted: for the session that set them
+  // they sit ABOVE every other precedence level (env vars, trusted
+  // project settings, global settings, defaults) and vanish with the
+  // session (the map is keyed by session id and cleared on
+  // session_shutdown). A forked/resumed session has a different id, so
+  // it inherits none of them. Bounded in practice: entries only appear on
+  // explicit /sandbox-session use and are removed on session_shutdown, so
+  // a stale entry is at worst a few bytes per dead session id.
+  const sessionSandboxOverrides = new Map<string, Partial<SandboxPolicies>>();
+  const sessionIdOf = (ctx: unknown): string | null => {
+    try {
+      const sm = (
+        ctx as {
+          sessionManager?: { getSessionId?: () => unknown } | null;
+        } | null
+      )?.sessionManager;
+      const id = sm?.getSessionId?.();
+      return typeof id === "string" && id !== "" ? id : null;
+    } catch {
+      return null;
+    }
+  };
+  const effectiveSandbox = (
+    cwd: string,
+    sessionId: string | null,
+  ): SandboxPolicyResolution => {
+    const base = resolveSandboxPoliciesDetailedCached(cwd);
+    const o = sessionId ? sessionSandboxOverrides.get(sessionId) : undefined;
+    if (!o) return base;
+    const policies = { ...base.policies };
+    const sources = { ...base.sources };
+    for (const scope of SANDBOX_SCOPES) {
+      if (o[scope] !== undefined) {
+        policies[scope] = o[scope];
+        sources[scope] = "session";
+      }
+    }
+    return { policies, sources };
+  };
+
+  /**
+   * One-line status of the effective policies with per-scope sources, used
+   * by the /sandbox and /sandbox-session views (single implementation, so
+   * the two views can never drift).
+   */
+  const sandboxStatusLine = (
+    cwd: string,
+    sessionId: string | null,
+  ): string => {
+    const res = effectiveSandbox(cwd, sessionId);
+    const sourceLabel = (scope: SandboxScope): string => {
+      switch (res.sources[scope]) {
+        case "session":
+          return "session";
+        case "env":
+          return `env ${SANDBOX_ENV[scope]}`;
+        case "project":
+          return "project .pi/settings.json";
+        case "global":
+          return "global settings";
+        case "pkg":
+          return "pkg .pi/settings.json";
+        default:
+          return "default";
+      }
+    };
+    return (
+      `python=${res.policies.python} [${sourceLabel("python")}], ` +
+      `typescript=${res.policies.typescript} [${sourceLabel("typescript")}], ` +
+      `dangerous=${res.policies.dangerous} [${sourceLabel("dangerous")}]`
+    );
+  };
+
+  // ── dangerous_tool: the user-confirmed execution channel for denied ──
+  // bash commands. Registered unconditionally (it is the escape hatch the
+  // gate's block reasons point at); the per-call confirmation inside
+  // execute() is the actual gate — the tool itself is not subject to the
+  // bash gate (which only inspects bash tool calls).
+  pi.registerTool({
+    name: "dangerous_tool",
+    label: "dangerous_tool",
+    description:
+      "Run a bash command that the sandbox gate (SAFE_PREFIXES allowlist) denied. " +
+      "Prompts the user with 'Dangerous Command, Execute?'; if approved, executes the " +
+      "command in the working directory (with the same shell/env semantics as the " +
+      "bash tool) and returns its output (truncated like the bash tool). Execution is " +
+      "capped at 30 minutes unless a shorter timeout is given. " +
+      "When the bash tool is blocked, re-run the same command here — do not use ask_user " +
+      "to request execution (ask_user cannot run commands).",
+    promptSnippet: "Run a sandbox-denied bash command after user confirmation",
+    promptGuidelines: [
+      "If the bash tool is blocked by the sandbox/whitelist, call dangerous_tool with the same command (and timeout) instead of asking the user via ask_user.",
+    ],
+    parameters: Type.Object({
+      command: Type.String({
+        description: "The exact bash command to execute",
+      }),
+      timeout: Type.Optional(
+        Type.Number({
+          description: "Timeout in seconds (optional)",
+        }),
+      ),
+    }),
+    executionMode: "sequential",
+    async execute(
+      toolCallId: string,
+      params: { command?: unknown; timeout?: unknown },
+      signal: AbortSignal | undefined,
+      onUpdate: unknown,
+      ctx: ExtensionContext,
+    ) {
+      const command =
+        typeof params?.command === "string" ? params.command.trim() : "";
+      const timeout =
+        typeof params?.timeout === "number" && Number.isFinite(params.timeout)
+          ? params.timeout
+          : undefined;
+      if (!command) {
+        return {
+          content: [{ type: "text", text: "Error: command is required" }],
+          details: {},
+          isError: true,
+        };
+      }
+      if (!ctx.hasUI) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Error: no UI available to confirm — dangerous_tool only executes when a user can approve it (headless). The command was NOT executed.",
+            },
+          ],
+          details: {},
+          isError: true,
+        };
+      }
+      // Publish that THIS call is now blocked on a human (the human-wait
+      // marker, keyed by the in-flight toolCallId): the tool-timeout
+      // extension re-arms its wall-clock timer on top of it, and the
+      // concurrency extension releases the session slot for the duration —
+      // the same user-wait treatment as ask_user. ALWAYS cleared in the
+      // finally: a rejected/cancelled prompt must never leave a stale wait
+      // behind.
+      const waitId = toolCallId !== "" ? toolCallId : `dangerous-tool-${Date.now()}`;
+      beginHumanWait(waitId);
+      let approved: boolean;
+      try {
+        approved = await ctx.ui.confirm(
+          "Dangerous Command, Execute?",
+          [
+            "This command was not pre-approved by the sandbox's SAFE_PREFIXES allowlist:",
+            "",
+            `$ ${command}`,
+            "",
+            `Working directory: ${ctx.cwd}`,
+          ].join("\n"),
+        );
+      } catch {
+        approved = false; // a cancelled/rejected confirm fails closed
+      } finally {
+        endHumanWait(waitId);
+      }
+      if (!approved) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "User denied execution of this command. Do not retry the same command; choose a different approach or ask the user how to proceed.",
+            },
+          ],
+          details: {},
+          isError: true,
+        };
+      }
+      return executeApprovedBash(
+        command,
+        ctx.cwd,
+        timeout,
+        signal,
+        ctx,
+        typeof onUpdate === "function"
+          ? ((u: {
+              content: { type: "text"; text: string }[];
+              details?: { truncation?: unknown; fullOutputPath?: string };
+            }) => (onUpdate as (u: unknown) => void)(u))
+          : undefined,
+      );
+    },
+  });
 
   const ensureConfigLoaded = async () => {
     if (!configLoadPromise) {
@@ -1454,6 +2435,186 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.registerCommand("sandbox", {
+    description:
+      "Sandbox policies for bash commands: /sandbox — show the effective policies; " +
+      "/sandbox <python|typescript|dangerous> <allow|deny|ask> — set one (persists to the global " +
+      "settings file; a trusted repo's .pi/settings.json `little_coder.sandbox` may override it; " +
+      "LITTLE_CODER_SANDBOX_PYTHON/_TYPESCRIPT/_DANGEROUS env vars take precedence; " +
+      "/sandbox-session sets a session-only override that beats all of these). " +
+      "python/typescript gate the whitelisted python (python/python3/pytest) and TS " +
+      "(tsc/jest + TS diagnostics) commands; dangerous gates everything else the " +
+      "SAFE_PREFIXES allowlist does not pre-approve. allow = pre-approved, deny = block " +
+      "with a dangerous_tool hint, ask = 'Dangerous Command, Execute?' prompt (bell).",
+    handler: async (args, ctx) => {
+      const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : process.cwd();
+      const notify = (
+        text: string,
+        level: "info" | "warning" | "error" = "info",
+      ) => {
+        if (ctx?.hasUI) ctx.ui.notify(text, level);
+      };
+      const parts = String(args ?? "")
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+
+      if (parts.length === 0) {
+        // Status view: effective policies + where each one comes from
+        // (shared sandboxStatusLine — the single source of truth for this
+        // line, also used by /sandbox-session).
+        const sessionId = sessionIdOf(ctx);
+        notify(
+          `sandbox policies: ${sandboxStatusLine(cwd, sessionId)}. ` +
+            `Set with /sandbox <python|typescript|dangerous> <allow|deny|ask> (persisted) ` +
+            `or /sandbox-session <python|typescript|dangerous> <allow|deny|ask> (this session only).`,
+        );
+        return;
+      }
+
+      const [scope, value] = parts;
+      const parsedScope = (SANDBOX_SCOPES as readonly string[]).includes(scope)
+        ? (scope as SandboxScope)
+        : null;
+      const parsedPolicy = parseSandboxPolicy(value);
+      if (parts.length !== 2 || !parsedScope || !parsedPolicy) {
+        notify(
+          "Usage: /sandbox — show policies; /sandbox <python|typescript|dangerous> <allow|deny|ask> — set a policy",
+          "error",
+        );
+        return;
+      }
+      const result = await updateGlobalSettings((doc) => {
+        const lc = doc.little_coder;
+        if (!lc || typeof lc !== "object" || Array.isArray(lc))
+          doc.little_coder = {};
+        const nsDoc = doc.little_coder as Record<string, unknown>;
+        const sandbox = nsDoc["sandbox"];
+        if (!sandbox || typeof sandbox !== "object" || Array.isArray(sandbox))
+          nsDoc["sandbox"] = {};
+        (nsDoc["sandbox"] as Record<string, unknown>)[parsedScope] =
+          parsedPolicy;
+      });
+      if (!result.ok) {
+        notify(
+          `failed to persist sandbox policy: ${result.error ?? "unknown error"}`,
+          "error",
+        );
+        return;
+      }
+      notify(
+        `sandbox ${parsedScope} policy = ${parsedPolicy} (persisted to ${result.path}, active immediately)`,
+      );
+    },
+  });
+
+  pi.registerCommand("sandbox-session", {
+    description:
+      "Session-scoped sandbox policies (in-memory, this session only — never " +
+      "persisted, and they beat env vars/settings for this session): " +
+      "/sandbox-session — show the effective policies + session overrides; " +
+      "/sandbox-session <python|typescript|dangerous> <allow|deny|ask> — override " +
+      "one scope for this session; /sandbox-session <python|typescript|dangerous> " +
+      "default — remove the override (fall back to env/settings/default); " +
+      "/sandbox-session reset — clear all session overrides.",
+    handler: async (args, ctx) => {
+      const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : process.cwd();
+      const sessionId = sessionIdOf(ctx);
+      const notify = (
+        text: string,
+        level: "info" | "warning" | "error" = "info",
+      ) => {
+        if (ctx?.hasUI) ctx.ui.notify(text, level);
+      };
+      const parts = String(args ?? "")
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      const overrides = sessionId
+        ? (sessionSandboxOverrides.get(sessionId) ?? null)
+        : null;
+
+      if (parts.length === 0) {
+        // Status view: same effective-policies line as /sandbox (shared
+        // sandboxStatusLine — session overrides show as [session] sources),
+        // with an explicit note about what is session-scoped.
+        const active = overrides
+          ? SANDBOX_SCOPES.filter((s) => overrides[s] !== undefined)
+          : [];
+        const overrideNote =
+          active.length > 0
+            ? `session overrides active: ${active
+                .map((s) => `${s}=${overrides![s]}`)
+                .join(", ")}; `
+            : "no session overrides — ";
+        notify(
+          `sandbox-session: ${overrideNote}effective policies: ` +
+            `${sandboxStatusLine(cwd, sessionId)}. ` +
+            `Overrides live in memory only (this session); /sandbox-session reset clears them.`,
+        );
+        return;
+      }
+
+      if (parts.length === 1 && parts[0] === "reset") {
+        if (!sessionId) {
+          notify(
+            "session overrides unavailable (no session id on this context) — nothing to reset",
+          );
+          return;
+        }
+        sessionSandboxOverrides.delete(sessionId);
+        notify("sandbox-session: all session overrides cleared (this session)");
+        return;
+      }
+
+      const [scope, value] = parts;
+      const parsedScope = (SANDBOX_SCOPES as readonly string[]).includes(scope)
+        ? (scope as SandboxScope)
+        : null;
+      const usage =
+        "Usage: /sandbox-session — show; /sandbox-session <python|typescript|dangerous> <allow|deny|ask|default> — set/clear for this session; /sandbox-session reset — clear all";
+      if (parts.length !== 2 || !parsedScope) {
+        notify(usage, "error");
+        return;
+      }
+      if (!sessionId) {
+        notify(
+          "cannot set session-scoped overrides (no session id on this context) — use /sandbox to persist",
+          "error",
+        );
+        return;
+      }
+
+      if (value === "default") {
+        const entry = sessionSandboxOverrides.get(sessionId) ?? {};
+        delete entry[parsedScope];
+        if (Object.keys(entry).length > 0)
+          sessionSandboxOverrides.set(sessionId, entry);
+        else sessionSandboxOverrides.delete(sessionId);
+        notify(
+          `sandbox-session ${parsedScope} = default (override removed; falls back to env/settings/default)`,
+        );
+        return;
+      }
+      const parsedPolicy = parseSandboxPolicy(value);
+      if (!parsedPolicy) {
+        notify(usage, "error");
+        return;
+      }
+      const next = { ...(sessionSandboxOverrides.get(sessionId) ?? {}) };
+      next[parsedScope] = parsedPolicy;
+      sessionSandboxOverrides.set(sessionId, next);
+      notify(
+        `sandbox-session ${parsedScope} = ${parsedPolicy} (this session only, in-memory — not persisted; /sandbox-session ${parsedScope} default to remove)`,
+      );
+    },
+  });
+
+  pi.on("session_shutdown", (_event, ctx: ExtensionContext) => {
+    const id = sessionIdOf(ctx);
+    if (id) sessionSandboxOverrides.delete(id);
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     await ensureConfigLoaded();
     // The settings-file allowlist is CACHED per session (keyed on the
@@ -1464,6 +2625,7 @@ export default function (pi: ExtensionAPI) {
     // the next session (deliberate: keeps the one-time notice flags
     // stable).
     clearBashAllowCache();
+    sandboxPoliciesNotified = false; // one notice per session
     const cwd = ctx?.sessionManager?.getCwd?.() ?? process.cwd();
     ensureBashAllowLoaded(cwd);
   });
@@ -1477,6 +2639,7 @@ export default function (pi: ExtensionAPI) {
     // carry the tool's arguments (an object with command/path/file_path/…).
     const ev = event as {
       toolName: string;
+      toolCallId?: string;
       input?: Record<string, unknown>;
       args?: Record<string, unknown>;
     };
@@ -1518,6 +2681,30 @@ export default function (pi: ExtensionAPI) {
           );
       }
 
+      // Effective sandbox policies differ from the defaults → one-time
+      // transparency notice (same spirit as the allowlist notices above):
+      // the session's shell gate is not the stock one (commonly a trusted
+      // repo's .pi/settings.json tightening a language family). Uses the
+      // EFFECTIVE policies — i.e. including /sandbox-session overrides:
+      // a session-only non-default policy must be announced too (it used to
+      // resolve without them and never produced the notice).
+      const sandboxResolution = isBashTool
+        ? effectiveSandbox(ctx.cwd, sessionIdOf(ctx))
+        : null;
+      if (isBashTool && sandboxResolution && !sandboxPoliciesNotified) {
+        const nonDefault = SANDBOX_SCOPES.some(
+          (s) => sandboxResolution.policies[s] !== DEFAULT_SANDBOX_POLICIES[s],
+        );
+        if (nonDefault) {
+          sandboxPoliciesNotified = true;
+          if (ctx.hasUI)
+            ctx.ui.notify(
+              `sandbox policies active (non-default): python=${sandboxResolution.policies.python}, typescript=${sandboxResolution.policies.typescript}, dangerous=${sandboxResolution.policies.dangerous} — /sandbox shows their sources; /sandbox <python|typescript|dangerous> <allow|deny|ask> changes one`,
+              "info",
+            );
+        }
+      }
+
       if (isBashTool) {
         const cmd = input?.command;
         if (typeof cmd === "string") {
@@ -1532,17 +2719,84 @@ export default function (pi: ExtensionAPI) {
           // block even `git status`. Believed unreachable (ensureBashAllowLoaded
           // always installs an entry) but safe by construction.
           const safePrefixes = state?.safePrefixes ?? getSafePrefixes();
+          // Re-resolved per call (freshness-keyed memo, see
+          // resolveSandboxPoliciesDetailedCached — lstat-only until a
+          // settings/trust file or sandbox env var actually changes): a
+          // /sandbox edit or settings change applies on the very next
+          // command, with no session reload. Session-scoped overrides
+          // (/sandbox-session) apply likewise — in-memory only. Reuses the
+          // single resolution computed for the notice above.
+          const policies =
+            sandboxResolution?.policies ??
+            resolveSandboxPoliciesDetailedCached(ctx.cwd).policies;
+          const decision = evaluateBashGated(
+            cmd,
+            safePrefixes,
+            policies,
+            ctx.cwd,
+          );
           if (mode === "manual") {
-            if (!isSafeBash(cmd, safePrefixes, ctx.cwd)) {
+            // manual = no auto-execution and no auto-prompt: anything not
+            // pre-approved is blocked outright (policies may tighten, but
+            // never loosen, the gate).
+            if (decision.kind !== "allow") {
               return {
                 block: true,
                 reason: "manual permission mode: bash command not pre-approved",
               };
             }
-          } else {
-            const reason = bashBlockReason(cmd, safePrefixes, ctx.cwd);
-            if (reason !== null) {
-              return { block: true, reason };
+          } else if (decision.kind === "block") {
+            return { block: true, reason: decision.reason };
+          } else if (decision.kind === "ask") {
+            if (!ctx.hasUI) {
+              return {
+                block: true,
+                reason: `${decision.reason} (sandbox policy 'ask' but no UI available to confirm)`,
+              };
+            }
+            // Ring the bell + optional audio exactly like ask_user does
+            // (the same audio-clues attention cue), so the prompt gets the
+            // user's attention.
+            playAttentionCue(ctx.cwd, ctx);
+            // Publish that THIS call is now blocked on a human (the
+            // human-wait marker, keyed by the in-flight toolCallId): the
+            // tool-timeout extension re-arms its wall-clock timer on top of
+            // it, and the concurrency extension releases the session slot
+            // for the duration — the same user-wait treatment as ask_user.
+            // ALWAYS cleared in the finally: a rejected/cancelled prompt
+            // must never leave a stale wait behind.
+            const waitId =
+              typeof ev.toolCallId === "string" && ev.toolCallId !== ""
+                ? ev.toolCallId
+                : `bash-gate-${Date.now()}`;
+            beginHumanWait(waitId);
+            let approved: boolean;
+            try {
+              approved = await ctx.ui.confirm(
+                "Dangerous Command, Execute?",
+                [
+                  "This bash command is not pre-approved by the sandbox (SAFE_PREFIXES allowlist + sandbox policies).",
+                  "",
+                  `$ ${cmd}`,
+                  "",
+                  decision.reason,
+                  "",
+                  `Working directory: ${ctx.cwd}`,
+                  "",
+                  "Use /sandbox <python|typescript|dangerous> <allow|deny|ask> to change this policy",
+                  "(or /sandbox-session … to change it for this session only).",
+                ].join("\n"),
+              );
+            } catch {
+              approved = false; // a cancelled/rejected confirm fails closed
+            } finally {
+              endHumanWait(waitId);
+            }
+            if (!approved) {
+              return {
+                block: true,
+                reason: `user denied execution — ${decision.reason}`,
+              };
             }
           }
         }
