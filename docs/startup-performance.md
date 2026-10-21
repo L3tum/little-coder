@@ -94,7 +94,8 @@ launch**. Consequences:
 The launcher's startup stamps (`quietStartup`, `lastChangelogVersion`, and the
 `pi-better-openai.json` footer) are written through the ONE shared writer
 (`_shared/settings-write.mjs`), the same implementation the TS extensions use
-for `/allow` and `/deny`. This matters for startup performance in two ways:
+for the settings-writing commands (`/security-prefix`, `/security-path`,
+`/sandbox`, …). This matters for startup performance in two ways:
 
 - **Module load cost** — importing that writer pulls `proper-lockfile` (CJS)
   into the launcher's module graph at load time (a small, one-time cost on the
@@ -104,8 +105,8 @@ for `/allow` and `/deny`. This matters for startup performance in two ways:
   into its own path. The cache is a scratch file — last-writer-wins across
   concurrent launchers is fine, and there is no read-modify-write to protect.
 - **Bounded lock wait** — the shared writer takes a `proper-lockfile` lock on
-  `<settings.json>.lock`, the same lock a live session's `/allow`/`/deny`
-  takes. If a session holds it, the launcher's settings stamp retries with an
+  `<settings.json>.lock`, the same lock a live session's settings-writing
+  commands take. If a session holds it, the launcher's settings stamp retries with an
   ASYNC ELOCKED backoff (~10 × ~20 ms), so the worst-case `settings` phase
   under contention is ~200 ms (never a busy-wait; a lock that never frees
   simply refuses the stamp and startup continues, leaving the file untouched).

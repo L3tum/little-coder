@@ -6,7 +6,7 @@ import {
   rmSync,
   readFileSync,
 } from "node:fs";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -23,6 +23,7 @@ import extension, {
   linuxSoundFile,
   resolveCueCommand,
   type AudioCluesCue,
+  type AudioCluesSettings,
 } from "./index.ts";
 import { createMockPi } from "../_shared/test-mock.ts";
 
@@ -54,10 +55,10 @@ function lastChild(): MockChild {
   return children[children.length - 1];
 }
 
-function errorListenerOf(child: MockChild): () => void {
+function errorListenerOf(child: MockChild): (err: Error) => void {
   const call = child.on.mock.calls.find(([event]) => event === "error");
   expect(call?.[1]).toBeTypeOf("function");
-  return call![1] as () => void;
+  return call![1] as (err: Error) => void;
 }
 
 /**
@@ -178,7 +179,11 @@ beforeEach(() => {
   });
   children.length = 0;
   spawnMock.mockReset();
-  spawnMock.mockImplementation(() => freshChild());
+  // the mock returns a structural stand-in (on/unref only) — cast at the
+  // boundary, keep MockChild for the test-side assertions
+  spawnMock.mockImplementation(
+    (() => freshChild() as unknown as ChildProcess) as typeof spawn,
+  );
 });
 
 afterEach(() => {
@@ -193,7 +198,7 @@ afterEach(() => {
   if (origIsTTY) {
     Object.defineProperty(process.stdout, "isTTY", origIsTTY);
   } else {
-    delete (process.stdout as Record<string, unknown>)["isTTY"];
+    delete (process.stdout as unknown as Record<string, unknown>)["isTTY"];
   }
   Object.defineProperty(process, "platform", {
     value: REAL_PLATFORM,
@@ -509,7 +514,7 @@ describe("clue command", () => {
     expect(lines[1]).toBe("  bell: terminal bell only (no audio)");
     expect(lines[2]).toMatch(/^  attention: /);
     expect(lines[3]).toMatch(/^  done: /);
-    const noOverride = {
+    const noOverride: AudioCluesSettings = {
       enabled: true,
       attentionCommand: undefined,
       doneCommand: undefined,
@@ -664,7 +669,7 @@ describe("clue command", () => {
 // ── linux synthesis fallback (WSL2 / minimal boxes) ──────────────────────
 
 describe("linux synthesis fallback", () => {
-  const NO_OVERRIDE = {
+  const NO_OVERRIDE: AudioCluesSettings = {
     enabled: true,
     attentionCommand: undefined,
     doneCommand: undefined,

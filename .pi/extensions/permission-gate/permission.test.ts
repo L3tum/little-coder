@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -24,6 +25,9 @@ import {
   ensureBashAllowLoaded,
   evaluateBashGated,
   _getBashAllowCacheKeysForTests,
+  _getBashAllowLegacyFallbackForTests,
+  _resetBashAllowMigrationStateForTests,
+  migrateBashAllowToSecurityPrefixes,
   getExternalWorkspaceAccess,
   isNonTsDiagnosticCommand,
   _getLoadedBashAllowPrefixesForTests,
@@ -1206,10 +1210,11 @@ describe("getSafePrefixes", () => {
   });
 });
 
-// Item 2: little_coder.bash_allow in the existing pi settings files
+// Item 2: little_coder.security.prefixes (the post-migration home of
+// little_coder.bash_allow) in the existing pi settings files
 // (per-user <agentDir>/settings.json always; per-repo <cwd>/.pi/settings.json
 // only when the project is trusted), union-merged with builtins + env.
-describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
+describe("bash allowlist from settings files (little_coder.security.prefixes)", () => {
   let agentDir: string;
   let pkgRoot: string;
   let projectCwd: string;
@@ -1277,8 +1282,10 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
     expect(sanitizeBashAllowEntries({})).toEqual([]);
   });
 
-  it("global-scope bash_allow is always honored; env + builtins still merge", () => {
-    writeGlobalSettings({ little_coder: { bash_allow: ["make "] } });
+  it("global-scope security.prefixes is always honored; env + builtins still merge", () => {
+    writeGlobalSettings({
+      little_coder: { security: { prefixes: ["make "] } },
+    });
     process.env.LITTLE_CODER_BASH_ALLOW = "docker compose ps";
     ensureBashAllowLoaded(projectCwd);
     const all = getSafePrefixes(_getLoadedBashAllowPrefixesForTests());
@@ -1293,22 +1300,28 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
   // (pi-coding-agent dist/core/trust-manager.js): stored decision beats
   // defaultProjectTrust, nearest ancestor entry wins (null entries skipped),
   // any read failure fails closed.
-  it("project-scope bash_allow is honored when trust.json decision is true", () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+  it("project-scope security.prefixes is honored when trust.json decision is true", () => {
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     writeTrust(true);
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).toContain("cmake ");
   });
 
-  it("project-scope bash_allow is NOT honored when trust.json decision is false", () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+  it("project-scope security.prefixes is NOT honored when trust.json decision is false", () => {
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     writeTrust(false);
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).not.toContain("cmake ");
   });
 
-  it("project-scope bash_allow is NOT honored with no trust decision (fail closed)", () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+  it("project-scope security.prefixes is NOT honored with no trust decision (fail closed)", () => {
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     // no trust.json at all -> get(cwd) === null
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).not.toContain("cmake ");
@@ -1316,7 +1329,7 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
 
   it("project-scope entries get a word-boundary trailing space (make → make-<space>)", () => {
     writeProjectSettings({
-      little_coder: { bash_allow: ["make", "git status "] },
+      little_coder: { security: { prefixes: ["make", "git status "] } },
     });
     writeTrust(true);
     ensureBashAllowLoaded(projectCwd);
@@ -1336,7 +1349,9 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
       defaultProjectTrust: "always",
       little_coder: {},
     });
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).toContain("cmake ");
   });
@@ -1346,7 +1361,9 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
       defaultProjectTrust: "never",
       little_coder: {},
     });
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).not.toContain("cmake ");
   });
@@ -1356,7 +1373,9 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
       defaultProjectTrust: "ask",
       little_coder: {},
     });
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).not.toContain("cmake ");
     clearBashAllowCache();
@@ -1370,7 +1389,9 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
       defaultProjectTrust: "always",
       little_coder: {},
     });
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     writeTrust(false);
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).not.toContain("cmake ");
@@ -1381,14 +1402,18 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
       defaultProjectTrust: "never",
       little_coder: {},
     });
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     writeTrust(true);
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).toContain("cmake ");
   });
 
   it("a trusted PARENT directory honors project entries (ancestor walk)", () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     // Key the trust.json entry on the project's PARENT dir (canonicalized,
     // like writeTrust does for the exact path) — ProjectTrustStore.get
     // walks ancestors, so the repo inherits the parent's trust.
@@ -1402,7 +1427,9 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
   });
 
   it("a throwing trust store fails closed without throwing", () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     // trust.json is a DIRECTORY → readFileSync throws → get() throws →
     // isProjectTrustedFailClosed's catch → false.
     mkdirSync(join(agentDir, "trust.json"));
@@ -1411,7 +1438,9 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
   });
 
   it("keys the cache on the canonical repo key: a symlinked cwd shares one load", () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     writeTrust(true);
     const link = join(tmpdir(), `pg-link-${Date.now()}-${process.pid}`);
     symlinkSync(projectCwd, link);
@@ -1422,7 +1451,7 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
       // path must hit the SAME canonical key (single load — a reload would
       // pick up the new prefix and reset the notice flags).
       writeProjectSettings({
-        little_coder: { bash_allow: ["cmake ", "ninja "] },
+        little_coder: { security: { prefixes: ["cmake ", "ninja "] } },
       });
       ensureBashAllowLoaded(projectCwd);
       expect(_getLoadedBashAllowPrefixesForTests()).not.toContain("ninja ");
@@ -1432,7 +1461,9 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
   });
 
   it("cached safe-prefix union: env changes are honored only after a reload", () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     writeTrust(true);
     ensureBashAllowLoaded(projectCwd);
     process.env.LITTLE_CODER_BASH_ALLOW = "late env prefix";
@@ -1445,7 +1476,9 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
   });
 
   it("describeStillAllowed names the project file for a trusted project", async () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["make "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["make "] } },
+    });
     writeTrust(true);
     // Nothing in the repo list, but the trusted project's own settings
     // keep the prefix allowed.
@@ -1469,10 +1502,12 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
     expect(r.stillAllowedVia).toBe("the built-in diagnostic whitelist");
   });
 
-  it("malformed bash_allow is ignored without throwing (global and project)", () => {
-    writeGlobalSettings({ little_coder: { bash_allow: "make " } });
+  it("malformed security.prefixes is ignored without throwing (global and project)", () => {
+    writeGlobalSettings({ little_coder: { security: { prefixes: "make " } } });
     writeProjectSettings({
-      little_coder: { bash_allow: ["ok ", 5, null, "  ", "ok2", undefined] },
+      little_coder: {
+        security: { prefixes: ["ok ", 5, null, "  ", "ok2", undefined] },
+      },
     });
     writeTrust(true);
     expect(() => ensureBashAllowLoaded(projectCwd)).not.toThrow();
@@ -1482,7 +1517,9 @@ describe("bash allowlist from settings files (little_coder.bash_allow)", () => {
   });
 
   it("is idempotent within a session; clearBashAllowCache forces a reload", () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).not.toContain("cmake ");
     // Trust granted mid-session: cached state must not change until reload.
@@ -1546,9 +1583,11 @@ describe("bash allowlist cache: per-repo LRU + trust recheck", () => {
   it("multi-repo state is independent — repo B's load does not drop repo A's cached state or flags", () => {
     writeGlobalSettings({
       little_coder: {
-        bash_allow: {
-          [canonicalRepoKey(projectCwd)]: ["makea "],
-          [canonicalRepoKey(otherCwd)]: ["makeb "],
+        security: {
+          prefixes: {
+            [canonicalRepoKey(projectCwd)]: ["makea "],
+            [canonicalRepoKey(otherCwd)]: ["makeb "],
+          },
         },
       },
     });
@@ -1622,7 +1661,7 @@ describe("bash allowlist cache: per-repo LRU + trust recheck", () => {
 
   it("revoked trust mid-session stops auto-approval on the next touch (one-way)", () => {
     writeProjectSettings(projectCwd, {
-      little_coder: { bash_allow: ["cmake "] },
+      little_coder: { security: { prefixes: ["cmake "] } },
     });
     writeTrust(projectCwd, true);
     ensureBashAllowLoaded(projectCwd); // trusted: project prefix active
@@ -1649,11 +1688,11 @@ describe("bash allowlist cache: per-repo LRU + trust recheck", () => {
   it("repo-scoped /allow prefixes SURVIVE a trust revocation (explicit user grants)", () => {
     writeGlobalSettings({
       little_coder: {
-        bash_allow: { [canonicalRepoKey(projectCwd)]: ["makea "] },
+        security: { prefixes: { [canonicalRepoKey(projectCwd)]: ["makea "] } },
       },
     });
     writeProjectSettings(projectCwd, {
-      little_coder: { bash_allow: ["cmake "] },
+      little_coder: { security: { prefixes: ["cmake "] } },
     });
     writeTrust(projectCwd, true);
     ensureBashAllowLoaded(projectCwd);
@@ -1672,7 +1711,7 @@ describe("bash allowlist cache: per-repo LRU + trust recheck", () => {
     // rebuild on every touch. A trust grant mid-session then stays inert
     // until reload (existing idempotency semantics, preserved).
     writeProjectSettings(projectCwd, {
-      little_coder: { bash_allow: ["cmake "] },
+      little_coder: { security: { prefixes: ["cmake "] } },
     });
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).toEqual([]);
@@ -1730,7 +1769,9 @@ describe("mtime-gated trust recheck (freshness keys, not full re-reads)", () => 
   }
 
   it("(a) a project-settings edit is deliberately NOT reloaded on a plain cache hit", () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     writeTrust(true);
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).toContain("cmake ");
@@ -1739,7 +1780,9 @@ describe("mtime-gated trust recheck (freshness keys, not full re-reads)", () => 
     // changes, but the hot path deliberately skips project-settings reloads
     // (one-time notice stability + "mid-session edits apply next
     // session/reload"), so the OLD prefixes persist.
-    writeProjectSettings({ little_coder: { bash_allow: ["ninja "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["ninja "] } },
+    });
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).toContain("cmake "); // old, not re-read
     expect(_getLoadedBashAllowPrefixesForTests()).not.toContain("ninja ");
@@ -1751,7 +1794,9 @@ describe("mtime-gated trust recheck (freshness keys, not full re-reads)", () => 
   });
 
   it("(b) a trust.json mtime bump with the SAME true decision keeps prefixes", () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     writeTrust(true);
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).toContain("cmake ");
@@ -1773,7 +1818,9 @@ describe("mtime-gated trust recheck (freshness keys, not full re-reads)", () => 
   });
 
   it("(c) a trust.json flip to false drops prefixes (revocation detected via mtime)", () => {
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     writeTrust(true);
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).toContain("cmake ");
@@ -1794,7 +1841,9 @@ describe("mtime-gated trust recheck (freshness keys, not full re-reads)", () => 
   it("(d) a defaultProjectTrust change (agent-dir settings.json, the second source) re-evaluates", () => {
     // Trusted via defaultProjectTrust 'always' with NO trust.json entry.
     writeGlobalSettings({ defaultProjectTrust: "always", little_coder: {} });
-    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    writeProjectSettings({
+      little_coder: { security: { prefixes: ["cmake "] } },
+    });
     ensureBashAllowLoaded(projectCwd);
     expect(_getLoadedBashAllowPrefixesForTests()).toContain("cmake ");
 
@@ -1922,9 +1971,11 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
     it("honors the entry for the current repo, not other repos", () => {
       writeGlobalSettings({
         little_coder: {
-          bash_allow: {
-            [repoKey()]: ["cmake "],
-            "/some/other/repo": ["ninja "],
+          security: {
+            prefixes: {
+              [repoKey()]: ["cmake "],
+              "/some/other/repo": ["ninja "],
+            },
           },
         },
       });
@@ -1936,7 +1987,9 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
 
     it("honors the reserved 'global' key as global (no trust gating needed)", () => {
       writeGlobalSettings({
-        little_coder: { bash_allow: { [BASH_ALLOW_GLOBAL_KEY]: ["make "] } },
+        little_coder: {
+          security: { prefixes: { [BASH_ALLOW_GLOBAL_KEY]: ["make "] } },
+        },
       });
       ensureBashAllowLoaded(projectCwd);
       expect(_getLoadedBashAllowPrefixesForTests()).toContain("make ");
@@ -1944,14 +1997,16 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
     });
 
     it("legacy array form still works (backward compatible)", () => {
-      writeGlobalSettings({ little_coder: { bash_allow: ["make "] } });
+      writeGlobalSettings({
+        little_coder: { security: { prefixes: ["make "] } },
+      });
       ensureBashAllowLoaded(projectCwd);
       expect(_getLoadedBashAllowPrefixesForTests()).toContain("make ");
     });
 
     it("repo-scoped prefixes flow into the gate (pure union with builtins)", () => {
       writeGlobalSettings({
-        little_coder: { bash_allow: { [repoKey()]: ["cmake "] } },
+        little_coder: { security: { prefixes: { [repoKey()]: ["cmake "] } } },
       });
       ensureBashAllowLoaded(projectCwd);
       const all = getSafePrefixes(_getLoadedBashAllowPrefixesForTests());
@@ -1970,7 +2025,7 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
         added: true,
         repoKey: repoKey(),
       });
-      expect(readGlobalSettings().little_coder.bash_allow).toEqual({
+      expect(readGlobalSettings().little_coder.security.prefixes).toEqual({
         [repoKey()]: ["make test "],
       });
       // Effective in this session without a restart:
@@ -1980,9 +2035,9 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
       // Idempotent — no duplicate entry.
       const r2 = await allowBashPrefix("make test", projectCwd);
       expect(r2).toMatchObject({ ok: true, added: false });
-      expect(readGlobalSettings().little_coder.bash_allow[repoKey()]).toEqual([
-        "make test ",
-      ]);
+      expect(
+        readGlobalSettings().little_coder.security.prefixes[repoKey()],
+      ).toEqual(["make test "]);
     });
 
     it("no-op /allow (already allowed) does NOT rewrite the file (mtime unchanged)", async () => {
@@ -2004,7 +2059,7 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
       writeGlobalSettings({
         defaultProjectTrust: "ask",
         little_coder: {
-          bash_allow: ["pip show "],
+          security: { prefixes: ["pip show "] },
           token_limit_auto_continue: false,
         },
       });
@@ -2012,7 +2067,7 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
       const doc = readGlobalSettings();
       expect(doc.defaultProjectTrust).toBe("ask"); // sibling top-level key preserved
       expect(doc.little_coder.token_limit_auto_continue).toBe(false); // sibling ns key preserved
-      expect(doc.little_coder.bash_allow).toEqual({
+      expect(doc.little_coder.security.prefixes).toEqual({
         [BASH_ALLOW_GLOBAL_KEY]: ["pip show "],
         [repoKey()]: ["docker compose ps "],
       });
@@ -2027,7 +2082,7 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
         added: true,
         repoKey: BASH_ALLOW_GLOBAL_KEY,
       });
-      const ba = readGlobalSettings().little_coder.bash_allow as Record<
+      const ba = readGlobalSettings().little_coder.security.prefixes as Record<
         string,
         string[]
       >;
@@ -2062,7 +2117,7 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
         await allowBashPrefix("make", projectCwd);
         await allowBashPrefix("make", otherCwd);
         const keys = Object.keys(
-          readGlobalSettings().little_coder.bash_allow,
+          readGlobalSettings().little_coder.security.prefixes,
         ).filter((k) => k !== BASH_ALLOW_GLOBAL_KEY);
         expect(keys).toEqual([repoKey(), canonicalRepoKey(otherCwd)]);
       } finally {
@@ -2084,9 +2139,9 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
         quotesStripped: true,
         added: true,
       });
-      expect(readGlobalSettings().little_coder.bash_allow[repoKey()]).toEqual([
-        "cargo build ",
-      ]);
+      expect(
+        readGlobalSettings().little_coder.security.prefixes[repoKey()],
+      ).toEqual(["cargo build "]);
       const r2 = await allowBashPrefix("'make test'", projectCwd);
       expect(r2).toMatchObject({
         ok: true,
@@ -2102,9 +2157,9 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
         prefix: `"make `,
         quotesStripped: false,
       });
-      expect(readGlobalSettings().little_coder.bash_allow[repoKey()]).toEqual([
-        `"make `,
-      ]);
+      expect(
+        readGlobalSettings().little_coder.security.prefixes[repoKey()],
+      ).toEqual([`"make `]);
     });
 
     it("post-strip-empty input fails with 'empty' and writes nothing", async () => {
@@ -2137,7 +2192,7 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
         prefix: "make test ",
       });
       // No repo entries and no globals left → collapses back to an array.
-      expect(readGlobalSettings().little_coder.bash_allow).toEqual([]);
+      expect(readGlobalSettings().little_coder.security.prefixes).toEqual([]);
       expect(_getLoadedBashAllowPrefixesForTests()).not.toContain("make test ");
       const all = getSafePrefixes(_getLoadedBashAllowPrefixesForTests());
       expect(isSafeBash("make test", all)).toBe(false);
@@ -2146,9 +2201,11 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
     it("--global deny removes from the 'global' key, leaving repo entries intact", async () => {
       writeGlobalSettings({
         little_coder: {
-          bash_allow: {
-            [BASH_ALLOW_GLOBAL_KEY]: ["globtool "],
-            [repoKey()]: ["localtool "],
+          security: {
+            prefixes: {
+              [BASH_ALLOW_GLOBAL_KEY]: ["globtool "],
+              [repoKey()]: ["localtool "],
+            },
           },
         },
       });
@@ -2158,7 +2215,7 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
         removed: true,
         repoKey: BASH_ALLOW_GLOBAL_KEY,
       });
-      const ba = readGlobalSettings().little_coder.bash_allow as Record<
+      const ba = readGlobalSettings().little_coder.security.prefixes as Record<
         string,
         string[]
       >;
@@ -2171,7 +2228,9 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
 
     it("--global deny of a builtin reports stillAllowedVia (builtins can't be denied)", async () => {
       writeGlobalSettings({
-        little_coder: { bash_allow: { [BASH_ALLOW_GLOBAL_KEY]: ["ls "] } },
+        little_coder: {
+          security: { prefixes: { [BASH_ALLOW_GLOBAL_KEY]: ["ls "] } },
+        },
       });
       const r = await denyBashPrefix("ls", projectCwd, true);
       expect(r.removed).toBe(true);
@@ -2184,10 +2243,8 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
         await allowBashPrefix("make", projectCwd);
         await allowBashPrefix("make", otherCwd);
         await denyBashPrefix("make", projectCwd);
-        const map = readGlobalSettings().little_coder.bash_allow as Record<
-          string,
-          string[]
-        >;
+        const map = readGlobalSettings().little_coder.security
+          .prefixes as Record<string, string[]>;
         expect(map[repoKey()]).toBeUndefined();
         expect(map[canonicalRepoKey(otherCwd)]).toEqual(["make "]);
       } finally {
@@ -2204,12 +2261,14 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
 
     it("reports stillAllowedVia when the global list still covers the prefix", async () => {
       writeGlobalSettings({
-        little_coder: { bash_allow: { [BASH_ALLOW_GLOBAL_KEY]: ["make "] } },
+        little_coder: {
+          security: { prefixes: { [BASH_ALLOW_GLOBAL_KEY]: ["make "] } },
+        },
       });
       await allowBashPrefix("make test", projectCwd);
       const r = await denyBashPrefix("make test", projectCwd);
       expect(r.removed).toBe(true);
-      expect(r.stillAllowedVia).toBe("your global bash_allow list");
+      expect(r.stillAllowedVia).toBe("your global security.prefixes list");
     });
 
     it("denying something not in the list reports nothing removed (builtins noted)", async () => {
@@ -2311,5 +2370,336 @@ describe("BUILTIN_SAFE_PREFIXES whitelist coverage", () => {
     } finally {
       process.env.LITTLE_CODER_BASH_ALLOW = prev;
     }
+  });
+});
+
+describe("evaluateBashGated: per-segment prefix-policy matrix", () => {
+  const ALL_ALLOW = {
+    python: "allow",
+    typescript: "allow",
+    dangerous: "allow",
+  };
+  const stub = (policy: string, prefix: string) => (segment: string) =>
+    segment.startsWith(prefix)
+      ? { policy: policy as "allow" | "deny" | "ask", prefix, source: "global" }
+      : null;
+
+  it("deny beats the allowlist AND the non-TS diagnostic shortcut (blocked before classification)", () => {
+    const r = evaluateBashGated(
+      "npm view left", // non-TS diagnostic + allowlisted either way
+      ["npm view "],
+      ALL_ALLOW,
+      undefined,
+      stub("deny", "npm "),
+    );
+    expect(r.kind).toBe("block");
+    expect(r.scope).toBe("dangerous");
+    expect(r.reason).toContain("security prefix policy");
+    expect(r.reason).toContain('"deny"');
+  });
+
+  it("deny beats a scope 'allow' (the prefix walk runs before the scope decision)", () => {
+    const r = evaluateBashGated(
+      "python3 x.py",
+      [],
+      ALL_ALLOW, // python scope allows…
+      undefined,
+      stub("deny", "python3"), // …but the prefix policy denies
+    );
+    expect(r.kind).toBe("block");
+    expect(r.reason).toContain('policy "deny"');
+  });
+
+  it("ask downgrades a scope-allow (TS diagnostic) to a prompt", () => {
+    const r = evaluateBashGated(
+      "npx tsc --noEmit",
+      [],
+      { python: "allow", typescript: "allow", dangerous: "allow" },
+      undefined,
+      stub("ask", "npx "),
+    );
+    expect(r.kind).toBe("ask");
+    expect(r.reason).toContain('policy "ask"');
+  });
+
+  it("ask downgrades an allowlist-safe segment to a prompt", () => {
+    const r = evaluateBashGated(
+      "ls -la",
+      ["ls"], // builtin-safe via the explicit allowlist…
+      ALL_ALLOW,
+      undefined,
+      stub("ask", "ls"), // …asked for by policy
+    );
+    expect(r.kind).toBe("ask");
+  });
+
+  it("a scope-policy block still wins over any ask (blocks return immediately)", () => {
+    const r = evaluateBashGated(
+      "python3 x.py",
+      [],
+      { python: "deny", typescript: "allow", dangerous: "allow" },
+      undefined,
+      stub("ask", "python"),
+    );
+    expect(r.kind).toBe("block");
+  });
+
+  it("an 'allow' prefix policy is neutral (no prompt, no block)", () => {
+    const r = evaluateBashGated(
+      "ls -la",
+      ["ls"],
+      ALL_ALLOW,
+      undefined,
+      stub("allow", "ls"),
+    );
+    expect(r.kind).toBe("allow");
+  });
+
+  it("the FIRST ask segment wins the single prompt", () => {
+    const r = evaluateBashGated(
+      "foo && bar",
+      [],
+      { python: "allow", typescript: "allow", dangerous: "ask" },
+      undefined,
+      () => ({ policy: "ask" as const, prefix: "foo ", source: "global" }),
+    );
+    expect(r.kind).toBe("ask");
+    expect(r.segment).toBe("foo");
+  });
+});
+
+describe("bash_allow → security.prefixes one-time startup migration", () => {
+  let agentDir: string;
+  let pkgRoot: string;
+  let projectCwd: string;
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevPkgRoot = process.env.LITTLE_CODER_PKG_ROOT;
+
+  beforeEach(() => {
+    agentDir = mkdtempSync(join(tmpdir(), "pg-mig-agent-"));
+    pkgRoot = mkdtempSync(join(tmpdir(), "pg-mig-pkg-"));
+    projectCwd = mkdtempSync(join(tmpdir(), "pg-mig-cwd-"));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.LITTLE_CODER_PKG_ROOT = pkgRoot;
+    clearBashAllowCache();
+    _resetBashAllowMigrationStateForTests();
+  });
+
+  afterEach(() => {
+    clearBashAllowCache();
+    _resetBashAllowMigrationStateForTests();
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
+    else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(pkgRoot, { recursive: true, force: true });
+    rmSync(projectCwd, { recursive: true, force: true });
+  });
+
+  function writeGlobalSettings(obj: unknown): void {
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(obj));
+  }
+  function readGlobalDoc(): Record<string, any> {
+    return JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+  }
+  function writeProjectSettings(obj: unknown): void {
+    mkdirSync(join(projectCwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(projectCwd, ".pi", "settings.json"),
+      JSON.stringify(obj),
+    );
+  }
+  function readProjectRaw(): string {
+    return readFileSync(join(projectCwd, ".pi", "settings.json"), "utf-8");
+  }
+  function writeTrust(decision: boolean): void {
+    writeFileSync(
+      join(agentDir, "trust.json"),
+      JSON.stringify({ [realpathSync(projectCwd)]: decision }),
+    );
+  }
+
+  it("(a) global array form moves verbatim; the legacy key is retired", async () => {
+    writeGlobalSettings({ little_coder: { bash_allow: ["make "] } });
+    const res = await migrateBashAllowToSecurityPrefixes(projectCwd);
+    expect(res).toEqual({ migrated: ["global"], failed: [] });
+    const doc = readGlobalDoc();
+    expect(doc.little_coder.security.prefixes).toEqual(["make "]);
+    expect(doc.little_coder.bash_allow).toBeUndefined();
+  });
+
+  it("(b) global object form (global + per-repo keys) is preserved verbatim", async () => {
+    const obj = {
+      global: ["pip show "],
+      [realpathSync(projectCwd)]: ["makea "],
+    };
+    writeGlobalSettings({ little_coder: { bash_allow: obj } });
+    const res = await migrateBashAllowToSecurityPrefixes(projectCwd);
+    expect(res.migrated).toContain("global");
+    expect(readGlobalDoc().little_coder.security.prefixes).toEqual(obj);
+    expect(readGlobalDoc().little_coder.bash_allow).toBeUndefined();
+  });
+
+  it("(c) a TRUSTED project file is migrated in place", async () => {
+    writeTrust(true);
+    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    const res = await migrateBashAllowToSecurityPrefixes(projectCwd);
+    expect(res.migrated).toContain("project");
+    expect(res.failed).toEqual([]);
+    const doc = JSON.parse(readProjectRaw());
+    expect(doc.little_coder.security.prefixes).toEqual(["cmake "]);
+    expect(doc.little_coder.bash_allow).toBeUndefined();
+  });
+
+  it("(d) an UNtrusted project file stays byte-identical", async () => {
+    writeProjectSettings({ little_coder: { bash_allow: ["cmake "] } });
+    const before = readProjectRaw();
+    const res = await migrateBashAllowToSecurityPrefixes(projectCwd);
+    expect(res).toEqual({ migrated: [], failed: [] });
+    expect(readProjectRaw()).toBe(before); // byte-identical
+  });
+
+  it("(e) is idempotent: a second startup is a no-op", async () => {
+    writeGlobalSettings({ little_coder: { bash_allow: ["make "] } });
+    await migrateBashAllowToSecurityPrefixes(projectCwd);
+    const afterFirst = readGlobalDoc();
+    const res2 = await migrateBashAllowToSecurityPrefixes(projectCwd);
+    expect(res2).toEqual({ migrated: [], failed: [] });
+    expect(readGlobalDoc()).toEqual(afterFirst);
+  });
+
+  it("(f) no-op when the key is absent (no file created)", async () => {
+    const res = await migrateBashAllowToSecurityPrefixes(projectCwd);
+    expect(res).toEqual({ migrated: [], failed: [] });
+    expect(existsSync(join(agentDir, "settings.json"))).toBe(false);
+  });
+
+  it.skipIf(typeof process.getuid === "function" && process.getuid() === 0)(
+    "(g) a failed global write flips the session to the legacy read (no allows dropped)",
+    async () => {
+      writeGlobalSettings({ little_coder: { bash_allow: ["make "] } });
+      // A read-only agent dir makes the settings-lock sidecar (and the write)
+      // fail. Note: the loader (below) kicks a fire-and-forget migration of
+      // ITS OWN — so it must run while the dir is writable again, and that
+      // kicked migration must be settled before the test ends (afterEach
+      // removes the dir; a late failure would flip the fallback flag inside
+      // a later test).
+      chmodSync(agentDir, 0o500);
+      try {
+        const res = await migrateBashAllowToSecurityPrefixes(projectCwd);
+        expect(res.failed).toContain("global");
+        expect(_getBashAllowLegacyFallbackForTests()).toBe(true);
+      } finally {
+        chmodSync(agentDir, 0o755);
+      }
+      // The legacy key is honored for this session (the fail-safe).
+      clearBashAllowCache();
+      ensureBashAllowLoaded(projectCwd);
+      expect(_getLoadedBashAllowPrefixesForTests()).toContain("make ");
+      // Settle the migration kicked by the loader above (writable dir → it
+      // re-migrates the still-present bash_allow key and lands "security").
+      const settingsFile = join(agentDir, "settings.json");
+      const deadline = Date.now() + 5000;
+      while (
+        Date.now() < deadline &&
+        !readFileSync(settingsFile, "utf-8").includes('"security"')
+      ) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(readFileSync(settingsFile, "utf-8")).toContain('"security"');
+    },
+  );
+
+  it.skipIf(typeof process.getuid === "function" && process.getuid() === 0)(
+    "(i) a later successful retry heals the read (no sticky fallback loss)",
+    async () => {
+      writeGlobalSettings({ little_coder: { bash_allow: ["make "] } });
+      // First attempt fails (read-only agent dir)…
+      chmodSync(agentDir, 0o500);
+      try {
+        const res = await migrateBashAllowToSecurityPrefixes(projectCwd);
+        expect(res.failed).toContain("global");
+      } finally {
+        chmodSync(agentDir, 0o755);
+      }
+      // …so while the write is still failing the legacy key is honored.
+      // (This load also kicks the fire-and-forget retry — it settles once
+      // the dir is writable again.)
+      clearBashAllowCache();
+      ensureBashAllowLoaded(projectCwd);
+      expect(_getLoadedBashAllowPrefixesForTests()).toContain("make ");
+      // Settle the retry: it moves the key to security.prefixes.
+      const settingsFile = join(agentDir, "settings.json");
+      const deadline = Date.now() + 5000;
+      while (
+        Date.now() < deadline &&
+        !readFileSync(settingsFile, "utf-8").includes('"security"')
+      ) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(readFileSync(settingsFile, "utf-8")).toContain('"security"');
+      // After a cache clear the MIGRATED entry is what a fresh load reads —
+      // the earlier failure must not leave this process stuck on the (now
+      // deleted) legacy key. Regression: the old sticky process-global
+      // fallback flag kept the reader on the deleted key forever.
+      clearBashAllowCache();
+      ensureBashAllowLoaded(projectCwd);
+      expect(_getLoadedBashAllowPrefixesForTests()).toContain("make ");
+      expect(_getBashAllowLegacyFallbackForTests()).toBe(false);
+    },
+  );
+
+  it.skipIf(typeof process.getuid === "function" && process.getuid() === 0)(
+    "(j) mixed failure: global migrated + project write failed → both keys still read",
+    async () => {
+      writeTrust(true);
+      writeGlobalSettings({ little_coder: { bash_allow: ["gmigr "] } });
+      writeProjectSettings({ little_coder: { bash_allow: ["pmig "] } });
+      // Only the PROJECT's .pi dir is unwritable: the global write lands,
+      // the project write fails.
+      chmodSync(join(projectCwd, ".pi"), 0o500);
+      try {
+        const res = await migrateBashAllowToSecurityPrefixes(projectCwd);
+        expect(res.migrated).toContain("global");
+        expect(res.failed).toContain("project");
+        expect(_getBashAllowLegacyFallbackForTests()).toBe(true);
+      } finally {
+        chmodSync(join(projectCwd, ".pi"), 0o755);
+      }
+      // The global file now serves security.prefixes (migrated) while the
+      // project file still serves its legacy bash_allow key — BOTH allow
+      // lists must be live. (The mixed-failure shape of the sticky-flag
+      // bug: a process-global fallback would have dropped the migrated
+      // global entries; per-document reads keep both.)
+      clearBashAllowCache();
+      ensureBashAllowLoaded(projectCwd);
+      const loaded = _getLoadedBashAllowPrefixesForTests();
+      expect(loaded).toContain("gmigr ");
+      expect(loaded).toContain("pmig ");
+    },
+  );
+
+  it("(h) post-migration the runtime reads security.prefixes ONLY", async () => {
+    writeGlobalSettings({ little_coder: { bash_allow: ["make "] } });
+    await migrateBashAllowToSecurityPrefixes(projectCwd);
+    clearBashAllowCache();
+    ensureBashAllowLoaded(projectCwd);
+    expect(_getLoadedBashAllowPrefixesForTests()).toContain("make ");
+
+    // Simulate a later hand-edit RE-ADDDING a legacy key: the runtime must
+    // ignore it (the active key is security.prefixes once migrated).
+    writeGlobalSettings({
+      little_coder: {
+        security: { prefixes: ["make "] },
+        bash_allow: ["other-legacy "],
+      },
+    });
+    clearBashAllowCache();
+    ensureBashAllowLoaded(projectCwd);
+    expect(_getLoadedBashAllowPrefixesForTests()).toContain("make ");
+    expect(_getLoadedBashAllowPrefixesForTests()).not.toContain(
+      "other-legacy ",
+    );
   });
 });

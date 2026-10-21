@@ -107,6 +107,13 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     return toolCall({ toolName: "bash", input: { command } }, ctx);
   }
 
+  /** Last message the mock UI was notified with (index, not `.at(-1)` —
+   *  the project's lib target predates Array.prototype.at). */
+  function lastNotify(ctx: any): string {
+    const calls = ctx.ui.notify.mock.calls as unknown[][];
+    return (calls[calls.length - 1]?.[0] as string) ?? "";
+  }
+
   beforeEach(async () => {
     agentDir = mkdtempSync(join(tmpdir(), "pgf-agent-"));
     pkgRoot = mkdtempSync(join(tmpdir(), "pgf-pkg-")); // empty: no shadowing
@@ -882,12 +889,12 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       const ctx = makeCtx();
       await commands["sandbox-session"].handler("python allow", ctx);
       await commands["sandbox-session"].handler("", ctx);
-      let shown = ctx.ui.notify.mock.calls.at(-1)?.[0] as string;
+      let shown = lastNotify(ctx);
       expect(shown).toContain("session overrides active: python=allow");
       expect(shown).toContain("python=allow [session]");
       expect(shown).toContain("typescript=ask [default]");
       await commands.sandbox.handler("", ctx);
-      shown = ctx.ui.notify.mock.calls.at(-1)?.[0] as string;
+      shown = lastNotify(ctx);
       expect(shown).toContain("python=allow [session]");
       expect(shown).toContain("dangerous=ask [default]");
     });
@@ -911,7 +918,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
         "error",
       );
       await commands["sandbox-session"].handler("", ctx);
-      const shown = ctx.ui.notify.mock.calls.at(-1)?.[0] as string;
+      const shown = lastNotify(ctx);
       expect(shown).toContain("no session overrides");
     });
 
@@ -921,7 +928,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       await commands["sandbox-session"].handler("python allow", ctx);
       await handlers.get("session_shutdown")![0]({}, ctx);
       await commands["sandbox-session"].handler("", ctx);
-      const shown = ctx.ui.notify.mock.calls.at(-1)?.[0] as string;
+      const shown = lastNotify(ctx);
       expect(shown).toContain("no session overrides");
     });
   });
@@ -1002,9 +1009,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
         ctx,
       );
       expect(res.isError).toBe(true);
-      expect(String(res.content[0].text)).toBe(
-        "Command exited with code 3",
-      );
+      expect(String(res.content[0].text)).toBe("Command exited with code 3");
     });
 
     it("execution is capped by the per-call timeout (timeout:1 vs sleep 5)", async () => {
@@ -1084,7 +1089,9 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       ctx.ui.confirm = vi.fn().mockResolvedValue(true);
       const res: any = await tools.dangerous_tool.execute(
         "id-env",
-        { command: `echo "PI=$PI_SESSION_ID"; echo "FIRSTPATH=$(echo \"$PATH\" | cut -d: -f1)"` },
+        {
+          command: `echo "PI=$PI_SESSION_ID"; echo "FIRSTPATH=$(echo \"$PATH\" | cut -d: -f1)"`,
+        },
         undefined,
         undefined,
         ctx,
@@ -1099,7 +1106,9 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       mkdirSync(join(projectCwd, ".pi"), { recursive: true });
       writeFileSync(
         join(projectCwd, ".pi", "settings.json"),
-        JSON.stringify({ shellCommandPrefix: "export PREFIX_MARKER=from-settings" }),
+        JSON.stringify({
+          shellCommandPrefix: "export PREFIX_MARKER=from-settings",
+        }),
       );
       extension(pi);
       const ctx = makeCtx();
@@ -1152,7 +1161,10 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       const ctx = makeCtx();
       let resolveConfirm: (v: boolean) => void;
       ctx.ui.confirm = vi.fn(
-        () => new Promise<boolean>((r) => { resolveConfirm = r; }),
+        () =>
+          new Promise<boolean>((r) => {
+            resolveConfirm = r;
+          }),
       );
       const p = tools.dangerous_tool.execute(
         "mw-approved",
@@ -1178,7 +1190,10 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       const ctx = makeCtx();
       let resolveConfirm: (v: boolean) => void;
       ctx.ui.confirm = vi.fn(
-        () => new Promise<boolean>((r) => { resolveConfirm = r; }),
+        () =>
+          new Promise<boolean>((r) => {
+            resolveConfirm = r;
+          }),
       );
       const p = tools.dangerous_tool.execute(
         "mw-denied",
@@ -1287,15 +1302,13 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       const ctx = makeCtx();
       ctx.ui.confirm = vi.fn().mockResolvedValue(true);
       const toolCall = handlers.get("tool_call")![0];
-      await fireToolCall(
-        toolCall,
-        "python3 x.py && curl evil.example",
-        ctx,
-      );
+      await fireToolCall(toolCall, "python3 x.py && curl evil.example", ctx);
       expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+      // The unified prompt body is the command alone (the shortened
+      // prompt; the scope's reason no longer appears in the body).
       expect(ctx.ui.confirm).toHaveBeenCalledWith(
         "Dangerous Command, Execute?",
-        expect.stringContaining("python sandbox policy"),
+        "$ python3 x.py && curl evil.example",
       );
     });
 
@@ -1309,9 +1322,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       const ctx = makeCtx();
       ctx.ui.confirm = vi.fn().mockResolvedValue(true);
       const toolCall = handlers.get("tool_call")![0];
-      expect(
-        await fireToolCall(toolCall, "rm -rf /", ctx),
-      ).toBeUndefined();
+      expect(await fireToolCall(toolCall, "rm -rf /", ctx)).toBeUndefined();
       // stock dangerous=ask still prompts (the file contributed nothing)
       expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
       const line = await statusLine();
@@ -1345,9 +1356,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       const messages: string[] = [];
       const ctx = makeCtx({ sessionId: "", messages });
       await commands["sandbox-session"].handler("python allow", ctx);
-      expect(
-        messages.some((m) => m.includes("no session id")),
-      ).toBe(true);
+      expect(messages.some((m) => m.includes("no session id"))).toBe(true);
       await commands["sandbox-session"].handler("reset", ctx);
       expect(messages.some((m) => m.includes("nothing to reset"))).toBe(true);
     });
@@ -1369,6 +1378,356 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       await handlers.get("session_start")![0]({}, ctx); // …session_start resets…
       await fireToolCall(toolCall, "python3 z.py", ctx);
       expect(notices()).toHaveLength(2); // …so a new session re-fires
+    });
+  });
+
+  describe("/sandbox-session: store persistence + session_shutdown cleanup", () => {
+    it("persists to the per-session store file; session_shutdown removes it", async () => {
+      extension(pi);
+      const ctx = makeCtx(); // sessionId "session-1"
+      await commands["sandbox-session"].handler("python allow", ctx);
+      const file = join(agentDir, "security-session", "session-1.json");
+      expect(existsSync(file)).toBe(true);
+      expect(JSON.parse(readFileSync(file, "utf-8"))).toEqual({
+        python: "allow",
+      });
+      // session_shutdown clears the store file (and sweeps markers)
+      handlers.get("session_shutdown")![0]({}, ctx);
+      expect(existsSync(file)).toBe(false);
+    });
+
+    it("/sandbox-session reset clears only the sandbox scopes, keeping other store fields", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      await commands["sandbox-session"].handler("python allow", ctx);
+      // /insecure-session 'all' writes the security-extension fields of the
+      // same store file (paths, prefixes, python, typescript) — it also
+      // overwrites the python override; reset must clear ONLY the sandbox
+      // scopes (python/typescript/dangerous) and leave paths/prefixes.
+      const secMod = await import("../security/index.js");
+      const secPi: any = { on: vi.fn(), registerCommand: vi.fn() };
+      secMod.default(secPi);
+      const secCommands = Object.fromEntries(
+        secPi.registerCommand.mock.calls.map(([n, d]) => [n, d]),
+      );
+      await secCommands["insecure-session"].handler("all ask", ctx);
+      const file = join(agentDir, "security-session", "session-1.json");
+      expect(JSON.parse(readFileSync(file, "utf-8"))).toEqual({
+        paths: "ask",
+        prefixes: "ask",
+        python: "ask", // overwritten by 'all'
+        typescript: "ask",
+      });
+      await commands["sandbox-session"].handler("reset", ctx);
+      expect(JSON.parse(readFileSync(file, "utf-8"))).toEqual({
+        paths: "ask",
+        prefixes: "ask",
+      });
+    });
+  });
+
+  describe("/security-python | /security-ts alias parity with /sandbox", () => {
+    async function fireSecCommand(args: string, ctx: any) {
+      const secMod = await import("../security/index.js");
+      const secPi: any = { on: vi.fn(), registerCommand: vi.fn() };
+      secMod.default(secPi);
+      const secCommands = Object.fromEntries(
+        secPi.registerCommand.mock.calls.map(([n, d]) => [n, d]),
+      );
+      await secCommands[args[0]].handler(args[1], ctx);
+      return secCommands;
+    }
+
+    it.each([
+      ["security-python", "python"],
+      ["security-ts", "typescript"],
+    ] as const)(
+      "%s writes the exact settings key /sandbox <scope> writes (global)",
+      async (cmd, scope) => {
+        extension(pi);
+        const ctx = makeCtx();
+        await commands["sandbox"].handler(`${scope} allow`, ctx);
+        const viaSandbox = JSON.parse(
+          readFileSync(join(agentDir, "settings.json"), "utf-8"),
+        );
+        rmSync(join(agentDir, "settings.json"));
+        await fireSecCommand([cmd, "allow"], ctx);
+        const viaAlias = JSON.parse(
+          readFileSync(join(agentDir, "settings.json"), "utf-8"),
+        );
+        expect(viaAlias).toEqual(viaSandbox);
+        expect(viaAlias).toEqual({
+          little_coder: { sandbox: { [scope]: "allow" } },
+        });
+      },
+    );
+  });
+
+  describe("allowlisted-destructive-prefix suppression (H1 still blocks)", () => {
+    function writeGlobalSecurityPrefixes(value: unknown) {
+      writeFileSync(
+        join(agentDir, "settings.json"),
+        JSON.stringify({ little_coder: { security: { prefixes: value } } }),
+      );
+    }
+
+    async function driveBoth(command: string, ctx: any) {
+      // Load order: permission-gate first, security second (same as pi).
+      extension(pi);
+      const secMod = await import("../security/index.js");
+      const secPi: any = { on: vi.fn(), registerCommand: vi.fn() };
+      secMod.default(secPi);
+      const gateToolCall = handlers.get("tool_call")![0];
+      const secToolCall = secPi.on.mock.calls.find(
+        (c: any) => c[0] === "tool_call",
+      )![1];
+      const gate = await fireToolCall(gateToolCall, command, ctx);
+      const sec = await secToolCall(
+        { toolName: "bash", input: { command }, toolCallId: "tc-suppress" },
+        ctx,
+      );
+      return { gate, sec };
+    }
+
+    it("auto: an allowlisted destructive command gets zero confirms (both extensions)", async () => {
+      writeGlobalSecurityPrefixes({ global: { "find ": "allow" } });
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(false);
+      const { gate, sec } = await driveBoth("find . -delete", ctx);
+      expect(gate).toBeUndefined(); // allowlisted → no gate prompt
+      expect(sec).toBeUndefined(); // prefix allow suppresses the destructive confirm
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
+    });
+
+    it("auto: allowlisted 'cp ' never weakens the H1 protected path (still blocked, no confirm)", async () => {
+      writeGlobalSecurityPrefixes({ global: { "cp ": "allow" } });
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const { gate, sec } = await driveBoth("cp x .env", ctx);
+      expect(gate).toBeUndefined();
+      expect(sec).toMatchObject({ block: true });
+      expect(sec.reason).toContain("protected path");
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
+    });
+
+    it("accept-all: the gate is skipped entirely, but the security H1 still blocks", async () => {
+      writeGlobalSecurityPrefixes({ global: { "cp ": "allow" } });
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      process.env.LITTLE_CODER_PERMISSION_MODE = "accept-all";
+      try {
+        const { gate, sec } = await driveBoth("cp x .env", ctx);
+        expect(gate).toBeUndefined(); // accept-all: gate never evaluates
+        expect(sec).toMatchObject({ block: true }); // H1 is independent of the gate mode
+        expect(ctx.ui.confirm).not.toHaveBeenCalled();
+      } finally {
+        delete process.env.LITTLE_CODER_PERMISSION_MODE;
+      }
+    });
+  });
+
+  describe("manual permission mode never prompts", () => {
+    it("blocks a would-be 'ask' decision without confirming; pre-approved still passes", async () => {
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      process.env.LITTLE_CODER_PERMISSION_MODE = "manual";
+      try {
+        const toolCall = handlers.get("tool_call")![0];
+        const blocked = await fireToolCall(toolCall, "python3 x.py", ctx);
+        expect(blocked).toMatchObject({ block: true });
+        expect(blocked.reason).toBe(
+          "manual permission mode: bash command not pre-approved",
+        );
+        expect(ctx.ui.confirm).not.toHaveBeenCalled();
+        // Pre-approved (builtin allowlist) is untouched by manual mode.
+        expect(await fireToolCall(toolCall, "ls -la", ctx)).toBeUndefined();
+        expect(ctx.ui.confirm).not.toHaveBeenCalled();
+      } finally {
+        delete process.env.LITTLE_CODER_PERMISSION_MODE;
+      }
+    });
+  });
+
+  // ── (3) double-prompt regression: BOTH extensions' tool_call handlers
+  // in load order (the launcher loads extensions alphabetically:
+  // "permission-gate" < "security"). ONE event object — with the same
+  // unique toolCallId — is passed to BOTH handlers, exactly what pi does
+  // for one in-flight tool call.
+  async function driveBothOrdered(
+    command: string,
+    ctx: any,
+    toolCallId: string,
+  ) {
+    extension(pi);
+    const secMod = await import("../security/index.js");
+    const secPi: any = { on: vi.fn(), registerCommand: vi.fn() };
+    secMod.default(secPi);
+    const gateToolCall = handlers.get("tool_call")![0];
+    const secToolCall = secPi.on.mock.calls.find(
+      (c: any) => c[0] === "tool_call",
+    )![1];
+    const event = { toolName: "bash", input: { command }, toolCallId };
+    const gate = await gateToolCall(event, ctx);
+    const sec = await secToolCall(event, ctx);
+    return { gate, sec };
+  }
+
+  describe("double-prompt regression (both extensions in load order)", () => {
+    it("destructive bash under default ask: exactly ONE confirm across both handlers (gate approves, security consumes the marker)", async () => {
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const { gate, sec } = await driveBothOrdered(
+        "rm -rf /tmp/data",
+        ctx,
+        "tc-dp-1",
+      );
+      expect(gate).toBeUndefined(); // gate approved → not blocked
+      expect(sec).toBeUndefined(); // marker consumed → destructive confirm skipped; no H1 hit
+      // THE regression: one destructive command must prompt exactly once.
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+      expect(ctx.ui.confirm).toHaveBeenCalledWith(
+        "Dangerous Command, Execute?",
+        "$ rm -rf /tmp/data",
+      );
+      // the marker was consumed, not left for a later call to eat
+      expect(
+        existsSync(join(agentDir, "security-approval", "tc-dp-1.json")),
+      ).toBe(false);
+    });
+
+    it("declined at the gate: the gate blocks and the marker is never written", async () => {
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(false);
+      const { gate, sec } = await driveBothOrdered(
+        "rm -rf /tmp/data",
+        ctx,
+        "tc-dp-2",
+      );
+      expect(gate).toMatchObject({ block: true });
+      expect(gate.reason).toContain("user denied execution");
+      // no marker → a retry still gets its own single gate confirm
+      expect(
+        existsSync(join(agentDir, "security-approval", "tc-dp-2.json")),
+      ).toBe(false);
+      // and the security layer, reached anyway with no marker, is
+      // fail-safe: one destructive confirm (stricter is safer) — the
+      // gate's prompt first, then the security layer's own.
+      expect(sec).toMatchObject({ block: true });
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(2);
+      expect(ctx.ui.confirm).toHaveBeenNthCalledWith(
+        1,
+        "Dangerous Command, Execute?",
+        "$ rm -rf /tmp/data",
+      );
+    });
+
+    it("allowlisted variant: builtin-allowlisted command → zero confirms while H1 still blocks", async () => {
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(false); // must never be needed
+      const { gate, sec } = await driveBothOrdered("mv x .env", ctx, "tc-dp-3");
+      expect(gate).toBeUndefined(); // builtin mv → auto-approved, no gate prompt
+      expect(sec).toMatchObject({ block: true }); // H1 is still unconditional
+      expect(sec.reason).toContain("protected path");
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── (6) gate prefix policy end-to-end via the tool_call handler ─────
+  describe("gate prefix policy end-to-end (tool_call handler)", () => {
+    function writeGlobalSecurityPrefixes(value: unknown) {
+      writeFileSync(
+        join(agentDir, "settings.json"),
+        JSON.stringify({ little_coder: { security: { prefixes: value } } }),
+      );
+    }
+
+    it("deny prefix blocks — even a builtin-allowlisted command (echo)", async () => {
+      writeGlobalSecurityPrefixes({ global: { "echo ": "deny" } });
+      extension(pi);
+      const ctx = makeCtx();
+      const toolCall = handlers.get("tool_call")![0];
+      const res = await fireToolCall(toolCall, "echo hi", ctx);
+      expect(res).toMatchObject({ block: true });
+      expect(res.reason).toContain("security prefix policy");
+      expect(res.reason).toContain('policy "deny"');
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
+    });
+
+    it("repo-scope deny beats a global-scope allow entry for the same prefix", async () => {
+      writeGlobalSecurityPrefixes({
+        global: { "cp ": "allow" },
+        [realpathSync(projectCwd)]: { "cp ": "deny" },
+      });
+      extension(pi);
+      const ctx = makeCtx();
+      const toolCall = handlers.get("tool_call")![0];
+      const res = await fireToolCall(toolCall, "cp a b", ctx);
+      expect(res).toMatchObject({ block: true });
+      expect(res.reason).toContain('policy "deny"');
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
+    });
+
+    it("ask prefix downgrades a builtin-safe command to exactly ONE confirm (approve → passes, marker consumed)", async () => {
+      writeGlobalSecurityPrefixes({ global: { "ls ": "ask" } });
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      const { gate, sec } = await driveBothOrdered("ls", ctx, "tc-ask-1");
+      expect(gate).toBeUndefined();
+      expect(sec).toBeUndefined();
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+      expect(ctx.ui.confirm).toHaveBeenCalledWith(
+        "Dangerous Command, Execute?",
+        "$ ls",
+      );
+      expect(
+        existsSync(join(agentDir, "security-approval", "tc-ask-1.json")),
+      ).toBe(false);
+    });
+
+    it("ask prefix denied at the gate → the gate blocks (one confirm, no marker)", async () => {
+      writeGlobalSecurityPrefixes({ global: { "ls ": "ask" } });
+      extension(pi);
+      const ctx = makeCtx(); // confirm → false by default
+      const toolCall = handlers.get("tool_call")![0];
+      const res = await fireToolCall(toolCall, "ls", ctx);
+      expect(res).toMatchObject({ block: true });
+      expect(res.reason).toContain("user denied execution");
+      expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+    });
+
+    it("session blanket overrides from the store beat global entries (prefixes=deny blocks a globally-allowlisted command)", async () => {
+      writeGlobalSecurityPrefixes({ global: { "cp ": "allow" } });
+      extension(pi);
+      const secMod = await import("../security/index.js");
+      const secPi: any = { on: vi.fn(), registerCommand: vi.fn() };
+      secMod.default(secPi);
+      const secCommandDefs: Record<string, any> = {};
+      for (const [name, def] of secPi.registerCommand.mock.calls)
+        secCommandDefs[name] = def;
+      const ctx = makeCtx();
+      // prefixes=deny blanket (second positional: <path> <prefix> <python> <ts>)
+      await secCommandDefs["insecure-session"].handler(
+        "deny deny ask ask",
+        ctx,
+      );
+      expect(
+        existsSync(join(agentDir, "security-session", "session-1.json")),
+      ).toBe(true);
+      const toolCall = handlers.get("tool_call")![0];
+      const res = await fireToolCall(toolCall, "cp a b", ctx);
+      expect(res).toMatchObject({ block: true });
+      expect(res.reason).toContain("security prefix policy");
+      expect(res.reason).toContain('policy "deny"');
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
     });
   });
 });

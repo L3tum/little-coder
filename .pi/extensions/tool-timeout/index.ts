@@ -253,7 +253,7 @@ export default function (pi: ExtensionAPI) {
     clearCall(toolCallId); // defensive: never double-arm one id
     // Shared timer body: drop the handle (already done by the caller),
     // then either re-arm (human wait in progress — see module doc) or fire.
-    const fire = (timerHandle: ReturnType<typeof setTimeout>) => {
+    const fire = (_timerHandle: ReturnType<typeof setTimeout>) => {
       if (humanWaitActiveFor(toolCallId)) {
         const rearm = setTimeout(() => {
           timers.delete(rearm);

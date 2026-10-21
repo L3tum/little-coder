@@ -17,6 +17,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// type-only: the test's fake child declares a `stdout` channel of this type
+// (the runtime value comes from a dynamic import in the test itself)
+import type { EventEmitter as NodeEventEmitter } from "node:events";
 import {
   acquireSlot,
   concurrencyStatePath,
@@ -492,7 +495,7 @@ describe("pidStartedAfterAsync (non-blocking probe)", () => {
   it("degrades to liveness (false) when the async probe child errors", async () => {
     const { EventEmitter } = await import("node:events");
     const fake = new EventEmitter() as unknown as {
-      stdout: EventEmitter;
+      stdout: NodeEventEmitter;
       kill: () => boolean;
       on: (ev: string, fn: () => void) => unknown;
       emit: (ev: string, err: Error) => boolean;
@@ -765,6 +768,9 @@ describe("acquireSlot / releaseSlot", () => {
     const held = await acquireSlot();
     expect(held.slotId).toBeTruthy();
     const res = await acquireSlot({ waitMs: 5, maxWaitMs: 40 });
+    // the pool is full and the queue wait timed out → degraded run-anyway
+    if (!("degraded" in res))
+      throw new Error(`expected the degraded outcome, got ${JSON.stringify(res)}`);
     expect(res.degraded).toBe(true);
     const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
     expect(Array.isArray(doc.degraded)).toBe(true);

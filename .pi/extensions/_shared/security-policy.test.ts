@@ -1,0 +1,743 @@
+// Shared security policy resolution tests — security-policy.mjs
+// (the ONE resolution implementation both gate extensions consume:
+// per-path policies + per-prefix policies with the documented first-wins
+// scope walk).
+//
+// Hermeticity: PI_CODING_AGENT_DIR → scratch agent dir (settings.json,
+// trust.json, the security-session store), LITTLE_CODER_PKG_ROOT → empty
+// scratch dir (no pkg-shipped settings), a scratch projectCwd whose
+// .pi/settings.json is the project scope.
+
+import { describe, it, expect } from "vitest";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  allAllowPrefixes,
+  effectivePathPolicies,
+  effectivePrefixPolicy,
+  effectivePrefixPolicyForSources,
+  loadSecurityViews,
+  matchPolicyPrefix,
+  normalizePathPolicyKey,
+  parsePrefixDoc,
+  parsePrefixScope,
+  parseSecurityPolicy,
+  parseSessionScope,
+  serializePrefixDoc,
+} from "./security-policy.mjs";
+import { writeSecuritySessionOverrides } from "./security-session.mjs";
+
+function mkTmp(name) {
+  return mkdtempSync(join(tmpdir(), `sp-${name}-`));
+}
+
+/** Hermetic (agentDir, projectCwd) pair with env restored in cleanup. */
+function withEnv(agentDir, projectCwd, fn) {
+  const prevAgent = process.env.PI_CODING_AGENT_DIR;
+  const prevPkg = process.env.LITTLE_CODER_PKG_ROOT;
+  const prevAllow = process.env.LITTLE_CODER_BASH_ALLOW;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.LITTLE_CODER_PKG_ROOT = mkTmp("pkg");
+  if (prevAllow === undefined) delete process.env.LITTLE_CODER_BASH_ALLOW;
+  try {
+    fn(agentDir, projectCwd);
+  } finally {
+    if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgent;
+    if (prevPkg === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
+    else process.env.LITTLE_CODER_PKG_ROOT = prevPkg;
+    if (prevAllow === undefined) delete process.env.LITTLE_CODER_BASH_ALLOW;
+    else process.env.LITTLE_CODER_BASH_ALLOW = prevAllow;
+  }
+}
+
+function sandbox() {
+  const agentDir = mkTmp("agent");
+  const projectCwd = mkTmp("cwd");
+  return {
+    agentDir,
+    projectCwd,
+    cleanup: () => {
+      rmSync(agentDir, { recursive: true, force: true });
+      rmSync(projectCwd, { recursive: true, force: true });
+    },
+  };
+}
+
+const writeGlobal = (agentDir, doc) =>
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc), "utf-8");
+const writeProject = (projectCwd, doc) => {
+  mkdirSync(join(projectCwd, ".pi"), { recursive: true });
+  writeFileSync(
+    join(projectCwd, ".pi", "settings.json"),
+    JSON.stringify(doc),
+    "utf-8",
+  );
+};
+// trust.json keys are canonicalized (realpath) cwd paths.
+const writeTrust = (agentDir, projectCwd, decision) =>
+  writeFileSync(
+    join(agentDir, "trust.json"),
+    JSON.stringify({ [realpathSync(projectCwd)]: decision }),
+  );
+const repoKey = (projectCwd) => realpathSync(projectCwd);
+
+describe("parseSecurityPolicy", () => {
+  it("accepts exactly the three policy words", () => {
+    expect(parseSecurityPolicy("allow")).toBe("allow");
+    expect(parseSecurityPolicy("deny")).toBe("deny");
+    expect(parseSecurityPolicy("ask")).toBe("ask");
+  });
+
+  it("rejects wrong case, non-strings, and unknown words", () => {
+    expect(parseSecurityPolicy("Allow")).toBeNull();
+    expect(parseSecurityPolicy("ALLOW")).toBeNull();
+    expect(parseSecurityPolicy(5)).toBeNull();
+    expect(parseSecurityPolicy(null)).toBeNull();
+    expect(parseSecurityPolicy("nope")).toBeNull();
+  });
+});
+
+describe("matchPolicyPrefix (word-boundary parity with the gate)", () => {
+  it("a trailing-space prefix matches the bare command and prefixed commands, not superstrings", () => {
+    expect(matchPolicyPrefix("make", "make ")).toBe(true);
+    expect(matchPolicyPrefix("make test", "make ")).toBe(true);
+    expect(matchPolicyPrefix("makefoo", "make ")).toBe(false);
+  });
+
+  it("a prefix without a trailing space still enforces the word boundary", () => {
+    expect(matchPolicyPrefix("make", "make")).toBe(true);
+    expect(matchPolicyPrefix("make test", "make")).toBe(true);
+    expect(matchPolicyPrefix("makefoo", "make")).toBe(false);
+  });
+
+  it("a trailing tab in the SEGMENT is still a word boundary", () => {
+    // (The boundary check accepts a tab after the prefix in the command.)
+    expect(matchPolicyPrefix("make\ttest", "make")).toBe(true);
+  });
+
+  it("empty prefixes and non-strings never match", () => {
+    expect(matchPolicyPrefix("make", "")).toBe(false);
+    expect(matchPolicyPrefix("make", null)).toBe(false);
+    expect(matchPolicyPrefix(null, "make ")).toBe(false);
+    expect(matchPolicyPrefix(5, "make ")).toBe(false);
+  });
+});
+
+describe("parsePrefixScope", () => {
+  it("string[] → every entry 'allow', trimStart-sanitized, empties dropped", () => {
+    const scope = parsePrefixScope([
+      "  docker compose ps",
+      "make ",
+      "   ",
+      42,
+      null,
+      undefined,
+      true,
+    ]);
+    expect(scope).toBeInstanceOf(Map);
+    expect([...scope.entries()].sort()).toEqual([
+      ["docker compose ps", "allow"],
+      ["make ", "allow"],
+    ]);
+  });
+
+  it("{prefix: policy} → only valid policies, keys trimStart-sanitized", () => {
+    const scope = parsePrefixScope({
+      "make ": "deny",
+      "npm run test": "ask",
+      bad: "ALWAYS",
+      num: 5,
+      "  padded": "allow",
+    });
+    expect([...scope.entries()].sort()).toEqual([
+      ["make ", "deny"],
+      ["npm run test", "ask"],
+      ["padded", "allow"],
+    ]);
+  });
+
+  it("non-array / non-object values → null", () => {
+    expect(parsePrefixScope("make ")).toBeNull();
+    expect(parsePrefixScope(5)).toBeNull();
+    expect(parsePrefixScope(undefined)).toBeNull();
+    expect(parsePrefixScope(null)).toBeNull();
+  });
+});
+
+describe("parsePrefixDoc (the global-file polymorphic shape)", () => {
+  it("a plain array is the 'global' scope only", () => {
+    const doc = parsePrefixDoc(["make "]);
+    expect(doc).not.toBeNull();
+    expect([...doc.global.entries()]).toEqual([["make ", "allow"]]);
+    expect(doc.repos).toBeNull();
+  });
+
+  it("an object splits 'global' from canonical-repo-path scopes", () => {
+    const doc = parsePrefixDoc({
+      global: ["pip show "],
+      "/some/repo": { "make ": "deny" },
+      other: "nonsense", // malformed scope → dropped
+    });
+    expect([...doc.global.entries()]).toEqual([["pip show ", "allow"]]);
+    expect([...doc.repos.get("/some/repo").entries()]).toEqual([
+      ["make ", "deny"],
+    ]);
+    expect(doc.repos.has("other")).toBe(false);
+  });
+
+  it("string / number / undefined → null", () => {
+    expect(parsePrefixDoc("make ")).toBeNull();
+    expect(parsePrefixDoc(5)).toBeNull();
+    expect(parsePrefixDoc(undefined)).toBeNull();
+  });
+});
+
+describe("serializePrefixDoc", () => {
+  const scope = (entries) => new Map(entries);
+
+  it("all-allow scopes serialize as plain string[]; no repo scopes → plain array", () => {
+    expect(
+      serializePrefixDoc({ global: scope([["make ", "allow"]]), repos: null }),
+    ).toEqual(["make "]);
+  });
+
+  it("a scope with any non-allow policy serializes as {prefix: policy}", () => {
+    const out = serializePrefixDoc({
+      global: scope([
+        ["make ", "allow"],
+        ["rm ", "deny"],
+      ]),
+      repos: null,
+    });
+    expect(out).toEqual({ "make ": "allow", "rm ": "deny" });
+  });
+
+  it("repo scopes produce the object form (global key only when non-empty)", () => {
+    const out = serializePrefixDoc({
+      global: null,
+      repos: scope([["/repo/a", scope([["make ", "allow"]])]]),
+    });
+    expect(out).toEqual({ "/repo/a": ["make "] });
+  });
+
+  it("an empty doc collapses to []", () => {
+    expect(serializePrefixDoc({ global: null, repos: null })).toEqual([]);
+  });
+
+  it("a MIXED-policy repo scope survives serialization (object form has no .length — regression: scope silently dropped)", () => {
+    const out = serializePrefixDoc({
+      global: null,
+      repos: scope([
+        [
+          "/repo/a",
+          scope([
+            ["rm ", "deny"],
+            ["make ", "allow"],
+          ]),
+        ],
+      ]),
+    });
+    expect(out).toEqual({ "/repo/a": { "rm ": "deny", "make ": "allow" } });
+  });
+
+  it("a MIXED-policy global scope survives when repo scopes are present (regression: the g.length drop)", () => {
+    const out = serializePrefixDoc({
+      global: scope([["git ", "ask"]]),
+      repos: scope([["/repo/a", scope([["make ", "allow"]])]]),
+    });
+    expect(out).toEqual({ global: { "git ": "ask" }, "/repo/a": ["make "] });
+  });
+});
+
+describe("normalizePathPolicyKey (the single path keying rule)", () => {
+  it("expands ~ and ~/ and resolves against cwd", () => {
+    const cwd = "/home/u/proj";
+    expect(normalizePathPolicyKey(cwd, "~")).toBe(homedir());
+    expect(normalizePathPolicyKey(cwd, "~/secrets")).toBe(
+      join(homedir(), "secrets"),
+    );
+    expect(normalizePathPolicyKey(cwd, "a/b")).toBe("/home/u/proj/a/b");
+    expect(normalizePathPolicyKey(cwd, "a/../b")).toBe("/home/u/proj/b");
+    expect(normalizePathPolicyKey(cwd, "/abs/path/")).toBe("/abs/path");
+  });
+
+  it("non-string / empty input → null", () => {
+    expect(normalizePathPolicyKey("/cwd", "")).toBeNull();
+    expect(normalizePathPolicyKey("/cwd", null)).toBeNull();
+    expect(normalizePathPolicyKey("/cwd", 5)).toBeNull();
+  });
+});
+
+describe("loadSecurityViews + effectivePrefixPolicyForSources", () => {
+  it("walks first-wins: session > trusted project > repo-key > global > env", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeTrust(agentDir, projectCwd, true);
+      writeGlobal(agentDir, {
+        little_coder: {
+          security: {
+            prefixes: {
+              global: {
+                "global-only ": "allow",
+                "shared ": "deny",
+              },
+              [repoKey(projectCwd)]: {
+                "repo-only ": "allow",
+                "shared ": "ask",
+              },
+            },
+          },
+        },
+      });
+      writeProject(projectCwd, {
+        little_coder: {
+          security: {
+            prefixes: { "proj-only ": "allow", "shared ": "deny" },
+          },
+        },
+      });
+      process.env.LITTLE_CODER_BASH_ALLOW = "env-only ,shared ";
+
+      const { prefixSources } = loadSecurityViews(projectCwd, null);
+      const walk = (segment) =>
+        effectivePrefixPolicyForSources(segment, prefixSources);
+
+      // Project scope (trusted) wins over the repo-key scope...
+      expect(walk("proj-only x")).toEqual({
+        policy: "allow",
+        prefix: "proj-only ",
+        source: "project",
+      });
+      // ...which wins over the global 'global' scope...
+      expect(walk("global-only x")).toEqual({
+        policy: "allow",
+        prefix: "global-only ",
+        source: "global",
+      });
+      // ...which wins over the env (allow-only)...
+      expect(walk("env-only x")).toEqual({
+        policy: "allow",
+        prefix: "env-only",
+        source: "env",
+      });
+      // ...and the repo-key scope beats global + env for the same prefix.
+      expect(walk("repo-only x")).toEqual({
+        policy: "allow",
+        prefix: "repo-only ",
+        source: "repo",
+      });
+      expect(walk("shared x")).toEqual({
+        policy: "deny",
+        prefix: "shared ",
+        source: "project",
+      });
+
+      // The session blanket beats EVERYTHING.
+      const sessionId = "policy-test-session";
+      writeSecuritySessionOverrides(sessionId, { prefixes: "deny" });
+      const { prefixSources: withSession } = loadSecurityViews(
+        projectCwd,
+        sessionId,
+      );
+      expect(
+        effectivePrefixPolicyForSources("anything at all", withSession),
+      ).toEqual({
+        policy: "deny",
+        prefix: null,
+        source: "session",
+      });
+    });
+    cleanup();
+  });
+
+  it("within one scope the LONGEST matching prefix wins", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeGlobal(agentDir, {
+        little_coder: {
+          security: {
+            prefixes: {
+              global: { "npm ": "deny", "npm run test ": "allow" },
+            },
+          },
+        },
+      });
+      const { prefixSources } = loadSecurityViews(projectCwd, null);
+      const walk = (segment) =>
+        effectivePrefixPolicyForSources(segment, prefixSources);
+      expect(walk("npm install x").policy).toBe("deny");
+      expect(walk("npm run test").policy).toBe("allow");
+    });
+    cleanup();
+  });
+
+  it("env entries are allow-only and verbatim (no trailing space required)", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      process.env.LITTLE_CODER_BASH_ALLOW = "dotnet";
+      const { prefixSources } = loadSecurityViews(projectCwd, null);
+      expect(
+        effectivePrefixPolicyForSources("dotnet build", prefixSources),
+      ).toEqual({ policy: "allow", prefix: "dotnet", source: "env" });
+      // Word boundary holds for env entries too.
+      expect(
+        effectivePrefixPolicyForSources("dotnetfoo build", prefixSources)
+          .policy,
+      ).toBeNull();
+    });
+    cleanup();
+  });
+});
+
+describe("trust gating (fail-closed)", () => {
+  it("untrusted project (no trust decision) contributes nothing — prefixes and paths", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      // No trust.json at all, no defaultProjectTrust → fail closed.
+      writeGlobal(agentDir, {
+        little_coder: {
+          security: {
+            prefixes: { global: ["globally "] },
+            paths: { "/tmp/g": "deny" },
+          },
+        },
+      });
+      writeProject(projectCwd, {
+        little_coder: {
+          security: {
+            prefixes: { "proj-only ": "allow" },
+            paths: { ".env": "deny" },
+          },
+        },
+      });
+      const { prefixSources, pathView } = loadSecurityViews(projectCwd, null);
+      expect(prefixSources.project).toBeNull();
+      expect(
+        effectivePrefixPolicyForSources("proj-only x", prefixSources).policy,
+      ).toBeNull();
+      // Global path entries are still visible (the user's own file)…
+      expect(
+        pathView.entries.has(normalizePathPolicyKey(projectCwd, "/tmp/g")),
+      ).toBe(true);
+      // …but the untrusted project's path entry is not.
+      expect(
+        pathView.entries.has(normalizePathPolicyKey(projectCwd, ".env")),
+      ).toBe(false);
+    });
+    cleanup();
+  });
+
+  it("stored trust.json false beats defaultProjectTrust 'always' (fail closed)", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeTrust(agentDir, projectCwd, false);
+      writeGlobal(agentDir, { defaultProjectTrust: "always" });
+      writeProject(projectCwd, {
+        little_coder: { security: { prefixes: { "proj-only ": "allow" } } },
+      });
+      const { prefixSources } = loadSecurityViews(projectCwd, null);
+      expect(prefixSources.project).toBeNull();
+    });
+    cleanup();
+  });
+
+  it("trusted project is honored: project beats global for the same path key (first wins)", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeTrust(agentDir, projectCwd, true);
+      const envKey = normalizePathPolicyKey(projectCwd, ".env");
+      writeGlobal(agentDir, {
+        little_coder: { security: { paths: { ".env": "allow" } } },
+      });
+      writeProject(projectCwd, {
+        little_coder: {
+          security: {
+            prefixes: { "proj-only ": "allow" },
+            paths: { ".env": "deny" },
+          },
+        },
+      });
+      const { prefixSources, pathView } = loadSecurityViews(projectCwd, null);
+      // Trusted project prefix scope is live.
+      expect(
+        effectivePrefixPolicyForSources("proj-only x", prefixSources).source,
+      ).toBe("project");
+      // Same normalized path key: the project entry shadows the global one.
+      const entry = pathView.entries.get(envKey);
+      expect(entry).toEqual({ policy: "deny", source: "project" });
+    });
+    cleanup();
+  });
+
+  it("effectivePathPolicies surfaces global entries with their source", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeGlobal(agentDir, {
+        little_coder: {
+          security: { paths: { "/tmp/g": "ask" } },
+        },
+      });
+      const view = effectivePathPolicies(projectCwd, null);
+      const key = normalizePathPolicyKey(projectCwd, "/tmp/g");
+      expect(view.entries.get(key)).toEqual({
+        policy: "ask",
+        source: "global",
+      });
+      expect(view.session).toBeNull();
+    });
+    cleanup();
+  });
+});
+
+describe("malformed settings never throw and contribute nothing", () => {
+  it("string / junk security.prefixes → null contributors", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeGlobal(agentDir, {
+        little_coder: {
+          security: {
+            prefixes: "make ",
+            paths: "deny",
+          },
+        },
+      });
+      writeProject(projectCwd, {
+        little_coder: {
+          security: { prefixes: [42, null, { deep: true }] },
+        },
+      });
+      const { prefixSources, pathView } = loadSecurityViews(projectCwd, null);
+      // Untrusted here (no trust.json) → the project scope is null outright;
+      // even when trusted, [42, null, {…}] parses to an empty scope.
+      expect(prefixSources.project).toBeNull();
+      expect(prefixSources.global).toBeNull();
+      expect(pathView.entries.size).toBe(0);
+    });
+    cleanup();
+  });
+
+  it("effectivePrefixPolicy (the per-call convenience) is fail-safe end-to-end", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeGlobal(agentDir, {
+        little_coder: { security: { prefixes: 42 } },
+      });
+      const r = effectivePrefixPolicy("make test", projectCwd, null);
+      expect(r).toEqual({ policy: null, prefix: null, source: null });
+      // A missing settings file altogether is just "no policy".
+      rmSync(join(agentDir, "settings.json"));
+      expect(existsSync(join(agentDir, "settings.json"))).toBe(false);
+      expect(
+        effectivePrefixPolicy("make test", projectCwd, null).policy,
+      ).toBeNull();
+      // allAllowPrefixes on null/empty input.
+      expect(allAllowPrefixes(null)).toEqual([]);
+    });
+    cleanup();
+  });
+});
+
+describe("session per-entry scopes (paths/prefixes) — /insecure-session store", () => {
+  const session = "per-entry-session";
+  const emptySources = (sessionValue) => ({
+    session: sessionValue,
+    project: null,
+    repo: null,
+    global: null,
+    env: [],
+  });
+
+  it("prefixes: store object form loads as a per-entry set; longest match within the set wins", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeSecuritySessionOverrides(session, {
+        prefixes: { "npm ": "allow", "npm run test ": "deny" },
+      });
+      const { prefixSources } = loadSecurityViews(projectCwd, session);
+      expect(prefixSources.session).toEqual({
+        blanket: null,
+        entries: new Map([
+          ["npm ", "allow"],
+          ["npm run test ", "deny"],
+        ]),
+      });
+      const walk = (segment) =>
+        effectivePrefixPolicyForSources(segment, prefixSources);
+      expect(walk("npm install x")).toEqual({
+        policy: "allow",
+        prefix: "npm ",
+        source: "session",
+      });
+      expect(walk("npm run test")).toEqual({
+        policy: "deny",
+        prefix: "npm run test ",
+        source: "session",
+      });
+    });
+    cleanup();
+  });
+
+  it("prefixes: session per-entry beats project/repo/global entries for the same prefix", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeTrust(agentDir, projectCwd, true);
+      writeGlobal(agentDir, {
+        little_coder: {
+          security: {
+            prefixes: {
+              global: { "make ": "allow" },
+              [repoKey(projectCwd)]: { "make ": "allow" },
+            },
+          },
+        },
+      });
+      writeProject(projectCwd, {
+        little_coder: { security: { prefixes: { "make ": "allow" } } },
+      });
+      writeSecuritySessionOverrides(session, {
+        prefixes: { make: "deny" },
+      });
+      const { prefixSources } = loadSecurityViews(projectCwd, session);
+      expect(
+        effectivePrefixPolicyForSources("make test", prefixSources),
+      ).toEqual({ policy: "deny", prefix: "make", source: "session" });
+      // Other segments still fall through to the settings scopes.
+      expect(
+        effectivePrefixPolicyForSources("other x", prefixSources).policy,
+      ).toBeNull();
+    });
+    cleanup();
+  });
+
+  it("prefixes: per-entry beats the session blanket (hand-built {blanket, entries} sources)", () => {
+    // The store holds ONE value per key, but the RESOLUTION walk takes the
+    // combined shape — verify the precedence rule directly.
+    const sources = emptySources({
+      blanket: "allow",
+      entries: new Map([["rm ", "deny"]]),
+    });
+    expect(effectivePrefixPolicyForSources("rm -rf x", sources)).toEqual({
+      policy: "deny",
+      prefix: "rm ",
+      source: "session",
+    });
+    expect(effectivePrefixPolicyForSources("ls -la", sources)).toEqual({
+      policy: "allow",
+      prefix: null,
+      source: "session",
+    });
+  });
+
+  it("prefixes: a legacy blanket-string session slot still walks as a blanket", () => {
+    const sources = emptySources("deny");
+    expect(effectivePrefixPolicyForSources("anything at all", sources)).toEqual(
+      {
+        policy: "deny",
+        prefix: null,
+        source: "session",
+      },
+    );
+  });
+
+  it("prefixes: string store form still loads as a blanket (backward-compatible)", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeSecuritySessionOverrides(session, { prefixes: "deny" });
+      const { prefixSources } = loadSecurityViews(projectCwd, session);
+      expect(prefixSources.session).toEqual({
+        blanket: "deny",
+        entries: new Map(),
+      });
+      const walk = (segment) =>
+        effectivePrefixPolicyForSources(segment, prefixSources);
+      expect(walk("rm -rf x")).toEqual({
+        policy: "deny",
+        prefix: null,
+        source: "session",
+      });
+    });
+    cleanup();
+  });
+
+  it("paths: store object form loads into pathView.sessionEntries (keys normalized)", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeSecuritySessionOverrides(session, {
+        // Relative key — normalized against the cwd on load, exactly like
+        // settings entries.
+        paths: { ".env": "allow", "sub/.pem": "ask" },
+      });
+      const view = effectivePathPolicies(projectCwd, session);
+      expect(view.session).toBeNull();
+      expect(view.sessionEntries).toEqual(
+        new Map([
+          [normalizePathPolicyKey(projectCwd, ".env"), "allow"],
+          [normalizePathPolicyKey(projectCwd, "sub/.pem"), "ask"],
+        ]),
+      );
+      // Settings entries are untouched alongside them.
+      writeGlobal(agentDir, {
+        little_coder: { security: { paths: { ".env": "deny" } } },
+      });
+      const withGlobal = effectivePathPolicies(projectCwd, session);
+      expect(
+        withGlobal.entries.get(normalizePathPolicyKey(projectCwd, ".env")),
+      ).toEqual({ policy: "deny", source: "global" });
+      expect(
+        withGlobal.sessionEntries.get(
+          normalizePathPolicyKey(projectCwd, ".env"),
+        ),
+      ).toBe("allow");
+    });
+    cleanup();
+  });
+
+  it("paths: string store form → blanket only, empty sessionEntries (backward-compatible)", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      writeSecuritySessionOverrides(session, { paths: "deny" });
+      const view = effectivePathPolicies(projectCwd, session);
+      expect(view.session).toBe("deny");
+      expect(view.sessionEntries.size).toBe(0);
+    });
+    cleanup();
+  });
+
+  it("parseSessionScope: pure parser — string/object/malformed inputs never throw", () => {
+    expect(parseSessionScope("allow")).toEqual({
+      blanket: "allow",
+      entries: new Map(),
+    });
+    expect(
+      parseSessionScope({ "make ": "deny", bad: "nope", 42: "ask" }),
+    ).toEqual({
+      blanket: null,
+      // Object keys are always strings in JS/JSON — "42" is a valid key.
+      entries: new Map([
+        ["make ", "deny"],
+        ["42", "ask"],
+      ]),
+    });
+    expect(parseSessionScope(null)).toEqual({
+      blanket: null,
+      entries: new Map(),
+    });
+    expect(parseSessionScope(["allow"])).toEqual({
+      blanket: null,
+      entries: new Map(),
+    });
+    expect(parseSessionScope("bogus")).toEqual({
+      blanket: null,
+      entries: new Map(),
+    });
+  });
+});

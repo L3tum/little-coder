@@ -70,6 +70,7 @@ import {
   clearPendingPrompt,
   lostPendingPromptsAsync,
   recordPendingPrompt,
+  type PendingPromptEntry,
 } from "../_shared/pending-prompt-outbox.mjs";
 // The REAL (file-backed, per-pid) human-wait marker: the gate watcher's
 // seam. PI_CODING_AGENT_DIR is pointed at a scratch dir per test so the
@@ -91,6 +92,7 @@ import {
   getProcessSlotId,
   isSlotBorrowed,
   readUserWaitTools,
+  type AcquireSlotResult,
 } from "../_shared/concurrency.mjs";
 import { createMockPi } from "../_shared/test-mock.ts";
 
@@ -718,7 +720,7 @@ describe("concurrency extension: user-wait slot release / re-acquire", () => {
     const { before, toolStart, toolEnd, settled } = setup();
     await before({}, makeCtx());
     await toolStart({ toolCallId: "call-1", toolName: "ask_user" }, makeCtx());
-    let resolveAcquire!: (r: unknown) => void;
+    let resolveAcquire!: (r: AcquireSlotResult) => void;
     acquireMock.mockImplementationOnce(
       () =>
         new Promise((r) => {
@@ -1040,8 +1042,8 @@ describe("concurrency extension: gate-prompt (dangerous_tool) slot release / re-
 
 describe("concurrency extension: pending-prompt outbox (crash recovery)", () => {
   function lostEntry(
-    overrides: Record<string, unknown> = {},
-  ): Record<string, unknown> {
+    overrides: Partial<PendingPromptEntry> = {},
+  ): PendingPromptEntry {
     return {
       id: "dead-1",
       pid: 987654,

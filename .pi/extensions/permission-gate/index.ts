@@ -58,6 +58,33 @@ import { fileFreshnessKey } from "../_shared/freshness.mjs";
 // confirmation mark the in-flight call as "blocked on a human" for the
 // duration of the prompt, so limits stop counting against it.
 import { beginHumanWait, endHumanWait } from "../_shared/human-wait.mjs";
+// Shared security-policy resolution (little_coder.security.*): the
+// per-prefix policies folded into the gate classification, and
+// little_coder.security.prefixes — the post-migration home of
+// little_coder.bash_allow (see the migration block below).
+import {
+  allAllowPrefixes,
+  effectivePrefixPolicyForSources,
+  loadSecurityViews,
+  parsePrefixDoc,
+  parsePrefixScope,
+  parseSecurityPolicy,
+  serializePrefixDoc,
+  type PrefixPolicyResult,
+  type SecurityPolicy,
+} from "../_shared/security-policy.mjs";
+// Per-session security state: the (file-backed) sandbox session overrides
+// and the gate-approval marker the security extension consumes.
+import {
+  clearSecuritySessionOverrides,
+  markGateApproval,
+  readSecuritySessionOverrides,
+  sweepSecurityApprovalDir,
+  writeSecuritySessionOverrides,
+} from "../_shared/security-session.mjs";
+// Locked/atomic settings writer for the PROJECT-file bash_allow migration
+// (the global file goes through updateGlobalSettings above).
+import { updateSettingsFile } from "../_shared/settings-write.mjs";
 // Re-exported for existing importers/tests (permission.test.ts imports
 // canonicalRepoKey from ./index.ts).
 export { canonicalRepoKey, isProjectTrustedFailClosed };
@@ -367,6 +394,16 @@ function allowCacheFileKeys(cwd: string): {
  * Idempotent within a session per repo key; reset via clearBashAllowCache()
  * on session_start. Synchronous — the files are tiny.
  *
+ * Per-document legacy fallback: a doc's allowlist is read from
+ * `security.prefixes` when that doc has a usable security namespace,
+ * else from the legacy `bash_allow` key — PER source, no process-global
+ * sticky flag (the old flag dropped every allow once a transient
+ * migration failure was later healed). One residual: an entry cached
+ * BEFORE a failed migration write keeps its legacy entries for that repo
+ * key until the next reload (session start, /allow, --reload) —
+ * fail-safe direction (extra prompts, never a bypass), and the
+ * `/security` status surfaces the pending legacy key.
+ *
  * The cache is keyed on the canonical (realpath) repo path, matching pi's
  * `normalizeCwd` — symlink / trailing-spelling cwd drift no longer forces a
  * reload + flag reset (interacts with the one-time notice). The fast path pays one
@@ -390,6 +427,11 @@ function allowCacheFileKeys(cwd: string): {
  * any mid-session settings edit).
  */
 export function ensureBashAllowLoaded(cwd: string): void {
+  // Belt-and-braces migration guard: session_start normally awaits the
+  // bash_allow → security.prefixes migration BEFORE this loader runs; if
+  // it never fired (e.g. tests driving the loader directly), the first
+  // call kicks the same migration once per process (fire-and-forget).
+  kickBashAllowMigration(cwd);
   const key = canonicalRepoKey(cwd);
   const cached = bashAllowCache.get(key);
   if (cached) {
@@ -418,15 +460,14 @@ export function ensureBashAllowLoaded(cwd: string): void {
           // project prefixes. Repo-scoped /allow prefixes are the user's own
           // explicit grants and survive; the project notice already fired
           // (or would be wrong now), so notified: true.
-          const globalParsed = parseBashAllow(r.global?.bash_allow);
-          const repoPrefixes = globalParsed.repos.get(key) ?? [];
-          const prefixes = [...globalParsed.global, ...repoPrefixes];
+          const revoked = loadSettingsAllowPrefixes(cwd, key);
+          const prefixes = [...revoked.globalPrefixes, ...revoked.repoPrefixes];
           bashAllowCache.set(key, {
             prefixes,
             projectPrefixes: 0,
             projectPrefixList: [],
-            repoPrefixes: repoPrefixes.length,
-            repoPrefixList: repoPrefixes,
+            repoPrefixes: revoked.repoPrefixes.length,
+            repoPrefixList: revoked.repoPrefixes,
             safePrefixes: getSafePrefixes(prefixes),
             notified: true,
             repoNotified: cached.repoNotified,
@@ -444,28 +485,9 @@ export function ensureBashAllowLoaded(cwd: string): void {
     }
     return;
   }
-  const r = resolveLittleCoderSettings(cwd);
-  const globalParsed = parseBashAllow(r.global?.bash_allow);
-  const repoPrefixes = globalParsed.repos.get(key) ?? [];
-  let projectPrefixes: string[] = [];
-  if (r.project?.bash_allow !== undefined) {
-    if (isProjectTrustedFailClosed(cwd, r.defaultProjectTrust)) {
-      // Project-scope entries come from a repo's own settings file (the only
-      // untrusted-content path), so normalize a missing trailing space to
-      // word-boundary form ("make" → "make ": allows `make …`, not
-      // `makefoo`) — mirrors normalizeAllowPrefixDetail (/allow). Global-file
-      // and env entries are the user's own values and keep their exact form
-      // (documented caveat).
-      projectPrefixes = sanitizeBashAllowEntries(r.project.bash_allow).map(
-        (p) => (p.endsWith(" ") ? p : `${p} `),
-      );
-    }
-  }
-  const prefixes = [
-    ...globalParsed.global,
-    ...repoPrefixes,
-    ...projectPrefixes,
-  ];
+  const { globalPrefixes, repoPrefixes, projectPrefixes } =
+    loadSettingsAllowPrefixes(cwd, key);
+  const prefixes = [...globalPrefixes, ...repoPrefixes, ...projectPrefixes];
   // Capture the freshness keys at load so the hot path's first recheck
   // compares against the state that produced this entry.
   const fileKeys = allowCacheFileKeys(cwd);
@@ -587,6 +609,255 @@ export function buildBashAllow(
   return obj;
 }
 
+// ── bash_allow → security.prefixes migration ─────────────────────────────
+// little_coder.bash_allow is RETIRED in favor of little_coder.security
+// .prefixes (same polymorphic shape, plus per-prefix deny/ask policies the
+// old allowlist key could not express). A one-time STARTUP migration moves
+// the value VERBATIM under the new key (arrays stay arrays and read as
+// all-allow; the "global"/repo-key object structure is unchanged), so a
+// migrated file behaves exactly as before. The user's GLOBAL file is
+// always migrated; a repo's own .pi/settings.json is migrated ONLY when
+// the project is trusted (an untrusted file stays byte-identical). Both
+// writes go through the shared locked/atomic writer.
+//
+// Which key a document READS from is decided PER DOCUMENT, not by a
+// process-global flag: a document serves security.prefixes only when it
+// actually has a usable little_coder.security.prefixes value
+// (settingsPrefixesActive below); a document whose migration write failed
+// (or that never needed migrating) keeps serving the legacy bash_allow
+// key. So a transient migration failure never silently DROPS the user's
+// existing allows, and a later successful retry heals the read without
+// any sticky state. bashAllowLegacyFallback (below) is NOT a read switch
+// anymore — it only arms the one-time user notice for a failed write.
+// Idempotent: with no bash_allow key present the operation is a no-op and
+// a second startup does nothing.
+
+/** The `little_coder.security` object of a settings namespace, or undefined. */
+function securityNamespaceOf(
+  namespace: unknown,
+): Record<string, unknown> | undefined {
+  if (!namespace || typeof namespace !== "object" || Array.isArray(namespace))
+    return undefined;
+  const sec = (namespace as Record<string, unknown>).security;
+  return sec && typeof sec === "object" && !Array.isArray(sec)
+    ? (sec as Record<string, unknown>)
+    : undefined;
+}
+
+/** Merge two parsed prefix scopes; EXISTING wins on a conflicting key. */
+function mergePrefixScopeMaps(
+  existing: Map<string, SecurityPolicy> | null | undefined,
+  incoming: Map<string, SecurityPolicy> | null | undefined,
+): Map<string, SecurityPolicy> {
+  const out = new Map<string, SecurityPolicy>();
+  if (incoming) for (const [k, v] of incoming) out.set(k, v);
+  if (existing) for (const [k, v] of existing) out.set(k, v);
+  return out;
+}
+
+/**
+ * Move `bash_allow` → `security.prefixes` inside one settings namespace
+ * (verbatim value move; if both keys are present the values merge with
+ * the existing entries winning on conflict). Returns true when the
+ * namespace was changed. A bash_allow value that fails to parse (e.g. a
+ * bare string) is left in place — both loaders ignore it — and a
+ * non-object `security` value blocks the move (it would be destroyed).
+ */
+function moveBashAllowKey(ns: Record<string, unknown>): boolean {
+  if (ns.bash_allow === undefined) return false;
+  const incoming = parsePrefixDoc(ns.bash_allow);
+  if (!incoming) return false; // unparseable garbage — leave it, it's inert
+  const secRaw = ns.security;
+  if (
+    secRaw !== undefined &&
+    (!secRaw || typeof secRaw !== "object" || Array.isArray(secRaw))
+  )
+    return false; // a non-object `security` value would be destroyed
+  const sec: Record<string, unknown> =
+    secRaw && typeof secRaw === "object" && !Array.isArray(secRaw)
+      ? (secRaw as Record<string, unknown>)
+      : {};
+  const existing = parsePrefixDoc(sec.prefixes) ?? {
+    global: null,
+    repos: null,
+  };
+  const mergedGlobal = mergePrefixScopeMaps(existing.global, incoming.global);
+  const mergedRepos = new Map<string, Map<string, SecurityPolicy>>();
+  for (const k of new Set([
+    ...(existing.repos?.keys() ?? []),
+    ...(incoming.repos?.keys() ?? []),
+  ]))
+    mergedRepos.set(
+      k,
+      mergePrefixScopeMaps(existing.repos?.get(k), incoming.repos?.get(k)),
+    );
+  delete ns.bash_allow;
+  sec.prefixes = serializePrefixDoc({
+    global: mergedGlobal,
+    repos: mergedRepos,
+  });
+  if (!secRaw || typeof secRaw !== "object" || Array.isArray(secRaw))
+    ns.security = sec;
+  return true;
+}
+
+let bashAllowLegacyFallback = false;
+let bashAllowMigrationFailedNotified = false;
+let bashAllowMigrationKicked = false;
+
+/**
+ * Per-document read switch (see the migration block comment): a settings
+ * namespace serves its allow prefixes from `security.prefixes` ONLY when
+ * it has a usable `little_coder.security.prefixes` value; otherwise the
+ * legacy `bash_allow` key is still authoritative for THAT document. This
+ * is what keeps a failed (or still-pending) migration write from dropping
+ * allows, and it heals automatically once a retry moves the key — no
+ * process-global fallback state on the read path.
+ */
+function settingsPrefixesActive(namespace: unknown): boolean {
+  return parsePrefixDoc(securityNamespaceOf(namespace)?.prefixes) !== null;
+}
+
+/** Test seam: a migration write failed and the one-time fallback notice
+ *  is armed (it no longer controls which key the readers use — see
+ *  settingsPrefixesActive). */
+export function _getBashAllowLegacyFallbackForTests(): boolean {
+  return bashAllowLegacyFallback;
+}
+
+/** Test seam: reset the migration state (fallback flag + kick guard). */
+export function _resetBashAllowMigrationStateForTests(): void {
+  bashAllowLegacyFallback = false;
+  bashAllowMigrationFailedNotified = false;
+  bashAllowMigrationKicked = false;
+}
+
+/**
+ * The one-time startup migration (see the block comment above). Exported
+ * for tests; session_start awaits it before the allowlist cache loads,
+ * and ensureBashAllowLoaded lazily kicks it (fire-and-forget) in case
+ * session_start never fired.
+ */
+export async function migrateBashAllowToSecurityPrefixes(
+  cwd: string,
+): Promise<{ migrated: string[]; failed: string[] }> {
+  const migrated: string[] = [];
+  const failed: string[] = [];
+  // One settings read for BOTH source checks: the global write below only
+  // touches the agent-dir file, so the project-scope view stays accurate
+  // until the (second) project write, which is gated on it.
+  const r = resolveLittleCoderSettings(cwd);
+  // 1. the user's GLOBAL settings file — always migrated.
+  try {
+    if (r.global?.bash_allow !== undefined) {
+      let mutated = false;
+      const result = await updateGlobalSettings((doc) => {
+        const nsRaw = doc.little_coder;
+        if (!nsRaw || typeof nsRaw !== "object" || Array.isArray(nsRaw)) return;
+        mutated = moveBashAllowKey(nsRaw as Record<string, unknown>);
+      });
+      if (!result.ok) throw new Error(result.error ?? "settings write failed");
+      if (mutated) migrated.push("global");
+    }
+  } catch {
+    failed.push("global");
+    bashAllowLegacyFallback = true;
+  }
+  // 2. the repo's own .pi/settings.json — ONLY when the project is trusted
+  // (an untrusted file stays byte-identical).
+  try {
+    if (
+      isProjectTrustedFailClosed(cwd, r.defaultProjectTrust) &&
+      r.project?.bash_allow !== undefined
+    ) {
+      let mutated = false;
+      const result = await updateSettingsFile(
+        join(cwd, ".pi", "settings.json"),
+        (doc) => {
+          const nsRaw = doc.little_coder;
+          if (!nsRaw || typeof nsRaw !== "object" || Array.isArray(nsRaw))
+            return;
+          mutated = moveBashAllowKey(nsRaw as Record<string, unknown>);
+        },
+      );
+      if (!result.ok) throw new Error(result.error ?? "settings write failed");
+      if (mutated) migrated.push("project");
+    }
+  } catch {
+    failed.push("project");
+    bashAllowLegacyFallback = true;
+  }
+  // Fully successful run: every document we touched (or that had nothing
+  // to migrate) now serves security.prefixes, so the fallback notice
+  // state is lifted. A partial failure keeps the flag — the failed
+  // document still serves its legacy key (read path is per-document, see
+  // settingsPrefixesActive), and the notice explains it.
+  if (failed.length === 0) bashAllowLegacyFallback = false;
+  return { migrated, failed };
+}
+
+/**
+ * Lazy migration guard: once per process, fire-and-forget. A cache entry
+ * built before the migration lands is stricter (allows not yet visible —
+ * never a bypass); the next session/reload picks the migrated entries up.
+ */
+function kickBashAllowMigration(cwd: string): void {
+  if (bashAllowMigrationKicked) return;
+  bashAllowMigrationKicked = true;
+  void migrateBashAllowToSecurityPrefixes(cwd).catch(() => {
+    /* the fail-safe fallback flag is set inside the migration itself */
+  });
+}
+
+/**
+ * Read the settings-file allow prefixes (global + current-repo + trusted
+ * project scope). Each document is read from its OWN active key (per-
+ * document settingsPrefixesActive: security.prefixes when the document
+ * has a usable value, else the legacy bash_allow key) — see the migration
+ * block comment. Project-scope entries come from a repo's own settings
+ * file (the only untrusted-content path), so they keep the word-boundary
+ * normalization ("make" → "make ": allows `make …`, not `makefoo`);
+ * global-file and env entries are the user's own values and keep their
+ * exact form.
+ */
+function loadSettingsAllowPrefixes(
+  cwd: string,
+  key: string,
+): {
+  globalPrefixes: string[];
+  repoPrefixes: string[];
+  projectPrefixes: string[];
+} {
+  const r = resolveLittleCoderSettings(cwd);
+  let globalPrefixes: string[];
+  let repoPrefixes: string[];
+  if (settingsPrefixesActive(r.global)) {
+    const doc = parsePrefixDoc(securityNamespaceOf(r.global)?.prefixes);
+    globalPrefixes = allAllowPrefixes(doc?.global ?? null);
+    repoPrefixes = allAllowPrefixes(doc?.repos?.get(key) ?? null);
+  } else {
+    const legacy = parseBashAllow(r.global?.bash_allow);
+    globalPrefixes = legacy.global;
+    repoPrefixes = legacy.repos.get(key) ?? [];
+  }
+  let projectPrefixes: string[] = [];
+  if (isProjectTrustedFailClosed(cwd, r.defaultProjectTrust)) {
+    if (settingsPrefixesActive(r.project)) {
+      projectPrefixes = allAllowPrefixes(
+        parsePrefixScope(securityNamespaceOf(r.project)?.prefixes),
+      ).map((p) => (p.endsWith(" ") ? p : `${p} `));
+    } else {
+      const raw = r.project?.bash_allow;
+      if (raw !== undefined) {
+        projectPrefixes = sanitizeBashAllowEntries(raw).map((p) =>
+          p.endsWith(" ") ? p : `${p} `,
+        );
+      }
+    }
+  }
+  return { globalPrefixes, repoPrefixes, projectPrefixes };
+}
+
 // Strip exactly ONE pair of matching surrounding quotes (after whitespace
 // collapse): `/allow "make test"` stores `make test `, not `"make test" `
 // (the latter would never match — quotes are consumed as quoting chars by
@@ -657,11 +928,17 @@ export function describeStillAllowed(
   if (isSafePrefixCommand(prefix, BUILTIN_SAFE_PREFIXES))
     return "the built-in safe prefixes";
   const r = resolveLittleCoderSettings(cwd);
-  if (
-    isProjectTrustedFailClosed(cwd, r.defaultProjectTrust) &&
-    isSafePrefixCommand(prefix, sanitizeBashAllowEntries(r.project?.bash_allow))
-  )
-    return "the project's .pi/settings.json (project is trusted)";
+  if (isProjectTrustedFailClosed(cwd, r.defaultProjectTrust)) {
+    // Per-document active key (see settingsPrefixesActive): a project
+    // file that never migrated still serves its legacy bash_allow key.
+    const projectPrefixes = settingsPrefixesActive(r.project)
+      ? allAllowPrefixes(
+          parsePrefixScope(securityNamespaceOf(r.project)?.prefixes),
+        )
+      : sanitizeBashAllowEntries(r.project?.bash_allow);
+    if (isSafePrefixCommand(prefix, projectPrefixes))
+      return "the project's .pi/settings.json (project is trusted)";
+  }
   if (
     isSafePrefixCommand(
       prefix,
@@ -670,9 +947,13 @@ export function describeStillAllowed(
   ) {
     return "LITTLE_CODER_BASH_ALLOW";
   }
-  const globalParsed = parseBashAllow(r.global?.bash_allow);
-  if (isSafePrefixCommand(prefix, globalParsed.global)) {
-    return "your global bash_allow list";
+  const globalAllow: string[] = settingsPrefixesActive(r.global)
+    ? allAllowPrefixes(
+        parsePrefixDoc(securityNamespaceOf(r.global)?.prefixes)?.global ?? null,
+      )
+    : parseBashAllow(r.global?.bash_allow).global;
+  if (isSafePrefixCommand(prefix, globalAllow)) {
+    return "your global security.prefixes list";
   }
   return null;
 }
@@ -732,48 +1013,60 @@ async function applyBashAllowOp(
       nsRaw && typeof nsRaw === "object" && !Array.isArray(nsRaw)
         ? (nsRaw as Record<string, unknown>)
         : {};
-    const parsed = parseBashAllow(ns.bash_allow);
+    // little_coder.security.prefixes (the post-migration home of
+    // bash_allow): /allow and /deny keep their exact behavior — they add
+    // / remove the prefix with policy "allow" — and the value keeps the
+    // same polymorphic shape (array collapses, repo-key object form).
+    const sec = securityNamespaceOf(ns);
+    const docParsed = parsePrefixDoc(sec?.prefixes) ?? {
+      global: null,
+      repos: null,
+    };
+    const globalMap = new Map<string, SecurityPolicy>();
+    if (docParsed.global)
+      for (const [k, v] of docParsed.global) globalMap.set(k, v);
+    const reposMap = new Map<string, Map<string, SecurityPolicy>>();
+    if (docParsed.repos)
+      for (const [k, v] of docParsed.repos) reposMap.set(k, v);
     if (global) {
       // Global scope: the shared "global" key, honored in every repo and never
       // trust-gated (it lives in the user's own settings file). An emptied
-      // global list collapses back to array form via buildBashAllow.
+      // global list collapses back to array form via serializePrefixDoc.
       if (mode === "allow") {
-        if (!parsed.global.includes(prefix)) {
-          parsed.global.push(prefix);
+        if (globalMap.get(prefix) !== "allow") {
+          globalMap.set(prefix, "allow");
           added = true;
         }
       } else {
-        const kept = parsed.global.filter((p) => p !== prefix);
-        if (kept.length !== parsed.global.length) {
-          parsed.global = kept;
-          removed = true;
-        }
+        if (globalMap.delete(prefix)) removed = true;
       }
     } else {
-      const list = parsed.repos.get(repoKey) ?? [];
+      const list = reposMap.get(repoKey) ?? new Map<string, SecurityPolicy>();
       if (mode === "allow") {
-        if (!list.includes(prefix)) {
-          list.push(prefix);
-          parsed.repos.set(repoKey, list);
+        if (list.get(prefix) !== "allow") {
+          list.set(prefix, "allow");
           added = true;
         }
       } else {
-        const kept = list.filter((p) => p !== prefix);
-        if (kept.length !== list.length) {
-          // Delete (rather than store an empty list) so an emptied repo falls
-          // out of the map and buildBashAllow can collapse back to array form.
-          if (kept.length === 0) parsed.repos.delete(repoKey);
-          else parsed.repos.set(repoKey, kept);
-          removed = true;
-        }
+        if (list.delete(prefix)) removed = true;
       }
+      // Delete (rather than store an empty map) so an emptied repo falls
+      // out of the doc and serializePrefixDoc can collapse back to array
+      // form. (allow always leaves size ≥ 1; deny may empty it.)
+      if (list.size > 0) reposMap.set(repoKey, list);
+      else reposMap.delete(repoKey);
     }
     // No-op update (allowing an already-allowed / denying an already-absent
     // prefix): skip the write so the settings file's mtime is left
     // untouched — a redundant /allow must not bump the freshness key that
     // gates the trust recheck, nor drag other writers' state into a rewrite.
     if (!added && !removed) return false;
-    ns.bash_allow = buildBashAllow(parsed);
+    if (sec)
+      sec.prefixes = serializePrefixDoc({ global: globalMap, repos: reposMap });
+    else
+      ns.security = {
+        prefixes: serializePrefixDoc({ global: globalMap, repos: reposMap }),
+      };
     doc.little_coder = ns;
   });
   if (!result.ok) return { ...base, error: result.error, prefix };
@@ -1250,12 +1543,7 @@ export const TYPESCRIPT_SAFE_PREFIXES: readonly string[] = [
 
 /** The level that supplied a scope's policy (for the status views). */
 export type SandboxPolicySource =
-  | "default"
-  | "env"
-  | "project"
-  | "global"
-  | "pkg"
-  | "session";
+  "default" | "env" | "project" | "global" | "pkg" | "session";
 
 /** Result of per-scope sandbox policy resolution, with per-scope sources. */
 export interface SandboxPolicyResolution {
@@ -1289,7 +1577,9 @@ function resolveSettingsPolicyForScope(
   for (const [level, ns] of candidates) {
     const sandbox = ns ? (ns as Record<string, unknown>)["sandbox"] : undefined;
     if (sandbox && typeof sandbox === "object" && !Array.isArray(sandbox)) {
-      const parsed = parseSandboxPolicy((sandbox as Record<string, unknown>)[scope]);
+      const parsed = parseSandboxPolicy(
+        (sandbox as Record<string, unknown>)[scope],
+      );
       if (parsed) return [parsed, level];
     }
   }
@@ -1481,6 +1771,21 @@ function scopeBaseReason(scope: SegmentClass, segment?: string): string {
   }
 }
 
+/** An ask decision produced by a per-prefix `ask` policy (not a sandbox
+ *  scope): the segment matches a prefix set to "ask" in
+ *  little_coder.security.prefixes (or the session blanket). */
+function prefixAskDecision(
+  segment: string,
+  pp: PrefixPolicyResult,
+): BashGateDecision {
+  return {
+    kind: "ask",
+    scope: "dangerous",
+    segment,
+    reason: `security prefix policy: segment "${segment}" matches prefix "${pp.prefix ?? ""}" with policy "ask"`,
+  };
+}
+
 function policyDecision(
   scope: SandboxScope,
   policies: SandboxPolicies,
@@ -1504,6 +1809,7 @@ export function evaluateBashGated(
   prefixes: readonly string[] = getSafePrefixes(),
   policies: SandboxPolicies = DEFAULT_SANDBOX_POLICIES,
   cwd?: string,
+  prefixPolicy?: (segment: string) => PrefixPolicyResult | null,
 ): BashGateDecision {
   const c = (command ?? "").trim();
   // `cd <target> && …` / `cd <target> ; …` is allowed only when the cd
@@ -1516,7 +1822,13 @@ export function evaluateBashGated(
     if (cdSegments !== null && cdSegments.length === 1 && isNoopCd(c, cwd)) {
       const remainder = stripLeadingCdChain(c);
       if (remainder.trim() === "") return { kind: "allow", reason: "" };
-      return evaluateBashGated(remainder, prefixes, policies, cwd);
+      return evaluateBashGated(
+        remainder,
+        prefixes,
+        policies,
+        cwd,
+        prefixPolicy,
+      );
     }
   }
 
@@ -1548,8 +1860,32 @@ export function evaluateBashGated(
   }
   let firstAsk: BashGateDecision | null = null;
   for (const segment of scan.segments) {
+    // Per-segment PREFIX policy (little_coder.security.prefixes + the
+    // session blanket), resolved ONCE per decision batch by the caller.
+    // `deny` blocks immediately — checked FIRST, so it beats even the
+    // unconditional non-TS diagnostic shortcut; `ask` downgrades an
+    // allowlist-safe or scope-allow result to a prompt (the first such
+    // segment wins the ask, like any other ask decision); `allow` is
+    // neutral (the scope decision already produced the allow). A
+    // scope-policy block still wins over any ask — blocks return
+    // immediately and only the first ask is collected.
+    const pp = prefixPolicy?.(segment) ?? null;
+    if (pp?.policy === "deny") {
+      return {
+        kind: "block",
+        scope: "dangerous",
+        segment,
+        reason:
+          `security prefix policy: segment "${segment}" matches prefix "${pp.prefix ?? ""}" with policy "deny". ` +
+          ADVISORY_SUFFIX,
+      };
+    }
     const cls = classifySegment(segment, prefixes, policies);
-    if (cls === "safe") continue;
+    if (cls === "safe") {
+      if (pp?.policy === "ask" && !firstAsk)
+        firstAsk = prefixAskDecision(segment, pp);
+      continue;
+    }
     const decision = policyDecision(
       cls,
       policies,
@@ -1557,7 +1893,13 @@ export function evaluateBashGated(
       segment,
     );
     if (decision.kind === "block") return decision;
-    if (decision.kind === "ask" && !firstAsk) firstAsk = decision;
+    if (decision.kind === "ask") {
+      if (!firstAsk) firstAsk = decision;
+      continue;
+    }
+    // scope allow — an `ask` prefix policy still downgrades it to a prompt.
+    if (pp?.policy === "ask" && !firstAsk)
+      firstAsk = prefixAskDecision(segment, pp);
   }
   if (firstAsk) return firstAsk;
   return { kind: "allow", reason: "" };
@@ -1850,8 +2192,7 @@ function getDangerousBashOps(shellPath?: string): BashOperations {
 function buildDangerousEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
   const binDir = join(getAgentDir(), "bin");
   const pathKey =
-    Object.keys(process.env).find((k) => k.toLowerCase() === "path") ??
-    "PATH";
+    Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
   const currentPath = process.env[pathKey] ?? "";
   const pathEntries = currentPath.split(delimiter).filter(Boolean);
   const env: NodeJS.ProcessEnv = {
@@ -1906,12 +2247,10 @@ async function executeApprovedBash(
   timeoutSec: number | undefined,
   signal: AbortSignal | undefined,
   ctx: ExtensionContext,
-  onUpdate?: (
-    partial: {
-      content: { type: "text"; text: string }[];
-      details?: { truncation?: unknown; fullOutputPath?: string };
-    },
-  ) => void,
+  onUpdate?: (partial: {
+    content: { type: "text"; text: string }[];
+    details?: { truncation?: unknown; fullOutputPath?: string };
+  }) => void,
 ): Promise<{
   content: { type: "text"; text: string }[];
   details: { truncation?: unknown; fullOutputPath?: string };
@@ -2076,7 +2415,8 @@ async function executeApprovedBash(
 
   const snapshot = await finishOutput();
   if (execError) {
-    const msg = execError instanceof Error ? execError.message : String(execError);
+    const msg =
+      execError instanceof Error ? execError.message : String(execError);
     let status = msg;
     if (msg === "aborted") status = "Command aborted";
     else if (msg.startsWith("timeout:"))
@@ -2114,17 +2454,22 @@ export default function (pi: ExtensionAPI) {
   // (session_start resets it). Set only when a policy actually differs from
   // the defaults, so stock sessions stay quiet.
   let sandboxPoliciesNotified = false;
+  // One-time "non-default security policies" notice (paths / prefix
+  // policies / session blanket): at most one per session (session_start
+  // resets it), fires when a non-default policy is actually active.
+  let securityPoliciesNotified = false;
 
   // ── Session-scoped sandbox overrides (/sandbox-session) ──────────────
-  // In-memory, per-session, NOT persisted: for the session that set them
+  // Per-session, NOT persisted to settings: for the session that set them
   // they sit ABOVE every other precedence level (env vars, trusted
   // project settings, global settings, defaults) and vanish with the
-  // session (the map is keyed by session id and cleared on
-  // session_shutdown). A forked/resumed session has a different id, so
-  // it inherits none of them. Bounded in practice: entries only appear on
-  // explicit /sandbox-session use and are removed on session_shutdown, so
-  // a stale entry is at worst a few bytes per dead session id.
-  const sessionSandboxOverrides = new Map<string, Partial<SandboxPolicies>>();
+  // session. They live in the shared file-backed session store
+  // (<agentDir>/security-session/<id>.json via security-session.mjs) so
+  // /security and /insecure-session can show and manage the SAME values;
+  // cleared on session_shutdown. A forked/resumed session has a
+  // different id, so it inherits none of them.
+  // (The old in-memory Map was replaced by the store — same semantics,
+  // now visible to the security extension.)
   const sessionIdOf = (ctx: unknown): string | null => {
     try {
       const sm = (
@@ -2143,13 +2488,17 @@ export default function (pi: ExtensionAPI) {
     sessionId: string | null,
   ): SandboxPolicyResolution => {
     const base = resolveSandboxPoliciesDetailedCached(cwd);
-    const o = sessionId ? sessionSandboxOverrides.get(sessionId) : undefined;
+    // Session overrides are a FRESH store read per call (unmemoized —
+    // one small file read per decision batch, same stance as the
+    // sandbox resolution's freshness memo).
+    const o = sessionId ? readSecuritySessionOverrides(sessionId) : null;
     if (!o) return base;
     const policies = { ...base.policies };
     const sources = { ...base.sources };
     for (const scope of SANDBOX_SCOPES) {
-      if (o[scope] !== undefined) {
-        policies[scope] = o[scope];
+      const v = parseSecurityPolicy(o[scope]);
+      if (v) {
+        policies[scope] = v;
         sources[scope] = "session";
       }
     }
@@ -2161,10 +2510,7 @@ export default function (pi: ExtensionAPI) {
    * by the /sandbox and /sandbox-session views (single implementation, so
    * the two views can never drift).
    */
-  const sandboxStatusLine = (
-    cwd: string,
-    sessionId: string | null,
-  ): string => {
+  const sandboxStatusLine = (cwd: string, sessionId: string | null): string => {
     const res = effectiveSandbox(cwd, sessionId);
     const sourceLabel = (scope: SandboxScope): string => {
       switch (res.sources[scope]) {
@@ -2259,19 +2605,16 @@ export default function (pi: ExtensionAPI) {
       // the same user-wait treatment as ask_user. ALWAYS cleared in the
       // finally: a rejected/cancelled prompt must never leave a stale wait
       // behind.
-      const waitId = toolCallId !== "" ? toolCallId : `dangerous-tool-${Date.now()}`;
+      const waitId =
+        toolCallId !== "" ? toolCallId : `dangerous-tool-${Date.now()}`;
       beginHumanWait(waitId);
       let approved: boolean;
       try {
+        // The body is the command alone (unified ask-prompt language —
+        // same title + shape as the gate's own ask prompt).
         approved = await ctx.ui.confirm(
           "Dangerous Command, Execute?",
-          [
-            "This command was not pre-approved by the sandbox's SAFE_PREFIXES allowlist:",
-            "",
-            `$ ${command}`,
-            "",
-            `Working directory: ${ctx.cwd}`,
-          ].join("\n"),
+          `$ ${command}`,
         );
       } catch {
         approved = false; // a cancelled/rejected confirm fails closed
@@ -2297,10 +2640,10 @@ export default function (pi: ExtensionAPI) {
         signal,
         ctx,
         typeof onUpdate === "function"
-          ? ((u: {
+          ? (u: {
               content: { type: "text"; text: string }[];
               details?: { truncation?: unknown; fullOutputPath?: string };
-            }) => (onUpdate as (u: unknown) => void)(u))
+            }) => (onUpdate as (u: unknown) => void)(u)
           : undefined,
       );
     },
@@ -2510,8 +2853,9 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("sandbox-session", {
     description:
-      "Session-scoped sandbox policies (in-memory, this session only — never " +
-      "persisted, and they beat env vars/settings for this session): " +
+      "Session-scoped sandbox policies (this session only — stored in the " +
+      "per-session override store, cleared on session end, never written to " +
+      "settings files; they beat env vars/settings for this session): " +
       "/sandbox-session — show the effective policies + session overrides; " +
       "/sandbox-session <python|typescript|dangerous> <allow|deny|ask> — override " +
       "one scope for this session; /sandbox-session <python|typescript|dangerous> " +
@@ -2531,7 +2875,7 @@ export default function (pi: ExtensionAPI) {
         .split(/\s+/)
         .filter(Boolean);
       const overrides = sessionId
-        ? (sessionSandboxOverrides.get(sessionId) ?? null)
+        ? readSecuritySessionOverrides(sessionId)
         : null;
 
       if (parts.length === 0) {
@@ -2550,7 +2894,8 @@ export default function (pi: ExtensionAPI) {
         notify(
           `sandbox-session: ${overrideNote}effective policies: ` +
             `${sandboxStatusLine(cwd, sessionId)}. ` +
-            `Overrides live in memory only (this session); /sandbox-session reset clears them.`,
+            `Session-scoped only (this session — never written to settings files); ` +
+            `/sandbox-session reset clears them.`,
         );
         return;
       }
@@ -2562,7 +2907,19 @@ export default function (pi: ExtensionAPI) {
           );
           return;
         }
-        sessionSandboxOverrides.delete(sessionId);
+        if (
+          !writeSecuritySessionOverrides(sessionId, {
+            python: null,
+            typescript: null,
+            dangerous: null,
+          })
+        ) {
+          notify(
+            "sandbox-session reset failed (could not write the session override store)",
+            "error",
+          );
+          return;
+        }
         notify("sandbox-session: all session overrides cleared (this session)");
         return;
       }
@@ -2586,11 +2943,17 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (value === "default") {
-        const entry = sessionSandboxOverrides.get(sessionId) ?? {};
-        delete entry[parsedScope];
-        if (Object.keys(entry).length > 0)
-          sessionSandboxOverrides.set(sessionId, entry);
-        else sessionSandboxOverrides.delete(sessionId);
+        if (
+          !writeSecuritySessionOverrides(sessionId, {
+            [parsedScope]: null,
+          })
+        ) {
+          notify(
+            `sandbox-session ${parsedScope} default failed (could not write the session override store)`,
+            "error",
+          );
+          return;
+        }
         notify(
           `sandbox-session ${parsedScope} = default (override removed; falls back to env/settings/default)`,
         );
@@ -2601,22 +2964,53 @@ export default function (pi: ExtensionAPI) {
         notify(usage, "error");
         return;
       }
-      const next = { ...(sessionSandboxOverrides.get(sessionId) ?? {}) };
-      next[parsedScope] = parsedPolicy;
-      sessionSandboxOverrides.set(sessionId, next);
+      if (
+        !writeSecuritySessionOverrides(sessionId, {
+          [parsedScope]: parsedPolicy,
+        })
+      ) {
+        notify(
+          `sandbox-session ${parsedScope} set failed (could not write the session override store)`,
+          "error",
+        );
+        return;
+      }
       notify(
-        `sandbox-session ${parsedScope} = ${parsedPolicy} (this session only, in-memory — not persisted; /sandbox-session ${parsedScope} default to remove)`,
+        `sandbox-session ${parsedScope} = ${parsedPolicy} (this session only — never written to settings files; /sandbox-session ${parsedScope} default to remove)`,
       );
     },
   });
 
   pi.on("session_shutdown", (_event, ctx: ExtensionContext) => {
+    // Session-scoped state dies with the session: the (file-backed)
+    // sandbox session overrides plus any gate-approval marker leftovers
+    // (idempotent — the security extension sweeps the same things).
     const id = sessionIdOf(ctx);
-    if (id) sessionSandboxOverrides.delete(id);
+    clearSecuritySessionOverrides(id);
+    sweepSecurityApprovalDir();
   });
 
   pi.on("session_start", async (_event, ctx) => {
     await ensureConfigLoaded();
+    const cwd = ctx?.sessionManager?.getCwd?.() ?? process.cwd();
+    // One-time bash_allow → security.prefixes migration BEFORE the
+    // allowlist cache loads (see the migration block). A failed write
+    // flips the session to the legacy read (fail-safe — no silently
+    // dropped allows) and is noticed once in the tool_call handler.
+    try {
+      const outcome = await migrateBashAllowToSecurityPrefixes(cwd);
+      if (
+        outcome.failed.length > 0 &&
+        ctx?.hasUI &&
+        typeof ctx?.ui?.notify === "function"
+      )
+        ctx.ui.notify(
+          `security prefix migration: ${outcome.failed.join(", ")} failed — keeping the legacy bash_allow allowlist for this session (no allows dropped)`,
+          "warning",
+        );
+    } catch {
+      /* the fail-safe fallback flag is set inside the migration itself */
+    }
     // The settings-file allowlist is CACHED per session (keyed on the
     // canonical repo path, unbounded — see the cache comment at the top);
     // it re-reads on session_start,
@@ -2626,7 +3020,7 @@ export default function (pi: ExtensionAPI) {
     // stable).
     clearBashAllowCache();
     sandboxPoliciesNotified = false; // one notice per session
-    const cwd = ctx?.sessionManager?.getCwd?.() ?? process.cwd();
+    securityPoliciesNotified = false; // one notice per session
     ensureBashAllowLoaded(cwd);
   });
 
@@ -2719,13 +3113,74 @@ export default function (pi: ExtensionAPI) {
           // block even `git status`. Believed unreachable (ensureBashAllowLoaded
           // always installs an entry) but safe by construction.
           const safePrefixes = state?.safePrefixes ?? getSafePrefixes();
+          const sessionId = sessionIdOf(ctx);
+          // ONE fresh read of the security policy sources for this decision
+          // batch (prefix policies + path view): loadSecurityViews is
+          // deliberately unmemoized, so reading it once per bash tool_call
+          // bounds the hot-path I/O.
+          const views = loadSecurityViews(ctx.cwd, sessionId);
+          const prefixPolicyFor = (
+            segment: string,
+          ): PrefixPolicyResult | null =>
+            effectivePrefixPolicyForSources(segment, views.prefixSources);
+          // One-time transparency notice: active non-default security
+          // policies (prefix deny/ask entries, path entries, session
+          // blanket) — the security layer is not at stock defaults.
+          if (!securityPoliciesNotified) {
+            const active: string[] = [];
+            const pp = views.prefixSources;
+            // Session scope: per-entry overrides first (each is its own
+            // line), then the blanket — both are session-scoped.
+            if (pp.session) {
+              for (const [prefix, policy] of pp.session.entries)
+                active.push(`prefix "${prefix}" = ${policy} [session]`);
+              if (pp.session.blanket)
+                active.push(`prefixes=${pp.session.blanket} [session]`);
+            }
+            for (const [sourceName, scope] of [
+              ["project", pp.project],
+              ["repo", pp.repo],
+              ["global", pp.global],
+            ] as const) {
+              if (!scope) continue;
+              for (const [prefix, policy] of scope)
+                if (policy !== "allow")
+                  active.push(`prefix "${prefix}" = ${policy} [${sourceName}]`);
+            }
+            if (views.pathView.session)
+              active.push(`paths=${views.pathView.session} [session]`);
+            for (const [keyPath, policy] of views.pathView.sessionEntries)
+              active.push(`path "${keyPath}" = ${policy} [session]`);
+            for (const [keyPath, entry] of views.pathView.entries)
+              active.push(
+                `path "${keyPath}" = ${entry.policy} [${entry.source}]`,
+              );
+            if (active.length > 0) {
+              securityPoliciesNotified = true;
+              if (ctx.hasUI)
+                ctx.ui.notify(
+                  `security policies active: ${active.slice(0, 4).join(", ")}${active.length > 4 ? `, and ${active.length - 4} more` : ""} — /security shows their sources`,
+                  "info",
+                );
+            }
+          }
+          // One-time notice: the bash_allow migration write failed and this
+          // session is reading the legacy key (fail-safe fallback).
+          if (bashAllowLegacyFallback && !bashAllowMigrationFailedNotified) {
+            bashAllowMigrationFailedNotified = true;
+            if (ctx.hasUI)
+              ctx.ui.notify(
+                "security prefix migration failed — the legacy bash_allow allowlist is in effect for this session (no allows dropped)",
+                "warning",
+              );
+          }
           // Re-resolved per call (freshness-keyed memo, see
           // resolveSandboxPoliciesDetailedCached — lstat-only until a
           // settings/trust file or sandbox env var actually changes): a
           // /sandbox edit or settings change applies on the very next
           // command, with no session reload. Session-scoped overrides
-          // (/sandbox-session) apply likewise — in-memory only. Reuses the
-          // single resolution computed for the notice above.
+          // (/sandbox-session) apply likewise — fresh store read per call.
+          // Reuses the single resolution computed for the notice above.
           const policies =
             sandboxResolution?.policies ??
             resolveSandboxPoliciesDetailedCached(ctx.cwd).policies;
@@ -2734,6 +3189,7 @@ export default function (pi: ExtensionAPI) {
             safePrefixes,
             policies,
             ctx.cwd,
+            prefixPolicyFor,
           );
           if (mode === "manual") {
             // manual = no auto-execution and no auto-prompt: anything not
@@ -2772,20 +3228,11 @@ export default function (pi: ExtensionAPI) {
             beginHumanWait(waitId);
             let approved: boolean;
             try {
+              // The body is the command alone (the ask prompt's language
+              // is unified with dangerous_tool's — one approval language).
               approved = await ctx.ui.confirm(
                 "Dangerous Command, Execute?",
-                [
-                  "This bash command is not pre-approved by the sandbox (SAFE_PREFIXES allowlist + sandbox policies).",
-                  "",
-                  `$ ${cmd}`,
-                  "",
-                  decision.reason,
-                  "",
-                  `Working directory: ${ctx.cwd}`,
-                  "",
-                  "Use /sandbox <python|typescript|dangerous> <allow|deny|ask> to change this policy",
-                  "(or /sandbox-session … to change it for this session only).",
-                ].join("\n"),
+                `$ ${cmd}`,
               );
             } catch {
               approved = false; // a cancelled/rejected confirm fails closed
@@ -2798,6 +3245,18 @@ export default function (pi: ExtensionAPI) {
                 reason: `user denied execution — ${decision.reason}`,
               };
             }
+            // Record the approval for THIS exact call: the security
+            // extension consumes the marker (same unique toolCallId) to
+            // suppress the destructive-pattern double-prompt. Fail-safe —
+            // a failure only forfeits the suppression (the confirm still
+            // fires; strictly safer).
+            try {
+              if (typeof ev.toolCallId === "string" && ev.toolCallId !== "")
+                markGateApproval(ev.toolCallId);
+            } catch {
+              /* fail-safe */
+            }
+            return undefined;
           }
         }
       }
