@@ -90,6 +90,8 @@ export interface SettingsFileUpdateResult {
  */
 export function updateSettingsFile(
   settingsPath: string,
-  mutate: (doc: Record<string, unknown>) => void | false | Promise<void | false>,
+  mutate: (
+    doc: Record<string, unknown>,
+  ) => void | false | Promise<void | false>,
   opts?: SettingsLockOptions,
 ): Promise<SettingsFileUpdateResult>;

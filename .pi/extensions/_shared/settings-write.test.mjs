@@ -414,7 +414,11 @@ describe("settings-write.mjs (shared locked atomic writer)", () => {
     const onUncaught = (err) => caught.push(err);
     process.on("uncaughtException", onUncaught);
     try {
-      const release = await acquireSettingsLock(f, { staleMs: 2000, maxRetries: 50, retryDelayMs: 5 });
+      const release = await acquireSettingsLock(f, {
+        staleMs: 2000,
+        maxRetries: 50,
+        retryDelayMs: 5,
+      });
       // Simulate another process's stale reaper (or a manual rm): the
       // sidecar vanishes while we still hold the logical lock.
       rmSync(`${f}.lock`, { recursive: true, force: true });

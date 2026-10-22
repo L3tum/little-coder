@@ -61,7 +61,11 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { getAgentDir } from "./little-coder-settings.mjs";
 import { updateSettingsFile } from "./settings-write.mjs";
-import { pidAlive, pidStartedAfter, pidStartedAfterAsync } from "./concurrency.mjs";
+import {
+  pidAlive,
+  pidStartedAfter,
+  pidStartedAfterAsync,
+} from "./concurrency.mjs";
 
 /** State file name (sibling of settings.json in the agent dir). */
 export const PENDING_PROMPT_STATE_FILE = "little-coder-pending-prompts.json";
@@ -282,21 +286,24 @@ export async function reapPendingPromptsAsync(entries, now = Date.now()) {
 export async function recordPendingPrompt({ prompt, sessionFile }) {
   const id = randomBytes(4).toString("hex");
   try {
-    const res = await updateSettingsFile(pendingPromptStatePath(), async (doc) => {
-      // Async reap under the lock: the recycled-pid probe is non-blocking
-      // (updateSettingsFile settles an async mutate while the lock is
-      // held, so the read-modify-write stays atomic).
-      const entries = await reapPendingPromptsAsync(doc.entries);
-      const entry = {
-        id,
-        pid: process.pid,
-        prompt: typeof prompt === "string" ? prompt : "",
-        sessionFile:
-          typeof sessionFile === "string" && sessionFile ? sessionFile : null,
-        submittedAt: new Date().toISOString(),
-      };
-      doc.entries = [...entries.filter((e) => e.pid !== process.pid), entry];
-    });
+    const res = await updateSettingsFile(
+      pendingPromptStatePath(),
+      async (doc) => {
+        // Async reap under the lock: the recycled-pid probe is non-blocking
+        // (updateSettingsFile settles an async mutate while the lock is
+        // held, so the read-modify-write stays atomic).
+        const entries = await reapPendingPromptsAsync(doc.entries);
+        const entry = {
+          id,
+          pid: process.pid,
+          prompt: typeof prompt === "string" ? prompt : "",
+          sessionFile:
+            typeof sessionFile === "string" && sessionFile ? sessionFile : null,
+          submittedAt: new Date().toISOString(),
+        };
+        doc.entries = [...entries.filter((e) => e.pid !== process.pid), entry];
+      },
+    );
     // res.ok false = the writer REFUSED (malformed existing file — the
     // no-clobber fail-safe) or the lock failed: nothing was recorded.
     return res.ok ? { ok: true, id } : { ok: false };
@@ -322,13 +329,15 @@ export async function clearPendingPrompt(id) {
       // the `Promise<void | false>` union) and misses the skip-write
       // contract the writer's type encodes.
       /** @type {(doc: Record<string, unknown>) => Promise<void | false>} */
-      (async (doc) => {
-        // Async reap under the lock (see recordPendingPrompt).
-        const entries = await reapPendingPromptsAsync(doc.entries);
-        const remaining = entries.filter((e) => e.id !== id);
-        if (remaining.length === entries.length) return false;
-        doc.entries = remaining;
-      }),
+      (
+        async (doc) => {
+          // Async reap under the lock (see recordPendingPrompt).
+          const entries = await reapPendingPromptsAsync(doc.entries);
+          const remaining = entries.filter((e) => e.id !== id);
+          if (remaining.length === entries.length) return false;
+          doc.entries = remaining;
+        }
+      ),
     );
   } catch {
     // fail-safe: clearing must never throw (the reaper is the backstop)
@@ -379,8 +388,7 @@ export function lostPendingPrompts() {
  * @returns {Promise<Array<PendingPromptEntry>>}
  */
 export async function lostPendingPromptsAsync() {
-  const { kept, goneIds } = await reapPendingPromptsWithVerdictAsync(
-    readEntries(),
-  );
+  const { kept, goneIds } =
+    await reapPendingPromptsWithVerdictAsync(readEntries());
   return kept.filter((e) => goneIds.has(e.id));
 }

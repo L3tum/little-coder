@@ -918,7 +918,10 @@ describe("concurrency extension: gate-prompt (dangerous_tool) slot release / re-
     await before({}, ctx);
     expect(getProcessSlotId()).toBe("session-slot");
 
-    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    await toolStart(
+      { toolCallId: "call-gate", toolName: "dangerous_tool" },
+      ctx,
+    );
     // start: the wait is MID-call → the slot is held (the prompt is not up yet)
     expect(releaseMock).not.toHaveBeenCalled();
 
@@ -952,7 +955,10 @@ describe("concurrency extension: gate-prompt (dangerous_tool) slot release / re-
     const { before, toolStart, toolEnd, settled } = setup();
     await before({}, makeCtx());
     const ctx = makeCtx();
-    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    await toolStart(
+      { toolCallId: "call-gate", toolName: "dangerous_tool" },
+      ctx,
+    );
     // several ticks with no marker: holding is the safe direction
     await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS * 3);
     expect(releaseMock).not.toHaveBeenCalled();
@@ -968,7 +974,10 @@ describe("concurrency extension: gate-prompt (dangerous_tool) slot release / re-
     const { before, toolStart, toolEnd, settled } = setup();
     await before({}, makeCtx());
     const ctx = makeCtx();
-    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    await toolStart(
+      { toolCallId: "call-gate", toolName: "dangerous_tool" },
+      ctx,
+    );
     beginHumanWait("call-gate");
     endHumanWait("call-gate"); // super-fast resolution, before any tick
     await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS * 2);
@@ -987,7 +996,10 @@ describe("concurrency extension: gate-prompt (dangerous_tool) slot release / re-
     await toolStart({ toolCallId: "call-ask", toolName: "ask_user" }, ctx);
     expect(releaseMock).toHaveBeenCalledTimes(1);
     // then the gate-prompt call starts while the slot is already gone
-    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    await toolStart(
+      { toolCallId: "call-gate", toolName: "dangerous_tool" },
+      ctx,
+    );
     beginHumanWait("call-gate");
     await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS); // tick: piggybacked
     expect(releaseMock).toHaveBeenCalledTimes(1); // no double release
@@ -1010,7 +1022,10 @@ describe("concurrency extension: gate-prompt (dangerous_tool) slot release / re-
     const { before, toolStart, settled } = setup();
     await before({}, makeCtx());
     const ctx = makeCtx();
-    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    await toolStart(
+      { toolCallId: "call-gate", toolName: "dangerous_tool" },
+      ctx,
+    );
     beginHumanWait("call-gate");
     await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS);
     expect(releaseMock).not.toHaveBeenCalled(); // on loan: keep holding
@@ -1027,7 +1042,10 @@ describe("concurrency extension: gate-prompt (dangerous_tool) slot release / re-
     const { before, toolStart, settled } = setup();
     await before({}, makeCtx());
     const ctx = makeCtx();
-    await toolStart({ toolCallId: "call-gate", toolName: "dangerous_tool" }, ctx);
+    await toolStart(
+      { toolCallId: "call-gate", toolName: "dangerous_tool" },
+      ctx,
+    );
     beginHumanWait("call-gate");
     await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS); // released for the prompt
     expect(releaseMock).toHaveBeenCalledTimes(1);

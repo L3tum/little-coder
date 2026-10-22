@@ -391,7 +391,8 @@ export default function (pi: ExtensionAPI) {
     toolName: string;
     marker: HeldSlot;
     ctx: ExtensionContext;
-    state: "awaiting-prompt" | "prompt-released" | "piggybacked" | "reacquiring";
+    state:
+      "awaiting-prompt" | "prompt-released" | "piggybacked" | "reacquiring";
   }
   const gateWaitCalls = new Map<string, GateWaitCall>();
   let gateWaitTimer: ReturnType<typeof setInterval> | undefined;
@@ -551,8 +552,7 @@ export default function (pi: ExtensionAPI) {
     // GATE-PROMPT TOOLS: the wait is mid-call — register with the watcher
     // instead of releasing now (see the header's GATE-PROMPT TOOLS note).
     if (GATE_PROMPT_TOOLS.has(toolName)) {
-      if (gateWaitCalls.has(event.toolCallId))
-        return; // defensive: never double-register
+      if (gateWaitCalls.has(event.toolCallId)) return; // defensive: never double-register
       gateWaitCalls.set(event.toolCallId, {
         toolCallId: event.toolCallId,
         toolName,

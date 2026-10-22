@@ -195,10 +195,7 @@ describe("async twins (non-blocking verdict)", () => {
 
     const lostAsync = await lostPendingPromptsAsync();
     const lostSync = lostPendingPrompts();
-    expect(lostAsync.map((e) => e.id).sort()).toEqual([
-      "dead-1",
-      "recycled-1",
-    ]);
+    expect(lostAsync.map((e) => e.id).sort()).toEqual(["dead-1", "recycled-1"]);
     // One rule, two verdict paths — the sync and async verdicts agree.
     expect(lostSync.map((e) => e.id).sort()).toEqual(
       lostAsync.map((e) => e.id).sort(),
@@ -213,8 +210,9 @@ describe("async twins (non-blocking verdict)", () => {
   });
 
   it("reapPendingPromptsAsync reaps recycled entries past the TTL (same as sync)", async () => {
-    const stale = new Date(Date.now() - PENDING_PROMPT_TTL_MS - 1000)
-      .toISOString();
+    const stale = new Date(
+      Date.now() - PENDING_PROMPT_TTL_MS - 1000,
+    ).toISOString();
     const out = await reapPendingPromptsAsync([
       recycledEntry({ id: "young" }),
       recycledEntry({ id: "old", submittedAt: stale }),
@@ -251,8 +249,9 @@ describe("async twins (non-blocking verdict)", () => {
 
   it("the locked reaper (async mutate under the lock) reaps recycled+stale on record", async () => {
     const deadPid = await getDeadPid();
-    const stale = new Date(Date.now() - PENDING_PROMPT_TTL_MS - 1000)
-      .toISOString();
+    const stale = new Date(
+      Date.now() - PENDING_PROMPT_TTL_MS - 1000,
+    ).toISOString();
     const fresh = new Date().toISOString();
     writeFileSync(
       pendingPromptStatePath(),

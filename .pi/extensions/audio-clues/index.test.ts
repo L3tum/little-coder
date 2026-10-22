@@ -242,7 +242,10 @@ describe("tool cues", () => {
 
   it("plays the attention cue exactly once for dangerous_tool (platform default)", async () => {
     const { toolStart } = setup();
-    await toolStart({ toolCallId: "t1", toolName: "dangerous_tool" }, makeCtx());
+    await toolStart(
+      { toolCallId: "t1", toolName: "dangerous_tool" },
+      makeCtx(),
+    );
     expect(spawnMock).toHaveBeenCalledTimes(1);
     const [bin, args] = tokenize(defaultCommandFor("attention"));
     expect(spawnMock).toHaveBeenCalledWith(bin, args, {

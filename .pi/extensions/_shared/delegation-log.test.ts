@@ -1187,7 +1187,7 @@ describe("completedRunsInBranch", () => {
     ]);
   });
 
-  it("ALWAYS excludes workflow runs, even a workflow named \"review\" with a terminal end ok", () => {
+  it('ALWAYS excludes workflow runs, even a workflow named "review" with a terminal end ok', () => {
     const branch = [
       {
         type: "custom",

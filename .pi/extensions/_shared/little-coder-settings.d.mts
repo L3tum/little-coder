@@ -228,6 +228,7 @@ export function updateGlobalSettings(
  * (`<cwd>/.pi/settings.json`) beats global (`<agentDir>/settings.json`).
  * Never throws; missing/malformed files contribute nothing.
  */
-export function readShellSettings(
-  cwd?: string,
-): { shellPath?: string; shellCommandPrefix?: string };
+export function readShellSettings(cwd?: string): {
+  shellPath?: string;
+  shellCommandPrefix?: string;
+};

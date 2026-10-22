@@ -145,7 +145,9 @@ export async function acquireSettingsLock(settingsPath, opts = {}) {
         // it (refresh chain stops, release stays clean) is strictly safer
         // than dying mid-RMW. The stale-reaper on the acquire path is the
         // recovery route for the dead-holder sidecar this can leave.
-        onCompromised: () => { /* absorbed — see comment above */ },
+        onCompromised: () => {
+          /* absorbed — see comment above */
+        },
       });
     } catch (error) {
       const code =

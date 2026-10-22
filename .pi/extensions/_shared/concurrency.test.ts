@@ -770,7 +770,9 @@ describe("acquireSlot / releaseSlot", () => {
     const res = await acquireSlot({ waitMs: 5, maxWaitMs: 40 });
     // the pool is full and the queue wait timed out → degraded run-anyway
     if (!("degraded" in res))
-      throw new Error(`expected the degraded outcome, got ${JSON.stringify(res)}`);
+      throw new Error(
+        `expected the degraded outcome, got ${JSON.stringify(res)}`,
+      );
     expect(res.degraded).toBe(true);
     const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
     expect(Array.isArray(doc.degraded)).toBe(true);

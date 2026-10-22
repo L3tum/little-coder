@@ -73,7 +73,9 @@ export function readHumanWaits() {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     if (typeof raw.pid !== "number" || raw.pid !== process.pid) return null;
     if (!Array.isArray(raw.waitIds)) return null;
-    const waitIds = raw.waitIds.filter((w) => typeof w === "string" && w !== "");
+    const waitIds = raw.waitIds.filter(
+      (w) => typeof w === "string" && w !== "",
+    );
     const startedAt = typeof raw.startedAt === "number" ? raw.startedAt : 0;
     if (Date.now() - startedAt > MAX_AGE_MS) return null;
     return { pid: raw.pid, waitIds, startedAt };
@@ -93,7 +95,9 @@ function reapStaleMarkers() {
     for (const name of readdirSync(dir)) {
       if (!name.startsWith(MARKER_PREFIX) || !name.endsWith(MARKER_SUFFIX))
         continue;
-      const pid = Number(name.slice(MARKER_PREFIX.length, -MARKER_SUFFIX.length));
+      const pid = Number(
+        name.slice(MARKER_PREFIX.length, -MARKER_SUFFIX.length),
+      );
       if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
       if (pidAlive(pid)) continue;
       try {
