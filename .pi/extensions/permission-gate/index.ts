@@ -1760,6 +1760,30 @@ function classifySegment(
   return "dangerous";
 }
 
+/**
+ * dangerous_tool "For this Session" recall: is this one SEGMENT an explicit
+ * "For this Session" approval? Only a session-scope "allow" that
+ * word-boundary-matches the segment counts (the user's own grant — honored
+ * even for a family scope the sandbox policy would otherwise gate). "deny"/
+ * "ask" never recall (they still block or prompt), and a segment with no
+ * policy opinion — e.g. an allowlisted-but-never-approved command — does NOT
+ * recall, so only commands the user approved "For this Session" run
+ * un-prompted. The caller splits the command into segments FIRST, so this
+ * only ever sees one command: `X && <tail>` is two segments and an
+ * unapproved <tail> fails here, keeping the escape channel no looser than
+ * the bash gate.
+ */
+function recallCoversSegment(
+  segment: string,
+  prefixPolicy: (segment: string) => PrefixPolicyResult | null,
+): boolean {
+  const pp = prefixPolicy(segment);
+  if (!pp || pp.policy === null) return false;
+  if (pp.policy === "deny") return false; // blocked upstream; fail closed
+  if (pp.policy === "ask") return false; // "ask" still means prompt
+  return pp.policy === "allow" && pp.source === "session";
+}
+
 function scopeBaseReason(scope: SegmentClass, segment?: string): string {
   switch (scope) {
     case "python":
@@ -1804,6 +1828,17 @@ function policyDecision(
   };
 }
 
+/** Strip the safe stderr-redirect forms before a control-operator scan:
+ *  "2>/dev/null" (discard stderr to a fixed safe path) and "2>&1" (merge
+ *  stderr into stdout) — neither creates a file nor loses data, so neither
+ *  is a control operator. Kept in one place so the bash gate and the
+ *  dangerous_tool recall path can never drift on what counts as safe. */
+function stripSafeStderrRedirects(command: string): string {
+  return command
+    .replace(/\s*2>\s*\/dev\/null/g, "")
+    .replace(/\s*2>&1/g, "");
+}
+
 export function evaluateBashGated(
   command: string,
   prefixes: readonly string[] = getSafePrefixes(),
@@ -1832,13 +1867,10 @@ export function evaluateBashGated(
     }
   }
 
-  // Strip safe stderr redirections before scanning for control operators.
-  // "2>/dev/null" and "2>&1" are standard patterns to suppress/merge stderr.
-  // They are safe because: 2>/dev/null discards stderr to a fixed safe path,
-  // and 2>&1 merges stderr into stdout (no new file creation or data loss).
-  const withoutStderrRedirect = c
-    .replace(/\s*2>\s*\/dev\/null/g, "")
-    .replace(/\s*2>&1/g, "");
+  // Strip the safe stderr redirects before scanning for control operators
+  // (see stripSafeStderrRedirects — the dangerous_tool recall path reuses
+  // the SAME helper so the two can never drift on what counts as safe).
+  const withoutStderrRedirect = stripSafeStderrRedirects(c);
   const scan = scanBashSegmentsDetailed(withoutStderrRedirect);
   if (scan.kind === "forbidden") {
     // Name the offending operator instead of blaming the first command
@@ -2545,8 +2577,10 @@ export default function (pi: ExtensionAPI) {
     label: "dangerous_tool",
     description:
       "Run a bash command that the sandbox gate (SAFE_PREFIXES allowlist) denied. " +
-      "Prompts the user with 'Dangerous Command, Execute?'; if approved, executes the " +
-      "command in the working directory (with the same shell/env semantics as the " +
+      "Prompts the user with 'Dangerous Command, Execute?', offering 'Yes' (run once), " +
+      "'For this Session' (run once AND remember — the same command then runs without " +
+      "re-approval for the rest of the session), or 'No' (deny). If approved, executes " +
+      "the command in the working directory (with the same shell/env semantics as the " +
       "bash tool) and returns its output (truncated like the bash tool). Execution is " +
       "capped at 30 minutes unless a shorter timeout is given. " +
       "When the bash tool is blocked, re-run the same command here — do not use ask_user " +
@@ -2598,6 +2632,56 @@ export default function (pi: ExtensionAPI) {
           isError: true,
         };
       }
+      const sessionId = sessionIdOf(ctx);
+      const onProgress =
+        typeof onUpdate === "function"
+          ? (u: {
+              content: { type: "text"; text: string }[];
+              details?: { truncation?: unknown; fullOutputPath?: string };
+            }) => (onUpdate as (u: unknown) => void)(u)
+          : undefined;
+      // "For this Session" recall: an earlier "For this Session" approval
+      // lives in the shared per-session store as a session prefix-policy
+      // "allow" entry (visible in /security and /insecure-session, cleared
+      // on session shutdown). Re-run WITHOUT re-prompting ONLY when the
+      // command splits cleanly (no forbidden operator, no empty segment —
+      // the same scan the gate runs, after stripping the safe stderr
+      // redirects) AND every segment is an explicit "For this Session"
+      // approval (a session "allow" that word-boundary-matches that
+      // segment). This keeps the escape channel no looser than the bash
+      // gate: `X && <unapproved tail>` is two segments and the unapproved
+      // <tail> fails, so it still prompts — and an allowlisted-but-not-
+      // approved command also still prompts (only commands the user
+      // approved "For this Session" recall). (A per-prefix "deny" never
+      // reaches here in practice — the security extension blocks denied
+      // prefixes on this channel BEFORE execute() runs — and
+      // recallCoversSegment returns false for deny/ask anyway, so deny
+      // beats the escape hatch either way.)
+      if (sessionId) {
+        const views = loadSecurityViews(ctx.cwd, sessionId);
+        const prefixPolicyFor = (
+          segment: string,
+        ): PrefixPolicyResult | null =>
+          effectivePrefixPolicyForSources(segment, views.prefixSources);
+        const scan = scanBashSegmentsDetailed(
+          stripSafeStderrRedirects(command),
+        );
+        if (
+          scan.kind === "segments" &&
+          scan.segments.every((segment) =>
+            recallCoversSegment(segment, prefixPolicyFor),
+          )
+        ) {
+          return executeApprovedBash(
+            command,
+            ctx.cwd,
+            timeout,
+            signal,
+            ctx,
+            onProgress,
+          );
+        }
+      }
       // Publish that THIS call is now blocked on a human (the human-wait
       // marker, keyed by the in-flight toolCallId): the tool-timeout
       // extension re-arms its wall-clock timer on top of it, and the
@@ -2608,19 +2692,23 @@ export default function (pi: ExtensionAPI) {
       const waitId =
         toolCallId !== "" ? toolCallId : `dangerous-tool-${Date.now()}`;
       beginHumanWait(waitId);
-      let approved: boolean;
+      let choice: string | undefined;
       try {
-        // The body is the command alone (unified ask-prompt language —
-        // same title + shape as the gate's own ask prompt).
-        approved = await ctx.ui.confirm(
-          "Dangerous Command, Execute?",
-          `$ ${command}`,
+        // One approval language (same title as the gate's ask prompt, the
+        // body is the command alone), plus a third option: "For this
+        // Session" stores this exact command in the per-session store so
+        // it runs un-prompted for the rest of the session (a forked/
+        // resumed session has a different id and inherits none of it).
+        choice = await ctx.ui.select(
+          `Dangerous Command, Execute?\n$ ${command}`,
+          ["Yes", "For this Session", "No"],
         );
       } catch {
-        approved = false; // a cancelled/rejected confirm fails closed
+        choice = undefined; // a cancelled/rejected select fails closed
       } finally {
         endHumanWait(waitId);
       }
+      const approved = choice === "Yes" || choice === "For this Session";
       if (!approved) {
         return {
           content: [
@@ -2633,18 +2721,30 @@ export default function (pi: ExtensionAPI) {
           isError: true,
         };
       }
+      if (choice === "For this Session") {
+        const saved =
+          sessionId !== null &&
+          writeSecuritySessionOverrides(sessionId, {
+            prefixes: { [command]: "allow" },
+          });
+        if (saved)
+          ctx.ui.notify(
+            `Allowed for this session: "${command}" — the same command runs without re-approval until the session ends (/security shows the entry)`,
+            "info",
+          );
+        else
+          ctx.ui.notify(
+            `"For this Session" could not be saved — the command ran this once, but the next run will re-prompt`,
+            "warning",
+          );
+      }
       return executeApprovedBash(
         command,
         ctx.cwd,
         timeout,
         signal,
         ctx,
-        typeof onUpdate === "function"
-          ? (u: {
-              content: { type: "text"; text: string }[];
-              details?: { truncation?: unknown; fullOutputPath?: string };
-            }) => (onUpdate as (u: unknown) => void)(u)
-          : undefined,
+        onProgress,
       );
     },
   });
@@ -3112,13 +3212,31 @@ export default function (pi: ExtensionAPI) {
           // safe-prefix union rather than an empty list — an empty list would
           // block even `git status`. Believed unreachable (ensureBashAllowLoaded
           // always installs an entry) but safe by construction.
-          const safePrefixes = state?.safePrefixes ?? getSafePrefixes();
           const sessionId = sessionIdOf(ctx);
           // ONE fresh read of the security policy sources for this decision
           // batch (prefix policies + path view): loadSecurityViews is
           // deliberately unmemoized, so reading it once per bash tool_call
           // bounds the hot-path I/O.
           const views = loadSecurityViews(ctx.cwd, sessionId);
+          // Base allowlist = builtins ∪ env ∪ settings (cached per repo
+          // key). On top of it, this session's prefix-policy "allow"
+          // entries — the dangerous_tool prompt's "For this Session"
+          // approval lands in the shared per-session store in exactly
+          // this shape. Session scope beats every other scope for the
+          // session's lifetime, so an approved command classifies safe
+          // here and runs through the normal bash tool without
+          // re-prompting. One-way merge — the cached allowlist is never
+          // mutated.
+          const baseSafePrefixes = state?.safePrefixes ?? getSafePrefixes();
+          const sessionAllowPrefixes = views.prefixSources.session
+            ? [...views.prefixSources.session.entries]
+                .filter(([, policy]) => policy === "allow")
+                .map(([prefix]) => prefix)
+            : [];
+          const safePrefixes =
+            sessionAllowPrefixes.length > 0
+              ? [...baseSafePrefixes, ...sessionAllowPrefixes]
+              : baseSafePrefixes;
           const prefixPolicyFor = (
             segment: string,
           ): PrefixPolicyResult | null =>

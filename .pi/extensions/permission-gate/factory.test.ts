@@ -15,6 +15,9 @@ import { join } from "node:path";
 // prompt must leave no stale wait behind, and the marker is the seam the
 // tool-timeout / concurrency extensions react to.
 import { readHumanWaits } from "../_shared/human-wait.mjs";
+// The shared per-session store that the dangerous_tool "For this Session"
+// approval lands in (the same file /security + /insecure-session read).
+import { readSecuritySessionOverrides } from "../_shared/security-session.mjs";
 
 // Audio is never allowed to touch real terminals/sound devices in tests:
 // the bell + attention cue is asserted on the mocked playCue instead.
@@ -193,6 +196,48 @@ describe("permission-gate factory (extension registration + handlers)", () => {
 
     const allowed = await fireToolCall(toolCall, "ls -la", ctx);
     expect(allowed).toBeUndefined(); // no block
+  });
+
+  it("gate: a 'For this Session' approval lets the same command through the bash tool for the rest of the session", async () => {
+    // dangerous: deny — anything off the allowlist is blocked outright,
+    // so a session approval must genuinely LOOSEN the gate (not merely
+    // silence the dangerous_tool prompt).
+    writeFileSync(
+      join(agentDir, "settings.json"),
+      JSON.stringify({ little_coder: { sandbox: { dangerous: "deny" } } }),
+    );
+    extension(pi);
+    const ctx = makeCtx();
+    const toolCall = handlers.get("tool_call")![0];
+
+    // Before the approval: blocked.
+    const blocked = await fireToolCall(toolCall, "sleep 0", ctx);
+    expect(blocked).toMatchObject({ block: true });
+    expect(blocked.reason).toContain("bash whitelist");
+
+    // The user approves it for the session via the dangerous_tool prompt…
+    ctx.ui.select = vi.fn().mockResolvedValue("For this Session");
+    const res: any = await tools.dangerous_tool.execute(
+      "fts-gate-1",
+      { command: "sleep 0" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(res.isError).toBeFalsy();
+
+    // …and the SAME command now passes the bash gate with zero prompts:
+    // the select mock fails closed (null), so any gate ask would have
+    // blocked the call.
+    ctx.ui.select = vi.fn().mockResolvedValue(null);
+    ctx.ui.confirm = vi.fn().mockResolvedValue(false);
+    expect(await fireToolCall(toolCall, "sleep 0", ctx)).toBeUndefined();
+    expect(ctx.ui.select).not.toHaveBeenCalled();
+    expect(ctx.ui.confirm).not.toHaveBeenCalled();
+
+    // A different command stays blocked (the approval is exact-command).
+    const stillBlocked = await fireToolCall(toolCall, "sleep 1", ctx);
+    expect(stillBlocked).toMatchObject({ block: true });
   });
 
   it("the repo-scoped notice fires once and survives a /deny reload", async () => {
@@ -937,7 +982,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     it("approval executes the command (real shell) and returns its output", async () => {
       extension(pi);
       const ctx = makeCtx();
-      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      ctx.ui.select = vi.fn().mockResolvedValue("Yes");
       const res: any = await tools.dangerous_tool.execute(
         "id1",
         { command: "echo sandbox-tool-ok" },
@@ -947,15 +992,15 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       );
       expect(res.isError).toBeFalsy();
       expect(res.content[0].text).toContain("sandbox-tool-ok");
-      expect(ctx.ui.confirm).toHaveBeenCalledWith(
-        "Dangerous Command, Execute?",
-        expect.stringContaining("$ echo sandbox-tool-ok"),
+      expect(ctx.ui.select).toHaveBeenCalledWith(
+        "Dangerous Command, Execute?\n$ echo sandbox-tool-ok",
+        ["Yes", "For this Session", "No"],
       );
     });
 
     it("denial → error result, command not executed", async () => {
       extension(pi);
-      const ctx = makeCtx(); // confirm → false
+      const ctx = makeCtx(); // select → null (cancelled) fails closed
       const marker = join(projectCwd, "denied-marker.txt");
       const res: any = await tools.dangerous_tool.execute(
         "id2",
@@ -1000,7 +1045,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     it("non-zero exit → error result with the exit code", async () => {
       extension(pi);
       const ctx = makeCtx();
-      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      ctx.ui.select = vi.fn().mockResolvedValue("Yes");
       const res: any = await tools.dangerous_tool.execute(
         "id5",
         { command: "exit 3" },
@@ -1015,7 +1060,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     it("execution is capped by the per-call timeout (timeout:1 vs sleep 5)", async () => {
       extension(pi);
       const ctx = makeCtx();
-      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      ctx.ui.select = vi.fn().mockResolvedValue("Yes");
       const res: any = await tools.dangerous_tool.execute(
         "id-to",
         { command: "sleep 5", timeout: 1 },
@@ -1032,7 +1077,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     it("invalid timeout values fail with a clear message (not exec's 'Invalid timeout')", async () => {
       extension(pi);
       const ctx = makeCtx();
-      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      ctx.ui.select = vi.fn().mockResolvedValue("Yes");
       for (const bad of [0, -5]) {
         const res: any = await tools.dangerous_tool.execute(
           "id-badto",
@@ -1051,7 +1096,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     it("truncated output persists the full log to /tmp and says so", async () => {
       extension(pi);
       const ctx = makeCtx();
-      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      ctx.ui.select = vi.fn().mockResolvedValue("Yes");
       const res: any = await tools.dangerous_tool.execute(
         "id-trunc",
         { command: "seq 1 20000" },
@@ -1071,7 +1116,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     it("empty output reports (no output)", async () => {
       extension(pi);
       const ctx = makeCtx();
-      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      ctx.ui.select = vi.fn().mockResolvedValue("Yes");
       const res: any = await tools.dangerous_tool.execute(
         "id-empty",
         { command: "true" },
@@ -1086,7 +1131,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     it("PI_* session env + pi bin dir on PATH (bash-tool spawn parity)", async () => {
       extension(pi);
       const ctx = makeCtx(); // sessionManager.getSessionId() → "session-1"
-      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      ctx.ui.select = vi.fn().mockResolvedValue("Yes");
       const res: any = await tools.dangerous_tool.execute(
         "id-env",
         {
@@ -1112,7 +1157,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       );
       extension(pi);
       const ctx = makeCtx();
-      ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+      ctx.ui.select = vi.fn().mockResolvedValue("Yes");
       const res: any = await tools.dangerous_tool.execute(
         "id-prefix",
         { command: "echo $PREFIX_MARKER" },
@@ -1137,7 +1182,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       try {
         extension(pi);
         const ctx = makeCtx();
-        ctx.ui.confirm = vi.fn().mockResolvedValue(true);
+        ctx.ui.select = vi.fn().mockResolvedValue("Yes");
         const res: any = await tools.dangerous_tool.execute(
           "id-badshell",
           { command: "echo never-runs" },
@@ -1159,11 +1204,11 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     it("writes + clears the human-wait marker around the confirm prompt", async () => {
       extension(pi);
       const ctx = makeCtx();
-      let resolveConfirm: (v: boolean) => void;
-      ctx.ui.confirm = vi.fn(
+      let resolveSelect: (v: string) => void;
+      ctx.ui.select = vi.fn(
         () =>
-          new Promise<boolean>((r) => {
-            resolveConfirm = r;
+          new Promise<string>((r) => {
+            resolveSelect = r;
           }),
       );
       const p = tools.dangerous_tool.execute(
@@ -1177,7 +1222,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       await vi.waitFor(() => {
         expect(readHumanWaits()?.waitIds).toContain("mw-approved");
       });
-      resolveConfirm!(true);
+      resolveSelect!("Yes");
       await p;
       const marker = readHumanWaits();
       expect(marker === null || !marker.waitIds.includes("mw-approved")).toBe(
@@ -1188,11 +1233,11 @@ describe("permission-gate factory (extension registration + handlers)", () => {
     it("clears the human-wait marker on denial too", async () => {
       extension(pi);
       const ctx = makeCtx();
-      let resolveConfirm: (v: boolean) => void;
-      ctx.ui.confirm = vi.fn(
+      let resolveSelect: (v: string) => void;
+      ctx.ui.select = vi.fn(
         () =>
-          new Promise<boolean>((r) => {
-            resolveConfirm = r;
+          new Promise<string>((r) => {
+            resolveSelect = r;
           }),
       );
       const p = tools.dangerous_tool.execute(
@@ -1205,13 +1250,185 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       await vi.waitFor(() => {
         expect(readHumanWaits()?.waitIds).toContain("mw-denied");
       });
-      resolveConfirm!(false);
+      resolveSelect!("No");
       const res: any = await p;
       expect(res.isError).toBe(true);
       const marker = readHumanWaits();
       expect(marker === null || !marker.waitIds.includes("mw-denied")).toBe(
         true,
       );
+    });
+
+    describe("'For this Session' option", () => {
+      it("executes AND remembers the command for the rest of the session", async () => {
+        extension(pi);
+        const ctx = makeCtx();
+        ctx.ui.select = vi.fn().mockResolvedValue("For this Session");
+        const res: any = await tools.dangerous_tool.execute(
+          "fts-1",
+          { command: "mkdir -p pgf-fts-dir" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(res.isError).toBeFalsy();
+        expect(existsSync(join(projectCwd, "pgf-fts-dir"))).toBe(true);
+        // the approval lands in the shared per-session store — the same
+        // file /security and /insecure-session read (session scope, never
+        // persisted to a settings file)
+        expect(readSecuritySessionOverrides("session-1")).toEqual({
+          prefixes: { "mkdir -p pgf-fts-dir": "allow" },
+        });
+        expect(existsSync(join(agentDir, "settings.json"))).toBe(false);
+        // …with a one-line transparency note
+        expect(ctx.ui.notify).toHaveBeenCalledWith(
+          expect.stringContaining(
+            'Allowed for this session: "mkdir -p pgf-fts-dir"',
+          ),
+          "info",
+        );
+        // A repeat of the SAME command runs again WITHOUT prompting:
+        // the select mock now fails closed (null), so any prompt would
+        // have denied the call.
+        ctx.ui.select = vi.fn().mockResolvedValue(null);
+        const res2: any = await tools.dangerous_tool.execute(
+          "fts-2",
+          { command: "mkdir -p pgf-fts-dir" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(res2.isError).toBeFalsy();
+        expect(ctx.ui.select).not.toHaveBeenCalled();
+      });
+
+      it("recall only re-runs the approved command: other commands and sessions still prompt", async () => {
+        extension(pi);
+        const ctx = makeCtx(); // session-1
+        ctx.ui.select = vi.fn().mockResolvedValue("For this Session");
+        await tools.dangerous_tool.execute(
+          "fts-3",
+          { command: "mkdir -p pgf-fts-dir" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        // a DIFFERENT command in the same session still prompts
+        ctx.ui.select = vi.fn().mockResolvedValue("No");
+        const other: any = await tools.dangerous_tool.execute(
+          "fts-4",
+          { command: "mkdir -p pgf-fts-other" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(other.isError).toBe(true);
+        expect(ctx.ui.select).toHaveBeenCalledTimes(1);
+        // the SAME command in a DIFFERENT session still prompts (a
+        // forked/resumed session has a different id and inherits none)
+        const ctx2 = makeCtx({ sessionId: "session-2" });
+        ctx2.ui.select = vi.fn().mockResolvedValue("No");
+        const other2: any = await tools.dangerous_tool.execute(
+          "fts-5",
+          { command: "mkdir -p pgf-fts-dir" },
+          undefined,
+          undefined,
+          ctx2,
+        );
+        expect(other2.isError).toBe(true);
+        expect(ctx2.ui.select).toHaveBeenCalledTimes(1);
+        expect(readSecuritySessionOverrides("session-2")).toBeNull();
+      });
+
+      it("denied at the prompt → no session entry is stored", async () => {
+        extension(pi);
+        const ctx = makeCtx(); // select → null (cancelled)
+        const res: any = await tools.dangerous_tool.execute(
+          "fts-6",
+          { command: "mkdir -p pgf-fts-dir" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(res.isError).toBe(true);
+        expect(readSecuritySessionOverrides("session-1")).toBeNull();
+      });
+
+      it("recall does NOT cover a chained tail: 'X && <unapproved>' still prompts (gate parity)", async () => {
+        // dangerous: deny — the regime this feature targets: off-allowlist
+        // commands are blocked, so a session approval is the only escape.
+        writeFileSync(
+          join(agentDir, "settings.json"),
+          JSON.stringify({ little_coder: { sandbox: { dangerous: "deny" } } }),
+        );
+        extension(pi);
+        const ctx = makeCtx();
+        // Approve `sleep 0` (off-allowlist → dangerous scope) for the session.
+        ctx.ui.select = vi.fn().mockResolvedValue("For this Session");
+        const first: any = await tools.dangerous_tool.execute(
+          "fts-chain-1",
+          { command: "sleep 0" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(first.isError).toBeFalsy();
+        // The SAME command recalls with zero prompts (the select mock fails
+        // closed → any prompt would have denied the call).
+        ctx.ui.select = vi.fn().mockResolvedValue(null);
+        const same: any = await tools.dangerous_tool.execute(
+          "fts-chain-2",
+          { command: "sleep 0" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(same.isError).toBeFalsy();
+        expect(ctx.ui.select).not.toHaveBeenCalled();
+        // …but `sleep 0 && <unapproved tail>` must STILL prompt: the tail is
+        // its own segment, not covered by the approval of `sleep 0`. This is
+        // the fix — the escape channel is no looser than the bash gate, which
+        // would checkpoint the tail.
+        const marker = join(projectCwd, "fts-chain-marker.txt");
+        ctx.ui.select = vi.fn().mockResolvedValue("No");
+        const chained: any = await tools.dangerous_tool.execute(
+          "fts-chain-3",
+          { command: `sleep 0 && touch ${marker}` },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(chained.isError).toBe(true); // denied (select → No)
+        expect(ctx.ui.select).toHaveBeenCalledTimes(1); // it PROMPTED
+        expect(existsSync(marker)).toBe(false); // the tail never ran
+      });
+
+      it("recall covers the same command with further arguments (single segment)", async () => {
+        extension(pi);
+        const ctx = makeCtx();
+        ctx.ui.select = vi.fn().mockResolvedValue("For this Session");
+        const first: any = await tools.dangerous_tool.execute(
+          "fts-arg-1",
+          { command: "mkdir -p pgf-fts-arg" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(first.isError).toBeFalsy();
+        // The same command with an extra argument is still ONE segment that
+        // the approval's word-boundary prefix covers → recalls, no prompt.
+        ctx.ui.select = vi.fn().mockResolvedValue(null);
+        const more: any = await tools.dangerous_tool.execute(
+          "fts-arg-2",
+          { command: "mkdir -p pgf-fts-arg pgf-fts-arg-2" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(more.isError).toBeFalsy();
+        expect(ctx.ui.select).not.toHaveBeenCalled();
+        expect(existsSync(join(projectCwd, "pgf-fts-arg-2"))).toBe(true);
+      });
     });
   });
 
