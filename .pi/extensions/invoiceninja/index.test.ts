@@ -789,7 +789,24 @@ describe("event flow", () => {
       .map((c) => c.body as { action?: string; ids?: string[] } | undefined);
   }
 
+  const ANSI_RE = /\u001b\[[0-9;]*m/g;
+
+  function stripAnsi(s: string): string {
+    return s.replace(ANSI_RE, "");
+  }
+
+  /** VISIBLE (ANSI-stripped) footer texts — the color is asserted
+   * separately via rawFooterTexts, so existing assertions keep
+   * matching the plain text. */
   function footerTexts(ctx: ReturnType<typeof makeMockCtx>): string[] {
+    return ctx._setStatus.mock.calls
+      .map((c) => c[1])
+      .filter((t): t is string => typeof t === "string")
+      .map(stripAnsi);
+  }
+
+  /** Raw (ANSI-coloured) footer texts — for asserting the status color. */
+  function rawFooterTexts(ctx: ReturnType<typeof makeMockCtx>): string[] {
     return ctx._setStatus.mock.calls
       .map((c) => c[1])
       .filter((t): t is string => typeof t === "string");
@@ -2248,6 +2265,49 @@ describe("event flow", () => {
     await fire(handlers, "session_start", ctx);
     await waitForIdle(() => calls.length);
     expect(footerTexts(ctx).some((t) => t === "ai: ! api 403")).toBe(true);
+  });
+
+  it("colours the footer green while ready and red on an api error", async () => {
+    // Healthy API, resolved task → the status text is wrapped in ANSI
+    // green (the "working" color).
+    {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await fire(handlers, "session_start", ctx);
+      await waitForIdle(() => calls.length);
+      expect(
+        rawFooterTexts(ctx).some(
+          (t) =>
+            t.startsWith("\u001b[32m") &&
+            t.endsWith("\u001b[0m") &&
+            stripAnsi(t) === "ai 1h 00m (€50.00)",
+        ),
+      ).toBe(true);
+      await fire(handlers, "session_shutdown", ctx);
+      await waitForIdle(() => calls.length);
+    }
+
+    // 403 on the initial resolve → the SAME visible text, but wrapped in
+    // ANSI red (the "not working" color).
+    authFail = true;
+    {
+      const { pi, handlers } = createMockPi();
+      invoiceninjaExtension(pi);
+      const ctx = makeMockCtx(projCwd);
+
+      await fire(handlers, "session_start", ctx);
+      await waitForIdle(() => calls.length);
+      expect(
+        rawFooterTexts(ctx).some(
+          (t) =>
+            t.startsWith("\u001b[31m") &&
+            t.endsWith("\u001b[0m") &&
+            stripAnsi(t) === "ai: ! api 403",
+        ),
+      ).toBe(true);
+    }
   });
 
   it("404 on the task GET evicts the cache and re-resolves (re-creates)", async () => {

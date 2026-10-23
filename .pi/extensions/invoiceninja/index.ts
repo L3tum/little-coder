@@ -89,6 +89,13 @@
  *     object, else a one-time GET /api/v1/clients/{id} (cached per client).
  *     Currency is best-effort: when no id is found the number is shown
  *     without a symbol.
+ *   - Color: the status text carries its own ANSI color — `ready`
+ *     renders GREEN (working) and `error` renders RED (the API is not
+ *     working). `ctx.ui.setStatus` takes a plain string and both the
+ *     built-in footer and the powerline footer render extension status
+ *     text verbatim, so the extension must embed the color itself.
+ *     Unconfigured states (no-key / no-base / no-project) keep the
+ *     terminal default.
  *   - "billed" = the task's time was put on an invoice (task.invoice_id
  *     set; InvoiceNinja invoices a task's time in one go). With
  *     include_billed=false such a task contributes 0 and is labelled
@@ -200,6 +207,17 @@ const STATUS_KEY = "store-ai";
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /** Spinner tick interval (local animation — no API traffic). */
 const SPINNER_MS = 500;
+/**
+ * ANSI colors for the footer status text. setStatus takes a plain string
+ * and both the built-in footer and the powerline footer render extension
+ * status text verbatim, so the extension supplies its own colors:
+ * `ready` is green (working), `error` is red (API failing). Plain 16-color
+ * codes — they degrade with the terminal's palette, and the color is
+ * purely informational (the visible text carries the state too).
+ */
+const ANSI_GREEN = "\u001b[32m";
+const ANSI_RED = "\u001b[31m";
+const ANSI_RESET = "\u001b[0m";
 /** How often the footer total is refreshed from the task's time_log. */
 const REFRESH_MS = 30_000;
 /** How long a resolved project/task target stays cached. */
@@ -947,11 +965,21 @@ export default function (pi: ExtensionAPI): void {
     if (!ctx.hasUI) return;
     const { cfg } = readConfig(ctx);
     const label = cfg?.label ?? "ai";
-    const text = statusText(effectiveState(cfg), label);
+    const state = effectiveState(cfg);
+    const text = statusText(state, label);
     if (text === lastStatusText) return;
     lastStatusText = text ?? "";
+    // Green = working, red = the API is failing (see ANSI_GREEN/ANSI_RED
+    // for why the color is embedded in the text); unconfigured states
+    // (no-key / no-base / no-project) keep the terminal default.
+    const colored =
+      state.kind === "error"
+        ? `${ANSI_RED}${text}${ANSI_RESET}`
+        : state.kind === "ready"
+          ? `${ANSI_GREEN}${text}${ANSI_RESET}`
+          : text;
     try {
-      ctx.ui.setStatus(STATUS_KEY, text);
+      ctx.ui.setStatus(STATUS_KEY, colored);
     } catch {
       // UI hiccup — never disturb the agent
     }
