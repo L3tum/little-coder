@@ -37,6 +37,10 @@
 import { join } from "node:path";
 import { getAgentDir, readLittleCoderScope } from "./little-coder-settings.mjs";
 import { readWebUiState } from "./webui-state-core.mjs";
+import {
+  isCredentialRecord,
+  readWebUiPasswordHashCached,
+} from "./webui-password.mjs";
 
 /**
  * DEFAULT loopback port for the fleet web-UI (overridable — see
@@ -132,16 +136,28 @@ export function readWebUiSetting() {
 }
 
 /**
- * Banner/`/web-ui status` read: is the feature enabled, and is there a LIVE
- * owner? Never throws.
- * @returns {{enabled: boolean, ownerPid: number | null, url: string}}
+ * Banner/`/web-ui status` read: is the feature enabled, is there a LIVE
+ * owner, and is the dashboard currently LAN-exposed? `remote` mirrors the
+ * server's bind host policy (webui/server.mjs): a well-formed web-UI
+ * password record is set ⟺ the bind is 0.0.0.0. Uses the mtime/size-gated
+ * cached reader, so header/status renders stay cheap. Never throws (a
+ * throw from the reader degrades to `remote: false` — the conservative
+ * loopback display).
+ * @returns {{enabled: boolean, ownerPid: number | null, url: string, remote: boolean}}
  */
 export function readWebUiStatus() {
   const state = readWebUiState();
+  let remote = false;
+  try {
+    remote = isCredentialRecord(readWebUiPasswordHashCached());
+  } catch {
+    remote = false; // unreadable credential state → show loopback posture
+  }
   return {
     enabled: readWebUiSetting(),
     ownerPid: state && state.owner ? state.owner.pid : null,
     url: getWebUiUrl(),
+    remote,
   };
 }
 

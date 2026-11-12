@@ -76,27 +76,33 @@ function refreshWebUiStatusLine(): void {
 /**
  * Pure builder for the fleet web-UI status line rendered in the header:
  * the line prefix ("Web UI: ") is emitted EXACTLY ONCE, then the URL, then
- * the owner suffix — styled like the other header status lines. Returns
- * null when the web-UI is disabled (or the status is unknown) so no line
- * renders. Extracted from buildHeader so the line format is unit-testable
- * without a UI host (see index.test.ts).
+ * a " (LAN)" marker when the bind is 0.0.0.0 (a well-formed password
+ * record is set — see readWebUiStatus.remote), then the owner suffix —
+ * styled like the other header status lines. Returns null when the web-UI
+ * is disabled (or the status is unknown) so no line renders. Extracted
+ * from buildHeader so the line format is unit-testable without a UI host
+ * (see index.test.ts).
  * @param status readWebUiStatus() result, or null when the read failed
  * @param theme pi interactive theme
  */
 export function buildWebUiStatusLine(
-  status: { enabled: boolean; ownerPid: number | null } | null,
+  status: {
+    enabled: boolean;
+    ownerPid: number | null;
+    remote?: boolean;
+  } | null,
   theme: Theme,
 ): string | null {
   if (!status?.enabled) return null;
+  const remoteMark = status.remote ? " (LAN)" : "";
+  const ownerSuffix =
+    status.ownerPid === null
+      ? " (owner pending)"
+      : ` (owner pid ${status.ownerPid})`;
   return [
     theme.fg("muted", "Web UI: "),
     theme.fg("text", getWebUiUrl()),
-    theme.fg(
-      "dim",
-      status.ownerPid === null
-        ? " (owner pending)"
-        : ` (owner pid ${status.ownerPid})`,
-    ),
+    theme.fg("dim", `${remoteMark}${ownerSuffix}`),
   ].join("");
 }
 

@@ -1,10 +1,15 @@
-// Fleet web-UI HTTP server (owner process only, 127.0.0.1 — loopback
-// bind hardcoded; no auth beyond a same-origin guard: POST /api/ops and
-// /events reject requests whose Origin (or, failing that, Referer) is not
-// http://127.0.0.1:<actualPort> / http://localhost:<actualPort>. Requests
-// with NEITHER header (curl, tests, other non-browser clients) are
-// allowed — browsers always send Origin on POST/SSE. Plain ESM with
-// node:http only: importable from
+// Fleet web-UI HTTP server (owner process only). BIND POLICY: loopback
+// (127.0.0.1) by default; 0.0.0.0 (LAN-reachable) ONLY while a well-formed
+// web-UI password record is set — the whole API surface is then gated by
+// it, and the bind re-converges on the ≤1 Hz poll tick when the record is
+// set/clear (no restart). No auth beyond a same-origin guard + that
+// password gate: POST /api/ops and /events reject requests whose Origin
+// (or, failing that, Referer) is not this server's own origin —
+// http://127.0.0.1:<actualPort> / http://localhost:<actualPort> (the
+// loopback forms) or http://<the request's Host header> (the LAN form
+// when the gated 0.0.0.0 bind is active). Requests with NEITHER header
+// (curl, tests, other non-browser clients) are allowed — browsers always
+// send Origin on POST/SSE. Plain ESM with node:http only: importable from
 // the jiti-loaded webui/index.ts (sibling resolution) and from plain
 // scripts/tests.
 //
@@ -519,10 +524,14 @@ export function createSseRegistry({ maxBufferedBytes = 1_048_576 } = {}) {
 /**
  * Start the web-UI server. Resolves to the handle once the port is bound;
  * REJECTS with the listen error (EADDRINUSE included) — the caller (index.ts)
- * must treat a failed bind as "not claiming ownership".
+ * must treat a failed bind as "not claiming ownership". Bind host: 127.0.0.1
+ * unless a well-formed web-UI password record is set (via getPasswordHash),
+ * in which case 0.0.0.0 — and the bind re-converges on the ≤1 Hz poll tick
+ * whenever the record is set/clear, so a /web-ui-password set/clear moves the
+ * bind within one tick WITHOUT a restart (handle.host tracks the LIVE bind).
  *
  * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>, opts?: {token?: string}) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => unknown, kdf?: (password: string, saltHex: string, iter: number) => import("node:buffer").Buffer, streamTicketTtlMs?: number, streamTicketsMax?: number, ownerControls?: import("./owner-controls.ts").OwnerControls | null, rpcMgr?: import("./rpc-children.ts").RpcChildManager | null, addAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, removeAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, workflowAgents?: (cwd: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>, workflowRunStatus?: (childId: number) => Record<string, unknown> | null | Promise<Record<string, unknown> | null>}} [opts]
- * @returns {Promise<{port: number, close: () => void}>}
+ * @returns {Promise<{port: number, host: string, close: () => void}>}
  */
 export function startWebUiServer(opts = {}) {
   // Default to the RESOLVED port (WEBUI_PORT env / little_coder.web_ui_port
@@ -696,8 +705,14 @@ export function startWebUiServer(opts = {}) {
 
   /**
    * Same-origin CSRF guard (see file header): absent Origin+Referer →
-   * allow (non-browser clients); present → must be loopback on this
-   * server's port.
+   * allow (non-browser clients); present → must be THIS server's own
+   * origin. The loopback forms (127.0.0.1 / localhost on the actual
+   * bound port) always count, and so does `http://<the request's Host
+   * header>` — the origin the browser actually requested this server
+   * under (a LAN address/hostname when the gated 0.0.0.0 bind is
+   * active). A cross-origin page's Origin can never equal the host the
+   * request was addressed to, so widening the "own" origin set with the
+   * bind does not weaken the CSRF property.
    */
   function originAllowed(req) {
     let origin = req.headers.origin;
@@ -712,9 +727,13 @@ export function startWebUiServer(opts = {}) {
       }
     }
     if (typeof origin !== "string") return true;
+    const host = req.headers.host;
     return (
       origin === `http://127.0.0.1:${actualPort}` ||
-      origin === `http://localhost:${actualPort}`
+      origin === `http://localhost:${actualPort}` ||
+      (typeof host === "string" &&
+        host.length > 0 &&
+        origin === `http://${host}`)
     );
   }
 
@@ -821,6 +840,20 @@ export function startWebUiServer(opts = {}) {
       return undefined; // malformed → fail closed, like an unreadable read
     }
     return v;
+  }
+
+  /**
+   * The host the listen socket SHOULD be bound to right now: 0.0.0.0 (LAN
+   * reachable) while a well-formed v2 credential record is set, 127.0.0.1
+   * (loopback) otherwise — a legitimate null (no password) AND the
+   * fail-closed undefined (malformed/unreadable) both fall back to
+   * loopback, so the LAN surface exists ONLY in the fully-gated state.
+   * Consulted at initial bind and on every poll tick (see the bind host
+   * policy note above the listen call).
+   * @returns {"0.0.0.0"|"127.0.0.1"}
+   */
+  function desiredBindHost() {
+    return readPasswordHash() ? "0.0.0.0" : "127.0.0.1";
   }
 
   /**
@@ -1739,6 +1772,85 @@ export function startWebUiServer(opts = {}) {
     }
   });
 
+  // ── Bind host: loopback by default, 0.0.0.0 only while a well-formed
+  //    web-UI password record is set (the whole API surface is then
+  //    gated by it). Absent (null) OR malformed/unknown (undefined — the
+  //    fail-closed lock) both → loopback, the pre-LAN posture. The state
+  //    is re-evaluated on EVERY poll tick below: a /web-ui-password
+  //    set/clear (or a direct settings-file edit) converges the bind
+  //    within one tick WITHOUT a server restart, in BOTH directions —
+  //    clearing the password closes the LAN exposure even when no
+  //    traffic has arrived since (the safe direction).
+  let boundHost = desiredBindHost();
+  let rebinding = false;
+  // Set by the handle's close(): a rebind whose re-listen callback fires
+  // AFTER close() must not restart the socket (close() is idempotent in
+  // Node, so without this flag the pending server.listen() would leave a
+  // "closed" handle behind a live server squatting the port).
+  let closed = false;
+  /**
+   * Re-bind the SAME server instance (hence the SAME actual port) on a
+   * new host after a credential-state change (see desiredBindHost).
+   * closeAllConnections() severs the live SSE/static connections
+   * (EventSource clients auto-reconnect; with a password set they re-mint
+   * a stream ticket, without one they just re-attach), close() stops
+   * accepting, then listen() restarts on the same port — the gap is
+   * milliseconds. A failed re-listen logs and leaves rebinding=false so
+   * the next poll tick retries. Must never throw: it runs from the poll
+   * tick.
+   * @param {"0.0.0.0"|"127.0.0.1"} newHost
+   */
+  function rebindTo(newHost) {
+    if (rebinding || newHost === boundHost) return;
+    rebinding = true;
+    const portToBind = actualPort;
+    const onListening = () => {
+      server.removeListener("error", onError);
+      const addr = server.address();
+      actualPort =
+        typeof addr === "object" && addr !== null ? addr.port : portToBind;
+      boundHost = newHost;
+      rebinding = false;
+    };
+    const onError = (err) => {
+      server.removeListener("listening", onListening);
+      rebinding = false; // retry on the next poll tick
+      try {
+        console.warn(
+          `web-UI: rebind to ${newHost}:${portToBind} failed (${String(
+            err && err.message,
+          )}); retrying on the next poll tick`,
+        );
+      } catch {
+        // warn must never break the loop
+      }
+    };
+    try {
+      server.once("listening", onListening);
+      server.once("error", onError);
+      // Node ≥ 18.2: destroy all live connections so close() completes
+      // immediately (SSE connections are long-lived). Absent on a mock
+      // createServer — close() alone still works, just slower.
+      if (typeof server.closeAllConnections === "function") {
+        server.closeAllConnections();
+      }
+      server.close(() => {
+        if (!closed) server.listen(portToBind, newHost);
+      });
+    } catch (err) {
+      server.removeListener("listening", onListening);
+      server.removeListener("error", onError);
+      rebinding = false;
+      try {
+        console.warn(
+          `web-UI: rebind to ${newHost} failed (${String(err && err.message)})`,
+        );
+      } catch {
+        // warn must never break the loop
+      }
+    }
+  }
+
   return new Promise((resolveP, rejectP) => {
     let settled = false;
     // The first error (typically EADDRINUSE during listen) rejects the start
@@ -1750,11 +1862,21 @@ export function startWebUiServer(opts = {}) {
         rejectP(err);
       }
     });
-    server.listen(port, "127.0.0.1", () => {
+    server.listen(port, boundHost, () => {
       const addr = server.address();
       actualPort = typeof addr === "object" && addr !== null ? addr.port : port;
       lastSnapshotJson = "";
       pollTimer = setInterval(async () => {
+        // Bind-host convergence FIRST (before snapshot work): the listen
+        // socket tracks the credential state (see the bind host policy
+        // above) — a /web-ui-password set/clear re-binds within one tick,
+        // in BOTH directions. Must never throw into the interval.
+        try {
+          const want = desiredBindHost();
+          if (want !== boundHost) rebindTo(want);
+        } catch {
+          // rebind decision must never kill the loop
+        }
         let snap;
         try {
           // P6: share the per-request freshness cache — a recent request
@@ -1793,7 +1915,14 @@ export function startWebUiServer(opts = {}) {
       settled = true;
       resolveP({
         port: actualPort,
+        // LIVE bind host: the rebind updates `boundHost` in place, so the
+        // getter reports whether the dashboard is LAN-reachable right now
+        // ("0.0.0.0") or loopback-only ("127.0.0.1").
+        get host() {
+          return boundHost;
+        },
         close: () => {
+          closed = true;
           if (pollTimer) clearInterval(pollTimer);
           registry.closeAll();
           tailers.close();

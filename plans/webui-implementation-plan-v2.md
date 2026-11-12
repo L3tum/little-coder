@@ -447,6 +447,23 @@ child dies with owner and its row reaps.
   *live* after `/new` (`modelRegistry.getAvailable()`, `isIdle()`, `getContextUsage()`,
   `abort()` all work), and the factory `pi` facade stays live too (`getThinkingLevel()`,
   `getActiveTools()`, `getSessionName()`). Validated by a live PTY spike (`/new` + probe).
+  - **AMENDED 2026-11-07 (pi 0.85.1, the /resume crash):** that spike was run against an
+    older runtime. pi 0.85.1 **re-runs the extension factory for every in-process session
+    replacement** (`/new`/`/resume`/`/fork` — the factory now creates a fresh
+    `DefaultResourceLoader` + `resourceLoader.reload()` per `createRuntime`, and
+    `bindExtensions` re-invokes each cached factory, getting back a NEW extension closure
+    and a NEW `ExtensionRunner`; the old runner is `invalidate()`d), and **re-imports the
+    module** on `/reload` / cross-cwd switches. A per-instance retained ctx + a per-instance
+    5 s tick therefore outlived its session: the old closure's tick kept reading its
+    invalidated ctx → `ExtensionRunner.assertActive` threw "stale ctx" inside
+    `void tick()` → unhandled rejection → process exit on `/resume`. Fix (see
+    `.pi/extensions/webui/index.ts` header): fleet-lifetime state moved to module scope
+    (shared across factory invocations), per-session state in a `FleetInstance` that every
+    background pass resolves through `fleet.current`, teardown only on truly-terminal
+    events (`quit`, `reload`) + a detach watchdog for the re-imported-module case, and an
+    in-flight-tick drain in the terminal path so a zombie tick can't re-bind state after
+    teardown. Regression: `index.test.ts` “survives in-process session replacement
+    (/resume)” re-runs the factory for a successor session with the old ctx armed to throw.
 - **`--mode rpc` child:** real `little-coder --mode rpc` boots headless, answers `get_state`
   (returns `sessionFile`), exits cleanly on stdin EOF. No LLM needed for `get_state`.
 

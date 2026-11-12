@@ -8,14 +8,41 @@
  *     (all reads/writes under the shared proper-lockfile lock);
  *   - when `little_coder.web_ui` is enabled and no live owner exists,
  *     claims ownership (tie-break: oldest startedAt, then lower pid, decided
- *     inside ONE locked read) and serves the resolved loopback port (default
+ *     inside ONE locked read) and serves the resolved port (default
  *     http://127.0.0.1:15151; WEBUI_PORT / little_coder.web_ui_port override);
+ *     the BIND is loopback (127.0.0.1) unless a well-formed web-UI password
+ *     record is set, in which case 0.0.0.0 (LAN) — re-converged on the ≤1 Hz
+ *     server poll tick (see the bind host policy in server.mjs);
  *   - `/web-ui on|off|status` and `/web-ui-dirs add|rm|list` commands;
  *   - the 500 ms ops poll for attached-TUI members (send/abort/compact),
  *     dispatched via the retained session-start context;
- *   - never releases ownership on shutdown — death-driven reaping is the
+ *   - never releases ownership on /quit — death-driven reaping is the
  *     successor path (a /quit owner is reaped by the next tick of a
  *     survivor, ≤ ~5-10 s).
+ *
+ * SESSION-REPLACEMENT MODEL (the /resume-crash fix): pi re-runs this
+ * FACTORY for every in-process session replacement (/new, /resume, /fork
+ * — the module is cached, the factory re-initialized) and RE-IMPORTS the
+ * whole module on /reload and on a cross-cwd session switch (the resource
+ * loader clears its extension-module cache in both cases). So:
+ *   - fleet-lifetime state (server, RPC child manager, ownership,
+ *     whitelist, timers) lives at MODULE SCOPE in `fleet` below — shared
+ *     across factory invocations, i.e. it genuinely survives a same-cwd
+ *     replacement;
+ *   - per-session state (retained ctx, mode, web-child env) lives in a
+ *     `FleetInstance`; `session_start` re-points `fleet.current`, and the
+ *     background passes (tick / ops poll / owner controls) resolve EVERY
+ *     ctx/pi access through `fleet.current` — a torn-down session's ctx is
+ *     NEVER used after its `session_shutdown` (pi invalidates the session's
+ *     extension runtime at the replacement; using the old ctx threw
+ *     "stale ctx" from the 5 s tick and took the whole process down on
+ *     /resume);
+ *   - `session_shutdown` "quit"/"reload" tears this module scope down
+ *     fully (the process exits, or a fresh module scope rebuilds from
+ *     scratch); "new"/"resume"/"fork" merely detach (the successor's
+ *     session_start re-attaches within milliseconds, and an unref'd
+ *     watchdog tears the fleet down if no successor re-attaches in this
+ *     module scope — the re-imported-module case).
  */
 import type {
   ExtensionAPI,
@@ -245,14 +272,32 @@ export async function resolveWorkflowRunState(
 
 const STARTED_AT = Date.now();
 /**
- * Per-process instance token (minted ONCE at extension load — per PROCESS,
- * not per session): rides my member entry + owner claim, is validated at
- * op delivery (queueOp/popMyOps) and by the tailer sync (fleet-bridge),
- * and is passed to web children via LITTLE_CODER_OWNER_TOKEN so a child can
- * tell "my owner renewed late" from "my owner's pid was recycled". See the
- * header comment of _shared/webui-state.mjs.
+ * Per-process instance token (per PROCESS, not per session): rides my
+ * member entry + owner claim, is validated at op delivery (queueOp/
+ * popMyOps) and by the tailer sync (fleet-bridge), and is passed to web
+ * children via LITTLE_CODER_OWNER_TOKEN so a child can tell "my owner
+ * renewed late" from "my owner's pid was recycled". See the header
+ * comment of _shared/webui-state.mjs.
+ *
+ * MINTED ONCE PER PROCESS via globalThis, NOT once per module evaluation:
+ * pi RE-IMPORTS this module on /reload (and on a cross-cwd session switch
+ * — the loader clears its extension-module cache when the cwd changes).
+ * A token rotation within one process would look to every spawned web
+ * child exactly like "the owner's pid was recycled" (their owner-liveness
+ * check keys on pid + token) — 30 s after the re-import every child would
+ * shut itself down. The pid-recycling defense is unaffected: a REUSED pid
+ * belongs to a different process with a fresh globalThis and thus a
+ * different token.
  */
-export const MY_MEMBER_TOKEN = randomUUID();
+const MEMBER_TOKEN_GLOBAL_KEY = "__littleCoderWebUiMemberToken";
+export const MY_MEMBER_TOKEN: string = (() => {
+  const g = globalThis as Record<string, unknown>;
+  const existing = g[MEMBER_TOKEN_GLOBAL_KEY];
+  if (typeof existing === "string" && existing.length > 0) return existing;
+  const fresh = randomUUID();
+  g[MEMBER_TOKEN_GLOBAL_KEY] = fresh;
+  return fresh;
+})();
 /** Owner tick interval (ms). A3 timing invariant (tested in index.test.ts):
  *  OWNER_MISMATCH_GRACE * TICK_MS === MAX_OWNER_AGE_MS (6 * 5000 = 30000). */
 export const TICK_MS = 5_000;
@@ -294,6 +339,604 @@ async function healthCheck(port: number, ownerPid: number): Promise<boolean> {
   }
 }
 
+// ── fleet state (module scope) ─────────────────────────────────────────────
+
+/**
+ * The live session instance for THIS process. pi re-runs the factory per
+ * session (see the header SESSION-REPLACEMENT MODEL), so every per-session
+ * bit lives here. `fleet.current` is re-pointed on session_start and
+ * cleared on the instance's session_shutdown; ALL background work (the 5 s
+ * tick, the 500 ms ops poll, the owner controls) resolves ctx/pi through
+ * `fleet.current` — never through a captured per-session reference, because
+ * a torn-down session's ctx (and its runner's runtime) is invalidated and
+ * using it throws.
+ */
+interface FleetInstance {
+  pi: ExtensionAPI;
+  retainedCtx: ExtensionContext | null;
+  mode: "tui" | "rpc" | "json" | "print" | null;
+  webChild: boolean;
+  subagent: boolean;
+  childOwnerPid: number | undefined;
+  childOwnerToken: string | undefined;
+  /** R3 (pid-reuse): consecutive mismatched orphan checks for THIS
+   *  session instance (per-instance, not module-scope: the check keys on
+   *  this instance's spawn-time env, and the counter must not accumulate
+   *  across a process's sessions). */
+  ownerMismatchStreak: number;
+}
+
+/**
+ * Fleet-lifetime state, SHARED by every factory invocation in this process
+ * (module scope — see the header SESSION-REPLACEMENT MODEL). It survives a
+ * same-cwd /new, /resume, /fork (the successor instance re-points
+ * `current`), and is fully torn down on "quit" (process exit) and "reload"
+ * (a fresh module scope rebuilds from scratch).
+ */
+const fleet = {
+  /** The live session instance (session_start sets, session_shutdown
+   *  clears). Null during the (millisecond) replacement gap and while a
+   *  detached module scope awaits a successor that never comes in this
+   *  scope. */
+  current: null as FleetInstance | null,
+  server: null as WebUiServerHandle | null,
+  isOwner: false,
+  tickTimer: null as NodeJS.Timeout | null,
+  opsTimer: null as NodeJS.Timeout | null,
+  tickRunning: false,
+  /** /quit latch (process is exiting): no background pass may re-claim or
+   *  rebind after the teardown. */
+  shuttingDown: false,
+  /** Consecutive failed health probes (server lifetime — module scope
+   *  with the server). */
+  unhealthyStreak: 0,
+  activeRpcMgr: null as RpcChildManager | null,
+  activeOwnerControls: null as OwnerControls | null,
+  /** Single shared whitelist instance: the command handlers AND the owner
+   *  server operate on the same object, so the allowlist never drifts.
+   *  Module scope (not per-instance) because the server outlives session
+   *  replacement while commands are re-registered per session. */
+  whitelist: createDirWhitelist(),
+  /** Detach watchdog (see session_shutdown): unref'd timer that tears the
+   *  fleet down if no successor instance re-attaches in THIS module scope
+   *  (the re-imported-module case — cross-cwd switch). */
+  detachWatchdog: null as NodeJS.Timeout | null,
+};
+
+/** How long a detached module scope keeps the fleet alive while awaiting a
+ *  successor instance's session_start. Same-cwd replacements re-attach
+ *  within milliseconds (pi creates the successor session's runtime — and
+ *  thus re-runs the factory — BEFORE firing session_start). If the timer
+ *  wins instead, no successor exists in this module scope (the module was
+ *  re-imported for a cross-cwd switch) and the fleet must tear down, or
+ *  the old server squats the port and the old owner entry keeps renewing
+ *  forever. Must be < MAX_OWNER_AGE_MS (30 s) so the fresh module scope
+ *  re-claims promptly after the release. Exported for tests (the watchdog
+ * is fired deterministically via the captured setTimeout callback). */
+export const DETACH_TEARDOWN_MS = 10_000;
+
+/** Terminal notify: route to the LIVE session's UI. Silent while detached
+ *  (no live session) — a notification must never throw into a tick. */
+const notify = (message: string, type?: "info" | "warning" | "error") => {
+  const ctx = fleet.current?.retainedCtx;
+  if (!ctx?.hasUI) return;
+  try {
+    ctx.ui.notify(message, type ?? "info");
+  } catch {
+    // notify must never break a tick
+  }
+};
+
+/** Bind failed: probe /health to identify the squatter and notify with
+ *  its pid; fetch failure (refused/wedged/timeout) → generic message +
+ *  lsof hint. Called on EVERY consecutive bind failure — the old
+ *  one-shot latch went silent after the first failure, leaving a wedged
+ *  owner squatting the port a permanent, un-surfaced outage. */
+async function notifyPortBusy(): Promise<void> {
+  // The resolved port (env/settings override aware) — the message must
+  // name the port the owner actually tried to bind.
+  const port = getWebUiPort();
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      signal: AbortSignal.timeout(750),
+    });
+    const body = (await res.json()) as { ownerPid?: number };
+    if (typeof body.ownerPid === "number") {
+      notify(
+        `web-UI: port ${port} busy — held by pid ${body.ownerPid} (the recorded owner is stale; kill it or use /web-ui force-release; lsof -i :${port})`,
+        "warning",
+      );
+      return;
+    }
+  } catch {
+    // no /health answer — generic message below
+  }
+  notify(
+    `web-UI: port ${port} is busy — not owning the server (lsof -i :${port} to find the holder)`,
+    "warning",
+  );
+}
+
+function myMemberFields(inst: FleetInstance) {
+  const { retainedCtx, webChild, subagent, childOwnerPid } = inst;
+  // The retained ctx of the LIVE session — safe: myMemberFields is only
+  // ever called from the tick while fleet.current is set (session_start
+  // re-points it; session_shutdown clears it before any further tick).
+  const sm = retainedCtx?.sessionManager;
+  const sessionFile = sm?.getSessionFile();
+  const sessionName = sm?.getSessionName();
+  // A4: the launcher sets LITTLE_CODER_WEB_CHILD_ID on web-UI children;
+  // include it only when it parses to a positive integer (the owner uses
+  // it to correlate manager children ↔ grandchild pids unambiguously).
+  const wcid = Number(process.env.LITTLE_CODER_WEB_CHILD_ID ?? 0);
+  // Hoisted (finding 8): the old spread called subagentParentPid() TWICE
+  // per myMemberFields() (condition + value). The helper memoizes, so
+  // this was only wasted calls — but the single call is the point of the
+  // memo, and the double call made that invisible at the call site.
+  const parentPid = subagent ? subagentParentPid() : undefined;
+  return {
+    pid: process.pid,
+    startedAt: STARTED_AT,
+    cwd: retainedCtx?.cwd ?? process.cwd(),
+    // Subagent members register as "print" UNCONDITIONALLY: the real
+    // subagent runner hardcodes `--mode json` (subagent tool runner), so
+    // a non-print subagent mode must NOT be coerced to "tui" — "tui"
+    // would make them owner-election candidates. Election filters on
+    // mode === "tui", so "print" is display-only (findings 1+2).
+    mode: webChild ? "web-rpc" : subagent ? "print" : "tui",
+    // Per-process instance token (see MY_MEMBER_TOKEN): persists in the
+    // member entry; a same-pid re-registration under a foreign token
+    // (recycled pid) replaces the entry wholesale instead of merging.
+    token: MY_MEMBER_TOKEN,
+    ...(childOwnerPid ? { parentPid: childOwnerPid } : {}),
+    // Subagent: flag for the UI's grouping + best-effort grandparent pid
+    // (parent pi runtime — the direct parent is the launcher wrapper).
+    // Omitted when unresolvable (non-Linux / procfs unavailable): the UI
+    // then shows the subagent as a standalone card. Memoized in the
+    // helper — the grandparent pid is constant for this process's life.
+    ...(subagent
+      ? {
+          subagent: true,
+          ...(parentPid !== undefined ? { parentPid } : {}),
+        }
+      : {}),
+    ...(Number.isInteger(wcid) && wcid > 0 ? { webChildId: wcid } : {}),
+    ...(sessionFile ? { sessionFile } : {}),
+    ...(sessionName ? { sessionName } : {}),
+  };
+}
+
+/** One full 5 s pass: setting gate → member refresh → election → server.
+ *  Never runs two passes concurrently (interval + session_start + command
+ *  handlers all invoke tick; concurrent passes would race on
+ *  server/isOwner). */
+async function tick(): Promise<void> {
+  if (fleet.shuttingDown || fleet.tickRunning) return;
+  fleet.tickRunning = true;
+  try {
+    // The live session instance — or null while detached (the
+    // millisecond replacement gap, or a detached module scope awaiting a
+    // successor). Every ctx/pi access below goes through it; a stale
+    // (torn-down) session's ctx is never touched.
+    const inst = fleet.current;
+
+    // Orphan cleanup: a web-UI child whose owner died lives forever
+    // otherwise. Checked BEFORE the setting gate so it runs even if the
+    // setting flips off in the meantime. shutdown() is terminal.
+    //
+    // Fast path: the owner pid is genuinely dead → shut down now
+    // (unchanged).
+    if (
+      inst?.webChild &&
+      inst.childOwnerPid !== undefined &&
+      !pidAlive(inst.childOwnerPid)
+    ) {
+      inst.ownerMismatchStreak = 0; // the fast path takes over
+      notify(
+        "web-UI: owner process is gone — exiting this web-UI child",
+        "warning",
+      );
+      // In pi RPC mode ctx.shutdown() NEVER exits the process without
+      // further RPC traffic — the child would linger as a zombie holding
+      // its concurrency slot. A hard exit is the reliable terminal path.
+      // (Finding 8: nothing runs after exit() — in particular no
+      // removeMember — so this child's member entry stays in the state
+      // file. That is BY DESIGN: dead-pid reaping self-heals it on the
+      // next live member's registerMember (≤ one 5 s tick), and an
+      // unclean half-write after a terminal exit would be worse.)
+      process.exit(0);
+    }
+    // Slow path: the owner pid is ALIVE but the state file no longer
+    // records it as owner. pidAlive alone can't tell "the real owner
+    // renewed late" from "the owner was SIGKILLed and its pid was
+    // REUSED by an unrelated process" — the reused pid keeps this child
+    // alive forever (the new owner's manager has no record of it, so
+    // the H6 grandchild sweep can't reach it either). The owner entry
+    // is renewed every 5 s by the live owner (MAX_OWNER_AGE_MS 30 s
+    // staleness), so a stale/mismatched entry means the recorded owner
+    // is no longer actively owning. The INSTANCE TOKEN closes the one
+    // case the pid check alone can't see: the owner's pid reused by ANOTHER
+    // little-coder instance that re-claimed — the pid still matches, but
+    // the owner entry's token (or its absence) does not match the one my
+    // owner set at spawn. (childOwnerToken undefined = legacy owner →
+    // pid-only rule, unchanged.) NOTE: a brief ownerless fleet is NOT an
+    // orphan — the grace window (OWNER_MISMATCH_GRACE consecutive ticks,
+    // one full staleness window) rides out election gaps where owner is
+    // briefly null during failover. Only pid-reuse is the accepted-risk
+    // case this check closes.
+    if (inst?.webChild && inst.childOwnerPid !== undefined) {
+      const ownerRec = readWebUiState()?.owner;
+      const ownerMatches =
+        ownerRec?.pid === inst.childOwnerPid &&
+        (inst.childOwnerToken === undefined ||
+          (ownerRec !== undefined && ownerRec.token === inst.childOwnerToken));
+      if (ownerMatches) {
+        inst.ownerMismatchStreak = 0;
+      } else {
+        inst.ownerMismatchStreak += 1;
+        if (inst.ownerMismatchStreak >= OWNER_MISMATCH_GRACE) {
+          notify(
+            "web-UI: recorded owner is stale (pid reuse suspected) — exiting this web-UI child",
+            "warning",
+          );
+          // Hard exit — same reason as the fast path above: in RPC mode
+          // ctx.shutdown() does not terminate the process.
+          process.exit(0);
+        }
+      }
+    }
+    const enabled = readWebUiSetting();
+    if (!enabled) {
+      await stopAll(true);
+      return;
+    }
+    if (!inst) {
+      // Detached: nothing to refresh (the successor's session_start
+      // fires its own immediate tick; the watchdog covers the case where
+      // no successor comes in this module scope).
+      return;
+    }
+
+    // Enabled: keep my membership fresh (TUI, web children, subagents).
+    await registerMember(myMemberFields(inst));
+
+    // INVARIANT (finding 1 — the old guard was a no-op for subagents):
+    // web children, subagents, and non-tui members ONLY refresh
+    // membership above — they NEVER run the ops poll, the HTTP server,
+    // or the owner election below. The old form `webChild ||
+    // (mode !== "tui" && !subagent)` let a non-print subagent fall
+    // through to claimOwnerIfWinner (PoC-confirmed: a subagent won the
+    // owner slot). Owner election's mode === "tui" filter is the
+    // backstop, but a subagent must not even reach the election path.
+    if (inst.webChild || inst.subagent || inst.mode !== "tui") return;
+    if (!fleet.opsTimer) {
+      fleet.opsTimer = setInterval(() => void opsPoll(), OPS_POLL_MS);
+      fleet.opsTimer.unref?.();
+    }
+
+    if (fleet.isOwner) {
+      // Join manager child ↔ grandchild pid by the child's UNIQUE id (A4):
+      // the manager matches a live child by `c.id === childId` (exact match,
+      // first registration wins — see rpc-children.ts). A member without
+      // webChildId (an OLD-version child) passes null → manager no-op, so
+      // the H6 orphan sweep simply can't reach that grandchild (documented,
+      // accepted).
+      // Replaces the old cwd match: two children in the SAME allowed dir
+      // (legal) cross-attributed, and the H6 sweep could SIGKILL the
+      // wrong live session. Cheap: one readMembers() + a small loop, once
+      // per 5 s tick.
+      for (const m of readMembers()) {
+        if (
+          m.mode === "web-rpc" &&
+          typeof m.pid === "number" &&
+          typeof m.cwd === "string" &&
+          // Cross-manager child-id reuse guard: manager ids restart at 1
+          // per manager instance, so after an owner failover a LINGERING
+          // old-owner member (reaped within ~5-10 s) reporting
+          // webChildId 1 would be attributed to the NEW manager's child
+          // #1 (first-registration-wins, exact id match) and the H6
+          // sweep could SIGTERM the wrong grandchild. Old-owner
+          // children report the OLD owner's pid; our own children report
+          // this owner's pid. (The full fix — instance-unique join
+          // tokens — is a tracked follow-up.)
+          m.parentPid === process.pid
+        ) {
+          fleet.activeRpcMgr?.noteRuntimePid(
+            typeof m.webChildId === "number" ? m.webChildId : null,
+            m.pid,
+          );
+        }
+      }
+      // Self-heal: health-probe, restart the server if needed, re-assert.
+      // Require HEALTH_PROBE_FAILURES consecutive failures before closing:
+      // a single flaky 500 ms probe must not close the server (which used
+      // to SIGTERM every spawned RPC child on rebind).
+      const healthy = fleet.server
+        ? await healthCheck(getWebUiPort(), process.pid)
+        : false;
+      if (healthy) {
+        fleet.unhealthyStreak = 0;
+      } else {
+        fleet.unhealthyStreak += 1;
+        if (fleet.unhealthyStreak >= HEALTH_PROBE_FAILURES && fleet.server) {
+          fleet.server.close();
+          fleet.server = null;
+          fleet.unhealthyStreak = 0;
+        }
+      }
+      if (!fleet.server) {
+        try {
+          fleet.server = await startServer();
+        } catch {
+          fleet.server = null;
+        }
+      }
+      if (fleet.server) {
+        const res = await assertOwner(process.pid, STARTED_AT, MY_MEMBER_TOKEN);
+        if (res.ok) {
+          // assertOwner renewed our entry in place (already-owner) or
+          // re-claimed it when the owner slot was null (e.g. after a
+          // force-release) — either way we own it.
+          fleet.isOwner = true;
+        } else if (res.reason === "owner-live") {
+          // WE LOST OWNERSHIP to a live claim: our renewedAt aged out
+          // (stale re-claim by another member) or a force-release let a
+          // new claim land. Step down: closing our server + SIGTERMing
+          // our children frees the port for the winning claimant (the
+          // children's owner-liveness tick would orphan-kill them anyway).
+          await stopAll(false);
+          fleet.isOwner = false;
+        }
+      } else {
+        // Bind failed (foreign squatter): never hold ownership without a
+        // server — release so a successor can claim+bind next tick.
+        // Re-notify on EVERY consecutive failure (no one-shot latch):
+        // a wedged owner squatting the port is a permanent outage and
+        // must keep surfacing in the terminal, with the holder's pid
+        // when /health answers.
+        await releaseOwner(process.pid);
+        fleet.isOwner = false;
+        await notifyPortBusy();
+      }
+      return;
+    }
+
+    // Not the owner: claim when I am the winner (no live owner + oldest
+    // startedAt / lower pid). On a win, bind the server FIRST-class: a
+    // failed bind releases the claim this tick (retried next tick).
+    //
+    // m4 (/web-ui off race): the off command's stopAll can land in the
+    // await gaps between the setting read at the top of this tick and
+    // this election — without the re-read, a stale tick would re-claim +
+    // rebind after the user disabled the feature. Re-read the setting
+    // synchronously (one cheap read) right before the claim: if it
+    // flipped off, the off command owns the shutdown and this tick
+    // backs off. Residual exposure (an off landing between a won
+    // election and the bind) is bounded by one 5 s tick — the off
+    // command's stopAll is the source of truth and the next tick's
+    // top-of-tick disabled path self-stops.
+    if (!readWebUiSetting()) return;
+    const claim = await claimOwnerIfWinner(
+      process.pid,
+      STARTED_AT,
+      MY_MEMBER_TOKEN,
+    );
+    if (!claim.ok) return;
+    try {
+      fleet.server = await startServer();
+      fleet.isOwner = true;
+    } catch {
+      await releaseOwner(process.pid);
+      fleet.isOwner = false;
+      await notifyPortBusy();
+    }
+  } finally {
+    fleet.tickRunning = false;
+  }
+}
+
+function ensureTick(): void {
+  if (fleet.tickTimer) return;
+  fleet.tickTimer = setInterval(() => void tick(), TICK_MS);
+  fleet.tickTimer.unref?.();
+}
+
+function stopOpsPoll(): void {
+  if (fleet.opsTimer) {
+    clearInterval(fleet.opsTimer);
+    fleet.opsTimer = null;
+  }
+}
+
+/** Stop everything: ops poll, server, RPC children + controls. When
+ *  `releaseOwnership` is true and this process owns it, the owner entry
+ *  is released so a successor can claim immediately; when the server is
+ *  closed while owning, `isOwner` is always cleared. */
+async function stopAll(releaseOwnership: boolean): Promise<void> {
+  stopOpsPoll();
+  if (fleet.server) {
+    fleet.server.close();
+    fleet.server = null;
+  }
+  if (fleet.activeRpcMgr) {
+    try {
+      fleet.activeRpcMgr.close();
+    } catch {
+      // ignore
+    }
+    fleet.activeRpcMgr = null;
+    fleet.activeOwnerControls = null;
+  }
+  if (fleet.isOwner) {
+    // Accepted race: a concurrent tick() may re-claim ownership in the gap
+    // before releaseOwner lands; it self-heals within one 5 s tick. Do NOT
+    // "fix" this by reordering/adding a lock — that inverts the lock.
+    if (releaseOwnership) await releaseOwner(process.pid);
+    fleet.isOwner = false;
+  }
+}
+
+/** Bind the owner server with the P3 control surface + RPC child manager.
+ *  Reuses the existing manager/controls when present — a rebind after a
+ *  flaky health probe must NOT SIGTERM the spawned children. Only
+ *  stopAll() clears them.
+ *
+ *  The controls resolve pi/ctx LAZILY through fleet.current (the live
+ *  session instance), so they stay correct across a same-cwd session
+ *  replacement without rebinding. */
+async function startServer(): Promise<WebUiServerHandle> {
+  fleet.activeOwnerControls ??= createOwnerControls(
+    () => fleet.current?.pi ?? null,
+    () => fleet.current?.retainedCtx ?? null,
+  );
+  fleet.activeRpcMgr ??= createRpcChildManager({
+    listAllowedDirs: () => fleet.whitelist.list(),
+    listSessionsForCwd: (cwd) => listSessionsForCwd(cwd),
+    // Spawned children learn my instance token (LITTLE_CODER_OWNER_TOKEN)
+    // so their owner-liveness check survives an owner pid reuse by
+    // ANOTHER little-coder instance (pid match alone can't see it).
+    ownerToken: MY_MEMBER_TOKEN,
+  });
+  return startWebUiServer({
+    // The resolved port (WEBUI_PORT env / little_coder.web_ui_port /
+    // default 15151) — the health probes and port-busy messages above
+    // all key off the same getWebUiPort(), so bind, banner, and lsof
+    // hint must all agree.
+    port: getWebUiPort(),
+    staticDir: WWW_DIR,
+    ownerControls: fleet.activeOwnerControls,
+    rpcMgr: fleet.activeRpcMgr,
+    // Arity/`this`-safe wrappers (the server just calls fn(dir)).
+    addAllowedDir: (dir: string) => fleet.whitelist.add(dir),
+    removeAllowedDir: (dir: string) => fleet.whitelist.remove(dir),
+    // Workflow ops: the agent catalog for the editor's subagent node
+    // inspector (the TS extension tree — server.mjs is plain ESM). The
+    // editor only needs identity + defaults, so the heavy fields
+    // (systemPrompt, filePath, tools) stay out of the HTTP payload.
+    // Project-agent DESCRIPTIONS are redacted for an untrusted repo —
+    // the SAME policy + shared placeholder string the subagent tool
+    // applies (the repo writes the description, so an untrusted one must
+    // not leak into the dashboard). readSettings is mtime/size-gated,
+    // and is skipped entirely when the catalog has no project agents.
+    workflowAgents: (cwd: string) => {
+      const catalog = discoverAgentCatalog(cwd);
+      const dir = projectAgentsDirFor(catalog);
+      const agents = redactProjectAgents(
+        catalog,
+        dir ? areProjectAgentsTrusted(readSettings(), dir) : true,
+      );
+      return agents.map((a) => ({
+        name: a.name,
+        description: a.description,
+        source: a.source,
+        ...(a.model ? { model: a.model } : {}),
+        ...(a.thinking ? { thinking: a.thinking } : {}),
+      }));
+    },
+    // Workflow ops: newest workflow run-state marker for a child (the
+    // run-status strip). fleet.activeRpcMgr is assigned by the `??=` above
+    // before this server exists; stopAll() may null it later — the
+    // helper then just returns null.
+    workflowRunStatus: (childId: number) =>
+      resolveWorkflowRunState(fleet.activeRpcMgr, childId),
+    // Lazy: the server consults this per request (when a password is set),
+    // so /web-ui-password set/clear applies without a server restart.
+    // The CACHED reader (P1): re-checks the settings file's mtimeMs+size
+    // cheaply per request instead of synchronously reading + JSON.parsing
+    // the whole global settings file on every request; a set/clear changes
+    // mtimeMs so the next request re-reads (the lazy contract is preserved).
+    getPasswordHash: () => readWebUiPasswordHashCached(),
+  });
+}
+
+/** The 500 ms attached-TUI ops poll (never throws into the interval).
+ *  Worst-case op delivery latency is 500 ms — acceptable for a local
+ *  dashboard — and the doubled period halves the state-file read rate
+ *  on every TUI member process. Delivered through fleet.current (the
+ *  LIVE session's pi + ctx) — never a previous session's. */
+async function opsPoll(): Promise<void> {
+  if (fleet.shuttingDown) return;
+  const inst = fleet.current;
+  if (!inst) return; // detached: a successor (or the watchdog) decides next
+  try {
+    const res = await popMyOps(process.pid, MY_MEMBER_TOKEN);
+    if (!res.ok) return;
+    for (const op of res.ops) {
+      if (op.op === "send") {
+        if (
+          typeof op.text === "string" &&
+          op.text.trimStart().startsWith("/")
+        ) {
+          // Defense-in-depth (rule 6): the server refuses slash sends at
+          // enqueue; this closes a direct write to the shared ops-queue file.
+          continue;
+        }
+        if (typeof op.text === "string" && op.text) {
+          const deliverAs =
+            op.deliverAs === "steer" || op.deliverAs === "followUp"
+              ? op.deliverAs
+              : undefined;
+          try {
+            inst.pi.sendUserMessage(
+              op.text,
+              deliverAs ? { deliverAs } : undefined,
+            );
+          } catch (err) {
+            notify(
+              `web-UI: failed to deliver queued message: ${String(err)}`,
+              "error",
+            );
+          }
+        }
+      } else if (op.op === "abort") {
+        try {
+          inst.retainedCtx?.abort();
+        } catch {
+          // abort on a finished turn is a no-op
+        }
+      } else if (op.op === "compact") {
+        try {
+          inst.retainedCtx?.compact();
+        } catch {
+          notify("web-UI: compact failed (see terminal)", "warning");
+        }
+      }
+      // unknown op types are dropped
+    }
+  } catch {
+    // a poll error must never kill the timer
+  }
+}
+
+/**
+ * @internal Test-only escape hatch: deterministically tears down the
+ * module-scope fleet state (timers, latches, handles) so a failing test
+ * cannot poison later tests in the same file. Mirrors the /quit terminal
+ * path minus the member removal (each test's state dir is fresh anyway).
+ */
+export async function __resetFleetForTests(): Promise<void> {
+  try {
+    fleet.shuttingDown = true;
+    if (fleet.detachWatchdog) {
+      clearTimeout(fleet.detachWatchdog);
+      fleet.detachWatchdog = null;
+    }
+    if (fleet.tickTimer) {
+      clearInterval(fleet.tickTimer);
+      fleet.tickTimer = null;
+    }
+    const drainStart = Date.now();
+    while (fleet.tickRunning && Date.now() - drainStart < 5000) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await stopAll(false);
+    fleet.shuttingDown = false;
+    fleet.current = null;
+  } catch {
+    // Never fail the harness teardown.
+  }
+}
+
 export default function (pi: ExtensionAPI) {
   const webChild = isWebChild();
   // Subagent processes are NOT exempted any more: they register as fleet
@@ -306,496 +949,46 @@ export default function (pi: ExtensionAPI) {
   const childOwnerPid = webChild ? webChildOwnerPid() : undefined;
   const childOwnerToken = webChild ? webChildOwnerToken() : undefined;
 
-  let retainedCtx: ExtensionContext | null = null;
-  let mode: "tui" | "rpc" | "json" | "print" | null = null;
-  let server: WebUiServerHandle | null = null;
-  let isOwner = false;
-  let tickTimer: NodeJS.Timeout | null = null;
-  let opsTimer: NodeJS.Timeout | null = null;
-  let shuttingDown = false;
-  // R3 (pid-reuse): consecutive ticks where the owner pid is ALIVE but
-  // the state file no longer records it as owner (pid reused by an
-  // unrelated process). Grace = 6 consecutive ticks (30 s — one full
-  // owner-staleness window), riding out election gaps where owner is
-  // briefly null during failover.
-  let ownerMismatchStreak = 0;
-  let activeRpcMgr: RpcChildManager | null = null;
-  let activeOwnerControls: OwnerControls | null = null;
-  let tickRunning = false;
-  let unhealthyStreak = 0;
-  // Single shared whitelist instance: the command handlers AND the owner
-  // server operate on the same object, so the allowlist never drifts.
-  const whitelist = createDirWhitelist();
-
-  /** Bind failed: probe /health to identify the squatter and notify with
-   *  its pid; fetch failure (refused/wedged/timeout) → generic message +
-   *  lsof hint. Called on EVERY consecutive bind failure — the old
-   *  one-shot latch went silent after the first failure, leaving a wedged
-   *  owner squatting the port a permanent, un-surfaced outage. */
-  async function notifyPortBusy(): Promise<void> {
-    // The resolved port (env/settings override aware) — the message must
-    // name the port the owner actually tried to bind.
-    const port = getWebUiPort();
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`, {
-        signal: AbortSignal.timeout(750),
-      });
-      const body = (await res.json()) as { ownerPid?: number };
-      if (typeof body.ownerPid === "number") {
-        notify(
-          `web-UI: port ${port} busy — held by pid ${body.ownerPid} (the recorded owner is stale; kill it or use /web-ui force-release; lsof -i :${port})`,
-          "warning",
-        );
-        return;
-      }
-    } catch {
-      // no /health answer — generic message below
-    }
-    notify(
-      `web-UI: port ${port} is busy — not owning the server (lsof -i :${port} to find the holder)`,
-      "warning",
-    );
-  }
-
-  const notify = (message: string, type?: "info" | "warning" | "error") => {
-    if (!retainedCtx?.hasUI) return;
-    try {
-      retainedCtx.ui.notify(message, type ?? "info");
-    } catch {
-      // notify must never break a tick
-    }
+  // THIS session's instance. pi re-runs this factory for every in-process
+  // session replacement (/new, /resume, /fork) and re-imports the module
+  // on /reload — so nothing the fleet needs to survive the replacement
+  // lives in this closure (see the header SESSION-REPLACEMENT MODEL); the
+  // handlers below make the instance live and detach it again.
+  const inst: FleetInstance = {
+    pi,
+    retainedCtx: null,
+    mode: null,
+    webChild,
+    subagent,
+    childOwnerPid,
+    childOwnerToken,
+    ownerMismatchStreak: 0,
   };
-
-  const myMemberFields = () => {
-    const sm = retainedCtx?.sessionManager;
-    const sessionFile = sm?.getSessionFile();
-    const sessionName = sm?.getSessionName();
-    // A4: the launcher sets LITTLE_CODER_WEB_CHILD_ID on web-UI children;
-    // include it only when it parses to a positive integer (the owner uses
-    // it to correlate manager children ↔ grandchild pids unambiguously).
-    const wcid = Number(process.env.LITTLE_CODER_WEB_CHILD_ID ?? 0);
-    // Hoisted (finding 8): the old spread called subagentParentPid() TWICE
-    // per myMemberFields() (condition + value). The helper memoizes, so
-    // this was only wasted calls — but the single call is the point of the
-    // memo, and the double call made that invisible at the call site.
-    const parentPid = subagent ? subagentParentPid() : undefined;
-    return {
-      pid: process.pid,
-      startedAt: STARTED_AT,
-      cwd: retainedCtx?.cwd ?? process.cwd(),
-      // Subagent members register as "print" UNCONDITIONALLY: the real
-      // subagent runner hardcodes `--mode json` (subagent tool runner), so
-      // a non-print subagent mode must NOT be coerced to "tui" — "tui"
-      // would make them owner-election candidates. Election filters on
-      // mode === "tui", so "print" is display-only (findings 1+2).
-      mode: webChild ? "web-rpc" : subagent ? "print" : "tui",
-      // Per-process instance token (see MY_MEMBER_TOKEN): persists in the
-      // member entry; a same-pid re-registration under a foreign token
-      // (recycled pid) replaces the entry wholesale instead of merging.
-      token: MY_MEMBER_TOKEN,
-      ...(childOwnerPid ? { parentPid: childOwnerPid } : {}),
-      // Subagent: flag for the UI's grouping + best-effort grandparent pid
-      // (parent pi runtime — the direct parent is the launcher wrapper).
-      // Omitted when unresolvable (non-Linux / procfs unavailable): the UI
-      // then shows the subagent as a standalone card. Memoized in the
-      // helper — the grandparent pid is constant for this process's life.
-      ...(subagent
-        ? {
-            subagent: true,
-            ...(parentPid !== undefined ? { parentPid } : {}),
-          }
-        : {}),
-      ...(Number.isInteger(wcid) && wcid > 0 ? { webChildId: wcid } : {}),
-      ...(sessionFile ? { sessionFile } : {}),
-      ...(sessionName ? { sessionName } : {}),
-    };
-  };
-
-  /** One full 5 s pass: setting gate → member refresh → election → server.
-   *  Never runs two passes concurrently (interval + session_start + command
-   *  handlers all invoke tick; concurrent passes would race on
-   *  server/isOwner). */
-  async function tick(): Promise<void> {
-    if (shuttingDown || tickRunning) return;
-    tickRunning = true;
-    try {
-      // Orphan cleanup: a web-UI child whose owner died lives forever
-      // otherwise. Checked BEFORE the setting gate so it runs even if the
-      // setting flips off in the meantime. shutdown() is terminal.
-      //
-      // Fast path: the owner pid is genuinely dead → shut down now
-      // (unchanged).
-      if (webChild && childOwnerPid !== undefined && !pidAlive(childOwnerPid)) {
-        ownerMismatchStreak = 0; // the fast path takes over
-        notify(
-          "web-UI: owner process is gone — exiting this web-UI child",
-          "warning",
-        );
-        // In pi RPC mode ctx.shutdown() NEVER exits the process without
-        // further RPC traffic — the child would linger as a zombie holding
-        // its concurrency slot. A hard exit is the reliable terminal path.
-        // (Finding 8: nothing runs after exit() — in particular no
-        // removeMember — so this child's member entry stays in the state
-        // file. That is BY DESIGN: dead-pid reaping self-heals it on the
-        // next live member's registerMember (≤ one 5 s tick), and an
-        // unclean half-write after a terminal exit would be worse.)
-        process.exit(0);
-      }
-      // Slow path: the owner pid is ALIVE but the state file no longer
-      // records it as owner. pidAlive alone can't tell "the real owner
-      // renewed late" from "the owner was SIGKILLed and its pid was
-      // REUSED by an unrelated process" — the reused pid keeps this child
-      // alive forever (the new owner's manager has no record of it, so
-      // the H6 grandchild sweep can't reach it either). The owner entry
-      // is renewed every 5 s by the live owner (MAX_OWNER_AGE_MS 30 s
-      // staleness), so a stale/mismatched entry means the recorded owner
-      // is no longer actively owning. The INSTANCE TOKEN closes the one
-      // case the pid check alone can't see: the owner's pid reused by ANOTHER
-      // little-coder instance that re-claimed — the pid still matches, but
-      // the owner entry's token (or its absence) does not match the one my
-      // owner set at spawn. (childOwnerToken undefined = legacy owner →
-      // pid-only rule, unchanged.) NOTE: a brief ownerless fleet is NOT an
-      // orphan — the grace window (OWNER_MISMATCH_GRACE consecutive ticks,
-      // one full staleness window) rides out election gaps where owner is
-      // briefly null during failover. Only pid-reuse is the accepted-risk
-      // case this check closes.
-      if (webChild && childOwnerPid !== undefined) {
-        const ownerRec = readWebUiState()?.owner;
-        const ownerMatches =
-          ownerRec?.pid === childOwnerPid &&
-          (childOwnerToken === undefined ||
-            (ownerRec !== undefined && ownerRec.token === childOwnerToken));
-        if (ownerMatches) {
-          ownerMismatchStreak = 0;
-        } else {
-          ownerMismatchStreak += 1;
-          if (ownerMismatchStreak >= OWNER_MISMATCH_GRACE) {
-            notify(
-              "web-UI: recorded owner is stale (pid reuse suspected) — exiting this web-UI child",
-              "warning",
-            );
-            // Hard exit — same reason as the fast path above: in RPC mode
-            // ctx.shutdown() does not terminate the process.
-            process.exit(0);
-          }
-        }
-      }
-      const enabled = readWebUiSetting();
-      if (!enabled) {
-        await stopAll(true);
-        return;
-      }
-
-      // Enabled: keep my membership fresh (TUI, web children, subagents).
-      await registerMember(myMemberFields());
-
-      // INVARIANT (finding 1 — the old guard was a no-op for subagents):
-      // web children, subagents, and non-tui members ONLY refresh
-      // membership above — they NEVER run the ops poll, the HTTP server,
-      // or the owner election below. The old form `webChild ||
-      // (mode !== "tui" && !subagent)` let a non-print subagent fall
-      // through to claimOwnerIfWinner (PoC-confirmed: a subagent won the
-      // owner slot). Owner election's mode === "tui" filter is the
-      // backstop, but a subagent must not even reach the election path.
-      if (webChild || subagent || mode !== "tui") return;
-      if (!opsTimer) {
-        opsTimer = setInterval(() => void opsPoll(), OPS_POLL_MS);
-        opsTimer.unref?.();
-      }
-
-      if (isOwner) {
-        // Join manager child ↔ grandchild pid by the child's UNIQUE id (A4):
-        // the manager matches a live child by `c.id === childId` (exact match,
-        // first registration wins — see rpc-children.ts). A member without
-        // webChildId (an OLD-version child) passes null → manager no-op, so
-        // the H6 orphan sweep simply can't reach that grandchild (documented,
-        // accepted).
-        // Replaces the old cwd match: two children in the SAME allowed dir
-        // (legal) cross-attributed, and the H6 sweep could SIGKILL the
-        // wrong live session. Cheap: one readMembers() + a small loop, once
-        // per 5 s tick.
-        for (const m of readMembers()) {
-          if (
-            m.mode === "web-rpc" &&
-            typeof m.pid === "number" &&
-            typeof m.cwd === "string" &&
-            // Cross-manager child-id reuse guard: manager ids restart at 1
-            // per manager instance, so after an owner failover a LINGERING
-            // old-owner member (reaped within ~5-10 s) reporting
-            // webChildId 1 would be attributed to the NEW manager's child
-            // #1 (first-registration-wins, exact id match) and the H6
-            // sweep could SIGTERM the wrong grandchild. Old-owner
-            // children report the OLD owner's pid; our own children report
-            // this owner's pid. (The full fix — instance-unique join
-            // tokens — is a tracked follow-up.)
-            m.parentPid === process.pid
-          ) {
-            activeRpcMgr?.noteRuntimePid(
-              typeof m.webChildId === "number" ? m.webChildId : null,
-              m.pid,
-            );
-          }
-        }
-        // Self-heal: health-probe, restart the server if needed, re-assert.
-        // Require HEALTH_PROBE_FAILURES consecutive failures before closing:
-        // a single flaky 500 ms probe must not close the server (which used
-        // to SIGTERM every spawned RPC child on rebind).
-        const healthy = server
-          ? await healthCheck(getWebUiPort(), process.pid)
-          : false;
-        if (healthy) {
-          unhealthyStreak = 0;
-        } else {
-          unhealthyStreak += 1;
-          if (unhealthyStreak >= HEALTH_PROBE_FAILURES && server) {
-            server.close();
-            server = null;
-            unhealthyStreak = 0;
-          }
-        }
-        if (!server) {
-          try {
-            server = await startServer();
-          } catch {
-            server = null;
-          }
-        }
-        if (server) {
-          const res = await assertOwner(
-            process.pid,
-            STARTED_AT,
-            MY_MEMBER_TOKEN,
-          );
-          if (res.ok) {
-            // assertOwner renewed our entry in place (already-owner) or
-            // re-claimed it when the owner slot was null (e.g. after a
-            // force-release) — either way we own it.
-            isOwner = true;
-          } else if (res.reason === "owner-live") {
-            // WE LOST OWNERSHIP to a live claim: our renewedAt aged out
-            // (stale re-claim by another member) or a force-release let a
-            // new claim land. Step down: closing our server + SIGTERMing
-            // our children frees the port for the winning claimant (the
-            // children's owner-liveness tick would orphan-kill them anyway).
-            await stopAll(false);
-            isOwner = false;
-          }
-        } else {
-          // Bind failed (foreign squatter): never hold ownership without a
-          // server — release so a successor can claim+bind next tick.
-          // Re-notify on EVERY consecutive failure (no one-shot latch):
-          // a wedged owner squatting the port is a permanent outage and
-          // must keep surfacing in the terminal, with the holder's pid
-          // when /health answers.
-          await releaseOwner(process.pid);
-          isOwner = false;
-          await notifyPortBusy();
-        }
-        return;
-      }
-
-      // Not the owner: claim when I am the winner (no live owner + oldest
-      // startedAt / lower pid). On a win, bind the server FIRST-class: a
-      // failed bind releases the claim this tick (retried next tick).
-      //
-      // m4 (/web-ui off race): the off command's stopAll can land in the
-      // await gaps between the setting read at the top of this tick and
-      // this election — without the re-read, a stale tick would re-claim +
-      // rebind after the user disabled the feature. Re-read the setting
-      // synchronously (one cheap read) right before the claim: if it
-      // flipped off, the off command owns the shutdown and this tick
-      // backs off. Residual exposure (an off landing between a won
-      // election and the bind) is bounded by one 5 s tick — the off
-      // command's stopAll is the source of truth and the next tick's
-      // top-of-tick disabled path self-stops.
-      if (!readWebUiSetting()) return;
-      const claim = await claimOwnerIfWinner(
-        process.pid,
-        STARTED_AT,
-        MY_MEMBER_TOKEN,
-      );
-      if (!claim.ok) return;
-      try {
-        server = await startServer();
-        isOwner = true;
-      } catch {
-        await releaseOwner(process.pid);
-        isOwner = false;
-        await notifyPortBusy();
-      }
-    } finally {
-      tickRunning = false;
-    }
-  }
-
-  function ensureTick(): void {
-    if (tickTimer) return;
-    tickTimer = setInterval(() => void tick(), TICK_MS);
-    tickTimer.unref?.();
-  }
-
-  function stopOpsPoll(): void {
-    if (opsTimer) {
-      clearInterval(opsTimer);
-      opsTimer = null;
-    }
-  }
-
-  /** Stop everything: ops poll, server, RPC children + controls. When
-   *  `releaseOwnership` is true and this process owns it, the owner entry
-   *  is released so a successor can claim immediately; when the server is
-   *  closed while owning, `isOwner` is always cleared. */
-  async function stopAll(releaseOwnership: boolean): Promise<void> {
-    stopOpsPoll();
-    if (server) {
-      server.close();
-      server = null;
-    }
-    if (activeRpcMgr) {
-      try {
-        activeRpcMgr.close();
-      } catch {
-        // ignore
-      }
-      activeRpcMgr = null;
-      activeOwnerControls = null;
-    }
-    if (isOwner) {
-      // Accepted race: a concurrent tick() may re-claim ownership in the gap
-      // before releaseOwner lands; it self-heals within one 5 s tick. Do NOT
-      // "fix" this by reordering/adding a lock — that inverts the lock.
-      if (releaseOwnership) await releaseOwner(process.pid);
-      isOwner = false;
-    }
-  }
-
-  /** Bind the owner server with the P3 control surface + RPC child manager.
-   *  Reuses the existing manager/controls when present — a rebind after a
-   *  flaky health probe must NOT SIGTERM the spawned children. Only
-   *  stopAll() clears them. */
-  async function startServer(): Promise<WebUiServerHandle> {
-    activeOwnerControls ??= createOwnerControls(pi, () => retainedCtx);
-    activeRpcMgr ??= createRpcChildManager({
-      listAllowedDirs: () => whitelist.list(),
-      listSessionsForCwd: (cwd) => listSessionsForCwd(cwd),
-      // Spawned children learn my instance token (LITTLE_CODER_OWNER_TOKEN)
-      // so their owner-liveness check survives an owner pid reuse by
-      // ANOTHER little-coder instance (pid match alone can't see it).
-      ownerToken: MY_MEMBER_TOKEN,
-    });
-    return startWebUiServer({
-      // The resolved port (WEBUI_PORT env / little_coder.web_ui_port /
-      // default 15151) — the health probes and port-busy messages above
-      // all key off the same getWebUiPort(), so bind, banner, and lsof
-      // hint must all agree.
-      port: getWebUiPort(),
-      staticDir: WWW_DIR,
-      ownerControls: activeOwnerControls,
-      rpcMgr: activeRpcMgr,
-      // Arity/`this`-safe wrappers (the server just calls fn(dir)).
-      addAllowedDir: (dir: string) => whitelist.add(dir),
-      removeAllowedDir: (dir: string) => whitelist.remove(dir),
-      // Workflow ops: the agent catalog for the editor's subagent node
-      // inspector (the TS extension tree — server.mjs is plain ESM). The
-      // editor only needs identity + defaults, so the heavy fields
-      // (systemPrompt, filePath, tools) stay out of the HTTP payload.
-      // Project-agent DESCRIPTIONS are redacted for an untrusted repo —
-      // the SAME policy + shared placeholder string the subagent tool
-      // applies (the repo writes the description, so an untrusted one must
-      // not leak into the dashboard). readSettings is mtime/size-gated,
-      // and is skipped entirely when the catalog has no project agents.
-      workflowAgents: (cwd: string) => {
-        const catalog = discoverAgentCatalog(cwd);
-        const dir = projectAgentsDirFor(catalog);
-        const agents = redactProjectAgents(
-          catalog,
-          dir ? areProjectAgentsTrusted(readSettings(), dir) : true,
-        );
-        return agents.map((a) => ({
-          name: a.name,
-          description: a.description,
-          source: a.source,
-          ...(a.model ? { model: a.model } : {}),
-          ...(a.thinking ? { thinking: a.thinking } : {}),
-        }));
-      },
-      // Workflow ops: newest workflow run-state marker for a child (the
-      // run-status strip). activeRpcMgr is assigned by the `??=` above
-      // before this server exists; stopAll() may null it later — the
-      // helper then just returns null.
-      workflowRunStatus: (childId: number) =>
-        resolveWorkflowRunState(activeRpcMgr, childId),
-      // Lazy: the server consults this per request (when a password is set),
-      // so /web-ui-password set/clear applies without a server restart.
-      // The CACHED reader (P1): re-checks the settings file's mtimeMs+size
-      // cheaply per request instead of synchronously reading + JSON.parsing
-      // the whole global settings file on every request; a set/clear changes
-      // mtimeMs so the next request re-reads (the lazy contract is preserved).
-      getPasswordHash: () => readWebUiPasswordHashCached(),
-    });
-  }
-
-  /** The 500 ms attached-TUI ops poll (never throws into the interval).
-   *  Worst-case op delivery latency is 500 ms — acceptable for a local
-   *  dashboard — and the doubled period halves the state-file read rate
-   *  on every TUI member process. */
-  async function opsPoll(): Promise<void> {
-    if (shuttingDown) return;
-    try {
-      const res = await popMyOps(process.pid, MY_MEMBER_TOKEN);
-      if (!res.ok) return;
-      for (const op of res.ops) {
-        if (op.op === "send") {
-          if (
-            typeof op.text === "string" &&
-            op.text.trimStart().startsWith("/")
-          ) {
-            // Defense-in-depth (rule 6): the server refuses slash sends at
-            // enqueue; this closes a direct write to the shared ops-queue file.
-            continue;
-          }
-          if (typeof op.text === "string" && op.text) {
-            const deliverAs =
-              op.deliverAs === "steer" || op.deliverAs === "followUp"
-                ? op.deliverAs
-                : undefined;
-            try {
-              pi.sendUserMessage(
-                op.text,
-                deliverAs ? { deliverAs } : undefined,
-              );
-            } catch (err) {
-              notify(
-                `web-UI: failed to deliver queued message: ${String(err)}`,
-                "error",
-              );
-            }
-          }
-        } else if (op.op === "abort") {
-          try {
-            retainedCtx?.abort();
-          } catch {
-            // abort on a finished turn is a no-op
-          }
-        } else if (op.op === "compact") {
-          try {
-            retainedCtx?.compact();
-          } catch {
-            notify("web-UI: compact failed (see terminal)", "warning");
-          }
-        }
-        // unknown op types are dropped
-      }
-    } catch {
-      // a poll error must never kill the timer
-    }
-  }
 
   // ── lifecycle ────────────────────────────────────────────────────────────
 
   pi.on("session_start", (_event, ctx) => {
-    retainedCtx = ctx;
-    mode = ctx.mode;
+    inst.retainedCtx = ctx;
+    inst.mode = ctx.mode;
+    // This instance is live now. The predecessor in this module scope (if
+    // any) already had its session_shutdown fire — pi tears the old
+    // session down BEFORE creating the new one — so a pending detach
+    // watchdog is superseded: the fleet state (server, RPC children,
+    // ownership, whitelist) continues UNBROKEN across the replacement,
+    // and the owner controls re-point at this instance's pi/ctx (their
+    // getters resolve through fleet.current).
+    //
+    // A terminal (quit/reload) teardown latches fleet.shuttingDown: in
+    // production a same-scope session_start can't follow it (quit exits
+    // the process, /reload re-imports the module with a fresh scope) —
+    // but lift the latch anyway so a same-scope successor can rebuild
+    // the fleet (the test harness exercises exactly that shape).
+    fleet.shuttingDown = false;
+    fleet.current = inst;
+    if (fleet.detachWatchdog) {
+      clearTimeout(fleet.detachWatchdog);
+      fleet.detachWatchdog = null;
+    }
     // json: no presence. tui + web children + subagents register (a
     // subagent's "print" mode passes so it appears in the fleet; the tick
     // guard keeps it out of the ops poll / server / owner paths).
@@ -805,31 +998,69 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (event) => {
-    if (event.reason !== "quit") {
-      // In-process session replacement (/new, /resume, /fork, /reload): pi
-      // keeps the SAME registered extension instances — the resource-loader
-      // caches extensionsResult and _buildRuntime rebinds them into the new
-      // session's ExtensionRunner — so our closure state (the shuttingDown
-      // latch, the server, the RPC child manager) SURVIVES. Latching +
-      // stopAll here would kill the whole fleet dashboard with no recovery
-      // (tick/opsPoll latched off, owner HTTP server closed, every web-UI
-      // child SIGTERM'd, ownership never released). Do NOTHING: the new
-      // session's session_start re-registers this member with the NEW
-      // sessionFile, and the fleet-bridge tailer re-keys on a changed
-      // sessionFile (see fleet-bridge.mjs header) so the open pane follows
-      // automatically. The old retained ctx becomes stale; opsPoll picks up
-      // the new one on the next session_start.
+    const reason = (event as { reason?: string }).reason;
+    // TERMINAL for this module scope:
+    //   "quit"   — the process exits; death-driven reaping is the
+    //              successor path (ownership intentionally NOT released —
+    //              a live pid would wedge a same-pid successor's claim).
+    //   "reload" — pi clears its extension-module cache and RE-IMPORTS
+    //              this module: the successor instance lives in a FRESH
+    //              module scope whose (empty) fleet state cannot reach
+    //              ours. We must stop serving, or the old server squats
+    //              the port and the old owner entry keeps renewing
+    //              forever — ownership IS released so the fresh scope
+    //              re-claims on its first tick.
+    if (reason === "quit" || reason === "reload") {
+      // The latch blocks every NEW tick immediately; then wait for an
+      // IN-FLIGHT tick to drain. A tick mid-claim/mid-bind sits in an
+      // await gap, and its post-await writes (fleet.server /
+      // fleet.isOwner) would otherwise land AFTER the teardown below —
+      // resurrecting state that this module scope's successor (a fresh
+      // re-import after /reload; the test harness's next session) would
+      // inherit. The timer is cleared below, so at most the one tick
+      // already running can remain.
+      fleet.shuttingDown = true;
+      if (fleet.detachWatchdog) {
+        clearTimeout(fleet.detachWatchdog);
+        fleet.detachWatchdog = null;
+      }
+      if (fleet.tickTimer) {
+        clearInterval(fleet.tickTimer);
+        fleet.tickTimer = null;
+      }
+      const drainStart = Date.now();
+      while (fleet.tickRunning && Date.now() - drainStart < 5000) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await stopAll(reason === "reload");
+      await removeMember(process.pid);
       return;
     }
-    shuttingDown = true;
-    if (tickTimer) {
-      clearInterval(tickTimer);
-      tickTimer = null;
-    }
-    await stopAll(false);
-    // Ownership is intentionally NOT released: death-driven reaping is the
-    // successor path (plan §3.1).
-    await removeMember(process.pid);
+    // DETACH: in-process replacement (/new, /resume, /fork — and a
+    // malformed event with no reason, which must NOT kill the fleet).
+    // pi re-runs the factory for the successor session; when the cwd is
+    // unchanged the module — and this fleet state — is the same, and the
+    // successor's session_start re-points fleet.current within
+    // milliseconds. The server, RPC children, ownership, and whitelist
+    // survive, and the successor re-registers the member with the NEW
+    // sessionFile (the fleet-bridge tailer re-keys on the change, so open
+    // panes follow automatically). Our own retained ctx is invalidated at
+    // this point — but this instance never touches it again: every
+    // background pass resolves through fleet.current.
+    if (fleet.current !== inst) return; // already superseded (defensive)
+    fleet.current = null;
+    if (fleet.detachWatchdog) clearTimeout(fleet.detachWatchdog);
+    fleet.detachWatchdog = setTimeout(() => {
+      fleet.detachWatchdog = null;
+      // If no successor re-attached in THIS module scope, the module was
+      // re-imported (cross-cwd switch) and this fleet state is
+      // unreachable from the new scope: tear it down so the new scope can
+      // claim + bind (otherwise the old server squats the port forever).
+      if (fleet.current === null && !fleet.shuttingDown) {
+        void stopAll(true);
+      }
+    }, DETACH_TEARDOWN_MS);
+    fleet.detachWatchdog.unref?.();
   });
 
   // ── commands ─────────────────────────────────────────────────────────────
@@ -854,6 +1085,11 @@ export default function (pi: ExtensionAPI) {
   // register NO commands: a print-mode subagent has no user typing in it,
   // and /web-ui* there would be pure noise.
   if (!subagent) {
-    registerWebUiCommands(pi, { note, tick, stopAll, whitelist });
+    registerWebUiCommands(pi, {
+      note,
+      tick,
+      stopAll,
+      whitelist: fleet.whitelist,
+    });
   }
 }

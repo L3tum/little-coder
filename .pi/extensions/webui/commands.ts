@@ -107,7 +107,9 @@ export function registerWebUiCommands(
           const passwordValid = isCredentialRecord(storedHash);
           say(
             `web UI enabled — ${getWebUiUrl()} (starts on the next tick if this terminal owns it)${
-              passwordValid ? " (password protected)" : ""
+              passwordValid
+                ? " (password protected — bound to 0.0.0.0, reachable on the LAN)"
+                : ""
             }`,
             "info",
           );
@@ -150,7 +152,9 @@ export function registerWebUiCommands(
               ? `pid ${st.ownerPid} (this terminal)`
               : `pid ${st.ownerPid}`;
         say(
-          `web UI ${st.enabled ? "enabled" : "disabled"} · owner: ${owner} · members: ${members} · ${st.url}`,
+          `web UI ${st.enabled ? "enabled" : "disabled"} · owner: ${owner} · members: ${members} · bind: ${
+            st.remote ? "0.0.0.0 (LAN)" : "127.0.0.1 (loopback)"
+          } · ${st.url}`,
           "info",
         );
         return;
@@ -281,7 +285,7 @@ export function registerWebUiCommands(
           return;
         }
         say(
-          "web UI password set (salted PBKDF2-SHA256 KDF record stored in global settings; the password itself is never stored)",
+          "web UI password set (salted PBKDF2-SHA256 KDF record stored in global settings; the password itself is never stored). The dashboard re-binds to 0.0.0.0 within ~1 s (reachable on the LAN, all API requests gated by the password); on an untrusted network prefer an SSH tunnel",
           "info",
         );
         return;
@@ -305,7 +309,10 @@ export function registerWebUiCommands(
         say(`web-UI password: settings write failed: ${res.error}`, "error");
         return;
       }
-      say("web UI password cleared", "info");
+      say(
+        "web UI password cleared (the dashboard re-binds to 127.0.0.1 loopback within ~1 s)",
+        "info",
+      );
     },
   });
 }

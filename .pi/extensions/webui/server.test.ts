@@ -11,7 +11,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { createServer, request as httpRequest } from "node:http";
+import {
+  createServer,
+  createServer as realCreateServer,
+  request as httpRequest,
+} from "node:http";
 import {
   buildFleetSnapshot,
   createSseRegistry,
@@ -2052,6 +2056,204 @@ describe("password auth (getPasswordHash)", () => {
       record = null; // "clear" — the NEXT request is open again
       const reopened = await postOpsRaw(handle.port, { op: "untail", pid: 1 });
       expect(reopened.status).toBe(200);
+    } finally {
+      handle.close();
+    }
+  });
+});
+
+describe("bind host (password-gated LAN exposure)", () => {
+  const SALT2 = "cd".repeat(32);
+  const PW2 = "lan-pw-1234";
+  const RECORD2 = {
+    v: 2,
+    salt: SALT2,
+    iter: 100_000,
+    hash: pbkdf2Sync(
+      PW2,
+      Buffer.from(SALT2, "hex"),
+      100_000,
+      32,
+      "sha256",
+    ).toString("hex"),
+  };
+
+  async function waitForHost(
+    handle: { host: string },
+    want: string,
+    timeoutMs = 5000,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (handle.host !== want) {
+      if (Date.now() > deadline) {
+        throw new Error(
+          `timed out waiting for bind host ${want} (current: ${handle.host})`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+
+  it("no password → bound 127.0.0.1 (loopback only)", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    try {
+      expect(handle.host).toBe("127.0.0.1");
+      const res = await fetch(`http://127.0.0.1:${handle.port}/health`);
+      expect(res.status).toBe(200);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("malformed record at startup → stays loopback (fail-closed, not LAN)", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => "legacy-bare-sha256",
+    });
+    try {
+      expect(handle.host).toBe("127.0.0.1");
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("well-formed record at startup → bound 0.0.0.0 (LAN), gate active from the first request", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => RECORD2,
+    });
+    try {
+      expect(handle.host).toBe("0.0.0.0");
+      // loopback clients keep working on the 0.0.0.0 bind
+      const res = await fetch(`http://127.0.0.1:${handle.port}/health`);
+      expect(res.status).toBe(200);
+      // and the password gate is already in force
+      const gated = await postOpsRaw(handle.port, { op: "untail", pid: 123 });
+      expect(gated.status).toBe(401);
+      expect(gated.body).toEqual({ ok: false, error: "password required" });
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("set/clear at runtime re-binds on the poll tick — both directions, same port", async () => {
+    writeState({ owner: null, members: [] });
+    let record: unknown = null;
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 25,
+      getPasswordHash: () => record,
+    });
+    try {
+      expect(handle.host).toBe("127.0.0.1");
+      const portBefore = handle.port;
+      // set → 0.0.0.0 within a few ticks
+      record = RECORD2;
+      await waitForHost(handle, "0.0.0.0");
+      // the SAME port is kept across the rebind
+      expect(handle.port).toBe(portBefore);
+      const res = await fetch(`http://127.0.0.1:${portBefore}/health`);
+      expect(res.status).toBe(200);
+      // clear → back to loopback within a few ticks (the safe direction)
+      record = null;
+      await waitForHost(handle, "127.0.0.1");
+      expect(handle.port).toBe(portBefore);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("close() during a rebind does not restart the socket (race)", async () => {
+    writeState({ owner: null, members: [] });
+    let record: unknown = null;
+    // Seam: hold rebindTo's re-listen callback (passed as server.close(cb))
+    // so the test can drive close() inside the exact race window between
+    // the rebind's close() and its re-listen. Without the closed-flag
+    // guard in server.mjs, the re-listen would fire on a "closed" handle
+    // and leave a live server squatting the port.
+    let relistenCb: (() => void) | null = null;
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 25,
+      getPasswordHash: () => record,
+      createServer: ((opts: unknown) => {
+        const srv = realCreateServer(opts as never);
+        const realClose = srv.close.bind(srv);
+        srv.close = ((cb?: () => void) => {
+          if (cb && relistenCb === null) {
+            relistenCb = cb; // the rebind's close: hold the re-listen
+            return realClose();
+          }
+          return realClose(cb);
+        }) as typeof srv.close;
+        return srv;
+      }) as typeof createServer,
+    });
+    try {
+      const port = handle.port;
+      // set → the poll tick runs rebindTo → server.close(re-listen cb)
+      record = RECORD2;
+      const deadline = Date.now() + 3000;
+      while (relistenCb === null) {
+        if (Date.now() > deadline) {
+          throw new Error("rebind's close callback was never captured");
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      // the race: the handle is closed while the rebind's re-listen is
+      // still pending
+      handle.close();
+      // …and now the re-listen callback fires (it would restart the
+      // socket without the closed-flag guard)
+      relistenCb!();
+      await new Promise((r) => setTimeout(r, 50));
+      // the "closed" handle must not be behind a live server
+      const outcome = await fetch(`http://127.0.0.1:${port}/health`)
+        .then((r) => `http:${r.status}`)
+        .catch(() => "refused");
+      expect(outcome).toBe("refused");
+    } finally {
+      record = null;
+      handle.close();
+    }
+  });
+
+  it("origin guard accepts the LAN origin (Host-header form) and still rejects foreign origins", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    try {
+      const lanHost = `192.168.1.5:${handle.port}`;
+      // a page served from the LAN origin may drive the API
+      const ok = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { Host: lanHost, Origin: `http://${lanHost}` },
+      );
+      expect(ok.status).toBe(200);
+      expect(ok.body).toEqual({ ok: true, tailed: [] });
+      // the loopback form still works
+      const loop = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { Origin: `http://127.0.0.1:${handle.port}` },
+      );
+      expect(loop.status).toBe(200);
+      // a foreign origin addressed to the LAN host is still rejected
+      const evil = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { Host: lanHost, Origin: "http://evil.example" },
+      );
+      expect(evil.status).toBe(403);
+      expect(evil.body).toEqual({
+        ok: false,
+        error: "cross-origin requests are rejected",
+      });
     } finally {
       handle.close();
     }

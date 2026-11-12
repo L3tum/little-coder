@@ -1,13 +1,13 @@
 // Owner controls (P3) — first-class actions against the OWNING session, backed
-// by the module-scope `pi` (ExtensionAPI) facade plus the `session_start`
-// retained ctx.
+// by the CURRENT instance's `pi` (ExtensionAPI) facade plus its
+// `session_start` retained ctx, both resolved LAZILY through getters.
 //
-// Validated by the retained-ctx spike (plans/webui-implementation-plan-v2.md,
-// P3 spike 1): pi re-fires `session_start` on TUI `/new` and `/resume`, so the
-// retained ctx is re-pointed to the fresh session each time; and both the
-// retained ctx and the factory `pi` facade stay LIVE across that switch (no
-// "stale ctx" throws). So these controls are safe to call from the 250 ms ops
-// poll at any time.
+// pi re-fires `session_start` on TUI `/new` and `/resume` — and re-runs the
+// extension FACTORY for the new session (fresh `pi` facade; the old one's
+// runtime is invalidated, and using it throws "stale ctx"). So both the pi
+// facade and the ctx must be re-pointed at the live instance on every
+// `session_start`; the controls must never hold a captured reference to a
+// previous session's `pi` or ctx.
 //
 // Each function returns a JSON-serializable result, or throws an Error whose
 // message is user-facing (the server maps thrown Errors to HTTP 4xx).
@@ -79,18 +79,26 @@ function toModelInfo(m: AvailableModel): ModelInfo {
 }
 
 /**
- * @param pi the module-scope ExtensionAPI (factory arg).
+ * @param getPi a getter for the CURRENT instance's ExtensionAPI (factory
+ *   arg) — re-pointed on every `session_start`; returns null before the
+ *   first `session_start` (or while detached between sessions).
  * @param getCtx a getter for the current retained ctx (re-pointed on every
  *   `session_start`); returns null before the first `session_start`.
  */
 export function createOwnerControls(
-  pi: ExtensionAPI,
+  getPi: () => ExtensionAPI | null,
   getCtx: () => RetainedCtx | null,
 ): OwnerControls {
   function requireCtx(): RetainedCtx {
     const c = getCtx();
     if (!c) throw new Error("session not ready (no session yet)");
     return c;
+  }
+
+  function requirePi(): ExtensionAPI {
+    const p = getPi();
+    if (!p) throw new Error("session not ready (no session yet)");
+    return p;
   }
 
   function requireString(v: unknown, what: string): string {
@@ -125,7 +133,7 @@ export function createOwnerControls(
       if (!model) {
         throw new Error(`model ${provider}/${id} is not in the available list`);
       }
-      const ok = await pi.setModel(model as never);
+      const ok = await requirePi().setModel(model as never);
       if (!ok) {
         throw new Error(
           `set model failed (no API key available for ${provider}/${id}?)`,
@@ -135,7 +143,7 @@ export function createOwnerControls(
     },
 
     getThinking() {
-      const level = pi.getThinkingLevel();
+      const level = requirePi().getThinkingLevel();
       return { level, levels: [...THINKING_LEVELS] };
     },
 
@@ -147,11 +155,12 @@ export function createOwnerControls(
           `thinking level must be one of: ${THINKING_LEVELS.join(", ")}`,
         );
       }
-      pi.setThinkingLevel(level as never);
+      requirePi().setThinkingLevel(level as never);
       return { level };
     },
 
     getTools() {
+      const pi = requirePi();
       const active = pi.getActiveTools();
       const all = pi
         .getAllTools()
@@ -163,6 +172,7 @@ export function createOwnerControls(
       if (!Array.isArray(names) || names.some((n) => typeof n !== "string")) {
         throw new Error("tools must be an array of tool names");
       }
+      const pi = requirePi();
       const all = new Set(
         pi.getAllTools().map((t) => (t as { name?: string }).name as string),
       );
@@ -175,7 +185,7 @@ export function createOwnerControls(
 
     rename(name) {
       requireString(name, "session name");
-      pi.setSessionName(name);
+      requirePi().setSessionName(name);
       return { ok: true as const };
     },
 
@@ -219,7 +229,7 @@ export function createOwnerControls(
         source?: string;
       }> = [];
       try {
-        runtime = pi.getCommands() as never;
+        runtime = requirePi().getCommands() as never;
       } catch {
         runtime = [];
       }

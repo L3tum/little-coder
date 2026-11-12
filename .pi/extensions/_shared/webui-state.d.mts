@@ -158,12 +158,16 @@ export function readWebUiPasswordHash(): unknown;
 export function readWebUiPasswordHashCached(): unknown;
 
 /**
- * Banner/`/web-ui status` read: enabled? live owner pid? Never throws.
+ * Banner/`/web-ui status` read: enabled? live owner pid? LAN-exposed
+ * (`remote`: a well-formed web-UI password record is set ⟺ the server's
+ * bind is 0.0.0.0)? Never throws.
  */
 export function readWebUiStatus(): {
   enabled: boolean;
   ownerPid: number | null;
   url: string;
+  /** True while the dashboard bind is 0.0.0.0 (password record set). */
+  remote: boolean;
 };
 
 /**

@@ -59,9 +59,18 @@ export interface FleetSnapshot {
   }>;
 }
 
-/** Handle returned by startWebUiServer once the port is bound. */
+/**
+ * Handle returned by startWebUiServer once the port is bound.
+ *
+ * `host` is a LIVE getter: the bind re-converges on the ≤1 Hz poll tick
+ * whenever the credential state changes (0.0.0.0 only while a well-formed
+ * password record is set, 127.0.0.1 otherwise), so it always reports the
+ * current bind.
+ */
 export interface WebUiServerHandle {
   port: number;
+  /** Current bind host: `"127.0.0.1"` (loopback) or `"0.0.0.0"` (LAN). */
+  host: string;
   close: () => void;
 }
 
@@ -75,7 +84,7 @@ export interface WebUiServerOpts {
   tailPollMs?: number;
   /**
    * Max bytes a stalled SSE consumer may buffer before being dropped
-   * (default 1 MiB). Loopback-only; EventSource auto-reconnects and
+   * (default 1 MiB). Local/LAN dashboard; EventSource auto-reconnects and
    * re-fetches state, so dropping is safe and self-healing.
    */
   sseMaxBufferedBytes?: number;
@@ -146,9 +155,12 @@ export interface WebUiServerOpts {
    *     are open exactly as without the option;
    *   - a well-formed v2 record = protected: /api/* requests must carry
    *     the RAW password as the `X-Web-UI-Password` header (browser fetch
-   *     over the loopback connection — no query-param form, a credential
-   *     never sits in a URL); the server re-derives the PBKDF2 digest and
-   *     compares it to the stored hash in constant time. /events requires
+   *     over the local connection — loopback, or the LAN while the
+   *     password-gated 0.0.0.0 bind is active; no query-param form, a
+   *     credential never sits in a URL); the server re-derives the PBKDF2
+   *     digest and compares it to the stored hash in constant time. A set
+   *     record ALSO switches the bind to 0.0.0.0 (LAN-reachable) on the
+   *     next poll tick; clearing it returns to 127.0.0.1. /events requires
    *     a `?ticket=` one-shot stream ticket minted via the `stream_ticket`
    *     op (EventSource cannot set headers); otherwise 401
    *     `password required`;
@@ -217,7 +229,11 @@ export function createSseRegistry(opts?: {
 /**
  * Start the web-UI server. Resolves to the handle once the port is bound;
  * REJECTS with the listen error (EADDRINUSE included) — the caller must
- * treat a failed bind as "not claiming ownership".
+ * treat a failed bind as "not claiming ownership". Bind host: 127.0.0.1
+ * unless a well-formed web-UI password record is set (via
+ * getPasswordHash), in which case 0.0.0.0 — and the bind re-converges on
+ * the ≤1 Hz poll tick whenever the record is set/clear (no restart;
+ * handle.host tracks the live bind).
  */
 export function startWebUiServer(
   opts?: WebUiServerOpts,

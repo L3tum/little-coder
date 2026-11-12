@@ -28,12 +28,16 @@ import {
 import {
   installWebUiStateTestHooks,
   getDeadPid,
+  mkTmp,
   settingsPath,
   writeRaw,
   writeState,
 } from "./webui-state-test-helpers.ts";
 
 installWebUiStateTestHooks();
+
+/** Alias kept local so the remote-mirror test reads naturally. */
+const mkTmpForRemote = (name?: string) => mkTmp(name ?? "agent-remote");
 
 describe("getWebUiPort / getWebUiUrl (port override)", () => {
   it("defaults to WEBUI_PORT (15151) when env and settings are absent", () => {
@@ -99,6 +103,7 @@ describe("readWebUiSetting / readWebUiStatus", () => {
       enabled: false,
       ownerPid: null,
       url: `http://127.0.0.1:${WEBUI_PORT}`,
+      remote: false,
     });
   });
 
@@ -135,6 +140,38 @@ describe("readWebUiSetting / readWebUiStatus", () => {
       members: [],
     });
     expect(readWebUiStatus().ownerPid).toBeNull();
+  });
+
+  it("remote mirrors the bind host policy: well-formed record → true, absent/malformed → false", () => {
+    const recB = {
+      v: 2,
+      salt: "b".repeat(64),
+      iter: 100_000,
+      hash: "a".repeat(64),
+    };
+    const recC = {
+      v: 2,
+      salt: "c".repeat(64),
+      iter: 100_000,
+      hash: "a".repeat(64),
+    };
+    // A fresh agent dir per case: the cached password reader keys on the
+    // settings path, so no stale entry can leak between these writes.
+    for (const ns of [
+      {},
+      { web_ui_password_hash: recB }, // well-formed → remote
+      { web_ui_password_hash: "abc" }, // malformed → fail-closed, loopback
+      { web_ui_password_hash: recC }, // set again → remote
+      { web_ui_password_hash: null }, // cleared (null) → loopback
+    ]) {
+      process.env.PI_CODING_AGENT_DIR = mkTmpForRemote();
+      writeRaw(settingsPath(), JSON.stringify({ little_coder: ns }));
+      const { remote, url } = readWebUiStatus();
+      expect(url).toBe(`http://127.0.0.1:${WEBUI_PORT}`);
+      expect(remote).toBe(
+        ns.web_ui_password_hash === recB || ns.web_ui_password_hash === recC,
+      );
+    }
   });
 
   it("never reports a dead member as live", async () => {

@@ -111,10 +111,12 @@ import {
   OWNER_RENEWAL_THRESHOLD_MS,
 } from "../_shared/webui-state.mjs";
 import extensionFactory, {
+  DETACH_TEARDOWN_MS,
   TICK_MS,
   OWNER_MISMATCH_GRACE,
   MY_MEMBER_TOKEN,
   resolveWorkflowRunState,
+  __resetFleetForTests,
 } from "./index";
 import * as dl from "../_shared/delegation-log.js";
 import {
@@ -319,7 +321,7 @@ beforeEach(() => {
   }
 });
 
-afterEach(() => {
+afterEach(async () => {
   if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
   if (prevSubagent === undefined) delete process.env.LITTLE_CODER_SUBAGENT;
@@ -336,6 +338,10 @@ afterEach(() => {
     const p = tmpRoots.pop()!;
     rmSync(p, { recursive: true, force: true });
   }
+  // Deterministic module-scope fleet teardown: a failed test (e.g. one
+  // that aborted before its /quit) must not leak timers, ownership
+  // latches, or handles into the next test.
+  await __resetFleetForTests();
 });
 
 describe("webui extension factory", () => {
@@ -829,7 +835,7 @@ describe("webui extension factory", () => {
       makeSessionCtx({ notify: clearNotify }) as never,
     );
     expect(String(clearNotify.mock.calls[0][0])).toBe(
-      "web UI password cleared",
+      "web UI password cleared (the dashboard re-binds to 127.0.0.1 loopback within ~1 s)",
     );
     const raw2 = readFileSync(settingsPath(), "utf-8");
     expect(raw2).not.toContain("web_ui_password_hash");
@@ -1168,38 +1174,77 @@ describe("webui extension factory", () => {
     await fireSessionShutdown(handlers);
   });
 
-  it("survives in-process session replacement (/new): no latch, no stopAll, member re-registered, opsPoll alive", async () => {
+  it("survives in-process session replacement (/resume): factory re-runs, stale ctx never touched, fleet state carries over", async () => {
+    // THE /resume crash regression: pi RE-RUNS the extension factory for
+    // the new session (the old instance's session_shutdown fires first,
+    // reason "resume"), and the old session's extension runtime is
+    // INVALIDATED — using its retained ctx throws "stale ctx". The old
+    // code's per-instance 5 s tick kept reading the old instance's
+    // retained ctx on its next fire → uncaught throw → process death.
+    // The fleet state must live at module scope (shared across factory
+    // invocations), and every ctx/pi access must go through the CURRENT
+    // instance — so this test ARMS the old crash site (A's ctx) to throw.
     enableWebUi();
     rpcMocks.close.mockClear();
-    // Stub the owner health probe: the server is MOCKED (nothing listens on
-    // 15151), so without this, 3 consecutive ticks would close+restart the
-    // server on their own and mask the shutdown-branch behavior under test.
+    // Stub the owner health probe: the server is MOCKED (nothing listens
+    // on 15151), so without this, 3 consecutive ticks would close+restart
+    // the server on their own.
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
       ok: true,
       json: async () => ({ ok: true, ownerPid: process.pid }),
     } as never);
-    // Deterministic kick for the 500 ms ops poll.
+    // Deterministic kicks for the 500 ms ops poll and the 5 s tick.
     const intervalSpy = vi.spyOn(globalThis, "setInterval");
-    const { pi, handlers, piAsFactoryArg } = makeMockPi();
-    extensionFactory(piAsFactoryArg);
-    await fireSessionStart(
-      handlers,
-      makeSessionCtx({ sessionFile: "/s/1.jsonl" }),
-    );
+    const latestInterval = (delay: number) => {
+      for (let i = intervalSpy.mock.calls.length - 1; i >= 0; i--) {
+        const [fn, d] = intervalSpy.mock.calls[i];
+        if (d === delay) return fn as unknown as () => void;
+      }
+      return undefined;
+    };
+
+    // ── session A (the session being resumed from) ──
+    const {
+      pi: piA,
+      handlers: handlersA,
+      piAsFactoryArg: factoryArgA,
+    } = makeMockPi();
+    const ctxA = makeSessionCtx({ sessionFile: "/s/1.jsonl" });
+    extensionFactory(factoryArgA);
+    await fireSessionStart(handlersA, ctxA);
     await until(() => !!readState()?.owner, 3000, "ownership");
     const firstHandle = (await startMock.mock.results[0].value) as {
       close: () => void;
     };
 
-    // THE BUG (/new in the owner terminal): in-process replacement must do
-    // NOTHING — no latch, no stopAll, no removeMember.
-    await fireSessionShutdown(handlers, "new");
-    // The new session starts with a NEW sessionFile.
+    // The replacement: pi shuts the old session down (reason "resume") …
+    await fireSessionShutdown(handlersA, "resume");
+    // … and the old session's extension runtime is invalidated. Arm the
+    // exact crash site: any read of A's retained ctx's session manager
+    // throws, as it does in pi (ExtensionRunner.assertActive).
+    let staleCtxTouches = 0;
+    for (const key of ["getSessionFile", "getSessionName"] as const) {
+      (ctxA.sessionManager as unknown as Record<string, unknown>)[key] = () => {
+        staleCtxTouches += 1;
+        throw new Error(
+          "This extension ctx is stale after session replacement or reload",
+        );
+      };
+    }
+
+    // … and RE-RUNS THE FACTORY for the successor session.
+    const {
+      pi: piB,
+      handlers: handlersB,
+      piAsFactoryArg: factoryArgB,
+    } = makeMockPi();
+    extensionFactory(factoryArgB);
     await fireSessionStart(
-      handlers,
+      handlersB,
       makeSessionCtx({ sessionFile: "/s/2.jsonl" }),
     );
-    // The session_start tick re-registers the member with the new sessionFile.
+
+    // The successor's tick re-registers the member with the NEW sessionFile.
     await until(
       () => {
         const st = readState();
@@ -1211,36 +1256,44 @@ describe("webui extension factory", () => {
       3000,
       "member re-registered with new sessionFile",
     );
-    // Server RUNNING: the original handle was never closed …
+    // The fleet state (module scope) carried over: the SAME server handle
+    // was never closed, no stopAll happened (RPC manager not closed), and
+    // the owner entry is still ours …
     expect(firstHandle.close).not.toHaveBeenCalled();
-    // … and no stopAll happened (the RPC child manager was not closed).
     expect(rpcMocks.close).not.toHaveBeenCalled();
-    expect(!!readState()?.owner).toBe(true);
+    expect((readState()?.owner as { pid: number } | null)?.pid).toBe(
+      process.pid,
+    );
 
-    // opsPoll still alive: a queued send op is consumed (no shuttingDown latch).
-    // Token = this extension's own (the member entry was registered with it).
+    // … and the 5 s tick keeps running WITHOUT touching A's (stale) ctx:
+    // kick it a few times (the crash was an uncaught throw from this
+    // interval callback) and give the async ticks a beat to run.
+    const tickCb = latestInterval(5000);
+    expect(tickCb).toBeDefined();
+    for (let i = 0; i < 3; i++) tickCb!();
+    await sleep(20); // settle: let any in-flight tick finish
+    expect(staleCtxTouches).toBe(0);
+
+    // Ops are delivered through the NEW instance's pi (A's pi is retired).
     const q = await queueOp(
       process.pid,
-      { op: "send", text: "still alive" },
+      { op: "send", text: "after-resume" },
       { token: MY_MEMBER_TOKEN },
     );
     expect(q).toEqual({ ok: true });
-    let opsCb: (() => void) | undefined;
-    for (let i = intervalSpy.mock.calls.length - 1; i >= 0; i--) {
-      const [fn, delay] = intervalSpy.mock.calls[i];
-      if (delay === 500) opsCb = fn as unknown as () => void;
-    }
+    const opsCb = latestInterval(500);
     expect(opsCb).toBeDefined();
     opsCb!();
     await until(
-      () => pi.sendUserMessage.mock.calls.length > 0,
+      () => piB.sendUserMessage.mock.calls.length > 0,
       2000,
-      "sendUserMessage call",
+      "sendUserMessage via the NEW instance",
     );
-    expect(pi.sendUserMessage).toHaveBeenCalledWith("still alive", undefined);
+    expect(piB.sendUserMessage).toHaveBeenCalledWith("after-resume", undefined);
+    expect(piA.sendUserMessage).not.toHaveBeenCalled();
 
     // A REAL quit still latches: server closed + member removed.
-    await fireSessionShutdown(handlers, "quit");
+    await fireSessionShutdown(handlersB, "quit");
     expect(firstHandle.close).toHaveBeenCalled();
     await until(() => {
       const s = readState();
@@ -1255,6 +1308,115 @@ describe("webui extension factory", () => {
     fetchSpy.mockRestore();
   });
 
+  it("detached module scope with no successor tears the fleet down (cross-cwd re-import)", async () => {
+    enableWebUi();
+    rpcMocks.close.mockClear();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, ownerPid: process.pid }),
+    } as never);
+    const { handlers, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    await until(() => !!readState()?.owner, 3000, "ownership");
+    const firstHandle = (await startMock.mock.results[0].value) as {
+      close: () => void;
+    };
+
+    // Detach (a cross-cwd switch: pi RE-IMPORTS the module, so no
+    // successor factory call will ever session_start in THIS scope).
+    const timeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    await fireSessionShutdown(handlers, "resume");
+    let watchdog: (() => void) | undefined;
+    for (let i = timeoutSpy.mock.calls.length - 1; i >= 0; i--) {
+      const [fn, delay] = timeoutSpy.mock.calls[i];
+      if (delay === DETACH_TEARDOWN_MS) watchdog = fn as unknown as () => void;
+    }
+    timeoutSpy.mockRestore();
+    expect(watchdog).toBeDefined();
+
+    // No successor attached → the watchdog tears the fleet down: server
+    // + children closed, ownership released so the fresh module scope
+    // re-claims.
+    watchdog!();
+    await until(
+      () => firstHandle.close.mock.calls.length > 0,
+      2000,
+      "watchdog server close",
+    );
+    expect(rpcMocks.close).toHaveBeenCalled();
+    await until(
+      () => (readState()?.owner ?? null) === null,
+      2000,
+      "ownership released",
+    );
+    // Idempotent: a second fire is a no-op.
+    watchdog!();
+    await fireSessionShutdown(handlers, "quit");
+    fetchSpy.mockRestore();
+  });
+
+  it("a successor re-attach cancels the detach watchdog (same-cwd replacement)", async () => {
+    enableWebUi();
+    rpcMocks.close.mockClear();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, ownerPid: process.pid }),
+    } as never);
+    const a = makeMockPi();
+    extensionFactory(a.piAsFactoryArg);
+    await fireSessionStart(a.handlers, makeSessionCtx());
+    await until(() => !!readState()?.owner, 3000, "ownership");
+    const firstHandle = (await startMock.mock.results[0].value) as {
+      close: () => void;
+    };
+    const timeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    await fireSessionShutdown(a.handlers, "resume");
+    let watchdog: (() => void) | undefined;
+    for (let i = timeoutSpy.mock.calls.length - 1; i >= 0; i--) {
+      const [fn, delay] = timeoutSpy.mock.calls[i];
+      if (delay === DETACH_TEARDOWN_MS) watchdog = fn as unknown as () => void;
+    }
+    timeoutSpy.mockRestore();
+    expect(watchdog).toBeDefined();
+
+    // The successor (a NEW factory instance, like pi does) re-attaches.
+    const b = makeMockPi();
+    extensionFactory(b.piAsFactoryArg);
+    await fireSessionStart(
+      b.handlers,
+      makeSessionCtx({ sessionFile: "/s/2.jsonl" }),
+    );
+    await until(
+      () => {
+        const st = readState();
+        const m = (
+          st?.members as Array<Record<string, unknown>> | undefined
+        )?.find((mm) => mm.pid === process.pid);
+        return m?.sessionFile === "/s/2.jsonl";
+      },
+      3000,
+      "successor re-registered",
+    );
+    // Fire the (cleared) watchdog callback directly: the guard sees the
+    // live successor and no-ops — the fleet survives.
+    watchdog!();
+    await sleep(20); // settle window
+    expect(firstHandle.close).not.toHaveBeenCalled();
+    expect(rpcMocks.close).not.toHaveBeenCalled();
+    await fireSessionShutdown(b.handlers, "quit");
+    fetchSpy.mockRestore();
+  });
+
+  it("MY_MEMBER_TOKEN is process-stable across module re-imports (/reload)", async () => {
+    // pi RE-IMPORTS this module on /reload: the token must NOT rotate — a
+    // rotation would look to every spawned web child like the owner's pid
+    // was recycled (their owner-liveness check keys on pid + token), and
+    // 30 s after the re-import every child would shut itself down.
+    vi.resetModules();
+    const fresh = (await import("./index")) as { MY_MEMBER_TOKEN: string };
+    expect(fresh.MY_MEMBER_TOKEN).toBe(MY_MEMBER_TOKEN);
+  });
   it("steps down (stopAll: server + children closed) when assertOwner says owner-live", async () => {
     enableWebUi();
     rpcMocks.close.mockClear();
@@ -1378,7 +1540,7 @@ describe("webui extension factory", () => {
 
   it.each([
     ["quit", true],
-    ["reload", false],
+    ["reload", true],
     ["new", false],
     ["resume", false],
     ["fork", false],
@@ -1415,18 +1577,22 @@ describe("webui extension factory", () => {
       await fireSessionShutdown(handlers, reason);
     }
     if (shouldStop) {
-      // quit: the only reason that latches + stops everything.
+      // quit / reload: the terminal reasons — latch + stop everything
+      // (quit releases nothing: death-driven reaping; reload releases so
+      // the fresh module scope re-claims).
       await until(
         () => firstHandle.close.mock.calls.length > 0,
         2000,
-        "server close (quit)",
+        "server close (terminal shutdown)",
       );
       expect(rpcMocks.close).toHaveBeenCalled();
     } else {
-      // non-quit (in-process replacement OR malformed): no latch, no
-      // stopAll — the server stays up for the new session. The handler is
-      // fully awaited above; a short beat keeps the negative assertion
-      // from racing a stray late timer without depending on it.
+      // detach (in-process replacement OR malformed): no latch, no
+      // stopAll — the server stays up for the successor session (the
+      // module-scope fleet state survives; the successor's session_start
+      // re-points it). The handler is fully awaited above; a short beat
+      // keeps the negative assertion from racing a stray late timer
+      // without depending on it.
       await sleep(10); // settle window
       expect(firstHandle.close).not.toHaveBeenCalled();
       expect(rpcMocks.close).not.toHaveBeenCalled();

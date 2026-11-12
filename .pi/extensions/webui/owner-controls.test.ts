@@ -42,7 +42,10 @@ function fakePi() {
 describe("owner controls", () => {
   it("lists models with the current highlighted", async () => {
     const { pi, ctx } = fakePi();
-    const oc = createOwnerControls(pi as never, () => ctx);
+    const oc = createOwnerControls(
+      () => pi as never,
+      () => ctx,
+    );
     const { models, current } = await oc.listModels();
     expect(models).toHaveLength(2);
     expect(current).toMatchObject({ provider: "llamacpp", id: "Qwen-Alt" });
@@ -50,7 +53,10 @@ describe("owner controls", () => {
 
   it("setModel resolves an available model and rejects unknown ones", async () => {
     const { pi, ctx } = fakePi();
-    const oc = createOwnerControls(pi as never, () => ctx);
+    const oc = createOwnerControls(
+      () => pi as never,
+      () => ctx,
+    );
     await expect(oc.setModel("llamacpp", "Qwen-Fast")).resolves.toMatchObject({
       ok: true,
     });
@@ -61,7 +67,10 @@ describe("owner controls", () => {
 
   it("get/set thinking level with validation", () => {
     const { pi, ctx } = fakePi();
-    const oc = createOwnerControls(pi as never, () => ctx);
+    const oc = createOwnerControls(
+      () => pi as never,
+      () => ctx,
+    );
     expect(oc.getThinking()).toMatchObject({ level: "medium" });
     expect(oc.getThinking().levels).toEqual([...THINKING_LEVELS]);
     expect(oc.setThinking("low")).toMatchObject({ level: "low" });
@@ -72,7 +81,10 @@ describe("owner controls", () => {
 
   it("get/set tools with validation against the tool set", () => {
     const { pi, ctx } = fakePi();
-    const oc = createOwnerControls(pi as never, () => ctx);
+    const oc = createOwnerControls(
+      () => pi as never,
+      () => ctx,
+    );
     expect(oc.getTools()).toMatchObject({ active: ["read", "bash"] });
     expect(oc.setTools(["read", "edit"])).toMatchObject({
       active: ["read", "edit"],
@@ -82,7 +94,10 @@ describe("owner controls", () => {
 
   it("rename, compact, stop, usage, isIdle", () => {
     const { pi, ctx } = fakePi();
-    const oc = createOwnerControls(pi as never, () => ctx);
+    const oc = createOwnerControls(
+      () => pi as never,
+      () => ctx,
+    );
     expect(oc.rename("my session")).toEqual({ ok: true });
     expect(pi._name).toBe("my session");
     oc.compact();
@@ -93,7 +108,10 @@ describe("owner controls", () => {
 
   it("commands() merges runtime + builtin palette", () => {
     const { pi, ctx } = fakePi();
-    const oc = createOwnerControls(pi as never, () => ctx);
+    const oc = createOwnerControls(
+      () => pi as never,
+      () => ctx,
+    );
     const palette = oc.commands();
     const names = new Set(palette.map((p) => p.name));
     expect(names.has("myext")).toBe(true);
@@ -104,11 +122,29 @@ describe("owner controls", () => {
 
   it("throws a clear error when the session is not ready (no ctx)", async () => {
     const { pi } = fakePi();
-    const oc = createOwnerControls(pi as never, () => null);
+    const oc = createOwnerControls(
+      () => pi as never,
+      () => null,
+    );
     await expect(oc.listModels()).rejects.toThrow(/session not ready/);
     expect(() => oc.stop()).toThrow(/session not ready/);
     // isIdle/usage degrade gracefully instead of throwing
     expect(oc.isIdle()).toBe(true);
     expect(oc.usage()).toBeNull();
+  });
+
+  it("throws a clear error when detached (no current pi facade)", async () => {
+    const { ctx } = fakePi();
+    const oc = createOwnerControls(
+      () => null,
+      () => ctx,
+    );
+    await expect(oc.setModel("llamacpp", "Qwen-Alt")).rejects.toThrow(
+      /session not ready/,
+    );
+    expect(() => oc.getThinking()).toThrow(/session not ready/);
+    // ctx-backed controls still work with a live ctx; commands() degrades
+    expect(oc.compact()).toEqual({ ok: true });
+    expect(oc.commands().length).toBeGreaterThan(0);
   });
 });
