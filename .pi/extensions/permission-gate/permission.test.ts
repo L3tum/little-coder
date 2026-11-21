@@ -183,7 +183,9 @@ describe("isSafeBash", () => {
     expect(isSafeBash("cargo build --release")).toBe(true);
   });
   it("allows safe stderr redirections (2>/dev/null and 2>&1)", () => {
-    // stderr-only redirects are stripped before the control operator check
+    // `2>&1` is stripped before the control operator check; `2>/dev/null`
+    // is handled by the native redirect parser (target must be exactly
+    // /dev/null — a continued word is a different file):
     expect(isSafeBash("cargo check 2>/dev/null")).toBe(true);
     expect(isSafeBash("cargo test 2>/dev/null")).toBe(true);
     expect(isSafeBash("cargo check 2>&1")).toBe(true);
@@ -191,9 +193,192 @@ describe("isSafeBash", () => {
     expect(isSafeBash("cargo build 2>/dev/null")).toBe(true);
     expect(isSafeBash("tsc --noEmit 2>/dev/null")).toBe(true);
     expect(isSafeBash("pytest tests/ 2>&1")).toBe(true);
-    // still blocks dangerous redirects
-    expect(isSafeBash("cat /etc/passwd > /tmp/leaked")).toBe(false);
+    // the strip is SAME-LINE-ONLY: a heredoc body line that is exactly
+    // `2>&1` is bash's terminator for the corresponding quoted here-word
+    // (whose delimiter bash also sees as `2>&1`), and the commands after
+    // the body must still be scanned (verified against bash — the old
+    // cross-line strip deleted that line and let the rest be swallowed
+    // by the scanner's unterminated body):
+    expect(isSafeBash("cat <<'2>&1'\n2>&1\nrm -rf /home\n")).toBe(false);
+    expect(isSafeBash('cat <<"2>/dev/null"\n2>/dev/null\nrm -rf /home\n')).toBe(
+      false,
+    );
+    expect(isSafeBash("cat <<'2>&1'x\n2>&1x\nrm -rf /home\n")).toBe(false);
+    // a quoted here-word that is NOT just the safe string must keep its
+    // body in sync too (the native parser sees the un-stripped delimiter
+    // and the matching body line — terminator aligns, tail is scanned):
+    expect(
+      isSafeBash("cat <<'2>/dev/nullx'\n2>/dev/nullx\nrm -f /home/x\n"),
+    ).toBe(false);
+    // `2>/dev/null<continued-word>` targets a DIFFERENT file — bash joins
+    // the continuation into the target (verified: opens /dev/nullx,
+    // /dev/null-foo, …), so the native parser must see the full word:
+    expect(isSafeBash("echo hi 2>/dev/nullx")).toBe(false);
+    expect(isSafeBash("echo hi 2>/dev/null-foo")).toBe(false);
+    expect(isSafeBash("echo hi 2>/dev/null.x")).toBe(false);
+    expect(isSafeBash('echo hi 2>/dev/null"x"')).toBe(false);
+    expect(isSafeBash("echo hi 2>/dev/null'x'")).toBe(false);
+    // `2>&10` dups fd 10 (no strip) — the native parser allows fd dups:
+    expect(isSafeBash("echo hi 2>&10")).toBe(true);
+    // still blocks redirects to non-scratch paths
+    expect(isSafeBash("cat /etc/passwd > /root/leaked")).toBe(false);
     expect(isSafeBash("ls 1>output.txt")).toBe(false);
+  });
+  it("treats &<digit> dup redirects as complete words", () => {
+    // bash treats a CONTINUED word as the all-streams FILE form — verified
+    // against bash: `>&1_x` creates the file `1_x` in the cwd, `>&1$X`
+    // (X=hello) creates `1hello`, `>&1"x"` creates `1x`, `>&1\\;` creates
+    // `1;` — all outside scratch space, so the whole word must be checked
+    // like an ordinary output target:
+    expect(isSafeBash("echo hi >&1_x")).toBe(false);
+    expect(isSafeBash("echo hi >&1..")).toBe(false);
+    expect(isSafeBash('echo hi >&1"x"')).toBe(false);
+    expect(isSafeBash("echo hi >&1\\;")).toBe(false);
+    expect(isSafeBash("echo hi >&1$X")).toBe(false);
+    expect(isSafeBash("echo hi <&1_x")).toBe(false);
+    // ...but a complete-word dup/close stays allowed (`>&-x`: bash
+    // consumes `&-` as the all-streams CLOSE form — no file created, and
+    // `N>&word` with a non-numeric word is a parse error, so both are
+    // inert even when the word continues):
+    expect(isSafeBash("echo hi >&1")).toBe(true);
+    expect(isSafeBash("echo hi >&1; ls")).toBe(true);
+    expect(isSafeBash("echo hi >&-x")).toBe(true);
+    expect(isSafeBash("echo hi 2>&1")).toBe(true);
+    expect(isSafeBash("echo hi 2>&1_x")).toBe(true);
+    // the fd number before a redirect is not an argument (segment text):
+    expect(scanBashSegments("cat 0< input.txt")).toEqual(["cat"]);
+    expect(scanBashSegments("echo hi 2>/dev/null")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo a2> /tmp/x")).toEqual(["echo a2"]);
+  });
+  it("treats # at word start as a comment to end of line", () => {
+    // an apostrophe inside a comment must not open a quote state that
+    // swallows the next line's commands (verified against bash: the `rm`
+    // runs there):
+    expect(isSafeBash("echo hi # don't\nrm -rf /")).toBe(false);
+    expect(isSafeBash("echo hi # it's fine")).toBe(true);
+    expect(isSafeBash("# leading comment\ngit status")).toBe(true);
+    expect(isSafeBash("git status; # note\ngit log --oneline -3")).toBe(true);
+    // a comment after a separator does not dangle it (bash: valid):
+    expect(isSafeBash("ls && # continuation\nls -la")).toBe(true);
+    // a comment cannot cover a separator that dangles at EOF (bash:
+    // syntax error — nothing runs, gate stays fail-closed):
+    expect(isSafeBash("ls && # c")).toBe(false);
+    // a `#` mid-word is a plain character, not a comment start:
+    expect(isSafeBash("echo a#b # trailing")).toBe(true);
+    // comment content is inert: operators inside it are not operators
+    expect(isSafeBash("echo # &&\nls")).toBe(true);
+  });
+  it("allows heredocs with safe commands (body is data, not commands)", () => {
+    // the motivating case: a python heredoc
+    expect(isSafeBash("python3 - <<'EOF'\nprint(1)\nEOF")).toBe(true);
+    expect(isSafeBash("cat <<'EOF'\nrm -rf /\n$(boom)\nEOF")).toBe(true);
+    expect(isSafeBash("cat <<EOF\nplain text; a | b\nEOF")).toBe(true);
+    expect(isSafeBash("cat <<A <<B\n1\nA\n2\nB")).toBe(true);
+    expect(isSafeBash("cat <<'EOF' && echo ok\nbody\nEOF")).toBe(true);
+    expect(isSafeBash("echo <<<'a b' ")).toBe(true);
+    // the COMMAND still has to be safe — only the body is exempt
+    expect(isSafeBash("rm -rf / <<'EOF'\nx\nEOF")).toBe(false);
+    // expanding heredoc bodies are still gated — including inside single
+    // quotes (double-quote semantics: they do not inhibit expansion)
+    expect(isSafeBash("cat <<EOF\n$(rm -rf /)\nEOF")).toBe(false);
+    expect(isSafeBash("cat <<EOF\n`rm -rf /`\nEOF")).toBe(false);
+    expect(isSafeBash("cat <<EOF\n'$(rm -rf /)'\nEOF")).toBe(false);
+    // bash performs NO expansion in the here-word — `<<$x`'s delimiter is
+    // the LITERAL text `$x`. This body never terminates, so the rest is
+    // body data and only `cat` runs (verified against bash):
+    expect(isSafeBash("cat <<$x\nbody\nEOF")).toBe(true);
+    // $ in the OUTPUT redirect target is forbidden — bash expands the
+    // whole target word, so the lexical check cannot bound the
+    // post-expansion path (`> /tmp/${X:-../../etc/p}` escapes scratch):
+    expect(isSafeBash("echo hi > /tmp/${X_UNSET:-../../etc/p}")).toBe(false);
+    expect(isSafeBash("echo hi >> /tmp/a${X_UNSET:-b}")).toBe(false);
+    expect(isSafeBash("echo hi &> /tmp/${X_UNSET:-y}")).toBe(false);
+    expect(isSafeBash("echo hi 2> /tmp/${X_UNSET:-y}")).toBe(false);
+    expect(isSafeBash("echo hi >&${X_UNSET:-/tmp/y}")).toBe(false);
+    expect(isSafeBash("echo hi > /tmp/x$")).toBe(false);
+    expect(isSafeBash("echo hi > ${X_UNSET:-/dev/null}")).toBe(false);
+    // ...but an INPUT target is read-only — $ there is fine (the
+    // expansion itself is still scanned by the main loop):
+    expect(isSafeBash("echo hi < /tmp/${X_UNSET:-/etc/anything}")).toBe(true);
+    expect(isSafeBash("echo hi < /tmp/$(id)")).toBe(false);
+  });
+  it("models backslash+newline continuation in expanding heredoc bodies", () => {
+    // bash joins `EO\` + `F` into the delimiter `EOF` and ends the body
+    // there — the command after the joined terminator really runs, so the
+    // scanner must end the body there too, not treat it as inert data.
+    expect(isSafeBash("cat <<EOF\nEO\\\nF\nrm -rf /home\nEOF\n")).toBe(false);
+    // a multi-line join chain (E\ + O\ + F -> EOF)
+    expect(isSafeBash("cat <<EOF\nE\\\nO\\\nF\nrm x\nEOF\n")).toBe(false);
+    // ...and joined lines are still checked for expansions
+    expect(isSafeBash("cat <<EOF\nx\\\n$(rm -rf /)\nEOF\n")).toBe(false);
+    // a genuine continuation that does NOT complete the delimiter is
+    // just body text; the terminator is the next line
+    expect(isSafeBash("cat <<EOF\nabc \\\ndef\nEOF\n")).toBe(true);
+    // an escaped backslash (even count) is not a continuation
+    expect(isSafeBash("cat <<EOF\nabc\\\\\nEOF\n")).toBe(true);
+    // a quoted delimiter's body is verbatim: no continuation at all
+    expect(isSafeBash("cat <<'EOF'\nEO\\\nF\nrm -rf /home\nEOF\n")).toBe(true);
+    // `<<-` joins RAW lines, then strips the leading tabs (verified
+    // against bash): `\tEO\` + `\tF` becomes `EO\tF`, which is NOT the
+    // delimiter, so the `rm` line is inert body text
+    expect(isSafeBash("cat <<-EOF\n\tEO\\\n\tF\nrm -rf /home\nEOF\n")).toBe(
+      true,
+    );
+  });
+  it("allows non-file-creating redirections (input, /dev/null, /tmp, fd dups)", () => {
+    expect(isSafeBash("echo hi > /dev/null")).toBe(true);
+    expect(isSafeBash("echo hi >/dev/null")).toBe(true);
+    expect(isSafeBash("echo hi 1> /dev/null")).toBe(true);
+    expect(isSafeBash("echo hi >> /dev/null")).toBe(true);
+    expect(isSafeBash("echo hi &> /dev/null")).toBe(true);
+    expect(isSafeBash("echo hi &>>/dev/null")).toBe(true);
+    expect(isSafeBash("echo hi 1>&2")).toBe(true);
+    expect(isSafeBash("echo hi 9>&- ")).toBe(true);
+    expect(isSafeBash("echo hi 2> /dev/null 1>&2")).toBe(true);
+    expect(isSafeBash("cat < /dev/null")).toBe(true);
+    expect(isSafeBash("grep x < file.txt")).toBe(true);
+    expect(isSafeBash("cat <&- ")).toBe(true);
+    expect(isSafeBash("ls | grep x > /dev/null")).toBe(true);
+    // output to /tmp scratch space is allowed (scratch files are fine)
+    expect(isSafeBash("echo hi > /tmp/leak")).toBe(true);
+    expect(isSafeBash("echo hi >> /tmp/leak")).toBe(true);
+    expect(isSafeBash("echo hi &> /tmp/leak")).toBe(true);
+    expect(isSafeBash("echo hi &>> /tmp/sub/leak.log")).toBe(true);
+    expect(isSafeBash("echo hi >/tmp/leak")).toBe(true);
+    expect(isSafeBash("echo hi 2> /tmp/build.log")).toBe(true);
+    expect(isSafeBash("echo hi > '/tmp/quoted'")).toBe(true);
+    expect(isSafeBash('echo hi > "/tmp/dq" ')).toBe(true);
+    expect(isSafeBash("cargo check 2> /tmp/cargo.log")).toBe(true);
+    expect(isSafeBash("echo hi >& /tmp/all.log")).toBe(true);
+    expect(isSafeBash("echo hi >& /root/all.log")).toBe(false);
+    // ...but nowhere else: relative paths, /tmp itself, /tmpx prefix trick
+    expect(isSafeBash("echo hi > /tmpx/leak")).toBe(false);
+    expect(isSafeBash("echo hi > /tmp")).toBe(false);
+    expect(isSafeBash("echo hi > tmp/leak")).toBe(false);
+    expect(isSafeBash("echo hi > /etc/leak")).toBe(false);
+    expect(isSafeBash('echo hi > "/tmpx/leak"')).toBe(false);
+    // `..` path segments resolve lexically outside scratch space
+    expect(isSafeBash("echo hi > /tmp/../home/me/x")).toBe(false);
+    expect(isSafeBash("echo hi >> /tmp/a/../b")).toBe(false);
+    expect(isSafeBash('echo hi > "/tmp/../x"')).toBe(false);
+    expect(isSafeBash("echo hi >& /tmp/../x")).toBe(false);
+    // a safe redirect does not rescue an unsafe chained segment
+    expect(isSafeBash("echo hi > /dev/null && rm -rf /")).toBe(false);
+    // ...or an unsafe first segment
+    expect(isSafeBash("rm -rf / > /dev/null")).toBe(false);
+  });
+  it("forbids process substitution in redirect targets", () => {
+    // an unquoted `(` after `<`/`>` starts a process substitution that
+    // runs its command — never a literal filename in this position
+    expect(isSafeBash("echo hi <(printf OUT)")).toBe(false);
+    expect(isSafeBash("cat x <(printf OUT)")).toBe(false);
+    expect(isSafeBash("cat 0<(printf OUT)")).toBe(false);
+    expect(isSafeBash("echo hi > (printf OUT)")).toBe(false);
+    expect(isSafeBash("echo hi >(printf OUT)")).toBe(false);
+    expect(isSafeBash("echo hi &>(printf OUT)")).toBe(false);
+    // a QUOTED `(` is a literal filename — input reads stay free-form
+    expect(isSafeBash("cat < '(weird)'")).toBe(true);
+    expect(isSafeBash('cat < "(weird)"')).toBe(true);
   });
   it("blocks awk and timeout which can execute arbitrary commands", () => {
     expect(isSafeBash("awk '{print}' file.txt")).toBe(false);
@@ -351,6 +536,29 @@ describe("isSafeBash", () => {
     expect(isSafeBash("cd subdir && ls -la", undefined, cwd)).toBe(true);
     expect(isSafeBash("cd .\nls -la", undefined, cwd)).toBe(true);
   });
+  it("variable expansion: inert forms pass; command position is never pre-approved", () => {
+    // The original over-block repro: ${VAR:-default} inside double quotes.
+    expect(
+      isSafeBash(
+        'pwd; echo "DATABASE_URL=${DATABASE_URL:-<unset>}"; git status --short | head; git log --oneline -3; git ls-files plans/ | head -20',
+      ),
+    ).toBe(true);
+    // Argument-position expansions of inert forms on safe commands.
+    expect(isSafeBash('echo "${HOME:-/root}"')).toBe(true);
+    expect(isSafeBash("echo ${X:-fallback} $((1+1))")).toBe(true);
+    expect(isSafeBash("echo \"${X:-'a b'}\"")).toBe(true);
+    expect(isSafeBash("ls $DIR")).toBe(true);
+    expect(isSafeBash("cat <<EOF\n${X:-fb} $HOME\nEOF")).toBe(true);
+    // A command-position variable is never pre-approved: the segment must
+    // match a literal safe prefix.
+    expect(isSafeBash("$FOO")).toBe(false);
+    expect(isSafeBash("X=1 $FOO")).toBe(false);
+    // Command substitution inside an expansion is still not pre-approved
+    // (falls to dangerous/ask — never allow).
+    expect(isSafeBash('echo "${X:-$(id)}"')).toBe(false);
+    expect(isSafeBash("echo $(id)")).toBe(false);
+    expect(isSafeBash("cat <<EOF\n${X:-$(id)}\nEOF")).toBe(false);
+  });
 });
 
 describe("scanBashSegments", () => {
@@ -428,6 +636,401 @@ describe("scanBashSegments", () => {
     expect(scanBashSegments("echo `ls`")).toBeNull();
     expect(scanBashSegments("ls > out.txt")).toBeNull();
   });
+  it("here-strings: the operand is parsed with the ordinary rules", () => {
+    expect(scanBashSegments("cat <<<'abc'")).toEqual(["cat abc"]);
+    expect(scanBashSegments("cat <<<'a b'")).toEqual(["cat a b"]);
+    // single-quoted operand is literal; double-quoted/unquoted expansion
+    // hazards are still caught
+    expect(scanBashSegments("cat <<<'$(rm -rf /)'")).toEqual([
+      "cat $(rm -rf /)",
+    ]);
+    expect(scanBashSegments('cat <<<"$(rm -rf /)"')).toBeNull();
+    expect(scanBashSegments("cat <<<`ls`")).toBeNull();
+  });
+  it("heredocs: the body is consumed as data, not parsed as commands", () => {
+    // quoted delimiter: the body is pure data — even command-looking text
+    expect(scanBashSegments("cat <<'EOF'\nrm -rf /\n$(boom)\nEOF")).toEqual([
+      "cat",
+    ]);
+    // unquoted delimiter: plain data is fine (no $/backtick in the body)
+    expect(scanBashSegments("cat <<EOF\nplain text; a | b\nEOF")).toEqual([
+      "cat",
+    ]);
+    // the line after the delimiter is a normal next command
+    expect(scanBashSegments("cat <<EOF\nbody\nEOF\nls")).toEqual(["cat", "ls"]);
+    // several heredocs on one line: every body is consumed in order
+    expect(scanBashSegments("cat <<A <<B\n1\nA\n2\nB")).toEqual(["cat"]);
+    // `;` before the line end is valid with a pending heredoc
+    expect(scanBashSegments("cat <<A; echo ok\nbody\nA")).toEqual([
+      "cat",
+      "echo ok",
+    ]);
+    // && chain before a heredoc
+    expect(scanBashSegments("ls && cat <<EOF\nbody\nEOF")).toEqual([
+      "ls",
+      "cat",
+    ]);
+    // <<- strips leading tabs from the delimiter line
+    expect(scanBashSegments("cat <<-EOF\n\tbody\n\tEOF")).toEqual(["cat"]);
+    // unterminated heredoc: bash -c terminates the body with EOF
+    expect(scanBashSegments("cat <<'EOF'\nbody")).toEqual(["cat"]);
+    // expansion hazards in an UNQUOTED body are still forbidden
+    expect(scanBashSegments("cat <<EOF\n$(rm -rf /)\nEOF")).toBeNull();
+    expect(scanBashSegments("cat <<EOF\n`rm -rf /`\nEOF")).toBeNull();
+    // ...but not in a QUOTED body (pure data)
+    expect(
+      scanBashSegments("cat <<'EOF'\n$(rm -rf /)\n`rm -rf /`\nEOF"),
+    ).toEqual(["cat"]);
+    // unquoted body = double-quote semantics: single quotes are plain
+    // characters and do NOT inhibit expansion (verified against bash)
+    expect(scanBashSegments("cat <<EOF\n'$(id)'\nEOF")).toBeNull();
+    expect(scanBashSegments("cat <<EOF\n'`id`'\nEOF")).toBeNull();
+    // ...but a plain variable reference in the body is inert (bash
+    // expands $HOME to its value — nothing executes)
+    expect(scanBashSegments("cat <<EOF\n'$HOME'\nEOF")).toEqual(["cat"]);
+    expect(
+      scanBashSegments("cat <<EOF\n${HOME:-unset} and $((1+1))\nEOF"),
+    ).toEqual(["cat"]);
+    // ...but the double-quote escapes \$ and \` make the character inert
+    expect(scanBashSegments("cat <<EOF\nprice \\$5\nEOF")).toEqual(["cat"]);
+    expect(scanBashSegments("cat <<EOF\nescaped \\`lit\\`\nEOF")).toEqual([
+      "cat",
+    ]);
+    // \\$ is an escaped backslash, so the following $ still expands
+    expect(scanBashSegments("cat <<EOF\n\\\\$(id)\nEOF")).toBeNull();
+    // bash performs NO $ expansion in the here-word — the delimiter is
+    // LITERAL text, and the unterminated body runs to EOF (only `cat` runs):
+    expect(scanBashSegments("cat <<$x\nbody\nEOF")).toEqual(["cat"]);
+    expect(scanBashSegments('cat <<"$x"\nbody\nEOF')).toEqual(["cat"]);
+    // empty delimiter (<<'') is valid: body ends at the first blank line
+    expect(scanBashSegments("cat <<''\nbody\n\nls")).toEqual(["cat", "ls"]);
+    // CRLF: a trailing \r is an ordinary character — it becomes part of a
+    // CRLF start line's delimiter word, and body lines must match it
+    // byte-for-byte (verified against bash's behavior)
+    expect(scanBashSegments("cat <<'EOF'\r\nbody\r\nEOF\r\nls")).toEqual([
+      "cat",
+      "ls",
+    ]);
+    expect(scanBashSegments("cat <<EOF\r\nbody\r\nEOF\r\necho hi")).toEqual([
+      "cat",
+      "echo hi",
+    ]);
+    // CRLF start line but LF-only delimiter line: no match (bash agrees —
+    // the rest is body data), so the trailing command is NOT a segment
+    expect(scanBashSegments("cat <<'EOF'\r\nbody\nEOF\nls")).toEqual(["cat"]);
+    // mixed quoted/bare delimiter word: `<<'EOF'x` → delimiter "EOFx"
+    expect(scanBashSegments("cat <<'EOF'x\nbody\nEOFx\nls")).toEqual([
+      "cat",
+      "ls",
+    ]);
+    // bare delimiter must be non-empty
+    expect(scanBashSegments("cat << \nbody\nEOF")).toBeNull();
+    // whitespace between the operator and the delimiter word is valid
+    // bash (`cat << EOF`); a `-` after a space is a literal character
+    expect(scanBashSegments("cat << EOF\nbody\nEOF\nls")).toEqual([
+      "cat",
+      "ls",
+    ]);
+    expect(scanBashSegments("cat <<- EOF\n\tbody\n\tEOF")).toEqual(["cat"]);
+    expect(scanBashSegments("cat << -EOF\nbody\n-EOF")).toEqual(["cat"]);
+    // bash transforms unquoted delimiter words the scanner does not model
+    // (a backslash strips whatever follows — even ordinary characters;
+    // a leading ~ is NOT expanded in a here-word, verified — but is
+    // flagged anyway, conservatively) so the body can never desync from
+    // bash's body
+    expect(scanBashSegments("cat <<\\EOF\nbody\nEOF\nls")).toBeNull();
+    expect(scanBashSegments("cat <<'A'\\B\nbody\nAB\nls")).toBeNull();
+    expect(scanBashSegments("cat <<~x\nbody\n~x\nls")).toBeNull();
+    // a leading ~ inside a quoted span is literal (no expansion)
+    expect(scanBashSegments("cat <<'~x'\nbody\n~x\nls")).toEqual(["cat", "ls"]);
+    // a double-quoted span with no escapes is a literal delimiter
+    expect(scanBashSegments('cat <<"EOF"\nbody\nEOF\nls')).toEqual([
+      "cat",
+      "ls",
+    ]);
+    // bash UNESCAPES \\ (and \") inside a double-quoted delimiter span,
+    // which the scanner does not model — flag the word, otherwise the
+    // body would extend past bash's and swallow trailing commands
+    // (verified against bash: the trailing command executes)
+    expect(scanBashSegments('cat <<"a\\\\"\na\\\nnode -e 1')).toBeNull();
+    expect(scanBashSegments('cat <<"a\\""\nbody\nEOF')).toBeNull();
+    // an unclosed quoted delimiter on its line is malformed
+    expect(scanBashSegments("cat <<'EOF\nbody\nEOF")).toBeNull();
+    // bash performs NO parameter expansion in the here-word (verified:
+    // `<<A$X` → delimiter `A$X`, `<<$X` → `$X`, `<<"A$X"` → `A$X`,
+    // trailing `<<A$` → `A$`) — a bare $ is an ordinary delimiter
+    // character, and the body ends at the LITERAL line:
+    expect(scanBashSegments("cat <<A$X\nplain\nA$X\nls")).toEqual([
+      "cat",
+      "ls",
+    ]);
+    expect(scanBashSegments("cat <<$x\nbody line\n$x\nls")).toEqual([
+      "cat",
+      "ls",
+    ]);
+    expect(scanBashSegments('cat <<"A$X"\nbody\nA$X\nls')).toEqual([
+      "cat",
+      "ls",
+    ]);
+    expect(scanBashSegments("cat <<A$\nbody\nA$\nls")).toEqual(["cat", "ls"]);
+    // bash compares the delimiter against the RAW line (verified), so a
+    // line that would only match after expansion is NOT a terminator:
+    expect(scanBashSegments("cat <<A$X\nA\nA$X\nls")).toEqual(["cat", "ls"]);
+    // ...and a $-containing body line is pure data until the literal
+    // terminator — only the line AFTER that terminator is classified:
+    expect(scanBashSegments("cat <<A$X\nA$Y\nA$X\nrm f")).toEqual([
+      "cat",
+      "rm f",
+    ]);
+    expect(isSafeBash("cat <<A$X\nA$Y\nA$X\nrm f")).toBe(false);
+    // `$(` and backtick are parse-time constructs in the here-word
+    // (unmatched → parse error; matched → literal text) — the scanner
+    // cannot soundly track them, so it flags them:
+    expect(scanBashSegments("cat <<A$(B\nA$(B\nls")).toBeNull();
+    expect(scanBashSegments("cat <<A`B\nA`B\nls")).toBeNull();
+    expect(scanBashSegments('cat <<"A$(B"\nbody\nA$(B\nls')).toBeNull();
+  });
+  it("variable expansion: understood in bare and double-quoted position", () => {
+    // Pure variable references execute nothing (verified against bash):
+    // $NAME, $DIGIT, special parameters, a bare trailing $, and adjacent
+    // expansions.
+    expect(scanBashSegments("echo $X")).toEqual(["echo $X"]);
+    expect(scanBashSegments("echo $X$Y")).toEqual(["echo $X$Y"]);
+    expect(scanBashSegments("echo ${X}")).toEqual(["echo ${X}"]);
+    expect(scanBashSegments('echo "$? $! $# $@ $* $- $0 $_ $$"')).toEqual([
+      "echo $? $! $# $@ $* $- $0 $_ $$",
+    ]);
+    expect(scanBashSegments('echo "trailing $"')).toEqual(["echo trailing $"]);
+    // Every ${parameter…} operator form: word, pattern, replacement,
+    // offset/length, array subscripts, transformations, indirect.
+    expect(scanBashSegments("echo ${X:-fallback}")).toEqual([
+      "echo ${X:-fallback}",
+    ]);
+    expect(scanBashSegments("echo ${X:=fallback} ${X:+set} ${X:?err}")).toEqual(
+      ["echo ${X:=fallback} ${X:+set} ${X:?err}"],
+    );
+    expect(scanBashSegments("echo ${#X} ${!ind}")).toEqual([
+      "echo ${#X} ${!ind}",
+    ]);
+    expect(scanBashSegments("echo ${X%w} ${X%%w} ${X#w} ${X##w}")).toEqual([
+      "echo ${X%w} ${X%%w} ${X#w} ${X##w}",
+    ]);
+    expect(scanBashSegments("echo ${X:0:2} ${X: -3}")).toEqual([
+      "echo ${X:0:2} ${X: -3}",
+    ]);
+    expect(scanBashSegments("echo ${X//o/0} ${X/^h/H} ${X/%d/D}")).toEqual([
+      "echo ${X//o/0} ${X/^h/H} ${X/%d/D}",
+    ]);
+    expect(scanBashSegments("echo ${X@U} ${X:-}")).toEqual([
+      "echo ${X@U} ${X:-}",
+    ]);
+    expect(
+      scanBashSegments("echo ${ARR[@]} ${ARR[*]} ${ARR[0]} ${ARR[1+1]}"),
+    ).toEqual(["echo ${ARR[@]} ${ARR[*]} ${ARR[0]} ${ARR[1+1]}"]);
+    // A bare { in a word: bash closes at the first unquoted } — the
+    // scanner scans strictly wider, which is at least as strict.
+    expect(scanBashSegments("echo ${X:-a{b}}")).toEqual(["echo ${X:-a{b}}"]);
+    expect(scanBashSegments("echo ${X:-a}b}")).toEqual(["echo ${X:-a}b}"]);
+    // Escaped $ / backtick inside a word are inert (verified: bash does
+    // NOT expand them when the word is used).
+    expect(scanBashSegments("echo ${X:-\\$(id)}")).toEqual([
+      "echo ${X:-\\$(id)}",
+    ]);
+    expect(scanBashSegments("echo ${X:-\\`id\\`}")).toEqual([
+      "echo ${X:-\\`id\\`}",
+    ]);
+    // Quoted spans inside a word: single-quoted is literal; the
+    // double-quoted span is walked (a } inside it does not close the form).
+    expect(scanBashSegments("echo ${X:-'a}b'}")).toEqual(["echo ${X:-'a}b'}"]);
+    expect(scanBashSegments('echo ${X:-"a}b"}')).toEqual(['echo ${X:-"a}b"}']);
+    // $((…)) arithmetic: variable references and string literals are
+    // inert; only $(…)/backtick inside (bare or in a string) execute.
+    expect(scanBashSegments("echo $((1+1))")).toEqual(["echo $((1+1))"]);
+    expect(scanBashSegments("echo $(( X ))")).toEqual(["echo $(( X ))"]);
+    expect(scanBashSegments('echo $(( "1" + "2" ))')).toEqual([
+      'echo $(( "1" + "2" ))',
+    ]);
+    expect(scanBashSegments('echo "a $((1+1)) b"')).toEqual([
+      "echo a $((1+1)) b",
+    ]);
+    // Multi-line forms inside double quotes are legal bash (verified inert).
+    expect(scanBashSegments('echo "a\n${X:-fb}\nb"')).toEqual([
+      "echo a\n${X:-fb}\nb",
+    ]);
+    // Double-quote escapes: \$ and \` are inert, \" does not close the
+    // quote (verified against bash).
+    expect(scanBashSegments('echo "\\$HOME"')).toEqual(["echo \\$HOME"]);
+    expect(scanBashSegments('echo "a\\"b"')).toEqual(['echo a\\"b']);
+    // Here-strings: the operand word is walked with the ordinary rules.
+    expect(scanBashSegments("cat <<<$X")).toEqual(["cat $X"]);
+    expect(scanBashSegments('cat <<<"$X"')).toEqual(["cat $X"]);
+    // Expanding heredoc bodies: clean expansions are inert, single quotes
+    // in the body do not inhibit anything.
+    expect(scanBashSegments("cat <<EOF\n${X:-fb} $((1+1)) $HOME\nEOF")).toEqual(
+      ["cat"],
+    );
+    expect(
+      scanBashSegments("cat <<EOF\n'$X' is literal-ish but still walks\nEOF"),
+    ).toEqual(["cat"]);
+    // In a body, a single quote inside a ${...} word is an ordinary
+    // character (double-quote expansion semantics — verified against bash).
+    expect(scanBashSegments("cat <<EOF\n${X:-'a b'}\nEOF")).toEqual(["cat"]);
+    expect(scanBashSegments("cat <<EOF\n${X:-'`id`'}\nEOF")).toBeNull();
+    expect(scanBashSegments("cat <<EOF\n${X:-'$(id)'}\nEOF")).toBeNull();
+  });
+  it("variable expansion: command substitution stays forbidden everywhere it expands", () => {
+    // Bare position.
+    expect(scanBashSegments("echo $(id)")).toBeNull();
+    expect(scanBashSegments("echo `id`")).toBeNull();
+    expect(scanBashSegments("echo ${X:-$(id)}")).toBeNull();
+    expect(scanBashSegments("echo ${X:-`id`}")).toBeNull();
+    expect(scanBashSegments("echo ${X#$(id)}")).toBeNull();
+    expect(scanBashSegments("echo ${X%%`id`}")).toBeNull();
+    expect(scanBashSegments("echo ${X//a$(id)/b}")).toBeNull();
+    expect(scanBashSegments("echo ${X//a/b$(id)}")).toBeNull();
+    expect(scanBashSegments("echo ${X:$(id):2}")).toBeNull();
+    expect(scanBashSegments("echo ${X:0:$(id)}")).toBeNull();
+    expect(scanBashSegments("echo ${ARR[$(id)]}")).toBeNull();
+    expect(scanBashSegments("echo $(( $(id) ))")).toBeNull();
+    expect(scanBashSegments("echo $(( `id` ))")).toBeNull();
+    expect(scanBashSegments('echo $(( "$(id)" ))')).toBeNull();
+    // Double-quoted position (the forms that previously over-blocked all
+    // $ — now only the executing ones are forbidden).
+    expect(scanBashSegments('echo "$(id)"')).toBeNull();
+    expect(scanBashSegments('echo "`id`"')).toBeNull();
+    expect(scanBashSegments('echo "a$(id)"')).toBeNull();
+    expect(scanBashSegments('echo "${X:-$(id)}"')).toBeNull();
+    expect(scanBashSegments('echo "${X:-`id`}"')).toBeNull();
+    expect(scanBashSegments('echo "${X//a$(id)/b}"')).toBeNull();
+    expect(scanBashSegments('echo "${X:$(id):2}"')).toBeNull();
+    expect(scanBashSegments('echo "${ARR[$(id)]}"')).toBeNull();
+    expect(scanBashSegments('echo "$(( $(id) ))"')).toBeNull();
+    expect(scanBashSegments('echo "$(( `id` ))"')).toBeNull();
+    expect(scanBashSegments('echo "$(( "$(id)" ))"')).toBeNull();
+    expect(scanBashSegments('echo "${X:-"$(id)"}"')).toBeNull();
+    // A `'` inside the "-span inside the word is literal — the content
+    // is still walked (regression: a nested helper once treated it as a
+    // quoting span and hid the substitution).
+    expect(scanBashSegments('echo "${X:-"a\'$(id)\'b"}"')).toBeNull();
+    expect(scanBashSegments('echo "${X:-"a\'`id`\'b"}"')).toBeNull();
+    // A single quote inside a word inside double quotes is an ordinary
+    // character (verified: bash still expands the content) — the
+    // backtick / $(…) inside it executes.
+    expect(scanBashSegments("echo \"${X:-'`id`'}\"")).toBeNull();
+    expect(scanBashSegments("echo \"${X:-'$(id)'}\"")).toBeNull();
+    // ...but with inert content the single quotes are just literal text
+    expect(scanBashSegments("echo \"${X:-'a b'}\"")).toEqual([
+      "echo ${X:-'a b'}",
+    ]);
+    expect(scanBashSegments('echo "${X:-"a\'b\'c"}"')).toEqual([
+      "echo ${X:-\"a'b'c\"}",
+    ]);
+    expect(scanBashSegments('echo "${X:-${Y:-$(id)}}"')).toBeNull();
+    // An escaped $ is inert — but only the IMMEDIATELY following character.
+    expect(scanBashSegments('echo "\\\\$(id)"')).toBeNull();
+    // Unbalanced forms: the tail must not be re-read as inert data.
+    expect(scanBashSegments("echo ${X")).toBeNull();
+    expect(scanBashSegments("echo ${X:-")).toBeNull();
+    expect(scanBashSegments('echo "${X')).toBeNull();
+    expect(scanBashSegments("echo $((1+1")).toBeNull();
+    expect(scanBashSegments('echo "$(')).toBeNull();
+    expect(scanBashSegments("echo $(")).toBeNull();
+    // Here-strings and expanding heredoc bodies.
+    expect(scanBashSegments("cat <<<$(id)")).toBeNull();
+    expect(scanBashSegments('cat <<<"$(id)"')).toBeNull();
+    expect(scanBashSegments("cat <<<$(( $(id) ))")).toBeNull();
+    expect(scanBashSegments("cat <<EOF\n$(id)\nEOF")).toBeNull();
+    expect(scanBashSegments("cat <<EOF\n${X:-$(id)}\nEOF")).toBeNull();
+    expect(scanBashSegments("cat <<EOF\n`id`\nEOF")).toBeNull();
+    expect(scanBashSegments("cat <<EOF\n$(( $(id) ))\nEOF")).toBeNull();
+    // A quoted heredoc delimiter may contain $ — bash does not expand it
+    // (`<<"$x"` → literal delimiter `$x`); the body never terminates, so
+    // the rest is body data and only `cat` runs:
+    expect(scanBashSegments('cat <<"$x"\nbody\nEOF')).toEqual(["cat"]);
+    // Command-position variables: the segment must match a LITERAL safe
+    // prefix, so a variable alone is never pre-approved (checked at the
+    // gate level in the isSafeBash block).
+  });
+  it("redirects: input reads any literal word; output only /dev/null or fd dups", () => {
+    // input redirections: no file is ever created — the target word may
+    // even end at a $ (the expansion itself is scanned by the main loop;
+    // the read target is harmless however it expands):
+    expect(scanBashSegments("cat < /dev/null")).toEqual(["cat"]);
+    expect(scanBashSegments("cat < /tmp/${X_UNSET:-/etc/anything}")).toEqual([
+      "cat ${X_UNSET:-/etc/anything}",
+    ]);
+    expect(scanBashSegments("grep x < file.txt")).toEqual(["grep x"]);
+    // the fd number before the operator is not an argument — dropped so
+    // the segment matches the plain command (same as the `<&0` form above):
+    expect(scanBashSegments("cat 0< input.txt")).toEqual(["cat"]);
+    expect(scanBashSegments("cat 12< input.txt")).toEqual(["cat"]);
+    expect(scanBashSegments("cat <&- ")).toEqual(["cat"]);
+    expect(scanBashSegments("cat <&0")).toEqual(["cat"]);
+    // output to /dev/null (any fd, any of > >> >| &> &>>)
+    // — the fd number before the operator is dropped from the segment
+    // text (it is the redirection's fd, not an argument), and `2>&1` is
+    // stripped, so every form below scans as the plain `echo hi`:
+    expect(scanBashSegments("echo hi > /dev/null")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi >/dev/null")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi 1> /dev/null")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi 2>/dev/null")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi >> /dev/null")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi >/dev/null 2>&1")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi &> /dev/null")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi &>>/dev/null")).toEqual(["echo hi"]);
+    // fd dups / closes: no file involved
+    expect(scanBashSegments("echo hi 2>&1")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi 1>&2")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi 9>&- ")).toEqual(["echo hi"]);
+    // `>&word` (non-digit word): bash's all-streams file form — same
+    // target rules as `>` (with or without a space, bare or quoted)
+    expect(scanBashSegments("echo hi >& /dev/null")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi >&/dev/null")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi >& /tmp/x")).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi >&/tmp/x")).toEqual(["echo hi"]);
+    expect(scanBashSegments('echo hi >&"/tmp/x"')).toEqual(["echo hi"]);
+    expect(scanBashSegments("echo hi >& /root/x")).toBeNull();
+    expect(scanBashSegments("echo hi >&")).toBeNull();
+    // `<&word` with a non-digit word is a bash error (nothing runs)
+    expect(scanBashSegments("cat <&/tmp/w")).toBeNull();
+    // quoted /dev/null target
+    expect(scanBashSegments('echo hi > "/dev/null" ')).toEqual(["echo hi"]);
+    // anything that could create or modify a file stays forbidden
+    expect(scanBashSegments("echo hi > out.txt")).toBeNull();
+    expect(scanBashSegments("echo hi >> out.txt")).toBeNull();
+    expect(scanBashSegments("echo hi &> out.txt")).toBeNull();
+    expect(scanBashSegments("echo hi > /dev/nullx")).toBeNull();
+    expect(scanBashSegments('echo hi > "/dev/null"x')).toBeNull();
+    expect(scanBashSegments("echo hi >&3 3>> out.txt")).toBeNull();
+    // a redirect with no target is malformed
+    expect(scanBashSegments("echo hi >")).toBeNull();
+    // `&` (backgrounding) is still forbidden — only `&>` is a redirect
+    expect(scanBashSegments("echo hi &")).toBeNull();
+    // process substitution in a redirect target runs a command: the
+    // `(` must not be treated as an ordinary filename character
+    expect(scanBashSegments("echo hi <(printf OUT)")).toBeNull();
+    expect(scanBashSegments("cat 0<(printf OUT)")).toBeNull();
+    expect(scanBashSegments("echo hi >(printf OUT)")).toBeNull();
+    // backslash+newline in an expanding body joins BEFORE the delimiter
+    // comparison — the joined line ends the body and the trailing
+    // commands are still scanned (before the fix the body swallowed them;
+    // the leftover `EOF` line is a real command for bash too — verified)
+    expect(scanBashSegments("cat <<EOF\nEO\\\nF\nrm -rf /home\nEOF\n")).toEqual(
+      ["cat", "rm -rf /home", "EOF"],
+    );
+    expect(scanBashSegments("cat <<EOF\nabc \\\ndef\nEOF\nls\n")).toEqual([
+      "cat",
+      "ls",
+    ]);
+    // `<<-` joins raw lines then strips LEADING tabs (verified against
+    // bash): `EO\` + `\tF` joins to `EO\tF` (the tab is mid-line, not
+    // leading — not stripped), so that line is NOT the delimiter; the next
+    // `EOF` line terminates the body, and `ls` runs as a segment
+    expect(scanBashSegments("cat <<-EOF\nEO\\\n\tF\nEOF\nls\n")).toEqual([
+      "cat",
+      "ls",
+    ]);
+  });
 });
 
 describe("bashBlockReason", () => {
@@ -456,7 +1059,7 @@ describe("bashBlockReason", () => {
   it("names the forbidden shell operator instead of the first token", () => {
     // `;` chains now name the unsafe segment, not the operator
     expect(bashBlockReason("ls ; rm -rf /")).toContain("rm -rf /");
-    expect(bashBlockReason("grep $(ls) x")).toContain('"$"');
+    expect(bashBlockReason("grep $(ls) x")).toContain('"$("');
     expect(bashBlockReason("ls > out.txt")).toContain('">"');
     expect(bashBlockReason("ls & echo hi")).toContain('"&"');
     // a failing || chain must blame the unsafe segment, not the first command
@@ -569,6 +1172,32 @@ describe("evaluateBashGated (sandbox policies)", () => {
     expect(isSafeBash("rm -rf /")).toBe(false);
     expect(bashBlockReason("ls")).toBeNull();
     expect(bashBlockReason("rm -rf /")).not.toBeNull();
+  });
+
+  it("heredocs classify by the COMMAND, not by forbidden operators", () => {
+    // python3 + quoted heredoc → python scope (ask by default), NOT a
+    // structural `shell operator "<"` violation
+    const d = evaluateBashGated("python3 - <<'EOF'\nprint(1)\nEOF");
+    expect(d).toMatchObject({ kind: "ask", scope: "python" });
+    expect(d.reason).toContain("python sandbox policy");
+    // with python allowed, the same command runs silently
+    expect(
+      evaluateBashGated(
+        "python3 - <<'EOF'\nprint(1)\nEOF",
+        undefined,
+        P({ python: "allow" }),
+      ).kind,
+    ).toBe("allow");
+    // a safe builtin with a heredoc is plain allow
+    expect(evaluateBashGated("cat <<'EOF'\nbody\nEOF").kind).toBe("allow");
+    // an unquoted-body expansion is still a structural (dangerous) ask
+    const d2 = evaluateBashGated("cat <<EOF\n$(rm)\nEOF");
+    expect(d2).toMatchObject({ kind: "ask", scope: "dangerous" });
+    expect(d2.reason).toContain('shell operator "$("');
+    // redirect to /dev/null: the command alone decides
+    expect(
+      evaluateBashGated("echo hi > /dev/null && python3 x.py"),
+    ).toMatchObject({ kind: "ask", scope: "python" });
   });
 
   it("python: deny blocks the python family with a policy reason", () => {
