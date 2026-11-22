@@ -38,6 +38,10 @@ describe("built-in agents", () => {
     // Slop pair (REVIEW-SLOP detects, DESLOPPIFY fixes)
     expect(names).toContain("REVIEW-SLOP");
     expect(names).toContain("DESLOPPIFY");
+    // Documentation agents (README pair + llm.txt writer)
+    expect(names).toContain("README-REVIEWER");
+    expect(names).toContain("README-WRITER");
+    expect(names).toContain("LLM-TXT-WRITER");
     // Ralph loop verdict agents (ralph-loop extension spawns these)
     expect(names).toContain("RALPH-EVALUATOR");
     expect(names).toContain("RALPH-SUMMARIZER");
@@ -82,6 +86,7 @@ describe("built-in agents", () => {
       "REVIEW-LINTING",
       "REVIEW-PONYTAIL",
       "REVIEW-SLOP",
+      "README-REVIEWER",
       "REVIEW-SYNTHESIS",
     ]) {
       const agent = agents.find((a) => a.name === name);
@@ -153,6 +158,54 @@ describe("built-in agents", () => {
     // above) but must NOT have a thinking pin either.
     expect(detector!.tools).not.toContain("write");
     expect(detector!.tools).not.toContain("edit");
+  });
+
+  it("README-REVIEWER pins REVIEW_TOOLS (read-only + bash), no thinking pin", () => {
+    const agents = builtInLittleCoderAgents();
+    const reviewer = agents.find((a) => a.name === "README-REVIEWER");
+    expect(reviewer).toBeDefined();
+    // bash for read-only repo verification (line counts, git log on docs)
+    // — the prompt forbids mutating commands, so it stays read-only in effect.
+    expect(reviewer!.tools).toEqual([
+      "read",
+      "findRead",
+      "glob",
+      "grep",
+      "lsp",
+      "websearch",
+      "webfetch",
+      "tools",
+      "EvidenceAdd",
+      "EvidenceList",
+      "bash",
+    ]);
+    expect(reviewer!.thinking).toBeUndefined();
+    // Machine-readable report tail, same contract as REVIEW-SLOP
+    expect(reviewer!.systemPrompt).toContain("README Review Report");
+    expect(reviewer!.systemPrompt).toContain("Findings: <count>");
+    // The signature pitfall this reviewer exists for
+    expect(reviewer!.systemPrompt).toContain("It's not X, it's Y");
+  });
+
+  it("doc writers: README-WRITER and LLM-TXT-WRITER inherit tools (no tools field, no thinking pin)", () => {
+    const agents = builtInLittleCoderAgents();
+    for (const name of ["README-WRITER", "LLM-TXT-WRITER"]) {
+      const agent = agents.find((a) => a.name === name);
+      expect(agent).toBeDefined();
+      // Lock the review/fix boundary like the DESLOPPIFY test: the writer
+      // must inherit the parent's tools (no tools field) — a later tools
+      // field would silently pin write/edit out of the writer's hands.
+      expect(agent!.tools).toBeUndefined();
+      expect(agent!.thinking).toBeUndefined();
+    }
+    const writer = agents.find((a) => a.name === "README-WRITER")!;
+    // Consumer contract: applies README-REVIEWER findings, stops when empty
+    expect(writer.systemPrompt).toContain("no findings to fix");
+    expect(writer.systemPrompt).toContain("Ground truth first");
+    const llmTxt = agents.find((a) => a.name === "LLM-TXT-WRITER")!;
+    expect(llmTxt.systemPrompt).toContain("llmstxt.org");
+    expect(llmTxt.systemPrompt).toContain("Never invent links");
+    expect(llmTxt.systemPrompt).toContain("repo root");
   });
 });
 
