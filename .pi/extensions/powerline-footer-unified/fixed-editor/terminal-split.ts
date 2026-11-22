@@ -347,36 +347,6 @@ function normalizeOverlayCompositionLine(line: string): string {
   return line.includes("\t") ? line.replace(/\t/g, "   ") : line;
 }
 
-export function buildFixedClusterPaint(
-  cluster: FixedEditorClusterRender,
-  terminalRows: number,
-  width: number,
-  showHardwareCursor: boolean,
-): string {
-  if (cluster.lines.length === 0) return "";
-
-  const startRow = Math.max(1, terminalRows - cluster.lines.length + 1);
-  let buffer = resetScrollRegion();
-
-  for (let i = 0; i < cluster.lines.length; i++) {
-    buffer += moveCursor(startRow + i, 1);
-    buffer += clearLine();
-    buffer += sanitizeLine(cluster.lines[i] ?? "", width);
-  }
-
-  if (cluster.cursor && showHardwareCursor) {
-    buffer += moveCursor(
-      startRow + cluster.cursor.row,
-      Math.max(1, cluster.cursor.col + 1),
-    );
-    buffer += showCursor();
-  } else {
-    buffer += hideCursor();
-  }
-
-  return buffer;
-}
-
 export class TerminalSplitCompositor {
   private readonly tui: TuiCompositorSurface;
   private readonly terminal: TerminalLike;
@@ -425,6 +395,12 @@ export class TerminalSplitCompositor {
     area: SelectionArea;
     line: number;
     at: number;
+  } | null = null;
+  private lastClusterPaint: {
+    startRow: number;
+    width: number;
+    lines: string[];
+    shown: boolean;
   } | null = null;
 
   constructor(options: TerminalSplitCompositorOptions) {
@@ -592,27 +568,121 @@ export class TerminalSplitCompositor {
   }
 
   requestRepaint(): void {
-    if (this.disposed || this.hasVisibleOverlay()) return;
+    if (this.disposed) return;
+    if (this.hasVisibleOverlay()) {
+      // The TUI renders the full screen (including the cluster region)
+      // while an overlay is visible; the cached paint is no longer valid.
+      // Assumes pi-tui sets the overlay state before the render pass that
+      // first paints it (its addOverlay → requestRender ordering).
+      this.lastClusterPaint = null;
+      return;
+    }
     const rawRows = this.getRawRows();
     const width = Math.max(1, this.terminal.columns || 80);
     const cluster = this.getCluster(width, rawRows);
-    if (cluster.lines.length === 0) return;
+    const data = this.diffClusterPaint(cluster, rawRows, width);
+    if (!data) return;
 
     this.originalWrite(
-      beginSynchronizedOutput() +
-        buildFixedClusterPaint(
-          this.decorateCluster(cluster),
-          rawRows,
-          width,
-          this.getShowHardwareCursor(),
-        ) +
-        endSynchronizedOutput(),
+      beginSynchronizedOutput() + data + endSynchronizedOutput(),
     );
+  }
+
+  /**
+   * Paint the fixed cluster region with per-line diffing.
+   *
+   * The TUI runs a render pass on every frame (e.g. while a spinner
+   * animates), and the cluster carries stable content such as the
+   * "Dangerous Command, Execute?" prompt. Clearing and rewriting every
+   * line on every pass makes that content visibly flicker on terminals
+   * that do not composite synchronized output atomically, and it sends
+   * the same bytes to the pty needlessly. Only repaint lines whose
+   * content actually changed, clear stale lines when the cluster shrinks,
+   * and return an empty payload when nothing changed so callers can skip
+   * the terminal write entirely.
+   */
+  private diffClusterPaint(
+    cluster: FixedEditorClusterRender,
+    terminalRows: number,
+    width: number,
+  ): string {
+    const lines = (this.decorateCluster(cluster).lines ?? []).map((line) =>
+      sanitizeLine(line ?? "", width),
+    );
+    const last = this.lastClusterPaint;
+    if (lines.length === 0) {
+      this.lastClusterPaint = null;
+      if (!last) return "";
+      // The cluster vanished entirely: clear the region the previous
+      // paint occupied so no stale lines remain on screen.
+      let data = "";
+      for (let i = 0; i < last.lines.length; i++) {
+        data += moveCursor(last.startRow + i, 1) + clearLine();
+      }
+      return resetScrollRegion() + data;
+    }
+
+    const startRow = Math.max(1, terminalRows - lines.length + 1);
+    const wantCursor =
+      this.getShowHardwareCursor() && cluster.cursor ? cluster.cursor : null;
+
+    const sameGeometry =
+      last !== null &&
+      last.startRow === startRow &&
+      last.width === width &&
+      last.lines.length === lines.length;
+
+    let data = "";
+
+    if (!sameGeometry) {
+      // Cluster grew/shrank or the terminal was resized: erase the old
+      // region first, then repaint every line.
+      if (last) {
+        for (let i = 0; i < last.lines.length; i++) {
+          data += moveCursor(last.startRow + i, 1) + clearLine();
+        }
+      }
+      for (let i = 0; i < lines.length; i++) {
+        data += moveCursor(startRow + i, 1) + clearLine() + lines[i];
+      }
+    } else {
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i] !== last.lines[i]) {
+          data += moveCursor(startRow + i, 1) + clearLine() + lines[i];
+        }
+      }
+    }
+
+    // The TUI hides the hardware cursor on every render pass, so the
+    // cluster must re-show it on every paint whenever it wants it
+    // visible; otherwise only hide it if this paint just showed it.
+    if (wantCursor) {
+      data +=
+        moveCursor(startRow + wantCursor.row, Math.max(1, wantCursor.col + 1)) +
+        showCursor();
+    } else if (last?.shown) {
+      data += hideCursor();
+    }
+
+    this.lastClusterPaint = {
+      startRow,
+      width,
+      lines,
+      shown: wantCursor !== null,
+    };
+
+    // Keep the terminal scroll region at full screen, as every paint
+    // previously did (writes above the cluster region set a partial
+    // region and rely on the paint resetting it).
+    if (data) data = resetScrollRegion() + data;
+
+    return data;
   }
 
   dispose(options: DisposeOptions = {}): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.lastClusterPaint = null;
 
     for (const patch of this.patchedRenders.splice(0)) {
       patch.target.render = patch.originalRender;
@@ -1098,12 +1168,8 @@ export class TerminalSplitCompositor {
       );
     }
 
-    buffer += buildFixedClusterPaint(
-      this.decorateCluster(cluster),
-      rawRows,
-      width,
-      this.getShowHardwareCursor(),
-    );
+    buffer +=
+      this.diffClusterPaint(cluster, rawRows, width) || resetScrollRegion();
     buffer += endSynchronizedOutput();
     this.originalWrite(buffer);
   }
@@ -1230,7 +1296,16 @@ export class TerminalSplitCompositor {
   }
 
   private write(data: string): void {
-    if (this.disposed || this.writing || this.hasVisibleOverlay()) {
+    if (this.disposed || this.writing) {
+      this.originalWrite(data);
+      return;
+    }
+    if (this.hasVisibleOverlay()) {
+      // Overlay renders own over the cluster region; invalidate the
+      // cached paint so the next cluster paint is a full repaint.
+      // Assumes pi-tui sets the overlay state before the render pass
+      // that first paints it (its addOverlay → requestRender ordering).
+      this.lastClusterPaint = null;
       this.originalWrite(data);
       return;
     }
@@ -1262,17 +1337,14 @@ export class TerminalSplitCompositor {
         1,
         Math.min(scrollBottom, hardwareCursorRow - viewportTop + 1),
       );
+      const clusterPaint =
+        this.diffClusterPaint(cluster, rawRows, width) || resetScrollRegion();
       const buffer =
         beginSynchronizedOutput() +
         setScrollRegion(1, scrollBottom) +
         moveCursor(screenRow, 1) +
         data +
-        buildFixedClusterPaint(
-          this.decorateCluster(cluster),
-          rawRows,
-          width,
-          this.getShowHardwareCursor(),
-        ) +
+        clusterPaint +
         endSynchronizedOutput();
 
       this.originalWrite(buffer);
