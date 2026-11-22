@@ -22,6 +22,7 @@ import {
   runDeepPlanPipeline,
   runDeslopPipeline,
   runQuickReviewPipeline,
+  runReadmePipeline,
   runThemedReviewPipeline,
   sessionHasMessages,
   type DeslopScope,
@@ -653,6 +654,25 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.registerCommand("readme", {
+    description:
+      'Run the README pipeline: README-REVIEWER scans README.md for LLM-written pitfalls (verbose filler, "not X, it\'s Y" framing, unverified commands), then README-WRITER fixes the findings — or writes README.md from scratch when it is missing',
+    handler: async (args, ctx) => {
+      if (isSubagentProcess()) {
+        ctx.ui?.notify?.(
+          "/readme is interactive-only and is disabled in subagent mode.",
+          "warning",
+        );
+        return;
+      }
+      if (args?.trim()) {
+        ctx.ui?.notify?.("Usage: /readme (no arguments)", "warning");
+        return;
+      }
+      await runReadmePipeline(pi, pipelineCtx(ctx, ctx.sessionManager));
+    },
+  });
+
   pi.registerCommand("deep-plan", {
     description:
       "Run the deep planning pipeline (research → draft → dual parallel review → final spec); after approval a fresh EXECUTION subagent implements it",
@@ -939,6 +959,12 @@ export default function (pi: ExtensionAPI) {
             undefined,
             state,
           );
+          return;
+        case "readme":
+          // No command arguments. A saved WRITER phase (the LAST phase of
+          // both paths) is a redelivery; a saved REVIEW phase reuses the
+          // review; the writer is re-run when absent.
+          await runReadmePipeline(pi, pctx, state);
           return;
         default:
           ctx.ui?.notify?.(

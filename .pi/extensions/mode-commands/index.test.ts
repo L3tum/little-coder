@@ -1415,6 +1415,218 @@ describe("deslop programmatic pipeline", () => {
   });
 });
 
+describe("readme programmatic pipeline", () => {
+  // A non-empty README review report (the machine-readable trailer is
+  // non-zero, so the pipeline proceeds to the writer) and the writer's
+  // result report.
+  const README_REPORT =
+    "## README Review Report\n\n### Findings\n" +
+    "- [high] README.md:4 — \"It's not a toy, it's a tool.\" — negative definition; state what it IS instead\n\nFindings: 1";
+  const WRITER_REPORT =
+    "Applied 1 finding: replaced the negative definition at line 4 with a direct description. README is now 38 lines.";
+
+  // The review path needs a README.md in the temp cwd; the write path needs
+  // one (makeCtx's fresh temp dir never has one).
+  const writeReadme = (cwd: string) =>
+    fs.writeFileSync(
+      join(cwd, "README.md"),
+      "# T\n\nIt's not a toy, it's a tool.\n",
+    );
+
+  it("is registered", async () => {
+    const { commands } = await makePi();
+    expect(commands).toContain("readme");
+  });
+
+  it("runs README-REVIEWER -> README-WRITER, threading the report into the fix task", async () => {
+    runnerState.output["README-REVIEWER"] = README_REPORT;
+    runnerState.output["README-WRITER"] = WRITER_REPORT;
+    const { handlers, userMessages, messageOpts } = await makePi();
+    const { ctx, cwd } = makeCtx();
+    writeReadme(cwd);
+    await handlers["readme"](undefined, ctx);
+
+    // Exact phase ordering: review, then fix.
+    expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "README-REVIEWER",
+      "README-WRITER",
+    ]);
+    // Phase 1 scopes the review to README.md and requests the trailer.
+    expect(runnerState.calls[0].task).toContain("README.md");
+    expect(runnerState.calls[0].task).toContain('"Findings: <count>"');
+    // Phase 2 embeds the (truncated) review in an untrusted fence and tells
+    // the writer to apply exactly those findings.
+    expect(runnerState.calls[1].task).toContain("negative definition");
+    expect(runnerState.calls[1].task).toMatch(
+      /<readme-findings nonce="[0-9a-f]+">/,
+    );
+    expect(runnerState.calls[1].task).toContain("exactly those findings");
+
+    // Exactly one follow-up carrier, first line the exact opener, carrying
+    // the writer's report.
+    expect(userMessages).toHaveLength(1);
+    expect(messageOpts[0]).toEqual({ deliverAs: "followUp" });
+    expect(userMessages[0].split("\n")[0]).toBe(
+      "README pipeline: applied 1 README finding to README.md.",
+    );
+    expect(userMessages[0]).toContain("summarize the changes it made");
+    expect(userMessages[0]).toContain(WRITER_REPORT);
+  });
+
+  it("Findings: 0 -> early exit: no writer spawn, no user message", async () => {
+    runnerState.output["README-REVIEWER"] =
+      "## README Review Report\n\n### Findings\n(none)\n\nFindings: 0";
+    const { handlers, userMessages } = await makePi();
+    const { ctx, cwd, notifications } = makeCtx();
+    writeReadme(cwd);
+    await handlers["readme"](undefined, ctx);
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["README-REVIEWER"]);
+    expect(userMessages).toHaveLength(0);
+    expect(
+      notifications.some((n) => n.text.includes("No LLM pitfalls found")),
+    ).toBe(true);
+  });
+
+  it("a missing Findings trailer fails safe to the writer (not an early exit)", async () => {
+    // A report WITHOUT the machine-readable "Findings: <count>" line must
+    // not be mistaken for a clean scan — it proceeds to the writer, and the
+    // opener drops the count.
+    runnerState.output["README-REVIEWER"] =
+      "## README Review Report\n\n### Findings\n- [high] README.md:2 — unverified install command — verify it against the package manifest";
+    runnerState.output["README-WRITER"] = WRITER_REPORT;
+    const { handlers, userMessages } = await makePi();
+    const { ctx, cwd } = makeCtx();
+    writeReadme(cwd);
+    await handlers["readme"](undefined, ctx);
+    expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "README-REVIEWER",
+      "README-WRITER",
+    ]);
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0].split("\n")[0]).toBe(
+      "README pipeline: applied the README reviewer's findings to README.md.",
+    );
+  });
+
+  it("no README.md -> write path: single README-WRITER phase from scratch", async () => {
+    runnerState.output["README-WRITER"] = WRITER_REPORT;
+    const { handlers, userMessages } = await makePi();
+    const { ctx, cwd } = makeCtx();
+    expect(fs.existsSync(join(cwd, "README.md"))).toBe(false);
+    await handlers["readme"](undefined, ctx);
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["README-WRITER"]);
+    // The write-path task triggers the writer's WRITE MODE contract.
+    expect(runnerState.calls[0].task).toContain("WRITE MODE");
+    expect(runnerState.calls[0].task).toContain("README.md");
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0].split("\n")[0]).toBe(
+      "README pipeline: wrote README.md from scratch (the repository had no README).",
+    );
+  });
+
+  it("reviewer failure -> error notify, no user message", async () => {
+    runnerState.fail.add("README-REVIEWER");
+    const { handlers, userMessages } = await makePi();
+    const { ctx, cwd, notifications } = makeCtx();
+    writeReadme(cwd);
+    await handlers["readme"](undefined, ctx);
+    expect(userMessages).toHaveLength(0);
+    expect(
+      notifications.some(
+        (n) => /review phase failed/.test(n.text) && n.level === "error",
+      ),
+    ).toBe(true);
+  });
+
+  it("writer failure -> error notify, no user message", async () => {
+    runnerState.output["README-REVIEWER"] = README_REPORT;
+    runnerState.fail.add("README-WRITER");
+    const { handlers, userMessages } = await makePi();
+    const { ctx, cwd, notifications } = makeCtx();
+    writeReadme(cwd);
+    await handlers["readme"](undefined, ctx);
+    expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "README-REVIEWER",
+      "README-WRITER",
+    ]);
+    expect(userMessages).toHaveLength(0);
+    expect(
+      notifications.some(
+        (n) => /writer phase failed/.test(n.text) && n.level === "error",
+      ),
+    ).toBe(true);
+  });
+
+  it("fail-fast: unknown built-in agent (README-WRITER renamed) -> startup error, no phase runs", async () => {
+    // Simulate a renamed built-in by mocking the catalog (partial mock via
+    // importOriginal: everything else stays real) to drop README-WRITER.
+    vi.doMock("../subagent/agents.js", async (importOriginal) => {
+      const actual =
+        await importOriginal<typeof import("../subagent/agents.js")>();
+      return {
+        ...actual,
+        builtInLittleCoderAgents: () =>
+          actual
+            .builtInLittleCoderAgents()
+            .filter((a) => a.name !== "README-WRITER"),
+      };
+    });
+    try {
+      const { handlers, userMessages } = await makePi();
+      const { ctx, notifications } = makeCtx();
+      await handlers["readme"](undefined, ctx);
+      expect(userMessages).toHaveLength(0);
+      expect(runnerState.calls).toHaveLength(0);
+      expect(
+        notifications.some(
+          (n) =>
+            n.text.includes("README-WRITER") &&
+            n.text.includes("unknown built-in agent(s)") &&
+            n.level === "error",
+        ),
+      ).toBe(true);
+    } finally {
+      vi.doUnmock("../subagent/agents.js");
+    }
+  });
+
+  it("is interactive-only (subagent-mode guard)", async () => {
+    const { handlers } = await makePi();
+    vi.stubEnv("LITTLE_CODER_SUBAGENT", "1");
+    const { ctx, notifications } = makeCtx();
+    await handlers["readme"](undefined, ctx);
+    expect(notifications[0].text).toContain("subagent mode");
+    expect(runnerState.calls).toHaveLength(0);
+  });
+
+  it("rejects arguments (the pipeline has no scope choice)", async () => {
+    const { handlers } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["readme"]("rewrite it", ctx);
+    expect(notifications[0].text).toContain("Usage: /readme (no arguments)");
+    expect(runnerState.calls).toHaveLength(0);
+  });
+
+  it("runs every phase in spawn mode at root depth with cycle prevention", async () => {
+    runnerState.output["README-REVIEWER"] = README_REPORT;
+    runnerState.output["README-WRITER"] = WRITER_REPORT;
+    const { handlers } = await makePi();
+    const { ctx, cwd } = makeCtx();
+    writeReadme(cwd);
+    await handlers["readme"](undefined, ctx);
+    // The fixed per-phase spawn contract: isolated spawn, no parent depth,
+    // default ceiling, cycles prevented.
+    for (const c of runnerState.calls) {
+      expect(c.runOpts).toEqual({
+        delegationMode: "spawn",
+        parentDepth: 0,
+        maxDepth: 3,
+        preventCycles: true,
+      });
+    }
+  });
+});
+
 describe("deslop handoff lifecycle", () => {
   const SLOP_REPORT =
     "## Slop Report\n\n### Findings\n- [low] src/x.ts:1 — TODO — assign\n\nFindings: 1";
