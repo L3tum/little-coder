@@ -223,6 +223,12 @@ const BUILTIN_SAFE_PREFIXES: readonly string[] = [
   "realpath ",
   "readlink ",
   // Text utilities (transform-only)
+  // `awk ` is overlay-inspected by classifySegment → awkProgramUnsafe:
+  // read-only programs pass, but system()/command pipes/coproc (or a
+  // program that is not inspectable: `awk -f file`, no program → stdin,
+  // unknown flag) are treated as dangerous-scope. The inspection keeps
+  // `system()` visible to the approval prompt.
+  "awk ",
   "cut ",
   "sort ",
   "uniq ",
@@ -1966,10 +1972,23 @@ function scanBashSegmentsDetailed(command: string): BashSegmentScan {
         // Inside double quotes a backslash is always inert: it either
         // escapes the next character ($, `, ", \\, newline — neutralized)
         // or is kept literally together with it (anything else) — no
-        // command substitution can hide behind either, so consume both
-        // as plain argument data (\$ -> literal $, \" does NOT close the
-        // quote, matching bash).
-        current += ch + (command[i + 1] ?? "");
+        // command substitution can hide behind either, so both are plain
+        // argument data. The escape is RESOLVED to what bash actually
+        // passes (\$ -> $, \" -> " — does NOT close the quote, \\ -> \\) rather
+        // than inlined verbatim, because downstream program inspection
+        // (e.g. the awk overlay) must see the same text the command
+        // receives: a verbatim \" desyncs the awk lexer's string tracking
+        // and hides command pipes.
+        const next = command[i + 1] ?? "";
+        if (
+          next === "$" ||
+          next === '"' ||
+          next === "\\" ||
+          next === "`" ||
+          next === "\n"
+        )
+          current += next;
+        else current += ch + next; // backslash kept literally with next
         i += 1;
         continue;
       }
@@ -2559,8 +2578,190 @@ function classifySegment(
     return policies.python === "allow" ? "safe" : "python";
   if (matchesAnyPrefix(c, TYPESCRIPT_SAFE_PREFIXES))
     return policies.typescript === "allow" ? "safe" : "typescript";
+  // awk is allowlisted for read-only text inspection, but its program is
+  // code: a program that shells out (or is not inspectable) is caught all
+  // the same as any other unlisted command. See awkProgramUnsafe.
+  if (isAwkCommand(c) && awkProgramUnsafe(c)) return "dangerous";
   if (matchesAllowList(c, prefixes)) return "safe";
   return "dangerous";
+}
+
+// ---------------------------------------------------------------------------
+// awk program inspection (the overlay that makes `awk ` safe)
+// ---------------------------------------------------------------------------
+// An awk program is code, and POSIX awk can reach the shell from it:
+//   1. system("cmd")           — runs a shell
+//   2. print/printf … | "cmd"  — command pipe (output)
+//   3. "cmd" | getline var     — command pipe (input)
+// plus gawk's coprocess extensions (`coproc "cmd"`, `@ "cmd"`, `|&`).
+// classifySegment therefore inspects every awk segment and treats a
+// program that uses any of these — or whose program text is not
+// inspectable — as a "dangerous"-scope segment (ask/deny like any other
+// unlisted command), with a reason that names the cause.
+//
+// The bash scanner strips quotes (quoted content is inlined verbatim), so
+// the segment text can no longer tell which word was the program and which
+// were file arguments. We fail closed on that ambiguity: EVERY word from
+// the program word onward is scanned as if it were program text.
+// Consequences:
+//   - a file argument containing a lone `|`, `system(`, `@`, or an odd
+//     `/` can cause a FALSE POSITIVE (blocked) — rare, safe direction;
+//   - file arguments are DATA to awk and can never execute — so there are
+//     no false negatives from the treatment.
+// A `$VAR`/`${...}`/`$N` form inside the program text is treated as inert
+// data — the same stance the gate takes toward expansion values everywhere
+// else: the full command text (including any variable assignments in
+// earlier segments of the chain) is what the user approves. `$(…)` and
+// backticks never reach here: the bash scanner already forbids them.
+// An UNTERMINATED string/regex at end of segment is ALLOWED: awk compiles
+// the whole program before executing anything, so a program that fails to
+// parse cannot execute at all (awk reports a syntax error and runs nothing).
+
+function isAwkCommand(segment: string): boolean {
+  return segment === "awk" || segment.startsWith("awk ");
+}
+
+/** True when the awk segment's program executes shell commands or is not
+ *  inspectable (see the section comment above). */
+function awkProgramUnsafe(segment: string): boolean {
+  const words = segment.trim().replace(/\s+/g, " ").split(" ");
+  let i = 1; // words[0] === "awk"
+  while (i < words.length && words[i].startsWith("-")) {
+    const w = words[i];
+    if (w === "--") {
+      i += 1;
+      break;
+    }
+    if (w === "-v") {
+      i += 2; // -v assignment: the value is data, not code
+      continue;
+    }
+    if (w === "-F") {
+      i += 2; // -F sep: the separator is data
+      continue;
+    }
+    if (w.startsWith("-F")) {
+      i += 1; // -F<sep> combined form
+      continue;
+    }
+    if (w.startsWith("-f") || w.startsWith("--file")) return true; // program from a file: uninspectable
+    // Any other flag (-W, -b, --lint, …) is not modeled: fail closed.
+    return true;
+  }
+  if (i >= words.length) return true; // no program: awk reads it from stdin
+  // Program word through end of segment, scanned as program text (file
+  // words included — see the section comment).
+  return awkTextExecutesShell(words.slice(i).join(" "));
+}
+
+// `/` starts a regex (not division) when the last significant code token
+// is one of these — or at input start (""), where awk's main-rule pattern
+// position sits.
+const AWK_REGEX_CONTEXT = new Set([
+  "",
+  "(",
+  "{",
+  "}",
+  ";",
+  ",",
+  "?",
+  ":",
+  "op",
+  "if",
+  "while",
+  "for",
+  "in",
+  "do",
+  "else",
+  "return",
+]);
+
+const AWK_KEYWORDS = new Set([
+  "if",
+  "while",
+  "for",
+  "in",
+  "do",
+  "else",
+  "return",
+]);
+
+/** Scan awk program text (quotes already stripped by the bash scanner)
+ *  for shell-execution constructs. True on: a `system` call; a lone `|`
+ *  (command pipe — `||` is logical OR and safe); `@` or `coproc` (gawk
+ *  coprocess). String literals, comments, and regex literals are skipped. */
+function awkTextExecutesShell(text: string): boolean {
+  let last = ""; // last significant code token (drives the `/` context)
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const end = skipAwkQuoted(text, i, ch);
+      if (end < 0) return false; // unterminated: unparseable → cannot run
+      i = end;
+      last = "value";
+      continue;
+    }
+    if (ch === "#") return false; // comment to end of segment: inert
+    if (ch === "|") {
+      if (text[i + 1] === "|") {
+        i += 1; // logical OR
+        last = "op";
+        continue;
+      }
+      return true; // command pipe (output or input)
+    }
+    if (ch === "@") return true; // gawk coproc
+    if (ch === "/") {
+      if (AWK_REGEX_CONTEXT.has(last)) {
+        const end = skipAwkQuoted(text, i, "/");
+        if (end < 0) return false; // unterminated regex: unparseable
+        i = end;
+        last = "value";
+      } else {
+        last = "op"; // division
+      }
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i;
+      while (j < text.length && /[A-Za-z0-9_]/.test(text[j])) j += 1;
+      const word = text.slice(i, j);
+      if (word === "system") {
+        let k = j;
+        while (k < text.length && text[k] === " ") k += 1;
+        if (text[k] === "(") return true;
+      }
+      if (word === "coproc") return true; // gawk coproc keyword
+      last = AWK_KEYWORDS.has(word) ? word : "ident";
+      i = j - 1;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i;
+      while (j < text.length && /[0-9.]/.test(text[j])) j += 1;
+      i = j - 1;
+      last = "num";
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "$") last = "value";
+    else if (ch === "(" || ch === "{" || ch === "}") last = ch;
+    else last = "op"; // ; , : ? = < > + - * % ! & ~ . and anything else
+  }
+  return false;
+}
+
+/** Skip a quoted span (awk string literal or regex literal) starting at
+ *  the opening quote; backslash escapes the next character. Returns the
+ *  index just past the closing quote, or -1 when unterminated. */
+function skipAwkQuoted(text: string, start: number, quote: string): number {
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === "\\") {
+      i += 1;
+    } else if (text[i] === quote) {
+      return i + 1;
+    }
+  }
+  return -1;
 }
 
 /**
@@ -2594,6 +2795,8 @@ function scopeBaseReason(scope: SegmentClass, segment?: string): string {
     case "typescript":
       return `typescript sandbox policy: segment "${segment}" would run the TS toolchain, which is not pre-approved by policy`;
     default:
+      if (segment && isAwkCommand(segment) && awkProgramUnsafe(segment))
+        return `bash whitelist: awk program in "${segment}" executes a shell command (system(), a command pipe, or an uninspectable program form), which is not pre-approved`;
       return `bash whitelist: "${segment}" is not in SAFE_PREFIXES`;
   }
 }

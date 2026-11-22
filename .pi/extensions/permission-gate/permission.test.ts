@@ -380,10 +380,23 @@ describe("isSafeBash", () => {
     expect(isSafeBash("cat < '(weird)'")).toBe(true);
     expect(isSafeBash('cat < "(weird)"')).toBe(true);
   });
-  it("blocks awk and timeout which can execute arbitrary commands", () => {
-    expect(isSafeBash("awk '{print}' file.txt")).toBe(false);
+  it("blocks timeout which can wrap arbitrary commands (env-precedent)", () => {
+    // `timeout` wraps ANY command ("timeout 10 <anything>"), so it stays
+    // out of the whitelist — same reasoning as the removed `env` entry.
     expect(isSafeBash("timeout 30 npm test")).toBe(false);
     expect(isSafeBash("timeout 10 ls")).toBe(false);
+  });
+  it("allows awk for read-only inspection (blocked when the program shells out)", () => {
+    // awk's `system()`/`print > "file"` can run/write, but the program is
+    // inspected: read-only programs stay prompt-free, and shell-execution
+    // constructs are caught the same as any other unlisted command
+    // (see the "awk program inspection" describe for the full matrix).
+    expect(isSafeBash("awk '{print}' file.txt")).toBe(true);
+    expect(isSafeBash("awk 'NR>=3150 && NR<=3175' tests/integration.rs")).toBe(
+      true,
+    );
+    expect(isSafeBash("awk 'BEGIN{system(\"ls\")}' file.txt")).toBe(false);
+    expect(isSafeBash("awk -f prog.awk file.txt")).toBe(false);
   });
   it("allows path utilities and text processing commands", () => {
     expect(isSafeBash("basename /path/to/file.txt")).toBe(true);
@@ -420,6 +433,14 @@ describe("isSafeBash", () => {
         "cargo clippy --all-targets 2>&1 | grep -i supply || echo none",
       ),
     ).toBe(true);
+    // Read-only inspection chains (regression: an unlisted `awk` segment
+    // used to flag otherwise-safe sed/echo chains):
+    expect(
+      isSafeBash(
+        "sed -n 3140,3160p tests/integration.rs; echo ====; awk 'NR>=3150 && NR<=3175' tests/integration.rs",
+      ),
+    ).toBe(true);
+    expect(isSafeBash("grep -n foo bar.rs | awk '{print $1}'")).toBe(true);
   });
   it("blocks chains and pipelines containing unsafe segments", () => {
     expect(isSafeBash("grep foo | rm -rf /")).toBe(false);
@@ -858,9 +879,12 @@ describe("scanBashSegments", () => {
       "echo a\n${X:-fb}\nb",
     ]);
     // Double-quote escapes: \$ and \` are inert, \" does not close the
-    // quote (verified against bash).
-    expect(scanBashSegments('echo "\\$HOME"')).toEqual(["echo \\$HOME"]);
-    expect(scanBashSegments('echo "a\\"b"')).toEqual(['echo a\\"b']);
+    // quote (verified against bash) — and they are RESOLVED to what bash
+    // actually passes, so downstream program inspection (e.g. the awk
+    // overlay) sees the same text the command receives.
+    expect(scanBashSegments('echo "\\$HOME"')).toEqual(["echo $HOME"]);
+    expect(scanBashSegments('echo "a\\"b"')).toEqual(['echo a"b']);
+    expect(scanBashSegments('echo "a\\\\b"')).toEqual(["echo a\\b"]);
     // Here-strings: the operand word is walked with the ordinary rules.
     expect(scanBashSegments("cat <<<$X")).toEqual(["cat $X"]);
     expect(scanBashSegments('cat <<<"$X"')).toEqual(["cat $X"]);
@@ -2957,6 +2981,91 @@ describe("splitGlobalFlag (--global parsing)", () => {
     expect(splitGlobalFlag("   ")).toEqual({ command: "", global: false });
     expect(splitGlobalFlag("--global")).toEqual({ command: "", global: true });
     expect(splitGlobalFlag(undefined)).toEqual({ command: "", global: false });
+  });
+});
+
+describe("awk program inspection (the overlay that makes `awk ` safe)", () => {
+  // isSafeBash with the allowlist env cleared, so only BUILTIN_SAFE_PREFIXES
+  // apply (mirrors the whitelist-coverage tests' env hygiene).
+  const safe = (cmd: string): boolean => {
+    const prev = process.env.LITTLE_CODER_BASH_ALLOW;
+    delete process.env.LITTLE_CODER_BASH_ALLOW;
+    try {
+      return isSafeBash(cmd);
+    } finally {
+      process.env.LITTLE_CODER_BASH_ALLOW = prev;
+    }
+  };
+
+  it("allows read-only inspection idioms", () => {
+    expect(safe(`awk '{print}' file.txt`)).toBe(true);
+    expect(safe(`awk 'NR>=3150 && NR<=3175' tests/integration.rs`)).toBe(true);
+    expect(safe(`awk 'BEGIN{print "hi"}'`)).toBe(true);
+    expect(safe(`awk '{print $1}' data.txt`)).toBe(true);
+    expect(safe(`awk -F, '{print $2}' data.csv`)).toBe(true);
+    expect(safe(`awk -F : '{print $1}' /etc/hosts`)).toBe(true);
+    expect(safe(`awk -v limit=5 'NR<=limit {print}' log.txt`)).toBe(true);
+    expect(safe(`awk '$1 ~ /re/ && $2 !~ /x/ {print}' f`)).toBe(true);
+    expect(safe(`awk '/a|b/ {print "alt"}' f`)).toBe(true); // regex alternation
+    expect(safe(`awk '{if (a || b) print}' f`)).toBe(true); // logical OR
+    expect(safe(`awk '{print a/b, $1/2, length(s)}' f`)).toBe(true); // division
+    expect(safe(`awk '/system/ {print "match"}' f`)).toBe(true); // in a regex
+    expect(safe(`awk '{s = "pipe | here"; print s}' f`)).toBe(true); // in a string
+    expect(safe(`awk '{print # comment | x}' f`)).toBe(true); // in a comment
+    expect(
+      safe(`awk 'BEGIN{if ((getline line < "data.txt") > 0) print line}'`),
+    ).toBe(true); // getline from a FILE (not a command)
+    expect(safe(`awk 'function f(a,b){return a+b} {print f(1,2)}' f`)).toBe(
+      true,
+    );
+    expect(safe(`awk '{print $1}' f | sort`)).toBe(true); // pipeline
+    expect(safe(`awk -v x=1 f`)).toBe(true); // `f` IS the program text
+    expect(
+      safe(
+        `sed -n 3140,3160p tests/integration.rs; echo ====; awk 'NR>=3150 && NR<=3175' tests/integration.rs`,
+      ),
+    ).toBe(true); // the reported inspection chain
+  });
+
+  it("blocks system() and command pipes", () => {
+    expect(safe(`awk 'BEGIN{system("ls")}' f`)).toBe(false);
+    expect(safe(`awk 'BEGIN{system ("ls")}' f`)).toBe(false); // space before (
+    expect(safe(`awk 'BEGIN{cmd = "ls"; system(cmd)}' f`)).toBe(false);
+    expect(safe(`awk '{print a | "sort"}' f`)).toBe(false); // pipe output
+    expect(safe(`awk '"ls" | getline line {print line}' f`)).toBe(false); // pipe input
+    expect(safe(`awk '{print a |& "sort"}' f`)).toBe(false); // gawk bidir pipe
+    expect(safe(`grep -rn foo f && awk 'BEGIN{system("x")}'`)).toBe(false); // chain
+    // Double-quoted program: the scanner resolves \" to " (what bash
+    // actually passes), so the pipe inside the resolved string still
+    // parses as a command pipe (regression: verbatim \\" desynced the
+    // awk lexer's string tracking and hid the pipe).
+    expect(safe(`awk "{print \"x\" | \"cmd\"}" f`)).toBe(false);
+    expect(safe(`awk "{system(\"ls\")}" f`)).toBe(false);
+  });
+
+  it("blocks gawk coprocess forms", () => {
+    expect(safe(`awk '@ "ls"' f`)).toBe(false);
+    expect(safe(`awk 'coproc "ls"' f`)).toBe(false);
+  });
+
+  it("blocks uninspectable program forms (fail closed)", () => {
+    expect(safe(`awk -f prog.awk f`)).toBe(false);
+    expect(safe(`awk --file=prog.awk f`)).toBe(false);
+    expect(safe(`awk -f- f`)).toBe(false); // program from stdin
+    expect(safe(`awk -b '{print}' f`)).toBe(false); // unknown flag
+    expect(safe(`awk -v x=1`)).toBe(false); // no program: read from stdin
+  });
+
+  it("names the awk program in the block reason", () => {
+    const prev = process.env.LITTLE_CODER_BASH_ALLOW;
+    delete process.env.LITTLE_CODER_BASH_ALLOW;
+    try {
+      const reason = bashBlockReason(`awk 'BEGIN{system("ls")}' f`);
+      expect(reason).toContain("awk program");
+      expect(reason).toContain("system()");
+    } finally {
+      process.env.LITTLE_CODER_BASH_ALLOW = prev;
+    }
   });
 });
 
