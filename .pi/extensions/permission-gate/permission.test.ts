@@ -3043,6 +3043,42 @@ describe("awk program inspection (the overlay that makes `awk ` safe)", () => {
     expect(safe(`awk "{system(\"ls\")}" f`)).toBe(false);
   });
 
+  it("blocks print/printf file-write redirection (the read-only claim does not cover it)", () => {
+    expect(safe(`awk 'BEGIN { print "pwned" > "/etc/x" }'`)).toBe(false);
+    expect(safe(`awk '{ print $0 >> "/tmp/out" }' f`)).toBe(false);
+    expect(safe(`awk 'BEGIN { printf "x" > "/tmp/out" }'`)).toBe(false);
+    expect(safe(`awk 'BEGIN { v = "/tmp/out"; print "x" > v }'`)).toBe(false); // indirect via variable
+    expect(safe(`awk "{ print \"x\" > \"f\" }"`)).toBe(false); // double-quoted program
+    expect(safe(`awk 'BEGIN { print "x" > "/tmp/out" }' f && echo done`)).toBe(
+      false,
+    ); // chain
+    expect(safe(`awk '{ s = s $0; print s > "/tmp/out" }' f`)).toBe(false); // main-rule redirection
+  });
+
+  it("does not flag comparisons outside print context (no false positives)", () => {
+    expect(safe(`awk 'NR > 10 { print $1 }' f`)).toBe(true);
+    expect(safe(`awk '{ if ($2 > 100) print $1 }' f`)).toBe(true);
+    expect(safe(`awk 'BEGIN { if (x > y) z = 1 }'`)).toBe(true);
+    expect(safe(`awk 'BEGIN { s = (a > b) ? a : b; print s }' f`)).toBe(true);
+    // `print a > 0` is REDIRECTION in awk (a print statement's > is
+    // never a comparison) — so this must be blocked, not allowed.
+    expect(safe(`awk '{ print $1 > 0 }' f`)).toBe(false);
+  });
+
+  it("names file-write redirection in the block reason", () => {
+    const prev = process.env.LITTLE_CODER_BASH_ALLOW;
+    delete process.env.LITTLE_CODER_BASH_ALLOW;
+    try {
+      const reason = bashBlockReason(
+        `awk 'BEGIN { print "x" > "/tmp/out" }' f`,
+      );
+      expect(reason).toContain("awk program");
+      expect(reason).toContain("file-write redirection");
+    } finally {
+      process.env.LITTLE_CODER_BASH_ALLOW = prev;
+    }
+  });
+
   it("blocks gawk coprocess forms", () => {
     expect(safe(`awk '@ "ls"' f`)).toBe(false);
     expect(safe(`awk 'coproc "ls"' f`)).toBe(false);

@@ -224,10 +224,11 @@ const BUILTIN_SAFE_PREFIXES: readonly string[] = [
   "readlink ",
   // Text utilities (transform-only)
   // `awk ` is overlay-inspected by classifySegment → awkProgramUnsafe:
-  // read-only programs pass, but system()/command pipes/coproc (or a
-  // program that is not inspectable: `awk -f file`, no program → stdin,
+  // read-only programs pass, but system()/command pipes/coproc,
+  // print/printf FILE-WRITE redirection (`print x > "f"`, `>>`), or a
+  // program that is not inspectable (`awk -f file`, no program → stdin,
   // unknown flag) are treated as dangerous-scope. The inspection keeps
-  // `system()` visible to the approval prompt.
+  // the offending construct visible to the approval prompt.
   "awk ",
   "cut ",
   "sort ",
@@ -2593,7 +2594,9 @@ function classifySegment(
 //   1. system("cmd")           — runs a shell
 //   2. print/printf … | "cmd"  — command pipe (output)
 //   3. "cmd" | getline var     — command pipe (input)
-// plus gawk's coprocess extensions (`coproc "cmd"`, `@ "cmd"`, `|&`).
+// plus gawk's coprocess extensions (`coproc "cmd"`, `@ "cmd"`, `|&`)
+// — and mutate files WITHOUT any shell at all:
+//   4. print/printf … > "file" — file-write redirection (`>>` appends)
 // classifySegment therefore inspects every awk segment and treats a
 // program that uses any of these — or whose program text is not
 // inspectable — as a "dangerous"-scope segment (ask/deny like any other
@@ -2621,8 +2624,9 @@ function isAwkCommand(segment: string): boolean {
   return segment === "awk" || segment.startsWith("awk ");
 }
 
-/** True when the awk segment's program executes shell commands or is not
- *  inspectable (see the section comment above). */
+/** True when the awk segment's program executes shell commands, writes
+ *  files (print/printf redirection), or is not inspectable (see the
+ *  section comment above). */
 function awkProgramUnsafe(segment: string): boolean {
   const words = segment.trim().replace(/\s+/g, " ").split(" ");
   let i = 1; // words[0] === "awk"
@@ -2687,11 +2691,20 @@ const AWK_KEYWORDS = new Set([
 ]);
 
 /** Scan awk program text (quotes already stripped by the bash scanner)
- *  for shell-execution constructs. True on: a `system` call; a lone `|`
- *  (command pipe — `||` is logical OR and safe); `@` or `coproc` (gawk
- *  coprocess). String literals, comments, and regex literals are skipped. */
+ *  for shell-execution constructs and file mutations. True on: a
+ *  `system` call; a lone `|` (command pipe — `||` is logical OR and
+ *  safe); `@` or `coproc` (gawk coprocess); `>` (or `>>`) inside a
+ *  print/printf statement (file-write redirection — in awk a print
+ *  statement's `>` is NEVER a comparison). String literals, comments,
+ *  and regex literals are skipped. */
 function awkTextExecutesShell(text: string): boolean {
   let last = ""; // last significant code token (drives the `/` context)
+  // Set once a print/printf statement word is seen, cleared at statement
+  // boundaries (`;` `{` `}`). In awk, print and printf are statement-form
+  // builtins (print is reserved; printf has no expression form), so a
+  // word that IS one of them IS the statement — fail closed on the
+  // ambiguity, same stance as the file-argument treatment above.
+  let printCtx = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (ch === '"' || ch === "'") {
@@ -2709,6 +2722,11 @@ function awkTextExecutesShell(text: string): boolean {
         continue;
       }
       return true; // command pipe (output or input)
+    }
+    if (ch === ">") {
+      if (printCtx) return true; // print/printf file-write redirection
+      last = "op"; // a comparison `a > b` outside a print statement
+      continue;
     }
     if (ch === "@") return true; // gawk coproc
     if (ch === "/") {
@@ -2732,6 +2750,7 @@ function awkTextExecutesShell(text: string): boolean {
         if (text[k] === "(") return true;
       }
       if (word === "coproc") return true; // gawk coproc keyword
+      if (word === "print" || word === "printf") printCtx = true;
       last = AWK_KEYWORDS.has(word) ? word : "ident";
       i = j - 1;
       continue;
@@ -2744,8 +2763,15 @@ function awkTextExecutesShell(text: string): boolean {
       continue;
     }
     if (ch === ")" || ch === "]" || ch === "$") last = "value";
-    else if (ch === "(" || ch === "{" || ch === "}") last = ch;
-    else last = "op"; // ; , : ? = < > + - * % ! & ~ . and anything else
+    else if (ch === "(" || ch === "{" || ch === "}") {
+      last = ch;
+      printCtx = false; // statement boundary
+    } else if (ch === ";") {
+      printCtx = false; // statement boundary
+      last = "op";
+    }
+    // else: , : ? = < + - * % ! & ~ . and anything else
+    else last = "op";
   }
   return false;
 }
@@ -2796,7 +2822,7 @@ function scopeBaseReason(scope: SegmentClass, segment?: string): string {
       return `typescript sandbox policy: segment "${segment}" would run the TS toolchain, which is not pre-approved by policy`;
     default:
       if (segment && isAwkCommand(segment) && awkProgramUnsafe(segment))
-        return `bash whitelist: awk program in "${segment}" executes a shell command (system(), a command pipe, or an uninspectable program form), which is not pre-approved`;
+        return `bash whitelist: awk program in "${segment}" performs an unsafe operation (system(), a command pipe, coproc, print/printf file-write redirection, or an uninspectable program form), which is not pre-approved`;
       return `bash whitelist: "${segment}" is not in SAFE_PREFIXES`;
   }
 }

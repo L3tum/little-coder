@@ -100,6 +100,15 @@ jobs:
       - name: Run session-delete blocked-write E2E
         run: node scripts/session-delete-blocked-write-e2e.mjs
 
+      # Hermetic (127.0.0.1 mock model, no network): arms
+      # LITTLE_CODER_TOOL_TIMEOUT_MINUTES=0.02 against a real pi child that
+      # backgrounds `sleep 30` — pins the FULL abort chain (timer →
+      # ctx.abort() → killProcessTree → SIGKILL on the shell's process
+      # group, including the backgrounded grandchild) that unit tests fake
+      # away with fake timers and a mocked ctx. ~20 s.
+      - name: Run tool-timeout E2E
+        run: node scripts/tool-timeout-e2e.mjs
+
       - name: Web UI browser smoke (headless chromium)
         run: node scripts/webui-browser-smoke.mjs
 

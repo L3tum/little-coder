@@ -36,8 +36,9 @@
  *   - Hermetic: scratch AGENT_DIR (PI_CODING_AGENT_DIR), scratch project
  *     cwd (no project-level .pi/extensions auto-discovered), 127.0.0.1
  *     mock, no network.
- *   - Kept out of test:all like the other spawn-a-child E2E scripts; run
- *     explicitly via `npm run test:e2e:tool-timeout`.
+ *   - Runs in CI (.github/workflows/test.yml, "Run tool-timeout E2E") and
+ *     locally via `npm run test:e2e:tool-timeout`; like the other
+ *     spawn-a-child E2Es it is NOT part of the `test:all` one-shot.
  *
  * Run:  node scripts/tool-timeout-e2e.mjs
  * Time: ~15–30 s typical (READY_MS + the 1.2 s limit + settle poll).
