@@ -3,7 +3,6 @@
  */
 
 import { createHash } from "node:crypto";
-import { stableStringify } from "../_shared/stable-stringify.ts";
 
 // Cap for error text surfaced in tool results: a chatty child (stack-dump
 // loop, huge stderr) must not bloat the model's context with a multi-MB
@@ -34,9 +33,26 @@ function getSeenMessageSignatures(result) {
   return result.__seenMessageSignatures;
 }
 
+/**
+ * Dedupe signature for an assistant message: SHA-256 over the message's
+ * raw JSON, first 16 hex chars.
+ *
+ * Raw-JSON, not stableStringify: the message arrives already serialized —
+ * the child emits events with JSON.stringify, so the message's wire bytes
+ * ARE `JSON.stringify(message)` at emit time, and parse→re-stringify is a
+ * deterministic round-trip of those bytes. stableStringify's recursive
+ * key-sort was pure overhead here: the same message object is serialized
+ * by ONE code path, so key-order independence bought nothing, and the
+ * recursive re-serialization cost O(n log n) per event for potentially
+ * huge messages. (Note: the signature is deliberately over the MESSAGE,
+ * not the raw event LINE — the same message rides up to three DIFFERENT
+ * lines: `message_end`, `turn_end`, and `agent_end.messages`. Line-level
+ * hashing would dedupe only exact-line retransmits and double-count
+ * turns/tokens on the cross-event case.)
+ */
 function getMessageSignature(message) {
   return createHash("sha256")
-    .update(stableStringify(message))
+    .update(JSON.stringify(message))
     .digest("hex")
     .slice(0, 16);
 }

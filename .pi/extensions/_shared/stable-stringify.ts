@@ -1,7 +1,8 @@
-// Deterministic JSON serialization shared by the subagent's child-event
-// parser (whole-message dedupe signatures) and the loop-detection step
-// signatures (tool-call identity). Moved verbatim out of
-// subagent/runner-events.js, which is now the only other importer.
+// Deterministic JSON serialization shared by the loop-detection step
+// signatures (tool-call identity, via loop-signature.ts). The subagent
+// child-event parser's whole-message dedupe signatures originally used
+// this too, but hash the message's raw JSON instead (the wire bytes are
+// already stable — see runner-events.js' getMessageSignature).
 //
 // Stateless, no pi runtime imports: unit-testable and cheap under jiti.
 // _shared/ has no index.ts, so the launcher's extension auto-discovery

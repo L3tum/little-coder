@@ -87,6 +87,20 @@ function coerceOutput(v: unknown): string | string[] | { error: string } {
 }
 
 /**
+ * The shared tail of both sandbox forms: translate a coercion-error
+ * marker into a node failure, else return the coerced value. (The check
+ * is deliberately ONE helper — both forms must apply it identically.)
+ */
+function finishCoerced(
+  out: string | string[] | { error: string },
+): CodeNodeResult {
+  if (typeof out === "object" && !Array.isArray(out) && "error" in out) {
+    return { ok: false, error: (out as { error: string }).error };
+  }
+  return { ok: true, value: out as string | string[] };
+}
+
+/**
  * Execute a code-node body in the sandbox.
  *
  * @param code the node's `code` string (a function expression or module script)
@@ -145,11 +159,7 @@ export function runCodeNode(
       }
     }
     if (ran) {
-      const out = coerceOutput(produced);
-      if (typeof out === "object" && !Array.isArray(out) && "error" in out) {
-        return { ok: false, error: (out as { error: string }).error };
-      }
-      return { ok: true, value: out as string | string[] };
+      return finishCoerced(coerceOutput(produced));
     }
   }
 
@@ -187,10 +197,6 @@ export function runCodeNode(
           "code node produced no value (expected a function expression or a module.exports assignment)",
       };
     }
-    const out = coerceOutput(produced);
-    if (typeof out === "object" && !Array.isArray(out) && "error" in out) {
-      return { ok: false, error: (out as { error: string }).error };
-    }
-    return { ok: true, value: out as string | string[] };
+    return finishCoerced(coerceOutput(produced));
   }
 }

@@ -316,25 +316,39 @@ describe("isPendingPromptOwnerGone", () => {
 });
 
 describe("reapPendingPrompts (TTL + liveness)", () => {
-  it("keeps a live-owner entry even past the TTL (the owner necessarily predates its own entry)", () => {
-    // A live holder that predates `submittedAt` can always still be the
-    // original owner, so TTL never applies to it. The fixture expresses
-    // "holder predates submittedAt" with a submittedAt the (young) test
-    // process demonstrably predates — its start is before any future
-    // timestamp — which keeps the TTL-elapsed branch under test.
-    const future = new Date(
-      Date.now() + PENDING_PROMPT_TTL_MS * 2,
+  it("reaps a live-owner entry past the TTL (unconditional TTL — Bug L-1)", () => {
+    // Former semantics kept live-owner entries forever ("the owner
+    // necessarily predates its own entry") — which let the
+    // tolerance-window ghost case (pid recycled within ~5 s of submission
+    // keeps the owner-gone verdict false forever) pin a stale entry in
+    // the state file permanently. The queue wait is bounded
+    // (MAX_QUEUE_WAIT_MS = 1 h, no wait-forever mode), so a 7-day-old
+    // "in-flight" entry is abandoned by definition and the TTL applies
+    // regardless of the owner verdict.
+    const stale = new Date(
+      Date.now() - PENDING_PROMPT_TTL_MS - 1000,
     ).toISOString();
     const out = reapPendingPrompts([
       {
-        id: "x",
+        id: "stale-live",
         pid: process.pid,
         prompt: "live owner",
         sessionFile: null,
-        submittedAt: future,
+        submittedAt: stale,
+      },
+      // Not yet stale (submittedAt in the future) → the TTL does not
+      // apply → kept.
+      {
+        id: "not-stale-yet",
+        pid: process.pid,
+        prompt: "fresh",
+        sessionFile: null,
+        submittedAt: new Date(
+          Date.now() + PENDING_PROMPT_TTL_MS * 2,
+        ).toISOString(),
       },
     ]);
-    expect(out).toHaveLength(1);
+    expect(out.map((e) => e.id)).toEqual(["not-stale-yet"]);
   });
 
   it("a recycled pid past the TTL is reaped (a reused pid must not pin the entry forever)", () => {

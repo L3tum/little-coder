@@ -5,7 +5,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { startSubprocess } from "../_shared/subprocess.js";
+import { startSubprocess } from "../_shared/subprocess.ts";
 import {
   acquireSlot,
   releaseSlot,
@@ -39,8 +39,8 @@ type AgentToolResult<TDetails = unknown> = {
   isError?: boolean;
   usage?: Record<string, number>;
 };
-import type { AgentConfig } from "./agents.js";
-import { findAgentByName } from "./agents.js";
+import type { AgentConfig } from "./agents.ts";
+import { findAgentByName } from "./agents.ts";
 import { parseInheritedCliArgs } from "./runner-cli.js";
 import { processPiJsonLine } from "./runner-events.js";
 import {
@@ -53,7 +53,7 @@ import {
   getFinalOutput,
   isResultError,
   normalizeCompletedResult,
-} from "./types.js";
+} from "./types.ts";
 // Same retryable/overflow classification pi's own agent loop uses
 // (pi-coding-agent imports the same symbols from this entry point), so a
 // subagent-level retry means "transient" exactly the same way an in-session

@@ -71,11 +71,17 @@ import {
 export const PENDING_PROMPT_STATE_FILE = "little-coder-pending-prompts.json";
 
 /**
- * TTL for entries whose owner is GONE (dead or recycled pid): after this,
- * the session is considered abandoned and the entry is reaped (the file
- * must stay bounded for sessions nobody reopens). Live-owner entries are
- * never TTL-reaped (the owner clears them on settle/abort, or dies and
- * starts the clock).
+ * TTL for entries PAST which they are reaped regardless of owner state.
+ * Gone-owner (dead or recycled pid) entries are the normal case: after
+ * this the session is considered abandoned and the entry is reaped (the
+ * file must stay bounded for sessions nobody reopens). In-flight
+ * (live-owner) entries normally never reach the TTL — the owner clears
+ * them on settle/abort/cancel, or dies and the clock starts — but the
+ * TTL applies to them too, because the owner-gone verdict has a permanent
+ * blind spot: a pid RECYCLED within PID_START_TOLERANCE_MS of submission
+ * keeps `holder age − entry age` inside the tolerance forever, so the
+ * verdict never flips and the entry would otherwise ghost the state file
+ * permanently (prompt lost + stale entry, never reaped).
  * 7 days: long enough for a user to come back, bounded enough that a
  * machine with many crashed queued prompts never accumulates megabytes.
  */
@@ -199,8 +205,11 @@ function reapPendingPromptsWithVerdict(entries, now = Date.now()) {
     const gone = isPendingPromptOwnerGone(e);
     if (gone) goneIds.add(e.id);
     const at = Date.parse(e.submittedAt);
-    if (gone && Number.isFinite(at) && now - at > PENDING_PROMPT_TTL_MS) {
-      continue; // gone-owner AND past the TTL → reaped
+    if (Number.isFinite(at) && now - at > PENDING_PROMPT_TTL_MS) {
+      continue; // past the TTL → reaped REGARDLESS of the owner verdict —
+      // also covers the tolerance-window ghost case (pid recycled within
+      // PID_START_TOLERANCE_MS of submission keeps the owner-gone verdict
+      // false forever, so a gone-gated TTL could never reap it).
     }
     kept.push(e);
   }
@@ -237,8 +246,9 @@ async function reapPendingPromptsWithVerdictAsync(entries, now = Date.now()) {
     const { e, gone } = j;
     if (gone) goneIds.add(e.id);
     const at = Date.parse(e.submittedAt);
-    if (gone && Number.isFinite(at) && now - at > PENDING_PROMPT_TTL_MS) {
-      continue; // gone-owner AND past the TTL → reaped
+    if (Number.isFinite(at) && now - at > PENDING_PROMPT_TTL_MS) {
+      continue; // past the TTL → reaped REGARDLESS of the owner verdict
+      // (same tolerance-window ghost coverage as the sync variant).
     }
     kept.push(e);
   }
@@ -246,10 +256,8 @@ async function reapPendingPromptsWithVerdictAsync(entries, now = Date.now()) {
 }
 
 /**
- * Drop malformed entries + gone-owner entries older than the TTL.
- * In-flight (live-owner) entries are always kept (the owner is responsible
- * for clearing them; reaping them would lose in-flight recovery data).
- * Never throws.
+ * Drop malformed entries + entries older than the TTL (regardless of
+ * owner state — see PENDING_PROMPT_TTL_MS). Never throws.
  * @param {unknown} entries
  * @param {number} [now]
  * @returns {Array<PendingPromptEntry>}

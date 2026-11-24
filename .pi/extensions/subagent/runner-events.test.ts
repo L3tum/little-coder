@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { getResultSummaryText, processPiEvent } from "./runner-events.js";
+import {
+  getResultSummaryText,
+  processPiEvent,
+  processPiJsonLine,
+} from "./runner-events.js";
 import { emptyUsage, type SingleResult } from "./types.ts";
 
 function runningResult(): SingleResult {
@@ -56,6 +60,77 @@ describe("subagent runner events", () => {
     expect(changed).toBe(true);
     expect(result.sawAgentEnd).toBe(true); // set by agent_end
     expect(result.messages).toHaveLength(1);
+  });
+});
+
+describe("assistant message dedupe (raw-JSON signature)", () => {
+  it("counts the same message ONCE across message_end + turn_end + agent_end lines", () => {
+    // The child emits the same assistant message object in up to THREE
+    // different event lines (pi-agent-core's agent-loop.js: message_end,
+    // then turn_end with the same `message`, then agent_end whose
+    // `messages` array includes it). Dedupe is over the message's raw
+    // JSON — NOT the raw line (the lines differ) — so all three lines
+    // must collapse to one counted message.
+    const result = runningResult();
+    const message = {
+      role: "assistant",
+      model: "test-model",
+      content: [{ type: "text", text: "hello" }],
+      usage: { input: 5, output: 7 },
+    };
+
+    expect(
+      processPiJsonLine(
+        JSON.stringify({ type: "message_end", message }),
+        result,
+      ),
+    ).toBe(true);
+    expect(
+      processPiJsonLine(
+        JSON.stringify({ type: "turn_end", message, toolResults: [] }),
+        result,
+      ),
+    ).toBe(false); // same message bytes, different wrapper line
+    expect(
+      processPiJsonLine(
+        JSON.stringify({ type: "agent_end", messages: [message] }),
+        result,
+      ),
+    ).toBe(false); // same message bytes inside the array
+
+    expect(result.messages).toHaveLength(1);
+    // No double-counting of turns/tokens from the re-emitted lines.
+    expect(result.usage.turns).toBe(1);
+    expect(result.usage.input).toBe(5);
+    expect(result.usage.output).toBe(7);
+  });
+
+  it("counts distinct messages separately (same text, different content)", () => {
+    const result = runningResult();
+    const m1 = {
+      role: "assistant",
+      content: [{ type: "text", text: "first" }],
+      usage: { input: 1, output: 1 },
+    };
+    const m2 = {
+      role: "assistant",
+      content: [{ type: "text", text: "second" }],
+      usage: { input: 2, output: 2 },
+    };
+    expect(
+      processPiJsonLine(
+        JSON.stringify({ type: "message_end", message: m1 }),
+        result,
+      ),
+    ).toBe(true);
+    expect(
+      processPiJsonLine(
+        JSON.stringify({ type: "message_end", message: m2 }),
+        result,
+      ),
+    ).toBe(true);
+    expect(result.messages).toHaveLength(2);
+    expect(result.usage.turns).toBe(2);
   });
 });
 

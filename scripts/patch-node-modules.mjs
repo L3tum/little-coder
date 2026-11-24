@@ -17,8 +17,15 @@
  * patched blindly.
  */
 
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // File-stub patches: replace entire file contents (no oldText matching needed).
@@ -1253,9 +1260,13 @@ export function applyTextPatch(current, patch) {
  * @param {string} [root]
  * @param {Array<{name: string, path: string[], oldText: string, newText: string, alreadyAppliedText?: string[], resolvePath?: (root: string) => string | null}>} [patches]
  * @param {Array<{name: string, path: string[], content: string}>} [fileStubs]
- * @returns {{ ok: boolean, failed: { name: string, error: Error }[] }}
+ * @returns {{ ok: boolean, failed: { name: string, error: Error }[], entries: { name: string, state: string, error?: string }[], summary: Record<string, number> }}
  *   `ok` is true when every patch/stub applied (or was a no-op); `failed`
- *   lists `{ name, error }` for each failure.
+ *   lists `{ name, error }` for each failure. `entries` records the final
+ *   state of every patch/stub (applied | no-op | skipped-target |
+ *   target-missing | failed) so the postinstall entrypoint can persist the
+ *   status for later inspection (see recordPatchStatus); `summary` counts
+ *   them by category.
  */
 export function applyPostinstallPatches(
   root = process.cwd(),
@@ -1263,21 +1274,34 @@ export function applyPostinstallPatches(
   fileStubs = FILE_STUBS,
 ) {
   const failed = [];
+  const entries = [];
 
   // Apply full file stubs (e.g. tsc type stubs for generated files)
   for (const stub of fileStubs) {
     const file = join(root, ...stub.path);
-    if (!existsSync(file)) continue;
+    if (!existsSync(file)) {
+      entries.push({ name: stub.name, state: "target-missing" });
+      continue;
+    }
     const current = readFileSync(file, "utf8");
-    if (current === stub.content) continue; // already patched
+    if (current === stub.content) {
+      entries.push({ name: stub.name, state: "no-op" }); // already patched
+      continue;
+    }
     try {
       writeFileSync(file, stub.content);
       console.warn(
         `[postinstall] stubbed ${stub.path.join("/")} — provider file disabled/stubbed by little-coder postinstall (${stub.name})`,
       );
       console.log(`[postinstall] applied file stub: ${stub.name}`);
+      entries.push({ name: stub.name, state: "applied" });
     } catch (e) {
       failed.push({ name: stub.name, error: e });
+      entries.push({
+        name: stub.name,
+        state: "failed",
+        error: String(e.message ?? e),
+      });
     }
   }
 
@@ -1293,9 +1317,13 @@ export function applyPostinstallPatches(
       console.warn(
         `[postinstall] patch skipped: target not found — upstream may have changed (patch: ${patch.name})`,
       );
+      entries.push({ name: patch.name, state: "skipped-target" });
       continue;
     }
-    if (!existsSync(file)) continue;
+    if (!existsSync(file)) {
+      entries.push({ name: patch.name, state: "target-missing" });
+      continue;
+    }
     const current = readFileSync(file, "utf8");
     let next;
     try {
@@ -1311,6 +1339,11 @@ export function applyPostinstallPatches(
       }
       console.warn(`postinstall patch failed: ${e.message}`);
       failed.push({ name: patch.name, error: e });
+      entries.push({
+        name: patch.name,
+        state: "failed",
+        error: String(e.message ?? e),
+      });
       continue;
     }
     if (next !== current) {
@@ -1318,10 +1351,24 @@ export function applyPostinstallPatches(
         writeFileSync(file, next);
       } catch (e) {
         failed.push({ name: patch.name, error: e });
+        entries.push({
+          name: patch.name,
+          state: "failed",
+          error: String(e.message ?? e),
+        });
         continue;
       }
     }
     console.log(`[postinstall] applied: ${patch.name}`);
+    entries.push({
+      name: patch.name,
+      state: next !== current ? "applied" : "no-op",
+    });
+  }
+
+  const summary = {};
+  for (const entry of entries) {
+    summary[entry.state] = (summary[entry.state] ?? 0) + 1;
   }
 
   const ok = failed.length === 0;
@@ -1342,10 +1389,81 @@ export function applyPostinstallPatches(
     console.error(lines.join("\n"));
   }
 
-  return { ok, failed };
+  return { ok, failed, entries, summary };
+}
+
+/**
+ * pi's agent dir, same convention as _shared/little-coder-settings.mjs
+ * getAgentDir(): $PI_CODING_AGENT_DIR (with `~` expansion) or ~/.pi/agent.
+ * Inlined here (not imported) because this script is a plain .mjs that
+ * runs during `npm install`, before any extension code is loaded.
+ * @returns {string}
+ */
+function resolveAgentDir() {
+  const env = process.env.PI_CODING_AGENT_DIR;
+  if (env && env.trim().length > 0) {
+    if (env === "~") return homedir();
+    if (env.startsWith("~/")) return join(homedir(), env.slice(2));
+    return resolve(env);
+  }
+  return join(homedir(), ".pi", "agent");
+}
+
+/**
+ * Persist the patch-application status to the agent dir
+ * (`<agentDir>/little-coder-patch-status.json`) so the applied/skipped set
+ * is visible AFTER install — an upstream text change that skips a patch
+ * only warns on the postinstall console at that moment, and dependent
+ * features (pending-prompt outbox recovery, concurrency queueing,
+ * session-store pruning) then degrade silently. The status file is what a
+ * startup notice or the webui fleet view can read to say "N patches
+ * skipped/failed".
+ *
+ * Never throws: recording is best-effort and must not fail postinstall
+ * (or any caller of applyPostinstallPatches' result). One caveat found in
+ * testing: if $PI_CODING_AGENT_DIR points at a location where mkdir
+ * BLOCKS (observed in some containers for /proc paths), this call blocks
+ * with it — a hung postinstall with a bogus agent-dir env is the diagnostic.
+ *
+ * @param {{ ok: boolean, failed: unknown[], entries: { name: string, state: string, error?: string }[], summary: Record<string, number> }} result
+ * @param {string} [root]
+ * @returns {string | null} the status file path, or null when not written
+ */
+export function recordPatchStatus(result, root = process.cwd()) {
+  try {
+    const agentDir = resolveAgentDir();
+    mkdirSync(agentDir, { recursive: true });
+    const status = {
+      version: 1,
+      generatedAt: new Date().toISOString(),
+      nodeVersion: process.version,
+      projectRoot: root,
+      ok: result.ok,
+      summary: result.summary,
+      patches: result.entries,
+    };
+    const file = join(agentDir, "little-coder-patch-status.json");
+    writeFileSync(file, JSON.stringify(status, null, 2) + "\n");
+    const skipped =
+      (result.summary["skipped-target"] ?? 0) +
+      (result.summary["target-missing"] ?? 0);
+    const failedCount = result.summary["failed"] ?? 0;
+    if (skipped > 0 || failedCount > 0) {
+      console.warn(
+        `[postinstall] patch status: ${skipped} skipped, ${failedCount} failed — recorded at ${file}`,
+      );
+    }
+    return file;
+  } catch (e) {
+    console.warn(
+      `[postinstall] could not record patch status: ${e.message ?? e}`,
+    );
+    return null;
+  }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { ok } = applyPostinstallPatches();
-  if (!ok) process.exit(1);
+  const result = applyPostinstallPatches();
+  recordPatchStatus(result);
+  if (!result.ok) process.exit(1);
 }

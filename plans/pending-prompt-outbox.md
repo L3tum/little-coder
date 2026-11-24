@@ -72,9 +72,13 @@ pid (a process holds at most one in-flight preflight; re-record replaces).
     Recovery never blocks or breaks session start (whole handler try/caught).
     Auto-resubmit was rejected: it re-triggers a paid model run without a live
     human, and the crash may have been an intentional kill.
-- **TTL**: dead-pid entries older than 7 days (`PENDING_PROMPT_TTL_MS`) are
-  reaped under the lock on every RMW — bounds the file for sessions nobody
-  reopens. Live-pid entries always survive reaping (owner will clear or die).
+- **TTL**: entries older than 7 days (`PENDING_PROMPT_TTL_MS`) are reaped
+  under the lock on every RMW — regardless of owner state (BUG L-1 fix:
+  the originally documented "live-pid entries always survive reaping" was
+  wrong for the tolerance-window ghost case — a pid recycled within
+  ~5 s of submission keeps the owner-gone verdict false forever, so a
+  gone-gated TTL could never reap the entry; the queue wait is bounded to
+  1 h, so a 7-day-old "in-flight" entry is abandoned by definition).
 - **Webui fleet view**: `buildFleetSnapshot()` gains `lostPrompts` (dead-pid
   entries, read once per snapshot) with `{pid, sessionFile, submittedAt,
 prompt}`; the fleet panel renders a compact "lost queued prompts" section
@@ -96,8 +100,10 @@ their recovery point (mid-run) has different dedupe semantics.
 ## Tests
 
 - `pending-prompt-outbox.test.ts` (unit): record → entry on disk; list;
-  clear; same-pid replace; dead-pid+age reaping; live-pid preserved;
+  clear; same-pid replace; past-TTL reaping regardless of owner verdict;
   malformed file → `[]`; `lostPendingPrompts` filters by liveness.
+  `pending-prompt-outbox-ghost.test.ts`: the tolerance-window ghost case
+  (owner verdict false + past TTL ⇒ reaped — Bug L-1 regression).
 - `concurrency/index.test.ts`:
   - queued preflight records an outbox entry BEFORE `acquireSlot` runs;
   - aborted preflight (Esc) clears its entry, pushes no marker;

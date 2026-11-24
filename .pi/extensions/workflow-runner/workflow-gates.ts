@@ -331,6 +331,14 @@ function workflowTrustRefusal(name: string, action: WorkflowAction): string {
       return "cannot save — this project is not trusted (project workflows are fail-closed)";
     case "delete":
       return "cannot delete — this project is not trusted (project workflows are fail-closed)";
+    default: {
+      // Exhaustiveness guard: a new WorkflowAction without a case here is a
+      // type error (never is unassignable), not a silent `undefined` refusal.
+      const exhaustive: never = action;
+      throw new Error(
+        `workflowTrustRefusal: unhandled action ${String(exhaustive)}`,
+      );
+    }
   }
 }
 

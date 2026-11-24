@@ -131,8 +131,11 @@ import type {
 import { statSync } from "node:fs";
 import path from "node:path";
 import { readUserWaitTools } from "../_shared/concurrency.mjs";
+import { fileFreshnessKey } from "../_shared/freshness.mjs";
 import {
   clearGlobalSettingsDocCache,
+  getAgentDir,
+  pkgSettingsRoot,
   resolveLittleCoderSettings,
   updateGlobalSettings,
 } from "../_shared/little-coder-settings.mjs";
@@ -407,8 +410,40 @@ export default function (pi: ExtensionAPI): void {
   }
 
   /**
+   * Freshness-keyed memo for readConfig. The spinner tick calls
+   * applyStatus → readConfig twice per second for as long as the footer
+   * tracks, and readConfig → resolveLittleCoderSettings re-reads and
+   * re-parses up to THREE settings files on every call (it is deliberately
+   * unmemoized so edits apply mid-session). Keying on the mtime+size
+   * freshness of exactly the files readConfig consumes (same key
+   * convention as the shared trust memo) makes an unchanged file cost
+   * lstats instead of read+parse, while an edit to any of them — or a
+   * cwd change, or a PI_CODING_AGENT_DIR change — invalidates the memo on
+   * the very next call: hot-reload semantics unchanged.
+   */
+  let configMemo: {
+    key: string;
+    value: {
+      cfg: InvoiceNinjaConfig | null;
+      whyOff: "no-key" | "no-base" | null;
+    };
+  } | null = null;
+
+  function readConfigFreshnessKey(cwd: string): string {
+    const agentDir = getAgentDir();
+    return [
+      cwd,
+      fileFreshnessKey(path.join(cwd, ".pi", "settings.json")),
+      fileFreshnessKey(path.join(agentDir, "settings.json")),
+      fileFreshnessKey(path.join(agentDir, "trust.json")),
+      fileFreshnessKey(path.join(pkgSettingsRoot(), ".pi", "settings.json")),
+    ].join("|");
+  }
+
+  /**
    * Read the effective config (hot-reloaded from settings.json on every
-   * call). Returns cfg=null when the extension is inactive: "no-key" when
+   * call — memoized on file freshness, see readConfigFreshnessKey).
+   * Returns cfg=null when the extension is inactive: "no-key" when
    * enabled but no API key is available, "no-base" when enabled but no API
    * base is configured, otherwise off/hidden.
    */
@@ -416,6 +451,12 @@ export default function (pi: ExtensionAPI): void {
     cfg: InvoiceNinjaConfig | null;
     whyOff: "no-key" | "no-base" | null;
   } {
+    const key = readConfigFreshnessKey(ctx.cwd);
+    if (configMemo && configMemo.key === key) return configMemo.value;
+    let value: {
+      cfg: InvoiceNinjaConfig | null;
+      whyOff: "no-key" | "no-base" | null;
+    };
     try {
       const resolved = resolveLittleCoderSettings(ctx.cwd);
       // Fail-closed project trust (shared matrix — same as
@@ -430,15 +471,23 @@ export default function (pi: ExtensionAPI): void {
       const present = scopes.some(
         (s) => s !== null && isPlainObject(s) && "invoiceninja" in s,
       );
-      if (!present) return { cfg: null, whyOff: null };
-      const cfg = buildConfig(project, resolved.global, resolved.pkg);
-      if (!cfg.enabled) return { cfg: null, whyOff: null };
-      if (!cfg.apiKey) return { cfg: null, whyOff: "no-key" };
-      if (!cfg.apiBase) return { cfg: null, whyOff: "no-base" };
-      return { cfg, whyOff: null };
+      if (!present) {
+        value = { cfg: null, whyOff: null }; // normal off state — memoized
+      } else {
+        const cfg = buildConfig(project, resolved.global, resolved.pkg);
+        if (!cfg.enabled) value = { cfg: null, whyOff: null };
+        else if (!cfg.apiKey) value = { cfg: null, whyOff: "no-key" };
+        else if (!cfg.apiBase) value = { cfg: null, whyOff: "no-base" };
+        else value = { cfg, whyOff: null };
+      }
     } catch {
+      // Never memoize a fail-closed result: a transient read error must
+      // not be latched across ticks — re-attempt (and re-fail closed)
+      // on the next call.
       return { cfg: null, whyOff: null };
     }
+    configMemo = { key, value };
+    return value;
   }
 
   /**

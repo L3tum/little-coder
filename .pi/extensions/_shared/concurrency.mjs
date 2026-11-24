@@ -323,10 +323,13 @@ export function parseEtimeSeconds(s) {
 // latency), so a probe within 5 s of submission could flag a LEGITIMATE
 // owner that started in the same second as the submission — the window is
 // deliberately wider than the etime granularity so the margin is always
-// covered. Within it, a recycled-pid entry is not recovered until it ages
-// out (at most one reaper pass late — the fail-safe direction: a late
-// recovery, never a wrong one); the outbox's 7-day TTL
-// (PENDING_PROMPT_TTL_MS) reaps it unconditionally if it never ages in.
+// covered. Within it a pid recycle is undecidable, and the verdict is
+// time-INVARIANT: `holder age − entry age` stays inside the tolerance
+// forever, so an entry whose pid was reused within this window of
+// submission is never judged owner-gone (it looks in-flight forever).
+// That ghost case is still bounded: the outbox's 7-day TTL
+// (PENDING_PROMPT_TTL_MS) reaps entries past the TTL regardless of the
+// owner verdict, so the entry ages out of the state file at 7 days.
 const PID_START_TOLERANCE_MS = 5_000;
 
 // Short-TTL memo shared by BOTH probe variants (pidStartedAfter sync /

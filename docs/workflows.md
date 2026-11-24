@@ -373,7 +373,21 @@ is refused fail-closed.
   (`<runId>/phases/<node>.txt`) is reused as-is — gates included, an approved gate
   is never re-prompted — and the rest re-runs. The resumed run gets a FRESH
   runId and records `resumedFrom` in its marker. Failed runs surface the
-  hint in their completion message.
+  hint in their completion message. **Stale-output caveat**: seeds are keyed
+  by node id, so editing the workflow file between stop and resume does
+  **not** re-run the already-completed nodes — their persisted outputs are
+  reused verbatim even if their task text or code changed. The one
+  asymmetry: a seeded `switch` node re-derives its branch from its
+  persisted value against the _current_ file's edges, so on a resumed run
+  the `switch`'s downstream path follows the edited document while its
+  upstream seeds still follow the old outputs.
+- **Long tool-bound runs**: a workflow bound as an LLM-callable tool
+  (`/register-workflow-tool`) executes as an ordinary tool call, so
+  little-coder's general tool-call timeout (default 30 minutes —
+  `LITTLE_CODER_TOOL_TIMEOUT_MINUTES`) bounds the WHOLE run. Add the
+  tool's name to `LITTLE_CODER_TOOL_TIMEOUT_EXCLUDE` to exempt a known
+  long workflow tool; if a run is aborted by the timeout anyway,
+  `/workflow-resume <runId>` continues it from the completed nodes.
 - **Trust** — project-scope workflows (`<repo>/.little-coder/workflows/`)
   only load, bind, and run when the project is trusted — pi's
   project-trust flow, the same gate that gates a repo's
