@@ -1,0 +1,207 @@
+import { describe, expect, it } from "vitest";
+import {
+  TerminalSplitCompositor,
+  type TerminalLike,
+} from "./terminal-split.ts";
+import type { FixedEditorClusterRender } from "./cluster.ts";
+
+// Regression tests for the fixed-editor cluster paint (df3dbca follow-up).
+//
+// The cluster occupies the bottom N rows of the terminal; the TUI frame owns
+// every row above it. When the cluster shrinks (the canonical case: pi clears
+// the working-indicator line from its statusContainer at agent_end), the
+// frame gains exactly one row and its full redraw writes the last reply line
+// onto the old footer's top row. The compositor then emits the cluster paint
+// AFTER the frame bytes in the same write, so any "erase the old region"
+// pass there destroys the frame content the user just received.
+
+const ROWS = 40;
+const COLS = 80;
+
+function makeCompositor(initialLines: string[]) {
+  const written: string[] = [];
+  const terminal = {
+    columns: COLS,
+    write(data: string) {
+      written.push(data);
+    },
+    written,
+  } as unknown as TerminalLike & { written: string[] };
+  // `rows` must be a getter (as on real terminals) so the compositor's
+  // readRows uses the captured original getter instead of the installed
+  // override (which would recurse).
+  Object.defineProperty(terminal, "rows", {
+    configurable: true,
+    get: () => ROWS,
+  });
+  let lines = [...initialLines];
+  const renderCluster = (
+    _width: number,
+    _terminalRows: number,
+  ): FixedEditorClusterRender => ({ lines: [...lines], cursor: null });
+  const compositor = new TerminalSplitCompositor({
+    tui: {
+      children: [],
+      addInputListener: () => () => {},
+      hasOverlay: () => false,
+      requestRender: () => {},
+      doRender: () => {},
+      render: () => [],
+    },
+    terminal,
+    renderCluster,
+    getShowHardwareCursor: () => false,
+    mouseScroll: false,
+  });
+  compositor.install();
+  const lastWrite = (): string => {
+    const entry = written[written.length - 1];
+    if (typeof entry !== "string") {
+      throw new Error("no terminal write captured");
+    }
+    return entry;
+  };
+  return {
+    compositor,
+    terminal,
+    setLines(next: string[]) {
+      lines = [...next];
+    },
+    lastWrite,
+  };
+}
+
+const CLEAR_ROW_36 = "\x1b[36;1H\x1b[2K";
+
+describe("TerminalSplitCompositor cluster paint", () => {
+  it("does not erase frame content when the cluster shrinks (agent_end working indicator)", () => {
+    // Cluster with the working-indicator line: 5 lines -> footer rows 36..40.
+    const { compositor, terminal, setLines, lastWrite } = makeCompositor([
+      "working-line",
+      "status-line",
+      "sep-top",
+      "editor-line",
+      "sep-bottom",
+    ]);
+
+    // Render pass 1: frame height 35 (rows 1..35), footer painted at 36..40.
+    terminal.write("\x1b[35;1HOLD CHAT LINE");
+    expect(lastWrite()).toContain("working-line");
+
+    // agent_end: pi clears the working indicator -> cluster shrinks to 4
+    // lines -> frame height 36. The TUI full redraw writes the last reply
+    // line onto row 36 (the old footer's top row).
+    setLines(["status-line", "sep-top", "editor-line", "sep-bottom"]);
+    terminal.write("\x1b[36;1H" + "LAST REPLY LINE");
+
+    const buffer = lastWrite();
+    expect(buffer).toContain("LAST REPLY LINE");
+    // The old region's top row (36) is frame territory in this pass: it must
+    // NOT be cleared anywhere in this buffer after the frame wrote it.
+    expect(buffer).not.toContain(CLEAR_ROW_36);
+    // The footer itself is repainted at rows 37..40.
+    expect(buffer).toContain("\x1b[37;1H");
+    expect(buffer).toContain("editor-line");
+
+    void compositor;
+  });
+
+  it("requestRepaint (the doRender wrapper path) does not erase frame rows after a shrink", () => {
+    const { compositor, setLines, lastWrite } = makeCompositor([
+      "working-line",
+      "status-line",
+      "sep-top",
+      "editor-line",
+      "sep-bottom",
+    ]);
+
+    // Prime lastClusterPaint with the 5-line state.
+    compositor.requestRepaint();
+    expect(lastWrite()).toContain("working-line");
+
+    setLines(["status-line", "sep-top", "editor-line", "sep-bottom"]);
+    compositor.requestRepaint();
+
+    const buffer = lastWrite();
+    expect(buffer).not.toContain(CLEAR_ROW_36);
+    expect(buffer).toContain("editor-line");
+  });
+
+  it("repaints the new footer region when the cluster grows", () => {
+    const { terminal, setLines, lastWrite } = makeCompositor([
+      "status-line",
+      "sep-top",
+      "editor-line",
+      "sep-bottom",
+    ]);
+
+    // 4-line cluster: frame owns rows 1..36 (reply last line at row 36).
+    terminal.write("\x1b[36;1H" + "BOTTOM CHAT LINE");
+    expect(lastWrite()).toContain("status-line");
+
+    // The working indicator appears -> cluster grows to 5 lines -> footer
+    // rows 36..40, frame rows 1..35.
+    setLines([
+      "working-line",
+      "status-line",
+      "sep-top",
+      "editor-line",
+      "sep-bottom",
+    ]);
+    terminal.write("\x1b[35;1H" + "NEW CHAT LINE");
+
+    const buffer = lastWrite();
+    expect(buffer).toContain("working-line");
+    expect(buffer).toContain("\x1b[36;1H\x1b[2Kworking-line");
+    // Row 35 is frame territory in this pass and must not be erased.
+    expect(buffer).not.toContain("\x1b[35;1H\x1b[2K");
+  });
+
+  it("only repaints changed lines when the geometry is stable (no flicker)", () => {
+    const { terminal, setLines, lastWrite } = makeCompositor([
+      "working-line",
+      "status-line",
+      "sep-top",
+      "editor-line",
+      "sep-bottom",
+    ]);
+
+    terminal.write("PASS-1");
+
+    setLines([
+      "working-line-2",
+      "status-line",
+      "sep-top",
+      "editor-line",
+      "sep-bottom",
+    ]);
+    terminal.write("PASS-2");
+
+    const buffer = lastWrite();
+    expect(buffer).toContain("working-line-2");
+    // Unchanged lines must not be re-emitted (the df3dbca anti-flicker
+    // guarantee this change must not regress).
+    expect(buffer).not.toContain("status-line");
+    expect(buffer).not.toContain("editor-line");
+  });
+
+  it("emits nothing when the cluster vanishes (no erase of frame rows)", () => {
+    const { compositor, terminal, setLines } = makeCompositor([
+      "working-line",
+      "status-line",
+      "sep-top",
+      "editor-line",
+      "sep-bottom",
+    ]);
+
+    terminal.write("PASS-1");
+    const writesBefore = terminal.written.length;
+
+    setLines([]);
+    compositor.requestRepaint();
+
+    // No bytes may have been emitted for the vanished region: erasing it
+    // here would clear rows the frame now owns.
+    expect(terminal.written.length).toBe(writesBefore);
+  });
+});

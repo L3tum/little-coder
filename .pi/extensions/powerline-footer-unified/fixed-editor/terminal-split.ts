@@ -597,9 +597,23 @@ export class TerminalSplitCompositor {
    * line on every pass makes that content visibly flicker on terminals
    * that do not composite synchronized output atomically, and it sends
    * the same bytes to the pty needlessly. Only repaint lines whose
-   * content actually changed, clear stale lines when the cluster shrinks,
-   * and return an empty payload when nothing changed so callers can skip
-   * the terminal write entirely.
+   * content actually changed, and return an empty payload when nothing
+   * changed so callers can skip the terminal write entirely.
+   *
+   * When the geometry changes (cluster grew/shrank, terminal resize) we
+   * clear+write every NEW line but deliberately do not erase the previous
+   * region. Every screen row is owned by exactly one writer this pass:
+   * rows 1..(terminalRows - lines.length) by the TUI frame, and rows
+   * startRow..terminalRows by this paint. A cluster-size change always
+   * changes the frame height, which always triggers the TUI's full redraw
+   * (fullscreen: previousScreenHeight mismatch; regular: heightChanged),
+   * so the frame has already rewritten every row it owns — including the
+   * top rows of the old region when the cluster shrank. Erasing those rows
+   * here would destroy the frame content: the classic case is the
+   * working-indicator line leaving the cluster at agent_end, where the
+   * frame gains one row and its last reply line lands exactly on the old
+   * footer's top row — the erase used to wipe it out ("reply cut off
+   * until you scroll").
    */
   private diffClusterPaint(
     cluster: FixedEditorClusterRender,
@@ -611,15 +625,12 @@ export class TerminalSplitCompositor {
     );
     const last = this.lastClusterPaint;
     if (lines.length === 0) {
+      // The cluster vanished entirely. The frame region now spans the
+      // whole terminal and the TUI's full redraw (triggered by the height
+      // change) clears it, so there is nothing to erase here — erasing
+      // would destroy the frame content the write just emitted.
       this.lastClusterPaint = null;
-      if (!last) return "";
-      // The cluster vanished entirely: clear the region the previous
-      // paint occupied so no stale lines remain on screen.
-      let data = "";
-      for (let i = 0; i < last.lines.length; i++) {
-        data += moveCursor(last.startRow + i, 1) + clearLine();
-      }
-      return resetScrollRegion() + data;
+      return "";
     }
 
     const startRow = Math.max(1, terminalRows - lines.length + 1);
@@ -635,13 +646,10 @@ export class TerminalSplitCompositor {
     let data = "";
 
     if (!sameGeometry) {
-      // Cluster grew/shrank or the terminal was resized: erase the old
-      // region first, then repaint every line.
-      if (last) {
-        for (let i = 0; i < last.lines.length; i++) {
-          data += moveCursor(last.startRow + i, 1) + clearLine();
-        }
-      }
+      // Cluster grew/shrank or the terminal was resized: repaint every
+      // line. Deliberately no erase of the previous region — see the
+      // method doc above: the rows the old region released belong to the
+      // frame, which just repainted them this pass.
       for (let i = 0; i < lines.length; i++) {
         data += moveCursor(startRow + i, 1) + clearLine() + lines[i];
       }
