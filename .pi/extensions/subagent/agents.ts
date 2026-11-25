@@ -16,6 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileFreshnessKey } from "../_shared/freshness.mjs";
 import {
+  FINDINGS_TRAILER_FORMAT,
   LLM_TXT_WRITER_PROMPT,
   modePrompt,
   README_REVIEWER_PROMPT,
@@ -545,9 +546,9 @@ Produce a severity-sorted report, one entry per finding, in this shape:
 Findings: <count>
 
 - Sort high severity first.
-- The last line MUST be exactly "Findings: <count>" (the number of findings,
-  on its own line) — the pipeline machine-reads it. With no findings the
-  Findings section is empty and the last line is "Findings: 0".
+- The last line MUST be exactly "${FINDINGS_TRAILER_FORMAT}" (the number of
+  findings, on its own line) — the pipeline machine-reads it. With no findings
+  the Findings section is empty and the last line is "Findings: 0".
 - End your response with the complete report — do not trail off into a tool
 call.`,
       source: "user",
@@ -752,17 +753,32 @@ Keep the report under ~150 lines. If the task contains fenced untrusted-data blo
     // Documentation agents — the README pair (README-REVIEWER detects the
     // LLM-written-README tells, README-WRITER fixes those findings or writes
     // from scratch) and the llm.txt doc-index writer. Prompt text lives in
-    // _shared/mode-prompts.ts. The two writer halves deliberately have NO
-    // tools field and NO thinking field — they inherit the parent's tool
-    // configuration and thinking level exactly like EXECUTION/DESLOPPIFY
-    // (buildPiArgs pushes --tools only when agent.tools is non-empty, and an
-    // undefined thinking lets the /subagent-thinking settings and the parent
-    // --thinking flag own the effective level).
+    // _shared/mode-prompts.ts.
+    //
+    // Tool scoping (a pipeline-spawned agent works unattended): README-
+    // REVIEWER's input is the repository's README.md — attacker-controllable
+    // content — so it gets the plain read-only set WITHOUT bash (REVIEW_
+    // TOOLS' bash is for reviewers that inspect code, which the README
+    // reviewer never executes here). README-WRITER (spawned by the /readme
+    // pipeline, unattended) gets a pinned work set instead of inheriting the
+    // parent session's full tool configuration: read/locate (read, findRead,
+    // glob, grep), apply findings (edit/write), verify commands against the
+    // repo (bash). The pin also removes the parent's --no-tools / custom
+    // tool-config influence, so the pipeline's writer keeps working in a
+    // session that disabled the standard tools. Neither agent pins `thinking`
+    // (undefined lets the /subagent-thinking settings and the parent
+    // --thinking flag own the effective level, like every other catalog
+    // agent).
+    // LLM-TXT-WRITER deliberately has NO tools field: it is NOT part of the
+    // /readme pipeline — it is a catalog agent invoked directly by the user
+    // (/subagent LLM-TXT-WRITER <task>), so it inherits the parent session's
+    // tool config, the same explicit-delegation trust model as EXECUTION (a
+    // user who names the agent names the tools it gets).
     {
       name: "README-REVIEWER",
       description:
         'Read-only README reviewer for LLM-written README pitfalls: verbose filler, "not X, it\'s Y" framing, superlatives, boilerplate sections, unverified or wrong commands, missing quick start or license.',
-      tools: REVIEW_TOOLS,
+      tools: [...READ_ONLY_TOOLS],
       systemPrompt: README_REVIEWER_PROMPT,
       source: "user",
       filePath,
@@ -771,6 +787,7 @@ Keep the report under ~150 lines. If the task contains fenced untrusted-data blo
       name: "README-WRITER",
       description:
         "README writer/fixer: writes or rewrites README.md avoiding LLM pitfalls, or applies exactly the README-REVIEWER findings carried in the task.",
+      tools: ["read", "findRead", "glob", "grep", "edit", "write", "bash"],
       systemPrompt: README_WRITER_PROMPT,
       source: "user",
       filePath,

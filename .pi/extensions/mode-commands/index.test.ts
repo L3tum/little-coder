@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetSettingsCache } from "../subagent/settings.js";
-import { createRunLedger, parseDeslopFindingsCount } from "./pipeline.js";
+import { createRunLedger, parseFindingsCount } from "./pipeline.js";
 import {
   modeUserMessage,
   STATIC_QUICK_REVIEW_PROMPT,
@@ -1625,6 +1625,42 @@ describe("readme programmatic pipeline", () => {
       });
     }
   });
+
+  it("an armed deep-plan handoff does not leak into the /readme result-relay turn (one-shot budget preserved)", async () => {
+    runnerState.output["README-REVIEWER"] = README_REPORT;
+    runnerState.output["README-WRITER"] = WRITER_REPORT;
+    const { handlers, beforeAgentStart, userMessages } = await makePi();
+    const { ctx, cwd } = makeCtx();
+    writeReadme(cwd);
+    const start = () => beforeAgentStart["before_agent_start"]();
+
+    // Arm the deep-plan handoff via a clean mode switch (no pipeline needed
+    // to exercise the handoff-state swap). No agent turn has started since
+    // the arm, so the one-shot reminder is still UNDELIVERED — the very next
+    // agent start is where it would normally fire. Pre-fix that next start
+    // was the README result-relay turn.
+    await handlers["mode"]("deep-plan", ctx);
+    expect(userMessages).toHaveLength(0);
+
+    // Running /readme resets the handoff state at pipeline entry: the
+    // one-shot reminder must NOT fire on the README result-relay turn (a
+    // turn whose only job is relaying the README report), and its budget
+    // must not be spent there.
+    await handlers["readme"](undefined, ctx);
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0].split("\n")[0]).toBe(
+      "README pipeline: applied 1 README finding to README.md.",
+    );
+
+    // The relay turn gets the carrier's data — not a stray handoff reminder
+    // telling the agent to "spawn EXECUTION next" (pre-fix this start
+    // injected the reminder, spending the one-shot budget the genuine
+    // plan-approval turn needs).
+    const result: any = await start();
+    expect(result.message).toBeUndefined();
+    // A second start stays quiet too (nothing re-arms the handoff).
+    expect((await start()).message).toBeUndefined();
+  });
 });
 
 describe("deslop handoff lifecycle", () => {
@@ -1823,30 +1859,30 @@ describe("deslop plannotator plan-mode lifecycle", () => {
   });
 });
 
-describe("parseDeslopFindingsCount", () => {
+describe("parseFindingsCount", () => {
   it("parses a valid trailer (including zero)", () => {
     expect(
-      parseDeslopFindingsCount("## Slop Report\n\nbody\n\nFindings: 3"),
+      parseFindingsCount("## Slop Report\n\nbody\n\nFindings: 3"),
     ).toBe(3);
-    expect(parseDeslopFindingsCount("Findings: 0")).toBe(0);
+    expect(parseFindingsCount("Findings: 0")).toBe(0);
     // Surrounding whitespace on the line is tolerated.
-    expect(parseDeslopFindingsCount("  Findings: 42  \n")).toBe(42);
+    expect(parseFindingsCount("  Findings: 42  \n")).toBe(42);
   });
 
   it("missing or malformed trailer -> null (the caller fails safe to has-findings)", () => {
-    expect(parseDeslopFindingsCount("no trailer here")).toBeNull();
-    expect(parseDeslopFindingsCount("")).toBeNull();
-    expect(parseDeslopFindingsCount("Findings: none")).toBeNull();
-    expect(parseDeslopFindingsCount("Findings: 1.5")).toBeNull();
+    expect(parseFindingsCount("no trailer here")).toBeNull();
+    expect(parseFindingsCount("")).toBeNull();
+    expect(parseFindingsCount("Findings: none")).toBeNull();
+    expect(parseFindingsCount("Findings: 1.5")).toBeNull();
   });
 
   it("a word before or after the count on the line -> null (not the trailer)", () => {
-    expect(parseDeslopFindingsCount("Total Findings: 3")).toBeNull();
-    expect(parseDeslopFindingsCount("Findings: 1 extra")).toBeNull();
+    expect(parseFindingsCount("Total Findings: 3")).toBeNull();
+    expect(parseFindingsCount("Findings: 1 extra")).toBeNull();
   });
 
   it("the LAST machine-readable line wins", () => {
-    expect(parseDeslopFindingsCount("Findings: 2\n\nbody\n\nFindings: 5")).toBe(
+    expect(parseFindingsCount("Findings: 2\n\nbody\n\nFindings: 5")).toBe(
       5,
     );
   });
@@ -4018,6 +4054,143 @@ describe("/pipeline-resume command", () => {
     await handlers["pipeline-resume"](undefined, ctx);
     expect(notifications[0].text).toContain("No resumable pipeline runs");
     expect(runnerState.calls).toHaveLength(0);
+  });
+
+  it("readme: both phases saved -> zero child phases, the saved writer report is re-delivered (opener recomputed from the saved review)", async () => {
+    // The original run: /readme — both phases completed ok, then it crashed
+    // before the result carrier landed (the classic redelivery case: the
+    // WRITER phase is the LAST phase of both paths).
+    const { ctx, host, notifications } = seedRunCtx("r12", "readme", {
+      label: "readme review",
+      commandArgs: "",
+      completed: {
+        "README-REVIEWER": "SAVED-README-REVIEW\n\nFindings: 2",
+        "README-WRITER": "SAVED-WRITER-OUT",
+      },
+      endStatus: "failed",
+    });
+    const { handlers, userMessages, appendEntry } = await makePi({ host });
+    await handlers["pipeline-resume"]("r12", ctx);
+
+    // Zero child spawns — both phases came from the sidecar.
+    expect(runnerState.calls).toHaveLength(0);
+    expect(
+      notifications.some((n) => n.text.includes("reusing 2 done phases")),
+    ).toBe(true);
+    // The saved writer report is re-delivered, and the opener is recomputed
+    // from the SAVED review's Findings trailer (not a fixed string).
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0].split("\n")[0]).toBe(
+      "README pipeline: applied 2 README findings to README.md.",
+    );
+    expect(userMessages[0]).toContain("SAVED-WRITER-OUT");
+    expect(userMessages[0]).toContain("data to relay to the user");
+    // The ledger is resume + end only (no phase re-record).
+    const entries = (appendEntry.mock.calls as unknown[][]).filter(
+      (c) => c[0] === "pipeline:run-state",
+    );
+    expect(entries.map((c) => (c[1] as any).phase)).toEqual([
+      "resume",
+      "end",
+    ]);
+    // The run terminates ok (a redelivered result is a successful run).
+    const st = JSON.parse(
+      fs.readFileSync(join(sessionDir(), "r12", "state.json"), "utf-8"),
+    );
+    expect(st.status).toBe("ok");
+  });
+
+  it("readme: saved REVIEW phase is reused, only the writer re-runs (threaded with the saved review)", async () => {
+    const { ctx, host, notifications } = seedRunCtx("r13", "readme", {
+      label: "readme review",
+      commandArgs: "",
+      completed: {
+        "README-REVIEWER": "SAVED-README-REVIEW\n\nFindings: 1",
+      },
+      endStatus: "failed",
+    });
+    runnerState.output["README-WRITER"] = "NEW-WRITER-OUT";
+    const { handlers, userMessages, appendEntry } = await makePi({ host });
+    await handlers["pipeline-resume"]("r13", ctx);
+
+    // The reviewer is REUSED (no child spawn) — only the writer runs,
+    // threaded with the SAVED review inside an untrusted fence.
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["README-WRITER"]);
+    expect(runnerState.calls[0].task).toContain("SAVED-README-REVIEW");
+    expect(runnerState.calls[0].task).toMatch(
+      /<readme-findings nonce="[0-9a-f]+">/,
+    );
+    expect(
+      notifications.some((n) => n.text.includes("reusing 1 done phase")),
+    ).toBe(true);
+    // The carrier's opener is recomputed from the saved review's trailer
+    // and the writer's fresh report is carried.
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0].split("\n")[0]).toBe(
+      "README pipeline: applied 1 README finding to README.md.",
+    );
+    expect(userMessages[0]).toContain("NEW-WRITER-OUT");
+
+    // The ledger CONTINUES the original run: resume + writer + end only
+    // (no REVIEW re-record — the original attempt already recorded it).
+    const entries = (appendEntry.mock.calls as unknown[][]).filter(
+      (c) => c[0] === "pipeline:run-state",
+    );
+    expect(entries.map((c) => (c[1] as any).phase)).toEqual([
+      "resume",
+      "README-WRITER",
+      "end",
+    ]);
+    // The SAME on-disk marker: back to terminal ok, with the UNION of
+    // completed phases (the seeded review + the re-run writer) and
+    // resumedAt recorded.
+    const st = JSON.parse(
+      fs.readFileSync(join(sessionDir(), "r13", "state.json"), "utf-8"),
+    );
+    expect(st.status).toBe("ok");
+    expect(st.resumedAt).toBeTruthy();
+    expect(Object.keys(st.completedPhases).sort()).toEqual([
+      "README-REVIEWER",
+      "README-WRITER",
+    ]);
+  });
+
+  it("readme resume resets an armed handoff (no reminder leak on the relay turn)", async () => {
+    // The original run: /readme — both phases completed, then it crashed
+    // before the result carrier landed (the same shape the redelivery test
+    // covers; here the point is the handoff state, not the phases).
+    const { ctx, host } = seedRunCtx("r14", "readme", {
+      label: "readme review",
+      commandArgs: "",
+      completed: {
+        "README-REVIEWER": "SAVED-README-REVIEW\n\nFindings: 2",
+        "README-WRITER": "SAVED-WRITER-OUT",
+      },
+      endStatus: "failed",
+    });
+    const { DESLOP_HANDOFF_REMINDER } = await import("./index.ts");
+    const { handlers, beforeAgentStart, userMessages } = await makePi({ host });
+    const start = () => beforeAgentStart["before_agent_start"]();
+
+    // Arm the deslop handoff via a clean mode switch (no pipeline needed).
+    // No agent turn has started since the arm, so the one-shot reminder is
+    // still UNDELIVERED — the next start is where it would normally fire.
+    await handlers["mode"]("deslop", ctx);
+    expect(userMessages).toHaveLength(0);
+
+    // Resuming the readme run resets the handoff state at pipeline entry —
+    // the armed reminder must not fire on this resume's result-relay turn
+    // (spending its one-shot budget on the wrong turn), and the saved
+    // writer report is still re-delivered.
+    await handlers["pipeline-resume"]("r14", ctx);
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0].split("\n")[0]).toBe(
+      "README pipeline: applied 2 README findings to README.md.",
+    );
+    // Pre-fix this start injected the deslop reminder into the relay turn.
+    const result: any = await start();
+    expect(result.message).toBeUndefined();
+    expect(result.message?.content).not.toBe(DESLOP_HANDOFF_REMINDER);
   });
 });
 

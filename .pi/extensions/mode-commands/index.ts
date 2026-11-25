@@ -109,8 +109,10 @@ let activeModeName: string | undefined;
 // /deep-plan run. It is delivered as a compact hidden message at most ONCE
 // per run (delivered optimistically: if the host drops `result.message` there
 // is no retry — the persistent follow-up user message below is the primary
-// carrier). Entering ANY mode command resets the state, so the handoff can
-// never leak into other modes or outlive its run.
+// carrier). Entering ANY mode command — or entering ANY pipeline (the /readme
+// handler and its /pipeline-resume branch, which otherwise never touch this
+// state) — resets the state, so the handoff can never leak into other modes
+// or outlive its run.
 // Known limitation: both carriers live in the transcript, so a session
 // compaction between handoff delivery and plan approval can summarize the rule
 // away — explicitly telling the agent to spawn EXECUTION is always a safe fallback.
@@ -120,6 +122,17 @@ let handoffDelivered = false;
 // reminder points at the right fixer: EXECUTION for a deep-plan run, DESLOPPIFY
 // for a deslop run. Undefined when no handoff is armed.
 let activeHandoffKind: "deep-plan" | "deslop" | undefined;
+
+// The single reset point for the handoff reminder state. Called from every
+// pipeline entry (/readme direct + /pipeline-resume's readme branch) and
+// every mode transition (switchMode/clearMode), so an armed reminder can
+// never fire on a different pipeline's result-relay turn — nor spend its
+// one-shot budget there, leaving the genuine plan-approval turn un-reminded.
+function clearHandoffState(): void {
+  handoffArmed = false;
+  handoffDelivered = false;
+  activeHandoffKind = undefined;
+}
 
 // Footer status key (rendered by the powerline footer's status section).
 const MODE_STATUS_KEY = "mode";
@@ -207,13 +220,11 @@ async function switchMode(
     assumeFresh?: boolean;
   } = {},
 ): Promise<void> {
-  handoffArmed = armHandoff;
-  handoffDelivered = false;
-  activeHandoffKind = armHandoff
-    ? modeName === "deslop"
-      ? "deslop"
-      : "deep-plan"
-    : undefined;
+  clearHandoffState();
+  if (armHandoff) {
+    handoffArmed = true;
+    activeHandoffKind = modeName === "deslop" ? "deslop" : "deep-plan";
+  }
   activeModeName = modeName;
 
   if (opts.assumeFresh || !sessionHasMessages(ctx.sessionManager)) {
@@ -263,9 +274,7 @@ async function switchModeAndDeliverReport(
 function clearMode(ctx: ModeSwitchCtx): void {
   activeModePrompt = undefined;
   activeModeName = undefined;
-  handoffArmed = false;
-  handoffDelivered = false;
-  activeHandoffKind = undefined;
+  clearHandoffState();
   ctx.ui?.setStatus?.(MODE_STATUS_KEY, undefined);
 }
 
@@ -669,6 +678,14 @@ export default function (pi: ExtensionAPI) {
         ctx.ui?.notify?.("Usage: /readme (no arguments)", "warning");
         return;
       }
+      // The /readme pipeline arms neither a mode nor a handoff, but an
+      // ALREADY-armed deep-plan/deslop handoff would otherwise fire its
+      // one-shot reminder on this pipeline's result-relay turn (injecting a
+      // "spawn EXECUTION/DESLOPPIFY next" instruction into a turn whose only
+      // job is relaying the README report) and spend the budget the genuine
+      // plan-approval turn needs. Resetting at pipeline entry keeps the
+      // documented invariant ("entering any pipeline/mode resets the state").
+      clearHandoffState();
       await runReadmePipeline(pi, pipelineCtx(ctx, ctx.sessionManager));
     },
   });
@@ -964,6 +981,10 @@ export default function (pi: ExtensionAPI) {
           // No command arguments. A saved WRITER phase (the LAST phase of
           // both paths) is a redelivery; a saved REVIEW phase reuses the
           // review; the writer is re-run when absent.
+          // Same handoff-reset contract as the direct /readme handler: an
+          // armed deep-plan/deslop reminder must not fire on this resume's
+          // result-relay turn.
+          clearHandoffState();
           await runReadmePipeline(pi, pctx, state);
           return;
         default:

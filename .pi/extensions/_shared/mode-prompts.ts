@@ -596,6 +596,16 @@ export function modeUserMessage(modeName: string, prompt: string): string {
 // is the consumer that edits.
 // ---------------------------------------------------------------------------
 
+/**
+ * The exact machine-readable trailer line both detection pipelines must end
+ * their report with (REVIEW-SLOP's slop report, README-REVIEWER's README
+ * review report) — parsed by parseFindingsCount (mode-commands/pipeline.ts).
+ * Single source of truth: the agent prompts and the pipeline task texts
+ * interpolate this, so a prompt edit cannot silently drift the machine-
+ * readable contract.
+ */
+export const FINDINGS_TRAILER_FORMAT = "Findings: <count>";
+
 export const README_REVIEWER_PROMPT = `## README Review — LLM-Pitfall Detection
 
 You are the README-REVIEWER agent, running as a read-only subagent. You review
@@ -641,8 +651,7 @@ finding must be a verified mismatch, not a guess.
   wording).
 
 ### Rules
-- Stay read-only: do NOT edit or write any file, and do NOT run mutating
-  commands.
+- Stay read-only: do NOT edit or write any file, and do NOT run commands.
 - Verify every candidate by reading the actual repo (package manifest, CLI
   definitions, docs) — do not guess.
 - Use \`tools\` to list all available tools if you're unsure which tool to use.
@@ -659,9 +668,9 @@ Produce a severity-sorted report, one entry per finding, in this shape:
 Findings: <count>
 
 - Sort high severity first.
-- The last line MUST be exactly "Findings: <count>" (the number of findings,
-  on its own line) — a pipeline can machine-read it. With no findings the
-  Findings section is empty and the last line is "Findings: 0".
+- The last line MUST be exactly "${FINDINGS_TRAILER_FORMAT}" (the number of
+  findings, on its own line) — a pipeline can machine-read it. With no
+  findings the Findings section is empty and the last line is "Findings: 0".
 - End your response with the complete report — do not trail off into a tool
 call.`;
 

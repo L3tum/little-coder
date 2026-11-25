@@ -604,16 +604,24 @@ export class TerminalSplitCompositor {
    * clear+write every NEW line but deliberately do not erase the previous
    * region. Every screen row is owned by exactly one writer this pass:
    * rows 1..(terminalRows - lines.length) by the TUI frame, and rows
-   * startRow..terminalRows by this paint. A cluster-size change always
-   * changes the frame height, which always triggers the TUI's full redraw
-   * (fullscreen: previousScreenHeight mismatch; regular: heightChanged),
-   * so the frame has already rewritten every row it owns — including the
-   * top rows of the old region when the cluster shrank. Erasing those rows
-   * here would destroy the frame content: the classic case is the
-   * working-indicator line leaving the cluster at agent_end, where the
-   * frame gains one row and its last reply line lands exactly on the old
-   * footer's top row — the erase used to wipe it out ("reply cut off
-   * until you scroll").
+   * startRow..terminalRows by this paint. A cluster-size change changes
+   * the frame height, which on the ALT-screen renderer — the one this
+   * extension uses (install() enters the alternate screen) — triggers
+   * pi-tui's full redraw (pinned @earendil-works/pi-tui@0.85.1,
+   * dist/tui-alt-screen.js:1450: full redraw on ANY width or height
+   * change), so the frame has already rewritten every row it owns —
+   * including the top rows of the old region when the cluster shrank.
+   * Termux caveat (main-screen renderer only, never this extension's
+   * path): pi-tui SKIPS the height-change full render in Termux sessions
+   * (dist/tui-main-screen.js:306 — the software keyboard would replay the
+   * whole history on every toggle) and falls back to a line-diff pass that
+   * writes nothing when the frame's line count is unchanged, so the "frame
+   * already rewrote its rows" guarantee does not hold on that renderer.
+   * Erasing those rows here would destroy the frame content on the
+   * production path: the classic case is the working-indicator line leaving
+   * the cluster at agent_end, where the frame gains one row and its last
+   * reply line lands exactly on the old footer's top row — the erase used
+   * to wipe it out ("reply cut off until you scroll").
    */
   private diffClusterPaint(
     cluster: FixedEditorClusterRender,

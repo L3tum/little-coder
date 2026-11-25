@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   TerminalSplitCompositor,
   type TerminalLike,
@@ -14,12 +14,39 @@ import type { FixedEditorClusterRender } from "./cluster.ts";
 // onto the old footer's top row. The compositor then emits the cluster paint
 // AFTER the frame bytes in the same write, so any "erase the old region"
 // pass there destroys the frame content the user just received.
+//
+// pi-tui-side half of the contract (pinned build:
+// @earendil-works/pi-tui@0.85.1): the no-erase guarantee above rests on the
+// TUI full-redrawing when the frame height changes. That holds on the
+// ALT-screen renderer — dist/tui-alt-screen.js:1450 full-redraws on ANY
+// width or height change (previousScreenWidth/previousScreenHeight
+// mismatch) — which is the renderer this extension uses (install() enters
+// the alternate screen unconditionally). The MAIN-screen renderer
+// (dist/tui-main-screen.js:306) is different: in Termux sessions it SKIPS
+// the height-change full render (the software keyboard would replay the
+// whole history on every toggle) and applies a line-diff pass instead, which
+// writes nothing when the frame's line count is unchanged. A future pi-tui
+// upgrade that changes either renderer's height-change semantics must
+// re-verify this contract before the no-erase paint is trusted again.
 
 const ROWS = 40;
 const COLS = 80;
 
-function makeCompositor(initialLines: string[]) {
+// Every install() registers a process.once("exit") cleanup handler and
+// replaces the terminal's rows getter. The tests' compositors are torn down
+// after each test so those registrations never outlive the test.
+let activeCompositor: TerminalSplitCompositor | null = null;
+
+afterEach(() => {
+  activeCompositor?.dispose();
+  activeCompositor = null;
+});
+
+const cursorOn = (row: number): string => "\x1b[" + row + ";1H";
+
+function makeCompositor(initialLines: string[], rootLines: string[] = []) {
   const written: string[] = [];
+  let inputListener: ((data: string) => void) | null = null;
   const terminal = {
     columns: COLS,
     write(data: string) {
@@ -42,11 +69,14 @@ function makeCompositor(initialLines: string[]) {
   const compositor = new TerminalSplitCompositor({
     tui: {
       children: [],
-      addInputListener: () => () => {},
+      addInputListener: (fn: (data: string) => void) => {
+        inputListener = fn;
+        return () => {};
+      },
       hasOverlay: () => false,
       requestRender: () => {},
       doRender: () => {},
-      render: () => [],
+      render: () => rootLines,
     },
     terminal,
     renderCluster,
@@ -54,6 +84,7 @@ function makeCompositor(initialLines: string[]) {
     mouseScroll: false,
   });
   compositor.install();
+  activeCompositor = compositor;
   const lastWrite = (): string => {
     const entry = written[written.length - 1];
     if (typeof entry !== "string") {
@@ -67,6 +98,12 @@ function makeCompositor(initialLines: string[]) {
     setLines(next: string[]) {
       lines = [...next];
     },
+    feedInput(data: string) {
+      if (!inputListener) {
+        throw new Error("input listener not registered");
+      }
+      inputListener(data);
+    },
     lastWrite,
   };
 }
@@ -76,7 +113,7 @@ const CLEAR_ROW_36 = "\x1b[36;1H\x1b[2K";
 describe("TerminalSplitCompositor cluster paint", () => {
   it("does not erase frame content when the cluster shrinks (agent_end working indicator)", () => {
     // Cluster with the working-indicator line: 5 lines -> footer rows 36..40.
-    const { compositor, terminal, setLines, lastWrite } = makeCompositor([
+    const { terminal, setLines, lastWrite } = makeCompositor([
       "working-line",
       "status-line",
       "sep-top",
@@ -85,14 +122,14 @@ describe("TerminalSplitCompositor cluster paint", () => {
     ]);
 
     // Render pass 1: frame height 35 (rows 1..35), footer painted at 36..40.
-    terminal.write("\x1b[35;1HOLD CHAT LINE");
+    terminal.write(cursorOn(35) + "OLD CHAT LINE");
     expect(lastWrite()).toContain("working-line");
 
     // agent_end: pi clears the working indicator -> cluster shrinks to 4
     // lines -> frame height 36. The TUI full redraw writes the last reply
     // line onto row 36 (the old footer's top row).
     setLines(["status-line", "sep-top", "editor-line", "sep-bottom"]);
-    terminal.write("\x1b[36;1H" + "LAST REPLY LINE");
+    terminal.write(cursorOn(36) + "LAST REPLY LINE");
 
     const buffer = lastWrite();
     expect(buffer).toContain("LAST REPLY LINE");
@@ -100,31 +137,53 @@ describe("TerminalSplitCompositor cluster paint", () => {
     // NOT be cleared anywhere in this buffer after the frame wrote it.
     expect(buffer).not.toContain(CLEAR_ROW_36);
     // The footer itself is repainted at rows 37..40.
-    expect(buffer).toContain("\x1b[37;1H");
+    expect(buffer).toContain(cursorOn(37));
     expect(buffer).toContain("editor-line");
-
-    void compositor;
   });
 
-  it("requestRepaint (the doRender wrapper path) does not erase frame rows after a shrink", () => {
-    const { compositor, setLines, lastWrite } = makeCompositor([
-      "working-line",
-      "status-line",
-      "sep-top",
-      "editor-line",
-      "sep-bottom",
-    ]);
+  it("scroll repaint clears+writes the scrollable region FIRST, then merges the cluster paint (repaintScrollableViewport)", () => {
+    // A root window long enough to scroll: 50 root lines, 4-line cluster,
+    // 40 rows => 36 scrollable rows, maxScrollOffset 50-36 = 14.
+    const root = Array.from({ length: 50 }, (_, i) => "ROOT-LINE-" + (i + 1));
+    const { feedInput, terminal, lastWrite } = makeCompositor(
+      ["status-line", "sep-top", "editor-line", "sep-bottom"],
+      root,
+    );
 
-    // Prime lastClusterPaint with the 5-line state.
-    compositor.requestRepaint();
-    expect(lastWrite()).toContain("working-line");
-
-    setLines(["status-line", "sep-top", "editor-line", "sep-bottom"]);
-    compositor.requestRepaint();
-
+    // PageUp scrolls 10 lines up: visible window becomes ROOT-LINE-5..40.
+    feedInput("\x1b[5~");
     const buffer = lastWrite();
-    expect(buffer).not.toContain(CLEAR_ROW_36);
-    expect(buffer).toContain("editor-line");
+
+    // The scrollable region (rows 1..36) is bounded, then cleared+written
+    // line by line IN THE SAME WRITE (home cursor + \r\n advancement) — so
+    // this paint never depends on the TUI frame having just rewritten
+    // those rows (the ordering guarantee of the third diffClusterPaint
+    // call site).
+    expect(buffer).toContain("\x1b[1;36r");
+    expect(buffer).toContain(cursorOn(1) + "\x1b[2KROOT-LINE-5");
+    expect(buffer).toContain("\r\n" + "\x1b[2KROOT-LINE-40");
+    // The diffClusterPaint output is merged into the SAME write, AFTER the
+    // scrollable-region bytes: it resets the partial scroll region first
+    // (ESC[r), then clear+writes the footer lines at rows 37..40.
+    expect(buffer).toContain("\x1b[2KROOT-LINE-40" + "\x1b[r");
+    expect(buffer).toContain(cursorOn(37) + "\x1b[2Kstatus-line");
+    expect(buffer).toContain(cursorOn(40) + "\x1b[2Ksep-bottom");
+    expect(buffer.indexOf("ROOT-LINE-5")).toBeLessThan(
+      buffer.indexOf(cursorOn(37)),
+    );
+    // Region + cluster went out as ONE synchronized write.
+    expect(
+      terminal.written.filter((w) => w.includes("ROOT-LINE-5")).length,
+    ).toBe(1);
+
+    // Scrolling back down repaints the changed root window (ROOT-LINE-15..50);
+    // the cluster is unchanged, so diffClusterPaint emits nothing and the
+    // write appends the scroll-region reset instead.
+    feedInput("\x1b[6~");
+    const buffer2 = lastWrite();
+    expect(buffer2).toContain(cursorOn(1) + "\x1b[2KROOT-LINE-15");
+    expect(buffer2).toContain("\x1b[r");
+    expect(buffer2).not.toContain("status-line");
   });
 
   it("repaints the new footer region when the cluster grows", () => {
@@ -136,7 +195,7 @@ describe("TerminalSplitCompositor cluster paint", () => {
     ]);
 
     // 4-line cluster: frame owns rows 1..36 (reply last line at row 36).
-    terminal.write("\x1b[36;1H" + "BOTTOM CHAT LINE");
+    terminal.write(cursorOn(36) + "BOTTOM CHAT LINE");
     expect(lastWrite()).toContain("status-line");
 
     // The working indicator appears -> cluster grows to 5 lines -> footer
@@ -148,13 +207,13 @@ describe("TerminalSplitCompositor cluster paint", () => {
       "editor-line",
       "sep-bottom",
     ]);
-    terminal.write("\x1b[35;1H" + "NEW CHAT LINE");
+    terminal.write(cursorOn(35) + "NEW CHAT LINE");
 
     const buffer = lastWrite();
     expect(buffer).toContain("working-line");
-    expect(buffer).toContain("\x1b[36;1H\x1b[2Kworking-line");
+    expect(buffer).toContain(cursorOn(36) + "\x1b[2Kworking-line");
     // Row 35 is frame territory in this pass and must not be erased.
-    expect(buffer).not.toContain("\x1b[35;1H\x1b[2K");
+    expect(buffer).not.toContain(cursorOn(35) + "\x1b[2K");
   });
 
   it("only repaints changed lines when the geometry is stable (no flicker)", () => {
@@ -186,6 +245,8 @@ describe("TerminalSplitCompositor cluster paint", () => {
   });
 
   it("emits nothing when the cluster vanishes (no erase of frame rows)", () => {
+    // The requestRepaint entry point (the doRender-wrapper path) is what
+    // keeps this scenario covered.
     const { compositor, terminal, setLines } = makeCompositor([
       "working-line",
       "status-line",

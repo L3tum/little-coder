@@ -156,7 +156,7 @@ describe("patch status recording (the applied/skipped set visible AFTER install)
   });
 
   it("recordPatchStatus writes the status file into the agent dir", () => {
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     const agentDir = mkdtempSync(join(tmpdir(), "lc-patch-status-agent-"));
     tempRoots.push(agentDir);
     const prev = process.env.PI_CODING_AGENT_DIR;

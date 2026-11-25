@@ -160,12 +160,14 @@ describe("built-in agents", () => {
     expect(detector!.tools).not.toContain("edit");
   });
 
-  it("README-REVIEWER pins REVIEW_TOOLS (read-only + bash), no thinking pin", () => {
+  it("README-REVIEWER pins the plain read-only set (NO bash), no thinking pin", () => {
     const agents = builtInLittleCoderAgents();
     const reviewer = agents.find((a) => a.name === "README-REVIEWER");
     expect(reviewer).toBeDefined();
-    // bash for read-only repo verification (line counts, git log on docs)
-    // — the prompt forbids mutating commands, so it stays read-only in effect.
+    // The reviewer's input is the repository's README.md — attacker-
+    // controllable content — so it gets READ_ONLY_TOOLS WITHOUT bash
+    // (REVIEW_TOOLS' bash is for code reviewers; the README reviewer
+    // verifies by reading files, never by executing commands).
     expect(reviewer!.tools).toEqual([
       "read",
       "findRead",
@@ -177,8 +179,8 @@ describe("built-in agents", () => {
       "tools",
       "EvidenceAdd",
       "EvidenceList",
-      "bash",
     ]);
+    expect(reviewer!.tools).not.toContain("bash");
     expect(reviewer!.thinking).toBeUndefined();
     // Machine-readable report tail, same contract as REVIEW-SLOP
     expect(reviewer!.systemPrompt).toContain("README Review Report");
@@ -187,22 +189,34 @@ describe("built-in agents", () => {
     expect(reviewer!.systemPrompt).toContain("It's not X, it's Y");
   });
 
-  it("doc writers: README-WRITER and LLM-TXT-WRITER inherit tools (no tools field, no thinking pin)", () => {
+  it("doc writers: README-WRITER pins a work set (pipeline-spawned, unattended), LLM-TXT-WRITER inherits tools", () => {
     const agents = builtInLittleCoderAgents();
-    for (const name of ["README-WRITER", "LLM-TXT-WRITER"]) {
-      const agent = agents.find((a) => a.name === name);
-      expect(agent).toBeDefined();
-      // Lock the review/fix boundary like the DESLOPPIFY test: the writer
-      // must inherit the parent's tools (no tools field) — a later tools
-      // field would silently pin write/edit out of the writer's hands.
-      expect(agent!.tools).toBeUndefined();
-      expect(agent!.thinking).toBeUndefined();
-    }
     const writer = agents.find((a) => a.name === "README-WRITER")!;
+    // Pipeline-spawned and unattended: a pinned work set instead of
+    // inheriting the parent session's full tool configuration — read/locate
+    // (read, findRead, glob, grep), apply findings (edit/write), verify
+    // commands against the repo (bash). No web tools: the README writer
+    // works from the repo, not the web.
+    expect(writer.tools).toEqual([
+      "read",
+      "findRead",
+      "glob",
+      "grep",
+      "edit",
+      "write",
+      "bash",
+    ]);
+    expect(writer.thinking).toBeUndefined();
+    // User-invoked catalog agent (NOT pipeline-spawned): inherits the
+    // parent session's tool config — the same explicit-delegation trust
+    // model as EXECUTION (a user who names the agent names the tools it
+    // gets), so it keeps NO tools field.
+    const llmTxt = agents.find((a) => a.name === "LLM-TXT-WRITER")!;
+    expect(llmTxt.tools).toBeUndefined();
+    expect(llmTxt.thinking).toBeUndefined();
     // Consumer contract: applies README-REVIEWER findings, stops when empty
     expect(writer.systemPrompt).toContain("no findings to fix");
     expect(writer.systemPrompt).toContain("Ground truth first");
-    const llmTxt = agents.find((a) => a.name === "LLM-TXT-WRITER")!;
     expect(llmTxt.systemPrompt).toContain("llmstxt.org");
     expect(llmTxt.systemPrompt).toContain("Never invent links");
     expect(llmTxt.systemPrompt).toContain("repo root");
