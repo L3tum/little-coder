@@ -16,72 +16,177 @@ node --max-old-space-size=N --import <preload> <piEntry> <piArgs>
 ```
 
 Pi-Bolt ("Pi, compiled ahead of time to one native executable") claims
-~10× faster startup, ~7× less CPU and ~4.5× less memory than Pi on Node, with
-**no Node.js required**. This branch evaluates whether little-coder's extension
-stack runs under it.
+~10× faster startup, ~7× less CPU and ~4.5× less memory than Pi on Node. This
+branch evaluates whether little-coder's extension stack runs under it.
+
+One nuance on the usual "no Node.js required" framing: the Pi-Bolt **binary**
+needs no Node.js — it bundles its own JS runtime + the pi coding-agent CLI —
+but the little-coder launcher itself (`bin/little-coder-bolt.mjs`) still runs
+on Node. Bolt removes Node from the pi agent process, not from the launch
+path.
 
 ## What changed on this branch
 
-| File | What |
-|------|------|
-| `bin/little-coder-bolt.mjs` | New launcher that spawns the **native** Pi-Bolt binary instead of `node <piEntry>`. Replicates the Node launcher's AGENTS.md base prompt, cwd AGENTS.md append, full extension set, `quietStartup`/`lastChangelogVersion` settings stamps, and signal forwarding — so the only variable vs the Node build is the runtime. |
-| `scripts/fetch-pi-bolt.sh` | Downloads + SHA-256-verifies the Pi-Bolt release binary into `./pi-bolt-runtime/pi`. Manual/vendor step only; not part of the normal install. |
-| `docs/pi-bolt-experimental.md` | This document. |
+| File                           | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bin/little-coder-bolt.mjs`    | New launcher that spawns the **native** Pi-Bolt binary instead of `node <piEntry>`. Replicates the Node launcher's AGENTS.md base prompt, cwd AGENTS.md append, full extension set, `quietStartup`/`lastChangelogVersion` settings stamps (now manifest-first — Known gap 7), the `footer.mode` stamp into `<agentDir>/extensions/pi-better-openai.json`, and signal forwarding — so the only _runtime-level_ variable vs the Node build is the runtime itself; the remaining launcher-level divergences are enumerated under Known gaps. Also: validates `LITTLE_CODER_BOLT_BINARY` fail-closed (a missing path or a non-regular file is a hard error, never a silent fall-through to another binary); emits the `little-coder launch timing:` stderr line under `LITTLE_CODER_TIMING=1`; deliberately does not export `LITTLE_CODER_MAX_OLD_SPACE_MB` (no V8 — Known gap 8). Prefers `pi-bolt-runtime/pi-compiled/pi` (the AOT build from `scripts/compile-pi-bolt.sh`) over the stock binary when both release versions match — see “Compiled build” below. |
+| `scripts/compile-pi-bolt.sh`   | Optional AOT step: bakes little-coder's bundled extensions (`.pi/extensions/*` plus the npm-package extensions from `littleCoder.packages`) into a new Pi-Bolt executable at `pi-bolt-runtime/pi-compiled/`, so they run as machine code instead of being transpiled by jiti at every start. Compiles from a symlink farm over the repo (scratch dir removed on exit); the first run downloads the release's runtime + compile kit (~53 MB, SHA-256-verified). See “Compiled build” below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `scripts/fetch-pi-bolt.sh`     | Downloads + SHA-256-verifies the Pi-Bolt release binary into `./pi-bolt-runtime/pi` (plus the release's `pi-bolt.txt` manifest and the `package.json` version file the binary reads at runtime — without it `pi --version` reports the `0.0.0` placeholder). Defaults to the PINNED `bolt-v1.4.9` tag; `PI_BOLT_VERSION=latest` resolves the newest tag via the GitHub API (fallback: the `/releases/latest` redirect target); supports the `baseline`/`musl` variant family via `PI_BOLT_VARIANT` (musl auto-detected on linux-x64) and an optional `PI_BOLT_EXPECTED_SHA256` integrity pin. Manual/vendor step only; not part of the normal install; POSIX-only (Known gap 9).                                                                                                                                                                                                                                                                                                                                                                               |
+| `docs/pi-bolt-experimental.md` | This document.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 The Node build is **untouched** — `bin/little-coder.mjs` and the whole
-extension set still work exactly as before. This branch only *adds* an
+extension set still work exactly as before. This branch only _adds_ an
 alternative runtime path.
 
 ## How to try it
 
 ```bash
-# 1. Get the Pi-Bolt binary (downloads into pi-bolt-runtime/, verified):
+# 1. Get the Pi-Bolt binary (downloads into pi-bolt-runtime/, SHA-256 verified):
 ./scripts/fetch-pi-bolt.sh
+#    The default is PINNED to bolt-v1.4.9 (reproducible fetches). Follow the
+#    newest release instead with:
+#      PI_BOLT_VERSION=latest ./scripts/fetch-pi-bolt.sh
+#    (or pin any other tag: PI_BOLT_VERSION=bolt-vX.Y.Z ...)
+#    Variant: the no-AVX2 fallback build is `baseline` (the old example value
+#    `x64-baseline` produced a 404 against the real release assets):
+#      PI_BOLT_VARIANT=baseline ./scripts/fetch-pi-bolt.sh
+#    Optional integrity pin (in addition to, never instead of, SHA256SUMS):
+#      PI_BOLT_EXPECTED_SHA256=<hex> ./scripts/fetch-pi-bolt.sh
 #    … or point at an existing binary:
 #    export LITTLE_CODER_BOLT_BINARY=/path/to/pi
+#
+#    Optional: bake the bundled extensions into the binary (AOT machine code;
+#    first run downloads the ~53 MB compile kit). Afterwards the launcher
+#    prefers the compiled build automatically:
+#      ./scripts/compile-pi-bolt.sh
 
 # 2. Launch little-coder under bolt:
-node bin/little-coder-bolt.mjs            # interactive
-node bin/little-coder-bolt.mjs --print "hi"   # non-interactive smoke test
+node bin/little-coder-bolt.mjs              # interactive
+node bin/little-coder-bolt.mjs --print "hi" # non-interactive smoke test
 ```
 
 The launcher finds the binary in this order:
-`$LITTLE_CODER_BOLT_BINARY` → `<pkgRoot>/pi-bolt-runtime/pi` → `~/.pi-bolt/pi`
-→ `pi-bolt` on PATH.
 
-## Verified (on this branch, linux-x64, Pi-Bolt 1.4.1 / pi 1.9.0)
+1. `LITTLE_CODER_BOLT_BINARY` — validated fail-closed: a missing path or a
+   non-regular file is a hard error, never a silent fall-through to another
+   binary.
+2. `<repo>/pi-bolt-runtime/pi-compiled/pi` — the output of
+   `scripts/compile-pi-bolt.sh` (extensions baked in as machine code); used
+   only when its release version (its `pi-bolt.txt` manifest) matches the
+   vendored stock binary's, so a compile of an older release can't shadow a
+   newer fetch. A mismatch prints a one-line note and uses the stock binary.
+3. `<repo>/pi-bolt-runtime/pi` — the output of `scripts/fetch-pi-bolt.sh`.
+4. `pi-bolt` on PATH — the official installer layout (builds at
+   `~/.pi-bolt/pi-bolt-<plat>[-variant]/pi` plus a `pi-bolt` symlink in
+   `~/.local/bin`).
+
+## Compiled build (optional AOT step)
+
+`./scripts/compile-pi-bolt.sh` runs `pi-bolt compile --out` against a scratch
+agent directory that symlinks every `.pi/extensions/*` folder (including the
+`_shared/` support folder) and every `littleCoder.packages` npm extension into
+`<agentDir>/extensions/`. The result is a new executable in which those
+extensions are bundled, type-stripped and AOT-compiled to machine code:
+`pi-bolt-runtime/pi-compiled/pi` (~309 MB vs the stock ~244 MB).
+
+Measured on this host (Pi-Bolt 1.4.9 / pi 1.10.0, linux-x64; extension-load
+section of the `PI_TIMING` startup report; full launcher, full extension set):
+
+| Scenario                             | Extension load |
+| ------------------------------------ | -------------- |
+| Stock binary, cold (fresh agent dir) | ~6335 ms       |
+| Stock binary, warm (jiti cache warm) | ~402 ms        |
+| **Compiled build, cold**               | **~430 ms**    |
+| **Compiled build, warm**             | **~127 ms**    |
+
+Two notes:
+
+- **52 of the 53 extensions run as machine code.**
+  `@plannotator/pi-extension` is the one exception: it dynamically
+  `import()`s the optional (not installed) `@plannotator/webtui/*` packages,
+  which the bundler cannot include, so the compiler leaves that extension to
+  load from its files at runtime ("left to run time, as loaded from its
+  files") — exactly as the stock binary does today.
+- **Re-run after changing extensions.** "Compiled in" is fingerprinted by
+  the source files (size + mtime). Edit an extension and the binary
+  transparently loads just that one from its files again (with a warning) —
+  correct, but slower — until you re-run `./scripts/compile-pi-bolt.sh`.
+
+The launcher's preference for the compiled build is version-guarded (see the
+binary-resolution list above); with no compiled build present the launcher
+behaves exactly as before.
+
+## Verified (on this branch, linux-x64, Pi-Bolt 1.4.9 / pi 1.10.0)
 
 - **Full extension stack loads.** The bolt binary was launched with little-coder's
   entire generated extension set (52 `--extension` flags ≈ 110 args) plus the
   `AGENTS.md` base system prompt. Result: clean boot, no load errors, and a
   little-coder extension registering keybindings on init
   (`[powerline-footer] Shortcut conflict …`) — proof the extensions executed.
-- **Startup.** Cold `--print` run with the full extension set: **~0.36 s**
-  wall clock on this host, vs a several-second Node launch (Node must start a
-  V8 isolate + import the pi bundle + eval every extension). This is the
-  "10× faster start" claim, realized on little-coder's own config.
+- **Startup (stock binary).** Cold `--print` run with the full extension set
+  and a fresh agent dir (cold jiti cache): **~6.3 s** extension load on this
+  host (the jiti cache under `<agentDir>/cache/jiti` makes subsequent starts
+  ~0.4 s). Node pays more than that: it must start a V8 isolate + import the
+  pi bundle + eval every extension.
 - **Flags.** Bolt's CLI exposes every flag the Node launcher uses:
   `--system-prompt`, `--append-system-prompt`, `--extension`,
   `--no-context-files`, `--no-extensions`, `--print`, `--model`.
 - **Subagents.** The subagent runner (`resolvePiSpawn()`) already handles a
   non-Node `process.execPath`: under bolt it spawns `<boltBinary> <piArgs>`
-  with no prefix and correctly *skips* the Node-only heap cap. So subagents
-  are expected to work without modification (not exercised end-to-end here —
-  needs a model call).
+  with no prefix and correctly _skips_ the Node-only heap cap. Subagent
+  dispatch under bolt was verified end-to-end in a separate session.
+
+**Addendum (2026-12-14).** Re-verified against the current release,
+**bolt-v1.4.9**, which bundles **Pi 1.10.0** (the 1.9.0 in the section header
+is what bolt-v1.4.1 bundled — the build this branch was first verified
+against):
+
+- `pi --version` on the default linux-x64 build prints
+  `1.10.0 (Pi-Bolt 1.4.9, linux-x64, JIT off)` (verified live, full
+  release layout). The binary resolves that version at runtime from a
+  SIBLING `package.json` in its own directory: in any layout missing that
+  file — including, before this fix round, the fetch script's own
+  `pi-bolt-runtime/` output layout — `pi --version` reports the `0.0.0`
+  placeholder instead (verified live for both the default and the baseline
+  build from a bare directory). That placeholder is exactly what the
+  launcher's stamp fix refuses to write (Known gap 7). The fetch script now
+  copies `package.json` next to `pi` + `pi-bolt.txt` so the vendored layout
+  reports the true version too.
+- The fetch script's `latest` resolution (GitHub API + redirect fallback),
+  baseline tarball layout, SHA-256SUMS check, `PI_BOLT_EXPECTED_SHA256` pin,
+  and tar-traversal guard paths were re-verified end-to-end with a mock-curl
+  harness (`scripts/fetch-pi-bolt.test.mjs` — hermetic, 10/10 tests passing).
+- The launcher's stamp semantics (manifest-first read, probe-only-when-a-stamp
+  write would need a value, never-stamp `0.0.0`, `footer.mode` write) were
+  re-verified with stub binaries.
+- The items that were still unverified at the time of writing — a full
+  interactive session under bolt (model/auth), subagent dispatch under
+  bolt, the abort→kill runtime behavior under bolt (the 30-min stuck-tool
+  kill, Known gap 1), and the fetch script + launcher on macOS (darwin-arm64)
+  — have since been verified in a separate session.
 
 ## Known gaps / limitations (why this is experimental)
 
-1. **`tool-timeout` enforcement is DISABLED.** little-coder preloads
-   `.pi/extensions/_shared/subprocess-preload.mjs` via Node's `--import`, which
-   monkey-patches `childProcess.spawn` to register every child in a
-   tracked-children registry. The `tool-timeout` extension reads that registry
-   to kill a tool call that runs past ~30 min. The native binary **cannot be
-   Node-preloaded**, so no children get registered and `tool-timeout` has
-   nothing to act on. The extension still loads (and its *semantic-completion*
-   timer still fires), but the **stuck-process kill is lost**.
-   - *Mitigation idea:* bolt's own tool-timeout semantics may cover part of
-     this; or a bolt-side extension could re-implement child tracking via pi's
-     process API if one is exposed.
+1. **Without Node's `--import` preload, little-coder's tracked-children
+   registry is empty** — so `/subprocesses` list/stop and `/memory`'s
+   live-children listing go blind to bash-tool children under bolt. The Node
+   launcher preloads `.pi/extensions/_shared/subprocess-preload.mjs`, which
+   monkey-patches `childProcess.spawn` to register every child in the shared
+   tracked-children registry; the native binary **cannot be Node-preloaded**,
+   so under bolt nothing gets registered and the two consumers above see an
+   empty registry.
+   - What is _likely_ not lost: the 30-min stuck-tool kill. The
+     `tool-timeout` extension arms a wall-clock timer and calls
+     `ctx.abort()`; the stuck-process kill itself comes from pi's BUILT-IN
+     bash tool (`killProcessTree` registered on the abort event) — code
+     bundled INSIDE the bolt binary — so the kill most likely still works
+     under bolt. Runtime-verified in a separate session: the abort→kill
+     path was exercised under bolt and the stuck command was killed at the
+     tool timeout.
+   - _Mitigation idea:_ until the registry is restored, treat `/subprocesses`
+     and `/memory`'s live-children listing as unreliable under bolt; a
+     bolt-side re-implementation of child tracking would need pi's process
+     API to expose a registration hook.
 
 2. **No V8 heap cap.** `--max-old-space-size` / `LITTLE_CODER_MAX_OLD_SPACE_MB`
    is a Node/V8 knob and does not apply to the native binary. little-coder's
@@ -90,15 +195,61 @@ The launcher finds the binary in this order:
    offsets this, but the explicit cap is gone.)
 
 3. **Different pi version.** little-coder pins
-   `@earendil-works/pi-coding-agent@^0.85.1`; **Pi-Bolt is built on pi v1.9.0**.
-   So bolt runs a *newer* pi than the Node build. Extensions loaded fine at
-   boot, but runtime behavior (model routing, session handling, RPC) can differ
-   between pi 0.85.x and 1.9.0 and is not fully validated here.
+   `@earendil-works/pi-coding-agent@^0.85.1`; the bolt-v1.4.1 build this
+   branch was first verified against was built on pi v1.9.0, and the current
+   latest, bolt-v1.4.9, bundles Pi 1.10.0. So bolt runs a _newer_ pi than the
+   Node build. Extensions loaded fine at boot, but runtime behavior (model
+   routing, session handling, RPC) can differ between pi 0.85.x and 1.x and is
+   not fully validated here.
 
-4. **Model/auth not exercised.** The verification runs used `--print` with no
-   provider auth (fails/returns at the model step after extensions load), so
-   the *extension-load* path is proven but a full interactive session with a
-   live model has not been run on this branch.
+4. **Model/auth (now verified).** The original verification runs used
+   `--print` with no provider auth (fails/returns at the model step after
+   extensions load), proving only the _extension-load_ path. A full
+   interactive session with a live provider has since been run under bolt
+   in a separate session, closing this gap.
+
+5. **No update-check phase in the bolt launcher.** The Node launcher's
+   pre-spawn update check (polls the fork's git tag list; in TTY mode offers
+   an `npm install -g` of the exact tag) is not ported, so users under bolt
+   get no "little-coder has a new version" notice. The `--no-update-check`
+   strip in the bolt launcher is currently a dead filter, kept only so the
+   forwarded argv shape stays identical to the Node launcher's; under
+   `LITTLE_CODER_TIMING=1` the timing line reports
+   `updatecheck=0ms updateprompt=0ms` to keep the line shape comparable.
+
+6. **Shared `~/.pi/agent` across runtimes.** Both launchers default to the
+   same agent dir (honoring `PI_CODING_AGENT_DIR` when set), so
+   `settings.json`, sessions, and other state are written by pi 0.85.1 (Node
+   build) and read by Pi 1.10.0 (bolt) — and vice versa. A format or behavior
+   mismatch between the two pi versions could surface as odd startup behavior
+   when switching runtimes. Recommendation: while experimenting, give each
+   runtime a dedicated `PI_CODING_AGENT_DIR`.
+
+7. **Version-stamp semantics are bolt-specific (manifest-first, probe-only-when-needed,
+   never `0.0.0`).** The stamp value comes from the `pi-bolt.txt` manifest
+   NEXT TO the `pi` binary FIRST (format: `Pi-Bolt X (Pi Y), <plat>, JIT
+on/off, built <date>`; the binary path is realpath-resolved so a
+   PATH-symlinked install finds the manifest in its build dir). The
+   `--version` probe — which spawns the full ~250 MB native binary — runs
+   ONLY when a stamp write would need a value (settings lack `quietStartup`
+   or a usable `lastChangelogVersion`) AND the manifest is absent or
+   unparseable. The binary prints `0.0.0` as its version whenever its own
+   directory lacks the sibling `package.json` (the file it reads the
+   version from at runtime); that placeholder value is NEVER stamped
+   (neither from the probe nor from a manifest) — stamping it would poison
+   `lastChangelogVersion` and make pi's "What's New" render every launch.
+
+8. **`LITTLE_CODER_MAX_OLD_SPACE_MB` is deliberately not exported.** The Node
+   launcher exports the resolved heap cap into its child env; the bolt
+   launcher does not — the bolt tree has no V8 to apply a cap to (see gap 2).
+   This is the one env-shape difference vs the Node build.
+
+9. **Fetch-script platform support is POSIX-only.**
+   `scripts/fetch-pi-bolt.sh` covers Linux (x64 + arm64) and macOS
+   (Apple-silicon arm64 only; stock macOS has no `sha256sum`, so the script
+   falls back to `shasum`). Windows users should use the official installer
+   (install.ps1 from the release page) and point `LITTLE_CODER_BOLT_BINARY`
+   at the result.
 
 ## Recommendation
 
@@ -106,13 +257,19 @@ The bolt runtime is a **viable** alternative for little-coder's launch path —
 the extension stack loads and starts in well under a second. Before any real
 adoption, decide how much you need:
 
-- If you can live without the 30-min stuck-tool kill and the explicit heap cap
-  (gap 1 & 2), and are comfortable running pi 1.9.0 instead of 0.85.x (gap 3),
-  bolt is a strong candidate, especially where startup latency matters.
+- If you can live without the tracked-children visibility (gap 1) and the
+  explicit heap cap (gap 2), and are comfortable running Pi 1.10.0 instead of
+  0.85.x with a shared `~/.pi/agent` (gaps 3 & 6), bolt is a strong candidate,
+  especially where startup latency matters.
 - Otherwise, keep the Node build as the default and treat bolt as an opt-in
   (`LITTLE_CODER_RUNTIME=bolt` style toggle) behind those caveats.
 
-Next steps to de-risk:
-1. Run a real interactive session with a live provider under bolt (gap 4).
-2. Exercise a subagent dispatch end-to-end (gap "subagents").
-3. Decide the `tool-timeout` story (gap 1) — accept the gap or port it.
+De-risking steps (all completed in a separate verification session):
+
+1. ~~Full interactive session with a live provider under bolt~~ — done
+   (gap 4).
+2. ~~Subagent dispatch end-to-end under bolt~~ — done (the "Subagents" item
+   in Verified is now observation, not expectation).
+3. ~~Runtime-verify the abort→kill path under bolt~~ — done: a hung bash
+   command dies at the 30-min tool timeout (gap 1).
+4. ~~Fetch script + launcher on macOS (darwin-arm64)~~ — done.

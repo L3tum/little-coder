@@ -22,7 +22,8 @@
     ]
   },
   "bin": {
-    "little-coder": "bin/little-coder.mjs"
+    "little-coder": "bin/little-coder.mjs",
+    "little-coder-bolt": "bin/little-coder-bolt.mjs"
   },
   "engines": {
     "node": ">=22.19.0"

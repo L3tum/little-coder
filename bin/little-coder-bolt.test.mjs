@@ -1,0 +1,902 @@
+// Suite for the reworked Pi-Bolt native launcher (bin/little-coder-bolt.mjs).
+//
+// Conventions mirror bin/little-coder.test.mjs exactly:
+//   * fresh mkdtempSync agent dirs via PI_CODING_AGENT_DIR (the real
+//     ~/.pi/agent is never touched),
+//   * spawnSync(process.execPath, [launcher, ...args]) with a controlled env,
+//   * rmSync(..., { recursive: true, force: true }) in every finally,
+//   * the Linux-only signal test is gated on /proc (finding the launcher's
+//     child relies on /proc/<pid>/task/*/children, same as the Node
+//     launcher's suite).
+//
+// The bolt launcher spawns the NATIVE binary directly (no node_modules
+// resolution), so the "binary" under test is an executable bash STUB
+// (writeFile + chmod 0o755):
+//   * `$1 == --version` → prints the version line probeBoltPiVersion()
+//     parses (and optionally appends a marker to a log file so a test can
+//     PROVE the probe (de)ran — with a real install the probe spawns a
+//     ~250 MB process, so "did it run" is the interesting question);
+//   * anything else     → echoes each argv element on its own line (the
+//     "argv log" the composition tests assert on) and exits 0.
+//
+// PATH-sensitive tests run under a minimal PATH (/usr/bin:/bin, no
+// `pi-bolt` there) so the PATH-scan candidate never accidentally resolves.
+// <pkgRoot>/pi-bolt-runtime/ does not exist in this checkout, so the
+// vendored candidates miss naturally — EXCEPT the tests that create it
+// (each removes it again in finally: the dir IS in .gitignore, but the
+// cleanup keeps a vendored-working-tree run from leaking test stubs into
+// the real resolution ladder).
+
+import { describe, it, expect } from "vitest";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+const BOLT_LAUNCHER = join(repoRoot, "bin", "little-coder-bolt.mjs");
+const NODE_LAUNCHER = join(repoRoot, "bin", "little-coder.mjs");
+const INSTALL_URL = "https://pi-bolt.opensec.in/install.sh";
+// No `pi-bolt` on this PATH (verified: `which pi-bolt` fails) — keeps the
+// PATH-scan candidate from accidentally resolving in resolution tests.
+const MINIMAL_PATH = "/usr/bin:/bin";
+
+// ---- stub + spawn helpers -------------------------------------------------
+
+/**
+ * Write an executable bash stub standing in for the native `pi` binary.
+ *
+ * @param {string} path where to create the stub
+ * @param {object} [opts]
+ * @param {string} [opts.versionLine] what `--version` prints (the launcher
+ *   parses the LEADING semver; "0.0.0" is the baseline-CPU placeholder the
+ *   launcher must never stamp).
+ * @param {string|null} [opts.probeLog] file the stub appends a marker line
+ *   to whenever invoked with `--version` — proves the probe ran.
+ * @param {string|null} [opts.sessionLog] file the stub appends a marker
+ *   line to whenever invoked for a SESSION spawn (any non-`--version`
+ *   argv) — proves THIS stub was the one the launcher resolved to.
+ */
+function writeStubPi(
+  path,
+  {
+    versionLine = "1.10.0 (Pi-Bolt 1.4.9, linux-x64, JIT off)",
+    probeLog = null,
+    sessionLog = null,
+  } = {},
+) {
+  const lines = ["#!/bin/bash", 'if [ "$1" = "--version" ]; then'];
+  if (probeLog) lines.push(`  echo "probe-ran" >> ${JSON.stringify(probeLog)}`);
+  lines.push(`  echo ${JSON.stringify(versionLine)}`, "  exit 0", "fi");
+  if (sessionLog)
+    lines.push(`echo "session-ran" >> ${JSON.stringify(sessionLog)}`);
+  // The real session spawn: one argv element per stdout line.
+  lines.push('for a in "$@"; do printf "%s\\n" "$a"; done');
+  lines.push("exit 0");
+  writeFileSync(path, lines.join("\n") + "\n");
+  chmodSync(path, 0o755);
+}
+
+/**
+ * Hermetic env for a bolt launch: minimal PATH + agent dir + (optional)
+ * binary knob. Deliberately does NOT spread process.env — a stray
+ * LITTLE_CODER_BOLT_BINARY / PI_SUBAGENT_DEPTH on the dev machine must not
+ * leak into these tests.
+ */
+function boltEnv({ agentDir, boltBinary, extraEnv = {} } = {}) {
+  return {
+    PATH: MINIMAL_PATH,
+    ...(agentDir ? { PI_CODING_AGENT_DIR: agentDir } : {}),
+    ...(boltBinary ? { LITTLE_CODER_BOLT_BINARY: boltBinary } : {}),
+    ...extraEnv,
+  };
+}
+
+/** Run the bolt launcher synchronously; returns the spawnSync result. */
+function launchBolt({ agentDir, boltBinary, args = [], extraEnv = {} } = {}) {
+  return spawnSync(process.execPath, [BOLT_LAUNCHER, ...args], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    timeout: 20_000,
+    env: boltEnv({ agentDir, boltBinary, extraEnv }),
+  });
+}
+
+// ---- binary resolution ----------------------------------------------------
+
+describe("bolt binary resolution", () => {
+  it("honors a valid LITTLE_CODER_BOLT_BINARY (candidate #1 wins)", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
+    try {
+      const stubPath = join(tmp, "stub-pi");
+      writeStubPi(stubPath);
+      const agentDir = join(tmp, "agent");
+      // No pi-bolt-runtime/ dir and no pi-bolt on PATH → the ONLY thing that
+      // can run is the env-knob stub; the argv log proves it did.
+      const result = launchBolt({
+        agentDir,
+        boltBinary: stubPath,
+        args: ["--print", "hi"],
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain("--no-context-files");
+      expect(result.stdout).toContain("--print");
+      expect(result.stdout).toContain("hi");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed (exit 1) when LITTLE_CODER_BOLT_BINARY does not exist", () => {
+    const missing = "/nonexistent/definitely-missing-pi";
+    const result = spawnSync(process.execPath, [BOLT_LAUNCHER], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      timeout: 20_000,
+      env: { PATH: MINIMAL_PATH, LITTLE_CODER_BOLT_BINARY: missing },
+    });
+    expect(result.status).toBe(1);
+    // Names the knob AND the path, and says why it refuses to fall through.
+    expect(result.stderr).toContain("LITTLE_CODER_BOLT_BINARY");
+    expect(result.stderr).toContain(missing);
+    expect(result.stderr).toContain("does not exist");
+  });
+
+  it("fails closed (exit 1) when LITTLE_CODER_BOLT_BINARY is a directory", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
+    try {
+      const dir = join(tmp, "not-a-binary");
+      mkdirSync(dir);
+      const result = spawnSync(process.execPath, [BOLT_LAUNCHER], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 20_000,
+        env: { PATH: MINIMAL_PATH, LITTLE_CODER_BOLT_BINARY: dir },
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("LITTLE_CODER_BOLT_BINARY");
+      expect(result.stderr).toContain(dir);
+      expect(result.stderr).toContain("not a regular file");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves <pkgRoot>/pi-bolt-runtime/pi when the env knob is unset", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
+    const runtimeDir = join(repoRoot, "pi-bolt-runtime");
+    // This checkout ships without pi-bolt-runtime/ — create the
+    // fetch-pi-bolt.sh layout (dir + `pi` binary) for the test and ALWAYS
+    // remove it: the dir is NOT in .gitignore, so a leak would pollute the
+    // working tree (and change every later test's resolution ladder).
+    expect(existsSync(runtimeDir)).toBe(false);
+    mkdirSync(runtimeDir, { recursive: true });
+    try {
+      writeStubPi(join(runtimeDir, "pi"));
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({ agentDir, args: ["--print", "hi"] });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      // Stub's argv echo on stdout proves candidate #2 was spawned.
+      expect(result.stdout).toContain("--no-context-files");
+      expect(result.stdout).toContain("--print");
+    } finally {
+      rmSync(runtimeDir, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers pi-bolt-runtime/pi-compiled/pi when the release versions match", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
+    const runtimeDir = join(repoRoot, "pi-bolt-runtime");
+    expect(existsSync(runtimeDir)).toBe(false);
+    mkdirSync(join(runtimeDir, "pi-compiled"), { recursive: true });
+    try {
+      writeStubPi(join(runtimeDir, "pi"));
+      writeStubPi(join(runtimeDir, "pi-compiled", "pi"), {
+        sessionLog: join(tmp, "compiled-ran.log"),
+      });
+      writeFileSync(
+        join(runtimeDir, "pi-bolt.txt"),
+        "Pi-Bolt 1.4.9 (Pi 1.10.0), linux-x64, JIT off\n",
+      );
+      writeFileSync(
+        join(runtimeDir, "pi-compiled", "pi-bolt.txt"),
+        "Pi-Bolt 1.4.9 (Pi 1.10.0), linux-x64, JIT off\n",
+      );
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({ agentDir, args: ["--print", "hi"] });
+      expect(result.status).toBe(0);
+      // The COMPILED stub's session log proves candidate #2 was spawned
+      // (not the stock stub, which has no sessionLog).
+      expect(existsSync(join(tmp, "compiled-ran.log"))).toBe(true);
+    } finally {
+      rmSync(runtimeDir, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to the stock binary (with a note) when the compiled version mismatches", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
+    const runtimeDir = join(repoRoot, "pi-bolt-runtime");
+    expect(existsSync(runtimeDir)).toBe(false);
+    mkdirSync(join(runtimeDir, "pi-compiled"), { recursive: true });
+    try {
+      writeStubPi(join(runtimeDir, "pi"), {
+        sessionLog: join(tmp, "stock-ran.log"),
+      });
+      writeStubPi(join(runtimeDir, "pi-compiled", "pi"), {
+        sessionLog: join(tmp, "compiled-ran.log"),
+      });
+      writeFileSync(
+        join(runtimeDir, "pi-bolt.txt"),
+        "Pi-Bolt 1.4.9 (Pi 1.10.0), linux-x64, JIT off\n",
+      );
+      // The compiled build is from an OLDER release — it must not shadow
+      // the newer vendored stock binary.
+      writeFileSync(
+        join(runtimeDir, "pi-compiled", "pi-bolt.txt"),
+        "Pi-Bolt 1.4.8 (Pi 1.9.0), linux-x64, JIT off\n",
+      );
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({ agentDir, args: ["--print", "hi"] });
+      expect(result.status).toBe(0);
+      expect(existsSync(join(tmp, "stock-ran.log"))).toBe(true);
+      expect(existsSync(join(tmp, "compiled-ran.log"))).toBe(false);
+      expect(result.stderr).toContain("using the stock binary");
+      expect(result.stderr).toContain("compile-pi-bolt.sh");
+    } finally {
+      rmSync(runtimeDir, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("lets LITTLE_CODER_BOLT_BINARY win even when a matching pi-compiled exists", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
+    const runtimeDir = join(repoRoot, "pi-bolt-runtime");
+    expect(existsSync(runtimeDir)).toBe(false);
+    mkdirSync(join(runtimeDir, "pi-compiled"), { recursive: true });
+    try {
+      const envStub = join(tmp, "env-stub-pi");
+      writeStubPi(envStub, { sessionLog: join(tmp, "env-ran.log") });
+      writeStubPi(join(runtimeDir, "pi"));
+      writeStubPi(join(runtimeDir, "pi-compiled", "pi"), {
+        sessionLog: join(tmp, "compiled-ran.log"),
+      });
+      writeFileSync(
+        join(runtimeDir, "pi-bolt.txt"),
+        "Pi-Bolt 1.4.9 (Pi 1.10.0), linux-x64, JIT off\n",
+      );
+      writeFileSync(
+        join(runtimeDir, "pi-compiled", "pi-bolt.txt"),
+        "Pi-Bolt 1.4.9 (Pi 1.10.0), linux-x64, JIT off\n",
+      );
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({
+        agentDir,
+        boltBinary: envStub,
+        args: ["--print", "hi"],
+      });
+      expect(result.status).toBe(0);
+      // The explicit knob is candidate #1: it wins over the compiled build.
+      expect(existsSync(join(tmp, "env-ran.log"))).toBe(true);
+      expect(existsSync(join(tmp, "compiled-ran.log"))).toBe(false);
+      // An explicit override also silences the mismatch-note path (no
+      // compiled-version complaint even though versions "mismatch" the note
+      // would describe — the user chose the knob knowingly).
+      expect(result.stderr).not.toContain("using the stock binary");
+    } finally {
+      rmSync(runtimeDir, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves `pi-bolt` on PATH as the last candidate", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
+    try {
+      const binDir = join(tmp, "bin");
+      mkdirSync(binDir);
+      writeStubPi(join(binDir, "pi-bolt"));
+      const agentDir = join(tmp, "agent");
+      const result = spawnSync(
+        process.execPath,
+        [BOLT_LAUNCHER, "--print", "hi"],
+        {
+          cwd: repoRoot,
+          encoding: "utf8",
+          timeout: 20_000,
+          // The temp bin dir (with the `pi-bolt` stub) PREPENDED to a minimal
+          // PATH: no env knob, no pi-bolt-runtime/, so only the PATH scan can
+          // resolve the binary.
+          env: {
+            PATH: `${binDir}:${MINIMAL_PATH}`,
+            PI_CODING_AGENT_DIR: agentDir,
+          },
+        },
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain("--no-context-files");
+      expect(result.stdout).toContain("--print");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("not-found error names the searched locations and the installer URL", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
+    try {
+      // Nothing resolvable: no env knob, no pi-bolt-runtime/ (this checkout
+      // ships without it; the pkgRoot-candidate test restores that state),
+      // no pi-bolt on the minimal PATH.
+      const runtimeDir = join(repoRoot, "pi-bolt-runtime");
+      expect(existsSync(runtimeDir)).toBe(false);
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({ agentDir });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        "could not find the Pi-Bolt native binary",
+      );
+      expect(result.stderr).toContain("pi-bolt-runtime/pi");
+      expect(result.stderr).toContain("PATH");
+      // The documented install command, verbatim.
+      expect(result.stderr).toContain(INSTALL_URL);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---- version stamp semantics ----------------------------------------------
+
+describe("bolt version stamp semantics", () => {
+  it("stamps quietStartup + lastChangelogVersion from the probed --version", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-stamp-"));
+    try {
+      const stubPath = join(tmp, "stub-pi");
+      const probeLog = join(tmp, "probe.log");
+      writeStubPi(stubPath, { probeLog }); // default versionLine: 1.10.0
+      const agentDir = join(tmp, "agent"); // fresh — launcher mkdirs it
+      const result = launchBolt({
+        agentDir,
+        boltBinary: stubPath,
+        args: ["--print", "hi"],
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      // No manifest next to the stub → the --version probe must have run.
+      expect(existsSync(probeLog)).toBe(true);
+      const settings = JSON.parse(
+        readFileSync(join(agentDir, "settings.json"), "utf-8"),
+      );
+      expect(settings).toEqual({
+        quietStartup: true,
+        lastChangelogVersion: "1.10.0",
+      });
+      const config = JSON.parse(
+        readFileSync(
+          join(agentDir, "extensions", "pi-better-openai.json"),
+          "utf-8",
+        ),
+      );
+      expect(config.footer.mode).toBe("off");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("never stamps the 0.0.0 baseline placeholder (probe prints 0.0.0)", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-stamp-"));
+    try {
+      const stubPath = join(tmp, "stub-pi");
+      writeStubPi(stubPath, {
+        versionLine: "0.0.0 (Pi-Bolt 1.4.9, linux-x64-baseline, JIT off)",
+      });
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({ agentDir, boltBinary: stubPath });
+      expect(result.status).toBe(0);
+      const settings = JSON.parse(
+        readFileSync(join(agentDir, "settings.json"), "utf-8"),
+      );
+      expect(settings.quietStartup).toBe(true);
+      // A "0.0.0" stamp would poison lastChangelogVersion (What's New every
+      // launch) — the launcher refuses to write the key at all.
+      expect("lastChangelogVersion" in settings).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers the manifest next to the binary over the --version probe", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-stamp-"));
+    try {
+      // Manifest (pi-bolt.txt) sits NEXT TO the binary — the fetch script /
+      // official installer layout. The stub's --version would lie (0.0.0)
+      // and leave a probe marker behind, so both the stamp value AND the
+      // probe log pin "manifest-first".
+      const stubDir = join(tmp, "stub");
+      mkdirSync(stubDir);
+      const stubPath = join(stubDir, "pi");
+      const probeLog = join(tmp, "probe.log");
+      writeStubPi(stubPath, {
+        versionLine: "0.0.0 (Pi-Bolt 1.4.9, linux-x64-baseline, JIT off)",
+        probeLog,
+      });
+      writeFileSync(
+        join(stubDir, "pi-bolt.txt"),
+        "Pi-Bolt 1.4.9 (Pi 1.10.0), linux-x64-baseline, JIT off, built 2026-12-12\n",
+      );
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({
+        agentDir,
+        boltBinary: stubPath,
+      });
+      expect(result.status).toBe(0);
+      const settings = JSON.parse(
+        readFileSync(join(agentDir, "settings.json"), "utf-8"),
+      );
+      expect(settings.quietStartup).toBe(true);
+      expect(settings.lastChangelogVersion).toBe("1.10.0");
+      // Manifest won → the expensive probe never ran.
+      expect(existsSync(probeLog)).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it(
+    "warm launch (quietStartup + usable stamp) skips the probe entirely",
+    {
+      timeout: 30_000,
+    },
+    () => {
+      const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-stamp-"));
+      try {
+        const stubPath = join(tmp, "stub-pi");
+        const probeLog = join(tmp, "probe.log");
+        writeStubPi(stubPath, { probeLog });
+        const agentDir = join(tmp, "agent");
+        mkdirSync(join(agentDir, "extensions"), { recursive: true });
+        // Both stamps already current → nothing to write → nothing to probe.
+        writeFileSync(
+          join(agentDir, "settings.json"),
+          JSON.stringify({
+            quietStartup: true,
+            lastChangelogVersion: "1.10.0",
+          }),
+        );
+        writeFileSync(
+          join(agentDir, "extensions", "pi-better-openai.json"),
+          JSON.stringify({ footer: { mode: "off" } }),
+        );
+        const t0 = Date.now();
+        const result = launchBolt({
+          agentDir,
+          boltBinary: stubPath,
+        });
+        const elapsedMs = Date.now() - t0;
+        expect(result.status).toBe(0);
+        // The probe would have left a marker line — it never ran.
+        expect(existsSync(probeLog)).toBe(false);
+        // Wall time bound: the fast path never pays the probe's cost.
+        expect(elapsedMs).toBeLessThan(5_000);
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("self-heals a poisoned lastChangelogVersion=0.0.0 with a fresh probe", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-stamp-"));
+    try {
+      const stubPath = join(tmp, "stub-pi");
+      writeStubPi(stubPath); // prints 1.10.0
+      const agentDir = join(tmp, "agent");
+      mkdirSync(agentDir, { recursive: true });
+      writeFileSync(
+        join(agentDir, "settings.json"),
+        JSON.stringify({ quietStartup: true, lastChangelogVersion: "0.0.0" }),
+      );
+      const result = launchBolt({ agentDir, boltBinary: stubPath });
+      expect(result.status).toBe(0);
+      const settings = JSON.parse(
+        readFileSync(join(agentDir, "settings.json"), "utf-8"),
+      );
+      expect(settings.quietStartup).toBe(true);
+      // "0.0.0" is not a usable stored version → one probe fixes it.
+      expect(settings.lastChangelogVersion).toBe("1.10.0");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves existing settings.json keys across the stamp write", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-stamp-"));
+    try {
+      const stubPath = join(tmp, "stub-pi");
+      const probeLog = join(tmp, "probe.log");
+      writeStubPi(stubPath, { probeLog }); // prints 1.10.0
+      const agentDir = join(tmp, "agent");
+      mkdirSync(agentDir, { recursive: true });
+      writeFileSync(
+        join(agentDir, "settings.json"),
+        JSON.stringify({
+          theme: "dark",
+          quietStartup: true,
+          lastChangelogVersion: "1.10.0",
+        }),
+      );
+      const result = launchBolt({
+        agentDir,
+        boltBinary: stubPath,
+      });
+      expect(result.status).toBe(0);
+      const settings = JSON.parse(
+        readFileSync(join(agentDir, "settings.json"), "utf-8"),
+      );
+      expect(settings.theme).toBe("dark");
+      expect(settings.quietStartup).toBe(true);
+      expect(settings.lastChangelogVersion).toBe("1.10.0");
+      // Stamps already current → the probe was unnecessary and did not run.
+      expect(existsSync(probeLog)).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to clobber a malformed settings.json (byte-identical, path named)", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-stamp-"));
+    try {
+      const stubPath = join(tmp, "stub-pi");
+      writeStubPi(stubPath); // prints 1.10.0 → the write is actually attempted
+      const agentDir = join(tmp, "agent");
+      mkdirSync(agentDir, { recursive: true });
+      const settingsPath = join(agentDir, "settings.json");
+      const corrupt = "{not json";
+      writeFileSync(settingsPath, corrupt);
+      const result = launchBolt({ agentDir, boltBinary: stubPath });
+      // Spawn proceeds — the refusal is write-only, startup never blocks.
+      expect(result.status).toBe(0);
+      expect(readFileSync(settingsPath, "utf-8")).toBe(corrupt);
+      // The refusal line names the FULL path of the file it refused.
+      expect(result.stderr).toContain(settingsPath);
+      expect(result.stderr).toContain("is malformed JSON");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to clobber a malformed pi-better-openai.json (byte-identical, path named)", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-stamp-"));
+    try {
+      const stubPath = join(tmp, "stub-pi");
+      writeStubPi(stubPath);
+      const agentDir = join(tmp, "agent");
+      const extensionsDir = join(agentDir, "extensions");
+      mkdirSync(extensionsDir, { recursive: true });
+      const configPath = join(extensionsDir, "pi-better-openai.json");
+      const corrupt = "{not json";
+      writeFileSync(configPath, corrupt);
+      const result = launchBolt({ agentDir, boltBinary: stubPath });
+      // No crash; the corrupt file is left untouched.
+      expect(result.status).toBe(0);
+      expect(readFileSync(configPath, "utf-8")).toBe(corrupt);
+      expect(result.stderr).toContain(configPath);
+      expect(result.stderr).toContain("is malformed JSON");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---- argv composition ------------------------------------------------------
+
+describe("bolt argv composition", () => {
+  // The stub echoes each argv element on its own line → result.stdout split
+  // on "\n" IS the argv the launcher handed to the binary.
+  const argvOf = (result) => result.stdout.trim().split("\n");
+
+  it("forwards the composed pi argv in order (base flags → prompt → extensions → user args)", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-argv-"));
+    try {
+      const stubPath = join(tmp, "stub-pi");
+      writeStubPi(stubPath);
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({
+        agentDir,
+        boltBinary: stubPath,
+        args: ["--print", "hi"],
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      const argv = argvOf(result);
+      const idx = (f) => argv.indexOf(f);
+
+      expect(argv[0]).toBe("--no-context-files");
+      expect(idx("--no-extensions")).toBeGreaterThan(0);
+      const spIdx = idx("--system-prompt");
+      expect(spIdx).toBeGreaterThan(idx("--no-extensions"));
+      expect(argv[spIdx + 1]).toBe(join(repoRoot, "AGENTS.md"));
+      // At least one --extension arg (bundled + package extensions).
+      const extIdx = idx("--extension");
+      expect(extIdx).toBeGreaterThan(spIdx);
+      expect(argv[extIdx + 1].length).toBeGreaterThan(0);
+      // User args come last, in order.
+      const printIdx = idx("--print");
+      expect(printIdx).toBeGreaterThan(extIdx);
+      expect(argv[printIdx + 1]).toBe("hi");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("strips --no-update-check before forwarding", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-argv-"));
+    try {
+      const stubPath = join(tmp, "stub-pi");
+      writeStubPi(stubPath);
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({
+        agentDir,
+        boltBinary: stubPath,
+        args: ["--no-update-check", "--print", "hi"],
+      });
+      expect(result.status).toBe(0);
+      const argv = argvOf(result);
+      expect(argv).toContain("--print");
+      expect(argv).toContain("hi");
+      expect(argv).not.toContain("--no-update-check");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---- timing + signals ------------------------------------------------------
+
+describe("bolt timing + signals", () => {
+  it("emits a launch-timing line on stderr under LITTLE_CODER_TIMING=1", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-timing-"));
+    try {
+      const stubPath = join(tmp, "stub-pi");
+      writeStubPi(stubPath);
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({
+        agentDir,
+        boltBinary: stubPath,
+        extraEnv: { LITTLE_CODER_TIMING: "1" },
+      });
+      expect(result.status).toBe(0);
+      // updatecheck/updateprompt are flat 0 ms: this launcher has NO
+      // update-check phase (documented divergence from the Node launcher).
+      expect(result.stderr).toMatch(
+        /little-coder launch timing: discovery=\d+ms updatecheck=0ms updateprompt=0ms settings=\d+ms spawn=\d+ms total=\d+ms/,
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---- fatal-signal propagation (child dies by signal → launcher re-raises
+// itself with that signal) ----
+// Mirrors the Node launcher suite's SIGKILL test semantics verbatim: SIGKILL
+// is uncatchable, so the child dies BY the signal regardless of any handlers
+// (the stub ignores INT/TERM/HUP anyway). SIGKILL → child close(code=null,
+// signal="SIGKILL") → the launcher must drop its forwarders BEFORE re-raising
+// the signal on itself, else the still-attached forwarder would swallow it
+// and the launcher would exit 0. Re-raised SIGKILL → OS exit status
+// 137 = 128 + 9 (node reports code=null, signal="SIGKILL").
+describe.skipIf(!existsSync("/proc"))(
+  "bolt fatal-signal propagation (Linux-only)",
+  () => {
+    // The launcher's only child is the stub binary itself; return its pid
+    // from /proc/<pid>/task/*/children (the stub is bash, so — unlike the
+    // Node suite's helper — no comm=="node" filter is needed).
+    function firstChildOf(pid) {
+      try {
+        for (const t of readdirSync(`/proc/${pid}/task`)) {
+          for (const c of readFileSync(
+            `/proc/${pid}/task/${t}/children`,
+            "utf-8",
+          )
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean)) {
+            return Number(c);
+          }
+        }
+      } catch {
+        /* launcher raced away */
+      }
+      return null;
+    }
+
+    it(
+      "exits 137 (128+SIGKILL) when the bolt child dies of SIGKILL",
+      { timeout: 20_000 },
+      async () => {
+        const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-sig-"));
+        const agentDir = join(tmp, "agent");
+        // Stub that IGNORES INT/TERM/HUP and then stays alive.
+        //
+        // Two subtleties, both verified the hard way:
+        //
+        // 1. The `--version` branch MUST answer instantly. With a fresh
+        //    agentDir the launcher runs its version probe
+        //    (spawnSync(stub, ["--version"], timeout: 8000) — bin/
+        //    little-coder-bolt.mjs "Probe the Pi version"). A stub that
+        //    treats --version like a session spawn would `sleep 30` there;
+        //    the probe's timeout kill sends SIGTERM, which this stub
+        //    IGNORES (inherited from `trap '' TERM`) → the probe child
+        //    outlives the 8 s timeout, and the /proc child the test finds
+        //    and SIGKILLs is the PROBE's child, not the session's. The
+        //    launcher would then spawn the real session stub and wait for
+        //    it — alive and well — until the test times out.
+        //
+        // 2. `exec` (NOT a plain `sleep 30`) matters: a forked sleep would
+        //    be a grandchild that inherits the piped stdio fds (this test
+        //    spawns the launcher with piped stdio). After the stub dies of
+        //    SIGKILL, that grandchild would hold the pipe write-ends open
+        //    for up to 30 s, delaying the stdio-bound "close" events on
+        //    BOTH ends. exec keeps the launcher's child a SINGLE process.
+        const stubPath = join(tmp, "stub-signal");
+        writeFileSync(
+          stubPath,
+          [
+            "#!/bin/bash",
+            'if [ "$1" = "--version" ]; then',
+            '  echo "1.10.0 (Pi-Bolt 1.4.9, linux-x64, JIT off)"',
+            "  exit 0",
+            "fi",
+            'for a in "$@"; do printf "%s\\n" "$a"; done',
+            "trap '' INT TERM HUP",
+            "exec sleep 30",
+          ].join("\n") + "\n",
+        );
+        chmodSync(stubPath, 0o755);
+        let launcher;
+        let childPid = null;
+        try {
+          launcher = spawn(process.execPath, [BOLT_LAUNCHER], {
+            cwd: repoRoot,
+            stdio: ["ignore", "pipe", "pipe"],
+            env: boltEnv({ agentDir, boltBinary: stubPath }),
+          });
+          // Drain stdio — a full pipe can hang the child and the close never
+          // fires.
+          launcher.stdout.resume();
+          launcher.stderr.resume();
+
+          // Wait for the SESSION stub's argv echo on the launcher's stdout
+          // before looking for its child. This matters: with a fresh
+          // agentDir the launcher first runs the --version probe
+          // (spawnSync — its child's output is CAPTURED, never reaching the
+          // launcher's stdout). If we polled /proc immediately we could
+          // catch the probe's child in its ~10 ms lifetime and SIGKILL the
+          // wrong process; the launcher would then spawn the real session
+          // stub, which would sleep on, and the test would time out. The
+          // argv echo proves the session child is the one now running.
+          await new Promise((resolve) => {
+            if (launcher.exitCode !== null) return resolve();
+            launcher.stdout.once("data", resolve);
+            launcher.once("exit", resolve); // don't deadlock if it died
+          });
+
+          const t0 = Date.now();
+          while (Date.now() - t0 < 5_000) {
+            if (launcher.exitCode !== null)
+              throw new Error(
+                `launcher exited before the stub child appeared (code ${launcher.exitCode}, signal ${launcher.signal})`,
+              );
+            childPid = firstChildOf(launcher.pid);
+            if (childPid) break;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          if (!childPid)
+            throw new Error("stub child never appeared within 5 s");
+
+          process.kill(childPid, "SIGKILL");
+          const [code, signal] = await new Promise((resolve) =>
+            launcher.on("close", (c, s) => resolve([c, s])),
+          );
+          // The launcher re-raises the fatal signal on itself → it dies BY
+          // SIGKILL (node reports code=null, signal="SIGKILL"; the OS exit
+          // status is 137 = 128 + 9).
+          expect(code).toBeNull();
+          expect(signal).toBe("SIGKILL");
+        } finally {
+          // No-op if the stub already exited.
+          if (childPid) {
+            try {
+              process.kill(childPid, "SIGKILL");
+            } catch {
+              /* already gone */
+            }
+          }
+          launcher?.kill("SIGKILL");
+          rmSync(tmp, { recursive: true, force: true });
+        }
+      },
+    );
+  },
+);
+
+// ---- two-launcher agentDir parity ------------------------------------------
+
+describe("two-launcher agentDir parity", () => {
+  it(
+    "Node-launcher --help then bolt launch converge on the same agentDir stamps",
+    { timeout: 60_000 },
+    () => {
+      const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-parity-"));
+      try {
+        const sharedAgentDir = join(tmp, "shared-agent");
+        // 1) The Node launcher: --help is fast and side-effect-only in this
+        //    checkout (the Node suite pins it); it stamps quietStartup +
+        //    lastChangelogVersion (from the bundled pi package.json) and
+        //    footer.mode=off into the SHARED agentDir.
+        const nodeResult = spawnSync(
+          process.execPath,
+          [NODE_LAUNCHER, "--help"],
+          {
+            cwd: repoRoot,
+            encoding: "utf8",
+            timeout: 30_000,
+            env: {
+              ...process.env,
+              LITTLE_CODER_NO_UPDATE_CHECK: "1",
+              PI_CODING_AGENT_DIR: sharedAgentDir,
+            },
+          },
+        );
+        expect(nodeResult.error).toBeUndefined();
+        expect(nodeResult.status).toBe(0);
+
+        // 2) The bolt launcher against the SAME agentDir with a passing stub.
+        const stubPath = join(tmp, "stub-pi");
+        writeStubPi(stubPath); // prints 1.10.0
+        const result = launchBolt({
+          agentDir: sharedAgentDir,
+          boltBinary: stubPath,
+          args: ["--print"],
+        });
+        expect(result.status).toBe(0);
+
+        // Both side-effect files must now exist in the shared agentDir,
+        // stamped by whichever launcher wrote them last.
+        const settingsPath = join(sharedAgentDir, "settings.json");
+        expect(existsSync(settingsPath)).toBe(true);
+        const settings = JSON.parse(readFileSync(settingsPath, "utf-8"));
+        expect(settings.quietStartup).toBe(true);
+        expect(typeof settings.lastChangelogVersion).toBe("string");
+        // A valid non-0.0.0 semver — never a baseline placeholder.
+        expect(/^\d+\.\d+\.\d+$/.test(settings.lastChangelogVersion)).toBe(
+          true,
+        );
+        expect(settings.lastChangelogVersion).not.toBe("0.0.0");
+        const configPath = join(
+          sharedAgentDir,
+          "extensions",
+          "pi-better-openai.json",
+        );
+        expect(existsSync(configPath)).toBe(true);
+        const config = JSON.parse(readFileSync(configPath, "utf-8"));
+        expect(config.footer.mode).toBe("off");
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
+});

@@ -7,18 +7,42 @@
 # (the Node build needs none of this); run it manually to test the bolt build.
 #
 #   Usage:
-#     ./scripts/fetch-pi-bolt.sh                 # latest release, current platform
-#     PI_BOLT_VERSION=bolt-v1.4.1 ./scripts/fetch-pi-bolt.sh
-#     PI_BOLT_VARIANT=x64-baseline ./scripts/fetch-pi-bolt.sh   # no-AVX2 fallback
+#     ./scripts/fetch-pi-bolt.sh                 # pinned release (bolt-v1.4.9), current platform
+#     PI_BOLT_VERSION=latest ./scripts/fetch-pi-bolt.sh   # follow the newest release
+#     PI_BOLT_VARIANT=baseline ./scripts/fetch-pi-bolt.sh   # no-AVX2 fallback
+#
+#   Environment:
+#     PI_BOLT_VERSION      "bolt-v1.4.9" (default, PINNED for reproducible
+#                         fetches) or "latest" to resolve the newest release
+#                         via the GitHub API, or any other tag to pin one.
+#     PI_BOLT_VARIANT      "auto" (default) or an explicit variant: baseline, jit,
+#                         musl, musl-baseline, musl-jit. Asset names follow
+#                         pi-bolt-<plat>[-<variant>].tar.gz (musl assets exist
+#                         only for linux-x64). "auto" picks the baseline build
+#                         when the CPU has no AVX2, and the musl build when the
+#                         system libc is musl (linux-x64 only).
+#     PI_BOLT_EXPECTED_SHA256  Optional integrity pin: when set, the tarball's
+#                         SHA-256 must also equal this value (in addition to,
+#                         never instead of, the SHA256SUMS check). Defends
+#                         against a compromised release account; the release
+#                         also ships SHA256SUMS.sig/.sshsig which the official
+#                         installer verifies - we keep this simple.
 #
 # Output layout (matches the official release asset layout):
 #   pi-bolt-runtime/pi          <- the native executable (what the launcher uses)
 #   pi-bolt-runtime/pi-bolt.txt <- release manifest (Pi-Bolt <ver>, <pi ver>, ...)
+#   pi-bolt-runtime/package.json <- version manifest the binary reads at runtime
+#                                     (without it `pi --version` reports the
+#                                     "0.0.0" placeholder instead of the real
+#                                     pi version)
 #
 set -euo pipefail
 
 REPO="https://github.com/opensec-git/Pi-Bolt"
-VERSION="${PI_BOLT_VERSION:-latest}"
+API_REPO="https://api.github.com/repos/opensec-git/Pi-Bolt"
+# Pinned by default so the vendored binary is reproducible across machines;
+# set PI_BOLT_VERSION=latest to follow the newest release instead.
+VERSION="${PI_BOLT_VERSION:-bolt-v1.4.9}"
 VARIANT="${PI_BOLT_VARIANT:-auto}"
 DEST="$(cd "$(dirname "$0")/.." && pwd)/pi-bolt-runtime"
 mkdir -p "$DEST"
@@ -26,10 +50,27 @@ mkdir -p "$DEST"
 echo "==> Pi-Bolt fetch: version=${VERSION} variant=${VARIANT} -> ${DEST}"
 
 # --- 1. Resolve the release tag ------------------------------------------------
+# For "latest": primary path is the GitHub API (its JSON reliably contains
+# "tag_name": "bolt-v..."; the /releases/latest HTML page does not). Fallback
+# is the Location: header of the /releases/latest redirect. A pinned
+# PI_BOLT_VERSION bypasses resolution entirely.
 resolve_tag() {
   if [ "$VERSION" = "latest" ]; then
-    curl -fsSL "${REPO}/releases/latest" \
-      | grep -oE '"tag_name":\s*"bolt-v[^"]+"' | head -1 | sed 's/.*"\(bolt-v[^"]*\)".*/\1/'
+    local tag=""
+    tag="$(curl -fsSL -H "Accept: application/vnd.github+json" \
+      "${API_REPO}/releases/latest" \
+      | grep -oE '"tag_name":\s*"bolt-v[^"]+"' | head -1 | sed 's/.*"\(bolt-v[^"]*\)".*/\1/' || true)"
+    if [ -z "$tag" ]; then
+      tag="$(curl -fsSI "${REPO}/releases/latest" \
+        | tr -d '\r' \
+        | grep -i '^location:' | head -1 \
+        | sed 's/.*releases\/tag\/\([^[:space:]]*\).*/\1/' || true)"
+    fi
+    case "$tag" in
+      bolt-v*) : ;;
+      *) tag="" ;;
+    esac
+    printf '%s' "$tag"
   else
     echo "$VERSION"
   fi
@@ -58,11 +99,19 @@ else
 fi
 
 # Default variant: on x64 Linux, "x64" (AVX2) or "x64-baseline" if the CPU has no AVX2.
+# musl auto-detection is linux-x64-only (no musl arm64 assets exist).
 ASSET_BASE="pi-bolt-${PLAT}"
 if [ "$VARIANT" = "auto" ]; then
+  MUSL_SUFFIX=""
+  if [ "$PLAT" = "linux-x64" ] && ldd --version 2>&1 | grep -qi musl; then
+    MUSL_SUFFIX="-musl"
+    echo "==> libc is musl; using the musl build"
+  fi
   if [ "$PLAT" = "linux-x64" ] && ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
-    ASSET_BASE="pi-bolt-${PLAT}-baseline"
+    ASSET_BASE="pi-bolt-${PLAT}${MUSL_SUFFIX}-baseline"
     echo "==> CPU has no AVX2; using the baseline build"
+  elif [ -n "$MUSL_SUFFIX" ]; then
+    ASSET_BASE="pi-bolt-${PLAT}${MUSL_SUFFIX}"
   fi
 else
   ASSET_BASE="pi-bolt-${PLAT}-${VARIANT}"
@@ -73,6 +122,13 @@ URL="${REPO}/releases/download/${TAG}/${TARBALL}"
 # --- 3. Download + verify SHA-256 ---------------------------------------------
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+
+# Pick the checksum tool once: stock macOS has no sha256sum (it has shasum).
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256_of() { sha256sum "$1" | awk '{print $1}'; }
+else
+  sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+fi
 
 echo "==> downloading ${TARBALL}"
 curl -fL --progress-bar -o "$TMP/$TARBALL" "$URL"
@@ -85,7 +141,7 @@ if [ -z "$EXPECTED" ]; then
   echo "no SHA-256 found for ${TARBALL} in the release's SHA256SUMS" >&2
   exit 1
 fi
-ACTUAL="$(cd "$TMP" && sha256sum "$TARBALL" | awk '{print $1}')"
+ACTUAL="$(sha256_of "$TMP/$TARBALL")"
 if [ "$EXPECTED" != "$ACTUAL" ]; then
   echo "SHA-256 MISMATCH!" >&2
   echo "  expected: $EXPECTED" >&2
@@ -94,23 +150,48 @@ if [ "$EXPECTED" != "$ACTUAL" ]; then
 fi
 echo "==> SHA-256 verified: $ACTUAL"
 
+# Optional integrity pin: additionally require the tarball's hash to equal
+# PI_BOLT_EXPECTED_SHA256 (in addition to, never instead of, the SUMS check).
+if [ -n "${PI_BOLT_EXPECTED_SHA256:-}" ] \
+  && [ "${PI_BOLT_EXPECTED_SHA256}" != "$ACTUAL" ]; then
+  echo "PIN MISMATCH!" >&2
+  echo "  expected (PI_BOLT_EXPECTED_SHA256): ${PI_BOLT_EXPECTED_SHA256}" >&2
+  echo "  actual:                             ${ACTUAL}" >&2
+  exit 1
+fi
+
 # --- 4. Extract into DEST/ ----------------------------------------------------
+# Traversal guard: refuse tarballs whose entry list contains absolute paths
+# or ".." path components (tar would happily write outside DEST otherwise).
+ENTRIES="$(tar -tzf "$TMP/$TARBALL")"
+if printf '%s\n' "$ENTRIES" | grep -E '^/|(^|/)\.\.(/|$)'; then
+  echo "refusing to extract ${TARBALL}: entry with absolute path or '..' component:" >&2
+  printf '%s\n' "$ENTRIES" | grep -E '^/|(^|/)\.\.(/|$)' >&2 || true
+  exit 1
+fi
+
 echo "==> extracting into ${DEST}"
 tar -xzf "$TMP/$TARBALL" -C "$DEST"
-# The tarball contains a single top-level dir "pi-bolt-<plat>/pi" (plus pi-bolt.txt).
-# Flatten the executable to ${DEST}/pi so the launcher finds it.
-SRC_DIR="$DEST/pi-bolt-${PLAT}"
-if [ -d "$SRC_DIR" ]; then
-  [ -f "$SRC_DIR/pi" ] || SRC_DIR="$DEST/${ASSET_BASE}"
-  if [ -f "$SRC_DIR/pi" ]; then
-    cp -f "$SRC_DIR/pi" "$DEST/pi"
-    [ -f "$SRC_DIR/pi-bolt.txt" ] && cp -f "$SRC_DIR/pi-bolt.txt" "$DEST/pi-bolt.txt" || true
-    # Remove the extracted plat dir to avoid leaving 240MB of duplicate binary.
-    rm -rf "$SRC_DIR"
-  else
-    echo "expected executable at ${SRC_DIR}/pi but it is not there" >&2
-    exit 1
-  fi
+# The tarball contains a single top-level dir named after the asset base
+# (e.g. pi-bolt-linux-x64/ or pi-bolt-linux-x64-baseline/) holding "pi"
+# (plus pi-bolt.txt). Flatten the executable to ${DEST}/pi so the launcher
+# finds it.
+SRC_DIR="$DEST/${ASSET_BASE}"
+if [ ! -f "$SRC_DIR/pi" ]; then
+  # Fallback for unexpected layouts: the default plat dir name.
+  SRC_DIR="$DEST/pi-bolt-${PLAT}"
+fi
+if [ -f "$SRC_DIR/pi" ]; then
+  cp -f "$SRC_DIR/pi" "$DEST/pi"
+  [ -f "$SRC_DIR/pi-bolt.txt" ] && cp -f "$SRC_DIR/pi-bolt.txt" "$DEST/pi-bolt.txt" || true
+  # The binary resolves its version from a sibling package.json at runtime;
+  # without it `pi --version` reports the "0.0.0" placeholder.
+  [ -f "$SRC_DIR/package.json" ] && cp -f "$SRC_DIR/package.json" "$DEST/package.json" || true
+  # Remove the extracted dir to avoid leaving ~240MB of duplicate binary.
+  rm -rf "$SRC_DIR"
+else
+  echo "expected top-level dir ${DEST}/${ASSET_BASE}/ containing 'pi' (fallback: ${DEST}/pi-bolt-${PLAT}/), but found neither - tarball layout may have changed" >&2
+  exit 1
 fi
 chmod +x "$DEST/pi"
 

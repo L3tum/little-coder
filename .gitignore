@@ -66,3 +66,11 @@ plans/review-synthesis-*.md
 # auto-generated deep-plan/review pipeline output, moved out of plans/ root 2026-09-12; only user-authored plan docs belong in plans/
 plans/archive/
 PLAN.md
+
+# Experimental Pi-Bolt vendor step output (~240 MB native binary + manifest;
+# created by scripts/fetch-pi-bolt.sh, consumed by bin/little-coder-bolt.mjs).
+/pi-bolt-runtime/
+
+# Scratch agent dir for scripts/compile-pi-bolt.sh (removed on exit; kept
+# ignored in case a compile is killed mid-flight).
+/.pi-bolt-compile-scratch/
