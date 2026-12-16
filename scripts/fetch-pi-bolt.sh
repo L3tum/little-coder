@@ -28,13 +28,22 @@
 #                         also ships SHA256SUMS.sig/.sshsig which the official
 #                         installer verifies - we keep this simple.
 #
-# Output layout (matches the official release asset layout):
-#   pi-bolt-runtime/pi          <- the native executable (what the launcher uses)
-#   pi-bolt-runtime/pi-bolt.txt <- release manifest (Pi-Bolt <ver>, <pi ver>, ...)
-#   pi-bolt-runtime/package.json <- version manifest the binary reads at runtime
-#                                     (without it `pi --version` reports the
-#                                     "0.0.0" placeholder instead of the real
-#                                     pi version)
+# Output layout (the WHOLE official release payload is installed, so the
+# binary finds the runtime assets it expects next to itself):
+#   pi-bolt-runtime/pi             <- the native executable (launcher uses it)
+#   pi-bolt-runtime/theme/         <- built-in themes (dark.json, light.json,
+#                                     dracula, ...); the binary loads
+#                                     <exeDir>/theme/<name>.json at startup
+#                                     when settings request a theme by name
+#   pi-bolt-runtime/assets/        <- bundled images
+#   pi-bolt-runtime/export-html/   <- HTML export templates + vendor JS
+#   pi-bolt-runtime/photon_rs_bg.wasm <- image-resize wasm module
+#   pi-bolt-runtime/native/        <- native addon prebuilds
+#   pi-bolt-runtime/pi-bolt.txt    <- release manifest (Pi-Bolt <ver>, <pi ver>, ...)
+#   pi-bolt-runtime/package.json   <- version manifest the binary reads at
+#                                     runtime (without it `pi --version`
+#                                     reports the "0.0.0" placeholder instead
+#                                     of the real pi version)
 #
 set -euo pipefail
 
@@ -173,27 +182,40 @@ fi
 echo "==> extracting into ${DEST}"
 tar -xzf "$TMP/$TARBALL" -C "$DEST"
 # The tarball contains a single top-level dir named after the asset base
-# (e.g. pi-bolt-linux-x64/ or pi-bolt-linux-x64-baseline/) holding "pi"
-# (plus pi-bolt.txt). Flatten the executable to ${DEST}/pi so the launcher
-# finds it.
+# (e.g. pi-bolt-linux-x64/ or pi-bolt-linux-x64-baseline/) holding "pi" plus
+# the runtime assets the binary needs next to it (theme/, assets/
+# export-html/, photon_rs_bg.wasm, native/, pi-start, docs, ...). Move the
+# WHOLE dir's contents to ${DEST}/ so the launcher finds $DEST/pi AND the
+# binary finds its sibling assets. (Copying only pi/pi-bolt.txt/package.json
+# is not enough: with a settings.json theme, the binary loads
+# <exeDir>/theme/dark.json at startup and fails loudly without it.)
 SRC_DIR="$DEST/${ASSET_BASE}"
 if [ ! -f "$SRC_DIR/pi" ]; then
   # Fallback for unexpected layouts: the default plat dir name.
   SRC_DIR="$DEST/pi-bolt-${PLAT}"
 fi
 if [ -f "$SRC_DIR/pi" ]; then
-  cp -f "$SRC_DIR/pi" "$DEST/pi"
-  [ -f "$SRC_DIR/pi-bolt.txt" ] && cp -f "$SRC_DIR/pi-bolt.txt" "$DEST/pi-bolt.txt" || true
-  # The binary resolves its version from a sibling package.json at runtime;
-  # without it `pi --version` reports the "0.0.0" placeholder.
-  [ -f "$SRC_DIR/package.json" ] && cp -f "$SRC_DIR/package.json" "$DEST/package.json" || true
-  # Remove the extracted dir to avoid leaving ~240MB of duplicate binary.
+  # Move everything (binary, manifests, theme/, assets/, ...) to DEST,
+  # overwriting stale files from a previous fetch.
+  (cd "$SRC_DIR" && tar cf - .) | (cd "$DEST" && tar xf -)
   rm -rf "$SRC_DIR"
 else
   echo "expected top-level dir ${DEST}/${ASSET_BASE}/ containing 'pi' (fallback: ${DEST}/pi-bolt-${PLAT}/), but found neither - tarball layout may have changed" >&2
   exit 1
 fi
 chmod +x "$DEST/pi"
+
+# Keep the AOT build's sibling assets fresh (scripts/compile-pi-bolt.sh copies
+# them once at build time; a re-fetch of a newer release must not leave
+# pi-compiled/ on stale theme/asset files).
+if [ -x "$DEST/pi-compiled/pi" ]; then
+  for asset in theme assets export-html photon_rs_bg.wasm native; do
+    if [ -e "$DEST/$asset" ]; then
+      rm -rf "$DEST/pi-compiled/$asset"
+      cp -r "$DEST/$asset" "$DEST/pi-compiled/$asset"
+    fi
+  done
+fi
 
 echo
 echo "==> done. Pi-Bolt binary at: $DEST/pi"

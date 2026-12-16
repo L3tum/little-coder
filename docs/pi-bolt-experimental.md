@@ -31,7 +31,7 @@ path.
 | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bin/little-coder-bolt.mjs`    | New launcher that spawns the **native** Pi-Bolt binary instead of `node <piEntry>`. Replicates the Node launcher's AGENTS.md base prompt, cwd AGENTS.md append, full extension set, `quietStartup`/`lastChangelogVersion` settings stamps (now manifest-first — Known gap 7), the `footer.mode` stamp into `<agentDir>/extensions/pi-better-openai.json`, and signal forwarding — so the only _runtime-level_ variable vs the Node build is the runtime itself; the remaining launcher-level divergences are enumerated under Known gaps. Also: validates `LITTLE_CODER_BOLT_BINARY` fail-closed (a missing path or a non-regular file is a hard error, never a silent fall-through to another binary); emits the `little-coder launch timing:` stderr line under `LITTLE_CODER_TIMING=1`; deliberately does not export `LITTLE_CODER_MAX_OLD_SPACE_MB` (no V8 — Known gap 8). Prefers `pi-bolt-runtime/pi-compiled/pi` (the AOT build from `scripts/compile-pi-bolt.sh`) over the stock binary when both release versions match — see “Compiled build” below. |
 | `scripts/compile-pi-bolt.sh`   | Optional AOT step: bakes little-coder's bundled extensions (`.pi/extensions/*` plus the npm-package extensions from `littleCoder.packages`) into a new Pi-Bolt executable at `pi-bolt-runtime/pi-compiled/`, so they run as machine code instead of being transpiled by jiti at every start. Compiles from a symlink farm over the repo (scratch dir removed on exit); the first run downloads the release's runtime + compile kit (~53 MB, SHA-256-verified). See “Compiled build” below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `scripts/fetch-pi-bolt.sh`     | Downloads + SHA-256-verifies the Pi-Bolt release binary into `./pi-bolt-runtime/pi` (plus the release's `pi-bolt.txt` manifest and the `package.json` version file the binary reads at runtime — without it `pi --version` reports the `0.0.0` placeholder). Defaults to the PINNED `bolt-v1.4.9` tag; `PI_BOLT_VERSION=latest` resolves the newest tag via the GitHub API (fallback: the `/releases/latest` redirect target); supports the `baseline`/`musl` variant family via `PI_BOLT_VARIANT` (musl auto-detected on linux-x64) and an optional `PI_BOLT_EXPECTED_SHA256` integrity pin. Manual/vendor step only; not part of the normal install; POSIX-only (Known gap 9).                                                                                                                                                                                                                                                                                                                                                                               |
+| `scripts/fetch-pi-bolt.sh`     | Downloads + SHA-256-verifies the Pi-Bolt release into `./pi-bolt-runtime/`, installing the **whole release payload** (the `pi` executable plus the runtime assets the binary expects next to it: `theme/`, `assets/`, `export-html/`, `photon_rs_bg.wasm`, `native/`, `pi-start`, manifests — see the 2026-12-16 addendum under Verified). Defaults to the PINNED `bolt-v1.4.9` tag; `PI_BOLT_VERSION=latest` resolves the newest tag via the GitHub API (fallback: the `/releases/latest` redirect target); supports the `baseline`/`jit`/`musl` variant family via `PI_BOLT_VARIANT` (musl auto-detected on linux-x64) and an optional `PI_BOLT_EXPECTED_SHA256` integrity pin. Manual/vendor step only; not part of the normal install; POSIX-only (Known gap 9).                                                                                                                                                                                                                                                                                                                                                                               |
 | `docs/pi-bolt-experimental.md` | This document.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 The Node build is **untouched** — `bin/little-coder.mjs` and the whole
@@ -164,6 +164,43 @@ against):
   bolt, the abort→kill runtime behavior under bolt (the 30-min stuck-tool
   kill, Known gap 1), and the fetch script + launcher on macOS (darwin-arm64)
   — have since been verified in a separate session.
+
+**Addendum (2026-12-16).** Runtime asset layout + input-latency findings:
+
+- **The release tarball ships runtime assets the binary needs next to
+  itself**, and the fetch script was dropping them. The official
+  `pi-bolt-linux-x64.tar.gz` payload contains, besides `pi`/
+  `pi-bolt.txt`/`package.json`: `theme/` (16 built-in theme JSONs incl.
+  `dark.json`), `assets/`, `export-html/`, `photon_rs_bg.wasm`, `native/`
+  (addon prebuilds), `pi-start`, `docs/`, `examples/`. In Bun-binary mode
+  the binary resolves built-in themes as `<exeDir>/theme/<name>.json`.
+  When `~/.pi/agent/settings.json` carries `"theme": "dark"` (the case on
+  this machine), every bolt start with the old 3-file-only layout failed
+  with `Error: Failed to load theme "dark": ENOENT ... Fell back to the
+  system theme.` and left the input box in a broken state on resume. The
+  fetch script now installs the WHOLE release payload into
+  `pi-bolt-runtime/` (verified live: with the real agent dir the banner is
+  gone and `initTheme` loads `dark.json` in ~0–1 ms). `scripts/
+  compile-pi-bolt.sh` now copies the sibling assets into
+  `pi-bolt-runtime/pi-compiled/` too (that AOT binary's exeDir is its own
+  directory), and the fetch script re-syncs them there on re-fetch.
+- **Input-latency A/B (pty keystroke harness).** Keystroke-to-screen
+  latency was measured by spawning each binary under a pty and timing the
+  first output byte after each keypress: stock JIT-off binary (bare),
+  stock binary with the full little-coder launcher (52 extensions), and the
+  AOT `pi-compiled/pi` binary with `--continue` over a 3.8 MB session —
+  **median ≈ 1 ms in all cases**. The reported ~500 ms typing delay could
+  not be reproduced; the prime suspect is the theme-failure path above
+  (broken input-box state on the very runs where the user noticed it).
+  If it persists after the theme fix, next suspects are the user's
+  terminal/tmux layer, not the binary.
+- **The release also ships a JIT-enabled variant**
+  (`pi-bolt-linux-x64-jit.tar.gz`, "JIT on") while the default linux-x64
+  asset is "JIT off". Startup timing under identical conditions:
+  `createAgentSessionRuntime` **473 ms (JIT off) vs 4 ms (JIT on)**.
+  Select it with `PI_BOLT_VARIANT=jit ./scripts/fetch-pi-bolt.sh`. Not
+  made the default: no measured user-facing difference beyond startup,
+  and the stock asset is the upstream-documented default.
 
 ## Known gaps / limitations (why this is experimental)
 

@@ -124,6 +124,20 @@ if [ ! -x "$BUILD_OUT/pi-compiled/pi" ]; then
 fi
 mv "$BUILD_OUT/pi-compiled" "$FINAL_OUT"
 
+# --- 4. Sibling runtime assets ---------------------------------------------
+# The compiled binary resolves <exeDir>/theme/<name>.json, <exeDir>/assets/,
+# <exeDir>/export-html/, <exeDir>/photon_rs_bg.wasm, <exeDir>/native/ at
+# runtime (Bun-binary layout: assets must sit NEXT TO the executable).
+# The stock fetch installs them into $RUNTIME_DIR/, but this binary's exeDir
+# is $FINAL_OUT/ - without its own copy, a settings.json theme ("dark")
+# makes startup fail with ENOENT + "Fell back to the system theme".
+for asset in theme assets export-html photon_rs_bg.wasm native; do
+  if [ -e "$RUNTIME_DIR/$asset" ]; then
+    rm -rf "$FINAL_OUT/$asset"
+    cp -r "$RUNTIME_DIR/$asset" "$FINAL_OUT/$asset"
+  fi
+done
+
 echo "==> done. Compiled binary at: $FINAL_OUT/pi"
 echo "    Verify:  $FINAL_OUT/pi --version"
 echo "    Next:    node bin/little-coder-bolt.mjs   (it prefers the compiled binary)"
