@@ -139,6 +139,10 @@ export function createFixedEditorController(
         return renderFixedEditorCluster({
           width,
           terminalRows,
+          showHardwareCursor:
+            typeof tui.getShowHardwareCursor === "function"
+              ? tui.getShowHardwareCursor()
+              : false,
           statusLines: [
             ...aboveWidgetLines,
             ...deps.renderers.renderPowerlineStatusLines(width),

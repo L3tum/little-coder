@@ -3,6 +3,12 @@ import {
   TerminalSplitCompositor,
   type TerminalLike,
 } from "./terminal-split.ts";
+import {
+  CURSOR_MARKER,
+  FAKE_CURSOR_END,
+  FAKE_CURSOR_START,
+  renderFixedEditorCluster,
+} from "./cluster.ts";
 import type { FixedEditorClusterRender } from "./cluster.ts";
 
 // Regression tests for the fixed-editor cluster paint (df3dbca follow-up).
@@ -264,5 +270,70 @@ describe("TerminalSplitCompositor cluster paint", () => {
     // No bytes may have been emitted for the vanished region: erasing it
     // here would clear rows the frame now owns.
     expect(terminal.written.length).toBe(writesBefore);
+  });
+});
+
+// Regression tests for pi >= 1.x fake-cursor marker resolution.
+//
+// pi 1.x draws the editor's fake cursor with private APC markers
+// (ESC_pi:fc BEL ... ESC_pi:/fc BEL) that pi-tui resolves to standard
+// reverse video (ESC[7m ... ESC[27m) right before terminal output. The
+// fixed-editor cluster re-renders editor lines OUTSIDE that resolution
+// path; if the raw markers ever reach the terminal, Windows Terminal via
+// conpty prints literal "pi:fc"/"pi:/fc" text in the input box and the
+// line's rendering breaks (the markers are unassigned ECMA-48 sequences).
+describe("renderFixedEditorCluster fake-cursor markers", () => {
+  it("resolves fake-cursor markers to reverse video when the hardware cursor is hidden", () => {
+    const line = "ab" + FAKE_CURSOR_START + "c" + FAKE_CURSOR_END + "de";
+    const { lines } = renderFixedEditorCluster({
+      width: 80,
+      terminalRows: 40,
+      editorLines: ["> " + line],
+      showHardwareCursor: false,
+    });
+    const joined = lines.join("\n");
+    // No private marker bytes may survive into terminal output.
+    expect(joined).not.toContain(FAKE_CURSOR_START);
+    expect(joined).not.toContain(FAKE_CURSOR_END);
+    expect(joined).not.toContain("\x1b_pi:");
+    // The fake cursor must be standard SGR reverse video.
+    expect(joined).toContain("> ab\x1b[7mc\x1b[27mde");
+  });
+
+  it("drops the focused fake cursor when the hardware cursor is shown (pi-tui semantics)", () => {
+    // pi emits: CURSOR_MARKER + FAKE_CURSOR_START + <char> + FAKE_CURSOR_END
+    const line =
+      "ab" +
+      CURSOR_MARKER +
+      FAKE_CURSOR_START +
+      "c" +
+      FAKE_CURSOR_END +
+      "de";
+    const result = renderFixedEditorCluster({
+      width: 80,
+      terminalRows: 40,
+      editorLines: ["> " + line],
+      showHardwareCursor: true,
+    });
+    const joined = result.lines.join("\n");
+    expect(joined).not.toContain(FAKE_CURSOR_START);
+    expect(joined).not.toContain(FAKE_CURSOR_END);
+    expect(joined).not.toContain(CURSOR_MARKER);
+    expect(joined).not.toContain("\x1b[7m");
+    expect(joined).toContain("> abcde");
+    // Cursor at the marker's column: visibleWidth("> ab") = 4, first (only)
+    // cluster line -> row 0.
+    expect(result.cursor).toEqual({ row: 0, col: 4 });
+  });
+
+  it("passes through lines without markers unchanged", () => {
+    const { lines } = renderFixedEditorCluster({
+      width: 80,
+      terminalRows: 40,
+      editorLines: ["> plain line", "unrelated status"],
+      showHardwareCursor: true,
+    });
+    expect(lines.join("\n")).toContain("> plain line");
+    expect(lines.join("\n")).not.toContain("\x1b[7m");
   });
 });

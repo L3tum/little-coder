@@ -1,6 +1,47 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 export const CURSOR_MARKER = "\x1b_pi:c\x07";
+// pi >= 1.x draws the editor's fake cursor with private APC markers that the
+// TUI normally resolves to standard reverse video (ESC[7m ... ESC[27m) right
+// before terminal output (pi-tui's resolveFakeCursors). The fixed-editor
+// cluster re-renders editor lines OUTSIDE that path, so we resolve them here;
+// terminals that do not silently ignore unknown APC sequences (Windows
+// Terminal via conpty) otherwise print literal "pi:fc"/"pi:/fc" garbage in the
+// input box and corrupt the line's rendering.
+export const FAKE_CURSOR_START = "\x1b_pi:fc\x07";
+export const FAKE_CURSOR_END = "\x1b_pi:/fc\x07";
+// CURSOR_MARKER + FAKE_CURSOR_START + text + FAKE_CURSOR_END (pi-tui's
+// FOCUSED_FAKE_CURSOR pattern).
+const FOCUSED_FAKE_CURSOR =
+  /(\x1b_pi:c\x07)\x1b_pi:fc\x07(.*?)(?:\x1b_pi:\/fc\x07|$)/s;
+
+function resolveFakeCursorMarkers(
+  line: string,
+  showHardwareCursor: boolean,
+): string {
+  if (!line.includes(FAKE_CURSOR_START) && !line.includes(FAKE_CURSOR_END)) {
+    return line;
+  }
+  // When the hardware cursor is shown at the marker position, the fake cursor
+  // directly after CURSOR_MARKER is redundant — the terminal cursor is drawn
+  // there. Drop it (keeps CURSOR_MARKER + plain text), matching pi-tui's
+  // resolveFakeCursor() semantics.
+  const resolved = showHardwareCursor
+    ? line.replace(FOCUSED_FAKE_CURSOR, "$1$2")
+    : line;
+  return resolved
+    .split(FAKE_CURSOR_START)
+    .join("\x1b[7m")
+    .split(FAKE_CURSOR_END)
+    .join("\x1b[27m");
+}
+
+function resolveFakeCursorMarkersInLines(
+  lines: string[],
+  showHardwareCursor: boolean,
+): string[] {
+  return lines.map((line) => resolveFakeCursorMarkers(line, showHardwareCursor));
+}
 
 export interface FixedEditorClusterInput {
   width: number;
@@ -11,6 +52,12 @@ export interface FixedEditorClusterInput {
   secondaryLines?: string[];
   transcriptLines?: string[];
   lastPromptLines?: string[];
+  /**
+   * pi-tui's showHardwareCursor state at render time. Controls whether the
+   * focused fake cursor (directly after CURSOR_MARKER) is dropped in favor
+   * of the hardware cursor, exactly like pi-tui's own resolution path.
+   */
+  showHardwareCursor?: boolean;
 }
 
 export interface FixedEditorCursor {
@@ -98,12 +145,25 @@ export function renderFixedEditorCluster(
   const width = Math.max(1, input.width);
   const maxRows = Math.max(1, input.terminalRows - 1);
 
+  const showHardwareCursor = input.showHardwareCursor === true;
   const statusLines = normalizeLines(input.statusLines, width);
   const topLines = normalizeLines(input.topLines, width);
-  const editorSource = normalizeLines(input.editorLines, width);
-  const secondaryLines = normalizeLines(input.secondaryLines, width);
-  const transcriptLines = normalizeLines(input.transcriptLines, width);
-  const lastPromptLines = normalizeLines(input.lastPromptLines, width);
+  const editorSource = resolveFakeCursorMarkersInLines(
+    normalizeLines(input.editorLines, width),
+    showHardwareCursor,
+  );
+  const secondaryLines = resolveFakeCursorMarkersInLines(
+    normalizeLines(input.secondaryLines, width),
+    showHardwareCursor,
+  );
+  const transcriptLines = resolveFakeCursorMarkersInLines(
+    normalizeLines(input.transcriptLines, width),
+    showHardwareCursor,
+  );
+  const lastPromptLines = resolveFakeCursorMarkersInLines(
+    normalizeLines(input.lastPromptLines, width),
+    showHardwareCursor,
+  );
 
   const editorLines = capEditorLines(editorSource, maxRows);
   let remaining = maxRows - editorLines.length;
