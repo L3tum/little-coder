@@ -1339,6 +1339,22 @@ export class TerminalSplitCompositor {
       }
 
       const scrollBottom = Math.max(1, rawRows - reservedRows);
+
+      // pi-tui's forced full redraw (requestRender(true) after suspend/
+      // resume, external-editor return, /reload, or this extension's own
+      // install()) starts the frame with ESC[2J — erase the ENTIRE screen,
+      // including the cluster region this extension owns below
+      // scrollBottom. The diff-based cluster paint below would then emit
+      // nothing when the cluster content is byte-identical to the last
+      // paint, leaving the border/footer region blank until the next
+      // cluster geometry change (e.g. the input wrapping to a second
+      // line). Re-entrant alternate-screen entry clears the screen the
+      // same way. Treat either as a full wipe of our region and force a
+      // full cluster repaint in the same write.
+      if (data.includes("\x1b[2J") || data.includes("\x1b[?1049h")) {
+        this.lastClusterPaint = null;
+      }
+
       const hardwareCursorRow =
         typeof this.tui.hardwareCursorRow === "number"
           ? this.tui.hardwareCursorRow

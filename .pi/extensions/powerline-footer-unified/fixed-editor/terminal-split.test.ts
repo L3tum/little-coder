@@ -250,6 +250,55 @@ describe("TerminalSplitCompositor cluster paint", () => {
     expect(buffer).not.toContain("editor-line");
   });
 
+  it("repaints the whole cluster region when the frame erases the screen (ESC[2J) and the content is unchanged", () => {
+    const { terminal, lastWrite } = makeCompositor([
+      "status-line",
+      "sep-top",
+      "editor-line",
+      "sep-bottom",
+    ]);
+
+    // Steady-state paint: records lastClusterPaint (rows 37..40).
+    terminal.write("PASS-1");
+    expect(lastWrite()).toContain("status-line");
+
+    // pi-tui's forced full redraw (requestRender(true) after suspend/resume,
+    // external-editor return, /reload, or this extension's own install())
+    // starts the frame with ESC[2J, which erases the ENTIRE screen —
+    // including the cluster region this extension owns. The cluster content
+    // is byte-identical to the last paint, so the diff-only paint would
+    // emit nothing and leave the border/footer region blank until the next
+    // geometry change (e.g. the input wrapping to a second line). The
+    // cluster must be fully repainted in the same write.
+    terminal.write("\x1b[2J" + cursorOn(1) + "FRAME LINE 1");
+
+    const buffer = lastWrite();
+    expect(buffer).toContain("\x1b[2Kstatus-line");
+    expect(buffer).toContain("\x1b[2Ksep-top");
+    expect(buffer).toContain("\x1b[2Keditor-line");
+    expect(buffer).toContain("\x1b[2Ksep-bottom");
+  });
+
+  it("repaints the whole cluster region when the frame re-enters the alternate screen (ESC[?1049h)", () => {
+    const { terminal, lastWrite } = makeCompositor([
+      "status-line",
+      "sep-top",
+      "editor-line",
+      "sep-bottom",
+    ]);
+
+    terminal.write("PASS-1");
+    expect(lastWrite()).toContain("status-line");
+
+    // Re-entrant alternate-screen entry clears the screen the same way
+    // ESC[2J does.
+    terminal.write("\x1b[?1049h" + cursorOn(1) + "FRAME LINE 1");
+
+    const buffer = lastWrite();
+    expect(buffer).toContain("\x1b[2Kstatus-line");
+    expect(buffer).toContain("\x1b[2Ksep-bottom");
+  });
+
   it("emits nothing when the cluster vanishes (no erase of frame rows)", () => {
     // The requestRepaint entry point (the doRender-wrapper path) is what
     // keeps this scenario covered.
