@@ -18,6 +18,7 @@ import { webUiStatePath } from "./webui-state.mjs";
 export const tmpRoots: string[] = [];
 const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 const prevWebUiPort = process.env.WEBUI_PORT;
+const prevWebUiAllowedOrigins = process.env.WEBUI_ALLOWED_ORIGINS;
 let sleeper: ChildProcess | null = null;
 let sleeperPid: number | null = null;
 
@@ -85,6 +86,9 @@ export function installWebUiStateTestHooks(): void {
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     if (prevWebUiPort === undefined) delete process.env.WEBUI_PORT;
     else process.env.WEBUI_PORT = prevWebUiPort;
+    if (prevWebUiAllowedOrigins === undefined)
+      delete process.env.WEBUI_ALLOWED_ORIGINS;
+    else process.env.WEBUI_ALLOWED_ORIGINS = prevWebUiAllowedOrigins;
     while (tmpRoots.length > 0) {
       const p = tmpRoots.pop()!;
       rmSync(p, { recursive: true, force: true });

@@ -23,6 +23,12 @@
 //   • web-UI child          → full control (prompt/steer/follow-up, stop,
 //                             compact, model/thinking, session ops) + slash
 //                             drop-down + extension-request prompts.
+
+// `esc` is not an import: esc.js is loaded as a module <script> before this
+// file and publishes itself as `window.esc` (see esc.js's header), so the bare
+// name resolves through the global scope. Declared for the linter's no-undef.
+/* global esc */
+
 const wall = document.getElementById("wall");
 // The wall's lost-prompts section (crash-recovery visibility — see
 // renderLostPrompts). Managed there; null when no prompts are unrecovered.
@@ -183,6 +189,9 @@ const state = {
   // trust-model banner (see updateTrustBanner): a 401 is positive proof the
   // server HAS a password set, so it retires the banner for the tab's life.
   auth401Seen: false,
+  // serverPasswordSet: null = not yet known, true/false = the server's
+  // authoritative bit from the stream_ticket mint (see updateTrustBanner).
+  serverPasswordSet: null,
   // Dismissal is in-memory only (per tab, no storage): a reload re-shows
   // the banner — the warning re-asserts itself on every fresh visit.
   trustBannerDismissed: false,
@@ -241,28 +250,42 @@ function shortCwd(p) {
 }
 
 // ── auth (shared-machine password, /web-ui-password) ────────────────────────
-// Server-side salted PBKDF2 verification: the browser stores the typed RAW
-// password and sends it over the loopback connection in the
-// `X-Web-UI-Password` header (it is no longer a client-computed digest). The
-// server re-derives the KDF and compares in constant time; only the salted
-// KDF record is ever stored (server-side, in settings). sessionStorage keeps
-// the raw password for the tab's lifetime and survives the post-submit
-// location.reload(); closing the tab ends the auth session.
-const AUTH_PASSWORD_KEY = "webuiAuthPassword";
-function getAuthPassword() {
-  try {
-    return sessionStorage.getItem(AUTH_PASSWORD_KEY) || "";
-  } catch {
-    return "";
-  }
+// Server-side salted PBKDF2 verification. The browser NEVER stores the raw
+// password — not in sessionStorage, not in localStorage, nowhere that
+// outlives a single request. Why so strict: sessionStorage is readable by
+// any same-origin script (an XSS in this bundle would harvest the raw
+// password for the tab's whole life) and by any local process that can
+// read browser state; and the raw password is the credential that
+// (re-)arms the LAN bind, so its browser-side copy must be as short-lived
+// as possible. It now exists only as a local variable inside the auth
+// prompt's submit (see showAuthPrompt), alive for the duration of one
+// fetch.
+// The durable browser-side credential is instead the HttpOnly `webui_session`
+// cookie the SERVER sets when a password check passes: JavaScript cannot
+// read it, fetch attaches it automatically (same-origin), and it dies with
+// the server-side TTL (12 h), a password rotation, or any 401 (the server
+// clears it). The header form is still accepted server-side (curl, scripts).
+// Routine ops carry NO credential header at all (see postOp): the password
+// exists only as a local variable inside the auth prompt's submit, alive
+// for the duration of one fetch and unrecoverable after it.
+try {
+  // One-shot upgrade cleanup: builds before this change kept the RAW
+  // password in sessionStorage under this key. Nothing reads it anymore —
+  // wipe the residue so upgrading does not leave the credential sitting in
+  // the browser until the tab closes.
+  sessionStorage.removeItem("webuiAuthPassword");
+} catch {
+  /* storage unavailable — nothing was ever written by this build anyway */
 }
 
 async function postOp(body) {
   const headers = { "Content-Type": "application/json" };
-  const pw = getAuthPassword();
-  if (pw) headers["X-Web-UI-Password"] = pw;
+  // Routine ops carry no credential: the HttpOnly session cookie (sent
+  // automatically on same-origin fetches) authenticates an authed browser;
+  // the raw password rides ONLY the one-shot handshake in showAuthPrompt.
   const res = await fetch("/api/ops", {
     method: "POST",
+    credentials: "same-origin",
     headers,
     body: JSON.stringify(body),
   });
@@ -273,13 +296,9 @@ async function postOp(body) {
     out = { ok: false, error: `HTTP ${res.status}` };
   }
   if (res.status === 401) {
-    // Bad/absent password: drop the stale one and surface the password
+    // Bad/absent credential. Nothing to clear client-side (we never stored
+    // one; the SERVER expires its cookie on 401) — surface the password
     // prompt (re-entrant 401s are guarded inside showAuthPrompt).
-    try {
-      sessionStorage.removeItem(AUTH_PASSWORD_KEY);
-    } catch {
-      /* storage unavailable — the prompt still shows */
-    }
     // A 401 is proof the server HAS a password set: the "not
     // password-protected" banner can no longer be true for this tab.
     state.auth401Seen = true;
@@ -296,27 +315,33 @@ async function postOp(body) {
 }
 
 // ── trust-model banner (no-password dashboard) ────────────────────────────
-// The server exposes no "is a password set" op, so the client derives the
-// trust model from its own login flow:
-//   • stored password non-empty  → a password IS in use (login completed);
-//   • a 401 has been observed    → the server demands a password;
-//   • otherwise                  → no password set (login was skipped) and
-//     ANY local process can view sessions and spawn children → warn.
-// Dismissal is per-tab in-memory (state.trustBannerDismissed); a reload
-// re-shows the banner.
+// The trust model comes from the SERVER, not from guesswork: every boot
+// mints a stream ticket (openSse) and the mint response carries
+// `passwordSet` — the authoritative "is a password in use" bit (reachable
+// only when the API is open or already authenticated, so it leaks nothing
+// a 401-probe could not reveal). Until that answer arrives the banner stays
+// hidden (the ticket round-trip is a few ms; showing-then-hiding would
+// flash a false alarm on protected dashboards). A 401 is equally proof a
+// password exists (or the fail-closed malformed-record case), so it retires
+// the banner too. Dismissal is per-tab in-memory
+// (state.trustBannerDismissed); a reload re-shows the banner.
 const trustBanner = document.getElementById("trustBanner");
 document.getElementById("trustBannerClose").addEventListener("click", () => {
   state.trustBannerDismissed = true;
   updateTrustBanner();
 });
 function authInUse() {
-  return getAuthPassword() !== "" || state.auth401Seen;
+  return state.serverPasswordSet === true || state.auth401Seen;
 }
 function updateTrustBanner() {
-  trustBanner.classList.toggle(
-    "hidden",
-    authInUse() || state.trustBannerDismissed,
-  );
+  // Unknown (no mint answer yet, no 401) → stay hidden: an unverified
+  // "not protected" alarm that immediately self-cancels is noise; the
+  // truth arrives with the first stream_ticket mint (openSse) or a 401.
+  const hide =
+    state.serverPasswordSet === null ||
+    authInUse() ||
+    state.trustBannerDismissed;
+  trustBanner.classList.toggle("hidden", hide);
 }
 
 // Stable render-signature join: every no-op-diff site (card, mini, children
@@ -1251,9 +1276,15 @@ function ownerAction(name) {
         : "";
     const v = prompt("Rename session:", cur);
     if (v === null) return;
-    postOp({ op: "owner_control", name: "rename", name: v.trim() }).then((r) =>
-      r.ok ? toast("renamed") : toast(r.error),
-    );
+    // The new name goes in its OWN field: `name` is the control discriminator
+    // the server switches on (server.mjs owner_control), so a second `name`
+    // here used to overwrite "rename" and the request always died with
+    // "unknown control: <new session name>".
+    postOp({
+      op: "owner_control",
+      name: "rename",
+      sessionName: v.trim(),
+    }).then((r) => (r.ok ? toast("renamed") : toast(r.error)));
     return;
   }
   if (name === "quit") {
@@ -2241,28 +2272,50 @@ function showAuthPrompt(message) {
   const fail = (msg) => {
     errEl.textContent = msg;
   };
-  const submit = () => {
+  const submit = async () => {
     const pw = input.value;
     if (!pw) {
       fail("enter a password");
       return;
     }
     btn.disabled = true;
-    // No backoff timer here: location.reload() makes the button's state
-    // moot, and the finally below re-enables it if the navigation doesn't
-    // happen (the only realistic case: a re-entrant 401 before reload).
+    errEl.textContent = "";
+    // ONE-SHOT auth handshake: the password rides this single request as
+    // the X-Web-UI-Password header and is then FORGOTTEN (input cleared,
+    // pendingAuthPw never even persists past this call). On success the
+    // server has already set its HttpOnly session cookie on this response,
+    // so location.reload() re-opens everything on the cookie alone — the
+    // raw password never re-enters a request and never touches storage.
+    // Minting a stream_ticket is the probe: it is auth-gated like every
+    // other op, and the throwaway ticket costs nothing. The password is
+    // the local `pw` and nothing more — no module-level copy exists.
+    let status = 0;
     try {
-      // Store the RAW password (not a digest) — the server re-derives the
-      // PBKDF2 digest server-side from it over the loopback connection.
-      try {
-        sessionStorage.setItem(AUTH_PASSWORD_KEY, pw);
-      } catch {
-        /* sessionStorage unavailable — the 401 loop will re-prompt */
-      }
-      location.reload(); // clean re-sync: SSE + all state re-fetch w/ password
+      const res = await fetch("/api/ops", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Web-UI-Password": pw,
+        },
+        body: JSON.stringify({ op: "stream_ticket" }),
+      });
+      status = res.status;
+    } catch {
+      status = 0;
     } finally {
-      btn.disabled = false;
+      input.value = "";
     }
+    if (status === 200) {
+      state.serverPasswordSet = true;
+      updateTrustBanner();
+      location.reload(); // clean re-sync: SSE + all state re-fetch on the cookie
+      btn.disabled = false;
+      return;
+    }
+    btn.disabled = false;
+    if (status === 401) fail("wrong password");
+    else fail(status ? `HTTP ${status}` : "server unreachable");
   };
   btn.addEventListener("click", () => submit());
   input.addEventListener("keydown", (e) => {
@@ -2315,9 +2368,9 @@ function scheduleSseTicketRetry() {
 // (a NEW ticket is required for EVERY EventSource connection, including
 // reconnects), so EventSource's built-in auto-retry (which would reuse the
 // same, already-consumed ticket URL) must NOT be relied upon. openSse()
-// mints a fresh ticket via postOp (which already sends the stored
-// X-Web-UI-Password header and routes 401 → showAuthPrompt), creates the
-// EventSource, and stores it in the module-level `state.sse`. The generation
+// mints a fresh ticket via postOp (authenticated by the browser's HttpOnly
+// session cookie — see the auth section — and routing 401 → showAuthPrompt),
+// creates the EventSource, and stores it in the module-level `state.sse`. The generation
 // counter (state.sseGen) ensures a stale EventSource's handlers never act after a
 // newer connection supersedes it.
 function openSse() {
@@ -2325,6 +2378,12 @@ function openSse() {
   postOp({ op: "stream_ticket" })
     .then((res) => {
       if (gen !== state.sseGen) return; // superseded by a newer openSse call
+      // The mint response carries the server's authoritative trust-model
+      // bit (is a password set) — the trust-model banner's only input.
+      if (res && typeof res.passwordSet === "boolean") {
+        state.serverPasswordSet = res.passwordSet;
+        updateTrustBanner();
+      }
       const ticket = res && res.ticket;
       if (!res.ok || !ticket) {
         if (res && res.status === 401) {
@@ -2457,7 +2516,8 @@ void openSse();
 void refreshChildren();
 
 // Trust-model banner: show on a fresh tab when no password is in use
-// (a later 401 or a stored password retires it — see updateTrustBanner).
+// (a later 401 or the server's passwordSet answer retires it — see
+// updateTrustBanner).
 updateTrustBanner();
 
 // ── global keys ──────────────────────────────────────────────────────────

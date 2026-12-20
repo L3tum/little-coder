@@ -3,15 +3,17 @@
 // web-UI password record is set — the whole API surface is then gated by
 // it, and the bind re-converges on the ≤1 Hz poll tick when the record is
 // set/clear (no restart). No auth beyond a same-origin guard + that
-// password gate: POST /api/ops and /events reject requests whose Origin
-// (or, failing that, Referer) is not this server's own origin —
+// password gate: /api/* and /events reject requests whose Origin (or,
+// failing that, Referer) is not an EXPLICITLY trusted origin —
 // http://127.0.0.1:<actualPort> / http://localhost:<actualPort> (the
-// loopback forms) or http://<the request's Host header> (the LAN form
-// when the gated 0.0.0.0 bind is active). Requests with NEITHER header
-// (curl, tests, other non-browser clients) are allowed — browsers always
-// send Origin on POST/SSE. Plain ESM with node:http only: importable from
-// the jiti-loaded webui/index.ts (sibling resolution) and from plain
-// scripts/tests.
+// loopback forms) or an entry of the operator-configured allowlist
+// (WEBUI_ALLOWED_ORIGINS env / little_coder.web_ui_allowed_origins — the
+// LAN form when the gated 0.0.0.0 bind is active). The request's own Host
+// header is NEVER a trust anchor (DNS rebinding — see originAllowed).
+// Requests with NEITHER header (curl, tests, other non-browser clients)
+// are allowed — browsers always send Origin on POST/SSE. Plain ESM with
+// node:http only: importable from the jiti-loaded webui/index.ts (sibling
+// resolution) and from plain scripts/tests.
 //
 // P1+P2 surface (see plans/webui-implementation-plan-v2.md §3.5/§3.6):
 //   GET  /            → www/index.html   (+ /app.js, /style.css)
@@ -42,7 +44,8 @@
 // snapshot tests bind port 0, never the real dashboard port).
 
 import { createServer } from "node:http";
-import { pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
+import { pbkdf2, randomBytes, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -78,6 +81,11 @@ import {
 } from "../_shared/workflow-def.mjs";
 
 const WWW_DIR = join(dirname(fileURLToPath(import.meta.url)), "www");
+
+/** Async PBKDF2 (see defaultKdf): the credential derivation must not run
+ * on the event loop (a wrong-password flood must not become an
+ * event-loop-blocking DoS). */
+const pbkdf2Async = promisify(pbkdf2);
 
 // checkjs: with strictNullChecks off, boolean-discriminant narrowing does not
 // hold for the .d.mts-declared result unions (validateWorkflow / saveWorkflow
@@ -129,6 +137,21 @@ const STREAM_TICKET_TTL_MS = 60_000;
  * via `streamTicketsMax` (tests).
  */
 const STREAM_TICKETS_MAX = 1000;
+/**
+ * Dashboard SESSION cookie lifetime (ms). A browser session survives
+ * reloads/restarts of the TAB without re-prompting for the password — the
+ * ONE place a web credential may live at all (the browser cookie jar);
+ * the client deliberately keeps no password copy anywhere (not even
+ * sessionStorage — a same-origin XSS or a settings-reading local helper
+ * could otherwise harvest the RAW password forever). 12 h matches a
+ * working session; after expiry the next request re-prompts. Overridable
+ * per server via `sessionTtlMs` (tests).
+ */
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+/** Bound on live session tokens per server instance (mint-loop guard). */
+const SESSIONS_MAX = 1000;
+/** Session cookie name (Path=/; HttpOnly; SameSite=Lax — see mint). */
+const SESSION_COOKIE = "webui_session";
 
 /**
  * Client-facing error sanitizer: absolute path-like tokens are replaced by
@@ -193,13 +216,23 @@ function usageError(key) {
  * from its hex form. Injectable per server via `opts.kdf` (tests) so the
  * 100k-iteration derivation can be counted without waiting on real crypto.
  *
+ * ASYNC on purpose (availability fix): the stored format + iteration cost
+ * are unchanged, but the derivation runs through the ASYNC crypto API (libuv
+ * thread pool) instead of pbkdf2Sync. A synchronous 100k-iteration PBKDF2
+ * burns tens of ms of the EVENT LOOP per auth attempt, so a cheap flood of
+ * wrong passwords used to be a denial-of-service against the whole owner
+ * process: the loop stall trips the fleet's ownership renewal + the members'
+ * 500 ms ops polls, and stalls SIGTERM the web-UI RPC children. The async
+ * form keeps the brute-force COST per attempt while removing the
+ * event-loop block entirely.
+ *
  * @param {string} password raw password from the `X-Web-UI-Password` header
  * @param {string} saltHex  64-hex (32-byte) salt from the stored record
  * @param {number} iter     PBKDF2 iteration count from the stored record
- * @returns {Buffer} 32-byte derived digest
+ * @returns {Promise<Buffer>} 32-byte derived digest
  */
-function defaultKdf(password, saltHex, iter) {
-  return pbkdf2Sync(password, Buffer.from(saltHex, "hex"), iter, 32, "sha256");
+async function defaultKdf(password, saltHex, iter) {
+  return pbkdf2Async(password, Buffer.from(saltHex, "hex"), iter, 32, "sha256");
 }
 
 /**
@@ -522,6 +555,179 @@ export function createSseRegistry({ maxBufferedBytes = 1_048_576 } = {}) {
 }
 
 /**
+ * Failed-auth allowance per peer before lockout, and the fixed window the
+ * failure streak is measured in. 8 free guesses per minute per peer is far
+ * beyond a legitimate user's typo rate (the dashboard remembers the
+ * password for the tab) while bounding BOTH the credential-brute-force
+ * rate and — more importantly pre-async-KDF — the per-window KDF work an
+ * attacker can force the server to do.
+ */
+export const AUTH_FAIL_LIMIT = 8;
+export const AUTH_FAIL_WINDOW_MS = 60_000;
+/** Cap on simultaneously tracked peers: bounded memory under a flood. */
+const AUTH_THROTTLE_MAX_PEERS = 4096;
+
+/**
+ * Side-table key for the SHARED throttle registry (repo idiom: see
+ * `__littleCoderSubprocessRegistry` in _shared/subprocess.ts and
+ * `__littleCoderSessionOutlineCache` in _shared/session-history.ts). jiti
+ * gives every importing extension its OWN instance of this module, so a
+ * module-scope Set would be invisible to a reset reached through a
+ * different module copy — the registry lives on globalThis and every
+ * instance shares it. Shape: `Set<AuthThrottleInstance>`.
+ */
+const AUTH_THROTTLE_REGISTRY_KEY = "__littleCoderWebUiAuthThrottles";
+
+/**
+ * The throttle instance shape returned by createAuthThrottle (also the
+ * element type of the shared registry).
+ * @typedef {{
+ *   isThrottled: (peer: string) => boolean,
+ *   recordFailure: (peer: string) => void,
+ *   clear: (peer: string) => void,
+ *   reset: () => void,
+ * }} AuthThrottleInstance
+ */
+
+/** Lazily seed + fetch the shared throttle registry (globalThis side table). */
+/** @returns {Set<AuthThrottleInstance>} */
+function authThrottleRegistry() {
+  const g = /** @type {Record<string, unknown>} */ (globalThis);
+  if (!(g[AUTH_THROTTLE_REGISTRY_KEY] instanceof Set)) {
+    g[AUTH_THROTTLE_REGISTRY_KEY] = new Set();
+  }
+  return /** @type {Set<AuthThrottleInstance>} */ (
+    g[AUTH_THROTTLE_REGISTRY_KEY]
+  );
+}
+
+/**
+ * Test hook: the shared throttle registry itself — the identical Set
+ * stored on `globalThis.__littleCoderWebUiAuthThrottles` (seed/assert the
+ * dedup; same convention as `__getSubprocessRegistry`).
+ * @returns {Set<AuthThrottleInstance>}
+ */
+export function __getWebUiAuthThrottleRegistry() {
+  return authThrottleRegistry();
+}
+
+/**
+ * Test seam: wipe the streak state of EVERY throttle created by ANY module
+ * instance of this file, so each test starts with a fresh (un-throttled)
+ * peer budget. The lockout itself keeps standard semantics — the CORRECT
+ * password does NOT bypass an active lockout — so the legitimate way for
+ * a test to start clean is this reset, never an auth-path bypass: nothing
+ * in the request path ever calls it.
+ */
+export function resetWebUiAuthThrottles() {
+  for (const t of authThrottleRegistry()) {
+    try {
+      t.reset();
+    } catch {
+      // a foreign Set member installed under our key must not break the
+      // sweep (defensive: the registry is a globalThis side table)
+    }
+  }
+}
+
+/**
+ * Per-peer failed-auth throttle: a fixed-window count-then-lockout.
+ *
+ * Granularity + trust: keyed by the SOCKET PEER address the kernel
+ * accepted, never a request header — same reasoning as originAllowed
+ * (DNS rebinding): X-Forwarded-For / Host / any in-band value is
+ * attacker-chosen bytes, and there is no trusted proxy in front of this
+ * server; the TCP peer address is the only non-forgeable connection
+ * identity (full source spoofing cannot complete a TCP handshake). On the
+ * loopback bind EVERY peer is 127.0.0.1, so the throttle degrades to
+ * per-server there — accepted: the loopback threat is one local user,
+ * and the lockout is short (window expiry, or ANY successful auth clears
+ * the streak). On the password-gated 0.0.0.0 bind the per-IP granularity
+ * is what keeps one flooded address from locking out the rest of the LAN.
+ *
+ * Semantics: `recordFailure` starts/extends a streak; once the streak
+ * reaches `limit`, `isThrottled` is true until `windowMs` after the
+ * streak's FIRST failure (fixed window — an attacker who keeps trying
+ * does NOT slide their own lockout). After expiry the peer gets a fresh
+ * `limit`-attempt budget, so worst-case forced KDF work is
+ * `limit × windowMs` — bounded. `clear` (a successful auth) wipes the
+ * streak: legitimate use never accumulates lockout.
+ *
+ * Injectable `now` keeps tests hermetic (no real sleeps); production uses
+ * Date.now.
+ *
+ * @param {{limit?: number, windowMs?: number, maxPeers?: number, now?: () => number}} [opts]
+ */
+export function createAuthThrottle(opts = {}) {
+  const limit =
+    typeof opts.limit === "number" && opts.limit > 0
+      ? opts.limit
+      : AUTH_FAIL_LIMIT;
+  const windowMs =
+    typeof opts.windowMs === "number" && opts.windowMs > 0
+      ? opts.windowMs
+      : AUTH_FAIL_WINDOW_MS;
+  const maxPeers =
+    typeof opts.maxPeers === "number" && opts.maxPeers > 0
+      ? opts.maxPeers
+      : AUTH_THROTTLE_MAX_PEERS;
+  const now = typeof opts.now === "function" ? opts.now : () => Date.now();
+  /** @type {Map<string, {count: number, windowStart: number}>} */
+  const streaks = new Map();
+
+  function isThrottled(peer) {
+    const e = streaks.get(peer);
+    if (!e) return false;
+    if (now() - e.windowStart > windowMs) {
+      streaks.delete(peer); // stale streak: freed, and reaped on touch
+      return false;
+    }
+    return e.count >= limit;
+  }
+
+  function recordFailure(peer) {
+    const t = now();
+    const e = streaks.get(peer);
+    if (!e || t - e.windowStart > windowMs) {
+      streaks.set(peer, { count: 1, windowStart: t });
+    } else {
+      e.count += 1;
+    }
+    if (streaks.size > maxPeers) {
+      // Evict the OLDEST streak (the nearest to expiring anyway): a flood
+      // of distinct peers must not grow this Map without bound. Dropping
+      // an entry only ever frees a peer whose window was nearly over.
+      let oldestKey = null;
+      let oldest = Infinity;
+      for (const [k, v] of streaks) {
+        if (v.windowStart < oldest) {
+          oldest = v.windowStart;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey !== null) streaks.delete(oldestKey);
+    }
+  }
+
+  function clear(peer) {
+    streaks.delete(peer);
+  }
+
+  /** Wipe ALL tracked peers (test seam — see resetWebUiAuthThrottles). */
+  function reset() {
+    streaks.clear();
+  }
+
+  /** @type {AuthThrottleInstance} */
+  const throttle = { isThrottled, recordFailure, clear, reset };
+  // Register on the SHARED side table so resetWebUiAuthThrottles reaches
+  // this instance even when it was created through a different module copy
+  // of this file (jiti per-extension instances — see the registry key).
+  authThrottleRegistry().add(throttle);
+  return throttle;
+}
+
+/**
  * Start the web-UI server. Resolves to the handle once the port is bound;
  * REJECTS with the listen error (EADDRINUSE included) — the caller (index.ts)
  * must treat a failed bind as "not claiming ownership". Bind host: 127.0.0.1
@@ -530,7 +736,7 @@ export function createSseRegistry({ maxBufferedBytes = 1_048_576 } = {}) {
  * whenever the record is set/clear, so a /web-ui-password set/clear moves the
  * bind within one tick WITHOUT a restart (handle.host tracks the LIVE bind).
  *
- * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>, opts?: {token?: string}) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => unknown, kdf?: (password: string, saltHex: string, iter: number) => import("node:buffer").Buffer, streamTicketTtlMs?: number, streamTicketsMax?: number, ownerControls?: import("./owner-controls.ts").OwnerControls | null, rpcMgr?: import("./rpc-children.ts").RpcChildManager | null, addAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, removeAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, workflowAgents?: (cwd: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>, workflowRunStatus?: (childId: number) => Record<string, unknown> | null | Promise<Record<string, unknown> | null>}} [opts]
+ * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>, opts?: {token?: string}) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => unknown, getAllowedOrigins?: () => unknown, authFailLimit?: number, authFailWindowMs?: number, kdf?: (password: string, saltHex: string, iter: number) => import("node:buffer").Buffer | Promise<import("node:buffer").Buffer>, streamTicketTtlMs?: number, streamTicketsMax?: number, sessionTtlMs?: number, sessionsMax?: number, ownerControls?: import("./owner-controls.ts").OwnerControls | null, rpcMgr?: import("./rpc-children.ts").RpcChildManager | null, addAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, removeAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, workflowAgents?: (cwd: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>, workflowRunStatus?: (childId: number) => Record<string, unknown> | null | Promise<Record<string, unknown> | null>}} [opts]
  * @returns {Promise<{port: number, host: string, close: () => void}>}
  */
 export function startWebUiServer(opts = {}) {
@@ -588,6 +794,24 @@ export function startWebUiServer(opts = {}) {
   // that same read.
   const getPasswordHash =
     typeof opts.getPasswordHash === "function" ? opts.getPasswordHash : null;
+  // Non-loopback origin allowlist for the same-origin gate (see
+  // originAllowed): a LAZY callback (same contract as getPasswordHash, so
+  // a settings edit applies without a restart). index.ts wires
+  // getWebUiAllowedOrigins (WEBUI_ALLOWED_ORIGINS env /
+  // little_coder.web_ui_allowed_origins). Absent → loopback forms ONLY:
+  // a caller that never configures origins can never be reached under a
+  // non-loopback Origin, which is the fail-closed default.
+  const getAllowedOrigins =
+    typeof opts.getAllowedOrigins === "function"
+      ? opts.getAllowedOrigins
+      : null;
+  // Failed-auth throttle (see createAuthThrottle): per-socket-peer
+  // count-then-lockout over the password gate. Test knobs mirror the
+  // scalar opts style of streamTicketTtlMs above.
+  const authThrottle = createAuthThrottle({
+    limit: opts.authFailLimit,
+    windowMs: opts.authFailWindowMs,
+  });
   // Credential KDF (see defaultKdf): injectable for tests.
   const kdf = typeof opts.kdf === "function" ? opts.kdf : defaultKdf;
   // Single-slot KDF cache, SERVER-INSTANCE scope: the 100k-iteration
@@ -626,6 +850,110 @@ export function startWebUiServer(opts = {}) {
     for (const [t, exp] of streamTickets) {
       if (exp <= now) streamTickets.delete(t);
     }
+  }
+
+  // ── Dashboard session cookies (raw-password custody) ──────────────────
+  // token → { expiresAt, credKey }. Server-INSTANCE scope (restart drops
+  // every session — the browser just re-prompts). The token is a random
+  // 32-byte handle: NOTHING about the credential is derivable from it.
+  // credKey binds the token to the credential GENERATION (salt:iter:hash):
+  // setting a new password invalidates every outstanding session, because
+  // an old cookie must not outlive the password it was earned with.
+  //
+  // Why a cookie AND the header: the header keeps working for scripted
+  // local clients (curl has no cookie jar); the cookie exists because a
+  // BROWSER must not store the raw password — sessionStorage/localStorage
+  // are readable by any same-origin script (XSS) and by every local
+  // process that can read browser state, so the client now authenticates
+  // ONCE, holds the password in memory only for the duration of that one
+  // request, and thereafter rides this HttpOnly cookie (invisible to
+  // JavaScript). Residual (accepted): the dashboard is plain HTTP, so on
+  // the password-gated LAN bind the session cookie — like the raw header
+  // before it — travels in cleartext (SSH tunnel is the documented answer);
+  // `Secure` is therefore impossible here (a Secure cookie over http is
+  // simply dropped). SameSite=Lax + the strict origin gate cover forced
+  // cross-site POSTs; the cookie never attaches cross-origin (jar is
+  // keyed by host, and DNS-rebound hosts are rejected by the origin gate
+  // anyway). A 401 clears the cookie server-side, so a wrong/rotated/
+  // expired session can never wedge the client in a 401 loop.
+  const sessions = new Map();
+  const sessionTtlMs =
+    typeof opts.sessionTtlMs === "number" && opts.sessionTtlMs > 0
+      ? opts.sessionTtlMs
+      : SESSION_TTL_MS;
+  const sessionsMax =
+    typeof opts.sessionsMax === "number" && opts.sessionsMax > 0
+      ? opts.sessionsMax
+      : SESSIONS_MAX;
+
+  /** The credential generation a session token is bound to. */
+  function credKeyOf(record) {
+    return `${record.salt}:${record.iter}:${record.hash}`;
+  }
+
+  /** The session cookie's token value on this request, or "". */
+  function sessionTokenOf(req) {
+    const raw = req.headers.cookie;
+    if (typeof raw !== "string" || raw.length === 0) return "";
+    for (const part of raw.split(";")) {
+      const eq = part.indexOf("=");
+      if (eq < 0) continue;
+      if (part.slice(0, eq).trim() === SESSION_COOKIE) {
+        return part.slice(eq + 1).trim();
+      }
+    }
+    return "";
+  }
+
+  /**
+   * Does this request carry a LIVE session token for the CURRENT credential
+   * generation? Expired/unknown/rotated-out tokens are dropped (they must
+   * not linger in the map) and count as no-session (the caller then falls
+   * through to the header credential / failure accounting).
+   */
+  function sessionAuthOk(req, record) {
+    sweepSessions();
+    const token = sessionTokenOf(req);
+    if (!token) return false;
+    const entry = sessions.get(token);
+    if (!entry) return false;
+    if (entry.expiresAt <= Date.now() || entry.credKey !== credKeyOf(record)) {
+      sessions.delete(token);
+      return false;
+    }
+    return true;
+  }
+
+  function sweepSessions() {
+    const now = Date.now();
+    for (const [t, e] of sessions) {
+      if (e.expiresAt <= now) sessions.delete(t);
+    }
+  }
+
+  /**
+   * Mint a session token and return its Set-Cookie header value. At the
+   * cap the mint SILENTLY no-ops (no Set-Cookie) — the header credential
+   * still works; this only degrades the cookie convenience.
+   */
+  function mintSessionCookie(record) {
+    sweepSessions();
+    if (sessions.size >= sessionsMax) return "";
+    const token = randomBytes(32).toString("hex");
+    sessions.set(token, {
+      expiresAt: Date.now() + sessionTtlMs,
+      credKey: credKeyOf(record),
+    });
+    return (
+      `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; ` +
+      `Max-Age=${Math.floor(sessionTtlMs / 1000)}`
+    );
+  }
+
+  /** Expire the client's session cookie (sent with every 401 that carried
+   * one, so stale credentials cannot loop the client through 401s). */
+  function clearSessionCookie() {
+    return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
   }
 
   /**
@@ -704,15 +1032,56 @@ export function startWebUiServer(opts = {}) {
   }
 
   /**
+   * The operator-configured non-loopback origin allowlist, read lazily for
+   * THIS request. Fail-closed on ambiguity: absent callback, a non-array
+   * return, or a THROW (settings unreadable) all collapse to `[]` — the
+   * loopback forms below are unaffected, but every non-loopback origin is
+   * rejected until the configuration reads cleanly again. Entry shape
+   * validation (exact `http(s)://host[:port]` origins) lives in the
+   * resolver (getWebUiAllowedOrigins, _shared/webui-state.mjs).
+   * @returns {string[]}
+   */
+  function currentAllowedOrigins() {
+    if (!getAllowedOrigins) return [];
+    try {
+      const v = getAllowedOrigins();
+      if (!Array.isArray(v)) return [];
+      return v.filter((o) => typeof o === "string");
+    } catch {
+      return []; // unknown allowlist → loopback-only (deny is the safe direction)
+    }
+  }
+
+  /**
    * Same-origin CSRF guard (see file header): absent Origin+Referer →
-   * allow (non-browser clients); present → must be THIS server's own
-   * origin. The loopback forms (127.0.0.1 / localhost on the actual
-   * bound port) always count, and so does `http://<the request's Host
-   * header>` — the origin the browser actually requested this server
-   * under (a LAN address/hostname when the gated 0.0.0.0 bind is
-   * active). A cross-origin page's Origin can never equal the host the
-   * request was addressed to, so widening the "own" origin set with the
-   * bind does not weaken the CSRF property.
+   * allow (non-browser clients); unparseable Referer → treated as absent;
+   * present → must be an EXPLICITLY trusted origin: the loopback forms
+   * (127.0.0.1 / localhost on the actual bound port) or an entry of the
+   * operator-configured allowlist (currentAllowedOrigins). Nothing else —
+   * and ABOVE ALL not the request's own Host header.
+   *
+   * WHY the Host echo is gone (DNS-rebinding, the blocker this replaces):
+   * the old gate also accepted `http://<Host header>`, reasoning a
+   * cross-origin page's Origin can never equal the host it was addressed
+   * to. That is false: a hostile DNS zone with TTL 0 re-resolves
+   * attacker.tld to 127.0.0.1 inside the victim's browser, and the page at
+   * http://attacker.tld then sends `Origin: http://attacker.tld` WITH
+   * `Host: attacker.tld` — the echo matched, the gate opened, and the
+   * whole control plane (child_spawn, workflow.run, owner_control,
+   * /events transcript reads) fell to a hostile page; with the DEFAULT
+   * no-password posture that is arbitrary-bash-class compromise from a
+   * drive-by visit. Chromium's Private Network Access blocks part of the
+   * pattern but only for Chromium clients — a server must never outsource
+   * its CSRF posture to the victim's browser. Any header (Host included)
+   * is attacker-chosen bytes on the wire and can never be a trust anchor;
+   * only server-side configuration can, hence the explicit allowlist.
+   *
+   * Residual trade-off, stated honestly: the LAN / 0.0.0.0 bind is
+   * PLAINTEXT HTTP — an allowlisted origin is the operator declaring the
+   * network segment trusted (password + traffic readable in-band, and any
+   * attacker on-segment could itself bind that hostname via ARP/DNS to
+   * serve the page). What makes a non-loopback origin acceptable is the
+   * explicit opt-in, not anything the request asserts.
    */
   function originAllowed(req) {
     let origin = req.headers.origin;
@@ -727,14 +1096,15 @@ export function startWebUiServer(opts = {}) {
       }
     }
     if (typeof origin !== "string") return true;
-    const host = req.headers.host;
-    return (
+    if (
       origin === `http://127.0.0.1:${actualPort}` ||
-      origin === `http://localhost:${actualPort}` ||
-      (typeof host === "string" &&
-        host.length > 0 &&
-        origin === `http://${host}`)
-    );
+      origin === `http://localhost:${actualPort}`
+    ) {
+      return true;
+    }
+    // Exact string match against the configured set — never a substring,
+    // suffix, or wildcard, and never anything derived from req.headers.
+    return currentAllowedOrigins().includes(origin);
   }
 
   const registry = createSseRegistry({ maxBufferedBytes: sseMaxBufferedBytes });
@@ -859,19 +1229,43 @@ export function startWebUiServer(opts = {}) {
   /**
    * Derive the PBKDF2 digest for a request password against `record`,
    * reusing the single-slot cache so the 100k-iteration KDF runs once per
-   * (record, password) pair rather than per request.
+   * (record, password) pair rather than per request. The KDF is ASYNC (see
+   * defaultKdf) and MUST BE AWAITED here — an un-awaited digest is a
+   * Promise, and timingSafeEqual(Promise, Buffer) throws → every correct
+   * password would 401. The cache stores the IN-FLIGHT derivation so
+   * concurrent requests for the same pair SHARE one KDF run; a rejected
+   * derivation is evicted so a transient KDF error cannot poison the slot
+   * forever.
    * @param {{v: number, salt: string, iter: number, hash: string}} record
    * @param {string} password
-   * @returns {Buffer}
+   * @returns {Promise<Buffer>}
    */
-  function derivedDigest(record, password) {
+  async function derivedDigest(record, password) {
     const key = JSON.stringify(record);
     if (kdfCache && kdfCache.key === key && kdfCache.password === password) {
       return kdfCache.digest;
     }
-    const digest = kdf(password, record.salt, record.iter);
-    kdfCache = { key, password, digest };
-    return digest;
+    // Promise.resolve flattens a sync test kdf and an async one alike.
+    const pending = Promise.resolve(kdf(password, record.salt, record.iter));
+    kdfCache = { key, password, digest: pending };
+    try {
+      return await pending;
+    } catch (err) {
+      if (kdfCache && kdfCache.digest === pending) kdfCache = null;
+      throw err;
+    }
+  }
+
+  /**
+   * Throttle key for a request: the SOCKET PEER address the kernel
+   * accepted, NEVER a header (see createAuthThrottle — headers are
+   * attacker-chosen bytes). "" on transports without an IP address (all
+   * such requests then share one bucket — the conservative direction).
+   * @param {import("node:http").IncomingMessage} req
+   * @returns {string}
+   */
+  function authPeer(req) {
+    return (req.socket && req.socket.remoteAddress) || "";
   }
 
   /**
@@ -879,29 +1273,73 @@ export function startWebUiServer(opts = {}) {
    * is set, requests must carry the RAW password as the `X-Web-UI-Password`
    * header (browser fetch over the loopback connection — it is no longer a
    * client-computed digest). The server re-derives the PBKDF2 digest from
-   * the password + the stored salt/iter and compares it to the stored hash
-   * in constant time. No query-param form — a credential must never sit in
-   * a URL (B3; /events uses one-shot stream tickets instead). An
-   * absent/empty password header is rejected. A settings-read throw FAILS
-   * CLOSED (B2); a legitimate null (no password) keeps the API open, exactly
-   * as before. The password is never logged.
-   * @returns {boolean} true when the request may proceed
+   * the password + the stored salt/iter (ASYNC — awaited, so a wrong-
+   * password flood cannot stall the event loop; see defaultKdf) and
+   * compares it to the stored hash in constant time. No query-param form —
+   * a credential must never sit in a URL (B3; /events uses one-shot stream
+   * tickets instead). An absent/empty password header is rejected. A
+   * settings-read throw FAILS CLOSED (B2); a legitimate null (no password)
+   * keeps the API open, exactly as before. The password is never logged.
+   *
+   * Failed-auth throttle (see createAuthThrottle): consulted BEFORE any
+   * KDF work, so a locked-out peer forces ZERO derivation (the bound on
+   * attacker-forced KDF work) — and the correct password does NOT bypass
+   * the lockout (standard lockout semantics; tests start un-throttled via
+   * resetWebUiAuthThrottles, never via an auth-path bypass). A rejected
+   * attempt records a failure; a successful one clears the peer's streak,
+   * so legitimate typos never accumulate. The throttled response is the
+   * SAME 401 body as a wrong password — the lockout is not an oracle.
+   * Session cookie (see `sessions`): a live token for the CURRENT
+   * credential generation satisfies the gate with ZERO KDF work, exactly
+   * like a correct header (and, like it, does NOT bypass an active peer
+   * lockout — the lockout check runs FIRST, so a flooded 127.0.0.1 cannot
+   * ride a stolen-but-fresh cookie through the lockout either; every
+   * local process shares the one loopback peer, and the fail-closed order
+   * keeps the lockout meaningful). On SUCCESSFUL HEADER auth the result
+   * carries a `setCookie` for the router to attach — the browser is
+   * upgraded from the raw-password header to the HttpOnly session cookie
+   * at the moment it proves the password, and the raw password is then
+   * forgotten by the client entirely.
+   * @param {import("node:http").IncomingMessage} req
+   * @returns {Promise<{ok: boolean, setCookie?: string}>} ok + optional Set-Cookie
    */
-  function passwordAuthOk(req) {
+  async function passwordAuthOk(req) {
     const record = readPasswordHash();
-    if (record === null) return true; // no password set → open
-    if (record === undefined) return false; // unknown/malformed → fail closed
-    const password = req.headers["x-web-ui-password"];
-    if (typeof password !== "string" || password.length === 0) return false;
-    const digest = derivedDigest(record, password);
-    const expected = Buffer.from(record.hash, "hex");
-    try {
-      return (
-        digest.length === expected.length && timingSafeEqual(digest, expected)
-      );
-    } catch {
-      return false;
+    if (record === null) return { ok: true }; // no password set → open
+    if (record === undefined) return { ok: false }; // unknown/malformed → fail closed
+    const peer = authPeer(req);
+    if (authThrottle.isThrottled(peer)) return { ok: false }; // locked out: no KDF, no compare, no cookie ride
+    if (sessionAuthOk(req, record)) {
+      authThrottle.clear(peer); // a live session is a correct credential
+      return { ok: true };
     }
+    const password = req.headers["x-web-ui-password"];
+    if (typeof password !== "string" || password.length === 0) {
+      authThrottle.recordFailure(peer); // a credential-less probe still counts
+      return { ok: false };
+    }
+    let digest;
+    try {
+      digest = await derivedDigest(record, password);
+    } catch {
+      authThrottle.recordFailure(peer); // a failed derivation is a failed auth
+      return { ok: false };
+    }
+    const expected = Buffer.from(record.hash, "hex");
+    let ok = false;
+    try {
+      ok =
+        digest.length === expected.length && timingSafeEqual(digest, expected);
+    } catch {
+      ok = false; // non-Buffer digest (broken injected KDF) → deny
+    }
+    if (!ok) {
+      authThrottle.recordFailure(peer);
+      return { ok: false };
+    }
+    authThrottle.clear(peer);
+    const setCookie = mintSessionCookie(record);
+    return setCookie ? { ok: true, setCookie } : { ok: true };
   }
 
   /**
@@ -1376,7 +1814,18 @@ export function startWebUiServer(opts = {}) {
         }
         const ticket = randomBytes(32).toString("hex");
         streamTickets.set(ticket, Date.now() + streamTicketTtlMs);
-        sendJson(res, 200, { ok: true, ticket, ttlMs: streamTicketTtlMs });
+        // `passwordSet` is the TRUST-MODEL fact the dashboard banner needs
+        // (replacing the old "did I ever type a password" guess — the
+        // client no longer stores anything to guess from). Leaking it here
+        // is nothing new: reaching this op already proves whether the
+        // password gate is open (any caller could learn it by probing for
+        // a 401). Paths readable only post-auth / post-open-gate.
+        sendJson(res, 200, {
+          ok: true,
+          ticket,
+          ttlMs: streamTicketTtlMs,
+          passwordSet: Boolean(readPasswordHash()),
+        });
         return;
       }
 
@@ -1398,7 +1847,12 @@ export function startWebUiServer(opts = {}) {
             case "set_tools":
               return ownerControls.setTools(body.tools);
             case "rename":
-              return ownerControls.rename(body.name);
+              // `sessionName`, NOT `name`: `name` is the discriminator this
+              // switch already consumed (the client used to send it twice and
+              // the second value won, so rename always fell through to
+              // "unknown control"). Args get their own field, exactly like
+              // set_model's provider/modelId and set_thinking's level.
+              return ownerControls.rename(body.sessionName);
             case "quit":
               return ownerControls.quit();
             default:
@@ -1681,7 +2135,7 @@ export function startWebUiServer(opts = {}) {
     }
   }
 
-  const server = createHttpServer((req, res) => {
+  const server = createHttpServer(async (req, res) => {
     let url;
     try {
       url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -1712,17 +2166,33 @@ export function startWebUiServer(opts = {}) {
       // stops cross-origin browser pages (CSRF) but is NOT a local-process
       // boundary — this is that boundary. Two explicit per-path helpers
       // (B3): /api/* uses the `X-Web-UI-Password` header only (raw password
-      // over loopback, verified server-side), /events uses
-      // one-shot stream tickets (`?ticket=`, minted via the `stream_ticket`
-      // op) so a credential never sits in a URL. A 401 on /events
+      // over loopback, verified server-side — ASYNC KDF, awaited; failed
+      // attempts feed the per-peer auth throttle, whose lockout answers
+      // with the SAME 401), /events uses one-shot stream tickets
+      // (`?ticket=`, minted via the `stream_ticket` op) so a credential
+      // never sits in a URL. A 401 on /events
       // also stops the browser's EventSource retry loop by design (the
       // app re-mints a fresh ticket after a successful password entry).
-      if (
-        (url.pathname === "/events" || url.pathname.startsWith("/api/")) &&
-        !(url.pathname === "/events" ? eventsAuthOk(url) : passwordAuthOk(req))
-      ) {
-        sendJson(res, 401, { ok: false, error: "password required" });
-        return;
+      if (url.pathname === "/events" || url.pathname.startsWith("/api/")) {
+        const isEvents = url.pathname === "/events";
+        const auth = isEvents
+          ? { ok: eventsAuthOk(url) }
+          : await passwordAuthOk(req);
+        if (!auth.ok) {
+          // A 401 on a request carrying a session cookie EXPIRES it (see
+          // clearSessionCookie): the client must not keep riding a dead
+          // credential — wrong password, rotated password, expired TTL, or
+          // server restart all land back at a clean prompt. /events never
+          // carries a session cookie (one-shot tickets only).
+          if (!isEvents && sessionTokenOf(req)) {
+            res.setHeader("Set-Cookie", clearSessionCookie());
+          }
+          sendJson(res, 401, { ok: false, error: "password required" });
+          return;
+        }
+        // Header-auth success upgrades the caller to the HttpOnly session
+        // cookie (see passwordAuthOk / mintSessionCookie).
+        if (auth.setCookie) res.setHeader("Set-Cookie", auth.setCookie);
       }
       if (req.method === "GET") {
         if (url.pathname === "/health") {
@@ -1926,6 +2396,9 @@ export function startWebUiServer(opts = {}) {
           if (pollTimer) clearInterval(pollTimer);
           registry.closeAll();
           tailers.close();
+          // drop this server's throttle from the shared registry (bounds
+          // the side table; see authThrottleRegistry)
+          authThrottleRegistry().delete(authThrottle);
           try {
             server.close();
           } catch {

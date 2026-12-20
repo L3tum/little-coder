@@ -119,6 +119,7 @@ import extensionFactory, {
   __resetFleetForTests,
 } from "./index";
 import * as dl from "../_shared/delegation-log.js";
+import { clearGlobalSettingsDocCache } from "../_shared/little-coder-settings.mjs";
 import {
   REDACTED_PROJECT_AGENT_DESCRIPTION,
   areProjectAgentsTrusted,
@@ -839,6 +840,84 @@ describe("webui extension factory", () => {
     );
     const raw2 = readFileSync(settingsPath(), "utf-8");
     expect(raw2).not.toContain("web_ui_password_hash");
+    await fireSessionShutdown(handlers);
+  });
+
+  it("/web-ui-password: web_ui_password_min_length raises the floor, invalid values fall back to 8, short LAN passwords warn", async () => {
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    const setKnob = (value: unknown) => {
+      writeFileSync(
+        settingsPath(),
+        JSON.stringify({ little_coder: { web_ui_password_min_length: value } }),
+      );
+      // Same-size rewrites within one second would hit the freshness cache
+      // — the _shared seam exists exactly for this.
+      clearGlobalSettingsDocCache();
+    };
+
+    // (a) raised floor: 11 chars refused with the CONFIGURED minimum, no
+    // credential written.
+    setKnob(12);
+    const n1 = vi.fn();
+    await commands["web-ui-password"].handler(
+      "eleven-char", // 11 < 12
+      makeSessionCtx({ notify: n1 }) as never,
+    );
+    expect(String(n1.mock.calls[0][0])).toBe(
+      "password must be at least 12 characters",
+    );
+    expect(
+      JSON.parse(readFileSync(settingsPath(), "utf-8")).little_coder
+        .web_ui_password_hash,
+    ).toBeUndefined();
+
+    // (b) 12 chars accepted — and NO LAN warning at/above 12.
+    const n2 = vi.fn();
+    await commands["web-ui-password"].handler(
+      "twelve-char!", // exactly 12: meets knob AND the warn threshold
+      makeSessionCtx({ notify: n2 }) as never,
+    );
+    const messages2 = n2.mock.calls.map((c) => String(c[0]));
+    expect(messages2[0]).toContain("web UI password set");
+    expect(messages2.some((m) => m.includes("warning:"))).toBe(false);
+
+    // (c) a malformed or WEAKER-than-floor knob falls back to 8 — the
+    // knob can only raise the bar, and the "clear" literal stays
+    // unambiguous (no 5-char password can exist).
+    setKnob("abc");
+    const n3 = vi.fn();
+    await commands["web-ui-password"].handler(
+      "seven-7",
+      makeSessionCtx({ notify: n3 }) as never,
+    );
+    expect(String(n3.mock.calls[0][0])).toBe(
+      "password must be at least 8 characters",
+    );
+    setKnob(4);
+    const n4 = vi.fn();
+    await commands["web-ui-password"].handler(
+      "six-666",
+      makeSessionCtx({ notify: n4 }) as never,
+    );
+    expect(String(n4.mock.calls[0][0])).toBe(
+      "password must be at least 8 characters",
+    );
+
+    // (d) at the floor, an 8-char password SETS (nobody locked out) and
+    // earns the LAN warning (short credential + 0.0.0.0 plain HTTP).
+    setKnob(null); // absent knob → default 8
+    const n5 = vi.fn();
+    await commands["web-ui-password"].handler(
+      "abcdefgh",
+      makeSessionCtx({ notify: n5 }) as never,
+    );
+    const messages5 = n5.mock.calls.map((c) => String(c[0]));
+    expect(messages5[0]).toContain("web UI password set");
+    expect(
+      messages5.some((m) => m.includes("warning:") && m.includes("plain HTTP")),
+    ).toBe(true);
     await fireSessionShutdown(handlers);
   });
 

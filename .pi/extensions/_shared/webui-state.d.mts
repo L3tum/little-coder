@@ -63,6 +63,22 @@ export function getWebUiPort(): number;
 export function getWebUiUrl(): string;
 
 /**
+ * Resolve the web-UI NON-loopback origin allowlist: `WEBUI_ALLOWED_ORIGINS`
+ * env var (comma-separated) → global settings
+ * `little_coder.web_ui_allowed_origins` (array of origins, or one
+ * comma-separated string) → `[]`. Same precedence + GLOBAL-scope-only rule
+ * as getWebUiPort. Entries are exact `http(s)://host[:port]` origins (an
+ * entry with a path/query/userinfo, a bare host, a wildcard, or a non-
+ * string is REJECTED — dropped with a one-time warn per source). The
+ * loopback forms (`http://127.0.0.1:<port>` / `http://localhost:<port>`)
+ * are always accepted by the server's same-origin gate and do NOT belong
+ * here; the request's own Host header is never trusted (DNS-rebinding —
+ * this list is the ONLY way a non-loopback origin becomes acceptable).
+ * Never throws.
+ */
+export function getWebUiAllowedOrigins(): string[];
+
+/**
  * Max age (ms) of an owner entry's `renewedAt` stamp before the owner is
  * treated as stale (dead, re-claimable) regardless of pid liveness. The 5 s
  * owner tick renews via assertOwner, so 30 s = 6 ticks of slack.

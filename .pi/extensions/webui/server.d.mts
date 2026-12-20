@@ -101,6 +101,20 @@ export interface WebUiServerOpts {
    */
   streamTicketsMax?: number;
   /**
+   * Dashboard session-cookie lifetime in ms (default SESSION_TTL_MS = 12h).
+   * Successful `X-Web-UI-Password` header auth upgrades the caller to an
+   * HttpOnly SameSite=Lax session cookie so the browser never stores the
+   * raw password (see server.mjs `mintSessionCookie`); overridable for
+   * tests.
+   */
+  sessionTtlMs?: number;
+  /**
+   * Bound on live session tokens per server instance (default SESSIONS_MAX
+   * = 1000). At the cap cookie minting silently no-ops — the header
+   * credential still works; overridable for tests.
+   */
+  sessionsMax?: number;
+  /**
    * Enqueue an op for a member's 250 ms ops poll (default: queueOp from
    * webui-state.mjs). Injectable for tests. `opts.token` is the target
    * member's instance token taken from the per-request fleet snapshot
@@ -174,17 +188,42 @@ export interface WebUiServerOpts {
    */
   getPasswordHash?: () => unknown;
   /**
+   * Lazy callback returning the NON-loopback origin allowlist for the
+   * same-origin gate (the current `WEBUI_ALLOWED_ORIGINS` env /
+   * `little_coder.web_ui_allowed_origins` value, resolved by
+   * getWebUiAllowedOrigins in _shared/webui-state.mjs). Consulted per
+   * request (a settings edit applies without a restart). The loopback
+   * forms (`http://127.0.0.1:<port>` / `http://localhost:<port>`) are
+   * always accepted by the gate and do NOT belong in this list; the
+   * request's Host header is NEVER consulted (DNS-rebinding defense).
+   * Absent → loopback forms only; a non-array return or a throw fails
+   * closed to loopback-only.
+   */
+  getAllowedOrigins?: () => unknown;
+  /**
+   * Per-peer failed-auth lockout limit (default AUTH_FAIL_LIMIT = 8).
+   * Test knob — see createAuthThrottle.
+   */
+  authFailLimit?: number;
+  /**
+   * Failed-auth fixed window in ms (default AUTH_FAIL_WINDOW_MS = 60_000).
+   * Test knob — see createAuthThrottle.
+   */
+  authFailWindowMs?: number;
+  /**
    * Credential KDF used to verify a request password against the stored
-   * record (default: PBKDF2-SHA256, 32-byte output, 32-byte hex-decoded
-   * salt). Injectable for tests so the 100k-iteration derivation can be
-   * counted. `saltHex` is the record's 64-hex salt; the return must be the
-   * 32-byte digest compared against `record.hash`.
+   * record (default: ASYNC PBKDF2-SHA256 — libuv thread pool, so a
+   * wrong-password flood never blocks the event loop — 32-byte output,
+   * 32-byte hex-decoded salt). Injectable for tests so the 100k-iteration
+   * derivation can be counted; a SYNC return is accepted too (the server
+   * awaits either shape). `saltHex` is the record's 64-hex salt; the return
+   * must be the 32-byte digest compared against `record.hash`.
    */
   kdf?: (
     password: string,
     saltHex: string,
     iter: number,
-  ) => import("node:crypto").Buffer;
+  ) => import("node:crypto").Buffer | Promise<import("node:crypto").Buffer>;
 }
 
 /**
@@ -225,6 +264,70 @@ export interface SseRegistry {
 export function createSseRegistry(opts?: {
   maxBufferedBytes?: number;
 }): SseRegistry;
+
+/**
+ * Per-peer failed-auth allowance per peer before lockout (8 free guesses
+ * per window) — bounds credential brute-forcing AND the per-window KDF
+ * work an attacker can force. See createAuthThrottle.
+ */
+export const AUTH_FAIL_LIMIT: number;
+/** Fixed window (ms, 60 000) the failure streak is measured in. */
+export const AUTH_FAIL_WINDOW_MS: number;
+
+/** One per-peer failed-auth throttle instance (see createAuthThrottle). */
+export interface AuthThrottle {
+  /**
+   * True while `peer` is locked out: streak ≥ limit inside the fixed
+   * window (an expired streak reports false and is reaped).
+   */
+  isThrottled(peer: string): boolean;
+  /**
+   * Start/extend `peer`'s failure streak. Fixed window: the window is
+   * anchored at the streak's FIRST failure — later failures never slide
+   * an active lockout. Evicts the oldest streak past `maxPeers`.
+   */
+  recordFailure(peer: string): void;
+  /** Wipe `peer`'s streak (a successful auth). */
+  clear(peer: string): void;
+  /** Wipe ALL tracked peers (test seam — see resetWebUiAuthThrottles). */
+  reset(): void;
+}
+
+/** createAuthThrottle options (all optional; defaults: AUTH_FAIL_LIMIT /
+ * AUTH_FAIL_WINDOW_MS / 4096 peers / Date.now). */
+export interface AuthThrottleOpts {
+  limit?: number;
+  windowMs?: number;
+  maxPeers?: number;
+  /** Injectable clock (keeps tests hermetic; production uses Date.now). */
+  now?: () => number;
+}
+
+/**
+ * Per-peer failed-auth throttle: a fixed-window count-then-lockout keyed
+ * by the SOCKET PEER address the kernel accepted (never a request header —
+ * DNS-rebinding reasoning, see the server's originAllowed). On the loopback
+ * bind every peer is 127.0.0.1, so the throttle degrades to per-server —
+ * an accepted trade-off (short lockout: window expiry, or ANY successful
+ * auth clears the streak). Instances self-register on the shared
+ * `globalThis.__littleCoderWebUiAuthThrottles` side table.
+ */
+export function createAuthThrottle(opts?: AuthThrottleOpts): AuthThrottle;
+
+/**
+ * Test hook: the shared throttle registry — the identical Set stored on
+ * `globalThis.__littleCoderWebUiAuthThrottles` (seed/assert the dedup;
+ * repo convention like `__getSubprocessRegistry`).
+ */
+export function __getWebUiAuthThrottleRegistry(): Set<AuthThrottle>;
+
+/**
+ * Test seam: wipe the streak state of EVERY registered throttle so each
+ * test starts un-throttled. The lockout itself keeps standard semantics
+ * (the correct password does NOT bypass it); nothing in the request path
+ * ever calls this.
+ */
+export function resetWebUiAuthThrottles(): void;
 
 /**
  * Start the web-UI server. Resolves to the handle once the port is bound;

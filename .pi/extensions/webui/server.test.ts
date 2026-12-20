@@ -16,11 +16,17 @@ import {
   createServer as realCreateServer,
   request as httpRequest,
 } from "node:http";
+import type { IncomingHttpHeaders } from "node:http";
 import {
   buildFleetSnapshot,
+  createAuthThrottle,
   createSseRegistry,
   sanitizeErrorMessage,
   startWebUiServer,
+  resetWebUiAuthThrottles,
+  __getWebUiAuthThrottleRegistry,
+  AUTH_FAIL_LIMIT,
+  AUTH_FAIL_WINDOW_MS,
   DEFAULT_FLEET_POLL_MS,
 } from "./server.mjs";
 import { webUiStatePath } from "../_shared/webui-state.mjs";
@@ -196,7 +202,7 @@ function postOpsRaw(
   port: number,
   body: unknown,
   headers: Record<string, string> = {},
-): Promise<{ status: number; body: unknown }> {
+): Promise<{ status: number; body: unknown; headers: IncomingHttpHeaders }> {
   const payload = JSON.stringify(body);
   return new Promise((resolve, reject) => {
     const req = httpRequest(
@@ -223,7 +229,11 @@ function postOpsRaw(
           } catch {
             parsed = data;
           }
-          resolve({ status: res.statusCode ?? 0, body: parsed });
+          resolve({
+            status: res.statusCode ?? 0,
+            body: parsed,
+            headers: res.headers,
+          });
         });
       },
     );
@@ -238,6 +248,14 @@ beforeEach(() => {
   // EADDRINUSE one) — an inherited WEBUI_PORT must not leak into the
   // default-port resolution.
   delete process.env.WEBUI_PORT;
+  // Every test starts with a FRESH (un-throttled) peer budget: the
+  // per-peer failed-auth lockout has standard semantics (the correct
+  // password does NOT bypass it), so tests that deliberately try wrong
+  // passwords would otherwise lock out their own later CORRECT attempts.
+  // This is the legitimate reset seam (globalThis side table, repo
+  // convention like resetSessionStore / __getSubprocessRegistry) — the
+  // lockout itself is exercised head-on in the throttle tests below.
+  resetWebUiAuthThrottles();
 });
 
 afterEach(() => {
@@ -2060,6 +2078,488 @@ describe("password auth (getPasswordHash)", () => {
       handle.close();
     }
   });
+
+  it("failed-auth throttle: lockout ENGAGES (correct password refused inside the window); resetWebUiAuthThrottles restores", async () => {
+    writeState({ owner: null, members: [] });
+    // Counting injectable KDF: also proves the lockout short-circuits
+    // BEFORE the KDF (the bound on attacker-forced derivation work).
+    let kdfCalls = 0;
+    const kdf = (password: string, saltHex: string, iter: number) => {
+      kdfCalls += 1;
+      return pbkdf2Sync(
+        password,
+        Buffer.from(saltHex, "hex"),
+        iter,
+        32,
+        "sha256",
+      );
+    };
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => RECORD,
+      authFailLimit: 2, // test seam; production default is AUTH_FAIL_LIMIT
+      authFailWindowMs: 600_000, // long window: only the reset seam unlocks
+      kdf: kdf as never,
+    });
+    try {
+      // Two wrong passwords burn the limit.
+      for (let i = 0; i < 2; i++) {
+        const wrong = await postOpsRaw(
+          handle.port,
+          { op: "untail", pid: 123 },
+          { "X-Web-UI-Password": WRONG_PASSWORD },
+        );
+        expect(wrong.status).toBe(401);
+      }
+      const kdfAfterFailures = kdfCalls; // one derivation per DISTINCT password
+      // The lockout proof: the CORRECT password is now refused too — a
+      // "right password bypasses the lockout" bug would return 200 here.
+      // Same 401 body as a wrong password: the lockout is not an oracle.
+      const lockedOut = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { "X-Web-UI-Password": PASSWORD },
+      );
+      expect(lockedOut.status).toBe(401);
+      expect(lockedOut.body).toEqual({
+        ok: false,
+        error: "password required",
+      });
+      // And the locked-out attempt forced ZERO KDF work.
+      expect(kdfCalls).toBe(kdfAfterFailures);
+      // The legitimate test seam: reset wipes every throttle → fresh
+      // peer budget; the correct password authenticates again.
+      resetWebUiAuthThrottles();
+      const unlocked = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { "X-Web-UI-Password": PASSWORD },
+      );
+      expect(unlocked.status).toBe(200);
+      expect(unlocked.body).toEqual({ ok: true, tailed: [] });
+      expect(kdfCalls).toBe(kdfAfterFailures + 1); // derived once, now cached
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("failed-auth throttle: a successful auth CLEARS the streak (typos never accumulate)", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => RECORD,
+      authFailLimit: 2, // two MISSES lock out; a hit wipes the count
+    });
+    try {
+      // wrong → right → wrong → right: WITHOUT the clear-on-success the
+      // streak would hit the limit and the final correct password 401.
+      const seq: Array<[string, number]> = [
+        [WRONG_PASSWORD, 401],
+        [PASSWORD, 200],
+        [WRONG_PASSWORD, 401],
+        [PASSWORD, 200],
+      ];
+      for (const [password, expected] of seq) {
+        const r = await postOpsRaw(
+          handle.port,
+          { op: "untail", pid: 123 },
+          { "X-Web-UI-Password": password },
+        );
+        expect(r.status).toBe(expected);
+      }
+    } finally {
+      handle.close();
+    }
+  });
+
+  // ── HttpOnly SESSION COOKIE (raw-password custody) ─────────────────
+  // A successful header auth upgrades the caller to an HttpOnly
+  // `webui_session` cookie so the browser never stores the raw password.
+  // These tests pin the cookie's issuance, attributes, validation, binding
+  // to the credential generation, expiry, cap, and the two non-negotiables:
+  // it never bypasses the peer lockout, and it is NOT an /events credential.
+  /** Extract the minted session token from a Set-Cookie header, or null. */
+  const sessionCookieOf = (r: {
+    headers: IncomingHttpHeaders;
+  }): string | null => {
+    const raw = r.headers["set-cookie"];
+    if (!raw) return null;
+    const m = /webui_session=([0-9a-f]+);/.exec(raw[0]);
+    return m ? m[1] : null;
+  };
+
+  it("header auth mints an HttpOnly SameSite=Lax session cookie; the cookie alone then authenticates", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => RECORD,
+    });
+    try {
+      const mint = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { "X-Web-UI-Password": PASSWORD },
+      );
+      expect(mint.status).toBe(200);
+      const setCookie = (mint.headers["set-cookie"] ?? [""])[0];
+      const token = sessionCookieOf(mint);
+      expect(token).toMatch(/^[0-9a-f]{64}$/);
+      // HttpOnly (JS cannot read it — XSS cannot harvest it), same-origin
+      // only, whole-path, with the 12 h server-side TTL mirrored in the
+      // browser-side Max-Age. NO Secure (plain HTTP would drop it — see
+      // mintSessionCookie's accepted-residual comment).
+      expect(setCookie).toContain("HttpOnly");
+      expect(setCookie).toContain("SameSite=Lax");
+      expect(setCookie).toContain("Path=/");
+      expect(setCookie).toContain("Max-Age=43200");
+      expect(setCookie).not.toMatch(/Secure/i);
+      // The cookie alone (NO password header) authenticates a second call.
+      const riding = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { Cookie: `webui_session=${token}` },
+      );
+      expect(riding.status).toBe(200);
+      // A forged/garbage token is rejected like an absent credential…
+      const forged = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { Cookie: `webui_session=${"0".repeat(64)}` },
+      );
+      expect(forged.status).toBe(401);
+      // …and the 401 EXPIRES the stale cookie (no 401 loops on dead creds).
+      expect((forged.headers["set-cookie"] ?? [""])[0]).toContain(
+        "webui_session=;",
+      );
+      expect((forged.headers["set-cookie"] ?? [""])[0]).toContain("Max-Age=0");
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("a session dies with its credential GENERATION: rotating the password invalidates old cookies", async () => {
+    writeState({ owner: null, members: [] });
+    let record: unknown = RECORD;
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => record,
+    });
+    try {
+      const mint = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { "X-Web-UI-Password": PASSWORD },
+      );
+      const token = sessionCookieOf(mint);
+      expect(token).toBeTruthy();
+      // New password set → NEW salt/hash → the old token's credKey no
+      // longer matches; the session must NOT outlive the password.
+      record = {
+        ...RECORD,
+        salt: "cd".repeat(32),
+        hash: pbkdf2Sync(
+          "new-pw-9x",
+          Buffer.from("cd".repeat(32), "hex"),
+          ITER,
+          32,
+          "sha256",
+        ).toString("hex"),
+      };
+      const stale = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { Cookie: `webui_session=${token}` },
+      );
+      expect(stale.status).toBe(401);
+      // Clearing the password opens the API (cookie irrelevant, no auth
+      // required again — and NO cookie is minted when none is needed).
+      record = null;
+      const open = await postOpsRaw(handle.port, { op: "untail", pid: 1 });
+      expect(open.status).toBe(200);
+      expect(open.headers["set-cookie"]).toBeUndefined();
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("session expiry (sessionTtlMs seam) revokes the cookie; sessionsMax caps minting, not header auth", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => RECORD,
+      sessionTtlMs: 30, // test seam: 30 ms session
+      sessionsMax: 1, // test seam: one live token max
+    });
+    try {
+      const mint = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { "X-Web-UI-Password": PASSWORD },
+      );
+      expect(mint.status).toBe(200);
+      const token = sessionCookieOf(mint);
+      expect(token).toBeTruthy();
+      // sessionsMax=1: a SECOND successful header auth mints NO further
+      // cookie (silent degrade — the header itself keeps working)…
+      const second = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { "X-Web-UI-Password": PASSWORD },
+      );
+      expect(second.status).toBe(200);
+      expect(second.headers["set-cookie"]).toBeUndefined();
+      // …and the first token stays valid until its TTL lapses.
+      const before = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { Cookie: `webui_session=${token}` },
+      );
+      expect(before.status).toBe(200);
+      await new Promise((r) => setTimeout(r, 60));
+      const after = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { Cookie: `webui_session=${token}` },
+      );
+      expect(after.status).toBe(401);
+      expect((after.headers["set-cookie"] ?? [""])[0]).toContain("Max-Age=0");
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("a valid session cookie does NOT bypass the peer lockout, and never authenticates /events", async () => {
+    writeState({ owner: null, members: [] });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => RECORD,
+      authFailLimit: 1, // test seam: one wrong password locks the peer
+    });
+    try {
+      const mint = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { "X-Web-UI-Password": PASSWORD },
+      );
+      const token = sessionCookieOf(mint);
+      expect(token).toBeTruthy();
+      // Burn the budget, then ride the still-valid cookie: the lockout is
+      // consulted BEFORE the credential, so the cookie gets the SAME 401
+      // (every local process shares the loopback peer — riding a fresh
+      // cookie through a flood-lockout would make the lockout decorative).
+      await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { "X-Web-UI-Password": WRONG_PASSWORD },
+      );
+      const locked = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 1 },
+        { Cookie: `webui_session=${token}` },
+      );
+      expect(locked.status).toBe(401);
+      // The 401 clears the carried cookie (client re-prompts; no dead
+      // credential loops).
+      expect((locked.headers["set-cookie"] ?? [""])[0]).toContain("Max-Age=0");
+      resetWebUiAuthThrottles();
+      // /events stays TICKET-ONLY: a valid session cookie is not an
+      // /events credential (the URL-credential design bar for SSE holds).
+      const sse = await fetch(`http://127.0.0.1:${handle.port}/events`, {
+        headers: { Cookie: `webui_session=${token}` },
+      });
+      expect(sse.status).toBe(401);
+      await sse.body?.cancel().catch(() => {});
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("stream_ticket reports the server's passwordSet trust bit both ways", async () => {
+    writeState({ owner: null, members: [] });
+    const withPw = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => RECORD,
+    });
+    try {
+      const r = await postOpsRaw(
+        withPw.port,
+        { op: "stream_ticket" },
+        { "X-Web-UI-Password": PASSWORD },
+      );
+      expect(r.status).toBe(200);
+      expect(r.body).toMatchObject({ ok: true, passwordSet: true });
+    } finally {
+      withPw.close();
+    }
+    const open = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => null,
+    });
+    try {
+      const r = await postOpsRaw(open.port, { op: "stream_ticket" });
+      expect(r.status).toBe(200);
+      expect(r.body).toMatchObject({ ok: true, passwordSet: false });
+      // No password → no session to mint (nothing to authenticate later).
+      expect(r.headers["set-cookie"]).toBeUndefined();
+    } finally {
+      open.close();
+    }
+  });
+});
+
+describe("createAuthThrottle (per-peer failed-auth lockout)", () => {
+  it("exports the documented defaults (limit per fixed window)", () => {
+    expect(AUTH_FAIL_LIMIT).toBe(8);
+    expect(AUTH_FAIL_WINDOW_MS).toBe(60_000);
+  });
+
+  it("allows up to the limit, locks AT the limit", () => {
+    const t = 1000;
+    const th = createAuthThrottle({
+      limit: 3,
+      windowMs: 10_000,
+      now: () => t,
+    });
+    expect(th.isThrottled("p")).toBe(false);
+    th.recordFailure("p");
+    expect(th.isThrottled("p")).toBe(false);
+    th.recordFailure("p");
+    expect(th.isThrottled("p")).toBe(false); // 2 < 3 → still allowed
+    th.recordFailure("p"); // the 3rd failure reaches the limit
+    expect(th.isThrottled("p")).toBe(true);
+  });
+
+  it("fixed window: unlocks windowMs after the FIRST failure; later failures never slide it", () => {
+    let t = 0;
+    const th = createAuthThrottle({ limit: 2, windowMs: 1000, now: () => t });
+    th.recordFailure("p"); // window anchored at t=0
+    t = 100;
+    th.recordFailure("p"); // locks; the streak does NOT re-anchor at 100
+    t = 900;
+    expect(th.isThrottled("p")).toBe(true);
+    // An attacker who keeps hammering mid-lockout must not extend it…
+    th.recordFailure("p");
+    t = 1001; // 1001 > 0 + 1000 → expired despite the mid-lockout hammering
+    expect(th.isThrottled("p")).toBe(false);
+    // …and gets a FRESH limit-sized budget for the next window.
+    th.recordFailure("p");
+    expect(th.isThrottled("p")).toBe(false);
+    // Boundary semantics: expiry is STRICT `>` (elapsed == windowMs is not
+    // yet expired), so the lockout lasts at least the configured window.
+    const th2 = createAuthThrottle({ limit: 1, windowMs: 500, now: () => t });
+    th2.recordFailure("q"); // anchored at t=1001
+    t = 1501; // exactly 500 elapsed → NOT yet expired
+    expect(th2.isThrottled("q")).toBe(true);
+    t = 1502;
+    expect(th2.isThrottled("q")).toBe(false);
+  });
+
+  it("clear() (a successful auth) wipes the streak immediately, even mid-lockout", () => {
+    const t = 0;
+    const th = createAuthThrottle({
+      limit: 1,
+      windowMs: 1_000_000,
+      now: () => t,
+    });
+    th.recordFailure("p");
+    expect(th.isThrottled("p")).toBe(true);
+    th.clear("p");
+    expect(th.isThrottled("p")).toBe(false);
+  });
+
+  it("per-peer isolation: A's failures never lock B (the 0.0.0.0 LAN case)", () => {
+    const t = 0;
+    const th = createAuthThrottle({ limit: 2, windowMs: 1000, now: () => t });
+    th.recordFailure("10.0.0.1");
+    th.recordFailure("10.0.0.1"); // A hits its limit
+    expect(th.isThrottled("10.0.0.1")).toBe(true);
+    expect(th.isThrottled("10.0.0.2")).toBe(false); // B untouched by A's streak
+    th.recordFailure("10.0.0.2"); // B has its own budget
+    expect(th.isThrottled("10.0.0.2")).toBe(false);
+    th.recordFailure("10.0.0.2"); // B reaches its limit independently
+    expect(th.isThrottled("10.0.0.2")).toBe(true);
+    th.clear("10.0.0.1"); // clearing A never touches B
+    expect(th.isThrottled("10.0.0.1")).toBe(false);
+    expect(th.isThrottled("10.0.0.2")).toBe(true);
+  });
+
+  it("loopback bind degradation: every 127.0.0.1 peer shares ONE bucket → per-server lockout", () => {
+    // REAL bind-level behavior (documented, accepted trade-off — see the
+    // createAuthThrottle header): on the 127.0.0.1 bind the kernel hands
+    // EVERY accepted connection the same peer address, so per-peer
+    // granularity DEGRADES TO PER-SERVER: any local process burning the
+    // limit locks every other local client out until window expiry — or
+    // ANY successful auth from anyone clears the shared streak. On the
+    // password-gated 0.0.0.0 bind the per-IP key restores real isolation
+    // (previous test).
+    const t = 0;
+    const th = createAuthThrottle({ limit: 2, windowMs: 1000, now: () => t });
+    th.recordFailure("127.0.0.1"); // a browser tab's typos…
+    th.recordFailure("127.0.0.1"); // …+ a CLI script's guesses — SAME key
+    expect(th.isThrottled("127.0.0.1")).toBe(true);
+    th.clear("127.0.0.1"); // one success by anyone unlocks everyone
+    expect(th.isThrottled("127.0.0.1")).toBe(false);
+  });
+
+  it("maxPeers evicts the OLDEST streak — bounded memory under a distinct-peer flood", () => {
+    let t = 0;
+    const th = createAuthThrottle({
+      limit: 1,
+      windowMs: 1_000_000,
+      maxPeers: 2,
+      now: () => t,
+    });
+    th.recordFailure("a"); // oldest window
+    t = 1;
+    th.recordFailure("b");
+    t = 2;
+    th.recordFailure("c"); // size 3 > 2 → the OLDEST streak ("a") is evicted
+    expect(th.isThrottled("a")).toBe(false); // freed (nearest to expiring)
+    expect(th.isThrottled("b")).toBe(true);
+    expect(th.isThrottled("c")).toBe(true);
+  });
+
+  it("instances self-register on the shared globalThis side table; resetWebUiAuthThrottles wipes them all", () => {
+    // jiti gives each importing extension its own module instance, so the
+    // registry MUST live on globalThis (repo convention — see
+    // __getSubprocessRegistry). A throttle created here must be visible
+    // through the global side table and reachable by the module-level
+    // reset used by beforeEach across the whole suite.
+    const reg = __getWebUiAuthThrottleRegistry();
+    expect(
+      (globalThis as Record<string, unknown>).__littleCoderWebUiAuthThrottles,
+    ).toBe(reg);
+    const t = 0;
+    const th = createAuthThrottle({
+      limit: 1,
+      windowMs: 1_000_000_000,
+      now: () => t,
+    });
+    expect(reg.has(th)).toBe(true);
+    th.recordFailure("x");
+    expect(th.isThrottled("x")).toBe(true);
+    resetWebUiAuthThrottles();
+    expect(th.isThrottled("x")).toBe(false);
+    // startWebUiServer's throttle registers too — and leaves on close().
+  });
+
+  it("a started server's throttle registers while live and deregisters on close()", async () => {
+    writeState({ owner: null, members: [] });
+    const reg = __getWebUiAuthThrottleRegistry();
+    const before = reg.size;
+    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    expect(reg.size).toBe(before + 1);
+    handle.close();
+    expect(reg.size).toBe(before);
+  });
 });
 
 describe("bind host (password-gated LAN exposure)", () => {
@@ -2223,39 +2723,179 @@ describe("bind host (password-gated LAN exposure)", () => {
     }
   });
 
-  it("origin guard accepts the LAN origin (Host-header form) and still rejects foreign origins", async () => {
+  it("DNS-rebinding: an origin equal to the Host header is REJECTED unless explicitly allowlisted", async () => {
+    // THE DNS-REBIND CASE (the vulnerability the new gate closes): a
+    // hostile DNS zone with TTL 0 re-resolves attacker.tld to 127.0.0.1
+    // inside the victim's browser; the page at http://attacker.tld then
+    // sends `Origin: http://attacker.tld` WITH `Host: attacker.tld`. The
+    // OLD gate also accepted `http://<the request's Host header>` — the
+    // echo matched and the whole control plane fell. A Host (or Referer)
+    // header is attacker-chosen bytes and can NEVER be a trust anchor:
+    // only the operator-configured allowlist (getWebUiAllowedOrigins /
+    // the injected getAllowedOrigins seam) can make a non-loopback origin
+    // acceptable. This test encodes exactly that contract.
     writeState({ owner: null, members: [] });
-    const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    // MUTABLE lazy allowlist — the production contract (index.ts wires
+    // the settings/env resolver as a lazy callback consulted per request).
+    let allowed: string[] = [];
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getAllowedOrigins: () => allowed,
+    });
     try {
       const lanHost = `192.168.1.5:${handle.port}`;
-      // a page served from the LAN origin may drive the API
-      const ok = await postOpsRaw(
+      const lanOrigin = `http://${lanHost}`;
+      const evilOrigin = "http://evil.example";
+      const rebindingHeaders = { Host: lanHost, Origin: lanOrigin };
+
+      // ── unconfigured allowlist ──
+      // The rebinding shape (Origin == Host): REJECTED — this is the case
+      // the old Host-echo gate accepted.
+      const rebind = await postOpsRaw(
         handle.port,
         { op: "untail", pid: 123 },
-        { Host: lanHost, Origin: `http://${lanHost}` },
+        rebindingHeaders,
       );
-      expect(ok.status).toBe(200);
-      expect(ok.body).toEqual({ ok: true, tailed: [] });
-      // the loopback form still works
+      expect(rebind.status).toBe(403);
+      expect(rebind.body).toEqual({
+        ok: false,
+        error: "cross-origin requests are rejected",
+      });
+      // The SAME rebinding origin through the Referer-derived path: the
+      // gate derives the origin from the Referer and applies the same
+      // explicit-trust rule (a Referer is just as forgeable as a Host).
+      const rebindReferer = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { Host: lanHost, Referer: `${lanOrigin}/dashboard` },
+      );
+      expect(rebindReferer.status).toBe(403);
+      // A foreign origin stays rejected, of course…
+      const evil = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { Host: lanHost, Origin: evilOrigin },
+      );
+      expect(evil.status).toBe(403);
+      // …and the loopback forms keep working with nothing configured.
       const loop = await postOpsRaw(
         handle.port,
         { op: "untail", pid: 123 },
         { Origin: `http://127.0.0.1:${handle.port}` },
       );
       expect(loop.status).toBe(200);
-      // a foreign origin addressed to the LAN host is still rejected
-      const evil = await postOpsRaw(
+      expect(loop.body).toEqual({ ok: true, tailed: [] });
+      const local = await postOpsRaw(
         handle.port,
         { op: "untail", pid: 123 },
-        { Host: lanHost, Origin: "http://evil.example" },
+        { Origin: `http://localhost:${handle.port}` },
       );
-      expect(evil.status).toBe(403);
-      expect(evil.body).toEqual({
-        ok: false,
-        error: "cross-origin requests are rejected",
-      });
+      expect(local.status).toBe(200);
+
+      // ── the SAME origin explicitly configured in the allowlist ──
+      allowed = [lanOrigin];
+      // Opted-in LAN origin now passes — Origin: header path…
+      const optIn = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        rebindingHeaders,
+      );
+      expect(optIn.status).toBe(200);
+      expect(optIn.body).toEqual({ ok: true, tailed: [] });
+      // …and the Referer:-derived path.
+      const optInReferer = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { Host: lanHost, Referer: `${lanOrigin}/dashboard` },
+      );
+      expect(optInReferer.status).toBe(200);
+      // A foreign origin stays REJECTED with the allowlist configured —
+      // the opt-in is per-entry, never a wildcard.
+      const evilStill = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { Host: lanHost, Origin: evilOrigin },
+      );
+      expect(evilStill.status).toBe(403);
+      // An UNCONFIGURED non-loopback host stays rejected (exact-match,
+      // no prefix/suffix matching on the configured entry).
+      const otherHost = `http://10.9.9.9:${handle.port}`;
+      const other = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { Host: `10.9.9.9:${handle.port}`, Origin: otherHost },
+      );
+      expect(other.status).toBe(403);
+      // Loopback forms unaffected by the allowlist.
+      const loop2 = await postOpsRaw(
+        handle.port,
+        { op: "untail", pid: 123 },
+        { Origin: `http://127.0.0.1:${handle.port}` },
+      );
+      expect(loop2.status).toBe(200);
     } finally {
       handle.close();
+    }
+  });
+
+  it("absent or throwing getAllowedOrigins → loopback forms only (fail-closed default)", async () => {
+    writeState({ owner: null, members: [] });
+    // (a) NO getAllowedOrigins callback at all: every non-loopback origin
+    // is rejected, including the Host-echo (rebinding) shape.
+    const noCb = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    try {
+      const lanHost = `192.168.1.5:${noCb.port}`;
+      const rebind = await postOpsRaw(
+        noCb.port,
+        { op: "untail", pid: 123 },
+        { Host: lanHost, Origin: `http://${lanHost}` },
+      );
+      expect(rebind.status).toBe(403);
+      const loop = await postOpsRaw(
+        noCb.port,
+        { op: "untail", pid: 123 },
+        { Origin: `http://127.0.0.1:${noCb.port}` },
+      );
+      expect(loop.status).toBe(200);
+    } finally {
+      noCb.close();
+    }
+    // (b) a callback that THROWS (settings unreadable) or returns a
+    // non-array: collapses to the empty allowlist — deny is the safe
+    // direction, while the loopback forms stay unaffected.
+    let mode = "throw";
+    const badCb = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getAllowedOrigins: () => {
+        if (mode === "throw") throw new Error("settings unreadable");
+        return "http://192.168.1.5:1" as unknown as string[]; // wrong type
+      },
+    });
+    try {
+      const lanOrigin = `http://192.168.1.5:${badCb.port}`;
+      const t1 = await postOpsRaw(
+        badCb.port,
+        { op: "untail", pid: 123 },
+        { Origin: lanOrigin },
+      );
+      expect(t1.status).toBe(403);
+      mode = "non-array";
+      const t2 = await postOpsRaw(
+        badCb.port,
+        { op: "untail", pid: 123 },
+        { Origin: lanOrigin },
+      );
+      expect(t2.status).toBe(403);
+      const loop = await postOpsRaw(
+        badCb.port,
+        { op: "untail", pid: 123 },
+        { Origin: `http://127.0.0.1:${badCb.port}` },
+      );
+      expect(loop.status).toBe(200);
+    } finally {
+      badCb.close();
     }
   });
 });
@@ -2666,6 +3306,37 @@ describe("P3 owner controls + RPC child ops", () => {
       expect(usage.body.isIdle).toBe(true);
       const cmds = await postOps(base, { op: "owner_commands" });
       expect(cmds.body.commands).toHaveLength(1);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("rename control forwards body.sessionName (client/server wire contract)", async () => {
+    // Pins the duplicate-key rename fix: www/app.js sends the NEW NAME in
+    // its own `sessionName` field because `name` is the control
+    // discriminator this switch already consumed — a second `name` used to
+    // overwrite "rename" and every rename died as "unknown control". The
+    // server must keep reading body.sessionName; if this test ever fails,
+    // one side of the wire drifted.
+    writeState(ownerState(process.pid));
+    const oc = fakeOwnerControls();
+    const mgr = fakeRpcMgr();
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      ownerControls: oc as never,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const r = await postOps(base, {
+        op: "owner_control",
+        name: "rename",
+        sessionName: "x",
+      });
+      expect(r.status).toBe(200);
+      expect(oc.calls).toContainEqual(["rename", "x"]);
     } finally {
       handle.close();
     }

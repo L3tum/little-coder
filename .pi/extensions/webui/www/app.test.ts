@@ -104,10 +104,15 @@ function defaultRoute(c: FetchCall): Canned {
   switch (opOf(c)) {
     case "stream_ticket":
       // Unique ticket per mint — mirrors the server's one-shot tickets, so
-      // two EventSource URLs can never collide in a test.
+      // two EventSource URLs can never collide in a test. `passwordSet`
+      // mirrors the server's trust-model bit (default: no password).
       return {
         status: 200,
-        json: { ok: true, ticket: `ticket-${fetchCalls.length}` },
+        json: {
+          ok: true,
+          ticket: `ticket-${fetchCalls.length}`,
+          passwordSet: false,
+        },
       };
     case "children":
       return {
@@ -176,7 +181,6 @@ const flush = async (n = 8): Promise<void> => {
 
 async function boot(
   opts: {
-    password?: string;
     route?: (c: FetchCall) => Canned;
   } = {},
 ): Promise<FakeEventSource> {
@@ -184,7 +188,6 @@ async function boot(
   fetchCalls = [];
   fetchRoute = opts.route ?? defaultRoute;
   sessionStorage.clear();
-  if (opts.password) sessionStorage.setItem("webuiAuthPassword", opts.password);
   FakeEventSource.instances = [];
   docHidden = false;
 
@@ -262,6 +265,10 @@ const member = (over: Record<string, unknown>): Record<string, unknown> => ({
 const connBadge = () => document.getElementById("conn")!.textContent;
 
 // ── AUTH GATE ──────────────────────────────────────────────────────────────
+// Credential custody rule under test: the browser stores NOTHING. Ops
+// carry no credential header (the server's HttpOnly session cookie
+// authenticates the browser); the raw password exists only inside the
+// auth-prompt submit, for the duration of one handshake fetch.
 describe("auth gate", () => {
   const streamTicket401 =
     (error: string): ((c: FetchCall) => Canned) =>
@@ -270,7 +277,7 @@ describe("auth gate", () => {
         ? { status: 401, json: { ok: false, error } }
         : defaultRoute(c);
 
-  it("shows the password prompt when a 401 arrives with no stored password", async () => {
+  it("shows the password prompt when a 401 arrives with no credential", async () => {
     await boot({ route: streamTicket401("password required") });
     const overlay = document.getElementById("authOverlay");
     expect(overlay).not.toBeNull();
@@ -284,36 +291,52 @@ describe("auth gate", () => {
     expect(mint.headers["x-web-ui-password"]).toBeUndefined();
   });
 
-  it("sends the stored RAW password as X-Web-UI-Password on every ops call", async () => {
-    await boot({ password: "hunter2-raw" });
+  it("routine ops carry NO credential header and write no storage", async () => {
+    await boot();
     const ops = fetchCalls.filter((c) => c.url === "/api/ops");
     expect(ops.length).toBeGreaterThan(0); // stream_ticket + children, …
     for (const c of ops) {
-      expect(c.headers["x-web-ui-password"]).toBe("hunter2-raw");
+      expect(c.headers["x-web-ui-password"]).toBeUndefined();
       expect(c.headers["x-web-ui-token"]).toBeUndefined();
     }
-    // The mint succeeded, so the stream opened.
+    expect(sessionStorage.getItem("webuiAuthPassword")).toBeNull();
+    // The mint succeeded, so the stream opened (cookie auth in the real
+    // browser is invisible to the client code — no header, no state).
     expect(FakeEventSource.instances).toHaveLength(1);
     expect(FakeEventSource.instances[0].url).toMatch(/^\/events\?ticket=/);
   });
 
-  it("a 401 with a stored password clears storage and re-prompts", async () => {
-    await boot({
-      password: "stale-pw",
-      route: streamTicket401("password mismatch"),
-    });
+  it("a stale password left in sessionStorage by an older build is purged at boot and never sent", async () => {
+    // Simulates an upgrade: the previous client stored the raw password
+    // under this key. The new client must wipe the residue and never read
+    // or replay it.
+    sessionStorage.setItem("webuiAuthPassword", "stale-pw");
+    await boot();
     expect(sessionStorage.getItem("webuiAuthPassword")).toBeNull();
-    const overlay = document.getElementById("authOverlay");
-    expect(overlay).not.toBeNull();
-    expect(overlay!.querySelector(".auth-error")!.textContent).toBe(
-      "password mismatch",
-    );
+    for (const c of fetchCalls) {
+      expect(c.headers["x-web-ui-password"]).toBeUndefined();
+    }
   });
 
-  it("Unlock stores the raw password and triggers the location.reload re-sync", async () => {
+  it("Unlock authenticates with a ONE-SHOT header, persists nothing, then reloads", async () => {
     // jsdom logs the not-implemented navigation to console.error.
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-    await boot({ route: streamTicket401("password required") });
+    let handshakes = 0;
+    await boot({
+      route: (c) => {
+        if (
+          opOf(c) === "stream_ticket" &&
+          c.headers["x-web-ui-password"] === "correct-horse"
+        ) {
+          handshakes++;
+          return {
+            status: 200,
+            json: { ok: true, ticket: "t-1", passwordSet: true },
+          };
+        }
+        return streamTicket401("password required")(c);
+      },
+    });
     const input =
       document.querySelector<HTMLInputElement>("#authOverlay input")!;
     const btn = document.querySelector<HTMLButtonElement>(
@@ -321,13 +344,46 @@ describe("auth gate", () => {
     )!;
     input.value = "correct-horse";
     btn.click();
-    // The RAW password is stored (server re-derives the PBKDF2 digest).
-    expect(sessionStorage.getItem("webuiAuthPassword")).toBe("correct-horse");
+    await flush();
+    // Exactly one request ever carried the password: the handshake.
+    const pwCalls = fetchCalls.filter(
+      (c) => c.headers["x-web-ui-password"] === "correct-horse",
+    );
+    expect(pwCalls).toHaveLength(1);
+    expect(opOf(pwCalls[0])).toBe("stream_ticket");
+    expect(handshakes).toBe(1);
+    // Nothing was persisted — the session lives in the server's HttpOnly
+    // cookie (invisible to this stub), never in web storage.
+    expect(sessionStorage.getItem("webuiAuthPassword")).toBeNull();
+    // …and the password field was wiped after the attempt.
+    expect(input.value).toBe("");
+    // Success triggers the location.reload() re-sync on the cookie.
     expect(
       spy.mock.calls.some((c) =>
         String(c[0]).includes("Not implemented: navigation"),
       ),
     ).toBe(true);
+    spy.mockRestore();
+  });
+
+  it("a wrong password shows an inline error, stores nothing, and does NOT reload", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    await boot({ route: streamTicket401("password required") });
+    const input =
+      document.querySelector<HTMLInputElement>("#authOverlay input")!;
+    const btn = document.querySelector<HTMLButtonElement>(
+      "#authOverlay button",
+    )!;
+    input.value = "wrong-horse";
+    btn.click();
+    await flush();
+    const errEl = document.querySelector("#authOverlay .auth-error")!;
+    expect(errEl.textContent).toBe("wrong password");
+    expect(sessionStorage.getItem("webuiAuthPassword")).toBeNull();
+    expect(btn.disabled).toBe(false);
+    expect(
+      spy.mock.calls.some((c) => String(c[0]).includes("Not implemented")),
+    ).toBe(false);
     spy.mockRestore();
   });
 });
@@ -1495,6 +1551,27 @@ describe("slash drop-down", () => {
     );
   });
 
+  it("Rename posts {op:'owner_control', name:'rename', sessionName} — the new name gets its OWN field", async () => {
+    // Wire contract, client half (server half: server.test.ts "rename
+    // control forwards body.sessionName"). server.mjs's owner_control
+    // switch consumes `name` as the DISCRIMINATOR and reads the new name
+    // from body.sessionName — the original client sent the name in a
+    // second `name` key, which overwrote "rename" and killed every rename
+    // as "unknown control". If this ever fails, the wire changed on one
+    // side: fix the client, or update server.mjs AND its test together.
+    await openOwnerPane();
+    vi.stubGlobal("prompt", () => "  new-name  "); // boot() stubbed null (cancel)
+    document.querySelector<HTMLButtonElement>('[data-ctl="rename"]')!.click();
+    await flush();
+    const call = fetchCalls.find((c) => opOf(c) === "owner_control")!;
+    expect(call.url).toBe("/api/ops");
+    expect(call.body).toEqual({
+      op: "owner_control",
+      name: "rename",
+      sessionName: "new-name", // trimmed by app.js's ownerAction
+    });
+  });
+
   it("spawn dialog: typing a dir clears the select; picking the select clears the input (and re-loads resume sessions)", async () => {
     await boot({
       route: (c) =>
@@ -1950,8 +2027,16 @@ describe("trust-model banner", () => {
     expect(banner().classList.contains("hidden")).toBe(true);
   });
 
-  it("is hidden when a password is in use (stored password)", async () => {
-    await boot({ password: "hunter2" });
+  it("is hidden when a password is in use (server reports passwordSet)", async () => {
+    await boot({
+      route: (c) =>
+        opOf(c) === "stream_ticket"
+          ? {
+              status: 200,
+              json: { ok: true, ticket: "t-1", passwordSet: true },
+            }
+          : defaultRoute(c),
+    });
     expect(banner().classList.contains("hidden")).toBe(true);
   });
 

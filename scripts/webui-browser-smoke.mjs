@@ -39,6 +39,11 @@
 //
 // Exit 0 = PASS (prints "RESULT: PASS"), 1 = FAIL.
 
+// `document` and `sessionStorage` are not Node globals: the helpers below
+// are serialized by Playwright and evaluated INSIDE the page (page.evaluate),
+// so they only resolve at runtime in the browser. Declared for the linter.
+/* global document, sessionStorage */
+
 const GLOBAL_WALL_CLOCK_MS = 120_000;
 
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";

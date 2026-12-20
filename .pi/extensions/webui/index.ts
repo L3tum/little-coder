@@ -52,6 +52,7 @@ import type {
 import {
   assertOwner,
   claimOwnerIfWinner,
+  getWebUiAllowedOrigins,
   getWebUiPort,
   listSessionsForCwd,
   popMyOps,
@@ -846,6 +847,12 @@ async function startServer(): Promise<WebUiServerHandle> {
     // the whole global settings file on every request; a set/clear changes
     // mtimeMs so the next request re-reads (the lazy contract is preserved).
     getPasswordHash: () => readWebUiPasswordHashCached(),
+    // Lazy: the same-origin gate consults this per request, so a
+    // WEBUI_ALLOWED_ORIGINS / little_coder.web_ui_allowed_origins edit
+    // applies without a server restart. This is the ONLY way a
+    // non-loopback origin passes the CSRF gate — the server never trusts
+    // the request's Host header (DNS-rebinding defense).
+    getAllowedOrigins: () => getWebUiAllowedOrigins(),
   });
 }
 

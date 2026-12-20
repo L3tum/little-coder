@@ -12,6 +12,12 @@
  * workflow.save and the runner use, so a green "valid" means runnable.
  */
 
+// `WfHistory` is not an import: wf-history.js is a classic <script> loaded
+// before this file and exposes `window.WfHistory` (CSP forbids modules/inline
+// code here), and the call site below guards it with `typeof`, so a missing
+// script degrades to "no history" instead of throwing. Declared for no-undef.
+/* global WfHistory */
+
 // ── tiny dom/post helpers ─────────────────────────────────────────────────
 const $ = (id) => document.getElementById(id);
 // HTML escaping — resolved LAZILY at call time (the same pattern app.js
@@ -42,19 +48,17 @@ const fallbackEsc = (s) =>
   );
 const esc = (s) =>
   typeof window.esc === "function" ? window.esc(s) : fallbackEsc(s);
-const AUTH_PASSWORD_KEY = "webuiAuthPassword"; // same key app.js uses
 
 function postOp(op) {
-  const headers = { "Content-Type": "application/json" };
-  try {
-    const pw = sessionStorage.getItem(AUTH_PASSWORD_KEY);
-    if (pw) headers["X-Web-UI-Password"] = pw;
-  } catch {
-    /* storage unavailable */
-  }
+  // No credential header: an authed browser rides the HttpOnly session
+  // cookie the server sets on /api/ops (see www/app.js auth notes); fetch
+  // attaches it automatically on same-origin requests. A 401 (expired /
+  // rotated / absent session) simply surfaces as an error here — the
+  // dashboard page owns the password prompt, this editor does not.
   return fetch("/api/ops", {
     method: "POST",
-    headers,
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(op),
   }).then(async (res) => {
     let body;
@@ -62,13 +66,6 @@ function postOp(op) {
       body = await res.json();
     } catch {
       body = {};
-    }
-    if (res.status === 401) {
-      try {
-        sessionStorage.removeItem(AUTH_PASSWORD_KEY);
-      } catch {
-        /* ignore */
-      }
     }
     if (!res.ok && !body.ok) body.error = body.error || `HTTP ${res.status}`;
     return body;

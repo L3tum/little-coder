@@ -19,11 +19,62 @@ import {
   readWebUiPasswordHash,
   readWebUiStatus,
 } from "../_shared/webui-state.mjs";
-import { updateGlobalSettings } from "../_shared/little-coder-settings.mjs";
+import {
+  updateGlobalSettings,
+  readGlobalSettingsDoc,
+} from "../_shared/little-coder-settings.mjs";
 import type { DirWhitelist } from "./web-ui-dirs.ts";
 
 /** PBKDF2-SHA256 iteration count for the web-UI credential record. */
 const WEBUI_KDF_ITER = 100_000;
+
+/**
+ * Floor for the configured password minimum. The knob
+ * (`little_coder.web_ui_password_min_length`) can only RAISE the bar, never
+ * lower it: 8 is also what makes the `/web-ui-password clear` literal
+ * unambiguous (a 5-char password could never collide with "clear"), so a
+ * hand-edit of the settings file must not be able to drop the floor.
+ */
+const WEBUI_PASSWORD_MIN_FLOOR = 8;
+
+/**
+ * Length below which setting a password triggers the LAN warning. Setting
+ * ANY password switches the bind from 127.0.0.1 to 0.0.0.0 over PLAIN HTTP
+ * (server.mjs desiredBindHost), so a short credential is simultaneously
+ * sniffable on the wire and cheap to crack offline against the stolen KDF
+ * record — 12 is the pragmatic bar for a shared secret re-typed by humans.
+ */
+const WEBUI_PASSWORD_LAN_WARN_LEN = 12;
+
+/**
+ * Effective minimum password length: `little_coder.web_ui_password_min_length`
+ * from the GLOBAL settings doc, clamped to the {@link
+ * WEBUI_PASSWORD_MIN_FLOOR} floor. Anything non-integer / below the floor /
+ * unreadable (settings throw) falls back to the floor — the knob can only
+ * ever make passwords STRICTER, and a corrupt knob can never lock everyone
+ * out (default stays 8, so nobody is refused who was accepted before).
+ */
+function webUiPasswordMinLength(): number {
+  let doc: unknown;
+  try {
+    doc = readGlobalSettingsDoc();
+  } catch {
+    return WEBUI_PASSWORD_MIN_FLOOR; // unreadable settings → floor (fail open toward the DEFAULT, not toward weakness)
+  }
+  const ns =
+    doc && typeof doc === "object"
+      ? (doc as Record<string, unknown>).little_coder
+      : undefined;
+  const raw =
+    ns && typeof ns === "object" && !Array.isArray(ns)
+      ? (ns as Record<string, unknown>).web_ui_password_min_length
+      : undefined;
+  return typeof raw === "number" &&
+    Number.isInteger(raw) &&
+    raw >= WEBUI_PASSWORD_MIN_FLOOR
+    ? raw
+    : WEBUI_PASSWORD_MIN_FLOOR;
+}
 
 /** A v2 web-UI credential record (salted PBKDF2-SHA256). */
 interface CredentialRecord {
@@ -243,8 +294,13 @@ export function registerWebUiCommands(
           );
           return;
         }
-        if (pw.length < 8) {
-          say("password must be at least 8 characters", "error");
+        if (pw.length < webUiPasswordMinLength()) {
+          // Exact historical wording at the floor (tests pin it byte-for-
+          // byte); the knob's value only ever substitutes into the number.
+          say(
+            `password must be at least ${webUiPasswordMinLength()} characters`,
+            "error",
+          );
           return;
         }
         // Only a salted PBKDF2-SHA256 credential record is persisted (the
@@ -288,6 +344,17 @@ export function registerWebUiCommands(
           "web UI password set (salted PBKDF2-SHA256 KDF record stored in global settings; the password itself is never stored). The dashboard re-binds to 0.0.0.0 within ~1 s (reachable on the LAN, all API requests gated by the password); on an untrusted network prefer an SSH tunnel",
           "info",
         );
+        if (pw.length < WEBUI_PASSWORD_LAN_WARN_LEN) {
+          // Loud nudge at the moment the exposure is (re-)armed: password
+          // set ⇒ 0.0.0.0 bind ⇒ plain-HTTP LAN surface. A short secret on
+          // that surface is the weakest corner of the design (see
+          // WEBUI_PASSWORD_LAN_WARN_LEN). Advisory only — the setting
+          // already took effect; re-run with a longer password to clear it.
+          say(
+            `warning: ${pw.length}-character password is short for the LAN bind this just enabled (0.0.0.0 over plain HTTP — sniffable and brute-forceable): prefer at least ${WEBUI_PASSWORD_LAN_WARN_LEN} characters and/or an SSH tunnel (minimum configurable via little_coder.web_ui_password_min_length)`,
+            "warning",
+          );
+        }
         return;
       }
       // NOTE: the literal argument "clear" IS the clear action — there is no

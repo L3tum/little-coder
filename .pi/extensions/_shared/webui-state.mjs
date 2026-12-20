@@ -123,6 +123,141 @@ export function getWebUiUrl() {
 }
 
 /**
+ * Per-source "already warned" latches for the origin allowlist (same
+ * one-warn-per-process pattern as `portWarned`): a present-but-invalid
+ * entry warns at most once per source.
+ */
+const originsWarned = { env: false, settings: false };
+
+/**
+ * Normalize ONE allowlist entry to its canonical `scheme://host[:port]`
+ * origin, or null when it is not an explicit http/https origin. An entry
+ * carrying a path / query / userinfo is REJECTED (not silently truncated):
+ * a silently-normalized "http://host/admin" would quietly widen to the
+ * whole origin, which is the opposite of an explicit opt-in. A bare empty
+ * string / array hole is dropped silently (blank entries are noise, not
+ * misconfiguration); a non-string or unparseable/wrong-scheme entry is a
+ * misconfiguration → dropped with a ONE-TIME warn per source. This list is
+ * the ONLY way a non-loopback origin becomes acceptable to the web-UI
+ * same-origin gate, so nothing here may derive from a request — entries
+ * are operator configuration, exclusively.
+ * @param {unknown} raw
+ * @param {"env"|"settings"} warnKey
+ * @returns {string | null}
+ */
+function normalizeOriginEntry(raw, warnKey) {
+  if (typeof raw !== "string") {
+    if (!originsWarned[warnKey]) {
+      originsWarned[warnKey] = true;
+      console.warn(
+        `little-coder: ignoring non-string web-UI allowed-origin entry ${JSON.stringify(raw)} — entries must be exact "http(s)://host[:port]" origins`,
+      );
+    }
+    return null;
+  }
+  // Lowercase + one optional trailing "/" are paste-repair only; both are
+  // byte-equal to what a browser sends in Origin, so they cannot widen an
+  // entry (Origin is always a lowercase, path-less origin).
+  const t = raw.trim().toLowerCase().replace(/\/$/, "");
+  if (t.length === 0) return null;
+  try {
+    const u = new URL(t);
+    // WHATWG URL parses "*" as a (weird but legal) domain, so "https://*"
+    // round-trips as its own origin — yet it names NO host, so it can
+    // never be an explicit operator opt-in. Reject wildcard hosts
+    // explicitly (the contract documented above; a stored wildcard could
+    // only ever mean "accidentally too broad").
+    if (
+      (u.protocol === "http:" || u.protocol === "https:") &&
+      u.origin === t &&
+      !u.hostname.includes("*")
+    ) {
+      return u.origin;
+    }
+  } catch {
+    // unparseable → misconfiguration below
+  }
+  if (!originsWarned[warnKey]) {
+    originsWarned[warnKey] = true;
+    console.warn(
+      `little-coder: ignoring invalid web-UI allowed-origin entry ${JSON.stringify(raw)} — must be an exact "http(s)://host[:port]" origin (no path/query/userinfo)`,
+    );
+  }
+  return null;
+}
+
+/**
+ * Parse ONE allowlist source (env string → comma-separated entries;
+ * settings value → array of strings, or a single string). Absent (null /
+ * undefined / blank env string / empty-when-filtered NON-array) → null
+ * ("this source says nothing"). An explicitly empty array comes back as
+ * `[]` — the operator deliberately set the allowlist to nothing. Invalid
+ * entries are dropped (fail-closed: a smaller allowlist can only reject
+ * more). Never throws.
+ * @param {unknown} raw
+ * @param {"env"|"settings"} warnKey
+ * @returns {string[] | null}
+ */
+function parseOriginsSource(raw, warnKey) {
+  if (raw === null || raw === undefined) return null;
+  /** @type {unknown[]} */
+  let items;
+  if (typeof raw === "string") {
+    if (raw.trim().length === 0) return null;
+    items = raw.split(",");
+  } else if (Array.isArray(raw)) {
+    // An explicit array is the operator's list even when empty → [].
+    items = raw;
+  } else {
+    return parseOriginsSourceInvalid(raw, warnKey);
+  }
+  const out = /** @type {string[]} */ ([]);
+  for (const item of items) {
+    const origin = normalizeOriginEntry(item, warnKey);
+    if (origin !== null && !out.includes(origin)) out.push(origin);
+  }
+  return out;
+}
+
+/** Non-string, non-array settings value: warn once, say nothing. */
+function parseOriginsSourceInvalid(raw, warnKey) {
+  if (!originsWarned[warnKey]) {
+    originsWarned[warnKey] = true;
+    console.warn(
+      `little-coder: ignoring web-UI allowed-origins setting of unexpected type ${JSON.stringify(raw)} — must be an array of "http(s)://host[:port]" origins (or a comma-separated string)`,
+    );
+  }
+  return null;
+}
+
+/**
+ * Resolve the web-UI NON-loopback origin allowlist: `WEBUI_ALLOWED_ORIGINS`
+ * env var (comma-separated) → global settings
+ * `little_coder.web_ui_allowed_origins` (array of origins, or one
+ * comma-separated string) → `[]`. Same precedence + GLOBAL-scope-only rule
+ * as getWebUiPort: a project scope must never widen the shared fleet
+ * dashboard's CSRF surface. WHY this exists: the server's same-origin gate
+ * accepts only the loopback forms plus THIS list — the request's own Host
+ * header is never trusted (a DNS-rebinding page could otherwise echo its
+ * hostile origin through the gate; see originAllowed in webui/server.mjs).
+ * The loopback forms (http://127.0.0.1:<port> / http://localhost:<port>)
+ * are always accepted by the gate itself and do NOT belong here. Entries
+ * are exact `scheme://host:port` origins the operator opted into for the
+ * password-gated LAN bind — plaintext HTTP, so an entry is a statement
+ * that the network segment is trusted. Never throws.
+ * @returns {string[]}
+ */
+export function getWebUiAllowedOrigins() {
+  const fromEnv = parseOriginsSource(process.env.WEBUI_ALLOWED_ORIGINS, "env");
+  if (fromEnv !== null) return fromEnv;
+  const scope = readLittleCoderScope(join(getAgentDir(), "settings.json"));
+  return (
+    parseOriginsSource(scope?.namespace?.web_ui_allowed_origins, "settings") ??
+    []
+  );
+}
+
+/**
  * Read `little_coder.web_ui` from the GLOBAL settings file only — a project
  * scope must never grant web-UI ownership. true only when the value is
  * strictly `true`. Never throws.

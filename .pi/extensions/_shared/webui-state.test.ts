@@ -19,6 +19,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   WEBUI_PORT,
+  getWebUiAllowedOrigins,
   getWebUiPort,
   getWebUiUrl,
   readMembers,
@@ -185,5 +186,181 @@ describe("readWebUiSetting / readWebUiStatus", () => {
     });
     const members = readMembers();
     expect(members.map((m) => m.pid)).toEqual([process.pid]);
+  });
+});
+
+describe("getWebUiAllowedOrigins (non-loopback origin allowlist)", () => {
+  // Precedence + GLOBAL-scope-only + never-throws mirror getWebUiPort.
+  // NOTE on the per-process warn latch: the warn-once test below runs
+  // BEFORE any other test here leaves an INVALID value behind (it asserts
+  // the first warn of each source) — same ordering rule as the
+  // getWebUiPort suite above.
+
+  it("returns [] when env and settings are both absent", () => {
+    expect(getWebUiAllowedOrigins()).toEqual([]);
+  });
+
+  it("settings array form is honored; the env var wins over settings (no merge)", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: {
+          web_ui_allowed_origins: [
+            "http://lan.example:8080",
+            "https://vpn.example",
+          ],
+        },
+      }),
+    );
+    expect(getWebUiAllowedOrigins()).toEqual([
+      "http://lan.example:8080",
+      "https://vpn.example",
+    ]);
+    process.env.WEBUI_ALLOWED_ORIGINS = "http://env.example:9000";
+    expect(getWebUiAllowedOrigins()).toEqual(["http://env.example:9000"]);
+  });
+
+  it("comma-separated entries parse from BOTH sources; blanks drop and duplicates collapse", () => {
+    process.env.WEBUI_ALLOWED_ORIGINS =
+      " http://a.example:1 ,, http://b.example:2 ,http://a.example:1";
+    expect(getWebUiAllowedOrigins()).toEqual([
+      "http://a.example:1",
+      "http://b.example:2",
+    ]);
+    delete process.env.WEBUI_ALLOWED_ORIGINS;
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: {
+          web_ui_allowed_origins: "http://a.example, https://b.example:8443",
+        },
+      }),
+    );
+    expect(getWebUiAllowedOrigins()).toEqual([
+      "http://a.example",
+      "https://b.example:8443",
+    ]);
+  });
+
+  it("entries are trimmed + lowercased + one trailing slash repaired (paste-repair, never widening)", () => {
+    process.env.WEBUI_ALLOWED_ORIGINS = " HTTP://LAN.Example:8080/ ";
+    expect(getWebUiAllowedOrigins()).toEqual(["http://lan.example:8080"]);
+  });
+
+  it("warns ONCE per source on invalid entries (per-process latch, like getWebUiPort)", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // env source: a bare host (no scheme) is invalid; repeated reads
+      // must not spam.
+      process.env.WEBUI_ALLOWED_ORIGINS = "lan.example:8080";
+      expect(getWebUiAllowedOrigins()).toEqual([]);
+      expect(getWebUiAllowedOrigins()).toEqual([]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toMatch(
+        /ignoring invalid web-UI allowed-origin entry/,
+      );
+      // settings source: its OWN latch (a second, distinct warn — and the
+      // mixed array proves invalid ENTRIES drop while valid survivors
+      // remain, in order).
+      delete process.env.WEBUI_ALLOWED_ORIGINS;
+      writeRaw(
+        settingsPath(),
+        JSON.stringify({
+          little_coder: {
+            web_ui_allowed_origins: [
+              "http://ok.example",
+              "*",
+              42,
+              "http://ok.example/path",
+            ],
+          },
+        }),
+      );
+      expect(getWebUiAllowedOrigins()).toEqual(["http://ok.example"]);
+      expect(getWebUiAllowedOrigins()).toEqual(["http://ok.example"]);
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("REJECTS anything that would widen an entry: bare host, wildcard, path/query/userinfo, non-http(s) scheme", () => {
+    // The trust model is EXACT origin equality in the server's gate — a
+    // stored entry that does not normalize to a plain http(s) origin must
+    // be DROPPED (with the warn), never silently accepted.
+    const bad = [
+      "lan.example:8080", // bare host:port (no scheme)
+      "lan.example", // bare host
+      "*", // wildcard
+      "http://lan.example/admin", // path
+      "http://lan.example:8080?x=1", // query
+      "http://u@lan.example:8080", // userinfo
+      "https://*", // wildcard host
+      "javascript:alert(1)", // non-http scheme
+      "http:/lan.example", // malformed slashes
+      "http:///lan.example", // empty host
+    ];
+    for (const entry of bad) {
+      process.env.WEBUI_ALLOWED_ORIGINS = entry;
+      expect(getWebUiAllowedOrigins(), entry).toEqual([]);
+    }
+    // Array form: invalid entries drop, VALID survivors remain, in order.
+    delete process.env.WEBUI_ALLOWED_ORIGINS;
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: {
+          web_ui_allowed_origins: [
+            "http://keep.example:1", // survivor
+            "*", // dropped
+            "keep2.example", // dropped (bare host)
+            "http://drop.example/path", // dropped (path)
+            "https://keep2.example", // survivor
+          ],
+        },
+      }),
+    );
+    expect(getWebUiAllowedOrigins()).toEqual([
+      "http://keep.example:1",
+      "https://keep2.example",
+    ]);
+  });
+
+  it("a BLANK env defers to settings; an all-invalid env list yields [] and shadows settings (fail closed)", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: { web_ui_allowed_origins: ["http://lan.example:8080"] },
+      }),
+    );
+    // A blank env value says NOTHING (same semantics as an unset port
+    // env) → the settings entry still resolves.
+    process.env.WEBUI_ALLOWED_ORIGINS = "   ";
+    expect(getWebUiAllowedOrigins()).toEqual(["http://lan.example:8080"]);
+    // A PRESENT-but-invalid env entry parses to [] (NOT null): the env
+    // source DID speak → settings is not consulted. Deny is the safe
+    // direction for a misconfigured allowlist.
+    process.env.WEBUI_ALLOWED_ORIGINS = "not-an-origin";
+    expect(getWebUiAllowedOrigins()).toEqual([]);
+  });
+
+  it("an explicit empty-array settings is honored as []; unexpected types say nothing", () => {
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({ little_coder: { web_ui_allowed_origins: [] } }),
+    );
+    expect(getWebUiAllowedOrigins()).toEqual([]); // deliberate "nothing allowed"
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: { web_ui_allowed_origins: { host: "lan.example" } },
+      }),
+    );
+    expect(getWebUiAllowedOrigins()).toEqual([]); // object form → says nothing
+    writeRaw(
+      settingsPath(),
+      JSON.stringify({ little_coder: { web_ui_allowed_origins: 8080 } }),
+    );
+    expect(getWebUiAllowedOrigins()).toEqual([]); // number form → says nothing
   });
 });
