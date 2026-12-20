@@ -148,6 +148,30 @@ Memory and long-lived processes are governed there:
   pid is still alive — with NO port scan. A server that was already running on
   `:5462` (started externally) is never touched at shutdown; the manual
   `/inspect stop` keeps its port-scan backstop.
+- **pi-inspect capture gating (default OFF)**: per-event capture
+  (`session_start` / `before_agent_start` / `before_provider_request`)
+  does nothing until something CONSUMES the data: any use of the `/inspect`
+  command in the process arms it, or force it from the start with
+  `LITTLE_CODER_INSPECT_CAPTURE=1` (disable: unset/`0`/`false`/`off`).
+  Unarmed, the per-LLM-request cost is a boolean check — no serialization,
+  no fs, no package discovery (the pre-fix path re-serialized the FULL
+  session store + provider payload with pretty `JSON.stringify` and
+  `writeFileSync` on EVERY request: O(store) per call → O(n²) per session,
+  multi-hundred-ms event-loop stalls on long sessions). Armed, the hook
+  stores REFERENCES and a debounced (~250 ms) ASYNC flush coalesces an
+  N-request burst into ONE atomic (tmp+rename) snapshot write; durability
+  traded: a hard crash loses the last <250 ms of captures (explicit
+  `/inspect` actions await their write; `session_shutdown` flushes first).
+  The expensive package scan (`DefaultPackageManager.resolve`) runs at
+  most ONCE per process per cwd and is invalidated by a settings toggle.
+  Bounded growth: `MAX_SNAPSHOTS` = 20 index records on disk (oldest
+  snapshot files unlinked on eviction) and `MAX_TRACKED_SESSIONS` = 16
+  in-memory capture states (payload references, oldest dropped). All of
+  this state lives on `globalThis.__littleCoderInspectState` (the required
+  jiti side-table pattern); the store root moves with
+  `LITTLE_CODER_INSPECT_DIR` (default `~/.pi/agent/inspect`), and
+  `INSPECT_SNAPSHOT_DIR` moves just the snapshots dir — the pi-inspect
+  server reads the SAME variable, so set both together if you move it.
 - **Session-outline cache dedup**: pi's per-extension jiti loader gives each
   importing extension its own module instance of `_shared/session-history.ts`
   (breadcrumbs, reflect-skills, costs via cost-history). The outline cache

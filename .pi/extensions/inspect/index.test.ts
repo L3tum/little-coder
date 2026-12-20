@@ -15,12 +15,20 @@
  * requires that process to exit NATURALLY (no process.exit) — exactly the
  * property a print-mode subagent child needs.
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import {
+  describe,
+  expect,
+  it,
+  vi,
+  afterAll,
+  beforeEach,
+  afterEach,
+} from "vitest";
 
 // ---------------------------------------------------------------------------
 // Mocks for the session_shutdown auto-stop unit tests (below).
@@ -122,12 +130,114 @@ vi.mock("node:child_process", async (importOriginal) => {
   return { ...actual, spawnSync: vi.fn() };
 });
 
+// ---------------------------------------------------------------------------
+// Perf M1 seams: fs write spies (sync + async) and a counting fake package
+// manager, so the capture contract (off = zero writes; on = async +
+// coalesced writes + one discovery per process) is directly observable.
+// The real modules are spread through so every other path is unchanged.
+// ---------------------------------------------------------------------------
+const pkgMock = vi.hoisted(() => ({ resolveCount: 0 }));
+
+vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  class FakePackageManager {
+    // Counts the expensive package scan: the fix must pin this to at most
+    // ONE per process (per cwd), not one per capture.
+    async resolve() {
+      pkgMock.resolveCount++;
+      return { skills: [], prompts: [], extensions: [], themes: [] };
+    }
+  }
+  return {
+    ...actual,
+    DefaultPackageManager: FakePackageManager,
+    SettingsManager: { create: () => ({}) },
+  };
+});
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    // __real: delegate impls must be RE-ARMABLE after another describe's
+    // vi.restoreAllMocks() (see the file-level beforeEach below).
+    __real: actual,
+    writeFileSync: vi.fn((...args: Parameters<typeof actual.writeFileSync>) =>
+      actual.writeFileSync(...args),
+    ),
+  };
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    __real: actual,
+    writeFile: vi.fn((...args: Parameters<typeof actual.writeFile>) =>
+      actual.writeFile(...args),
+    ),
+    rename: vi.fn((...args: Parameters<typeof actual.rename>) =>
+      actual.rename(...args),
+    ),
+    mkdir: vi.fn((...args: Parameters<typeof actual.mkdir>) =>
+      actual.mkdir(...args),
+    ),
+  };
+});
+
+// The spies above are vi.fn WRAPPERS: a describe's vi.restoreAllMocks()
+// strips their delegate implementation, so every test re-arms it here
+// (runs before all describes' own beforeEach hooks).
+beforeEach(async () => {
+  const fsp = (await import("node:fs/promises")) as any;
+  const realP = fsp.__real;
+  for (const k of ["writeFile", "rename", "mkdir"] as const) {
+    if (typeof fsp[k]?.mockImplementation === "function")
+      fsp[k].mockImplementation((...a: unknown[]) => realP[k](...a));
+  }
+  const fsMod = (await import("node:fs")) as any;
+  const realS = fsMod.__real;
+  if (typeof fsMod.writeFileSync?.mockImplementation === "function")
+    fsMod.writeFileSync.mockImplementation((...a: unknown[]) =>
+      realS.writeFileSync(...a),
+    );
+});
+
+async function fsPromiseSpies() {
+  const fsp = await import("node:fs/promises");
+  return {
+    writeFile: fsp.writeFile as unknown as ReturnType<typeof vi.fn>,
+    rename: fsp.rename as unknown as ReturnType<typeof vi.fn>,
+    mkdir: fsp.mkdir as unknown as ReturnType<typeof vi.fn>,
+  };
+}
+
+async function fsSyncWriteSpy() {
+  const fs = await import("node:fs");
+  return fs.writeFileSync as unknown as ReturnType<typeof vi.fn>;
+}
+
 import inspectExtension, {
   startServer,
   SIGINT_GRACE_MS,
+  FLUSH_DEBOUNCE_MS,
+  MAX_SNAPSHOTS,
   __resetInspectForTests,
+  __drainForTests,
+  __getInspectState,
 } from "./index.ts";
 import { defaultOldSpaceMb } from "../_shared/process-policy.mjs";
+
+// One shared hermetic root for the whole file: the request watcher binds
+// to whichever inspect dir exists at FIRST in-process load, so that dir
+// must outlive every test in this file (per-test subdirs below are never
+// watched and are removed freely).
+const TEST_ROOT = mkdtempSync(join(tmpdir(), "lc-inspect-root-"));
+const SHARED_INSPECT_DIR = join(TEST_ROOT, "shared-inspect");
+
+afterAll(() => {
+  rmSync(TEST_ROOT, { recursive: true, force: true });
+});
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const extensionPath = fileURLToPath(new URL("./index.ts", import.meta.url));
@@ -162,7 +272,15 @@ describe("inspect extension process lifetime", () => {
         const proc = spawn(
           process.execPath,
           [childScript, extensionPath, repoRoot],
-          { stdio: ["ignore", "pipe", "pipe"] },
+          {
+            stdio: ["ignore", "pipe", "pipe"],
+            // Hermetic: the child's request watcher binds INSIDE the temp
+            // dir, never the real ~/.pi.
+            env: {
+              ...process.env,
+              LITTLE_CODER_INSPECT_DIR: join(dir, "inspect"),
+            },
+          },
         );
         let out = "";
         let err = "";
@@ -242,6 +360,19 @@ describe("pi-inspect auto-stop on session_shutdown", () => {
     }
   };
 
+  function savedEnv(): void {
+    envSaved.LITTLE_CODER_INSPECT_DIR = process.env.LITTLE_CODER_INSPECT_DIR;
+    envSaved.LITTLE_CODER_INSPECT_CAPTURE =
+      process.env.LITTLE_CODER_INSPECT_CAPTURE;
+  }
+  function restoreEnv(): void {
+    for (const [k, v] of Object.entries(envSaved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+  const envSaved: Record<string, string | undefined> = {};
+
   const portScanCalls = async () => {
     const cp = await import("node:child_process");
     const calls = (cp.spawnSync as any).mock.calls as Array<unknown[]>;
@@ -252,6 +383,9 @@ describe("pi-inspect auto-stop on session_shutdown", () => {
 
   beforeEach(() => {
     __resetInspectForTests();
+    savedEnv();
+    process.env.LITTLE_CODER_INSPECT_DIR = SHARED_INSPECT_DIR;
+    delete process.env.LITTLE_CODER_INSPECT_CAPTURE;
     mockState.portOpen = false;
     mockState.started.length = 0;
     mockState.lastChild = null;
@@ -268,6 +402,7 @@ describe("pi-inspect auto-stop on session_shutdown", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     __resetInspectForTests();
+    restoreEnv();
   });
 
   it("kills the recorded server (SIGINT, no escalation, no port scan) when this session started the server", async () => {
@@ -417,5 +552,222 @@ describe("pi-inspect auto-stop on session_shutdown", () => {
       if (saved === undefined) delete process.env.LITTLE_CODER_MAX_OLD_SPACE_MB;
       else process.env.LITTLE_CODER_MAX_OLD_SPACE_MB = saved;
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Perf M1 capture contract:
+// * OFF (default): an LLM request touches NOTHING — no JSON.stringify, no
+//   sync or async fs writes, no store traversal, no package discovery.
+// * ON (env opt-in OR any /inspect use): the hook keeps a REFERENCE and
+//   returns BEFORE any write lands; an N-request burst coalesces into one
+//   async write; index records evict at MAX_SNAPSHOTS; the package scan
+//   runs at most once per process.
+// ---------------------------------------------------------------------------
+describe("pi-inspect capture gating (Perf M1)", () => {
+  let handlers: Record<string, Array<(...args: any[]) => unknown>> = {};
+  let commands: Record<string, any> = {};
+  let testDir = "";
+  let spies: Awaited<ReturnType<typeof fsPromiseSpies>>;
+  let syncWrite: Awaited<ReturnType<typeof fsSyncWriteSpy>>;
+  const envSaved: Record<string, string | undefined> = {};
+
+  function makeCtx(sessionId: string, entries = 50) {
+    const store = Array.from({ length: entries }, (_, i) => ({
+      type: "message",
+      i,
+    }));
+    const getEntries = vi.fn(() => store);
+    const ctx: any = {
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getCwd: () => "/fake/cwd",
+        getSessionName: () => `name-${sessionId}`,
+        getEntries,
+      },
+      getModel: () => ({ id: "test-model" }),
+      getSystemPrompt: () => "sys",
+    };
+    return { ctx, getEntries };
+  }
+
+  function load() {
+    handlers = {};
+    commands = {};
+    const pi: any = {
+      on: (event: string, handler: any) => {
+        (handlers[event] ??= []).push(handler);
+      },
+      registerCommand: (name: string, def: any) => {
+        commands[name] = def;
+      },
+      registerTool: () => {},
+    };
+    inspectExtension(pi);
+  }
+
+  const tick = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  const snapFile = (id: string) => join(testDir, "snapshots", `${id}.json`);
+
+  beforeEach(async () => {
+    __resetInspectForTests();
+    envSaved.LITTLE_CODER_INSPECT_DIR = process.env.LITTLE_CODER_INSPECT_DIR;
+    envSaved.LITTLE_CODER_INSPECT_CAPTURE =
+      process.env.LITTLE_CODER_INSPECT_CAPTURE;
+    testDir = mkdtempSync(join(TEST_ROOT, "cap-"));
+    process.env.LITTLE_CODER_INSPECT_DIR = testDir;
+    delete process.env.LITTLE_CODER_INSPECT_CAPTURE;
+    pkgMock.resolveCount = 0;
+    spies = await fsPromiseSpies();
+    syncWrite = await fsSyncWriteSpy();
+    spies.writeFile.mockClear();
+    spies.rename.mockClear();
+    spies.mkdir.mockClear();
+    syncWrite.mockClear();
+    load();
+  });
+
+  afterEach(() => {
+    __resetInspectForTests();
+    for (const [k, v] of Object.entries(envSaved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(testDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  it("OFF (default): an LLM request serializes nothing, writes nothing, reads nothing", async () => {
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    const { ctx, getEntries } = makeCtx("sess-off", 5000);
+    const stringifyBefore = stringifySpy.mock.calls.length;
+
+    // The exact hot path: before_provider_request on every LLM call.
+    for (const h of handlers["before_provider_request"] ?? [])
+      h({ payload: { messages: new Array(1000).fill({ role: "user" }) } }, ctx);
+    await tick();
+
+    expect(stringifySpy.mock.calls.length).toBe(stringifyBefore); // no serialization
+    expect(getEntries).not.toHaveBeenCalled(); // store never traversed
+    expect(spies.writeFile).not.toHaveBeenCalled(); // no async writes
+    expect(spies.rename).not.toHaveBeenCalled();
+    expect(syncWrite).not.toHaveBeenCalled(); // no sync writes
+    expect(pkgMock.resolveCount).toBe(0); // no package discovery
+
+    // The session-lifecycle hooks are gated the same way.
+    const sf = spies.writeFile.mock.calls.length;
+    await (handlers["session_start"]?.[0] as any)({}, ctx);
+    await (handlers["before_agent_start"]?.[0] as any)(
+      { systemPromptOptions: { cwd: "/fake/cwd" } },
+      ctx,
+    );
+    await tick();
+    expect(spies.writeFile.mock.calls.length).toBe(sf);
+    expect(getEntries).not.toHaveBeenCalled();
+    expect(pkgMock.resolveCount).toBe(0);
+    expect(stringifySpy.mock.calls.length).toBe(stringifyBefore);
+  });
+
+  it("ON (env opt-in): references kept, writes deferred, burst coalesced", async () => {
+    process.env.LITTLE_CODER_INSPECT_CAPTURE = "1";
+    const { ctx } = makeCtx("sess-perf", 2000);
+    const payload = { marker: "live-ref", messages: [{ role: "user" }] };
+
+    for (let i = 0; i < 20; i++)
+      (handlers["before_provider_request"]?.[0] as any)({ payload }, ctx);
+
+    // The hook returned BEFORE any write landed (deferred, async):
+    expect(spies.writeFile).not.toHaveBeenCalled();
+    expect(spies.rename).not.toHaveBeenCalled();
+    // Reference, not an embedded serialized copy:
+    expect(
+      __getInspectState().sessionState.get("sess-perf")!.providerPayload,
+    ).toBe(payload);
+
+    await __drainForTests();
+
+    // 20 requests -> ONE coalesced snapshot + index write pair (plus the
+    // atomic-rename pair). Far fewer than N.
+    expect(spies.writeFile.mock.calls.length).toBeLessThanOrEqual(4);
+    const snap = JSON.parse(readFileSync(snapFile("sess-perf"), "utf8"));
+    expect(snap.providerPayload).toEqual(payload);
+    expect(snap.sessionEntries).toHaveLength(2000);
+    // The expensive package scan ran exactly once for the whole burst.
+    expect(pkgMock.resolveCount).toBe(1);
+
+    // …and stays cached across later requests (still one scan per process).
+    (handlers["before_provider_request"]?.[0] as any)({ payload }, ctx);
+    await __drainForTests();
+    expect(pkgMock.resolveCount).toBe(1);
+
+    // The debounce flush also fires on its own (no manual drain): the
+    // scheduled async write lands after FLUSH_DEBOUNCE_MS.
+    const w0 = spies.writeFile.mock.calls.length;
+    (handlers["before_provider_request"]?.[0] as any)({ payload }, ctx);
+    await new Promise((r) => setTimeout(r, FLUSH_DEBOUNCE_MS + 80));
+    expect(spies.writeFile.mock.calls.length).toBeGreaterThan(w0);
+  });
+
+  it("interest signal: any /inspect command use arms capture for later requests", async () => {
+    // No env opt-in — capture starts OFF.
+    const { ctx } = makeCtx("sess-engage");
+    (handlers["before_provider_request"]?.[0] as any)({ payload: 1 }, ctx);
+    await __drainForTests();
+    expect(spies.writeFile).not.toHaveBeenCalled(); // still off
+
+    // Drive the /inspect command once (here: `list`) — a viewer consumer.
+    const notify = vi.fn();
+    await commands.inspect.handler("list", {
+      ui: { notify },
+      sessionManager: { getSessionId: () => "sess-engage" },
+    });
+    expect(notify).toHaveBeenCalled();
+    expect(__getInspectState().engaged).toBe(true);
+
+    (handlers["before_provider_request"]?.[0] as any)(
+      { payload: { after: "engage" } },
+      ctx,
+    );
+    await __drainForTests();
+    expect(spies.writeFile).toHaveBeenCalled();
+    const snap = JSON.parse(readFileSync(snapFile("sess-engage"), "utf8"));
+    expect(snap.providerPayload).toEqual({ after: "engage" });
+  });
+
+  it("eviction: the index caps at MAX_SNAPSHOTS and evicted files are deleted", async () => {
+    process.env.LITTLE_CODER_INSPECT_CAPTURE = "1";
+    const n = MAX_SNAPSHOTS + 2;
+    for (let i = 0; i < n; i++) {
+      const { ctx } = makeCtx(`sess-e${i}`, 5);
+      await (handlers["session_start"]?.[0] as any)({}, ctx);
+      // distinct capturedAt per session → deterministic eviction order
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    const index = JSON.parse(
+      readFileSync(join(testDir, "snapshots", "index.json"), "utf8"),
+    ) as { sessions: Array<{ id: string }> };
+    expect(index.sessions).toHaveLength(MAX_SNAPSHOTS);
+    const ids = new Set(index.sessions.map((s) => s.id));
+    // the two OLDEST were evicted, newest MAX_SNAPSHOTS kept …
+    expect(ids.has("sess-e0")).toBe(false);
+    expect(ids.has("sess-e1")).toBe(false);
+    expect(ids.has(`sess-e${n - 1}`)).toBe(true);
+    // … and their snapshot files were unlinked (bounded disk growth).
+    for (const id of ["sess-e0", "sess-e1", `sess-e${n - 1}`]) {
+      const present = (() => {
+        try {
+          readFileSync(snapFile(id), "utf8");
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+      expect(present).toBe(ids.has(id));
+    }
+    // One package scan across ALL n captures.
+    expect(pkgMock.resolveCount).toBe(1);
   });
 });

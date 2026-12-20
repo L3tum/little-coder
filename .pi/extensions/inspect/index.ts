@@ -1,3 +1,31 @@
+// Perf M1 — capture model (see docs/architecture.md "pi-inspect capture
+// gating"):
+//
+// * GATE: per-event capture (session_start / before_agent_start /
+//   before_provider_request) does NOTHING unless capture is armed — either
+//   explicitly via `LITTLE_CODER_INSPECT_CAPTURE=1`, or implicitly by ANY
+//   use of the /inspect command in this process (the viewer consumer).
+//   Default per-LLM-request cost: a boolean check.
+// * REFERENCE, DON'T EMBED: the armed hot path stores object REFERENCES
+//   (payload, ctx) into the shared side-table and schedules a flush. No
+//   JSON.stringify, no fs, no package discovery runs inside the hook.
+// * ASYNC + COALESCED: serialization + writes happen on a debounced
+//   (~FLUSH_DEBOUNCE_MS) async flush chained through node:fs/promises —
+//   an N-request burst produces ONE snapshot write, not N. Durability
+//   traded: a hard crash can lose the last <FLUSH_DEBOUNCE_MS of captures
+//   (explicit /inspect actions still await their write; session_shutdown
+//   flushes before exit).
+// * CACHE: DefaultPackageManager.resolve (the expensive package scan)
+//   runs at most ONCE per process per cwd; toggles invalidate it.
+// * CAP: MAX_SNAPSHOTS index records on disk (oldest files unlinked) and
+//   MAX_TRACKED_SESSIONS in-memory capture states (oldest dropped).
+//
+// All mutable cross-cutting state lives on globalThis under
+// `__littleCoderInspectState` — the REQUIRED side-table pattern
+// (_shared/subprocess.ts, _shared/evidence-store.ts): pi's per-extension
+// jiti loader gives each importer its own module instance, so module-scope
+// state across that boundary is the documented bug class that has bitten
+// three times.
 import { spawnSync, type ChildProcess } from "node:child_process";
 import {
   mkdirSync,
@@ -10,6 +38,13 @@ import {
   writeFileSync,
   type FSWatcher,
 } from "node:fs";
+import {
+  mkdir as mkdirAsync,
+  readFile as readFileAsync,
+  rename as renameAsync,
+  unlink as unlinkAsync,
+  writeFile as writeFileAsync,
+} from "node:fs/promises";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import {
@@ -42,11 +77,42 @@ const serverPath = joinPath(inspectPackageRoot, "server.js");
 const port = 5462;
 const url = `http://localhost:${port}`;
 
-const INSPECT_DIR = joinPath(homedir(), ".pi", "agent", "inspect");
-const SNAP_DIR = joinPath(INSPECT_DIR, "snapshots");
-const INDEX_PATH = joinPath(SNAP_DIR, "index.json");
-const REQ_DIR = joinPath(INSPECT_DIR, "requests");
+// Paths resolve lazily (not at module load) so tests and users can
+// redirect the whole store: LITTLE_CODER_INSPECT_DIR moves the entire
+// inspect root; INSPECT_SNAPSHOT_DIR moves just the snapshots dir and is
+// honored for parity with pi-inspect's server (lib/snapshot.js reads the
+// same variable — the dashboard and this extension MUST agree on the root
+// or the UI shows stale data; both knobs are documented together in
+// docs/architecture.md).
+function inspectDir(): string {
+  return (
+    process.env.LITTLE_CODER_INSPECT_DIR ||
+    joinPath(homedir(), ".pi", "agent", "inspect")
+  );
+}
+function snapDir(): string {
+  return (
+    process.env.INSPECT_SNAPSHOT_DIR || joinPath(inspectDir(), "snapshots")
+  );
+}
+function indexPath(): string {
+  return joinPath(snapDir(), "index.json");
+}
+function reqDir(): string {
+  return joinPath(inspectDir(), "requests");
+}
 const REQ_STALE_MS = 60 * 60 * 1000; // 1 hour
+
+// Documented eviction caps (Perf M1 memory-growth half):
+// - MAX_SNAPSHOTS: newest-N index records kept on disk; evicted sessions'
+//   snapshot files are unlinked.
+// - MAX_TRACKED_SESSIONS: in-memory per-session capture states (payload
+//   references!) kept live; oldest evicted first.
+export const MAX_SNAPSHOTS = 20;
+export const MAX_TRACKED_SESSIONS = 16;
+// Debounce window for the coalesced async flush: an N-request burst within
+// this window serializes + writes ONCE. Exported so tests pin coalescing.
+export const FLUSH_DEBOUNCE_MS = 250;
 // Grace between the session_shutdown SIGINT and the SIGKILL escalation —
 // exported so tests can fast-forward the fixed window under fake timers.
 export const SIGINT_GRACE_MS = 500;
@@ -138,12 +204,16 @@ type IndexEntry = {
   capturedAt: number;
 };
 
+function parseIndex(raw: string): IndexEntry[] {
+  const parsed = JSON.parse(raw) as { sessions?: IndexEntry[] };
+  return Array.isArray(parsed.sessions) ? parsed.sessions : [];
+}
+
+// Sync read stays for the explicit `/inspect list` command (a user action,
+// not the hot path). The hot persistence path below is async.
 function readIndex(): IndexEntry[] {
   try {
-    const parsed = JSON.parse(readFileSync(INDEX_PATH, "utf8")) as {
-      sessions?: IndexEntry[];
-    };
-    return Array.isArray(parsed.sessions) ? parsed.sessions : [];
+    return parseIndex(readFileSync(indexPath(), "utf8"));
   } catch (e: unknown) {
     const code =
       e instanceof Error ? (e as NodeJS.ErrnoException).code : undefined;
@@ -155,28 +225,62 @@ function readIndex(): IndexEntry[] {
   }
 }
 
-function writeIndex(entries: IndexEntry[]): void {
-  mkdirSync(SNAP_DIR, { recursive: true });
-  writeFileSync(
-    INDEX_PATH,
-    JSON.stringify({ sessions: entries }, null, 2),
+/**
+ * Async, atomic (tmp+rename), capped index upsert. Eviction: keep the
+ * MAX_SNAPSHOTS newest records; unlink the snapshot files of the rest —
+ * this is the documented bound on disk growth.
+ */
+async function upsertIndexAsync(entry: IndexEntry): Promise<void> {
+  const dir = snapDir();
+  await mkdirAsync(dir, { recursive: true });
+  let list: IndexEntry[] = [];
+  try {
+    list = parseIndex(await readFileAsync(indexPath(), "utf8"));
+  } catch (e: unknown) {
+    const code =
+      e instanceof Error ? (e as NodeJS.ErrnoException).code : undefined;
+    if (code !== "ENOENT")
+      console.warn(
+        `pi-inspect: read index: ${e instanceof Error ? e.message : String(e)}`,
+      );
+  }
+  list = list.filter((e) => e.id !== entry.id);
+  list.push(entry);
+  list.sort((a, b) => b.capturedAt - a.capturedAt);
+  const evicted = list.slice(MAX_SNAPSHOTS);
+  list = list.slice(0, MAX_SNAPSHOTS);
+  for (const gone of evicted) {
+    try {
+      await unlinkAsync(joinPath(dir, `${sanitize(gone.id)}.json`));
+    } catch {
+      /* already gone */
+    }
+  }
+  const path = indexPath();
+  await writeFileAsync(
+    `${path}.tmp`,
+    JSON.stringify({ sessions: list }, null, 2),
     "utf8",
   );
+  await renameAsync(`${path}.tmp`, path);
 }
 
-function upsertIndex(entry: IndexEntry): void {
-  const list = readIndex().filter((e) => e.id !== entry.id);
-  list.push(entry);
-  writeIndex(list);
-}
-
-function writeSnapshot(id: string, snapshot: unknown): void {
-  mkdirSync(SNAP_DIR, { recursive: true });
-  writeFileSync(
-    joinPath(SNAP_DIR, `${sanitize(id)}.json`),
+/** Async, atomic snapshot write (serialization happens HERE, at flush time — never in the hook). */
+async function persistSnapshot(
+  id: string,
+  snapshot: unknown,
+  entry: Omit<IndexEntry, "capturedAt"> & { capturedAt: number },
+): Promise<void> {
+  const dir = snapDir();
+  await mkdirAsync(dir, { recursive: true });
+  const path = joinPath(dir, `${sanitize(id)}.json`);
+  await writeFileAsync(
+    `${path}.tmp`,
     JSON.stringify(snapshot, null, 2),
     "utf8",
   );
+  await renameAsync(`${path}.tmp`, path);
+  await upsertIndexAsync(entry);
 }
 
 type DisabledKind = "command" | "prompt" | "skill" | "extension" | "theme";
@@ -290,29 +394,64 @@ function buildItemFromResource(
 }
 
 type ResourceListing = { disabled: DisabledItem[]; pending: DisabledItem[] };
+type ResolvedBundle = Partial<Record<ResourceKind, ResolvedResource[]>>;
 
-async function discoverFromPackages(
-  cwd: string | null,
-  activePaths: Set<string>,
-): Promise<ResourceListing> {
-  const sessionCwd = cwd ?? process.cwd();
-  const sm = SettingsManager.create(sessionCwd, AGENT_DIR);
+/**
+ * The expensive package scan, memoized ONCE per process per cwd in the
+ * globalThis side-table (Perf M1: it used to run on EVERY capture —
+ * i.e. every LLM request). A failed resolve is NOT cached (the next
+ * capture retries). `invalidateDiscoveryCache()` drops the cache after a
+ * settings toggle so the next capture sees the fresh resolution.
+ */
+function resolvePackagesOnce(cwd: string): Promise<ResolvedBundle | null> {
+  const st = inspectState();
+  let p = st.discoveryCache.get(cwd);
+  if (!p) {
+    p = doResolvePackages(cwd).then((r) => {
+      if (r === null) st.discoveryCache.delete(cwd);
+      return r;
+    });
+    st.discoveryCache.set(cwd, p);
+  }
+  return p;
+}
+
+async function doResolvePackages(cwd: string): Promise<ResolvedBundle | null> {
+  const sm = SettingsManager.create(cwd, AGENT_DIR);
   const pm = new DefaultPackageManager({
-    cwd: sessionCwd,
+    cwd,
     agentDir: AGENT_DIR,
     settingsManager: sm,
   });
-  let resolved;
   try {
-    resolved = await pm.resolve(async () => "skip");
+    return (await pm.resolve(async () => "skip")) as ResolvedBundle;
   } catch (e: unknown) {
     console.warn(
       `pi-inspect: package resolve failed: ${
         e instanceof Error ? e.message : String(e)
       }`,
     );
-    return { disabled: [], pending: [] };
+    return null;
   }
+}
+
+/** Drop the per-process package-resolution cache (after a settings toggle). */
+function invalidateDiscoveryCache(): void {
+  inspectState().discoveryCache.clear();
+}
+
+/**
+ * Cheap derivation over the CACHED resolution: only the disabled/pending
+ * sets (activePaths-dependent) are recomputed per capture; the resolve
+ * itself happens at most once per process.
+ */
+async function discoverFromPackages(
+  cwd: string | null,
+  activePaths: Set<string>,
+): Promise<ResourceListing> {
+  const sessionCwd = cwd ?? process.cwd();
+  const resolved = await resolvePackagesOnce(sessionCwd);
+  if (!resolved) return { disabled: [], pending: [] };
 
   const disabledByPath = new Map<string, DisabledItem>();
   const pendingByPath = new Map<string, DisabledItem>();
@@ -320,7 +459,7 @@ async function discoverFromPackages(
   // Extensions register tools at different paths, themes don't appear as commands at all.
   const PENDABLE: ReadonlySet<ResourceKind> = new Set(["skills", "prompts"]);
   for (const kind of RESOURCE_KINDS) {
-    const list = resolved[kind] as ResolvedResource[];
+    const list = (resolved[kind] ?? []) as ResolvedResource[];
     for (const r of list) {
       const item = buildItemFromResource(kind, r, sessionCwd);
       if (!r.enabled) {
@@ -354,19 +493,20 @@ function normPath(p: string): string {
 }
 
 function ensureReqDir(): void {
-  mkdirSync(REQ_DIR, { recursive: true });
+  mkdirSync(reqDir(), { recursive: true });
 }
 
 function sweepStaleRequests(): void {
+  const dir = reqDir();
   let entries: string[];
   try {
-    entries = readdirSync(REQ_DIR);
+    entries = readdirSync(dir);
   } catch {
     return;
   }
   const now = Date.now();
   for (const f of entries) {
-    const full = joinPath(REQ_DIR, f);
+    const full = joinPath(dir, f);
     try {
       const st = statSync(full);
       if (now - st.mtimeMs > REQ_STALE_MS) unlinkSync(full);
@@ -483,9 +623,157 @@ type SessionCaptureState = {
 };
 
 let lastCtx: ExtensionContext | null = null;
-const captureStateBySession = new Map<string, SessionCaptureState>();
 let reqWatcher: FSWatcher | null = null;
 const recentlyHandled = new Set<string>();
+
+// ---------------------------------------------------------------------------
+// Shared mutable state: the globalThis side-table (REQUIRED repo pattern —
+// see the file header and _shared/subprocess.ts / _shared/evidence-store.ts:
+// pi's per-extension jiti loader hands each importer its own module
+// instance, so module-scope state is silently per-copy).
+// ---------------------------------------------------------------------------
+const INSPECT_STATE_GLOBAL_KEY = "__littleCoderInspectState";
+
+type InspectSharedState = {
+  /** Any /inspect command use in this process flips this — the "a viewer
+   * consumer exists" interest signal that arms per-event capture. */
+  engaged: boolean;
+  /** Latest references (never serialized copies) per session id. */
+  sessionState: Map<string, SessionCaptureState>;
+  /** Sessions with an unwritten capture; the flush drains this. */
+  dirty: Map<string, SnapshotContext>;
+  flushTimer: ReturnType<typeof setTimeout> | null;
+  /** Package resolution memo, keyed by cwd (once per process). */
+  discoveryCache: Map<string, Promise<ResolvedBundle | null>>;
+};
+
+function inspectState(): InspectSharedState {
+  const g = globalThis as Record<string, unknown>;
+  let st = g[INSPECT_STATE_GLOBAL_KEY] as InspectSharedState | undefined;
+  if (
+    !st ||
+    !(st.sessionState instanceof Map) ||
+    !(st.dirty instanceof Map) ||
+    !(st.discoveryCache instanceof Map)
+  ) {
+    st = {
+      engaged: false,
+      sessionState: new Map(),
+      dirty: new Map(),
+      flushTimer: null,
+      discoveryCache: new Map(),
+    };
+    g[INSPECT_STATE_GLOBAL_KEY] = st;
+  }
+  return st;
+}
+
+/**
+ * Test hook: the shared backing state — the identical object stored on
+ * `globalThis.__littleCoderInspectState` (same seam as
+ * `__getEvidenceStore()` / `__getSubprocessRegistry()`).
+ */
+export function __getInspectState(): InspectSharedState {
+  return inspectState();
+}
+
+/** Env opt-in: LITTLE_CODER_INSPECT_CAPTURE=1 (0/false/off/no disable). */
+function envCaptureOptIn(): boolean {
+  const v = process.env.LITTLE_CODER_INSPECT_CAPTURE;
+  if (v === undefined) return false;
+  const s = v.trim().toLowerCase();
+  return s !== "" && s !== "0" && s !== "false" && s !== "off" && s !== "no";
+}
+
+/**
+ * Capture is armed by EXPLICIT OPT-IN (env) or by IMPLICIT INTEREST (any
+ * /inspect command use in this process). Default: disabled — the hooks
+ * then do zero serialization and zero fs work (Perf M1 fix).
+ */
+function captureEnabled(): boolean {
+  return envCaptureOptIn() || inspectState().engaged;
+}
+
+function stateForSession(id: string): SessionCaptureState {
+  const st = inspectState();
+  let state = st.sessionState.get(id);
+  if (!state) {
+    state = {};
+    st.sessionState.set(id, state);
+    // In-memory cap (payloads are retained by reference — dropping the
+    // oldest tracked sessions bounds that growth, Perf M1).
+    while (st.sessionState.size > MAX_TRACKED_SESSIONS) {
+      const oldest = st.sessionState.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      st.sessionState.delete(oldest);
+      st.dirty.delete(oldest);
+    }
+  }
+  return state;
+}
+
+function dropSessionCaptureState(id: string): void {
+  const st = inspectState();
+  st.sessionState.delete(id);
+  st.dirty.delete(id);
+}
+
+// ---------------------------------------------------------------------------
+// Coalesced async flush. Hooks only ever store references and (re)arm one
+// unref'd debounce timer; serialization + writes happen on the flush chain
+// via node:fs/promises — never synchronously inside an event handler. An
+// N-request burst inside the debounce window produces ONE write per session.
+// ---------------------------------------------------------------------------
+let flushChain: Promise<unknown> = Promise.resolve();
+
+function scheduleAutoCapture(ctx: SnapshotContext, id: string): void {
+  const st = inspectState();
+  st.dirty.set(id, ctx);
+  if (st.flushTimer) return; // one pending flush covers the whole burst
+  const t = setTimeout(() => {
+    st.flushTimer = null;
+    void flushDirtyCaptures();
+  }, FLUSH_DEBOUNCE_MS);
+  // Never pin the event loop (print-mode subagent children must exit; same
+  // contract as the request watcher below).
+  t.unref();
+  st.flushTimer = t;
+}
+
+function flushDirtyCaptures(): Promise<unknown> {
+  flushChain = flushChain.then(async () => {
+    const st = inspectState();
+    const pending = [...st.dirty.entries()];
+    st.dirty.clear();
+    for (const [, ctx] of pending) {
+      try {
+        await captureSnapshot(ctx);
+      } catch (e: unknown) {
+        console.warn(
+          `pi-inspect: provider snapshot failed: ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        );
+      }
+    }
+  });
+  return flushChain;
+}
+
+/** Cancel any pending debounce timer and await all queued writes. */
+async function flushPendingCaptures(): Promise<void> {
+  const st = inspectState();
+  if (st.flushTimer) {
+    clearTimeout(st.flushTimer);
+    st.flushTimer = null;
+  }
+  await flushDirtyCaptures();
+}
+
+/** Test hook: deterministically drain the coalesced write queue. */
+export async function __drainForTests(): Promise<void> {
+  await flushPendingCaptures();
+}
 
 async function handleRequestFile(full: string): Promise<void> {
   if (recentlyHandled.has(full)) return;
@@ -520,6 +808,11 @@ async function handleRequestFile(full: string): Promise<void> {
     try {
       unlinkSync(full);
     } catch {}
+    // The settings just changed: drop the per-process resolution memo so
+    // the re-capture below reflects the toggle. A toggle request file IS an
+    // interest signal (a dashboard drove it), so this re-capture is
+    // deliberate and not gated on `captureEnabled()`.
+    invalidateDiscoveryCache();
     if (lastCtx) await captureSnapshot(lastCtx);
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : String(e);
@@ -535,22 +828,23 @@ async function handleRequestFile(full: string): Promise<void> {
 }
 
 function setupRequestWatcher(): void {
+  const dir = reqDir();
   ensureReqDir();
   sweepStaleRequests();
   // Drain orphans at startup
   try {
-    for (const f of readdirSync(REQ_DIR)) {
+    for (const f of readdirSync(dir)) {
       if (f.endsWith(".err.json") || !f.endsWith(".json")) continue;
-      void handleRequestFile(joinPath(REQ_DIR, f));
+      void handleRequestFile(joinPath(dir, f));
     }
   } catch {}
   if (reqWatcher) return;
   try {
-    reqWatcher = fsWatch(REQ_DIR, (_event, filename) => {
+    reqWatcher = fsWatch(dir, (_event, filename) => {
       if (!filename) return;
       const name = String(filename);
       if (!name.endsWith(".json") || name.endsWith(".err.json")) return;
-      const full = joinPath(REQ_DIR, name);
+      const full = joinPath(dir, name);
       try {
         statSync(full);
       } catch {
@@ -565,6 +859,12 @@ function setupRequestWatcher(): void {
     // interactive session has other ref'd handles) but cannot keep a
     // print-mode child alive after its work is done.
     reqWatcher.unref();
+    // A requests dir deleted out from under the watcher (cleanup, tests)
+    // emits 'error' on the FSWatcher — without a listener that is an
+    // uncaught exception in EVERY pi process that loaded this extension.
+    reqWatcher.on("error", () => {
+      reqWatcher = null;
+    });
   } catch (e: unknown) {
     console.warn(
       `pi-inspect: request watcher failed: ${
@@ -572,19 +872,6 @@ function setupRequestWatcher(): void {
       }`,
     );
   }
-}
-
-function stateForSession(id: string): SessionCaptureState {
-  let state = captureStateBySession.get(id);
-  if (!state) {
-    state = {};
-    captureStateBySession.set(id, state);
-  }
-  return state;
-}
-
-function clearSessionCaptureState(id: string): void {
-  captureStateBySession.set(id, {});
 }
 
 /**
@@ -661,8 +948,7 @@ async function captureSnapshot(
     capturedAt,
   };
   try {
-    writeSnapshot(id, snap);
-    upsertIndex({ id, cwd, name, model, capturedAt });
+    await persistSnapshot(id, snap, { id, cwd, name, model, capturedAt });
   } catch (e: unknown) {
     console.warn(
       `pi-inspect: snapshot write failed: ${
@@ -782,12 +1068,21 @@ async function stopServer(
   notify("pi-inspect stopped");
 }
 
-/** Test hook: reset the auto-stop bookkeeping (session_shutdown tests). */
+/** Test hook: reset the auto-stop + capture bookkeeping (unit tests). */
 export function __resetInspectForTests(): void {
   child = null;
   lastStderr = "";
   startedChild = null;
   starting = null;
+  const st = inspectState();
+  st.engaged = false;
+  if (st.flushTimer) {
+    clearTimeout(st.flushTimer);
+    st.flushTimer = null;
+  }
+  st.dirty.clear();
+  st.sessionState.clear();
+  st.discoveryCache.clear();
 }
 
 const SUBCOMMANDS = [
@@ -818,6 +1113,8 @@ function showHelp(notify: (m: string, l?: "info" | "error") => void) {
       "",
       "Bare `/inspect` ensures the server is running and opens the current session.",
       "`/inspect <sessionId>` opens a specific past session.",
+      "Using /inspect also enables live per-request capture in this process;",
+      "force it from the start with LITTLE_CODER_INSPECT_CAPTURE=1.",
     ].join("\n"),
   );
 }
@@ -825,16 +1122,21 @@ function showHelp(notify: (m: string, l?: "info" | "error") => void) {
 export default function inspectExtension(pi: ExtensionAPI) {
   piRef = pi;
   setupRequestWatcher();
+  // All three event hooks are gated on `captureEnabled()` (Perf M1): with
+  // nobody consuming the data, the per-LLM-request cost is a boolean test
+  // — no serialization, no fs, no package discovery, no store traversal.
   pi.on("session_start", async (_event, ctx) => {
     lastCtx = ctx;
     const id = ctx.sessionManager?.getSessionId?.();
-    if (id) clearSessionCaptureState(id);
+    if (id) dropSessionCaptureState(id);
+    if (!captureEnabled()) return;
     await captureSnapshot(ctx);
   });
   // session_start fires before all extensions register their tools/commands.
   // before_agent_start fires after the user's first prompt with the fully assembled state — re-capture then.
   pi.on("before_agent_start", async (event, ctx) => {
     lastCtx = ctx;
+    if (!captureEnabled()) return;
     const id = ctx.sessionManager?.getSessionId?.();
     if (id) {
       const state = stateForSession(id);
@@ -845,15 +1147,14 @@ export default function inspectExtension(pi: ExtensionAPI) {
   });
   pi.on("before_provider_request", (event, ctx) => {
     lastCtx = ctx;
+    if (!captureEnabled()) return;
     const id = ctx.sessionManager?.getSessionId?.();
-    if (id) stateForSession(id).providerPayload = event.payload;
-    void captureSnapshot(ctx).catch((e: unknown) => {
-      console.warn(
-        `pi-inspect: provider snapshot failed: ${
-          e instanceof Error ? e.message : String(e)
-        }`,
-      );
-    });
+    if (!id) return;
+    // Hot path: store the payload REFERENCE and schedule a debounced
+    // async flush. Nothing is serialized or written here; a burst of N
+    // requests coalesces into one write (see flushDirtyCaptures).
+    stateForSession(id).providerPayload = event.payload;
+    scheduleAutoCapture(ctx, id);
   });
 
   // Auto-stop on session end: kill ONLY the server this session spawned
@@ -861,6 +1162,15 @@ export default function inspectExtension(pi: ExtensionAPI) {
   // an externally started :5462 server is never touched. Manual /inspect
   // stop keeps the port-scan backstop.
   pi.on("session_shutdown", async () => {
+    // Durability boundary: drain the coalesced capture queue before exit
+    // (a crash BEFORE this point can lose the last <FLUSH_DEBOUNCE_MS of
+    // captures — the trade made for async writes), then release this
+    // session's tracked state (memory cap).
+    try {
+      await flushPendingCaptures();
+    } catch {}
+    const sid = lastCtx?.sessionManager?.getSessionId?.();
+    if (sid) dropSessionCaptureState(sid);
     const proc = startedChild;
     startedChild = null;
     if (!proc) return; // nothing spawned, or the server already exited (the
@@ -932,6 +1242,9 @@ export default function inspectExtension(pi: ExtensionAPI) {
     },
     handler: async (args, ctx) => {
       lastCtx = ctx;
+      // Interest signal: anyone driving /inspect in this process is a
+      // consumer — arm per-event capture for the rest of the session.
+      inspectState().engaged = true;
       const notify = (m: string, l: "info" | "error" = "info") =>
         ctx.ui.notify(m, l);
       const tokens = args.trim().split(/\s+/).filter(Boolean);
