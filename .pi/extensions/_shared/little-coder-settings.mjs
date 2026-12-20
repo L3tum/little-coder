@@ -101,10 +101,56 @@ export function pkgSettingsRoot() {
 /**
  * Read one settings file. Returns null when the file is missing, malformed,
  * or has no usable `little_coder` object — never throws.
+ *
+ * Freshness-cached (same convention as `globalSettingsDocCache` below, and
+ * the reason `resolveLittleCoderSettings` can claim "edits apply next
+ * turn" without re-parsing on every tool_call):
+ *   - path-keyed Map, so a PI_CODING_AGENT_DIR / LITTLE_CODER_PKG_ROOT
+ *     change between calls is a miss (never a cross-env stale hit);
+ *   - EVERY call pays exactly one lstat (`fileFreshnessKey`, mtime-ns +
+ *     size). A hit requires the key to match, so any external rewrite of
+ *     the file (different bytes, size, or mtime-ns) forces a fresh
+ *     read+parse on the very next call — a stale scope value cannot outlive
+ *     one call. This is load-bearing for security: permission-gate's
+ *     allow/deny prefixes come through here, so a settings file flipped by
+ *     another process takes effect immediately, while unchanged files are
+ *     served without open()/read()/JSON.parse().
+ *   - a missing/unstatable file returns null on the lstat alone (same
+ *     result as the former `existsSync` check — lstat fails wherever
+ *     existsSync's stat-based probe does too, e.g. an unreadable parent
+ *     dir) and is never cached;
+ *   - malformed / non-object documents are never cached (fresh re-read
+ *     every call, as before, so a healed file is picked up immediately).
+ * Cache-hit results are returned VERBATIM (by reference): callers must
+ * treat `namespace` / `defaultProjectTrust` as read-only (same contract as
+ * `readGlobalSettingsDoc`'s document).
  * @param {string} path
  * @returns {{namespace: Record<string, unknown> | null, defaultProjectTrust: string | null} | null}
  */
 export function readLittleCoderScope(path) {
+  const key = fileFreshnessKey(path);
+  if (key === null) return null; // missing / unstatable: null, not cached
+  const hit = littleCoderScopeCache.get(path);
+  if (hit && hit.key === key) return hit.result;
+  const result = readLittleCoderScopeUncached(path);
+  if (result !== null) littleCoderScopeCache.set(path, { key, result });
+  return result;
+}
+
+/**
+ * The scope freshness cache. See `readLittleCoderScope` for the invalidation
+ * story (lstat mtime-ns+size key, checked on every read).
+ */
+const littleCoderScopeCache = new Map();
+
+/**
+ * Read + parse one settings file with no caching (the pre-cache body of
+ * `readLittleCoderScope`, kept verbatim so the cache only adds a key check
+ * in front of identical read/validate logic).
+ * @param {string} path
+ * @returns {{namespace: Record<string, unknown> | null, defaultProjectTrust: string | null} | null}
+ */
+function readLittleCoderScopeUncached(path) {
   if (!existsSync(path)) return null;
   let raw;
   try {
@@ -123,6 +169,16 @@ export function readLittleCoderScope(path) {
     namespace,
     defaultProjectTrust: typeof dpt === "string" && dpt.length > 0 ? dpt : null,
   };
+}
+
+/**
+ * Test helper: drop the little_coder scope freshness cache so the next read
+ * re-reads disk. Needed only by tests that rewrite a scope file with
+ * byte-identical mtime-ns AND size (a real edit changes the key on its
+ * own); mirrors `clearGlobalSettingsDocCache`.
+ */
+export function clearLittleCoderScopeCache() {
+  littleCoderScopeCache.clear();
 }
 
 /**
@@ -152,8 +208,12 @@ export function mergeNamespaces(project, global, pkg) {
 
 /**
  * Resolve the `little_coder` namespace with project → global → pkg precedence.
- * `cwd` defaults to process.cwd(). Unmemoized — every call re-reads the three
- * files, so settings edits apply mid-session on the next turn/operation.
+ * `cwd` defaults to process.cwd(). Per-file freshness-cached via
+ * `readLittleCoderScope`: every call lstats the three files, and a file
+ * unchanged since the last read (same mtime-ns + size key) is served from
+ * the parse cache — so settings edits STILL apply mid-session on the next
+ * turn/operation (any rewrite changes the key → fresh read), while steady-
+ * state calls pay 3 lstats instead of 3 open/read/parse cycles.
  * @param {string} [cwd]
  * @returns {{merged: Record<string, unknown>, project: Record<string, unknown> | null, global: Record<string, unknown> | null, pkg: Record<string, unknown> | null, defaultProjectTrust: string | null}}
  */

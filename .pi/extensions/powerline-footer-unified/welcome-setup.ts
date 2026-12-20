@@ -3,8 +3,8 @@ import type { KeybindingsManager, TUI } from "@earendil-works/pi-tui";
 import {
   WelcomeComponent,
   WelcomeHeader,
-  discoverLoadedCounts,
-  getRecentSessions,
+  discoverLoadedCountsCached,
+  getRecentSessionsCached,
 } from "./welcome.ts";
 import { isRecord } from "./gather.ts";
 import type { WelcomeDismissScheduler } from "./welcome-dismiss.ts";
@@ -54,8 +54,10 @@ export function createWelcomeSetup(
   function setupHeader(ctx: PowerlineCtx) {
     const modelName = ctx.model?.name || ctx.model?.id || "No model";
     const providerName = ctx.model?.provider || "Unknown";
-    const loadedCounts = discoverLoadedCounts();
-    const recentSessions = getRecentSessions(3);
+    // TTL-cached sweeps (welcome.ts): shared with the branding header and
+    // the overlay, so the startup header costs at most one sweep per window.
+    const loadedCounts = discoverLoadedCountsCached();
+    const recentSessions = getRecentSessionsCached(3);
 
     const header = new WelcomeHeader(
       modelName,
@@ -80,8 +82,6 @@ export function createWelcomeSetup(
   function setupOverlay(ctx: PowerlineCtx) {
     const modelName = ctx.model?.name || ctx.model?.id || "No model";
     const providerName = ctx.model?.provider || "Unknown";
-    const loadedCounts = discoverLoadedCounts();
-    const recentSessions = getRecentSessions(3);
 
     const overlaySessionGeneration = state.sessionGeneration;
 
@@ -97,6 +97,10 @@ export function createWelcomeSetup(
         return;
       }
 
+      // Sweeps DEFERRED past the early-return guards: a suppressed overlay
+      // pays zero filesystem-sweep cost (TTL-cached for the shown case).
+      const loadedCounts = discoverLoadedCountsCached();
+      const recentSessions = getRecentSessionsCached(3);
       const sessionEvents = ctx.sessionManager?.getBranch?.() ?? [];
       const hasActivity = sessionEvents.some((entry: unknown) => {
         if (!isRecord(entry)) return false;

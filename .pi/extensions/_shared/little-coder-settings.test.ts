@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   mkdtempSync,
   mkdirSync,
@@ -9,6 +9,25 @@ import {
   statSync,
   utimesSync,
 } from "node:fs";
+// Pass-through node:fs counters (repo idiom: _shared/webui-parent-pid.test.ts)
+// so the scope-cache tests can PROVE the cache prevents repeated reads:
+// N reads of an unchanged file → 1 readFileSync; any rewrite → re-read.
+const fsOpCounts = vi.hoisted(() => ({ readFileSync: 0, existsSync: 0 }));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    readFileSync: ((...args: Parameters<typeof actual.readFileSync>) => {
+      fsOpCounts.readFileSync++;
+      return actual.readFileSync(...args);
+    }) as typeof actual.readFileSync,
+    existsSync: ((...args: Parameters<typeof actual.existsSync>) => {
+      fsOpCounts.existsSync++;
+      return actual.existsSync(...args);
+    }) as typeof actual.existsSync,
+  };
+});
+
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import lockfile from "proper-lockfile";
@@ -17,6 +36,7 @@ import {
   mergeNamespaces,
   pkgSettingsRoot,
   readLittleCoderScope,
+  clearLittleCoderScopeCache,
   resolveKey,
   resolveLittleCoderSettings,
   updateGlobalSettings,
@@ -208,6 +228,107 @@ describe("resolveLittleCoderSettings", () => {
 describe("readLittleCoderScope", () => {
   it("returns null for missing files", () => {
     expect(readLittleCoderScope(join(mkTmp("x"), "nope.json"))).toBeNull();
+  });
+
+  it("cache: N reads of an UNCHANGED file pay ONE read + ONE parse", () => {
+    // N evaluations of an unchanged settings file must not re-read/re-parse
+    // (the per-bash-tool_call hot path). Freshness check is an lstat the
+    // counters here do not even track — only read/exists are asserted.
+    const p = join(mkTmp("agent"), "settings.json");
+    writeJson(p, { little_coder: { bash_allow: ["make "] } });
+    clearLittleCoderScopeCache();
+    fsOpCounts.readFileSync = 0;
+    fsOpCounts.existsSync = 0;
+    const first = readLittleCoderScope(p);
+    for (let i = 0; i < 4; i++) expect(readLittleCoderScope(p)).toBe(first);
+    expect(first).toEqual({
+      namespace: { bash_allow: ["make "] },
+      defaultProjectTrust: null,
+    });
+    expect(fsOpCounts.readFileSync).toBe(1); // first call only; hits skip it
+    expect(fsOpCounts.existsSync).toBe(1); // first call only; hits skip it
+  });
+
+  it("cache: a rewrite (same size, pinned LATER mtime) forces a re-read", () => {
+    // The freshness key is mtime-ns + size; same-size documents invalidate
+    // ONLY via mtime, so both mtimes are pinned to deterministic distinct
+    // integer seconds (same convention as the readGlobalSettingsDoc tests).
+    const p = join(mkTmp("agent"), "settings.json");
+    writeJson(p, { little_coder: { max_concurrency: 2 } });
+    utimesSync(p, 1700000000, 1700000000);
+    clearLittleCoderScopeCache();
+    expect(readLittleCoderScope(p)?.namespace?.max_concurrency).toBe(2);
+    fsOpCounts.readFileSync = 0;
+    writeJson(p, { little_coder: { max_concurrency: 2 } }); // same bytes
+    utimesSync(p, 1700000000, 1700000000); // same key → guaranteed hit
+    expect(readLittleCoderScope(p)).not.toBeNull();
+    expect(fsOpCounts.readFileSync).toBe(0); // unchanged file: no re-read
+    writeJson(p, { little_coder: { max_concurrency: 3 } }); // same SIZE…
+    utimesSync(p, 1700000010, 1700000010); // …but a later mtime
+    expect(readLittleCoderScope(p)?.namespace?.max_concurrency).toBe(3);
+    expect(fsOpCounts.readFileSync).toBe(1); // key changed → exactly one re-read
+  });
+
+  it("security: an external rewrite of security.prefixes applies NEXT read", () => {
+    // Stale reads are impossible for the values permission-gate's allow/deny
+    // decisions consume: another process flipping prefixes mid-session
+    // changes mtime+size → the very next read returns the NEW bytes.
+    const p = join(mkTmp("cwd"), ".pi", "settings.json");
+    writeJson(p, {
+      little_coder: { security: { prefixes: { "make ": "allow" } } },
+    });
+    clearLittleCoderScopeCache();
+    expect(
+      (readLittleCoderScope(p)!.namespace!.security as Record<string, unknown>)
+        .prefixes,
+    ).toEqual({ "make ": "allow" });
+    writeJson(p, {
+      little_coder: { security: { prefixes: { "curl ": "deny" } } },
+    });
+    expect(
+      (readLittleCoderScope(p)!.namespace!.security as Record<string, unknown>)
+        .prefixes,
+    ).toEqual({ "curl ": "deny" });
+  });
+
+  it("cache: a missing file is never cached (a created file is picked up)", () => {
+    const p = join(mkTmp("agent"), "settings.json");
+    clearLittleCoderScopeCache();
+    fsOpCounts.readFileSync = 0;
+    expect(readLittleCoderScope(p)).toBeNull();
+    expect(readLittleCoderScope(p)).toBeNull();
+    // Missing files short-circuit on the lstat alone — no open attempts.
+    expect(fsOpCounts.readFileSync).toBe(0);
+    writeJson(p, { little_coder: { max_concurrency: 4 } });
+    expect(readLittleCoderScope(p)?.namespace?.max_concurrency).toBe(4);
+  });
+
+  it("cache: a malformed file is never cached (a healed file is picked up)", () => {
+    const p = join(mkTmp("agent"), "settings.json");
+    clearLittleCoderScopeCache();
+    writeRaw(p, "{not-json");
+    expect(readLittleCoderScope(p)).toBeNull();
+    writeJson(p, { a: 7 });
+    expect(readLittleCoderScope(p)).toEqual({
+      namespace: null,
+      defaultProjectTrust: null,
+    });
+  });
+
+  it("cache: malformed → healed re-reads even at IDENTICAL size (mtime key)", () => {
+    // "{not-json" is 9 bytes; a 9-byte valid doc keeps the size key stable
+    // so ONLY the mtime-ns term can invalidate — pin distinct seconds.
+    const p = join(mkTmp("agent"), "settings.json");
+    clearLittleCoderScopeCache();
+    writeRaw(p, "{not-json");
+    utimesSync(p, 1700000000, 1700000000);
+    expect(readLittleCoderScope(p)).toBeNull();
+    writeRaw(p, '{"a":[1]}'); // also 9 bytes, later mtime below
+    utimesSync(p, 1700000010, 1700000010);
+    expect(readLittleCoderScope(p)).toEqual({
+      namespace: null,
+      defaultProjectTrust: null,
+    });
   });
 });
 

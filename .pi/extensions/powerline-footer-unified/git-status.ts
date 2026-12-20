@@ -14,13 +14,37 @@ interface CachedBranch {
 }
 
 const CACHE_TTL_MS = 3000; // 3 seconds for file status (invalidate* still refreshes immediately on write/edit/branch events)
-const BRANCH_TTL_MS = 500; // Shorter TTL so branch updates quickly after invalidation
-let cachedStatus: CachedGitStatus | null = null;
-let cachedBranch: CachedBranch | null = null;
-let pendingFetch: Promise<void> | null = null;
-let pendingBranchFetch: Promise<void> | null = null;
+// Branch fetches are keyed per cwd and only happen while renders actually
+// occur. 500 ms meant up to 2 `git branch --show-current` spawns/second
+// during sustained render bursts (streaming footer updates) even though
+// real branch changes are EVENT-driven: hooks.ts invalidates the cache on
+// every bash/user_bash command that can move HEAD (checkout/switch/merge/
+// rebase/…), so the TTL is only a backstop for OUT-OF-BAND changes (a git
+// command in another terminal). 1500 ms keeps out-of-band detection snappy
+// while cutting the idle spawn rate 3×.
+const BRANCH_TTL_MS = 1500;
+// Caches are keyed by cwd: a session switch to another repo must not serve
+// the previous repo's branch/status (the old single-slot caches leaked
+// across repos for up to a TTL) and each repo keeps independent refresh
+// timers. Repo counts per process are tiny; the cap bounds growth in
+// long-lived multi-cwd (webui) processes.
+const CACHE_MAX_CWDS = 8;
+const cachedStatusByCwd = new Map<string, CachedGitStatus>();
+const cachedBranchByCwd = new Map<string, CachedBranch>();
+const pendingFetchByCwd = new Map<string, Promise<void>>();
+const pendingBranchFetchByCwd = new Map<string, Promise<void>>();
 let invalidationCounter = 0; // Track invalidations to prevent stale updates
 let branchInvalidationCounter = 0;
+
+/** Insert as newest, evicting oldest entries past the cap (Map keeps
+ *  insertion order). */
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
+  map.set(key, value);
+  while (map.size > CACHE_MAX_CWDS) {
+    const oldest = map.keys().next().value as K;
+    map.delete(oldest);
+  }
+}
 
 /**
  * Parse git status --porcelain output
@@ -101,54 +125,33 @@ function runGit(args: string[], timeoutMs = 200): Promise<string | null> {
 }
 
 /**
- * Fetch current git branch asynchronously.
- * For detached HEAD, returns the short commit SHA (matches provider's "detached" behavior).
+ * Get the current git branch with caching (per cwd — see the cache notes
+ * above). Falls back to provider branch if our cache is empty.
  */
-async function fetchGitBranch(): Promise<string | null> {
-  const branch = await runGit(["branch", "--show-current"]);
-  if (branch === null) return null;
-  if (branch) return branch;
-
-  const sha = await runGit(["rev-parse", "--short", "HEAD"]);
-  return sha ? `${sha} (detached)` : "detached";
-}
-
-/**
- * Fetch git status asynchronously
- */
-async function fetchGitStatus(): Promise<{
-  staged: number;
-  unstaged: number;
-  untracked: number;
-} | null> {
-  const output = await runGit(["status", "--porcelain"], 500);
-  if (output === null) return null;
-  return parseGitStatusOutput(output);
-}
-
-/**
- * Get the current git branch with caching.
- * Falls back to provider branch if our cache is empty.
- */
-export function getCurrentBranch(providerBranch: string | null): string | null {
+export function getCurrentBranch(
+  providerBranch: string | null,
+  cwd: string = process.cwd(),
+): string | null {
   const now = Date.now();
+  const cachedBranch = cachedBranchByCwd.get(cwd);
 
   if (cachedBranch && now - cachedBranch.timestamp < BRANCH_TTL_MS) {
     return cachedBranch.branch;
   }
 
-  if (!pendingBranchFetch) {
+  if (!pendingBranchFetchByCwd.has(cwd)) {
     const fetchId = branchInvalidationCounter;
-    pendingBranchFetch = fetchGitBranch().then((result) => {
+    const pending = fetchGitBranch(cwd).then((result) => {
       // Cache result if no invalidation happened (including null for non-git dirs)
       if (fetchId === branchInvalidationCounter) {
-        cachedBranch = {
+        setBounded(cachedBranchByCwd, cwd, {
           branch: result,
           timestamp: Date.now(),
-        };
+        });
       }
-      pendingBranchFetch = null;
+      pendingBranchFetchByCwd.delete(cwd);
     });
+    pendingBranchFetchByCwd.set(cwd, pending);
   }
 
   // Return stale cache while refreshing; only use provider before first fetch
@@ -156,14 +159,46 @@ export function getCurrentBranch(providerBranch: string | null): string | null {
 }
 
 /**
- * Get git status with caching.
+ * Fetch current git branch asynchronously.
+ * For detached HEAD, returns the short commit SHA (matches provider's "detached" behavior).
+ */
+async function fetchGitBranch(cwd: string): Promise<string | null> {
+  const branch = await runGit(["-C", cwd, "branch", "--show-current"]);
+  if (branch === null) return null;
+  if (branch) return branch;
+
+  const sha = await runGit(["-C", cwd, "rev-parse", "--short", "HEAD"]);
+  return sha ? `${sha} (detached)` : "detached";
+}
+
+/**
+ * Fetch git status asynchronously
+ */
+async function fetchGitStatus(cwd: string): Promise<{
+  staged: number;
+  unstaged: number;
+  untracked: number;
+} | null> {
+  const output = await runGit(["-C", cwd, "status", "--porcelain"], 500);
+  if (output === null) return null;
+  return parseGitStatusOutput(output);
+}
+
+/**
+ * Get git status with caching (per cwd).
  * Returns cached value if within TTL, otherwise triggers async fetch.
  * This is designed for synchronous render() calls - returns last known value
  * while refreshing in background.
+ * `cwd` is the repo the footer is showing (ctx.cwd); it defaults to the
+ * process cwd, matching the pre-per-cwd behavior.
  */
-export function getGitStatus(providerBranch: string | null): GitStatus {
+export function getGitStatus(
+  providerBranch: string | null,
+  cwd: string = process.cwd(),
+): GitStatus {
   const now = Date.now();
-  const branch = getCurrentBranch(providerBranch);
+  const branch = getCurrentBranch(providerBranch, cwd);
+  const cachedStatus = cachedStatusByCwd.get(cwd);
 
   if (cachedStatus && now - cachedStatus.timestamp < CACHE_TTL_MS) {
     return {
@@ -174,22 +209,27 @@ export function getGitStatus(providerBranch: string | null): GitStatus {
     };
   }
 
-  if (!pendingFetch) {
+  if (!pendingFetchByCwd.has(cwd)) {
     const fetchId = invalidationCounter; // Capture current counter
-    pendingFetch = fetchGitStatus().then((result) => {
+    const pending = fetchGitStatus(cwd).then((result) => {
       // Cache result if no invalidation happened (including null for non-git dirs)
       if (fetchId === invalidationCounter) {
-        cachedStatus = result
-          ? {
-              staged: result.staged,
-              unstaged: result.unstaged,
-              untracked: result.untracked,
-              timestamp: Date.now(),
-            }
-          : { staged: 0, unstaged: 0, untracked: 0, timestamp: Date.now() };
+        setBounded(
+          cachedStatusByCwd,
+          cwd,
+          result
+            ? {
+                staged: result.staged,
+                unstaged: result.unstaged,
+                untracked: result.untracked,
+                timestamp: Date.now(),
+              }
+            : { staged: 0, unstaged: 0, untracked: 0, timestamp: Date.now() },
+        );
       }
-      pendingFetch = null;
+      pendingFetchByCwd.delete(cwd);
     });
+    pendingFetchByCwd.set(cwd, pending);
   }
 
   // Return last cached or empty
@@ -206,17 +246,20 @@ export function getGitStatus(providerBranch: string | null): GitStatus {
 }
 
 /**
- * Force refresh git status (call when you know files changed)
+ * Force refresh git status (call when you know files changed). All cwds:
+ * entries are cheap to refetch and a pending fetch must not repopulate a
+ * cleared cache (the counter drop-guard), same as before per-cwd keying.
  */
 export function invalidateGitStatus(): void {
-  cachedStatus = null;
+  cachedStatusByCwd.clear();
   invalidationCounter++; // Increment to invalidate any pending fetches
 }
 
 /**
- * Force refresh git branch (call when you know branch might have changed)
+ * Force refresh git branch (call when you know the branch might have
+ * changed). All cwds — see invalidateGitStatus.
  */
 export function invalidateGitBranch(): void {
-  cachedBranch = null;
+  cachedBranchByCwd.clear();
   branchInvalidationCounter++;
 }

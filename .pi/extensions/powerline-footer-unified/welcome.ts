@@ -591,6 +591,62 @@ export function discoverLoadedCounts(): LoadedCounts {
   return { contextFiles, extensions, skills, promptTemplates };
 }
 
+// ── startup-sweep TTL caches ───────────────────────────────────────────────
+// discoverLoadedCounts() + getRecentSessions() are SYNCHRONOUS filesystem
+// sweeps: the settings/extension/skill/command trees plus a recursive walk
+// of every saved session file under two roots. The branding header re-runs
+// its sweep on EVERY session_start (startup + the setTimeout(0)/(150) title
+// reassertions) and on every turn_start/turn_end — unmemoized, that is a
+// full sweep per turn. These values are cosmetic (the welcome box "Loaded"
+// and "Recent sessions" lines); NO security or permission consumer reads
+// them, so bounded TTL staleness is acceptable — and one sweep per TTL
+// window serves every surface (header, overlay, re-assertions).
+export const WELCOME_SWEEP_MAX_AGE_MS = 30_000;
+
+let loadedCountsCache: { at: number; value: LoadedCounts } | null = null;
+let recentSessionsCache: {
+  at: number;
+  maxCount: number;
+  value: RecentSession[];
+} | null = null;
+
+/** TTL-cached {@link discoverLoadedCounts}. */
+export function discoverLoadedCountsCached(
+  maxAgeMs: number = WELCOME_SWEEP_MAX_AGE_MS,
+): LoadedCounts {
+  const now = Date.now();
+  if (!loadedCountsCache || now - loadedCountsCache.at >= maxAgeMs) {
+    loadedCountsCache = { at: now, value: discoverLoadedCounts() };
+  }
+  return loadedCountsCache.value;
+}
+
+/** TTL-cached {@link getRecentSessions} (re-sweeps when maxCount changes). */
+export function getRecentSessionsCached(
+  maxCount = 3,
+  maxAgeMs: number = WELCOME_SWEEP_MAX_AGE_MS,
+): RecentSession[] {
+  const now = Date.now();
+  if (
+    !recentSessionsCache ||
+    recentSessionsCache.maxCount !== maxCount ||
+    now - recentSessionsCache.at >= maxAgeMs
+  ) {
+    recentSessionsCache = {
+      at: now,
+      maxCount,
+      value: getRecentSessions(maxCount),
+    };
+  }
+  return recentSessionsCache.value;
+}
+
+/** Drop both sweep caches (test isolation; the _…ForTests() seam pattern). */
+export function _clearWelcomeSweepCacheForTests(): void {
+  loadedCountsCache = null;
+  recentSessionsCache = null;
+}
+
 /**
  * Get recent sessions from the sessions directory.
  */

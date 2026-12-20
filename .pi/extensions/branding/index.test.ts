@@ -12,8 +12,8 @@ import { getWebUiUrl } from "../_shared/webui-state.mjs";
 import { buildWebUiStatusLine } from "./index";
 
 // Stub the powerline welcome header so importing the extension never loads
-// the real pi-powerline-footer module (no session/cwd reads in tests).
-vi.mock("pi-powerline-footer/welcome.ts", () => ({
+// the vendored fork's real module (no session/cwd reads in tests).
+vi.mock("../powerline-footer-unified/welcome.ts", () => ({
   WelcomeHeader: class {
     render(): string[] {
       return [];
@@ -22,6 +22,10 @@ vi.mock("pi-powerline-footer/welcome.ts", () => ({
   },
   discoverLoadedCounts: () => 0,
   getRecentSessions: () => [],
+  // branding/index.ts consumes the TTL-cached wrappers (welcome.ts) so the
+  // per-turn applyBranding does not re-sweep the filesystem every call.
+  discoverLoadedCountsCached: () => 0,
+  getRecentSessionsCached: () => [],
 }));
 
 /** Identity theme: fg/bold return the text unchanged (plain-text asserts). */

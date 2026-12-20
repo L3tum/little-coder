@@ -110,8 +110,17 @@ export function pkgSettingsRoot(): string;
 /**
  * Read one settings file. Returns null when the file is missing, malformed,
  * or has no usable `little_coder` object — never throws.
+ * Freshness-cached (lstat mtime-ns + size key checked every call; see the
+ * .mjs for the full invalidation story). Cache-hit results are shared by
+ * reference — treat them as read-only.
  */
 export function readLittleCoderScope(path: string): ScopeRead | null;
+
+/**
+ * Test helper: drop the scope freshness cache so the next read re-reads
+ * disk (mirrors `clearGlobalSettingsDocCache`).
+ */
+export function clearLittleCoderScopeCache(): void;
 
 /**
  * Per-key merge: for each top-level key of `little_coder`, the first scope
@@ -125,8 +134,9 @@ export function mergeNamespaces(
 
 /**
  * Resolve the `little_coder` namespace with project → global → pkg precedence.
- * `cwd` defaults to process.cwd(). Unmemoized — every call re-reads the three
- * files, so settings edits apply mid-session on the next turn/operation.
+ * `cwd` defaults to process.cwd(). Per-file freshness-cached (a file
+ * unchanged since the last read is served without open/read/parse; any
+ * rewrite re-reads on the next call), so settings edits apply mid-session on the next turn/operation.
  */
 export function resolveLittleCoderSettings(cwd?: string): SettingsResolution;
 

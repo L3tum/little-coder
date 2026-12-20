@@ -96,9 +96,10 @@ export function createSegmentContextBuilder(
       coreContextUsage?.contextPercent ??
       (contextWindow > 0 ? (contextTokens / contextWindow) * 100 : 0);
 
-    // Get git status (cached)
+    // Get git status (cached per cwd — ctx.cwd, not the process cwd: a
+    // session switch re-points the footer's repo).
     const gitBranch = state.footerDataRef?.getGitBranch() ?? null;
-    const gitStatus = getGitStatus(gitBranch);
+    const gitStatus = getGitStatus(gitBranch, ctx.cwd);
     const extensionStatuses =
       state.footerDataRef?.getExtensionStatuses() ?? new Map();
     const customItemsById = new Map(

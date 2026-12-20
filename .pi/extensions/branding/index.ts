@@ -1,15 +1,15 @@
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-// pi-powerline-footer is a LOAD-BEARING direct dependency, not a phantom: this
-// extension imports pi-powerline-footer/welcome.ts at top level. The footer
-// RENDERED at runtime is the vendored .pi/extensions/powerline-footer-unified/,
-// but the npm package is still required for the welcome header — do not prune
-// it from package.json (would break branding at launch). See CHANGELOG.
+// The welcome header comes from the VENDORED fork at
+// .pi/extensions/powerline-footer-unified/ — the same code that renders the
+// footer at runtime. The npm pi-powerline-footer dependency was pruned once
+// this (the only import site) pointed at the fork; do not reintroduce it.
+// Note: the fork's getRecentSessions is SYNCHRONOUS (the npm one was async).
 import {
   WelcomeHeader,
-  discoverLoadedCounts,
-  getRecentSessions,
-} from "pi-powerline-footer/welcome.ts";
+  discoverLoadedCountsCached,
+  getRecentSessionsCached,
+} from "../powerline-footer-unified/welcome.ts";
 import { readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -314,8 +314,17 @@ async function applyBranding(ctx: BrandingCtx): Promise<void> {
   const powerlineHeader = new WelcomeHeader(
     modelName,
     providerName,
-    await getRecentSessions(3),
-    discoverLoadedCounts(),
+    // Synchronous in the vendored fork (the pruned npm package's variant
+    // returned a Promise — no await here by design). TTL-cached sweeps
+    // (welcome.ts): applyBranding runs on EVERY session_start (initial +
+    // the two deferred title re-assertions) AND on turn_start/turn_end —
+    // unmemoized, that was a full settings/extensions/skills/commands scan
+    // plus a recursive walk of every session file PER TURN. These are
+    // cosmetic header lines (no security consumer reads them), so one
+    // sweep per TTL window serves all call sites (here + the powerline
+    // startup header/overlay).
+    getRecentSessionsCached(3),
+    discoverLoadedCountsCached(),
   );
 
   ctx.ui.setHeader((_tui: unknown, theme: Theme) => ({
