@@ -33,6 +33,24 @@ def _is_numeric(s: str) -> bool:
     return bool(_NUMBER_RE.fullmatch(str(s).strip().replace(",", "")))
 
 
+def _match_key(s: str) -> str:
+    """Comparison key for string/list items.
+
+    _normalize_text drops articles and punctuation, so an answer made of
+    only articles/punctuation ("A", "the", "!") normalizes to the empty
+    string — matching those empties would score ANY two of them equal
+    (predicted "The" vs gold "A" => correct): silent false-positive
+    inflation the official gaia-benchmark scorer never exhibits (it does
+    not strip articles at all). When normalization erases everything, fall
+    back to the raw casefold: identical answers still match ("A" == "A"),
+    distinct ones don't ("The" != "A"). Consequence: "the!" no longer
+    matches "the" via the empty route — accepted: the inflation it removes
+    is far more costly than this corner's lenience.
+    """
+    norm = _normalize_text(s)
+    return norm if norm else str(s).casefold().strip()
+
+
 def _to_number(s: str) -> float:
     return float(str(s).strip().replace(",", ""))
 
@@ -63,8 +81,8 @@ def score(predicted: str, gold: str) -> tuple[bool, str]:
 
     # List answers
     if "," in g_raw or ";" in g_raw:
-        p_list = sorted(_normalize_text(x) for x in _split_list(p_raw))
-        g_list = sorted(_normalize_text(x) for x in _split_list(g_raw))
+        p_list = sorted(_match_key(x) for x in _split_list(p_raw))
+        g_list = sorted(_match_key(x) for x in _split_list(g_raw))
         if p_list == g_list:
             return True, "list-match"
         return False, f"list-mismatch pred={p_list} gold={g_list}"
@@ -76,9 +94,10 @@ def score(predicted: str, gold: str) -> tuple[bool, str]:
         return False, f"numeric-mismatch pred={p_raw} gold={g_raw}"
 
     # String normalized match
-    if _normalize_text(p_raw) == _normalize_text(g_raw):
+    p_key, g_key = _match_key(p_raw), _match_key(g_raw)
+    if p_key == g_key:
         return True, "string-match"
-    return False, f"string-mismatch norm_pred='{_normalize_text(p_raw)}' norm_gold='{_normalize_text(g_raw)}'"
+    return False, f"string-mismatch norm_pred='{p_key}' norm_gold='{g_key}'"
 
 
 def extract_final_answer(text: str) -> str:
