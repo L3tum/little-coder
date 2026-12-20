@@ -24,6 +24,7 @@ import {
   type WorkflowRunSettings,
 } from "./runner.js";
 import { readPhaseOutput, readRunState } from "../_shared/delegation-log.js";
+import { until } from "../_shared/until.ts";
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -404,18 +405,15 @@ function deferredSelect() {
   return { select, state };
 }
 
-/** Poll (macrotask ticks) until `cond()` is true, or reject after the budget. */
-function waitUntil(cond: () => boolean, timeoutMs = 3000): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const start = Date.now();
-    const tick = (): void => {
-      if (cond()) return resolve();
-      if (Date.now() - start > timeoutMs)
-        return reject(new Error("waitUntil timed out"));
-      setTimeout(tick, 5);
-    };
-    tick();
-  });
+/** Poll (macrotask ticks) until `cond()` is true, or reject via the shared
+ *  until() with a message naming `what` once the budget passes (kept under
+ *  vitest's 5 s default so the named failure beats an anonymous one). */
+function waitUntil(
+  cond: () => boolean,
+  timeoutMs = 3000,
+  what = "workflow runner condition",
+): Promise<void> {
+  return until(what, cond, { timeoutMs, intervalMs: 5 });
 }
 
 // ---------------------------------------------------------------------------
@@ -578,8 +576,10 @@ describe("executeWorkflow — delegation-timing signals", () => {
     });
     // The run reaches the gate: it must signal wait ON while the prompt
     // is open (the human, not the subagents, is the bottleneck now).
-    await waitUntil(() =>
-      timingEvents.some((e) => e.kind === "wait" && e.on === true),
+    await waitUntil(
+      () => timingEvents.some((e) => e.kind === "wait" && e.on === true),
+      3000,
+      "the gate to signal timing wait ON",
     );
     // The user approves → the run works again (wait OFF) and finishes
     // (end).
@@ -1023,7 +1023,11 @@ describe("executeWorkflow — stop while a gate prompt is open", () => {
       runKey: "t-stop-gate",
     });
     // Parked on the gate prompt (the first node, `src`, already completed).
-    await waitUntil(() => state.calls === 1);
+    await waitUntil(
+      () => state.calls === 1,
+      3000,
+      "the src node to park on the gate prompt",
+    );
     expect(stopWorkflowRun("t-stop-gate")).toBe(1);
     const res = await p;
     expect(res.ok).toBe(false);
@@ -1058,7 +1062,11 @@ describe("executeWorkflow — resume of a stopped run (seed persistence)", () =>
       agentCatalogOverride: [AGENT],
       runKey: "t-resume-1",
     });
-    await waitUntil(() => state.calls === 1);
+    await waitUntil(
+      () => state.calls === 1,
+      3000,
+      "run 1 to park on its gate prompt",
+    );
     expect(stopWorkflowRun("t-resume-1")).toBe(1);
     const res1 = await p1;
     expect(res1.status).toBe("failed");
@@ -1119,7 +1127,11 @@ describe("executeWorkflow — concurrent runs sharing a runKey", () => {
       agentCatalogOverride: [AGENT],
       runKey,
     });
-    await waitUntil(() => s1.state.calls === 1);
+    await waitUntil(
+      () => s1.state.calls === 1,
+      3000,
+      "run 1 to park on its gate",
+    );
 
     // run2: a DIFFERENT doc, the SAME runKey — it takes over the slot.
     const s2 = deferredSelect();
@@ -1135,7 +1147,11 @@ describe("executeWorkflow — concurrent runs sharing a runKey", () => {
       agentCatalogOverride: [AGENT],
       runKey,
     });
-    await waitUntil(() => s2.state.calls === 1);
+    await waitUntil(
+      () => s2.state.calls === 1,
+      3000,
+      "run 2 to take over and park on its gate",
+    );
 
     const active = getActiveRun(runKey);
     expect(active).toBeTruthy();
@@ -1704,7 +1720,11 @@ describe("executeWorkflow — /workflow-stop reaches every concurrent run", () =
       agentCatalogOverride: [AGENT],
       runKey,
     });
-    await waitUntil(() => s1.state.calls === 1);
+    await waitUntil(
+      () => s1.state.calls === 1,
+      3000,
+      "run 1 to park on its gate",
+    );
 
     // run2: a DIFFERENT doc, the SAME runKey — also parks on its gate.
     const s2 = deferredSelect();
@@ -1720,7 +1740,11 @@ describe("executeWorkflow — /workflow-stop reaches every concurrent run", () =
       agentCatalogOverride: [AGENT],
       runKey,
     });
-    await waitUntil(() => s2.state.calls === 1);
+    await waitUntil(
+      () => s2.state.calls === 1,
+      3000,
+      "run 2 to park on its gate too",
+    );
 
     // Two in-flight runs share the runKey — the stop reaches both.
     expect(getActiveRun(runKey)).toBeTruthy();

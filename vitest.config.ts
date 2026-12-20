@@ -11,6 +11,11 @@ export default defineConfig({
     ],
     coverage: {
       provider: "v8",
+      // text-summary prints the line/branch/function/statement totals per
+      // run; json-summary writes coverage/coverage-summary.json, which the
+      // rise-only ratchet gate consumes (scripts/coverage-ratchet.mjs, wired
+      // into CI as "Run coverage ratchet (.pi/extensions)").
+      reporter: ["text-summary", "json-summary"],
       // The v8 provider's default exclude contains **/[.]**, which
       // structurally hides the .pi tree — the project's main source — from
       // coverage. Include it explicitly so `npm run test:coverage` measures

@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { mapConcurrent, runAgent, type SingleResult } from "./runner.js";
+import { until } from "../_shared/until.ts";
 import {
   acquireSlot,
   releaseSlot,
@@ -112,20 +113,6 @@ function readState(): {
   };
 }
 
-/** Poll `fn` every 10 ms until truthy; reject after `timeoutMs`. */
-async function waitFor(
-  fn: () => boolean,
-  timeoutMs = 8000,
-  what = "condition",
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (fn()) return;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}`);
-}
-
 const testAgent = {
   name: "FANOUT-AGENT",
   description: "test",
@@ -200,10 +187,9 @@ describe("parallel fan-out against the REAL slot pool", () => {
 
     // All N children must have spawned — with the same-pid borrow bug, the
     // pool held only the session slot while N children ran.
-    await waitFor(
-      () => startedSubprocesses.length === N && readState().slots.length === N,
-      8000,
+    await until(
       "all fan-out children spawned AND the pool counts all of them",
+      () => startedSubprocesses.length === N && readState().slots.length === N,
     );
     const slots = readState().slots;
     expect(slots).toHaveLength(N);
@@ -253,26 +239,28 @@ describe("parallel fan-out against the REAL slot pool", () => {
     const fanout = mapConcurrent([0, 1, 2], 3, (i) => runTask(`task ${i}`));
 
     // Only the slot-borrower's child can spawn while the pool is full.
-    await waitFor(
-      () => startedSubprocesses.length === 1,
-      8000,
+    // (This it() carries a 30 s budget, so the wider 8 s ceiling — above
+    // until()'s default — stays meaningful and still fails with a name.)
+    await until(
       "the slot-borrowing child to spawn",
+      () => startedSubprocesses.length === 1,
+      { timeoutMs: 8000 },
     );
     expect(readState().slots).toHaveLength(3); // still at the cap
     expect(readState().degraded).toEqual([]); // no over-admission yet
 
     // Free one slot → exactly one waiter acquires it and spawns.
     await releaseSlot(otherA.slotId!);
-    await waitFor(
-      () => startedSubprocesses.length === 2,
-      8000,
+    await until(
       "the first queued child to acquire a freed slot",
+      () => startedSubprocesses.length === 2,
+      { timeoutMs: 8000 },
     );
     await releaseSlot(otherB.slotId!);
-    await waitFor(
-      () => startedSubprocesses.length === 3,
-      8000,
+    await until(
       "the second queued child to acquire a freed slot",
+      () => startedSubprocesses.length === 3,
+      { timeoutMs: 8000 },
     );
 
     const slots = readState().slots;
@@ -304,10 +292,9 @@ describe("parallel fan-out against the REAL slot pool", () => {
       /* hold open */
     };
     const run = runTask("nested task");
-    await waitFor(
-      () => startedSubprocesses.length === 1,
-      8000,
+    await until(
       "the nested child to spawn",
+      () => startedSubprocesses.length === 1,
     );
     // No second slot was drawn for the waiting pair.
     const slots = readState().slots;
@@ -363,7 +350,11 @@ describe("parallel fan-out against the REAL slot pool", () => {
       }),
     );
     // The borrower's child is up and running; the other two are queued.
-    await waitFor(() => startedSubprocesses.length === 1, 8000);
+    await until(
+      "the borrower child to spawn while the others queue",
+      () => startedSubprocesses.length === 1,
+      { timeoutMs: 8000 },
+    );
     // Abort: the running child is terminated, the queued runs give up.
     controller.abort();
     const results = await fanout;

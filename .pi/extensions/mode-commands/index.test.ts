@@ -1861,9 +1861,7 @@ describe("deslop plannotator plan-mode lifecycle", () => {
 
 describe("parseFindingsCount", () => {
   it("parses a valid trailer (including zero)", () => {
-    expect(
-      parseFindingsCount("## Slop Report\n\nbody\n\nFindings: 3"),
-    ).toBe(3);
+    expect(parseFindingsCount("## Slop Report\n\nbody\n\nFindings: 3")).toBe(3);
     expect(parseFindingsCount("Findings: 0")).toBe(0);
     // Surrounding whitespace on the line is tolerated.
     expect(parseFindingsCount("  Findings: 42  \n")).toBe(42);
@@ -1882,9 +1880,7 @@ describe("parseFindingsCount", () => {
   });
 
   it("the LAST machine-readable line wins", () => {
-    expect(parseFindingsCount("Findings: 2\n\nbody\n\nFindings: 5")).toBe(
-      5,
-    );
+    expect(parseFindingsCount("Findings: 2\n\nbody\n\nFindings: 5")).toBe(5);
   });
 });
 
@@ -4089,10 +4085,7 @@ describe("/pipeline-resume command", () => {
     const entries = (appendEntry.mock.calls as unknown[][]).filter(
       (c) => c[0] === "pipeline:run-state",
     );
-    expect(entries.map((c) => (c[1] as any).phase)).toEqual([
-      "resume",
-      "end",
-    ]);
+    expect(entries.map((c) => (c[1] as any).phase)).toEqual(["resume", "end"]);
     // The run terminates ok (a redelivered result is a successful run).
     const st = JSON.parse(
       fs.readFileSync(join(sessionDir(), "r12", "state.json"), "utf-8"),

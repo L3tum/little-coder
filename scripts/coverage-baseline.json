@@ -1,0 +1,7 @@
+{
+  "_note": "Rise-only coverage floor for the .pi/extensions tree (vitest v8, scoped run: `npx vitest run .pi/extensions/ --coverage`). Fails CI only on DROPS below these numbers (scripts/coverage-ratchet.mjs). First floor measured at 59.48/59.49/81.82/79.29; re-measured 2026-12-21 after this session's refactor at 60.03/60.03/81.88/79.04 (lines/statements/branches/functions) — lines/statements raised, branches/functions floor left as-is because the measured margin over them is under the 0.5pt cushion. Floor sits ~0.5pt under the measurement to absorb ordering noise, so do NOT use --update blindly (it stores the exact measurement and leaves no cushion). To raise: rerun coverage + `node scripts/coverage-ratchet.mjs --update`, then edit these numbers back down ~0.5pt. To lower (only for intentional removal of covered code): same command, and justify the diff in the commit message.",
+  "lines": 59.5,
+  "statements": 59.5,
+  "branches": 81.3,
+  "functions": 78.7
+}

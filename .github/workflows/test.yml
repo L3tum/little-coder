@@ -29,6 +29,22 @@ jobs:
           node-version: "22.19.0"
           cache: npm
 
+      # Dependency-vulnerability gates. Production deps are a HARD gate:
+      # any high/critical advisory in the --omit=dev tree fails the build.
+      # Runs before `npm ci` (npm audit resolves from package-lock.json, no
+      # node_modules needed) so a vulnerable lock fails fast. The dev tree is
+      # an advisory warning only: vitest@2's vite/tinypool chain has no
+      # in-range fix (advisories are fixed solely by vitest@5 majors), and
+      # the dev server is local-only; upgrading vitest is a tracked
+      # follow-up, not something to blind-flip here. Do NOT "fix" the prod
+      # gate by bumping @earendil-works/pi-* majors — pi upgrades must come
+      # from upstream with the patcher re-verified (scripts/patch-node-modules.mjs).
+      - name: Audit production dependencies (fails on high+ critical)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Audit dev dependencies (advisory, non-blocking)
+        run: npm audit --audit-level=high || echo "::warning::dev-tree audit found high/critical advisories (known vitest@2 vite/tinypool chain — needs vitest 5 major; non-blocking by design)"
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -42,8 +58,27 @@ jobs:
       - name: Install pytest
         run: python -m pip install --upgrade pip pytest
 
+      # Ruff is PINNED, and the pin is enforced by ruff itself: ruff.toml sets
+      # `required-version`, so a version mismatch fails the step with a clear
+      # message instead of letting findings drift between machines. Bump the pip
+      # specifier here AND `required-version` in ruff.toml in the same commit.
+      - name: Install ruff (pinned to ruff.toml required-version)
+        run: python -m pip install ruff==0.16.1
+
       - name: Run Vitest suite
         run: npm test
+
+      # Coverage + rise-only ratchet. Scoped to .pi/extensions on purpose:
+      # a repo-wide run (bin/, scripts/) executes bolt/launcher tests that
+      # rmSync the real ./pi-bolt-runtime/ — forbidden in CI and locally.
+      # The json-summary reporter (vitest.config.ts) feeds the ratchet, and
+      # scripts/coverage-baseline.json is the committed floor: the gate
+      # fails only on DROPS, never on "not high enough yet".
+      - name: Run coverage (.pi/extensions only)
+        run: npx vitest run .pi/extensions/ --coverage
+
+      - name: Coverage ratchet (fails only on drops)
+        run: node scripts/coverage-ratchet.mjs
 
       - name: Prettier (format check)
         run: npm run format:check
@@ -57,8 +92,15 @@ jobs:
 
       # Python lint gate (ruff, config in ruff.toml): benchmarks/, skills/,
       # docs/figures/. Gated alongside the JS lint above.
+      #
+      # Runs the pinned binary directly rather than `npm run lint:python`: that
+      # script is `npx ruff@latest check .`, and npm's `ruff` is an unrelated
+      # 2017 package (ES6 generators, latest 1.5.4) with no executable, so npx
+      # fails with "could not determine executable to run" — the step could never
+      # lint anything. Switch it back once package.json's `lint:python` points at
+      # a real, pinned ruff (`ruff check .`).
       - name: Lint Python
-        run: npm run lint:python
+        run: ruff check .
 
       - name: Run web-UI child E2E
         run: node scripts/webui-child-e2e.mjs
@@ -117,6 +159,14 @@ jobs:
 
       - name: Run Python tests
         run: npm run test:py
+
+      # The GAIA scorer gates every benchmark number we publish, so its
+      # normalization/match rules are pinned here (false-positive regressions
+      # silently inflate scores — see the suite's header). Listed separately
+      # from `npm run test:py` because that script pins test_rpc_client.py
+      # and package.json is another lane's file right now.
+      - name: Run GAIA scorer tests
+        run: python -m pytest benchmarks/test_gaia_scorer.py -q
 
       - name: Run typecheck
         run: npm run typecheck

@@ -13,13 +13,30 @@ import { join } from "node:path";
 import checkpoint, { __checkpointTest, safeName } from "../checkpoint/index.ts";
 import { createMockPi } from "../_shared/test-mock";
 
+// Captured at import time, BEFORE the per-test $HOME redirect below:
+// the developer's REAL home, used only by the hermeticity guard to assert
+// that nothing lands there.
+const realHome = homedir();
+
 describe("checkpoint extension", () => {
   let tmpDir: string;
+  let homeDir: string;
+  let prevHome: string | undefined;
   let handlers: Record<string, ((...args: unknown[]) => unknown)[]> = {};
   let mockPi: ReturnType<typeof createMockPi>["pi"];
 
   beforeEach(() => {
     tmpDir = mkdtempSync(join(tmpdir(), "checkpoint-test-"));
+    // Hermeticity: index.ts resolves the backup dir via os.homedir(),
+    // which honors $HOME (POSIX). Redirect $HOME into a FRESH per-test
+    // dir so backups never touch the developer's real ~/.little-coder,
+    // and every homedir() below resolves against that empty dir (proof
+    // the tests cannot depend on pre-existing user state). Same
+    // process.env.HOME-redirect convention as the workflow-runner and
+    // delegation-log tests.
+    prevHome = process.env.HOME;
+    homeDir = mkdtempSync(join(tmpdir(), "checkpoint-home-"));
+    process.env.HOME = homeDir;
     const mock = createMockPi();
     mockPi = mock.pi;
     handlers = mock.handlers;
@@ -28,6 +45,15 @@ describe("checkpoint extension", () => {
   });
 
   afterEach(() => {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    prevHome = undefined;
+    // Guaranteed cleanup: neither the scratch dir nor the fake home (and
+    // everything checkpointed into it) may survive the run.
+    if (homeDir) {
+      rmSync(homeDir, { recursive: true, force: true });
+      homeDir = "";
+    }
     if (tmpDir) {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -87,6 +113,39 @@ describe("checkpoint extension", () => {
     const checkpointFile = join(checkpointDir, safeName(testFile));
     const checkpointContent = readFileSync(checkpointFile, "utf-8");
     expect(checkpointContent).toBe("content");
+  });
+
+  it("is hermetic: checkpoints land under the redirected $HOME, never the real one", async () => {
+    const f = join(tmpDir, "hermetic.txt");
+    writeFileSync(f, "hermetic-content");
+    await handlers.session_start[0]({}, {
+      sessionManager: { getSessionFile: () => "/tmp/session-hermetic.md" },
+    } as any);
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: f },
+    });
+
+    // The backup landed under the FRESH per-test home (it started empty,
+    // so this also proves no assertion borrows pre-existing user state)…
+    expect(
+      existsSync(
+        join(
+          homeDir,
+          ".little-coder",
+          "checkpoints",
+          "session-hermetic.md",
+          safeName(f),
+        ),
+      ),
+    ).toBe(true);
+    // …and nothing named after this run's unique session exists under the
+    // developer's real home.
+    expect(
+      existsSync(
+        join(realHome, ".little-coder", "checkpoints", "session-hermetic.md"),
+      ),
+    ).toBe(false);
   });
 
   it("ignores non-write/non-edit tools", async () => {

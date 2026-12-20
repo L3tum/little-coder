@@ -27,6 +27,7 @@ import type { ProjectMapEntry } from "./index.ts";
 import invoiceninjaExtension from "./index.ts";
 import { createMockPi, type MockPi } from "../_shared/test-mock.ts";
 import { DELEGATION_TIMING_CHANNEL } from "../_shared/delegation-timing.ts";
+import { until } from "../_shared/until.ts";
 
 // ─────────────── pure helpers: config parsing ───────────────
 
@@ -499,12 +500,12 @@ function makeMockCtx(cwd: string) {
   };
 }
 
-async function waitFor(cond: () => boolean, ms = 3_000): Promise<void> {
-  const t0 = Date.now();
-  while (!cond()) {
-    if (Date.now() - t0 > ms) throw new Error("waitFor timed out");
-    await new Promise((r) => setTimeout(r, 10));
-  }
+async function waitFor(
+  cond: () => boolean,
+  ms = 3_000,
+  what = "InvoiceNinja mock condition",
+): Promise<void> {
+  await until(what, cond, { timeoutMs: ms });
 }
 
 /**
@@ -520,17 +521,18 @@ async function waitForIdle(
 ): Promise<void> {
   let lastLen = getLen();
   let stableSince = Date.now();
-  const t0 = Date.now();
-  for (;;) {
-    await new Promise((r) => setTimeout(r, 10));
-    const len = getLen();
-    if (len !== lastLen) {
-      lastLen = len;
-      stableSince = Date.now();
-    }
-    if (Date.now() - stableSince >= quietMs) return;
-    if (Date.now() - t0 > timeoutMs) throw new Error("waitForIdle timed out");
-  }
+  await until(
+    "fire-and-forget calls to quiesce (recorded-call list stops growing)",
+    () => {
+      const len = getLen();
+      if (len !== lastLen) {
+        lastLen = len;
+        stableSince = Date.now();
+      }
+      return Date.now() - stableSince >= quietMs;
+    },
+    { timeoutMs, intervalMs: 10 },
+  );
 }
 
 describe("event flow", () => {
