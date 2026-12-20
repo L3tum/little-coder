@@ -585,7 +585,7 @@ export function readCompletedPhaseOutputs(
 // ---------------------------------------------------------------------------
 
 /** A `state.json` still marked `running` past the orphan age limit. */
-export interface OrphanedRun {
+interface OrphanedRun {
   runId: string;
   /** Sanitized session id (the sidecar dir name). */
   sessionId: string;
@@ -842,7 +842,7 @@ export function markRunIdsNotified(
 // ---------------------------------------------------------------------------
 
 /** A pipeline run whose ledger shows start-but-no-end (interrupted). */
-export interface InterruptedRun {
+interface InterruptedRun {
   runId: string;
   command: string;
   /** Last phase label recorded for the run (for "after phase X"). */
@@ -861,7 +861,7 @@ export interface InterruptedRun {
  * outputs in the sidecar, so a resume re-runs only what is missing.
  * Completed runs (end "ok") are NOT resumable — nothing is left to do.
  */
-export interface ResumableRun {
+interface ResumableRun {
   runId: string;
   command: string;
   /** Display label from the run's start entry (prompt preview, …). */
@@ -1076,7 +1076,7 @@ export function resumableRunsInBranch(
  * never count as a pipeline report. `label` comes from the run's first
  * entry when it carries one. Never throws on malformed entries.
  */
-export interface CompletedRun {
+interface CompletedRun {
   runId: string;
   command: string;
   /** Display label from the run's start entry (prompt preview, …). */
@@ -1100,7 +1100,7 @@ export function completedRunsInBranch(
  * (`<runDir>/phases/<nodeId>.txt` — the node's JSON string | string[]
  * value, written by the runner when the node completed).
  */
-export interface ResumableWorkflowRun {
+interface ResumableWorkflowRun {
   runId: string;
   /** The workflow name (start-entry commandArgs / marker prompt). */
   name?: string;
@@ -1172,7 +1172,7 @@ export function ensureDelegationDir(
 // ---------------------------------------------------------------------------
 
 /** Facts a recovery notice needs (the in-session and on-restart sites). */
-export interface PipelineRecoveryFacts {
+interface PipelineRecoveryFacts {
   /** Ledger command: "deep-plan" | "review" | "review-quick" | "review-project" | "workflow" (legacy ledger runs of the removed /review-focused command may still say "review-focused"). */
   command: string;
   /** Display label: the deep-plan prompt preview / focused-review label ("focused themed code review on: ...") / "themed code review" / "quick code review". */

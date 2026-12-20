@@ -1,45 +1,31 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { randomBytes } from "node:crypto";
+import {
+  evidenceBucket,
+  getSessionStore,
+  resetSessionStore,
+  SNIPPET_CAP,
+  type EvidenceEntry,
+} from "../_shared/evidence-store.ts";
 
 // Port of local/tools/evidence.py. Per-session in-memory store of evidence
 // entries. GAIA requires cite-before-answer, and these entries survive
 // compaction (Phase 10's evidence-compact extension preserves them).
+//
+// The store itself lives in _shared/evidence-store.ts (globalThis-backed,
+// leaf module) — NOT in module scope here: pi's per-extension jiti loader
+// gives every importing extension its own copy of module-scope state, so a
+// module-level Map made evidence written here invisible to evidence-compact
+// and browser-extract-retention in production (see the header comment of
+// _shared/evidence-store.ts for the full bug-class history). Re-exported
+// below for back-compat with existing callers/tests.
 
-const SNIPPET_CAP = 1024;
-
-interface EvidenceEntry {
-  id: string;
-  source: string;
-  note: string;
-  snippet: string;
-}
-
-// Map<sessionId, entries[]>
-const stores = new Map<string, EvidenceEntry[]>();
-
-function sessionKey(): string {
-  return process.env.LITTLE_CODER_SESSION_ID || "default";
-}
-
-function bucket(): EvidenceEntry[] {
-  const key = sessionKey();
-  let b = stores.get(key);
-  if (!b) {
-    b = [];
-    stores.set(key, b);
-  }
-  return b;
-}
-
-// Exported so tests and the evidence-compact extension can reach in.
-export function resetSessionStore(sessionId?: string): void {
-  stores.delete(sessionId ?? sessionKey());
-}
-
-export function getSessionStore(sessionId?: string): EvidenceEntry[] {
-  return stores.get(sessionId ?? sessionKey()) ?? [];
-}
+// Exported so tests and any external callers can reach in (back-compat
+// public API: getSessionStore / resetSessionStore / EvidenceEntry).
+export { getSessionStore, resetSessionStore };
+export type { EvidenceEntry };
+export { SNIPPET_CAP };
 
 export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", async () => {
@@ -98,7 +84,7 @@ export default function (pi: ExtensionAPI) {
           `\n[... snippet truncated, kept ${SNIPPET_CAP} chars ...]`;
       }
       const id = "e" + randomBytes(3).toString("hex");
-      bucket().push({ id, source: src, note: n, snippet: sn });
+      evidenceBucket().push({ id, source: src, note: n, snippet: sn });
       return {
         content: [{ type: "text", text: `stored ${id}: ${n}` }],
         details: {},
@@ -122,7 +108,7 @@ export default function (pi: ExtensionAPI) {
           isError: true,
         };
       }
-      const e = bucket().find((x) => x.id === eid);
+      const e = evidenceBucket().find((x) => x.id === eid);
       if (!e) {
         return {
           content: [
@@ -151,7 +137,7 @@ export default function (pi: ExtensionAPI) {
       "List all evidence entries in this session: id, source, one-line note.",
     parameters: Type.Object({}),
     async execute() {
-      const b = bucket();
+      const b = evidenceBucket();
       if (b.length === 0) {
         return {
           content: [{ type: "text", text: "(no evidence stored yet)" }],

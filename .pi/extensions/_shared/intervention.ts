@@ -16,11 +16,11 @@
 
 // Structurally typed so this helper has no hard dependency on pi's type
 // surface and stays trivially mockable in unit tests.
-export interface InterventionUI {
+interface InterventionUI {
   notify(message: string, type?: "info" | "warning" | "error"): void;
 }
 
-export interface InterventionCtx {
+interface InterventionCtx {
   ui: InterventionUI;
 }
 

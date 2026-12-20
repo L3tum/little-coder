@@ -281,7 +281,7 @@ export function parseSessionFile(path: string): SessionOutline | undefined {
   }
 }
 
-export async function parseSessionFileAsync(
+async function parseSessionFileAsync(
   path: string,
 ): Promise<SessionOutline | undefined> {
   try {

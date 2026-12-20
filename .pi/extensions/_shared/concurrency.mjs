@@ -92,7 +92,7 @@ export {
 /** State file name (sibling of settings.json in the agent dir). */
 export const CONCURRENCY_STATE_FILE = "little-coder-concurrency.json";
 /** Poll interval (ms) between slot-wait retries while the pool is full. */
-export const DEFAULT_SLOT_WAIT_MS = 500;
+const DEFAULT_SLOT_WAIT_MS = 500;
 /**
  * Env var carrying the LENDABLE slot id to a subagent child: set to the
  * slot the parent holds (its session slot or its own acquired slot) so the
@@ -107,21 +107,7 @@ export const SUBAGENT_SLOT_ENV = "LITTLE_CODER_SLOT_ID";
  * Default re-notify throttle (ms) for onWait while the pool stays full at the
  * same count — avoids spamming the notice on every 500 ms poll.
  */
-export const NOTIFY_THROTTLE_MS = 5000;
-/**
- * Settings key overriding the bounded queue wait (ms): a positive number is
- * used as-is (a small value makes over-admission happen earlier under
- * saturation; 0/invalid falls back to DEFAULT_MAX_WAIT_MS). The value is
- * clamped to MAX_QUEUE_WAIT_MS (1 hour). There is no "wait forever" mode —
- * the bound is the nested-deadlock breaker and must stay finite.
- */
-export const QUEUE_MAX_WAIT_SETTING_KEY = "concurrency_queue_max_wait_ms";
-/**
- * Settings key overriding the user-wait tool list: an array of tool-name
- * strings. An EXPLICIT empty array is honored as-is (the slot release is
- * disabled); missing / invalid → DEFAULT_USER_WAIT_TOOLS.
- */
-export const USER_WAIT_TOOLS_SETTING_KEY = "concurrency_user_wait_tools";
+const NOTIFY_THROTTLE_MS = 5000;
 /**
  * RAM budget per concurrently running agent slot (v1 constant; an optional
  * user setting is a named follow-up). A slot is a FULL pi process
@@ -680,14 +666,6 @@ function sleepAbortable(ms, signal) {
 // The slotIds THIS process currently owns (defensive bookkeeping — the
 // state file is the source of truth; the reaper handles orphans).
 const ownedSlotIds = new Set();
-
-/**
- * Test helper: drop this process's owned-slot tracking without touching the
- * state file (the file's reaper / releaseSlot are the real cleanup paths).
- */
-export function __resetOwnedSlotIds() {
-  ownedSlotIds.clear();
-}
 
 // The slot id THIS process's TOP-LEVEL session holds (set by the
 // concurrency extension after its before_agent_start acquire, cleared on

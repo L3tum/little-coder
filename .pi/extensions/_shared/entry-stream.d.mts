@@ -8,21 +8,6 @@ import type { Stats } from "node:fs";
 export const MAX_APPEND_READ: number;
 
 /**
- * Parse the complete JSONL lines in a raw buffer/string into objects.
- * Blank lines, unparseable lines, and non-object values are skipped.
- * Never throws.
- */
-export function parseJsonlLines(
-  raw: Buffer | string,
-): Array<Record<string, unknown>>;
-
-/**
- * Bounded read: the last `maxBytes` of a file. Never throws — returns
- * null on any error (the caller treats that as "retry later").
- */
-export function readFileTail(path: string, maxBytes: number): Buffer | null;
-
-/**
  * Parse the complete JSONL entries in a file's tail window. When the file
  * is bigger than the window, the partial first line is dropped.
  * Never throws; null on read error.

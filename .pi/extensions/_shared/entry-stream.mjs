@@ -39,7 +39,7 @@ export const MAX_APPEND_READ = 1024 * 1024;
  * @param {Buffer | string} raw
  * @returns {Array<Record<string, unknown>>}
  */
-export function parseJsonlLines(raw) {
+function parseJsonlLines(raw) {
   const out = [];
   const text = typeof raw === "string" ? raw : raw.toString("utf-8");
   for (const line of text.split("\n")) {
@@ -62,7 +62,7 @@ export function parseJsonlLines(raw) {
  * @param {number} maxBytes
  * @returns {Buffer | null}
  */
-export function readFileTail(path, maxBytes) {
+function readFileTail(path, maxBytes) {
   let st;
   try {
     st = statSync(path);

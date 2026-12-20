@@ -72,7 +72,7 @@ export type ProgressCtx = {
   };
 };
 
-export type PipelinePhaseStatus = "pending" | "running" | "ok" | "failed";
+type PipelinePhaseStatus = "pending" | "running" | "ok" | "failed";
 
 export interface PipelinePhaseState {
   name: string;
@@ -179,7 +179,7 @@ const ICONS = {
   failed: { glyph: "✗", color: "error" },
 } as const;
 
-export interface ProgressRowSpec {
+interface ProgressRowSpec {
   icon: string;
   iconColor: string;
   /** Phase name, space-padded to the shared column width. */
@@ -192,7 +192,7 @@ export interface ProgressRowSpec {
   tailColor: string;
 }
 
-export interface ProgressSpec {
+interface ProgressSpec {
   headerIcon: string;
   headerIconColor: string;
   headerText: string;
@@ -303,7 +303,7 @@ export function renderProgressWidget(
 }
 
 /** The factory passed to ctx.ui.setWidget; reads live state at set time. */
-export function makeProgressWidgetFactory(
+function makeProgressWidgetFactory(
   label: string,
   getState: () => PipelinePhaseState[],
 ): ProgressWidgetFactory {

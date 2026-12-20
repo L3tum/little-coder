@@ -12,8 +12,6 @@
 export const DEFAULT_MAX_CONCURRENCY: number;
 /** State file name (sibling of settings.json in the agent dir). */
 export const CONCURRENCY_STATE_FILE: string;
-/** Poll interval (ms) between slot-wait retries while the pool is full. */
-export const DEFAULT_SLOT_WAIT_MS: number;
 /**
  * Bound on the pidStartedAfter probe memo (a hostile state file with many
  * unique (pid, recorded-at) pairs must not grow it without limit). Eviction
@@ -36,8 +34,6 @@ export const DEFAULT_MAX_WAIT_MS: number;
  * absurdly large user setting still honors the "no wait-forever" guarantee.
  */
 export const MAX_QUEUE_WAIT_MS: number;
-/** Settings key overriding the bounded queue wait (ms; positive). */
-export const QUEUE_MAX_WAIT_SETTING_KEY: string;
 /**
  * Env var carrying the lendable slot id to a subagent child (so the first
  * subagent of a waiting level borrows the parent's slot — one slot per
@@ -45,8 +41,6 @@ export const QUEUE_MAX_WAIT_SETTING_KEY: string;
  * still held).
  */
 export const SUBAGENT_SLOT_ENV: string;
-/** Default onWait re-notify throttle (ms) while the pool stays full. */
-export const NOTIFY_THROTTLE_MS: number;
 /**
  * Default "user-wait" tool names: tool calls that block until a HUMAN
  * responds (an interactive question, or a plan review in the browser). While
@@ -55,11 +49,6 @@ export const NOTIFY_THROTTLE_MS: number;
  * the call returns.
  */
 export const DEFAULT_USER_WAIT_TOOLS: string[];
-/**
- * Settings key overriding the user-wait tool list (array of tool-name
- * strings; an explicit empty array disables the slot release).
- */
-export const USER_WAIT_TOOLS_SETTING_KEY: string;
 /**
  * RAM budget per concurrently running agent slot (v1 constant; an optional
  * user setting is a named follow-up). A slot is a FULL pi process
@@ -181,12 +170,6 @@ export function pidStartedAfterAsync(
  * the next call) AND the in-flight async probe registry.
  */
 export function __resetPidStartMemo(): void;
-
-/**
- * Test helper: drop this process's owned-slot tracking without touching the
- * state file.
- */
-export function __resetOwnedSlotIds(): void;
 
 /**
  * Register the slot id this process's TOP-LEVEL session holds (null when

@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hasImageContent, sanitizeMessages, sanitizeText } from "./sanitize.ts";
-import { parseBoolean } from "../subagent/depth.js";
+import { parseBoolean } from "../_shared/parse-boolean.ts";
 
 /**
  * mm-placeholder-guard

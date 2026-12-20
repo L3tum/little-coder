@@ -7,8 +7,7 @@
  */
 import { planningModePrompt } from "../plan-mode/planning-prompt.js";
 
-export type ModeName =
-  "PLAN" | "EXECUTION" | "REVIEW" | "EXPLORE" | "AUTORESEARCH";
+type ModeName = "PLAN" | "EXECUTION" | "REVIEW" | "EXPLORE" | "AUTORESEARCH";
 
 // Themed review system prompts for specialized subagent reviews.
 export const themedReviewPrompts = {
@@ -371,7 +370,7 @@ export function executionModePrompt(planText?: string): string {
   return `## Execution mode\n\nYou are implementing an approved plan as a collaborative, iterative coding task. Work steadily from the plan, edit files as needed, and run targeted checks. Prefer pragmatic clarity over rigid perfection: if a constraint conflicts, a dependency is missing, or a safe implementation cannot be determined, pause the loop, state the bottleneck plainly, and ask for only the missing decision. Gather evidence before making claims about code behavior; use lsp before broad sweeps and use EvidenceAdd for facts you will cite.\n\nWhen unsure which tool to use, call \`tools\`. When unsure which subagent to delegate to, call \`subagents\`.\n\nExpected outcome: concise summary of changes, checks run, and risks/follow-ups.${planText ? `\n\n## Current plan\n\n${planText}` : ""}`;
 }
 
-export function reviewModePrompt(): string {
+function reviewModePrompt(): string {
   return `## Review mode\n\nYou are reviewing code in a calm, evidence-first way. Treat everything as broken until you verified it's working. Stay read-only: do not edit files, commit, push, or run destructive commands. Inspect the diff and relevant surrounding code. Use lsp and targeted reads before drawing conclusions; using EvidenceAdd for evidence-based reviews is strongly encouraged for facts you will cite. Use websearch/webfetch when a finding depends on external documentation, upstream API behavior, or dependency versions. If the evidence is incomplete, say what was checked and what remains unknown instead of forcing a verdict.\n\nWhen unsure which tool to use, call \`tools\`. When considering subagent delegation, call \`subagents\`.\n\nOutput a structured review with a verdict: approve, comment, or request_changes. Reserve request_changes for blocking defects.`;
 }
 
@@ -520,7 +519,7 @@ ${themedFindings}`;
 // The review prompt deliberately does NOT contain "Deep Plan Pipeline" — the
 // mode-switch contract requires entering any other mode to leave the deep-plan
 // prompt behind.
-export function staticReviewPrompt(scope: "code" | "project"): string {
+function staticReviewPrompt(scope: "code" | "project"): string {
   const heading =
     scope === "project"
       ? "Themed Project-Wide Code Review"

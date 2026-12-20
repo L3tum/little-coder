@@ -11,9 +11,6 @@
 // malformed settings contribute nothing). Hot paths should call
 // loadSecurityViews ONCE per decision batch and reuse the result.
 
-/** The three policy values every little-coder security key accepts. */
-export const SECURITY_POLICIES: readonly string[];
-
 export type SecurityPolicy = "allow" | "deny" | "ask";
 
 /** Parsed per-prefix policy scope: prefix → policy. */

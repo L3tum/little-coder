@@ -1,13 +1,17 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getSessionStore } from "../evidence/index.ts";
+import { getSessionStore } from "../_shared/evidence-store.ts";
 
 // Port of compaction.py's Evidence-preservation contract.
 //
 // In the Python version, Evidence entries lived as tool-result content
 // inside the message array, so compaction had to explicitly skip them
 // (via _PRESERVE_TOOL_NAMES) and re-emit them with a bridge message. The
-// TypeScript port stores Evidence in extension-state (evidence/index.ts
-// `stores` map), so it survives message-array compaction automatically.
+// TypeScript port stores Evidence out-of-band in the shared leaf store
+// (_shared/evidence-store.ts, globalThis-backed), so it survives message-
+// array compaction automatically — and so this extension actually SEES
+// the entries: importing evidence/index.ts here used to hand this jiti
+// module instance its own private (empty) copy of the store, silently
+// no-op'ing the bridge. See _shared/evidence-store.ts.
 //
 // This extension preserves the BEHAVIORAL contract: after compaction, the
 // model sees an assistant-side bridge reminding it that its evidence is

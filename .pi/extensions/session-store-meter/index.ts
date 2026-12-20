@@ -17,7 +17,7 @@ import {
   type StoreMeasure,
 } from "./meter.ts";
 import { listSubprocesses } from "../_shared/subprocess.js";
-import { parseBoolean } from "../subagent/depth.js";
+import { parseBoolean } from "../_shared/parse-boolean.ts";
 // The effective child-process concurrency: the configured global cap
 // (little_coder.max_concurrency) lowered by the free-RAM budget. /memory
 // uses it to surface the worst-case tree (heap limit × concurrency).

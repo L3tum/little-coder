@@ -57,10 +57,6 @@ import {
 } from "./project-trust.mjs";
 import { readSecuritySessionOverrides } from "./security-session.mjs";
 
-/** The three policy values every little-coder security key accepts. */
-/** @type {readonly ("allow"|"deny"|"ask")[]} */
-export const SECURITY_POLICIES = ["allow", "deny", "ask"];
-
 /**
  * Parse one policy value. Returns "allow" | "deny" | "ask" or null for
  * anything else (non-strings, wrong case, unknown words). Never throws.

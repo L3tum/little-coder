@@ -93,13 +93,6 @@ const isCompactionEnabled = (cwd?: string) =>
 // catch); the abort fallback below runs only for the synchronous stale-ctx
 // case.
 
-const TOKEN_LIMIT_PATTERNS = [
-  /maximum\s+(output\s+)?token\s+limit/i,
-  /max_tokens/i,
-  /exceeded\s+.*token/i,
-  /token\s+.*exceeded/i,
-];
-
 // Structural subset of the pi extension context (avoids a pi type import in
 // this module, keeping it loadable standalone). Only the members this guard
 // touches are named — abort() and sessionManager.getCwd(). The real pi
@@ -111,12 +104,12 @@ type SteerCtx = {
 };
 
 /**
- * Check whether the given error message indicates a token limit breach.
+ * Message matching moved to _shared/token-limit-error.ts (the ONE pattern
+ * table, shared with compatibility / quality-monitor / ralph-loop without
+ * extension→extension edges). Re-exported so existing importers/tests keep
+ * resolving it here; the header note below still applies.
  */
-export function isTokenLimitError(message: string | undefined | null): boolean {
-  if (!message) return false;
-  return TOKEN_LIMIT_PATTERNS.some((p) => p.test(message));
-}
+export { isTokenLimitError } from "../_shared/token-limit-error.ts";
 
 /** Check whether a turn_end event represents a token limit error.
  *

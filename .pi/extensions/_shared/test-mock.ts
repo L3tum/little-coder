@@ -2,7 +2,7 @@ import { vi } from "vitest";
 
 export type EventHandler = (...args: unknown[]) => unknown;
 
-export interface MockHandlers {
+interface MockHandlers {
   [event: string]: EventHandler[];
 }
 
@@ -11,14 +11,14 @@ export interface MockHandlers {
  * EventEmitter wrapper): emit is SYNCHRONOUS, in the same order the host
  * delivers. `emitted` records every emit for assertions.
  */
-export interface MockEventBus {
+interface MockEventBus {
   emit(channel: string, data: unknown): void;
   on(channel: string, handler: (data: unknown) => void): () => void;
   clear(): void;
   emitted: Array<{ channel: string; data: unknown }>;
 }
 
-export function createMockEventBus(): MockEventBus {
+function createMockEventBus(): MockEventBus {
   const listeners = new Map<string, Set<(data: unknown) => void>>();
   const emitted: Array<{ channel: string; data: unknown }> = [];
   return {

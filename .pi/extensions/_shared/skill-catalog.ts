@@ -4,7 +4,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseSkillFile } from "../skill-inject/frontmatter.ts";
 
-export interface SkillCatalogEntry {
+interface SkillCatalogEntry {
   name: string;
   type: string;
   origin: "repo" | "user";
@@ -71,6 +71,8 @@ export function listSkillCatalog(): SkillCatalogEntry[] {
     for (const path of walkMarkdown(root)) {
       const parsed = parseSkillFile(readFileSync(path, "utf-8"));
       if (!parsed?.body) continue;
+      if (parsed.warnings.length)
+        console.debug("[skill-catalog] frontmatter:", path, parsed.warnings);
       const fm = parsed.frontmatter;
       const rel = relative(root, path).split(/[\\/]/);
       const sourceDir =

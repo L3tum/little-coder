@@ -74,7 +74,7 @@ import {
   type AgentConfig,
   type SingleResult,
 } from "../subagent/api.js";
-import { isTokenLimitError } from "../token-limit-guard/index.js";
+import { isTokenLimitError } from "../_shared/token-limit-error.ts";
 import {
   createFenceNonce,
   errorNudgeMessage,
@@ -155,6 +155,11 @@ export interface RalphRun {
   /** Full original command argument (persisted as commandArgs). */
   question: string;
   maxRounds: number;
+  /**
+   * IN-MEMORY ONLY — never persisted to the ledger or state.json (see the
+   * provenance invariant on runVerify): a persisted shell command is the
+   * exact hole this design refuses.
+   */
   verifyCmd?: string;
   target?: string;
   /** --fresh mode: the harness loops, the main agent stays idle. */
@@ -478,6 +483,22 @@ export async function spawnRalphAgent(
 /**
  * Run the verify command via pi.exec (the host's own shell helper). Returns
  * { ok, outputTail } — output is the combined stdout+stderr tail (8 KB).
+ *
+ * PROVENANCE INVARIANT (Security LOW-2 audit; regression-pinned in
+ * provenance.test.ts): `run.verifyCmd` is ONLY ever the string the USER
+ * typed into this process's slash command (`--verify CMD`, parseRalphArgs)
+ * and held in the in-memory run. It is deliberately ABSENT from every
+ * persisted artifact — the ledger entries (appendLedgerEntry) and the
+ * sidecar state.json (writeRunState) — because those are files other
+ * local processes can write, and this function is the one place a stored
+ * string would come back as code. A reload path that reads a record must
+ * never gain the ability to shell out: getActiveRalphRun keys off
+ * in-memory runs only, and the progress file (which PRINTS the command in
+ * its header, display-only) is never parsed for execution. Accepted
+ * residual: anyone who can type this slash command (or drive the web UI
+ * with the password) already has full shell as the harness user — the
+ * invariant guards the WEAKER channels (planted sidecar/ledger files),
+ * not the operator's own keyboard.
  */
 export async function runVerify(
   run: RalphRun,

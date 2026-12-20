@@ -187,15 +187,3 @@ export function humanWaitActiveFor(toolCallId) {
     return false;
   }
 }
-
-/**
- * Test helper: drop THIS process's marker file (begin/end are the normal
- * paths; this simulates a crash that skipped the end).
- */
-export function clearHumanWaitMarker() {
-  try {
-    unlinkSync(markerPath());
-  } catch {
-    // no marker — nothing to clear
-  }
-}

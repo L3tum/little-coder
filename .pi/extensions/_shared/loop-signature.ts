@@ -173,7 +173,7 @@ export function detectLoop(recent: StepSignature[]): 1 | 2 | null {
 }
 
 /** Escalation tiers for confirmed loop hits. */
-export type LoopTier = "steer" | "abort";
+type LoopTier = "steer" | "abort";
 
 /**
  * 1 confirmation → "steer" (nudge the model to change approach); ≥2 →

@@ -31,9 +31,3 @@ export function endHumanWait(waitId: string): void;
  * `toolCallId` (its own marker file lists the id).
  */
 export function humanWaitActiveFor(toolCallId: string): boolean;
-
-/**
- * Test helper: drop THIS process's marker file (simulates a crash that
- * skipped the end).
- */
-export function clearHumanWaitMarker(): void;

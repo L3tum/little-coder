@@ -4,8 +4,7 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 
-export type ManagedSubprocessStatus =
-  "running" | "exited" | "error" | "stopping";
+type ManagedSubprocessStatus = "running" | "exited" | "error" | "stopping";
 
 export interface ManagedSubprocess {
   id: number;
@@ -23,11 +22,11 @@ export interface ManagedSubprocess {
   child: ChildProcess;
 }
 
-export interface StartSubprocessOptions extends SpawnOptions {
+interface StartSubprocessOptions extends SpawnOptions {
   name?: string;
 }
 
-export interface RegisterSubprocessOptions {
+interface RegisterSubprocessOptions {
   name?: string;
   cwd?: SpawnOptions["cwd"];
 }
@@ -51,7 +50,7 @@ export interface RegisterSubprocessOptions {
 // exit/error, so the shared map stays bounded by the live child count.
 const SUBPROCESS_REGISTRY_GLOBAL_KEY = "__littleCoderSubprocessRegistry";
 
-export interface SubprocessRegistry {
+interface SubprocessRegistry {
   processes: Map<number, ManagedSubprocess>;
   nextId: number;
   childIds: WeakMap<ChildProcess, number>;
@@ -193,8 +192,6 @@ export function startSubprocess(
     cwd: spawnOptions.cwd,
   });
 }
-
-export const StartSubprocess = startSubprocess;
 
 export function listSubprocesses(): ManagedSubprocess[] {
   return [...subprocessRegistry().processes.values()].sort(

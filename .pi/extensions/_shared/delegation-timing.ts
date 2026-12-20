@@ -23,10 +23,10 @@
 /** The event-bus channel carrying delegation-timing events. */
 export const DELEGATION_TIMING_CHANNEL = "little-coder:delegation-timing";
 
-export type DelegationSource = "pipeline" | "workflow";
+type DelegationSource = "pipeline" | "workflow";
 
 /** One timing event (the wire format on the channel). */
-export type DelegationTimingEvent =
+type DelegationTimingEvent =
   | {
       kind: "start";
       runId: string;
@@ -51,7 +51,7 @@ export type DelegationTimingEvent =
  * is optional so a minimal ctx/host without a bus degrades to a no-op
  * rather than throwing.
  */
-export interface DelegationTimingHost {
+interface DelegationTimingHost {
   events?: { emit(channel: string, data: unknown): void } | null;
 }
 

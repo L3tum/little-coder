@@ -19,10 +19,10 @@ import { totalmem } from "node:os";
 const MAX_OLD_SPACE_ENV = "LITTLE_CODER_MAX_OLD_SPACE_MB";
 
 /** Hard ceiling for the machine-derived default, in MB. */
-export const MAX_DEFAULT_OLD_SPACE_MB = 4096;
+const MAX_DEFAULT_OLD_SPACE_MB = 4096;
 
 /** Floor so 1-4 GB machines still get a usable cap, in MB. */
-export const MIN_DEFAULT_OLD_SPACE_MB = 512;
+const MIN_DEFAULT_OLD_SPACE_MB = 512;
 
 /**
  * Largest ACCEPTED cap, in MB: 2^43 (8 EiB — far above any real machine).

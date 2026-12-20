@@ -9,7 +9,7 @@ import {
   writeCtxProbeCache,
   resolveWarmCtxWindow,
 } from "./config.ts";
-import { parseBoolean } from "../subagent/depth.js";
+import { parseBoolean } from "../_shared/parse-boolean.ts";
 
 // Data-driven provider registration. Reads:
 //   1. <pkgRoot>/models.json                       (shipped default)

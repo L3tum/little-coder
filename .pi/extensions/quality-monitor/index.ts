@@ -6,7 +6,7 @@ import {
   type ToolCall,
 } from "./quality.ts";
 import { harnessIntervention } from "../_shared/intervention.ts";
-import { isTokenLimitError } from "../token-limit-guard/index.ts";
+import { isTokenLimitError } from "../_shared/token-limit-error.ts";
 
 // Port of local/quality.py. Hooks turn_end, inspects the assistant message
 // + previous turn's tool calls, and — if we detect a failure mode — sends

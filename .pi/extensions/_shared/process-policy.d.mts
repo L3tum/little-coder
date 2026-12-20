@@ -4,12 +4,6 @@
 // `moduleResolution: "bundler"`, a `.mjs` import from TS resolves to this
 // declaration (TS maps `.mjs` → `.d.mts`).
 
-/** Hard ceiling (MB) for the machine-derived default old-space cap. */
-export const MAX_DEFAULT_OLD_SPACE_MB: number;
-
-/** Floor (MB) so 1-4 GB machines still get a usable cap. */
-export const MIN_DEFAULT_OLD_SPACE_MB: number;
-
 /**
  * Largest accepted cap (MB): 2^43. Above it the V8 byte product
  * (`mb × 2^20`) overflows 64 bits (node crashes at startup or falls back

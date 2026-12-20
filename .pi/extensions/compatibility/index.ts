@@ -11,7 +11,7 @@ import {
   rewriteValueToSchema,
   type CompatRewriteStats,
 } from "./heuristics.ts";
-import { isTokenLimitError } from "../token-limit-guard/index.ts";
+import { isTokenLimitError } from "../_shared/token-limit-error.ts";
 
 interface CompatStats {
   toolCallsSeen: number;

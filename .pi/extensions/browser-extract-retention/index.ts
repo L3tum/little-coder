@@ -2,7 +2,7 @@ import type {
   ContextEvent,
   ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { getSessionStore } from "../evidence/index.ts";
+import { getSessionStore } from "../_shared/evidence-store.ts";
 
 // Post-turn pruning of BrowserExtract tool-result messages.
 //
@@ -21,9 +21,10 @@ import { getSessionStore } from "../evidence/index.ts";
 //   - the total original size
 //   - the Evidence entry IDs whose `source` field matches the URL
 //
-// Evidence entries themselves are stored out-of-band in the evidence
-// extension's session store and are untouched by this pruning — the
-// model can EvidenceGet any of them on demand.
+// Evidence entries themselves are stored out-of-band in the shared leaf
+// store (_shared/evidence-store.ts, globalThis-backed so every extension's
+// jiti module instance sees ONE store) and are untouched by this pruning —
+// the model can EvidenceGet any of them on demand.
 
 const DEFAULT_RETAIN_RAW = 2; // keep this many newest BrowserExtract results raw
 

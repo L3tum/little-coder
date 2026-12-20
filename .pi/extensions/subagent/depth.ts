@@ -8,6 +8,11 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+// The lenient boolean parser moved to _shared/parse-boolean.ts (shared with
+// mm-placeholder-guard / session-store-meter / llama-cpp-provider without
+// extension→extension edges). Re-exported for existing importers/tests.
+import { parseBoolean } from "../_shared/parse-boolean.ts";
+export { parseBoolean } from "../_shared/parse-boolean.ts";
 
 const SUBAGENT_DEPTH_ENV = "PI_SUBAGENT_DEPTH";
 const SUBAGENT_MAX_DEPTH_ENV = "PI_SUBAGENT_MAX_DEPTH";
@@ -31,15 +36,6 @@ export function parseNonNegativeInt(raw: unknown): number | null {
   if (!/^\d+$/.test(trimmed)) return null;
   const parsed = Number(trimmed);
   return Number.isSafeInteger(parsed) ? parsed : null;
-}
-
-export function parseBoolean(raw: unknown): boolean | null {
-  if (typeof raw === "boolean") return raw;
-  if (typeof raw !== "string") return null;
-  const normalized = raw.trim().toLowerCase();
-  if (["1", "true", "yes", "on"].includes(normalized)) return true;
-  if (["0", "false", "no", "off"].includes(normalized)) return false;
-  return null;
 }
 
 export function parseAgentStack(raw: unknown): string[] | null {

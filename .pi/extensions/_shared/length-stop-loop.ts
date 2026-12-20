@@ -21,7 +21,7 @@
 export const LENGTH_STOP_CONTINUE_LIMIT = 3;
 export const LENGTH_STOP_CONCISE_AT = 4;
 
-export type LengthStopTier = "continue" | "concise" | "backoff";
+type LengthStopTier = "continue" | "concise" | "backoff";
 
 /** Pure tier decision for a consecutive-stop count (callers pass count >= 1).
  * The counter and its resets live in the CONSUMER (token-limit-guard),
