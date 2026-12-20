@@ -6,7 +6,7 @@
 
 # Default target: run the full check pipeline
 .PHONY: all
-all: format lint typecheck test
+all: format lint typecheck typecheck-checkjs test
 
 # ── Formatting ──────────────────────────────────────────────────────────────
 
@@ -36,6 +36,12 @@ lint-py:
 .PHONY: typecheck
 typecheck:
 	npm run typecheck
+
+# The second typecheck gate CI runs (checkJs over _shared + webui .mjs —
+# same script as npm run typecheck:checkjs / part of npm run test:all).
+.PHONY: typecheck-checkjs
+typecheck-checkjs:
+	npm run typecheck:checkjs
 
 # ── Testing ─────────────────────────────────────────────────────────────────
 
@@ -67,12 +73,13 @@ install:
 .PHONY: help
 help:
 	@echo "Targets:"
-	@echo "  all          Run format, lint, typecheck, and test"
+	@echo "  all          Run format, lint, typecheck, typecheck-checkjs, test"
 	@echo "  format/fmt   Format code with Prettier"
 	@echo "  format-check Check formatting without writing (the CI gate)"
-	@echo "  lint         Lint with ESLint (ratchet: --max-warnings=203)"
+	@echo "  lint         Lint with ESLint (npm run lint; zero-warning gate)"
 	@echo "  lint-py      Lint Python with Ruff (ruff.toml)"
-	@echo "  typecheck    TypeScript type checking"
+	@echo "  typecheck    TypeScript type checking (npm run typecheck)"
+	@echo "  typecheck-checkjs  checkJs gate over _shared/webui .mjs (npm run typecheck:checkjs)"
 	@echo "  test         Run vitest tests"
 	@echo "  test-py      Run Python benchmark tests (optional)"
 	@echo "  clean        Remove node_modules"

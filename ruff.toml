@@ -8,6 +8,26 @@
 target-version = "py312" # CI runs Python 3.12 (.github/workflows/test.yml)
 line-length = 100 # repo norm: most lines sit at/under ~100 chars
 
+# Pinned ruff version. Findings depend on the ruff build (rule sets and
+# preview behaviour change between releases), so an unpinned run is not
+# reproducible: the same tree can be green on one machine and red on
+# another. `required-version` is the pin ruff itself enforces -- ANY ruff
+# invocation now fails loudly on a mismatch ("Required version `==0.16.1`
+# does not match the running version `x`") instead of quietly reporting a
+# different finding set.
+#
+# CI installs exactly this version (see the "Install ruff" step in
+# .github/workflows/test.yml). Locally: `python -m pip install ruff==0.16.1`
+# or `uv tool install ruff==0.16.1`. Bump this line AND that step together.
+#
+# Why CI does not call `npm run lint:python`: that script runs
+# `npx ruff@latest check .`, and npm's `ruff` is an UNRELATED 2017 package
+# (an ES6-generator library, latest 1.5.4, no executable), so the command
+# dies with "npm error could not determine executable to run" and the Python
+# gate has been running nothing. The pin for package.json (owner's file) is
+# `"lint:python": "ruff check ."`, which uses this pinned install.
+required-version = "0.16.1"
+
 # .venv-test is a local pytest venv; it is NOT in ruff's default exclude list.
 extend-exclude = [".venv-test"]
 
