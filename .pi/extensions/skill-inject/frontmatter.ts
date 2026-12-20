@@ -1,5 +1,7 @@
 // Minimal YAML frontmatter parser — enough for the fields little-coder uses.
-// Mirrors skill/loader.py::_parse_skill_file's behavior, no external deps.
+// No external deps. The original Python mirror of this behavior
+// (skill/loader.py::_parse_skill_file) lives upstream and is not in this
+// repo; this module is the canonical parser here.
 
 export interface Frontmatter {
   [key: string]: string | string[] | number | boolean | undefined;
@@ -8,20 +10,42 @@ export interface Frontmatter {
 export interface ParsedSkill {
   frontmatter: Frontmatter;
   body: string;
+  /**
+   * Frontmatter lines that looked like `key: value` but failed to parse and
+   * were skipped. Empty for well-formed frontmatter. Loaders surface these
+   * via console.debug so a dropped key is never silent (see loadSkills /
+   * skill-catalog).
+   */
+  warnings: string[];
 }
 
+// A skipped line that resembles a mapping entry (unquoted token before the
+// first colon, not a `#` comment). Used to turn silent key-drops into a
+// diagnostic without warning on blank lines, comments, or list items.
+const LOOKS_LIKE_KEY = /^[^#\s:][^:]*:/;
+
 export function parseSkillFile(text: string): ParsedSkill | null {
-  const parts = text.split("---");
+  // Line-ending agnostic: checkouts with core.autocrlf=true (or hand-edited
+  // Windows skill files) must parse identically to LF. Without this, each
+  // line keeps a trailing \r and the key regex below cannot match it (JS `.`
+  // excludes \r, and `$` without /m only matches end-of-input), so every key
+  // except the last (whose \r is eaten by the block trim) is silently lost.
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const parts = normalized.split("---");
   if (parts.length < 3) return null;
   const fmText = parts[1].trim();
   const body = parts.slice(2).join("---").trim();
   const fm: Frontmatter = {};
+  const warnings: string[] = [];
   const lines = fmText.split("\n");
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
     const m = line.match(/^(\w[\w_-]*)\s*:\s*(.*)$/);
     if (!m) {
+      if (line.trim() && LOOKS_LIKE_KEY.test(line)) {
+        warnings.push(`unparsed frontmatter line: ${JSON.stringify(line)}`);
+      }
       i++;
       continue;
     }
@@ -75,5 +99,5 @@ export function parseSkillFile(text: string): ParsedSkill | null {
       i++;
     }
   }
-  return { frontmatter: fm, body };
+  return { frontmatter: fm, body, warnings };
 }

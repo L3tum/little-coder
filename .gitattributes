@@ -1,0 +1,46 @@
+# Line-ending policy gate.
+#
+# The repository is canonical-LF everywhere: this file pins that promise so
+# fresh clones and CI checkouts see LF no matter what core.autocrlf a
+# contributor's machine defaults to. Without it, an autocrlf=true checkout
+# smudges CRLF into working files; parsers that assume LF (e.g. the
+# frontmatter reader in .pi/extensions/skill-inject/frontmatter.ts) then
+# silently lose data — that regression is what this file exists to prevent.
+#
+# NOTE FOR DIRTY/EXISTING WORKING COPIES: adding this file does NOT rewrite
+# the files already checked out. Once the working tree is clean (no
+# uncommitted work), the owner performs a ONE-TIME renormalization so the
+# index matches the LF policy:
+#
+#     git add --renormalize .
+#     git commit -m "chore: normalize line endings to LF (.gitattributes)"
+#
+# Do not run that command while other work is uncommitted.
+
+# Default: text files are detected automatically and always check out LF.
+* text=auto eol=lf
+
+# True binaries must never undergo line-ending conversion (git's `binary`
+# macro = -text -diff -merge). Only *.png is committed today (docs/figures/);
+# the rest guard the first commit of common binary types (web fonts and
+# archives for site/, screenshots, media) against silent CRLF corruption.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.pdf binary
+*.gz binary
+*.tgz binary
+*.zip binary
+*.mp4 binary
+*.webm binary
+
+# SVG is XML text — keep it in the LF text pipeline (explicit for clarity;
+# `text=auto` would already detect it).
+*.svg text eol=lf
