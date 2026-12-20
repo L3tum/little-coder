@@ -421,7 +421,7 @@ const triggerCodexContextOverflowCompaction = (ctx: ProactiveContext) => {
 };`,
     newText: `/**
  * Trigger a compaction through the manual path, guarding against the
- * \"Already compacted\" no-op.
+ * "Already compacted" no-op.
  *
  * The manual compact() throws when the last branch entry is already a
  * compaction (nothing new to summarize). That happens when a compaction
@@ -429,8 +429,8 @@ const triggerCodexContextOverflowCompaction = (ctx: ProactiveContext) => {
  * appended — e.g. agent_end right after an auto/proactive compaction, or a
  * Codex output-limit/overflow error that lands on the same boundary.
  * Skipping the call (and swallowing the benign error as a backstop) keeps
- * the session from printing a scary \"Compaction failed: Already
- * compacted\" error right after a successful compaction.
+ * the session from printing a scary "Compaction failed: Already
+ * compacted" error right after a successful compaction.
  */
 const requestCompaction = (ctx: ProactiveContext, customInstructions?: string) => {
   const branch = (ctx as any)?.sessionManager?.getBranch?.();
@@ -856,7 +856,7 @@ import { writeFileSync } from "fs";`,
     ],
     alreadyAppliedText: ["Input length exceeds the maximum allowed length"],
     oldText: `    /exceeds (?:the )?maximum allowed input length of [\\d,]+ tokens?/i, // OpenRouter/Poolside`,
-    newText: `    /exceeds (?:the )?maximum allowed (?:input )?length(?: of [\\d,]+ tokens?)?/i, // OpenRouter/Poolside (incl. truncated \"Input length exceeds the maximum allowed length\" variant)`,
+    newText: `    /exceeds (?:the )?maximum allowed (?:input )?length(?: of [\\d,]+ tokens?)?/i, // OpenRouter/Poolside (incl. truncated "Input length exceeds the maximum allowed length" variant)`,
   },
   {
     // Root-cause fix for the "jsonrpc" hard crash (pi exiting due to

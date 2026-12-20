@@ -57,3 +57,13 @@ CHANGELOG.md
 # NOT exempt — the gate covers all of them (former drift ratchet removed
 # 2026-07-11 after a one-time reformat pass).
 plans/webui-implementation-plan-v2.md
+
+# ── Archived (inactive) code ─────────────────────────────────────────────────────────
+# `archive/**` is deliberately outside every gate: eslint.config.mjs ignores
+# it, and archive/README.md states that nothing in that tree is loaded, shipped
+# in the npm package, typechecked, or tested. Prettier was the one gate still
+# rewriting dead code, so the two now agree instead of disagreeing (review
+# M-4/G-3 chose consistency over "keep archive formatted"). Restoring a
+# package therefore means removing BOTH entries: the eslint ignore (per
+# archive/README.md) and this one.
+archive/
