@@ -7,6 +7,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  MAX_REDIRECT_HOPS,
+  hostIsIpLiteral,
+  isRestrictedFetchAddress,
+  resolvedRestrictedIp,
+} from "../_shared/url-guard.ts";
 import { globFiles, renderGlobOutcome } from "./glob.ts";
 
 // Ports of tools.py::_glob, _webfetch, _websearch. Pi ships its own grep/find,
@@ -113,6 +119,196 @@ function renderToolsListing(pi: ExtensionAPI): string {
 
 // Default vendor directory names to exclude from glob / findRead results.
 const DEFAULT_VENDOR_DIRS = ["node_modules", ".git", "vendor"];
+
+// ── outbound-SSRF-guarded fetch pipeline (webfetch + websearch) ─────────
+// Threat model: the fetch tools are reachable by prompt injection planted
+// in repo files or in previously fetched page content, and one tool call
+// can both READ a local endpoint and EXFILTRATE the read in a second
+// fetch — so every destination, including every redirect hop, must clear
+// the shared address guard before a socket is opened.
+
+const FETCH_TIMEOUT_MS = 30_000;
+
+// Raw-body byte budget before the stream is CANCELLED. Bytes, not chars:
+// the cap must stop accumulation, not just hide it — an internal host
+// streaming gigabytes has to hit a cancel, not a race. 128 KiB is ~5x the
+// 25K-char result window (worst case 3 UTF-8 bytes per BMP char = ~75 KiB)
+// and ~4x the old loop's ~32K-char raw stop, so the result cap still
+// decides every legitimate page. Exported only so tests can pin the cap.
+export const FETCH_READ_CAP_BYTES = 128 * 1024;
+
+// DuckDuckGo result pages are tag-heavy but the result__title entries sit
+// early in the document; 256 KiB bounds websearch's memory without
+// clipping real result sets.
+const SEARCH_READ_CAP_BYTES = 256 * 1024;
+
+class GuardedFetchError extends Error {}
+
+function errorTextOf(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * Run one URL (an initial target or a redirect Location) through the full
+ * outbound-SSRF checklist: parseability, scheme, IP-class check on the
+ * PARSED hostname, then the DNS layer for domain hosts. Returns the parsed
+ * URL — callers hand THAT to fetch(), so the host actually connected to is
+ * the exact host the guard classified; there is no window for our parser
+ * and undici's to disagree about the authority boundary.
+ *
+ * Why the old `u.startsWith("http://")` check was unsound (kept as the
+ * regression this replaces):
+ *   - a string prefix runs before ANY parser normalization: case variants
+ *     (`HTTP://127.0.0.1`) skip the prefix while fetch still accepts the
+ *     URL, and leading/trailing C0-control+space plus embedded TAB/CR/LF
+ *     are stripped by the parser — `"\thttp://127.0.0.1"` is loopback
+ *     only after the string check saw something else;
+ *   - authority-confusion forms — `http://evil.com#/@127.0.0.1/` and
+ *     `http://evil.com\@127.0.0.1/` (WHATWG: host is evil.com; legacy
+ *     parsers: 127.0.0.1) versus `http://evil.com@127.0.0.1/` (WHATWG:
+ *     host really IS 127.0.0.1) — hinge on where the authority ends, and
+ *     only the parser settles that. Under the WHATWG parse userinfo,
+ *     fragments, and backslashes can never change the host we check and
+ *     connect to;
+ *   - numeric host forms — decimal `http://2130706433`, hex
+ *     `http://0x7f000001`, short `http://127.1`, octal `http://0177.0.0.1` —
+ *     are invisible to any string check but canonicalize to a dotted quad
+ *     inside the WHATWG parser. Verified on Node 22: decimal, hex, octal
+ *     and short forms ALL normalize to `127.0.0.1`, so letting the parsed
+ *     hostname drive the check IS the normalization; nothing to fork here.
+ *
+ * TOCTOU residual, stated honestly: this DNS step and undici's own
+ * connection-time resolution are SEPARATE lookups, so a rebinding zone can
+ * still answer public here and private there. The true close is a pinned-IP
+ * connector (custom undici connector dialing the validated address with
+ * Host/SNI carried separately); that is flagged as follow-up work, not
+ * pretended away. This layer does stop static attacker DNS (nip.io/sslip.io
+ * and hostile zones) and every literal form.
+ */
+async function assertFetchTargetAllowed(raw: string): Promise<URL> {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new GuardedFetchError(
+      `${JSON.stringify(raw.slice(0, 120))} is not a valid URL`,
+    );
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new GuardedFetchError(
+      `url scheme ${JSON.stringify(u.protocol)} is not allowed — only http:// and https:// fetches are supported`,
+    );
+  }
+  const host = u.hostname;
+  if (isRestrictedFetchAddress(host)) {
+    throw new GuardedFetchError(
+      `navigation to ${host} is blocked — local/private/non-public addresses (loopback, link-local, RFC1918, CGNAT) are off-limits for the fetch tools: a prompt-injected model must not be able to read local services such as the loopback dashboard or the cloud metadata endpoint.`,
+    );
+  }
+  // Skip the DNS layer for IP literals: the parser already canonicalized
+  // decimal/hex/octal/short forms into the dotted quad / IPv6 literal just
+  // checked, and the OS resolver would only echo such a host back.
+  if (hostIsIpLiteral(host)) return u;
+  let restrictedIp: string;
+  try {
+    restrictedIp = await resolvedRestrictedIp(host, isRestrictedFetchAddress);
+  } catch (e: unknown) {
+    throw new GuardedFetchError(
+      `navigation to ${host} is blocked — the hostname could not be resolved (${errorTextOf(e)}). The SSRF guard fails closed: an unresolvable name cannot be fetched anyway.`,
+    );
+  }
+  if (restrictedIp) {
+    throw new GuardedFetchError(
+      `navigation to ${host} is blocked — it resolves to a local/private/non-public address (${restrictedIp}), which is off-limits for the fetch tools under the same policy as literal local addresses.`,
+    );
+  }
+  return u;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Fetch with the SSRF guard re-applied to EVERY hop: `redirect: "manual"`
+ * plus an explicit loop, because a single upfront check is bypassable by
+ * one 302 (`redirect: "follow"` lets the redirect target pick the final
+ * socket). Locations are resolved against the current hop (relative
+ * Locations are legal) and re-enter the FULL checklist, including the DNS
+ * layer. Exceeding MAX_REDIRECT_HOPS is a hard error, never a silent
+ * truncation. The 30s abort covers the whole chain INCLUDING body reads —
+ * the old code cleared the timer as soon as the first response headers
+ * arrived.
+ */
+async function fetchGuarded<T>(
+  rawUrl: string,
+  headers: Record<string, string>,
+  consume: (res: Response) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    let next = rawUrl;
+    for (let hop = 0; ; hop++) {
+      if (hop > MAX_REDIRECT_HOPS) {
+        throw new GuardedFetchError(
+          `redirect limit (${MAX_REDIRECT_HOPS} hops) exceeded — refusing to follow further redirects`,
+        );
+      }
+      const u = await assertFetchTargetAllowed(next);
+      const res = await fetch(u, {
+        headers,
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      const location = REDIRECT_STATUSES.has(res.status)
+        ? res.headers.get("location")
+        : null;
+      if (!location) return await consume(res);
+      // Drain the redirect stub so the socket is released, then resolve the
+      // Location against THIS hop and loop — the next iteration re-runs the
+      // full guard on it.
+      await res.body?.cancel().catch(() => {});
+      try {
+        next = new URL(location, u).href;
+      } catch {
+        throw new GuardedFetchError(
+          `redirect Location ${JSON.stringify(location.slice(0, 120))} is not a valid URL`,
+        );
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Read at most `byteCap` raw bytes of the response body as UTF-8 text, then
+ * CANCEL the stream. The old code truncated only after accumulating (and,
+ * when `res.body` was null, buffered the ENTIRE body via `res.text()`), so
+ * a host returning gigabytes turned the output cap into a memory DoS.
+ * Accumulation stops at the byte budget and the stream is cancelled — the
+ * excess is never turned into a JS string.
+ */
+async function readCappedText(res: Response, byteCap: number): Promise<string> {
+  // A body-less response means ZERO bytes — res.text() was the unbounded
+  // buffering path this replaces.
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const dec = new TextDecoder("utf-8");
+  let text = "";
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    text += dec.decode(value, { stream: true });
+    if (bytes >= byteCap) {
+      await reader.cancel();
+      break;
+    }
+  }
+  text += dec.decode();
+  return text;
+}
 
 // Named (instead of inlined in the registerTool call below) so
 // prepareArguments can name the exact parameter type its casts must
@@ -221,64 +417,23 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id, { url }) {
       try {
-        const u = String(url ?? "").trim();
-        if (!u.startsWith("http://") && !u.startsWith("https://")) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: "Error: url must start with http:// or https://",
-              },
-            ],
-            details: {},
-            isError: true,
-          };
-        }
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 30_000);
-        let res: Response;
-        try {
-          res = await fetch(u, {
-            headers: { "User-Agent": "little-coder/0.1" },
-            redirect: "follow",
-            signal: controller.signal,
-          });
-        } finally {
-          clearTimeout(timer);
-        }
-        if (!res.ok) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Error: HTTP ${res.status} ${res.statusText}`,
-              },
-            ],
-            details: {},
-            isError: true,
-          };
-        }
-        const ct = res.headers.get("content-type") || "";
-        let text = "";
-        if (res.body) {
-          const reader = res.body.getReader();
-          const dec = new TextDecoder("utf-8");
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            text += dec.decode(value, { stream: true });
-            // ~32K chars of raw input bounds worst-case memory; the 25K-char
-            // result cap below is unchanged.
-            if (text.length >= 32_000) {
-              await reader.cancel();
-              break;
+        const { contentType, body } = await fetchGuarded(
+          String(url ?? ""),
+          { "User-Agent": "little-coder/0.1" },
+          async (res) => {
+            if (!res.ok) {
+              throw new GuardedFetchError(
+                `HTTP ${res.status} ${res.statusText}`,
+              );
             }
-          }
-          text += dec.decode();
-        } else {
-          text = (await res.text()).slice(0, 32_000);
-        }
-        if (ct.includes("html")) {
+            return {
+              contentType: res.headers.get("content-type") || "",
+              body: await readCappedText(res, FETCH_READ_CAP_BYTES),
+            };
+          },
+        );
+        let text = body;
+        if (contentType.includes("html")) {
           text = text.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "");
           text = text.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "");
           text = text.replace(/<[^>]+>/g, " ");
@@ -451,20 +606,15 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id, { query }) {
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 30_000);
-        const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-        let res: Response;
-        try {
-          res = await fetch(url, {
-            headers: { "User-Agent": "Mozilla/5.0 (compatible)" },
-            redirect: "follow",
-            signal: controller.signal,
-          });
-        } finally {
-          clearTimeout(timer);
-        }
-        const body = await res.text();
+        // Same guarded pipeline as webfetch: the DDG host is a constant, but
+        // `redirect: "follow"` let ANY 302 from that exchange pick a new
+        // destination socket, and `res.text()` buffered the reply without
+        // bound. One guard, both tools — identical posture.
+        const body = await fetchGuarded(
+          `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
+          { "User-Agent": "Mozilla/5.0 (compatible)" },
+          (res) => readCappedText(res, SEARCH_READ_CAP_BYTES),
+        );
         const titleRe =
           /class="result__title"[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
         const snippetRe = /class="result__snippet"[^>]*>([\s\S]*?)<\/div>/g;

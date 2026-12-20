@@ -1,7 +1,21 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Browser, BrowserContext, Page } from "playwright";
 import { Type } from "@sinclair/typebox";
-import { lookup } from "node:dns/promises";
+
+// The SSRF guard lives in the _shared leaf, not here: extensions must not
+// import each other's index.ts (documented module-identity bug under the
+// jiti loader), so browser/ and extra-tools/ both depend on the leaf. These
+// names stay re-exported from this module — they are its published surface
+// (browser/index.test.ts imports them from "./index.ts").
+import {
+  isRestrictedLocalAddress,
+  resolvedRestrictedIp,
+  urlHostname,
+} from "../_shared/url-guard.ts";
+export {
+  __setDnsLookupForTests,
+  isRestrictedLocalAddress,
+} from "../_shared/url-guard.ts";
 
 // Port of local/tools/browser.py. Playwright-powered Browser* tools with
 // per-session lazy Page launch, chunked Readability extract, history stack,
@@ -28,212 +42,6 @@ export function pushHistory(history: string[], url: string): void {
   if (history.length > HISTORY_LIMIT) {
     history.splice(0, history.length - HISTORY_LIMIT);
   }
-}
-
-/**
- * SSRF guard (Security M3): true when `host` is a local/private address the
- * agent browser must never be pointed at — loopback (127.0.0.0/8, ::1),
- * "this host"/unspecified (0.0.0.0/8, ::), `localhost` and `*.localhost`,
- * link-local (169.254.0.0/16, fe80::/16), or
- * RFC1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), including
- * IPv4-mapped IPv6 forms (`::ffff:127.0.0.1`) and the deprecated
- * IPv4-compatible `::/96` form (`::127.0.0.1`). Called with
- * `new URL(url).hostname` from the BrowserNavigate path, and with every IP
- * a public hostname RESOLVES to (see `resolvedRestrictedIp` below).
- *
- * A prompt-injected model must not be able to steer the browser at the
- * password-less loopback dashboard (or any other local service).
- *
- * NOTE: the literal-IP check is only the first line — a public hostname can
- * RESOLVE to a local address (the published `127.0.0.1.nip.io` /
- * `*.sslip.io` services). `resolvedRestrictedIp` runs the OS resolver and
- * re-applies THIS guard to every answer (failing closed); the residual
- * DNS-rebinding TOCTOU (a name resolving differently between that check
- * and Chromium's own lookup) needs socket-level pinning, which Playwright
- * does not expose, so it is accepted and documented there.
- */
-export function isRestrictedLocalAddress(host: string): boolean {
-  const h = (host ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, ""); // URL.hostname keeps IPv6 literals bracketed
-  if (!h) return false;
-
-  // Loopback hostnames: `localhost` and any `*.localhost` suffix.
-  if (h === "localhost" || h.endsWith(".localhost")) return true;
-
-  // IPv4 literal.
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
-    const parts = h.split(".").map(Number);
-    if (parts.some((p) => p > 255)) return false; // not a real IPv4 address
-    const [a, b] = parts;
-    return (
-      a === 0 || // 0.0.0.0/8 ("this host" — routes to the local machine)
-      a === 127 || // 127.0.0.0/8 (loopback)
-      (a === 169 && b === 254) || // 169.254.0.0/16 (link-local)
-      a === 10 || // 10.0.0.0/8 (RFC1918)
-      (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 (RFC1918)
-      (a === 192 && b === 168) // 192.168.0.0/16 (RFC1918)
-    );
-  }
-
-  // IPv6 literal.
-  if (h.includes(":")) {
-    const groups = expandIpv6Groups(h);
-    if (groups) {
-      // IPv4-mapped (`::ffff:a.b.c.d`): `new URL` normalizes these to hex
-      // (e.g. `::ffff:127.0.0.1` → `::ffff:7f00:1`), so recover the embedded
-      // IPv4 from the last 32 bits and run the IPv4 checks above.
-      if (
-        groups[0] === 0 &&
-        groups[1] === 0 &&
-        groups[2] === 0 &&
-        groups[3] === 0 &&
-        groups[4] === 0 &&
-        groups[5] === 0xffff
-      ) {
-        return isRestrictedLocalAddress(
-          `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`,
-        );
-      }
-      // ::1 (loopback), :: (unspecified — "this host"), fe80::/16 (link-local).
-      const prefixZero = groups.slice(0, 7).every((g) => g === 0);
-      if (prefixZero && groups[7] === 1) return true;
-      if (groups.every((g) => g === 0)) return true;
-      if ((groups[0] & 0xffc0) === 0xfe80) return true;
-      // Deprecated IPv4-compatible form `::a.b.c.d` / `::x:y` (::/96):
-      // the last two groups carry an embedded IPv4 — same recovery as the
-      // ::ffff:/96 mapped case above (unroutable on modern stacks, but the
-      // check is one line and closes the form entirely).
-      if (groups.slice(0, 6).every((g) => g === 0)) {
-        return isRestrictedLocalAddress(
-          `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`,
-        );
-      }
-    }
-  }
-
-  // Public hostname (or an unparseable literal): allowed at the literal-IP
-  // layer — the DNS layer (resolvedRestrictedIp) still checks where it
-  // resolves to.
-  return false;
-}
-
-/** Hostname of a raw URL string, "" when it cannot be parsed. */
-function urlHostname(rawUrl: string): string {
-  try {
-    return new URL(rawUrl).hostname;
-  } catch {
-    return "";
-  }
-}
-
-// DNS layer of the SSRF guard (best effort): resolves a PUBLIC hostname —
-// literals and localhost-style names are already rejected by
-// isRestrictedLocalAddress — and returns the first restricted IP among the
-// answers, so names that RESOLVE to loopback/link-local/RFC1918 (the
-// published 127.0.0.1.nip.io / *.sslip.io services and kin) are blocked
-// like literals. A resolver error fails CLOSED: Chromium could not connect
-// to an unresolvable name either, and a resolver outage must not become a
-// guard bypass. Residual (accepted, documented in isRestrictedLocalAddress):
-// DNS REBINDING — the name could resolve public here and local in
-// Chromium's later lookup; full protection needs socket-level pinning.
-const defaultDnsLookupAll = async (hostname: string): Promise<string[]> => {
-  const addrs = await lookup(hostname, { all: true });
-  return addrs.map((a) => a.address);
-};
-let dnsLookupAll: (hostname: string) => Promise<string[]> = defaultDnsLookupAll;
-
-/** Test hook: replace (or restore with null) the DNS resolver seam. */
-export function __setDnsLookupForTests(
-  fn: ((hostname: string) => Promise<string[]>) | null,
-): void {
-  dnsLookupAll = fn ?? defaultDnsLookupAll;
-}
-
-/**
- * First restricted IP among `hostname`'s resolved addresses ("" when the
- * name resolves only to public addresses). Throws (the resolver's error)
- * when the name cannot be resolved — callers fail closed on that.
- */
-async function resolvedRestrictedIp(hostname: string): Promise<string> {
-  for (const ip of await dnsLookupAll(hostname)) {
-    if (isRestrictedLocalAddress(ip)) return ip;
-  }
-  return "";
-}
-
-/** Expand an IPv6 literal (compressed `::` forms, optional zone id, and
- *  tail-mixed IPv4 like `::ffff:127.0.0.1`) into 8 16-bit groups, or null
- *  when it is not a well-formed IPv6 literal. */
-function expandIpv6Groups(h: string): number[] | null {
-  const zone = h.indexOf("%"); // zone ids are irrelevant for reachability
-  if (zone !== -1) h = h.slice(0, zone);
-
-  // Tail-mixed IPv4 (e.g. `::ffff:127.0.0.1`): the dotted quad must be the
-  // LAST segment; convert it to the two 16-bit groups it represents. A
-  // trailing colon on the hex part is the compression marker (the v4's
-  // separator colon was the second member of a `::` pair).
-  const firstDot = h.indexOf(".");
-  let v4Tail: [number, number] | null = null;
-  let hexPart = h;
-  if (firstDot !== -1) {
-    const lastColon = h.lastIndexOf(":");
-    if (lastColon === -1 || firstDot < lastColon) return null;
-    const octets = h.slice(lastColon + 1).split(".");
-    if (
-      octets.length !== 4 ||
-      octets.some((o) => !/^\d{1,3}$/.test(o) || Number(o) > 255)
-    )
-      return null;
-    const n = octets.map(Number);
-    v4Tail = [(n[0] << 8) | n[1], (n[2] << 8) | n[3]];
-    hexPart = h.slice(0, lastColon);
-    if (hexPart.endsWith(":")) hexPart = hexPart.slice(0, -1) + "::";
-  }
-  if (!/^[0-9a-f:]*$/.test(hexPart)) return null;
-
-  const parse = (s: string): number[] | null => {
-    if (s === "") return [];
-    const parts = s.split(":");
-    if (parts.some((p) => !/^[0-9a-f]{1,4}$/.test(p))) return null;
-    return parts.map((p) => parseInt(p, 16));
-  };
-
-  if (v4Tail) {
-    // The v4 tail occupies the final two groups; the hex prefix must fill
-    // the other six.
-    const halves = hexPart.split("::");
-    if (halves.length > 2) return null;
-    if (halves.length === 1) {
-      const groups = parse(hexPart);
-      return groups && groups.length === 6 ? [...groups, ...v4Tail] : null;
-    }
-    const left = parse(halves[0]);
-    const right = parse(halves[1]);
-    if (!left || !right || left.length + right.length > 6) return null;
-    return [
-      ...left,
-      ...Array<number>(6 - left.length - right.length).fill(0),
-      ...right,
-      ...v4Tail,
-    ];
-  }
-
-  const halves = hexPart.split("::");
-  if (halves.length > 2) return null;
-  if (halves.length === 1) {
-    const groups = parse(hexPart);
-    return groups && groups.length === 8 ? groups : null;
-  }
-  const left = parse(halves[0]);
-  const right = parse(halves[1]);
-  if (!left || !right || left.length + right.length > 7) return null;
-  return [
-    ...left,
-    ...Array<number>(8 - left.length - right.length).fill(0),
-    ...right,
-  ];
 }
 
 // The extract functions below run inside the browser page via

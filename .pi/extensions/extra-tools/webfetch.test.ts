@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import extraTools from "./index.ts";
+import { __setDnsLookupForTests } from "../_shared/url-guard.ts";
 
 function registeredTool(name: string): any {
   const tools = new Map<string, any>();
@@ -13,7 +14,14 @@ function registeredTool(name: string): any {
 }
 
 describe("webfetch tool", () => {
+  beforeEach(() => {
+    // Hermetic: the SSRF guard resolves domain hosts before connecting —
+    // pin the resolver seam to a public address so these tests never touch
+    // the real DNS.
+    __setDnsLookupForTests(async () => ["93.184.215.14"]);
+  });
   afterEach(() => {
+    __setDnsLookupForTests(null);
     vi.unstubAllGlobals();
   });
 
