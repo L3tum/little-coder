@@ -20,12 +20,14 @@ import { readHumanWaits } from "../_shared/human-wait.mjs";
 import { readSecuritySessionOverrides } from "../_shared/security-session.mjs";
 
 // Audio is never allowed to touch real terminals/sound devices in tests:
-// the bell + attention cue is asserted on the mocked playCue instead.
-vi.mock("../audio-clues/index.ts", () => ({
+// the bell + attention cue is asserted on the mocked playCue instead. The
+// gate consumes the cue engine from _shared/audio-cues.ts directly (no
+// extension→extension edge), so the mock targets the shared leaf.
+vi.mock("../_shared/audio-cues.ts", () => ({
   playCue: vi.fn(),
   readAudioCluesSettings: vi.fn(() => ({})),
 }));
-import * as audio from "../audio-clues/index.ts";
+import * as audio from "../_shared/audio-cues.ts";
 
 // Factory-level tests: invoke the default export with a fake
 // ExtensionAPI and drive the registered commands/handlers end-to-end.

@@ -25,7 +25,16 @@ import { Type } from "@sinclair/typebox";
 // The attention cue (terminal bell + optional audio) — the SAME mechanism
 // that rings for ask_user; used by the sandbox 'ask' policy prompt so a
 // 'Dangerous Command, Execute?' prompt gets the same bell as ask_user.
-import { playCue, readAudioCluesSettings } from "../audio-clues/index.ts";
+// playCue/settings live in _shared/audio-cues.ts (the audio-clues extension
+// re-exports them; the gate must not import that extension — _shared leaves
+// must not import from extensions). The bash segment scanner moved to
+// _shared/bash-segments.ts for the same reason (security consumes it too);
+// both are re-exported where the scanner used to live.
+import { playCue, readAudioCluesSettings } from "../_shared/audio-cues.ts";
+import {
+  scanBashSegments,
+  scanBashSegmentsDetailed,
+} from "../_shared/bash-segments.ts";
 // Reuse the bash tool's configured inline-output byte limit (little-coder
 // .bash_max_output_bytes), its bounded streaming accumulator and its
 // default limit, so dangerous_tool output is bounded and truncates exactly
@@ -35,7 +44,7 @@ import {
   OutputAccumulator,
   type OutputSnapshot,
   resolveBashMaxBytes,
-} from "../bash-cwd/index.ts";
+} from "../_shared/bash-output.ts";
 import { normalizeWritePath } from "../_shared/normalize-write-path.ts";
 import { getToolPath } from "../_shared/get-tool-path.ts";
 import {
@@ -99,6 +108,26 @@ export { canonicalRepoKey, isProjectTrustedFailClosed };
 // credential access) — not to re-prompt for every build or test. Removing
 // an entry here is a UX-vs-blast-radius policy decision: make it knowingly.
 //
+// As of the 2026-08 external-boundary audit these prefixes are no longer
+// blind on their ARGUMENTS: every prefix whose command is in
+// PREFIX_ARG_SPECS (cat/grep/find/sed/awk/cp/mv/…, interpreters, tsc/jest)
+// additionally passes the safePrefixBoundaryNote inspection before it may
+// auto-run — paths outside the workspace, guarded-secret targets (.env,
+// id_rsa, …) for reads, and write/exec flags all prompt. Concretely:
+// `cat`/`head`/`ls`/`grep`/`rg`… no longer read /etc/passwd, ~/.ssh, or
+// .env prompt-free; `find -delete`/-exec/-ok* and any unrecognized find
+// verb bail (this list no longer silently pre-approves `find -delete`);
+// `sed -i`/`-f` and e/r/w scripts bail (it can no longer edit .env,
+// .git/config or ~/.bashrc prompt-free); `rg --pre=X` (arbitrary program
+// execution!) bails; cp/mv/touch targets outside the workspace prompt.
+// NO prefix needed REMOVING for this — each dangerous flag now bails
+// per-segment instead, keeping the ordinary in-workspace use prompt-free.
+// Escape hatches, in order of explicitness: an `allow` entry in
+// little_coder.security.prefixes (user settings or /sandbox-session) or
+// the dangerous_tool "For this Session" approval skips the inspection
+// entirely (one explicit allow is one intent); /allow keeps working the
+// same way it always did.
+//
 // `env` was REMOVED from this list (deliberately): unlike the enumerated
 // entries, bare `env` wraps ANY command ("env curl …", "env npx …"), so it
 // would evade the per-command restrictions (curl is restricted to
@@ -148,15 +177,25 @@ const BUILTIN_SAFE_PREFIXES: readonly string[] = [
   // Git write (staging / commits)
   "git add ",
   "git commit ",
-  // Search / find
+  // Search / find. Read-only HERE (no -exec/-delete): find's destructive/
+  // exec verbs (-delete, -exec*, -ok*, -fprint*) fail closed via
+  // findSegmentNote, as does any verb the walker doesn't know.
   "find ",
   "grep ",
+  // rg/ag/fd stay read-only: --pre (run an arbitrary filter program) and
+  // fd's -x/--exec* bail in the boundary inspection.
   "rg ",
   "ag ",
   "fd ",
   // sed is "transform-only" in name only: `sed -i` performs in-place edits
-  // and passes the label — accepted because in-place edits of repo files
-  // are within the model's normal edit trust domain (see BUGS F2).
+  // and passes the label — historically accepted because in-place edits of
+  // repo files are within the model's normal edit trust domain (see BUGS
+  // F2). As of the 2026-08 boundary audit that acceptance NARROWED: -i /
+  // --in-place (even on plain repo files), -f SCRIPTFILE, --follow-symlinks
+  // and scripts containing e/r/w (arbitrary file I/O + program execution)
+  // all bail to a prompt; reading through sed (`sed -n '1,50p' f`) stays
+  // prompt-free. In-workspace guarded writes still defer to the security
+  // layer's H1 block rather than a second prompt.
   "sed ",
   // Interpreters
   "python ",
@@ -711,6 +750,11 @@ function moveBashAllowKey(ns: Record<string, unknown>): boolean {
 let bashAllowLegacyFallback = false;
 let bashAllowMigrationFailedNotified = false;
 let bashAllowMigrationKicked = false;
+// The kicked (fire-and-forget) migration with its rejection already
+// swallowed — RETAINED, not dropped, so the completion is awaitable (see
+// _whenBashAllowMigrationSettledForTests). Nothing awaits it in production;
+// the kick stays fire-and-forget for users.
+let bashAllowMigrationInflight: Promise<void> | null = null;
 
 /**
  * Per-document read switch (see the migration block comment): a settings
@@ -737,6 +781,21 @@ export function _resetBashAllowMigrationStateForTests(): void {
   bashAllowLegacyFallback = false;
   bashAllowMigrationFailedNotified = false;
   bashAllowMigrationKicked = false;
+  bashAllowMigrationInflight = null;
+}
+
+/**
+ * Test seam: resolves when the fire-and-forget migration kicked by
+ * ensureBashAllowLoaded has SETTLED (rejection already swallowed inside the
+ * kick, so this never rejects). Resolves immediately when no kick happened
+ * (or after a state reset). This is the real completion signal — migration
+ * tests await it instead of polling the settings file on wall-clock, which
+ * flakes under full-suite CPU load. Convention: the same `_…ForTests()`
+ * seam family as _resetBashAllowMigrationStateForTests() here (and
+ * __get…()/__resetForTests in _shared/subprocess.ts).
+ */
+export function _whenBashAllowMigrationSettledForTests(): Promise<void> {
+  return bashAllowMigrationInflight ?? Promise.resolve();
 }
 
 /**
@@ -811,9 +870,16 @@ export async function migrateBashAllowToSecurityPrefixes(
 function kickBashAllowMigration(cwd: string): void {
   if (bashAllowMigrationKicked) return;
   bashAllowMigrationKicked = true;
-  void migrateBashAllowToSecurityPrefixes(cwd).catch(() => {
-    /* the fail-safe fallback flag is set inside the migration itself */
-  });
+  // Same fire-and-forget semantics as before (rejection swallowed here; the
+  // fail-safe fallback flag is set inside the migration itself), but the
+  // promise is RETAINED so completion is observable/awaitable —
+  // _whenBashAllowMigrationSettledForTests(), and any future caller.
+  bashAllowMigrationInflight = migrateBashAllowToSecurityPrefixes(cwd).then(
+    () => undefined,
+    () => {
+      /* the fail-safe fallback flag is set inside the migration itself */
+    },
+  );
 }
 
 /**
@@ -1217,6 +1283,502 @@ function normalizeCargoCommand(c: string): string {
   return c.replace(/\bcargo\s+\+\w+\s+/g, "cargo ");
 }
 
+// ── safe-prefix boundary inspection ─────────────────────────────────────────
+//
+// WHY this exists (threat model, 2026-08 external-boundary audit): the
+// allowlist matched COMMAND NAMES ONLY. Every "cat "/"grep "/"find " entry
+// pre-approved reading ANY path the arguments could name — `cat
+// ~/.ssh/id_rsa`, `cat /etc/passwd`, `cat .env` ran with no prompt — and
+// `find -delete` / `sed -i` silently pre-approved DELETION and in-place
+// EDITS, including files the write guard protects (.env, .git/config,
+// ~/.bashrc), and `rg --pre=/bin/sh` pre-approved ARBITRARY PROGRAM
+// EXECUTION. Every other mechanism in this repo already treats those paths
+// as gated: the read tool prompts on `.env`, the write/edit tools prompt on
+// anything outside the workspace. The bash channel must not be the hole in
+// that boundary — a prefix is pre-approved for IN-WORKSPACE USE, not for
+// reaching anywhere on the filesystem.
+//
+// WHAT it does: before an allowlist match may classify as "safe", the
+// segment's arguments are inspected:
+//   1. WRITE/EXEC/OAQUE-PROGRAM FLAGS fail closed: in-place & write flags
+//      (sed -i/--in-place, sort -o), find's -delete/-exec/-execdir/-ok*/
+//      -fprint*/-fprintf/-fls, sed -f SCRIPTFILE (opaque program), fd
+//      -x/--exec*, and --pre (every reader can be told to pipe files
+//      through an arbitrary filter program). An UNRECOGNIZED find verb
+//      also fails closed.
+//   2. PATH ARGUMENTS must stay inside the same boundary the tool-call
+//      extractor enforces — same exceptions (default-allowed tmp, the
+//      user's skills root, trusted bash temp output files). READ-role
+//      arguments additionally refuse the write-guard's guarded-secret set
+//      (.env & co — mirrored from the security extension's H1 regexes,
+//      MINUS the .git//node_modules/ subtrees, which tools may read).
+//      WRITE targets (cp/mv destinations, touch/mkdir/rmdir targets)
+//      outside the workspace prompt; in-workspace writes to guarded paths
+//      do NOT prompt here — the security layer's H1 blocks those
+//      UNCONDITIONALLY, and the double-prompt-regression tests pin
+//      "gate allows, security blocks" as the one-voice answer.
+//   3. TOKENS WITH UNRESOLVED EXPANSIONS fail closed. $HOME and $PWD are
+//      understood (a $HOME/... path INSIDE the workspace stays allowed —
+//      the boundary is about the workspace, not about $HOME); any other
+//      $var/`backtick` cannot be proven bounded without executing.
+//   4. SED SCRIPT CONTENT: its e/r/w commands execute programs or write /
+//      read arbitrary files; scripts containing them fail closed (same
+//      spirit as the awk program inspection above).
+//
+// PRECISION (daily use must stay prompt-free):
+//   - pattern-leading commands (grep/rg/ag/fd/awk/sed): the FIRST
+//     positional is a pattern/program, not a path — skipped, so `grep
+//     "/etc/passwd" src/` (SEARCHING FOR A STRING) stays allowed; -e pins
+//     the pattern as a flag value so all positionals are files.
+//   - interpreters (python/node/…): first positional (the script) is
+//     checked, the rest are opaque program arguments (the interpreter
+//     prefix itself remains the allowlist's loud documented trade-off).
+//   - isWithinWorkspace is realpath-based, so a symlink INSIDE the
+//     workspace pointing at an outside file still prompts.
+//
+// ESCAPE HATCH / PRECEDENCE: an explicit `allow` prefix POLICY entry (the
+// user's /allow UX, /sandbox-session, security.prefixes settings) SKIPS
+// inspection for that segment — matching the security layer's "one explicit
+// allow is one intent" rule (see the factory allowlisted-destructive
+// suppression tests). Builtins WITHOUT such an entry are always inspected.
+// FLAG checks run even when the caller passes no workspace anchor; PATH
+// checks need the anchor — the gate hot path always passes ctx.cwd.
+
+/**
+ * Guarded-secret path patterns mirrored from the write guard's H1 set
+ * (.pi/extensions/security/index.ts protected-path regexes) WITHOUT the
+ * .git/ and node_modules/ subtrees: tools may READ those freely, but no
+ * file matching these should be readable through a pre-approved bash
+ * command without a prompt. Kept in sync with the security layer on
+ * purpose (.env.example stays exempt, exactly like H1 does).
+ */
+const GUARDED_SECRET_PATH_RES: readonly RegExp[] = [
+  /(^|\/)\.env($|\.(?!example$))/,
+  /(^|\/)\.dev\.vars($|\.[^/]+$)/,
+  /\.pem$/,
+  /\.key$/,
+  /(^|\/)id_rsa$/,
+  /(^|\/)id_ed25519$/,
+  /(^|\/)id_ecdsa$/,
+  /(^|\/)\.ssh\//,
+  /(^|\/)secrets?\.(json|ya?ml|toml)$/i,
+  /(^|\/)credentials/i,
+];
+
+export function isGuardedSecretPath(absPath: string): boolean {
+  return GUARDED_SECRET_PATH_RES.some((re) => re.test(absPath));
+}
+
+/** How one allowlisted command's arguments are interpreted. Commands not
+ *  in the table are NOT inspected (their pre-approval is the explicit user
+ *  trust the allowlist header documents — git plumbing, curl, npm …). */
+interface PrefixArgSpec {
+  /** Argument direction for positionals (default "read" = the command
+   *  reads them; "write" = it creates/changes them). */
+  role?: "read" | "write";
+  /** First positional is a pattern/program, not a path (grep/rg/ag/fd/awk/sed). */
+  patternLeading?: boolean;
+  /** …and is a sed SCRIPT: content-checked for e/r/w. */
+  scriptCheck?: boolean;
+  /** Interpreter: first positional is the script PATH (checked); the rest
+   *  are opaque program arguments (skipped). */
+  scriptFirst?: boolean;
+  /** Positionals are test-name regexes, not plain paths (jest). */
+  skipPositional?: boolean;
+  /** cp/mv: last positional is the destination (write-role); the rest are
+   *  sources (read-role). With -t/--target-directory all positionals are
+   *  sources and the flag value is the destination. */
+  cpMv?: boolean;
+  /** Flag whose value is the pattern (sets "positionals are files" mode). */
+  patternFlag?: string;
+  /** Short flags consuming the next token as a non-path value (also
+   *  matching bundled `-xy` forms and `-n5` inline values). */
+  valueShort?: string;
+  /** Short flags consuming a value that is a PATH to inspect. */
+  pathValueShort?: string;
+  /** Short flags consuming a SCRIPT value (content-checked, sed -e). */
+  scriptValueShort?: string;
+  /** Short flags consuming inline CODE (opaque, skipped: python -c, node -e —
+   *  covered by the interpreter/python-family trade-offs). */
+  codeShort?: string;
+  /** Short flags that fail closed (write/exec semantics): sed -i/-f, sort -o, fd -x. */
+  bailShort?: string;
+  valueLong?: readonly string[];
+  pathValueLong?: readonly string[];
+  bailLong?: readonly string[];
+}
+
+/** Long flags that bail for EVERY inspected command. */
+const GLOBAL_BAIL_LONG = new Set(["--pre", "--in-place", "--insert"]);
+
+const PREFIX_ARG_SPECS: Record<string, PrefixArgSpec> = {
+  cat: {},
+  ls: {},
+  head: { valueShort: "nc" },
+  tail: { valueShort: "nc" },
+  wc: {},
+  cut: { valueShort: "df" },
+  tr: {},
+  comm: {},
+  uniq: { valueShort: "fw" },
+  diff: { valueShort: "xc" },
+  sort: { valueShort: "ktS", bailShort: "o", bailLong: ["--output"] },
+  du: {},
+  df: {},
+  file: {},
+  stat: { valueShort: "ctf" },
+  sha256sum: {},
+  md5sum: {},
+  realpath: {},
+  readlink: {},
+  touch: { role: "write", valueShort: "dt", pathValueShort: "r" },
+  mkdir: { role: "write", valueShort: "m" },
+  rmdir: { role: "write" },
+  cp: {
+    cpMv: true,
+    pathValueShort: "t",
+    valueLong: ["--backup", "--suffix"],
+    pathValueLong: ["--target-directory"],
+  },
+  mv: {
+    cpMv: true,
+    pathValueShort: "t",
+    valueLong: ["--backup", "--suffix"],
+    pathValueLong: ["--target-directory"],
+  },
+  grep: {
+    patternLeading: true,
+    patternFlag: "-e",
+    valueShort: "emABCDFd",
+    pathValueShort: "f",
+    valueLong: ["--include", "--exclude", "--exclude-dir", "--regexp"],
+    pathValueLong: ["--file", "--exclude-from"],
+  },
+  rg: {
+    patternLeading: true,
+    patternFlag: "-e",
+    pathValueShort: "f",
+    valueShort: "eg",
+    valueLong: ["--glob", "--regexp", "--type", "--threads"],
+    pathValueLong: ["--file"],
+  },
+  ag: {
+    patternLeading: true,
+    patternFlag: "-e",
+    pathValueShort: "f",
+    valueShort: "G",
+  },
+  fd: {
+    patternLeading: true,
+    valueShort: "edt",
+    bailShort: "x",
+    bailLong: ["--exec", "--exec-batch"],
+  },
+  // find dispatches to its own verb walker (findSegmentNote).
+  find: {},
+  sed: {
+    patternLeading: true,
+    scriptCheck: true,
+    patternFlag: "-e",
+    scriptValueShort: "e",
+    // -i = in-place edit; -f = script FILE (opaque program) — both bail.
+    bailShort: "if",
+    bailLong: ["--in-place", "--follow-symlinks"],
+  },
+  awk: { patternLeading: true, valueShort: "vF" },
+  python: { scriptFirst: true, codeShort: "c", valueShort: "mO" },
+  python3: { scriptFirst: true, codeShort: "c", valueShort: "mO" },
+  node: { scriptFirst: true, codeShort: "e", valueLong: ["--eval", "--check"] },
+  ruby: { scriptFirst: true, codeShort: "e" },
+  perl: { scriptFirst: true, codeShort: "e" },
+  pytest: {},
+  tsc: { pathValueShort: "p", pathValueLong: ["--project"] },
+  jest: { skipPositional: true },
+};
+
+/** GNU sed's e/r/w commands run programs / read+write arbitrary files.
+ *  They appear at command start (optionally after an address); fail closed
+ *  on any occurrence (a rare false prompt on a string literal is the
+ *  accepted trade-off — same spirit as the awk program inspection). */
+function sedScriptUnsafe(script: string): string | null {
+  if (/(^|[;&\n])[ \t]*(\/[^/]*\/|[%0-9,$]+)?[ \t]*[rew]([ \t]|$)/.test(script))
+    return `contains a sed "e"/"r"/"w" command (program execution / arbitrary file I/O)`;
+  return null;
+}
+
+/** Resolve ONE argument token against the workspace boundary.
+ *  Returns a human-readable bail note or null when the token is fine.
+ *  role "read" also refuses guarded-secret paths; role "write" only
+ *  refuses outside-workspace targets (in-workspace guarded writes are the
+ *  security layer's H1 block, never a gate prompt — one-voice rule). */
+function checkPathArg(
+  token: string | undefined,
+  cwd: string | undefined,
+  role: "read" | "write",
+): string | null {
+  if (!cwd) return null; // no anchor → path proof impossible (flags still checked)
+  if (!token || token.length === 0) return null;
+  // The segment scanner keeps `\ ` escapes literal; strip one level so
+  // "my\ file" resolves as bash sees it.
+  const tok = token.replace(/\\(.)/g, "$1");
+  const home = homedir();
+  let expanded: string;
+  if (tok === "~") expanded = home;
+  else if (tok.startsWith("~/")) expanded = join(home, tok.slice(2));
+  else if (tok === "$HOME" || tok === "${HOME}") expanded = home;
+  else if (/^\$\{?HOME\}?\//.test(tok))
+    expanded = join(home, tok.replace(/^\$\{?HOME\}?\/+/, ""));
+  else if (tok === "$PWD" || tok === "${PWD}") expanded = cwd;
+  else if (/^\$\{?PWD\}?\//.test(tok))
+    expanded = resolve(cwd, tok.replace(/^\$\{?PWD\}?\/+/, ""));
+  else if (/[$`]/.test(tok))
+    return `names an unresolved expansion ("${tok}") — pre-approval cannot prove its boundary`;
+  else expanded = tok;
+  const resolved = resolveWorkspacePath(expanded, cwd);
+  if (
+    isWithinDefaultAllowedTmp(resolved) ||
+    isWithinUserSkillsRoot(resolved) ||
+    isTrustedToolTempFilePath(resolved)
+  )
+    return null;
+  if (!isWithinWorkspace(cwd, resolved))
+    return `${role === "write" ? "writes" : "reads/writes"} a path outside the workspace: "${resolved}"`;
+  if (role === "read" && isGuardedSecretPath(resolved))
+    return `reads a write-guarded path: "${resolved}"`;
+  return null;
+}
+
+/** find gets its own walker: verbs (not "flags"), a closed set of
+ *  value-verbs / path-verbs / booleans, and fail-closed on anything else
+ *  (an unknown verb could be a new destructive form). */
+function findSegmentNote(words: string[], cwd?: string): string | null {
+  const BAIL = new Set([
+    "-delete",
+    "-exec",
+    "-execdir",
+    "-ok",
+    "-okdir",
+    "-fprint",
+    "-fprintf",
+    "-fls",
+  ]);
+  const PATH_VERBS = new Set(["-newer", "-anewer", "-cnewer", "-samefile"]);
+  const VALUE_VERBS = new Set([
+    "-name",
+    "-iname",
+    "-lname",
+    "-ilname",
+    "-path",
+    "-ipath",
+    "-regex",
+    "-iregex",
+    "-wholename",
+    "-iwholename",
+    "-perm",
+    "-size",
+    "-user",
+    "-group",
+    "-uid",
+    "-gid",
+    "-links",
+    "-inum",
+    "-maxdepth",
+    "-mindepth",
+    "-atime",
+    "-mtime",
+    "-ctime",
+    "-type",
+    "-xtype",
+    "-fstype",
+    "-printf",
+    "-regextype",
+    "-newermt",
+    "-newerct",
+    "-newerbt",
+    "-newerat",
+  ]);
+  const BOOLS = new Set([
+    "-print",
+    "-print0",
+    "-ls",
+    "-quit",
+    "-exit",
+    "-empty",
+    "-false",
+    "-true",
+    "-and",
+    "-or",
+    "-not",
+    "-a",
+    "-o",
+    "-xdev",
+    "-mount",
+    "-follow",
+    "-noleaf",
+    "-depth",
+    "-daystart",
+    "-help",
+    "-version",
+  ]);
+  for (let i = 1; i < words.length; i++) {
+    const t = words[i];
+    if (t.startsWith("-") && t.length > 1) {
+      if (BAIL.has(t)) return `carries the destructive/exec find verb "${t}"`;
+      if (PATH_VERBS.has(t)) {
+        const note = checkPathArg(words[++i], cwd, "read");
+        if (note) return note;
+        continue;
+      }
+      if (VALUE_VERBS.has(t)) {
+        i++;
+        continue;
+      }
+      if (BOOLS.has(t)) continue;
+      return `carries an unrecognized find verb "${t}" — pre-approval cannot prove what it does`;
+    }
+    const note = checkPathArg(t, cwd, "read");
+    if (note) return note;
+  }
+  return null;
+}
+
+/** Flag/positional walk for one spec'd command (find handled elsewhere). */
+function inspectPrefixedArgs(
+  words: string[],
+  spec: PrefixArgSpec,
+  cwd: string | undefined,
+): string | null {
+  const cmd = words[0];
+  if (cmd === "find") return findSegmentNote(words, cwd);
+  const positionals: string[] = [];
+  let patternFlagSeen = false;
+  let sawTargetDir = false;
+  for (let i = 1; i < words.length; i++) {
+    const t = words[i];
+    if (t === "--") {
+      for (i++; i < words.length; i++) positionals.push(words[i]);
+      break;
+    }
+    if (t === "-") continue; // stdin
+    if (t.startsWith("--")) {
+      const eq = t.indexOf("=");
+      const name = eq >= 0 ? t.slice(0, eq) : t;
+      const inline = eq >= 0 ? t.slice(eq + 1) : null;
+      if (GLOBAL_BAIL_LONG.has(name) || spec.bailLong?.includes(name))
+        return `carries the write/exec/external-program flag "${name}"`;
+      if (spec.patternFlag && name === spec.patternFlag) {
+        patternFlagSeen = true;
+        if (!inline) i++;
+        continue;
+      }
+      if (spec.pathValueLong?.includes(name)) {
+        const note = checkPathArg(inline ?? words[++i], cwd, "read");
+        if (note) return note;
+        continue;
+      }
+      if (spec.valueLong?.includes(name)) {
+        if (!inline) i++;
+        continue;
+      }
+      // Known-boolean or unknown long: treated boolean. A `--flag=value`
+      // carries its own value (consumed above); the token after a bare
+      // unknown long falls through to the positional walk — checked as a
+      // path, which is the safe direction.
+      continue;
+    }
+    if (t.startsWith("-") && t.length > 1) {
+      const letters = t.slice(1);
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k];
+        if (spec.bailShort?.includes(ch))
+          return `carries the write/exec flag "-${ch}"`;
+        const isPath = spec.pathValueShort?.includes(ch);
+        const isScript = spec.scriptValueShort?.includes(ch);
+        const isVal =
+          isPath ||
+          isScript ||
+          spec.codeShort?.includes(ch) ||
+          spec.patternFlag === `-${ch}` ||
+          spec.valueShort?.includes(ch);
+        if (!isVal) continue; // known-bool or unknown short → boolean
+        if (spec.patternFlag === `-${ch}`) patternFlagSeen = true;
+        if (cmd === "cp" || cmd === "mv")
+          sawTargetDir = sawTargetDir || ch === "t";
+        let val = letters.slice(k + 1);
+        if (!val) val = words[++i] ?? "";
+        if (isPath) {
+          const note = checkPathArg(
+            val,
+            cwd,
+            (cmd === "cp" || cmd === "mv") && ch === "t" ? "write" : "read",
+          );
+          if (note) return note;
+        } else if (isScript) {
+          const note = sedScriptUnsafe(val);
+          if (note) return note;
+        }
+        break; // value consumed; bundle ends here (bash semantics)
+      }
+      continue;
+    }
+    positionals.push(t);
+  }
+  if (spec.skipPositional) return null;
+  let start = 0;
+  if (spec.patternLeading && !patternFlagSeen && positionals.length > 0) {
+    if (spec.scriptCheck) {
+      const note = sedScriptUnsafe(positionals[0]);
+      if (note) return note;
+    }
+    start = 1;
+  }
+  if (spec.scriptFirst && positionals.length > 0) {
+    // Interpreter: the script path is a read; the rest are opaque args.
+    return checkPathArg(positionals[0], cwd, "read");
+  }
+  if (spec.cpMv) {
+    const sources = sawTargetDir ? positionals : positionals.slice(0, -1);
+    const dests = sawTargetDir ? [] : positionals.slice(-1);
+    for (const p of sources) {
+      const note = checkPathArg(p, cwd, "read");
+      if (note) return note;
+    }
+    for (const p of dests) {
+      const note = checkPathArg(p, cwd, "write");
+      if (note) return note;
+    }
+    return null;
+  }
+  const role = spec.role ?? "read";
+  for (const p of positionals.slice(start)) {
+    const note = checkPathArg(p, cwd, role);
+    if (note) return note;
+  }
+  return null;
+}
+
+/**
+ * Boundary verdict for one command segment that the allowlist matched.
+ * Returns a bail note (pre-approval WITHHELD) or null (keep the
+ * pre-approval). Pure + cheap; called from classifySegment and again when
+ * building the block/ask reason (same recompute pattern as awkProgramUnsafe).
+ */
+export function safePrefixBoundaryNote(
+  segment: string,
+  cwd?: string,
+): string | null {
+  try {
+    const c = segment.trim().replace(/\s+/g, " ");
+    if (c.length === 0) return null;
+    const words = c.split(" ");
+    const spec = PREFIX_ARG_SPECS[words[0]];
+    if (!spec) return null;
+    return inspectPrefixedArgs(words, spec, cwd);
+  } catch {
+    return "argument inspection failed (fail closed)";
+  }
+}
+
 /**
  * Word-boundary prefix match. A space-terminated prefix ("git add ") carries
  * its own boundary; it also matches the bare command ("git add" — the
@@ -1244,997 +1806,14 @@ function isSafePrefixCommand(
   );
 }
 
-/**
- * Detailed result of scanning a bash command for shell control operators.
- * - `segments`: the command split on top-level `;`, `&&`, `||`, `|`, and
- *   unquoted newlines (blank lines skipped)
- * - `forbidden`: a disallowed shell operator appeared outside quotes
- * - `malformed`: a segment would be empty (e.g. `ls |`) or nothing is left
- *   to run (empty input / only blank lines)
- */
-export type BashSegmentScan =
-  | { kind: "segments"; segments: string[] }
-  | { kind: "forbidden"; operator: string }
-  | { kind: "malformed" };
-
-/**
- * Operator name to report when a `$` expansion at `text[i]` is forbidden:
- * `$(` (command substitution), `${` (an unbalanced braced form), or a
- * bare `$` fallback.
- */
-function dollarOperatorName(text: string, i: number): string {
-  if (text[i + 1] === "(") return "$(";
-  if (text[i + 1] === "{") return "${";
-  return "$";
-}
-
-/**
- * Scan a single-quoted span starting at the opening quote: everything
- * inside is literal — bash performs NO expansion in single quotes. Used
- * for quoted spans inside `${...}` words and `$((...))` expressions.
- * Returns the index just past the closing quote, or null when unterminated
- * or (in a no-newline context) spanning a newline.
- */
-function scanSingleQuotedSpan(
-  text: string,
-  start: number,
-  allowNewlines: boolean,
-): number | null {
-  const end = text.length;
-  for (let j = start + 1; j < end; j++) {
-    const c = text[j];
-    if (c === "'") return j + 1;
-    if (c === "\n" && !allowNewlines) return null;
-  }
-  return null;
-}
-
-/**
- * Scan a double-quoted span starting at the opening quote, as it appears
- * INSIDE a `${...}` word or `$((...))` expression (bash performs
- * expansion in such spans: `$(...)` there executes). `$` must form a
- * clean expansion, a backtick is forbidden, `\\` escapes the next
- * character (inert). Returns the index just past the closing quote, or
- * null when unterminated or when it performs command substitution.
- */
-function scanInnerDoubleQuotedSpan(
-  text: string,
-  start: number,
-  allowNewlines: boolean,
-): number | null {
-  const end = text.length;
-  for (let j = start + 1; j < end; j++) {
-    const c = text[j];
-    if (c === '"') return j + 1;
-    if (c === "`") return null;
-    if (c === "$") {
-      const e = scanDollarExpansion(text, j, allowNewlines, true); // inside " spans, ' is literal
-      if (e === null) return null;
-      j = e - 1;
-      continue;
-    }
-    if (c === "\\") {
-      if (j + 1 >= end) return null;
-      j += 1; // skip the escaped character as inert
-      continue;
-    }
-    if (c === "\n" && !allowNewlines) return null;
-  }
-  return null;
-}
-
-/**
- * Scan `$(( ... ))` arithmetic starting at the `$`. Bash performs
- * expansion inside arithmetic — variable references, and command
- * substitution in both bare (`$(( $(cmd) ))`) and quoted (`$(( "$(cmd)" ))`)
- * form — so the expression is walked with the same rules: `$` must form
- * a clean expansion, a backtick is forbidden, quoted spans are scanned,
- * parentheses must balance, and a raw backslash is not modeled (flagged).
- * Returns the index just past the closing `))`, or null.
- */
-function scanArithmetic(
-  text: string,
-  start: number,
-  allowNewlines: boolean,
-  inDoubleQuotes: boolean,
-): number | null {
-  const end = text.length;
-  let depth = 1;
-  for (let j = start + 3; j < end; j++) {
-    const c = text[j];
-    if (c === "$") {
-      const e = scanDollarExpansion(text, j, allowNewlines, inDoubleQuotes);
-      if (e === null) return null;
-      j = e - 1;
-      continue;
-    }
-    if (c === "(") depth += 1;
-    else if (c === ")") {
-      depth -= 1;
-      if (depth === 0) return j + 1;
-    } else if (c === "`") return null;
-    else if (c === '"') {
-      const e = scanInnerDoubleQuotedSpan(text, j, allowNewlines);
-      if (e === null) return null;
-      j = e - 1;
-      continue;
-    } else if (c === "\\") return null;
-    else if (c === "\n" && !allowNewlines) return null;
-    // A `'` is an ORDINARY character here: single quotes have NO quoting
-    // effect in an arithmetic expression (verified: `$(( 'a$(cmd)' ))`
-    // executes `cmd`), so its content is still walked by the loop.
-  }
-  return null; // unbalanced
-}
-
-/**
- * Scan `${ ... }` parameter expansion starting at the `$`. Bash performs
- * expansion in every position inside the braces — the `:-`/`:=`/`:+`/`:?`
- * word, the `#`/`%` pattern, the `/` pattern and replacement, the
- * `:offset:length` operands (arithmetic context), the `[ ]` array
- * subscript (arithmetic context) — and quoted spans may appear, so the
- * interior is walked with the same rules: `$` must form a clean
- * expansion (recursively), a backtick is forbidden, quoted spans are
- * scanned, `\\` escapes the next character, and braces must balance (a
- * bare `{` in a word only makes the scan strictly wider, never narrower
- * than bash's own first-`}` close, so no text bash would expand is left
- * unchecked).
- *
- * Quote context matters (verified against bash): when the expansion sits
- * inside a double-quoted span or a heredoc body (double-quote expansion
- * semantics), a `'` in the interior is an ORDINARY character — its
- * content is still walked (a backtick or `$(…)` inside it executes) —
- * while a `"` span is a real quoted span. In a BARE word a `'` span is a
- * real single-quoted span (literal content, expansion inhibited) and a
- * `"` span a real double-quoted span.
- */
-function scanBraced(
-  text: string,
-  start: number,
-  allowNewlines: boolean,
-  inDoubleQuotes: boolean,
-): number | null {
-  const end = text.length;
-  let depth = 1;
-  for (let j = start + 2; j < end; j++) {
-    const c = text[j];
-    if (c === "$") {
-      const e = scanDollarExpansion(text, j, allowNewlines, inDoubleQuotes);
-      if (e === null) return null;
-      j = e - 1;
-      continue;
-    }
-    if (c === "'" && !inDoubleQuotes) {
-      const e = scanSingleQuotedSpan(text, j, allowNewlines);
-      if (e === null) return null;
-      j = e - 1;
-      continue;
-    }
-    if (c === '"') {
-      const e = scanInnerDoubleQuotedSpan(text, j, allowNewlines);
-      if (e === null) return null;
-      j = e - 1;
-      continue;
-    }
-    if (c === "{") depth += 1;
-    else if (c === "}") {
-      depth -= 1;
-      if (depth === 0) return j + 1;
-    } else if (c === "`") return null;
-    else if (c === "\\") {
-      if (j + 1 >= end) return null;
-      j += 1; // skip the escaped character as inert
-      continue;
-    } else if (c === "\n" && !allowNewlines) return null;
-  }
-  return null; // unbalanced
-}
-
-/**
- * Scan the `$` expansion starting at `start` (text[start] === "$"), in a
- * context where bash performs expansion (a bare word, a double-quoted
- * span, a `${...}` interior, a `$((...))` expression). Returns the index
- * just past the expansion, or null when the form performs command
- * substitution (`$(...)` or a backtick) or is unbalanced — the caller
- * flags null as forbidden. `allowNewlines` is true when the surrounding
- * context is a double-quoted span or a heredoc body line (where a
- * multi-line `${...}`/`$((...))` is legal bash); false elsewhere.
- *
- *   $NAME / $DIGIT / $SINGLE  variable or special parameter — inert
- *   $ (nothing after)         literal in bash — inert
- *   ${ ... }                  walked by scanBraced
- *   $(( ... ))                walked by scanArithmetic
- *   $( ... )                  command substitution — null
- *
- * `allowNewlines` is true when the surrounding context is a double-quoted
- * span or a heredoc body line (a multi-line form is legal bash there).
- * `inDoubleQuotes` is true when the form sits inside a double-quoted span
- * or a heredoc body (double-quote expansion semantics: a `'` inside a
- * `${...}` word is an ordinary character, not a quote). Call sites:
- * main double-quoted branch (true, true), bare word (false, false),
- * heredoc body line (false, true).
- */
-function scanDollarExpansion(
-  text: string,
-  start: number,
-  allowNewlines: boolean,
-  inDoubleQuotes: boolean,
-): number | null {
-  const next = text[start + 1];
-  if (next === "(") {
-    if (text[start + 2] === "(")
-      return scanArithmetic(text, start, allowNewlines, inDoubleQuotes);
-    return null; // $(...)
-  }
-  if (next === "{")
-    return scanBraced(text, start, allowNewlines, inDoubleQuotes);
-  if (next !== undefined && /[A-Za-z0-9_]/.test(next)) {
-    let j = start + 1;
-    while (j < text.length && /[A-Za-z0-9_]/.test(text[j])) j++;
-    return j;
-  }
-  return start + 1; // special parameter ($? $! $# $@ $* $- $_) or bare $ — the
-  // following character, if any, is scanned by the caller as ordinary content
-}
-
-/**
- * Scan a command for top-level `;`, `&&`, `||`, `|`, and newline separators
- * that appear OUTSIDE quoted strings, so `grep -E "a|b" file`,
- * `grep 'a&&b' file`, `grep foo | head -20`, `git status; git diff`, and
- * multi-line commands are all understood correctly.
- *
- * `;`, `||`, and newlines are treated like `&&`: each listed segment runs
- * only if listed, and every segment is still checked against the safe
- * prefix list, so `git status; git diff` and
- * `cargo clippy 2>&1 | grep -i supply || echo none` are as safe as the
- * equivalent `&&`/`|` chains. An unquoted newline is bash's command
- * terminator, so multi-line commands are checked line-by-line; blank lines
- * (trailing newlines, empty lines between commands) run nothing and are
- * skipped rather than flagged malformed. A `;`/`&&`/`||`/`|` immediately
- * followed by a newline is still malformed (a dangling separator, as in
- * `ls &&\n` — bash rejects it too).
- *
- * Newlines inside quotes are literal argument content, so multi-line
- * strings such as `git commit -m "subject\n\nbody"` stay a single safe
- * segment. `\r` is an ordinary character everywhere (bash does not treat
- * CR as a metacharacter), so CRLF input trims away cleanly.
- *
- * Forbidden outside quotes: bare `&` (backgrounding), backtick — and a
- * `$` that performs COMMAND substitution. Variable expansion itself is
- * understood (see scanDollarExpansion): `$VAR`, `${parameter…}` (every
- * operator form) and `$((…))` arithmetic are allowed in bare and
- * double-quoted position — and in expanding heredoc bodies — provided
- * they contain no `$(…)`/backtick anywhere they would expand (words,
- * patterns, replacements, offsets, subscripts, arithmetic expressions
- * and the strings inside them); unbalanced forms are flagged so their
- * tail cannot be re-read as inert data. Inside double quotes `\$`,
- * `` \` ``, `\\`, `\"` are inert escapes. Characters inside single
- * quotes are always literal.
- *
- * Redirections and heredocs are understood natively (instead of being
- * blanket-forbidden `<`/`>`):
- * - `<<<word` here-strings: the operand is parsed with the ordinary
- *   rules (its `$`/backtick hazards are caught by the expansion check).
- * - `<<DELIM` / `<<-DELIM` heredocs with a literal delimiter (a bare
- *   word, or a quoted one containing no `$`/backtick; whitespace between
- *   the operator and the word is allowed — `cat << EOF`). The body — from
- *   the next line to the line matching DELIM — is consumed as data and
- *   never parsed as commands. With an UNQUOTED delimiter bash expands the
- *   body with double-quote semantics (single quotes do NOT inhibit
- *   `$()`/backtick), so it is walked with the expansion check: `$VAR`,
- *   clean `${...}` and clean `$((...))` are allowed, `$(...)`/backtick
- *   are not, and a backslash escapes the next character.
- *   Delimiter words containing `\` (bash strips escapes: `<<\EOF` is
- *   delimiter `EOF`) or starting with `~` (bash expands it) are flagged
- *   malformed — the scanner matches delimiters literally and cannot model
- *   those transformations. A non-interactive shell (how these commands
- *   actually run) terminates an unterminated heredoc with end-of-input, so
- *   a body running to EOF is valid.
- * - Input redirects `<word`, `N<word`, `<&N`, `<&-`: any literal word —
- *   reading a file never creates or modifies one.
- * - Output redirects `>`, `>>`, `>|`, `&>`, `N>`, and `>&word` (bash's
- *   all-streams file form, with or without a space): allowed only to
- *   `/dev/null` (cannot create or modify a file) or a path under `/tmp/`
- *   (session scratch space), or an fd dup/close (`&N`, `&-`, e.g. `2>&1`).
- *   On the input side, `<&word` with a non-digit word is a bash error
- *   ("ambiguous redirect"), so it is flagged malformed.
- */
-function scanBashSegmentsDetailed(command: string): BashSegmentScan {
-  const segments: string[] = [];
-  let current = "";
-  let quote: "'" | '"' | null = null;
-  let escaped = false;
-  const n = command.length;
-
-  const isOuterMeta = (ch: string) =>
-    ch === ";" ||
-    ch === "&" ||
-    ch === "`" ||
-    ch === "$" ||
-    ch === "<" ||
-    ch === ">";
-
-  // True when the previous separator was a `;`/`&&`/`||`/`|` (an empty
-  // segment left dangling by it is malformed) rather than a newline (a
-  // blank line runs nothing and is simply skipped).
-  let trailingSep = false;
-
-  // A digit run immediately before a `<`/`>` operator, separated from the
-  // previous word by whitespace, is the redirection's fd number, NOT an
-  // argument (bash: `42>f` redirects fd 42; `a2>f` is the argument `a2`
-  // plus an fd-less redirect). Drop it from the segment text so the
-  // allowlist/diagnostic matchers see the plain command — `npx tsc
-  // --noEmit 2>/dev/null` must match exactly like `npx tsc --noEmit`.
-  const stripFdNumber = (s: string) => s.replace(/(^|[ \t])[0-9]+$/, "$1");
-
-  // Set when a `#`-comment was skipped on the line that is about to end,
-  // so the newline handler knows the line ended with (inert) content and
-  // a preceding `;`/`&&`/`||`/`|` is NOT dangling — bash treats `ls && # c`
-  // followed by the next line as valid.
-  let lineComment = false;
-
-  const flush = () => {
-    segments.push(current);
-    current = "";
-  };
-
-  // Heredoc operators (`<<DELIM` / `<<-DELIM`) are recognized inline; the
-  // BODY — from the next line to the line matching DELIM — is consumed in
-  // one go when the heredoc-starting line ends (an unquoted newline). A
-  // body started by a QUOTED delimiter is pure data (bash performs no
-  // expansion in it); a body started by an UNQUOTED delimiter is expanded
-  // by bash as if the text were in double quotes — single quotes are
-  // ordinary characters there and do NOT inhibit `$()`/backtick — so the
-  // body is checked for any UNESCAPED `$` or backtick (only `\$`, `` \` ``,
-  // `\\` and backslash-newline are inert). A non-interactive shell
-  // (bash -c — how this gate's commands run) terminates an unterminated
-  // heredoc with end-of-input, so a body running to EOF is valid, not an
-  // error. When one line starts several heredocs (`cat <<A <<B`), their
-  // bodies are consumed in order, each up to its own delimiter (bash
-  // consumes every body from the input; the LAST one to the same fd is
-  // the one actually bound to it).
-  type PendingHeredoc = {
-    delimiter: string;
-    stripTabs: boolean;
-    expands: boolean;
-  };
-  const pendingHeredocs: PendingHeredoc[] = [];
-
-  // True when the line ends with an UNESCAPED backslash — an odd number
-  // of trailing backslashes. In an EXPANDING heredoc body (unquoted
-  // delimiter) bash removes such a backslash + newline and joins the line
-  // with the next physical line BEFORE comparing it to the delimiter.
-  const unescapedTrailingBackslash = (s: string): boolean => {
-    let count = 0;
-    while (count < s.length && s[s.length - 1 - count] === "\\") count += 1;
-    return count % 2 === 1;
-  };
-
-  const consumeHeredocBodies = (
-    start: number,
-  ):
-    | {
-        kind: "ok";
-        end: number;
-      }
-    | { kind: "forbidden"; operator: string } => {
-    let p = start;
-    while (pendingHeredocs.length > 0) {
-      const hd = pendingHeredocs[0];
-      for (;;) {
-        if (p >= n) {
-          // End-of-input before the delimiter: bash -c treats EOF as the
-          // delimiter (warning only) — the remainder was the body.
-          pendingHeredocs.shift();
-          return { kind: "ok", end: n };
-        }
-        // Assemble the LOGICAL line before the delimiter comparison. An
-        // expanding body (unquoted delimiter) has bash strip unescaped
-        // backslash + newline continuations first: a line ending in an
-        // odd number of backslashes joins with the next physical line
-        // (backslash + newline removed), and the JOINED line is what bash
-        // compares to the delimiter. A physical-line comparison would miss
-        // `EO\` + `F` joining to `EOF` and would treat the commands after
-        // bash's (earlier) terminator as inert body data. A quoted
-        // delimiter's body is verbatim data — no continuations there.
-        // `<<-` strips the leading tabs of the LOGICAL line — after the
-        // joins, exactly as bash does (verified: tabs on a continuation
-        // line survive the join; only the first physical line's leading
-        // tabs are stripped).
-        let eol = command.indexOf("\n", p);
-        let line = command.slice(p, eol === -1 ? n : eol);
-        if (hd.expands) {
-          while (unescapedTrailingBackslash(line)) {
-            if (eol === -1 || eol + 1 >= n) break; // continuation at end of input: the body simply ends
-            const nextEol = command.indexOf("\n", eol + 1);
-            const nextEnd = nextEol === -1 ? n : nextEol;
-            line = line.slice(0, -1) + command.slice(eol + 1, nextEnd);
-            eol = nextEol;
-          }
-        }
-        if (hd.stripTabs) line = line.replace(/^\t+/, "");
-        if (line === hd.delimiter) {
-          pendingHeredocs.shift();
-          p = eol === -1 ? n : eol + 1;
-          break; // on to the next pending heredoc's body
-        }
-        if (hd.expands) {
-          // Unquoted-delimiter body: bash expands it with double-quote
-          // semantics — single quotes are plain characters and do NOT
-          // inhibit command substitution. A backslash escapes the next
-          // character (inert); a `$` must form a clean expansion (see
-          // scanDollarExpansion — `$VAR`/`${...}`/`$((...))` without
-          // command substitution are inert, `$(` and backticks are not).
-          // The logical (joined) line is checked as a whole: removing a
-          // continuation backslash + newline un-escapes nothing that
-          // follows, so this is equivalent to checking each physical
-          // line separately.
-          let k = 0;
-          while (k < line.length) {
-            const c2 = line[k];
-            if (c2 === "\\") {
-              k += 2;
-              continue;
-            }
-            if (c2 === "$") {
-              const end = scanDollarExpansion(line, k, false, true);
-              if (end === null)
-                return {
-                  kind: "forbidden",
-                  operator: dollarOperatorName(line, k),
-                };
-              k = end;
-              continue;
-            }
-            if (c2 === "`") return { kind: "forbidden", operator: c2 };
-            k += 1;
-          }
-        }
-        p = eol === -1 ? n : eol + 1;
-      }
-    }
-    return { kind: "ok", end: p };
-  };
-
-  // A redirect target word ends at whitespace, a newline, end of input,
-  // or any shell metacharacter (which the main loop re-interprets).
-  const isRedirectWordEnd = (ch: string | undefined) =>
-    ch === undefined ||
-    ch === " " ||
-    ch === "\t" ||
-    ch === "\n" ||
-    ch === ";" ||
-    ch === "&" ||
-    ch === "|" ||
-    ch === "<" ||
-    ch === ">" ||
-    ch === "$" ||
-    ch === "`" ||
-    ch === "'" ||
-    ch === '"';
-
-  // An OUTPUT redirection target is safe when it cannot create or modify a
-  // file outside scratch space: /dev/null (discards the data) or a path
-  // under /tmp/ (the session scratch directory). Anything else — including
-  // a relative path, /tmp itself (a directory), a /tmpx prefix trick, or a
-  // `..` path segment (`/tmp/..` resolves lexically outside scratch) — is
-  // forbidden. Note the check is lexical: a symlink already under /tmp
-  // could still point elsewhere (accepted — same exposure as any /tmp
-  // scratch write the user grants).
-  const isSafeOutputTarget = (target: string) =>
-    target === "/dev/null" ||
-    (target.startsWith("/tmp/") && !target.split("/").includes(".."));
-
-  // Parse a redirection target starting at `start` (the index just after
-  // the `<`/`>`/`&>` character). The target is `&N`/`&-` (dup from / close
-  // an existing fd — no file involved) or a literal word (bare, or quoted
-  // and checked with the ordinary quote rules). Input redirections
-  // (`allowAnyTarget`) accept any literal word — reading a file never
-  // creates or modifies one; output targets must be safe output targets
-  // (isSafeOutputTarget: /dev/null or under /tmp/). Returns
-  // the last consumed index (inclusive): the caller's `i = end` plus the
-  // loop increment resumes right after the target.
-  const parseRedirectTarget = (
-    start: number,
-    allowAnyTarget: boolean,
-  ):
-    | { kind: "ok"; end: number }
-    | { kind: "forbidden" }
-    | { kind: "malformed" } => {
-    // Parse a literal target word (bare, or quoted and checked with the
-    // ordinary quote rules) starting at w0 (leading whitespace allowed);
-    // returns the last consumed index (inclusive).
-    const parseWord = (
-      w0: number,
-    ):
-      | { kind: "ok"; end: number }
-      | { kind: "forbidden" }
-      | { kind: "malformed" } => {
-      let j = w0;
-      while (command[j] === " " || command[j] === "\t") j++;
-      if (j >= n || command[j] === "\n") return { kind: "malformed" };
-      const q = command[j];
-      if (q === "'" || q === '"') {
-        let k = j + 1;
-        let closed = false;
-        while (k < n) {
-          const c2 = command[k];
-          if (c2 === "\n") break;
-          if (q === '"' && (c2 === "`" || c2 === "$"))
-            return { kind: "forbidden" };
-          if (c2 === q) {
-            closed = true;
-            break;
-          }
-          k++;
-        }
-        if (!closed) return { kind: "malformed" };
-        if (allowAnyTarget) {
-          // The remainder of the (possibly mixed) word is just a filename.
-          let m = k + 1;
-          while (m < n && !isRedirectWordEnd(command[m])) m++;
-          return { kind: "ok", end: m - 1 };
-        }
-        if (!isSafeOutputTarget(command.slice(j + 1, k)))
-          return { kind: "forbidden" };
-        // A quoted output target must be the whole word.
-        if (!isRedirectWordEnd(command[k + 1])) return { kind: "forbidden" };
-        return { kind: "ok", end: k };
-      }
-      let k2 = j;
-      while (k2 < n && !isRedirectWordEnd(command[k2])) k2++;
-      // An unquoted `(` starts a PROCESS SUBSTITUTION (`<(cmd)` / `>(cmd)`)
-      // and runs `cmd` — it is never a literal filename in a redirect
-      // target position (a real `(` filename must be quoted).
-      if (command[j] === "(") return { kind: "forbidden" };
-      // bash expands the WHOLE redirect-target word, so a lexical check of
-      // the pre-expansion literal cannot bound the post-expansion path:
-      // `> /tmp/${X:-../../etc/pwned}` writes outside scratch space. An
-      // unquoted `$` directly continuing the bare word (the loop above
-      // stops at `$`) is therefore forbidden for OUTPUT targets. Input
-      // targets are read-only — `$` there is fine (the main loop still
-      // scans the expansion itself, so `$(…)` is caught).
-      if (!allowAnyTarget && command[k2] === "$") return { kind: "forbidden" };
-      // A quote character directly continuing the bare word extends the
-      // target with a quoted span (bash joins quote spans into the word
-      // and strips the quotes: `2>/dev/null'x'` writes `/dev/nullx`,
-      // verified) — the bare prefix alone is NOT the target. A backtick
-      // continuation is caught downstream by the main loop's forbidden
-      // check, and a `$` continuation by the check above.
-      if (!allowAnyTarget && (command[k2] === "'" || command[k2] === '"'))
-        return { kind: "forbidden" };
-      if (!allowAnyTarget && !isSafeOutputTarget(command.slice(j, k2)))
-        return { kind: "forbidden" };
-      return { kind: "ok", end: k2 - 1 };
-    };
-
-    let j = start;
-    while (command[j] === " " || command[j] === "\t") j++;
-    if (j >= n || command[j] === "\n") return { kind: "malformed" };
-    if (command[j] === "&") {
-      const k = command[j + 1];
-      // `&-` (close the fd) is safe for ANY continuation: bash consumes
-      // `&-` as the close form and never creates a file (verified:
-      // `>&-x` closes the streams and errors on write; no file created).
-      if (k === "-") return { kind: "ok", end: j + 1 };
-      if (k !== undefined && k >= "0" && k <= "9") {
-        let m = j + 1;
-        while (m < n && command[m] >= "0" && command[m] <= "9") m++;
-        // The digits must be a COMPLETE bash word: bash treats a
-        // continued word (`>&1_x`, `>&1$X`, `>&1"q"`, `>&1\\;`) as the
-        // all-streams FILE form — verified against bash: it creates the
-        // file `1_x` / `1hello` / `1q` / `1;` in the cwd. Only a true
-        // word terminator (whitespace, newline, or a shell metacharacter)
-        // makes `&N` an fd dup; anything else falls through to the file
-        // form, where the /dev/null|/tmp target rule applies.
-        const after = command[m];
-        if (
-          after === undefined ||
-          after === " " ||
-          after === "\t" ||
-          after === "\n" ||
-          after === ";" ||
-          after === "&" ||
-          after === "|" ||
-          after === "<" ||
-          after === ">" ||
-          after === "(" ||
-          after === ")"
-        )
-          return { kind: "ok", end: m - 1 };
-        if (allowAnyTarget) return { kind: "malformed" };
-        return parseWord(j + 1);
-      }
-      // A non-digit word after `&`: on the input side (`<&word`) bash
-      // rejects it ("ambiguous redirect" — nothing runs), while on the
-      // output side (`>&word`, with or without a space) bash redirects
-      // all streams to the file — the same target rules as `>` apply.
-      if (allowAnyTarget) return { kind: "malformed" };
-      return parseWord(j + 1);
-    }
-    return parseWord(j);
-  };
-
-  // Parse a HEREDOC delimiter word starting at j (right after `<<`/`<<-`)
-  // with bash's word + quote-stripping rules: the word runs to the next
-  // whitespace, newline, end of input, or shell metacharacter, and quoted
-  // spans are stripped (any quoted span makes the whole delimiter literal,
-  // so the body is not expanded). A trailing `\r` of a CRLF line is an
-  // ordinary word character, so a CRLF heredoc-start line yields a
-  // delimiter INCLUDING that `\r` (verified against bash — body lines must
-  // then match it byte-for-byte, CR included).
-  const parseHeredocDelimiter = (
-    j: number,
-  ):
-    | { kind: "ok"; delimiter: string; end: number; expands: boolean }
-    | { kind: "forbidden"; operator: string }
-    | { kind: "malformed" } => {
-    let k = j;
-    let delimiter = "";
-    let expands = true;
-    let sawQuotedSpan = false;
-    // bash applies word transformations to the UNQUOTED part of a
-    // heredoc delimiter that this scanner does not model: a backslash
-    // strips whatever follows, including ordinary characters (`<<\EOF`
-    // → delimiter `EOF`, `<<A\B` → `AB`, verified against bash). A
-    // leading `~` is NOT expanded in a here-word (`<<~x` → literal `~x`,
-    // verified), but is flagged anyway — the scanner does not model
-    // here-word word transformations, and both are exotic. Flagging
-    // prevents any desync where bash would terminate the body earlier
-    // than the literal-matching scanner, smuggling trailing commands
-    // into "body data".
-    let rawHadBackslash = false;
-    let rawStartsTilde = false;
-    while (k < n) {
-      const c = command[k];
-      if (c === "'") {
-        const eol = command.indexOf("\n", k + 1);
-        const close = command.indexOf("'", k + 1);
-        if (close === -1 || (eol !== -1 && close > eol))
-          return { kind: "malformed" };
-        delimiter += command.slice(k + 1, close);
-        expands = false;
-        sawQuotedSpan = true;
-        k = close + 1;
-        continue;
-      }
-      if (c === '"') {
-        let close = -1;
-        for (let m = k + 1; m < n; m++) {
-          const c2 = command[m];
-          if (c2 === "\n") break;
-          if (c2 === "`") return { kind: "forbidden", operator: c2 };
-          // bash performs NO parameter expansion in a here-word (verified:
-          // `<<"A$X"` → delimiter `A$X`; even a MATCHED `$(...)` inside the
-          // span is inert — the delimiter is the literal text, and an
-          // unmatched one is a parse error) — a bare `$` is an ordinary
-          // character. `$(` is flagged anyway, symmetric with the
-          // bare-word handling: the scanner does not track substitution
-          // balance inside the span.
-          if (c2 === "$" && command[m + 1] === "(")
-            return { kind: "forbidden", operator: "$(" };
-          // bash unescapes \\ (-> \) and \" (-> ") inside the span,
-          // which this scanner does not model — the raw-slice delimiter
-          // would then differ from bash's, desynchronizing body
-          // termination. Flag it, symmetric with the bare-word handling.
-          if (c2 === "\\") return { kind: "malformed" };
-          if (c2 === '"') {
-            close = m;
-            break;
-          }
-        }
-        if (close === -1) return { kind: "malformed" };
-        delimiter += command.slice(k + 1, close);
-        expands = false;
-        sawQuotedSpan = true;
-        k = close + 1;
-        continue;
-      }
-      if (c === "$" && command[k + 1] !== "(") {
-        // bash performs NO parameter expansion in the here-word (verified:
-        // `<<A$X` → delimiter `A$X`, `<<$X` → `$X`, trailing `<<A$` → `A$`)
-        // — a bare `$` is an ordinary delimiter character. `$(` is a
-        // parse-time construct (unmatched → parse error; matched → literal
-        // text) the scanner cannot soundly track — break and let the main
-        // loop flag it.
-        delimiter += c;
-        k++;
-        continue;
-      }
-      if (isRedirectWordEnd(c)) break;
-      if (c === "\\") rawHadBackslash = true;
-      if (c === "~" && delimiter === "" && !sawQuotedSpan)
-        rawStartsTilde = true;
-      delimiter += c;
-      k++;
-    }
-    if (rawHadBackslash || rawStartsTilde) return { kind: "malformed" };
-    // `<<` with nothing after it (not even an empty quoted span) is
-    // malformed; `<<''` is a valid empty delimiter (body ends at the
-    // first blank line).
-    if (delimiter === "" && !sawQuotedSpan) return { kind: "malformed" };
-    return { kind: "ok", delimiter, end: k - 1, expands };
-  };
-
-  for (let i = 0; i < n; i++) {
-    const ch = command[i];
-    if (escaped) {
-      current += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\") {
-      if (quote === "'") {
-        // Backslash is literal inside single quotes.
-        current += ch;
-        continue;
-      }
-      if (quote === '"') {
-        // Inside double quotes a backslash is always inert: it either
-        // escapes the next character ($, `, ", \\, newline — neutralized)
-        // or is kept literally together with it (anything else) — no
-        // command substitution can hide behind either, so both are plain
-        // argument data. The escape is RESOLVED to what bash actually
-        // passes (\$ -> $, \" -> " — does NOT close the quote, \\ -> \\) rather
-        // than inlined verbatim, because downstream program inspection
-        // (e.g. the awk overlay) must see the same text the command
-        // receives: a verbatim \" desyncs the awk lexer's string tracking
-        // and hides command pipes.
-        const next = command[i + 1] ?? "";
-        if (
-          next === "$" ||
-          next === '"' ||
-          next === "\\" ||
-          next === "`" ||
-          next === "\n"
-        )
-          current += next;
-        else current += ch + next; // backslash kept literally with next
-        i += 1;
-        continue;
-      }
-      // Escaped metacharacters outside quotes are still treated as dangerous
-      // (e.g. `find . -exec rm {} \;` must not pass via a literal `;`).
-      // (A backslash+newline is bash line continuation: the newline is not
-      // in isOuterMeta, so it is consumed as a literal join — same effect.)
-      const next = command[i + 1];
-      if (next !== undefined && isOuterMeta(next))
-        return { kind: "forbidden", operator: next };
-      escaped = true;
-      continue;
-    }
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      else current += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') {
-        quote = null;
-      } else if (ch === "`") {
-        // Backtick command substitution executes its content.
-        return { kind: "forbidden", operator: ch };
-      } else if (ch === "$") {
-        // `$` in double quotes expands: walk the form (see
-        // scanDollarExpansion) and allow it only when it cannot perform
-        // command substitution — `$VAR`, a clean `${...}`, and a clean
-        // `$((...))` are inert, while `$(` (here or nested) and backticks
-        // are not.
-        const end = scanDollarExpansion(command, i, true, true);
-        if (end === null)
-          return {
-            kind: "forbidden",
-            operator: dollarOperatorName(command, i),
-          };
-        current += command.slice(i, end);
-        i = end - 1;
-      } else {
-        // Newlines inside double quotes are literal (multi-line strings,
-        // e.g. `git commit -m "subject\n\nbody"`) — appended like any other
-        // argument character.
-        current += ch;
-      }
-      continue;
-    }
-    // Outside quotes.
-    // `#` at the START of a word begins a comment that runs to end of
-    // line — the rest of the line is inert text (a `#` mid-word is a plain
-    // character, e.g. `a#b`). Without this, an apostrophe inside a comment
-    // (`echo hi # don't`) opens a single-quote state that swallows the
-    // newline and the next line's commands into the current segment. The
-    // comment simply ends the line: the `\n` handler (or the final flush
-    // at EOF) closes the segment as usual.
-    if (
-      ch === "#" &&
-      (i === 0 ||
-        command[i - 1] === " " ||
-        command[i - 1] === "\t" ||
-        command[i - 1] === "\n" ||
-        command[i - 1] === ";" ||
-        command[i - 1] === "&" ||
-        command[i - 1] === "|" ||
-        command[i - 1] === "<" ||
-        command[i - 1] === ">" ||
-        command[i - 1] === "(" ||
-        command[i - 1] === ")")
-    ) {
-      const eol = command.indexOf("\n", i);
-      if (eol !== -1) lineComment = true;
-      // Jump to just before the newline (or the end): the loop increment
-      // lands on `\n`, which the normal separator handling below consumes.
-      i = eol === -1 ? n - 1 : eol - 1;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (ch === "$") {
-      // Bare `$` expands in bash (word splitting/globbing of the VALUE
-      // is inert for this gate — the value becomes an argument, exactly
-      // as a literal word does): walk the form (see scanDollarExpansion).
-      // An unbalanced form is flagged so its tail cannot be re-read as
-      // inert data.
-      const end = scanDollarExpansion(command, i, false, false);
-      if (end === null)
-        return { kind: "forbidden", operator: dollarOperatorName(command, i) };
-      current += command.slice(i, end);
-      i = end - 1;
-      continue;
-    }
-    if (ch === "&") {
-      if (command[i + 1] === "&") {
-        flush();
-        trailingSep = true;
-        i += 1;
-        continue;
-      }
-      if (command[i + 1] === ">") {
-        // `&>` / `&>>` — redirect all streams; safe only to /dev/null or /tmp/.
-        let j = i + 2;
-        if (command[j] === ">") j += 1;
-        const r = parseRedirectTarget(j, false);
-        if (r.kind === "forbidden") return { kind: "forbidden", operator: ">" };
-        if (r.kind === "malformed") return { kind: "malformed" };
-        i = r.end;
-        continue;
-      }
-      // A bare `&` (backgrounding) falls through to the forbidden check
-      // below.
-    }
-    if (ch === ";") {
-      // `;` is a sequential separator, exactly like `&&`: every resulting
-      // segment is still checked against the safe prefix list, so
-      // `git status; git diff` is as safe as `git status && git diff`.
-      // Trailing/doubled `;` yields an empty segment → "malformed".
-      flush();
-      trailingSep = true;
-      continue;
-    }
-    if (ch === "|") {
-      // Both `|` (pipeline) and `||` (short-circuit) split segments; every
-      // resulting segment is still checked against the safe prefix list.
-      if (command[i + 1] === "|") i += 1;
-      flush();
-      trailingSep = true;
-      continue;
-    }
-    if (ch === "\n") {
-      if (pendingHeredocs.length > 0) {
-        // This newline ends a heredoc-starting line: its command text
-        // becomes a segment (already flushed if the line ended in
-        // `;`/`&&`/`|` — `cat <<A;` is valid bash), and the heredoc
-        // body/bodies begin on the next line(s).
-        if (current.trim() !== "") {
-          segments.push(current);
-          current = "";
-        }
-        trailingSep = false;
-        const consumed = consumeHeredocBodies(i + 1);
-        if (consumed.kind === "forbidden")
-          return { kind: "forbidden", operator: consumed.operator };
-        i = consumed.end - 1;
-        continue;
-      }
-      // Unquoted newline = bash's command terminator: a sequential
-      // separator like `;`, every line checked against the safe prefix
-      // list. A blank line (nothing between this and the previous
-      // separator) runs nothing → skip it rather than flag malformed,
-      // UNLESS the previous separator was a `;`/`&&`/`||`/`|` (a dangling
-      // separator before the line end, which bash also rejects).
-      if (current.trim() === "") {
-        if (trailingSep && !lineComment) return { kind: "malformed" };
-      } else {
-        segments.push(current);
-      }
-      current = "";
-      trailingSep = false;
-      lineComment = false;
-      continue;
-    }
-    if (ch === "<" || ch === ">") {
-      if (ch === "<") {
-        if (command[i + 1] === "<") {
-          if (command[i + 2] === "<") {
-            // `<<<word` here-string: skip the operator; the operand word
-            // is parsed by the ordinary rules below (its `$`/backtick
-            // hazards are caught by the existing checks). The third `<`
-            // is at i+2, so i+2 + the loop increment resumes at i+3.
-            i += 2;
-            continue;
-          }
-          // `<<DELIM` / `<<-DELIM` heredoc: parse the delimiter word with
-          // bash's word + quote-stripping rules; the body is consumed when
-          // this line ends.
-          let j = i + 2;
-          let stripTabs = false;
-          if (command[j] === "-") {
-            stripTabs = true;
-            j += 1;
-          }
-          // bash allows whitespace between the operator and the delimiter
-          // word (`cat << EOF`, `cat <<- EOF`); a `-` after a space is a
-          // literal first character, not the strip flag.
-          while (command[j] === " " || command[j] === "\t") j++;
-          const dw = parseHeredocDelimiter(j);
-          if (dw.kind !== "ok") return dw;
-          pendingHeredocs.push({
-            delimiter: dw.delimiter,
-            stripTabs,
-            expands: dw.expands,
-          });
-          i = dw.end;
-          continue;
-        }
-        // Plain `<` (or `N<`) — input redirection: the target is read,
-        // never written, so any literal word is safe.
-        current = stripFdNumber(current);
-        const r = parseRedirectTarget(i + 1, true);
-        if (r.kind === "forbidden") return { kind: "forbidden", operator: "<" };
-        if (r.kind === "malformed") return { kind: "malformed" };
-        i = r.end;
-        continue;
-      }
-      // `>` / `>>` / `>|` (or `N>`) — output redirection: safe only when
-      // the target is /dev/null or under /tmp/ (no file created outside
-      // scratch space) or an fd dup/close.
-      current = stripFdNumber(current);
-      let j = i + 1;
-      if (command[j] === ">" || command[j] === "|") j += 1;
-      const r = parseRedirectTarget(j, false);
-      if (r.kind === "forbidden") return { kind: "forbidden", operator: ">" };
-      if (r.kind === "malformed") return { kind: "malformed" };
-      i = r.end;
-      continue;
-    }
-    if (isOuterMeta(ch)) return { kind: "forbidden", operator: ch };
-    current += ch;
-  }
-  // Final segment: a dangling `;`/`&&`/`||`/`|` at end of input leaves a
-  // real empty segment (→ malformed below); a trailing newline (or no
-  // separator at all) does not — a trailing newline is just end-of-command.
-  if (trailingSep || current.trim() !== "") segments.push(current);
-  // Nothing left to run (empty input, or only blank lines): malformed —
-  // the same result the unconditional final flush gave before newlines
-  // became separators.
-  if (segments.length === 0) return { kind: "malformed" };
-
-  const trimmed = segments.map((s) => s.trim());
-  if (trimmed.some((s) => s.length === 0)) return { kind: "malformed" };
-  return { kind: "segments", segments: trimmed };
-}
-
-/**
- * Split a command into top-level `;`/`&&`/`||`/`|`/newline segments, or
- * return null when a forbidden shell control operator appears outside
- * quotes or a segment would be empty (e.g. `ls |`). Unquoted newlines
- * separate segments like `;` (blank lines are skipped, not malformed);
- * newlines inside quotes are literal argument content.
- */
-export function scanBashSegments(command: string): string[] | null {
-  const result = scanBashSegmentsDetailed(command);
-  return result.kind === "segments" ? result.segments : null;
-}
+// The quote-aware bash segment scanner (scanBashSegmentsDetailed /
+// scanBashSegments + BashSegmentScan) moved VERBATIM to
+// _shared/bash-segments.ts — the security layer walks its prefix policies
+// with the same segmentation, and _shared leaves must not import from
+// extensions, so the shared home is _shared (imported near the top).
+// Re-exported here so existing importers/tests keep resolving.
+export { scanBashSegments, scanBashSegmentsDetailed };
+export type { BashSegmentScan } from "../_shared/bash-segments.ts";
 
 /**
  * For a command that starts with `cd`, return the command chained after the
@@ -2562,28 +2141,57 @@ function matchesAllowList(
  * - a TS diagnostic / python-family / TS-family match is safe only when its
  *   policy is 'allow' (a deny/ask policy overrides ANY allowlist entry for
  *   that family — the stricter, explicit policy wins);
- * - any other effective-prefix match (built-in ∪ env ∪ settings) is safe;
+ * - any other effective-prefix match (built-in ∪ env ∪ settings) is safe —
+ *   SUBJECT to the safe-prefix boundary inspection (safePrefixBoundaryNote:
+ *   a matched prefix may not read outside the workspace, touch guarded
+ *   secrets, or carry write/exec flags; an explicit prefix-policy `allow`
+ *   entry opts the segment out, see the overlay param);
  * - otherwise it's the catch-all "dangerous" scope.
+ *
+ * overlay.cwd is the workspace anchor for the path checks (absent = the
+ * classic pure-membership view: flag checks still run, path checks skip).
+ * overlay.explicitAllow = the segment carries an explicit `allow` prefix
+ * POLICY (user /allow, session store, security.prefixes) — that explicit
+ * intent skips the boundary inspection ("one allow is one intent", same
+ * precedence the security layer applies to its destructive confirms).
  */
 function classifySegment(
   segment: string,
   prefixes: readonly string[],
   policies: SandboxPolicies,
+  overlay?: { cwd?: string; explicitAllow?: boolean },
 ): SegmentClass {
   const c = segment.trim().replace(/\s+/g, " ");
   if (c.length === 0) return "dangerous";
+  const inspect = overlay && !overlay.explicitAllow;
   if (isNonTsDiagnosticCommand(c)) return "safe";
   if (isTypescriptDiagnosticCommand(c))
     return policies.typescript === "allow" ? "safe" : "typescript";
-  if (matchesAnyPrefix(c, PYTHON_SAFE_PREFIXES))
-    return policies.python === "allow" ? "safe" : "python";
+  if (matchesAnyPrefix(c, PYTHON_SAFE_PREFIXES)) {
+    if (policies.python !== "allow") return "python";
+    // A family-wide "python may run" policy governs EXECUTION; the
+    // external-file boundary still holds (`python ~/.hidden.py` prompts
+    // even with python=allow).
+    return inspect && safePrefixBoundaryNote(c, overlay.cwd)
+      ? "dangerous"
+      : "safe";
+  }
   if (matchesAnyPrefix(c, TYPESCRIPT_SAFE_PREFIXES))
     return policies.typescript === "allow" ? "safe" : "typescript";
   // awk is allowlisted for read-only text inspection, but its program is
   // code: a program that shells out (or is not inspectable) is caught all
   // the same as any other unlisted command. See awkProgramUnsafe.
-  if (isAwkCommand(c) && awkProgramUnsafe(c)) return "dangerous";
-  if (matchesAllowList(c, prefixes)) return "safe";
+  if (isAwkCommand(c)) {
+    if (awkProgramUnsafe(c)) return "dangerous";
+    // The program check covers the PROGRAM; file arguments are reads.
+    return inspect && safePrefixBoundaryNote(c, overlay.cwd)
+      ? "dangerous"
+      : "safe";
+  }
+  if (matchesAllowList(c, prefixes)) {
+    if (inspect && safePrefixBoundaryNote(c, overlay.cwd)) return "dangerous";
+    return "safe";
+  }
   return "dangerous";
 }
 
@@ -2814,7 +2422,13 @@ function recallCoversSegment(
   return pp.policy === "allow" && pp.source === "session";
 }
 
-function scopeBaseReason(scope: SegmentClass, segment?: string): string {
+function scopeBaseReason(
+  scope: SegmentClass,
+  segment?: string,
+  boundaryNote?: string | null,
+): string {
+  if (boundaryNote)
+    return `bash whitelist: pre-approved command "${segment}" ${boundaryNote} — pre-approval covers in-workspace use only (approve once, /allow the exact prefix, or keep it inside the workspace)`;
   switch (scope) {
     case "python":
       return `python sandbox policy: segment "${segment}" would run python code, which is not pre-approved by policy`;
@@ -2972,16 +2586,25 @@ export function evaluateBashGated(
           ADVISORY_SUFFIX,
       };
     }
-    const cls = classifySegment(segment, prefixes, policies);
+    // The boundary inspection runs whenever NO explicit `allow` prefix
+    // policy covers the segment (see classifySegment / scopeBaseReason).
+    const cls = classifySegment(segment, prefixes, policies, {
+      cwd,
+      explicitAllow: pp?.policy === "allow",
+    });
     if (cls === "safe") {
       if (pp?.policy === "ask" && !firstAsk)
         firstAsk = prefixAskDecision(segment, pp);
       continue;
     }
+    const boundaryNote =
+      pp?.policy === "allow"
+        ? null
+        : (safePrefixBoundaryNote(segment, cwd) ?? null);
     const decision = policyDecision(
       cls,
       policies,
-      scopeBaseReason(cls, segment),
+      scopeBaseReason(cls, segment, boundaryNote),
       segment,
     );
     if (decision.kind === "block") return decision;
@@ -3178,10 +2801,16 @@ export function getExternalWorkspaceAccess(
     return isWithinWorkspace(cwd, base) ? null : { summary: base };
   }
 
-  if (toolName === "findRead") {
+  if (toolName === "findRead" || toolName === "glob") {
     const baseInput = getToolPath(input) ?? ".";
     const base = resolveWorkspacePath(baseInput, cwd);
     const pattern = typeof input.pattern === "string" ? input.pattern : "";
+    // findRead/glob only LIST + READ files under base; tmp roots, the
+    // bash-tool temp-output glob shapes, and the user's skills root stay
+    // prompt-free (see isTrustedToolTempGlob). The "glob" tool previously
+    // had NO branch at all: its base and pattern were never boundary-
+    // checked, so `glob path=~/.ssh pattern=*` listed private keys
+    // prompt-free. Same trust set now covers both tools.
     if (
       isWithinDefaultAllowedTmp(base) ||
       isTrustedToolTempGlob(base, pattern) ||
@@ -3189,8 +2818,19 @@ export function getExternalWorkspaceAccess(
     )
       return null;
     if (!isWithinWorkspace(cwd, base)) return { summary: base };
+    // A pattern may not smuggle the match outside base: `..` traversal,
+    // or an ABSOLUTE pattern (node's fs.glob matches absolute patterns
+    // against the filesystem, ignoring the base — `pattern=/etc/**` listed
+    // /etc from an in-workspace call). Brace entries containing `..`
+    // (`{a,..}/x`) share hasParentTraversal's token-scan miss — known
+    // residual, vanishingly rare.
     if (pattern && hasParentTraversal(pattern)) {
       return { summary: `${base} (pattern escapes base: ${pattern})` };
+    }
+    if (pattern && isAbsolute(pattern)) {
+      return {
+        summary: `${base} (absolute pattern ignores base: ${pattern})`,
+      };
     }
   }
 

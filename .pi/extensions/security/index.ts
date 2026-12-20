@@ -9,7 +9,10 @@ import { getToolPath } from "../_shared/get-tool-path.ts";
 // The attention cue (terminal bell + optional audio) — the SAME idiom the
 // permission-gate uses for its ask prompts, so every security prompt rings
 // the same notification as a gate prompt (TUI only, best-effort).
-import { playCue, readAudioCluesSettings } from "../audio-clues/index.ts";
+import {
+  playCue,
+  readAudioCluesSettings,
+} from "../_shared/audio-cues.ts";
 // Per-process human-wait marker (shared with the tool-timeout and
 // concurrency extensions): every interactive security confirm marks the
 // in-flight call as "blocked on a human" for the duration of the prompt,
@@ -61,7 +64,7 @@ import { updateSettingsFile } from "../_shared/settings-write.mjs";
 // about which segments a compound command has (one implementation, both
 // extensions — the import is direction-only: the gate never imports this
 // extension, so there is no cycle).
-import { scanBashSegments } from "../permission-gate/index.ts";
+import { scanBashSegments } from "../_shared/bash-segments.ts";
 
 // Strictest-wins ranking for the per-segment prefix walk (mirrors the
 // gate's evaluateBashGated: deny blocks immediately, ask downgrades to a

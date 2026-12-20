@@ -27,6 +27,7 @@ import {
   _getBashAllowCacheKeysForTests,
   _getBashAllowLegacyFallbackForTests,
   _resetBashAllowMigrationStateForTests,
+  _whenBashAllowMigrationSettledForTests,
   migrateBashAllowToSecurityPrefixes,
   getExternalWorkspaceAccess,
   isNonTsDiagnosticCommand,
@@ -3259,7 +3260,13 @@ describe("bash_allow → security.prefixes one-time startup migration", () => {
     _resetBashAllowMigrationStateForTests();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // Settle any fire-and-forget migration the loader kicked BEFORE the
+    // temp dirs disappear and the state resets: a migration still running
+    // here would land its write (or its failure → fallback-flag flip)
+    // inside a LATER test. Awaiting the retained kick promise is exact —
+    // the old wall-clock grace period under load was the flake source.
+    await _whenBashAllowMigrationSettledForTests();
     clearBashAllowCache();
     _resetBashAllowMigrationStateForTests();
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -3373,14 +3380,11 @@ describe("bash_allow → security.prefixes one-time startup migration", () => {
       expect(_getLoadedBashAllowPrefixesForTests()).toContain("make ");
       // Settle the migration kicked by the loader above (writable dir → it
       // re-migrates the still-present bash_allow key and lands "security").
+      // Await the REAL completion signal (the retained kick promise), not
+      // the wall clock: a sleep-and-hope poll races the fire-and-forget
+      // migration and flakes red under full-suite CPU contention.
       const settingsFile = join(agentDir, "settings.json");
-      const deadline = Date.now() + 5000;
-      while (
-        Date.now() < deadline &&
-        !readFileSync(settingsFile, "utf-8").includes('"security"')
-      ) {
-        await new Promise((r) => setTimeout(r, 5));
-      }
+      await _whenBashAllowMigrationSettledForTests();
       expect(readFileSync(settingsFile, "utf-8")).toContain('"security"');
     },
   );
@@ -3403,15 +3407,11 @@ describe("bash_allow → security.prefixes one-time startup migration", () => {
       clearBashAllowCache();
       ensureBashAllowLoaded(projectCwd);
       expect(_getLoadedBashAllowPrefixesForTests()).toContain("make ");
-      // Settle the retry: it moves the key to security.prefixes.
+      // Settle the retry via the REAL completion signal (retained kick
+      // promise) — not a wall-clock poll, which races the fire-and-forget
+      // migration under load. It moves the key to security.prefixes.
       const settingsFile = join(agentDir, "settings.json");
-      const deadline = Date.now() + 5000;
-      while (
-        Date.now() < deadline &&
-        !readFileSync(settingsFile, "utf-8").includes('"security"')
-      ) {
-        await new Promise((r) => setTimeout(r, 5));
-      }
+      await _whenBashAllowMigrationSettledForTests();
       expect(readFileSync(settingsFile, "utf-8")).toContain('"security"');
       // After a cache clear the MIGRATED entry is what a fresh load reads —
       // the earlier failure must not leave this process stuck on the (now
