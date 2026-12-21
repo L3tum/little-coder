@@ -4,8 +4,7 @@
 // wired in — works from any working directory.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -24,9 +23,10 @@ import {
 import {
   bundledPackageArgs,
   readJson,
+  resolveAgentDir,
   resolveExtensionEntry,
   setPkgRoot,
-  updateSettingsFile,
+  stampGlobalSettings,
 } from "./launcher-internal.mjs";
 
 // ---- 0. Optional launch timing (LITTLE_CODER_TIMING=1) ----
@@ -277,115 +277,20 @@ if (process.env.PI_SKIP_VERSION_CHECK === undefined) {
 // lock contention) are logged and never block the spawn; the outer try/catch
 // guards the remaining steps.
 try {
-  const agentDirEnv = process.env.PI_CODING_AGENT_DIR;
-  let agentDir;
-  if (agentDirEnv && agentDirEnv.trim().length > 0) {
-    agentDir =
-      agentDirEnv === "~"
-        ? homedir()
-        : agentDirEnv.startsWith("~/")
-          ? homedir() + agentDirEnv.slice(1)
-          : agentDirEnv;
-  } else {
-    agentDir = join(homedir(), ".pi", "agent");
-  }
-  mkdirSync(agentDir, { recursive: true });
-  const globalSettingsPath = join(agentDir, "settings.json");
-  // Pre-read: used ONLY to compute the no-op guard (skip a pointless lock +
-  // write when the stamps are already current). The actual write re-reads
-  // under the lock and applies the idempotent mutations to that fresh doc.
-  // A malformed file makes the guard unknown (→ attempt the write); the
-  // shared writer re-reads under the lock, REFUSES the malformed file
-  // (never clobbers it), and the catch below names the full path. This
-  // parse-no-refuse duplication is deliberate: the launcher can only
-  // import the shared .mjs writer, and the refusal message must name the
-  // user's full path.
-  let globalSettings; // undefined = missing file / malformed / non-object
-  if (existsSync(globalSettingsPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(globalSettingsPath, "utf-8"));
-      if (parsed && typeof parsed === "object") {
-        globalSettings = parsed;
-      }
-    } catch {
-      // corrupted JSON or non-object root: guard unknown, force the write
-    }
-  }
+  const agentDir = resolveAgentDir();
 
   // Read the bundled pi version — reuses the package.json parsed in step 3
   // (same file we resolved piEntry from), so no second readFileSync.
   const bundledPiVersion = piPkgVersion;
 
-  const mutated =
-    !globalSettings ||
-    globalSettings.quietStartup !== true ||
-    (bundledPiVersion &&
-      globalSettings.lastChangelogVersion !== bundledPiVersion);
-  if (mutated) {
-    // Async: the shared writer's ELOCKED retry loop must not
-    // busy-wait the event loop. Best-effort — a refusal leaves the file
-    // untouched and startup continues.
-    const result = await updateSettingsFile(globalSettingsPath, (doc) => {
-      doc.quietStartup = true;
-      if (bundledPiVersion) {
-        doc.lastChangelogVersion = bundledPiVersion;
-      }
-    });
-    if (!result.ok) {
-      // Write-only refusal: the corrupt/locked file is left untouched and
-      // startup continues. The writer's message is basename-only (it serves
-      // any settings file), so name the full path here.
-      console.error(
-        "little-coder: " +
-          globalSettingsPath +
-          " — " +
-          result.error +
-          " (file left untouched). Fix it manually.",
-      );
-    }
-  }
-
-  const extensionsDir = join(agentDir, "extensions");
-  mkdirSync(extensionsDir, { recursive: true });
-  const betterOpenAIConfigPath = join(extensionsDir, "pi-better-openai.json");
-  // Pre-read: no-op guard only (skip the write when footer.mode is already
-  // off). A malformed file makes the guard unknown (→ attempt the write);
-  // the shared writer re-reads under the lock and REFUSES a malformed file
-  // (never clobbers it) — same protocol as settings.json.
-  let betterOpenAIConfig; // undefined = missing file / malformed / non-object
-  if (existsSync(betterOpenAIConfigPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(betterOpenAIConfigPath, "utf-8"));
-      if (parsed && typeof parsed === "object") {
-        betterOpenAIConfig = parsed;
-      }
-    } catch {
-      // corrupted JSON or non-object root: guard unknown, force the write
-    }
-  }
-  const footerConfig =
-    betterOpenAIConfig?.footer && typeof betterOpenAIConfig.footer === "object"
-      ? betterOpenAIConfig.footer
-      : {};
-  if (!betterOpenAIConfig || footerConfig.mode !== "off") {
-    const result = await updateSettingsFile(betterOpenAIConfigPath, (doc) => {
-      const footer =
-        doc.footer && typeof doc.footer === "object" ? doc.footer : {};
-      if (footer.mode !== "off") doc.footer = { ...footer, mode: "off" };
-    });
-    if (!result.ok) {
-      // Write-only refusal: the corrupt/locked file is left untouched and
-      // startup continues. The writer's message is basename-only (it serves
-      // any settings file), so name the full path here.
-      console.error(
-        "little-coder: " +
-          betterOpenAIConfigPath +
-          " — " +
-          result.error +
-          " (file left untouched). Fix it manually.",
-      );
-    }
-  }
+  // The stamp protocol itself (settings.json + extensions/
+  // pi-better-openai.json — locked, atomic, malformed-refusal) is shared
+  // with the bolt launcher via launcher-internal.mjs.
+  await stampGlobalSettings({
+    agentDir,
+    version: bundledPiVersion,
+    label: "little-coder",
+  });
 } catch {
   // Best-effort. If we can't write the settings (read-only HOME, etc.) pi
   // falls back to its built-in defaults — the [Extensions] block will show

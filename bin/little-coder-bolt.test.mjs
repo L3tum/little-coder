@@ -21,22 +21,31 @@
 //
 // PATH-sensitive tests run under a minimal PATH (/usr/bin:/bin, no
 // `pi-bolt` there) so the PATH-scan candidate never accidentally resolves.
-// <pkgRoot>/pi-bolt-runtime/ does not exist in this checkout, so the
-// vendored candidates miss naturally — EXCEPT the tests that create it
-// (each removes it again in finally: the dir IS in .gitignore, but the
-// cleanup keeps a vendored-working-tree run from leaking test stubs into
-// the real resolution ladder).
+//
+// The suite is HERMETIC against a REAL <pkgRoot>/pi-bolt-runtime/ (the docs'
+// "How to try it" tells users to run scripts/fetch-pi-bolt.sh, which leaves a
+// ~540 MB vendored runtime in the checkout). See "hermetic workspace" below:
+// the launcher under test is a COPY of bin/ running inside a throwaway package
+// root, so its vendored candidates resolve under the temp dir and the checkout
+// is never renamed, moved or deleted — not for a moment, and not even when the
+// run is killed. afterAll asserts that (runtime listing unchanged, no stray
+// aside directories left behind) and fails the file if the suite broke it.
 
-import { describe, it, expect } from "vitest";
+import { afterAll, describe, it, expect } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
+  renameSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -44,12 +53,167 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
-const BOLT_LAUNCHER = join(repoRoot, "bin", "little-coder-bolt.mjs");
-const NODE_LAUNCHER = join(repoRoot, "bin", "little-coder.mjs");
 const INSTALL_URL = "https://pi-bolt.opensec.in/install.sh";
 // No `pi-bolt` on this PATH (verified: `which pi-bolt` fails) — keeps the
 // PATH-scan candidate from accidentally resolving in resolution tests.
 const MINIMAL_PATH = "/usr/bin:/bin";
+
+// ---- hermetic workspace: a test-owned PACKAGE ROOT ------------------------
+// Every vendored candidate the launcher resolves is <pkgRoot>/pi-bolt-runtime/...
+// and pkgRoot comes from the launcher's own location (bin/..), so testing
+// "a runtime exists" / "no runtime exists" used to mean renaming the developer's
+// REAL pi-bolt-runtime/ (scripts/fetch-pi-bolt.sh output, ~540 MB) aside for the
+// duration of the run and back again afterwards.
+//
+// That rename is not fixable by adding a handler. It is a two-step operation
+// with a window in the middle, and the window is entered by anything that stops
+// the process short of a clean exit: Ctrl-C, SIGKILL, an OOM kill, a vitest
+// worker crash, a lid closing. What survives the window is the bad half — the
+// bytes the launcher needs in order to boot are parked in a directory whose name
+// it never looks at, so the workspace comes back unable to start bolt with no
+// hint that the runtime is merely mislaid, and the recovery is a ~240 MB
+// re-download plus an AOT recompile. (This is not hypothetical: it happened, and
+// the aside was then deleted outright, because nothing was watching for it.)
+//
+// So this suite no longer renames, moves or removes anything inside the repo.
+// It runs a COPY of bin/ — about 67 KB, the same bytes — inside a throwaway
+// package root. Same launcher, different pkgRoot, which relocates every path a
+// test needs to assert about into the temp dir: the "no vendored candidates"
+// precondition becomes the state of an empty temp dir instead of an operation on
+// the user's tree, and a leaked stub can only ever leak inside the temp dir.
+// package.json is copied (version stamping reads it); .pi/, node_modules/ and
+// AGENTS.md are symlinked, since the launcher only passes paths under them to
+// the binary and never rewrites them. realpathSync because Node resolves the
+// entry point's realpath, and on macOS tmpdir itself is a symlink — without it
+// pkgRoot and testPkgRoot would disagree by a /private prefix.
+const testPkgRoot = realpathSync(mkdtempSync(join(tmpdir(), "lc-bolt-pkg-")));
+for (const rel of [
+  "little-coder-bolt.mjs",
+  "little-coder.mjs",
+  "launcher-helpers.mjs",
+  "launcher-internal.mjs",
+  "update-check.mjs",
+]) {
+  mkdirSync(join(testPkgRoot, "bin"), { recursive: true });
+  copyFileSync(join(repoRoot, "bin", rel), join(testPkgRoot, "bin", rel));
+}
+copyFileSync(join(repoRoot, "package.json"), join(testPkgRoot, "package.json"));
+for (const rel of [".pi", "node_modules", "AGENTS.md"]) {
+  if (existsSync(join(repoRoot, rel))) {
+    symlinkSync(join(repoRoot, rel), join(testPkgRoot, rel), "dir");
+  }
+}
+
+const BOLT_LAUNCHER = join(testPkgRoot, "bin", "little-coder-bolt.mjs");
+const NODE_LAUNCHER = join(testPkgRoot, "bin", "little-coder.mjs");
+/** The vendored-runtime path AS THE COPIED LAUNCHER SEES IT — always under the
+ *  temp root. Tests populate or clear this; nothing here points at the repo. */
+const runtimeDir = join(testPkgRoot, "pi-bolt-runtime");
+
+// Integrity witness for the developer's real runtime, captured before any
+// fixture runs: presence plus a per-entry size signature, so a deletion or a
+// truncation is caught and not only a whole-directory rename.
+const realRuntimeDir = join(repoRoot, "pi-bolt-runtime");
+const runtimeWitness = () =>
+  existsSync(realRuntimeDir)
+    ? readdirSync(realRuntimeDir)
+        .sort()
+        .map((name) => {
+          try {
+            return `${name}:${statSync(join(realRuntimeDir, name)).size}`;
+          } catch {
+            return `${name}:unreadable`;
+          }
+        })
+        .join("\n")
+    : null;
+const realRuntimeAtStart = runtimeWitness();
+
+/** Pre-fix strays: directories this file used to park the runtime in. */
+function strandedAsides() {
+  return readdirSync(repoRoot)
+    .filter((name) => name.startsWith("pi-bolt-runtime.test-aside-"))
+    .sort();
+}
+
+afterAll(() => {
+  const problems = [];
+
+  // Witnessed FIRST, before the recovery below can legitimately change the
+  // tree. This is the property the refactor exists for: while the suite runs it
+  // only ever READS the developer's runtime, and a test that reaches outside the
+  // temp root fails this file instead of silently eating 540 MB.
+  const realRuntimeAtEnd = runtimeWitness();
+  if (realRuntimeAtStart !== realRuntimeAtEnd) {
+    problems.push(
+      `the suite mutated ${realRuntimeDir} during the run ` +
+        `(before: ${realRuntimeAtStart === null ? "absent" : "present"}, ` +
+        `after: ${realRuntimeAtEnd === null ? "absent" : "present"})`,
+    );
+  }
+
+  // Self-healing for strays that the pre-fix version of this file could leave
+  // behind, or did: adopt one back, but only when the runtime is genuinely
+  // missing. If both are present the stray is somebody's deliberate state and
+  // gets reported rather than moved.
+  for (const stray of strandedAsides()) {
+    if (!existsSync(realRuntimeDir)) {
+      renameSync(join(repoRoot, stray), realRuntimeDir);
+      console.warn(
+        `[bolt-suite] recovered a stranded pi-bolt runtime: ${stray} -> pi-bolt-runtime/`,
+      );
+    } else {
+      problems.push(
+        `${stray} is present alongside pi-bolt-runtime/ — a killed run of the ` +
+          `pre-fix suite stranded it; move it back or delete it`,
+      );
+    }
+  }
+
+  // Witnessed again after recovery: the sweep check below must compare against
+  // the state recovery legitimately produced, not the state the run started in.
+  const postRecoveryWitness = runtimeWitness();
+
+  // Killed runs (SIGKILL skips afterAll) leave their throwaway package roots
+  // behind. They are a few KB each and harmless, but there is no reason to let
+  // them pile up, so anything older than an hour goes. Recursive rm unlinks the
+  // .pi / node_modules symlinks rather than following them — which is what the
+  // check immediately below re-proves on the real targets.
+  for (const stale of staleTestRoots()) {
+    rmSync(stale, { recursive: true, force: true });
+  }
+  if (
+    runtimeWitness() !== postRecoveryWitness ||
+    !existsSync(join(repoRoot, "node_modules")) ||
+    !existsSync(join(repoRoot, ".pi", "extensions"))
+  ) {
+    problems.push(
+      "the stale-root sweep escaped its temp root (repo targets were damaged)",
+    );
+  }
+
+  rmSync(testPkgRoot, { recursive: true, force: true });
+  if (problems.length) throw new Error(problems.join("; "));
+});
+
+/** Temp package roots left by earlier killed runs of this suite (>1 h old). */
+function staleTestRoots() {
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  try {
+    return readdirSync(tmpdir())
+      .filter((name) => name.startsWith("lc-bolt-pkg-"))
+      .map((name) => join(tmpdir(), name))
+      .filter((path) => {
+        try {
+          return statSync(path).mtimeMs < cutoff && path !== testPkgRoot;
+        } catch {
+          return false;
+        }
+      });
+  } catch {
+    return [];
+  }
+}
 
 // ---- stub + spawn helpers -------------------------------------------------
 
@@ -97,7 +261,12 @@ function boltEnv({ agentDir, boltBinary, extraEnv = {} } = {}) {
   return {
     PATH: MINIMAL_PATH,
     ...(agentDir ? { PI_CODING_AGENT_DIR: agentDir } : {}),
-    ...(boltBinary ? { LITTLE_CODER_BOLT_BINARY: boltBinary } : {}),
+    // The binary knob is a dev-gated test/debug hook; suites exercise it
+    // with LITTLE_CODER_DEV=1, mirroring the Node launcher's
+    // LITTLE_CODER_PI_ENTRY precedent.
+    ...(boltBinary
+      ? { LITTLE_CODER_BOLT_BINARY: boltBinary, LITTLE_CODER_DEV: "1" }
+      : {}),
     ...extraEnv,
   };
 }
@@ -105,7 +274,7 @@ function boltEnv({ agentDir, boltBinary, extraEnv = {} } = {}) {
 /** Run the bolt launcher synchronously; returns the spawnSync result. */
 function launchBolt({ agentDir, boltBinary, args = [], extraEnv = {} } = {}) {
   return spawnSync(process.execPath, [BOLT_LAUNCHER, ...args], {
-    cwd: repoRoot,
+    cwd: testPkgRoot,
     encoding: "utf8",
     timeout: 20_000,
     env: boltEnv({ agentDir, boltBinary, extraEnv }),
@@ -138,13 +307,63 @@ describe("bolt binary resolution", () => {
     }
   });
 
-  it("fails closed (exit 1) when LITTLE_CODER_BOLT_BINARY does not exist", () => {
+  it("ignores LITTLE_CODER_BOLT_BINARY (with a loud warning) when LITTLE_CODER_DEV is not set", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
+    mkdirSync(runtimeDir, { recursive: true });
+    try {
+      // The knob points at a VALID existing stub, but without
+      // LITTLE_CODER_DEV the dev-gated knob is IGNORED (loud warning, the
+      // stub never runs): resolution falls through to the vendored
+      // candidate, whose session log proves it was the binary spawned.
+      const knobStub = join(tmp, "knob-stub-pi");
+      writeStubPi(knobStub, { sessionLog: join(tmp, "knob-ran.log") });
+      writeStubPi(join(runtimeDir, "pi"), {
+        sessionLog: join(tmp, "stock-ran.log"),
+      });
+      const agentDir = join(tmp, "agent");
+      const result = spawnSync(process.execPath, [BOLT_LAUNCHER], {
+        cwd: testPkgRoot,
+        encoding: "utf8",
+        timeout: 20_000,
+        env: {
+          PATH: MINIMAL_PATH,
+          PI_CODING_AGENT_DIR: agentDir,
+          // Dev-gated knob set but LITTLE_CODER_DEV absent → ignored.
+          LITTLE_CODER_BOLT_BINARY: knobStub,
+        },
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      // The vendored stock stub (candidate #3) ran; the knob's stub did not.
+      expect(existsSync(join(tmp, "stock-ran.log"))).toBe(true);
+      expect(existsSync(join(tmp, "knob-ran.log"))).toBe(false);
+      // The loud warning mirrors the Node launcher's PI_ENTRY gate wording.
+      expect(result.stderr).toContain(
+        "little-coder-bolt: ignoring LITTLE_CODER_BOLT_BINARY override",
+      );
+      expect(result.stderr).toContain("requires LITTLE_CODER_DEV=1");
+      expect(result.stderr).toContain(
+        "The normal binary lookup will be used for this run.",
+      );
+    } finally {
+      rmSync(runtimeDir, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed (exit 1) when LITTLE_CODER_DEV=1 and LITTLE_CODER_BOLT_BINARY does not exist", () => {
+    // The knob is dev-gated (LITTLE_CODER_DEV=1|true|yes); without the dev
+    // flag the value is IGNORED instead — see the "ignores ..." test above.
     const missing = "/nonexistent/definitely-missing-pi";
     const result = spawnSync(process.execPath, [BOLT_LAUNCHER], {
-      cwd: repoRoot,
+      cwd: testPkgRoot,
       encoding: "utf8",
       timeout: 20_000,
-      env: { PATH: MINIMAL_PATH, LITTLE_CODER_BOLT_BINARY: missing },
+      env: {
+        PATH: MINIMAL_PATH,
+        LITTLE_CODER_DEV: "1",
+        LITTLE_CODER_BOLT_BINARY: missing,
+      },
     });
     expect(result.status).toBe(1);
     // Names the knob AND the path, and says why it refuses to fall through.
@@ -159,10 +378,14 @@ describe("bolt binary resolution", () => {
       const dir = join(tmp, "not-a-binary");
       mkdirSync(dir);
       const result = spawnSync(process.execPath, [BOLT_LAUNCHER], {
-        cwd: repoRoot,
+        cwd: testPkgRoot,
         encoding: "utf8",
         timeout: 20_000,
-        env: { PATH: MINIMAL_PATH, LITTLE_CODER_BOLT_BINARY: dir },
+        env: {
+          PATH: MINIMAL_PATH,
+          LITTLE_CODER_DEV: "1",
+          LITTLE_CODER_BOLT_BINARY: dir,
+        },
       });
       expect(result.status).toBe(1);
       expect(result.stderr).toContain("LITTLE_CODER_BOLT_BINARY");
@@ -175,12 +398,11 @@ describe("bolt binary resolution", () => {
 
   it("resolves <pkgRoot>/pi-bolt-runtime/pi when the env knob is unset", () => {
     const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
-    const runtimeDir = join(repoRoot, "pi-bolt-runtime");
-    // This checkout ships without pi-bolt-runtime/ — create the
-    // fetch-pi-bolt.sh layout (dir + `pi` binary) for the test and ALWAYS
-    // remove it: the dir is NOT in .gitignore, so a leak would pollute the
-    // working tree (and change every later test's resolution ladder).
-    expect(existsSync(runtimeDir)).toBe(false);
+    // The test-owned pkgRoot starts out with no pi-bolt-runtime/ at all, so
+    // this test creates the fetch-pi-bolt.sh layout (dir + `pi` binary) and
+    // ALWAYS removes it: a leftover stub would change every later test's
+    // resolution ladder. Being inside the temp root, a leak can no longer
+    // reach the checkout even if that finally never runs.
     mkdirSync(runtimeDir, { recursive: true });
     try {
       writeStubPi(join(runtimeDir, "pi"));
@@ -199,8 +421,6 @@ describe("bolt binary resolution", () => {
 
   it("prefers pi-bolt-runtime/pi-compiled/pi when the release versions match", () => {
     const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
-    const runtimeDir = join(repoRoot, "pi-bolt-runtime");
-    expect(existsSync(runtimeDir)).toBe(false);
     mkdirSync(join(runtimeDir, "pi-compiled"), { recursive: true });
     try {
       writeStubPi(join(runtimeDir, "pi"));
@@ -229,8 +449,6 @@ describe("bolt binary resolution", () => {
 
   it("falls back to the stock binary (with a note) when the compiled version mismatches", () => {
     const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
-    const runtimeDir = join(repoRoot, "pi-bolt-runtime");
-    expect(existsSync(runtimeDir)).toBe(false);
     mkdirSync(join(runtimeDir, "pi-compiled"), { recursive: true });
     try {
       writeStubPi(join(runtimeDir, "pi"), {
@@ -262,10 +480,39 @@ describe("bolt binary resolution", () => {
     }
   });
 
+  it("trusts the compiled build's own manifest when the stock manifest is missing", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
+    mkdirSync(join(runtimeDir, "pi-compiled"), { recursive: true });
+    try {
+      writeStubPi(join(runtimeDir, "pi"), {
+        sessionLog: join(tmp, "stock-ran.log"),
+      });
+      // pi-bolt-runtime/pi-bolt.txt is DELIBERATELY absent (the "stock
+      // binary deleted to save disk" layout the launcher documents): the
+      // launcher must trust the compiled build's own manifest (its
+      // `!stockVer` arm) and prefer it.
+      writeStubPi(join(runtimeDir, "pi-compiled", "pi"), {
+        sessionLog: join(tmp, "compiled-ran.log"),
+      });
+      writeFileSync(
+        join(runtimeDir, "pi-compiled", "pi-bolt.txt"),
+        "Pi-Bolt 1.4.9 (Pi 1.10.0), linux-x64, JIT off\n",
+      );
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({ agentDir, args: ["--print", "hi"] });
+      expect(result.status).toBe(0);
+      // The COMPILED stub's session log proves candidate #2 was spawned
+      // (not the stock stub, which would have left stock-ran.log).
+      expect(existsSync(join(tmp, "compiled-ran.log"))).toBe(true);
+      expect(existsSync(join(tmp, "stock-ran.log"))).toBe(false);
+    } finally {
+      rmSync(runtimeDir, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("lets LITTLE_CODER_BOLT_BINARY win even when a matching pi-compiled exists", () => {
     const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
-    const runtimeDir = join(repoRoot, "pi-bolt-runtime");
-    expect(existsSync(runtimeDir)).toBe(false);
     mkdirSync(join(runtimeDir, "pi-compiled"), { recursive: true });
     try {
       const envStub = join(tmp, "env-stub-pi");
@@ -302,6 +549,49 @@ describe("bolt binary resolution", () => {
     }
   });
 
+  it("silences the mismatch note when LITTLE_CODER_BOLT_BINARY is set even with a version mismatch", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
+    mkdirSync(join(runtimeDir, "pi-compiled"), { recursive: true });
+    try {
+      const envStub = join(tmp, "env-stub-pi");
+      writeStubPi(envStub, { sessionLog: join(tmp, "env-ran.log") });
+      writeStubPi(join(runtimeDir, "pi"), {
+        sessionLog: join(tmp, "stock-ran.log"),
+      });
+      writeStubPi(join(runtimeDir, "pi-compiled", "pi"), {
+        sessionLog: join(tmp, "compiled-ran.log"),
+      });
+      // MISMATCHING manifests (stock 1.4.9 / compiled 1.4.8): without the
+      // env knob the launcher would print the mismatch note and fall back
+      // to stock — with the knob set, the note must stay silent.
+      writeFileSync(
+        join(runtimeDir, "pi-bolt.txt"),
+        "Pi-Bolt 1.4.9 (Pi 1.10.0), linux-x64, JIT off\n",
+      );
+      writeFileSync(
+        join(runtimeDir, "pi-compiled", "pi-bolt.txt"),
+        "Pi-Bolt 1.4.8 (Pi 1.9.0), linux-x64, JIT off\n",
+      );
+      const agentDir = join(tmp, "agent");
+      const result = launchBolt({
+        agentDir,
+        boltBinary: envStub,
+        args: ["--print", "hi"],
+      });
+      expect(result.status).toBe(0);
+      // The env stub is candidate #1: it ran, neither vendored stub did.
+      expect(existsSync(join(tmp, "env-ran.log"))).toBe(true);
+      expect(existsSync(join(tmp, "stock-ran.log"))).toBe(false);
+      expect(existsSync(join(tmp, "compiled-ran.log"))).toBe(false);
+      // compiledMismatchNote && !boltEnvPath → an explicit knob silences
+      // the note (the user chose the override knowingly).
+      expect(result.stderr).not.toContain("using the stock binary");
+    } finally {
+      rmSync(runtimeDir, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("resolves `pi-bolt` on PATH as the last candidate", () => {
     const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
     try {
@@ -313,7 +603,7 @@ describe("bolt binary resolution", () => {
         process.execPath,
         [BOLT_LAUNCHER, "--print", "hi"],
         {
-          cwd: repoRoot,
+          cwd: testPkgRoot,
           encoding: "utf8",
           timeout: 20_000,
           // The temp bin dir (with the `pi-bolt` stub) PREPENDED to a minimal
@@ -337,11 +627,8 @@ describe("bolt binary resolution", () => {
   it("not-found error names the searched locations and the installer URL", () => {
     const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-bin-"));
     try {
-      // Nothing resolvable: no env knob, no pi-bolt-runtime/ (this checkout
-      // ships without it; the pkgRoot-candidate test restores that state),
-      // no pi-bolt on the minimal PATH.
-      const runtimeDir = join(repoRoot, "pi-bolt-runtime");
-      expect(existsSync(runtimeDir)).toBe(false);
+      // Nothing resolvable: no env knob, no pi-bolt-runtime/ in the fresh
+      // test-owned package root, no pi-bolt on the minimal PATH.
       const agentDir = join(tmp, "agent");
       const result = launchBolt({ agentDir });
       expect(result.status).toBe(1);
@@ -480,17 +767,16 @@ describe("bolt version stamp semantics", () => {
           join(agentDir, "extensions", "pi-better-openai.json"),
           JSON.stringify({ footer: { mode: "off" } }),
         );
-        const t0 = Date.now();
         const result = launchBolt({
           agentDir,
           boltBinary: stubPath,
         });
-        const elapsedMs = Date.now() - t0;
         expect(result.status).toBe(0);
-        // The probe would have left a marker line — it never ran.
+        // The probe would have left a marker line — it never ran. This
+        // marker assertion IS the guarantee that the probe did not run
+        // (a wall-time bound would be flaky on loaded CI machines and
+        // proves less).
         expect(existsSync(probeLog)).toBe(false);
-        // Wall time bound: the fast path never pays the probe's cost.
-        expect(elapsedMs).toBeLessThan(5_000);
       } finally {
         rmSync(tmp, { recursive: true, force: true });
       }
@@ -627,7 +913,7 @@ describe("bolt argv composition", () => {
       expect(idx("--no-extensions")).toBeGreaterThan(0);
       const spIdx = idx("--system-prompt");
       expect(spIdx).toBeGreaterThan(idx("--no-extensions"));
-      expect(argv[spIdx + 1]).toBe(join(repoRoot, "AGENTS.md"));
+      expect(argv[spIdx + 1]).toBe(join(testPkgRoot, "AGENTS.md"));
       // At least one --extension arg (bundled + package extensions).
       const extIdx = idx("--extension");
       expect(extIdx).toBeGreaterThan(spIdx);
@@ -770,7 +1056,7 @@ describe.skipIf(!existsSync("/proc"))(
         let childPid = null;
         try {
           launcher = spawn(process.execPath, [BOLT_LAUNCHER], {
-            cwd: repoRoot,
+            cwd: testPkgRoot,
             stdio: ["ignore", "pipe", "pipe"],
             env: boltEnv({ agentDir, boltBinary: stubPath }),
           });
@@ -851,7 +1137,7 @@ describe("two-launcher agentDir parity", () => {
           process.execPath,
           [NODE_LAUNCHER, "--help"],
           {
-            cwd: repoRoot,
+            cwd: testPkgRoot,
             encoding: "utf8",
             timeout: 30_000,
             env: {

@@ -42,14 +42,7 @@
 // "Known gaps").
 
 import { spawn, spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-} from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -60,9 +53,10 @@ import {
 import {
   bundledPackageArgs,
   readJson,
+  resolveAgentDir,
   resolveExtensionEntry,
   setPkgRoot,
-  updateSettingsFile,
+  stampGlobalSettings,
 } from "./launcher-internal.mjs";
 
 // ---- 0. Optional launch timing (LITTLE_CODER_TIMING=1) ----
@@ -92,8 +86,9 @@ setPkgRoot(pkgRoot);
 
 // ---- 2. Resolve the Pi-Bolt native binary ----
 // Lookup order:
-//   1. LITTLE_CODER_BOLT_BINARY      (documented user knob; validated, fails
-//                                     closed — threat-model note below)
+//   1. LITTLE_CODER_BOLT_BINARY      (dev-gated test/debug knob — honored
+//                                     only when LITTLE_CODER_DEV=1; fails
+//                                     closed when honored — note below)
 //   2. <pkgRoot>/pi-bolt-runtime/pi-compiled/pi
 //                                     (from scripts/compile-pi-bolt.sh —
 //                                     extensions baked into the binary as
@@ -112,37 +107,54 @@ setPkgRoot(pkgRoot);
 //                                     official layout)
 const BOLT_ENV = "LITTLE_CODER_BOLT_BINARY";
 
-// LITTLE_CODER_BOLT_BINARY is the launcher's DOCUMENTED user knob (the
-// docs' "How to try it" says `export LITTLE_CODER_BOLT_BINARY=/path/to/pi`)
-// for pointing at an existing Pi-Bolt install.
+// Test knob: LITTLE_CODER_BOLT_BINARY overrides the resolved bolt binary
+// (a stub binary for the hermetic launcher tests, or a custom build for
+// debugging). Bypasses the vendored/PATH candidate ladder entirely.
 //
-// Threat model: if an attacker can set this variable they can point us at an
-// arbitrary binary we execute — the same arbitrary-binary-execution surface
-// as LITTLE_CODER_PI_ENTRY in the Node launcher. The decision here is
-// deliberately DIFFERENT from that hook: this knob is NOT dev-gated because
-// it is the user-facing way to point at an existing install, not a test/debug
-// hook. The mitigation is fail-closed validation below (a missing path or a
-// non-regular file is a hard error — NEVER a silent fall-through to another
-// binary) plus this documentation.
+// Security gate: because that bypass is a direct arbitrary-code-execution
+// surface if an attacker can set the environment — the same
+// arbitrary-binary-execution surface as LITTLE_CODER_PI_ENTRY in the Node
+// launcher — the knob is honored ONLY behind an explicit non-production
+// flag (LITTLE_CODER_DEV=1|true|yes). In a normal launch a stray
+// LITTLE_CODER_BOLT_BINARY is ignored with a loud warning rather than
+// executed — defense-in-depth, mirroring how the rest of the launcher
+// fails closed on misconfiguration. The user-facing ways to use an existing
+// binary are the vendored install (scripts/fetch-pi-bolt.sh), an
+// official-installer `pi-bolt` put on PATH, or this dev-gated knob for
+// tests/debug.
+//
+// When honored, validation fails closed: a missing path or a non-regular
+// file is a hard error — NEVER a silent fall-through to another binary.
 const boltEnvRaw = process.env[BOLT_ENV];
+// Same gate as the Node launcher's LITTLE_CODER_PI_ENTRY: honored only
+// when LITTLE_CODER_DEV is 1, true, or yes (case-insensitive).
+const devMode = /^(1|true|yes)$/i.test(process.env.LITTLE_CODER_DEV ?? "");
 let boltEnvPath = null;
 if (boltEnvRaw) {
-  boltEnvPath = resolve(boltEnvRaw);
-  if (!existsSync(boltEnvPath)) {
+  if (devMode) {
+    boltEnvPath = resolve(boltEnvRaw);
+    if (!existsSync(boltEnvPath)) {
+      console.error(
+        `little-coder-bolt: ${BOLT_ENV}=${boltEnvRaw} (resolved: ` +
+          `${boltEnvPath}) does not exist — failing closed instead of ` +
+          `falling through to another binary.`,
+      );
+      process.exit(1);
+    }
+    if (!statSync(boltEnvPath).isFile()) {
+      console.error(
+        `little-coder-bolt: ${BOLT_ENV}=${boltEnvRaw} (resolved: ` +
+          `${boltEnvPath}) is not a regular file — failing closed instead ` +
+          `of falling through to another binary.`,
+      );
+      process.exit(1);
+    }
+  } else {
     console.error(
-      `little-coder-bolt: ${BOLT_ENV}=${boltEnvRaw} (resolved: ` +
-        `${boltEnvPath}) does not exist — failing closed instead of ` +
-        `falling through to another binary.`,
+      `little-coder-bolt: ignoring LITTLE_CODER_BOLT_BINARY override — it ` +
+        `is a test/debug hook and requires LITTLE_CODER_DEV=1 to take ` +
+        `effect. The normal binary lookup will be used for this run.`,
     );
-    process.exit(1);
-  }
-  if (!statSync(boltEnvPath).isFile()) {
-    console.error(
-      `little-coder-bolt: ${BOLT_ENV}=${boltEnvRaw} (resolved: ` +
-        `${boltEnvPath}) is not a regular file — failing closed instead ` +
-        `of falling through to another binary.`,
-    );
-    process.exit(1);
   }
 }
 
@@ -283,6 +295,10 @@ function probeBoltPiVersion(binaryPath) {
     const out = spawnSync(binaryPath, ["--version"], {
       encoding: "utf-8",
       timeout: 8000,
+      // The probe is a short version query: if the child hangs past the
+      // timeout the default SIGTERM may be ignored by a native binary that
+      // traps it — SIGKILL is uncatchable.
+      killSignal: "SIGKILL",
     });
     const m = (out.stdout ?? "").match(/^(\d+\.\d+\.\d+)/);
     if (m && m[1] !== "0.0.0") return m[1];
@@ -319,19 +335,7 @@ function probeBoltPiVersion(binaryPath) {
 // malformed-file refusal naming the full path, write failures never block
 // the spawn).
 try {
-  const agentDirEnv = process.env.PI_CODING_AGENT_DIR;
-  let agentDir;
-  if (agentDirEnv && agentDirEnv.trim().length > 0) {
-    agentDir =
-      agentDirEnv === "~"
-        ? homedir()
-        : agentDirEnv.startsWith("~/")
-          ? homedir() + agentDirEnv.slice(1)
-          : agentDirEnv;
-  } else {
-    agentDir = join(homedir(), ".pi", "agent");
-  }
-  mkdirSync(agentDir, { recursive: true });
+  const agentDir = resolveAgentDir();
   const globalSettingsPath = join(agentDir, "settings.json");
 
   // Manifest-first: <boltBinary-dir>/pi-bolt.txt. realpathSync so a
@@ -357,11 +361,12 @@ try {
     if (m && m[1] !== "0.0.0") boltPiVersion = m[1];
   }
 
-  // Pre-read: used ONLY to compute the no-op guard and the probe decision
-  // (the existing read — same parse-no-refuse protocol as the Node
-  // launcher's step 8: a malformed file makes the guard unknown → attempt
-  // the write; the shared writer re-reads under the lock and REFUSES a
-  // malformed file (never clobbers it)).
+  // Pre-read: used ONLY to compute the probe decision (the stamp writes
+  // themselves go through stampGlobalSettings below, which re-reads under
+  // the lock — same parse-no-refuse protocol as the Node launcher's step
+  // 8: a malformed file makes the guard unknown → attempt the write; the
+  // shared writer re-reads under the lock and REFUSES a malformed file
+  // (never clobbers it)).
   let globalSettings; // undefined = missing file / malformed / non-object
   if (existsSync(globalSettingsPath)) {
     try {
@@ -393,68 +398,16 @@ try {
     boltPiVersion = probeBoltPiVersion(boltBinary);
   }
 
-  const mutated =
-    !globalSettings ||
-    globalSettings.quietStartup !== true ||
-    (boltPiVersion && globalSettings.lastChangelogVersion !== boltPiVersion);
-  if (mutated) {
-    const result = await updateSettingsFile(globalSettingsPath, (doc) => {
-      doc.quietStartup = true;
-      if (boltPiVersion) doc.lastChangelogVersion = boltPiVersion;
-    });
-    if (!result.ok) {
-      console.error(
-        "little-coder-bolt: " +
-          globalSettingsPath +
-          " — " +
-          result.error +
-          " (file left untouched). Fix it manually.",
-      );
-    }
-  }
-
-  // footer.mode stamp — the parity side-effect the bolt launcher was missing
-  // (replicates the Node launcher's step 8 second half): write
-  // <agentDir>/extensions/pi-better-openai.json with footer.mode="off",
-  // same locked+atomic protocol as settings.json.
-  const extensionsDir = join(agentDir, "extensions");
-  mkdirSync(extensionsDir, { recursive: true });
-  const betterOpenAIConfigPath = join(extensionsDir, "pi-better-openai.json");
-  // Pre-read: no-op guard only (skip the write when footer.mode is already
-  // off). A malformed file makes the guard unknown (→ attempt the write);
-  // the shared writer re-reads under the lock and REFUSES a malformed file
-  // (never clobbers it) — same protocol as settings.json.
-  let betterOpenAIConfig; // undefined = missing file / malformed / non-object
-  if (existsSync(betterOpenAIConfigPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(betterOpenAIConfigPath, "utf-8"));
-      if (parsed && typeof parsed === "object") {
-        betterOpenAIConfig = parsed;
-      }
-    } catch {
-      // corrupted JSON or non-object root: guard unknown, force the write
-    }
-  }
-  const footerConfig =
-    betterOpenAIConfig?.footer && typeof betterOpenAIConfig.footer === "object"
-      ? betterOpenAIConfig.footer
-      : {};
-  if (!betterOpenAIConfig || footerConfig.mode !== "off") {
-    const result = await updateSettingsFile(betterOpenAIConfigPath, (doc) => {
-      const footer =
-        doc.footer && typeof doc.footer === "object" ? doc.footer : {};
-      if (footer.mode !== "off") doc.footer = { ...footer, mode: "off" };
-    });
-    if (!result.ok) {
-      console.error(
-        "little-coder-bolt: " +
-          betterOpenAIConfigPath +
-          " — " +
-          result.error +
-          " (file left untouched). Fix it manually.",
-      );
-    }
-  }
+  // The shared stamp protocol (settings.json + extensions/
+  // pi-better-openai.json — locked, atomic, malformed-refusal) is
+  // launcher-internal.mjs's stampGlobalSettings — the same function the
+  // Node launcher's step 8 uses. `boltPiVersion` may be "" (unknown):
+  // then only quietStartup is stamped.
+  await stampGlobalSettings({
+    agentDir,
+    version: boltPiVersion,
+    label: "little-coder-bolt",
+  });
 } catch {
   // Best-effort. If we can't write the settings the TUI just shows the
   // [Extensions] inventory block — everything else still works.
@@ -468,7 +421,7 @@ recordPhase("settings");
 const childEnv = { ...process.env };
 // The Node launcher exports the resolved cap for its Node descendants; the
 // bolt tree never reads it (no V8), so we deliberately do NOT export it —
-// see docs/pi-bolt-experimental.md Known gap 2.
+// see docs/pi-bolt-experimental.md Known gap 8.
 if (LAUNCH_TIMING && !process.env.PI_TIMING) {
   childEnv.PI_TIMING = "1";
 }
