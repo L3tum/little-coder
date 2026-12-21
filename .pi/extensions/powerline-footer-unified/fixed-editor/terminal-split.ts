@@ -136,6 +136,12 @@ function clearLine(): string {
   return "\x1b[2K";
 }
 
+// Erase the ENTIRE screen (ESC[2J) — the prefix pi-tui uses for forced
+// full redraws (see write()).
+export function eraseEntireScreen(): string {
+  return "\x1b[2J";
+}
+
 function hideCursor(): string {
   return "\x1b[?25l";
 }
@@ -1351,7 +1357,10 @@ export class TerminalSplitCompositor {
       // line). Re-entrant alternate-screen entry clears the screen the
       // same way. Treat either as a full wipe of our region and force a
       // full cluster repaint in the same write.
-      if (data.includes("\x1b[2J") || data.includes("\x1b[?1049h")) {
+      if (
+        data.includes(eraseEntireScreen()) ||
+        data.includes(enterAlternateScreen())
+      ) {
         this.lastClusterPaint = null;
       }
 

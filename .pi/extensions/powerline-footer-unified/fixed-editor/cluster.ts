@@ -40,7 +40,9 @@ function resolveFakeCursorMarkersInLines(
   lines: string[],
   showHardwareCursor: boolean,
 ): string[] {
-  return lines.map((line) => resolveFakeCursorMarkers(line, showHardwareCursor));
+  return lines.map((line) =>
+    resolveFakeCursorMarkers(line, showHardwareCursor),
+  );
 }
 
 export interface FixedEditorClusterInput {

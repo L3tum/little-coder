@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  eraseEntireScreen,
   TerminalSplitCompositor,
   type TerminalLike,
 } from "./terminal-split.ts";
@@ -270,7 +271,7 @@ describe("TerminalSplitCompositor cluster paint", () => {
     // emit nothing and leave the border/footer region blank until the next
     // geometry change (e.g. the input wrapping to a second line). The
     // cluster must be fully repainted in the same write.
-    terminal.write("\x1b[2J" + cursorOn(1) + "FRAME LINE 1");
+    terminal.write(eraseEntireScreen() + cursorOn(1) + "FRAME LINE 1");
 
     const buffer = lastWrite();
     expect(buffer).toContain("\x1b[2Kstatus-line");
@@ -352,12 +353,7 @@ describe("renderFixedEditorCluster fake-cursor markers", () => {
   it("drops the focused fake cursor when the hardware cursor is shown (pi-tui semantics)", () => {
     // pi emits: CURSOR_MARKER + FAKE_CURSOR_START + <char> + FAKE_CURSOR_END
     const line =
-      "ab" +
-      CURSOR_MARKER +
-      FAKE_CURSOR_START +
-      "c" +
-      FAKE_CURSOR_END +
-      "de";
+      "ab" + CURSOR_MARKER + FAKE_CURSOR_START + "c" + FAKE_CURSOR_END + "de";
     const result = renderFixedEditorCluster({
       width: 80,
       terminalRows: 40,
@@ -384,5 +380,155 @@ describe("renderFixedEditorCluster fake-cursor markers", () => {
     });
     expect(lines.join("\n")).toContain("> plain line");
     expect(lines.join("\n")).not.toContain("\x1b[7m");
+  });
+
+  it("resolves fake-cursor markers in secondaryLines exactly as in editorLines", () => {
+    // resolveFakeCursorMarkersInLines covers all four content groups the
+    // cluster renders (editor, secondary, transcript, lastPrompt) — the
+    // editor group alone is exercised above. Pin the remaining three so a
+    // regression that narrows the pass back to editorLines is caught.
+    const line = "ab" + FAKE_CURSOR_START + "c" + FAKE_CURSOR_END + "de";
+    const { lines } = renderFixedEditorCluster({
+      width: 80,
+      terminalRows: 40,
+      editorLines: [],
+      secondaryLines: ["> " + line],
+      showHardwareCursor: false,
+    });
+    const joined = lines.join("\n");
+    // Same guarantees as the editorLines case: marker bytes gone, cursor
+    // character rendered as standard SGR reverse video.
+    expect(joined).not.toContain(FAKE_CURSOR_START);
+    expect(joined).not.toContain(FAKE_CURSOR_END);
+    expect(joined).not.toContain("\x1b_pi:");
+    expect(joined).toContain("> ab\x1b[7mc\x1b[27mde");
+  });
+
+  it("resolves fake-cursor markers in transcriptLines exactly as in editorLines", () => {
+    const line = "ab" + FAKE_CURSOR_START + "c" + FAKE_CURSOR_END + "de";
+    const { lines } = renderFixedEditorCluster({
+      width: 80,
+      terminalRows: 40,
+      editorLines: [],
+      transcriptLines: ["> " + line],
+      showHardwareCursor: false,
+    });
+    const joined = lines.join("\n");
+    expect(joined).not.toContain(FAKE_CURSOR_START);
+    expect(joined).not.toContain(FAKE_CURSOR_END);
+    expect(joined).not.toContain("\x1b_pi:");
+    expect(joined).toContain("> ab\x1b[7mc\x1b[27mde");
+  });
+
+  it("resolves fake-cursor markers in lastPromptLines exactly as in editorLines", () => {
+    const line = "ab" + FAKE_CURSOR_START + "c" + FAKE_CURSOR_END + "de";
+    const { lines } = renderFixedEditorCluster({
+      width: 80,
+      terminalRows: 40,
+      editorLines: [],
+      lastPromptLines: ["> " + line],
+      showHardwareCursor: false,
+    });
+    const joined = lines.join("\n");
+    expect(joined).not.toContain(FAKE_CURSOR_START);
+    expect(joined).not.toContain(FAKE_CURSOR_END);
+    expect(joined).not.toContain("\x1b_pi:");
+    expect(joined).toContain("> ab\x1b[7mc\x1b[27mde");
+  });
+
+  it("passes a bare CURSOR_MARKER through the resolver and reports it as the cursor position", () => {
+    // A CURSOR_MARKER WITHOUT the FAKE_CURSOR_START/END pair is not a fake
+    // cursor at all: pi-tui's resolveFakeCursor() early-returns for lines
+    // without FAKE_CURSOR_START, so the resolution pass leaves the line
+    // byte-identical (independent of showHardwareCursor). The marker is
+    // then consumed by extractCursor, which mirrors pi-tui's
+    // extractCursorPosition(): the marker's column is reported as the
+    // hardware cursor position and the marker bytes are stripped from the
+    // painted line.
+    const line = "ab" + CURSOR_MARKER + "cde";
+    const hardwareHidden = renderFixedEditorCluster({
+      width: 80,
+      terminalRows: 40,
+      editorLines: ["> " + line],
+      showHardwareCursor: false,
+    });
+    const hardwareShown = renderFixedEditorCluster({
+      width: 80,
+      terminalRows: 40,
+      editorLines: ["> " + line],
+      showHardwareCursor: true,
+    });
+    // The showHardwareCursor drop path only fires for the FOCUSED fake
+    // cursor (marker immediately followed by FAKE_CURSOR_START), so a bare
+    // marker yields identical output either way.
+    expect(hardwareShown.lines.join("\n")).toBe(
+      hardwareHidden.lines.join("\n"),
+    );
+    const joined = hardwareHidden.lines.join("\n");
+    expect(joined).not.toContain(CURSOR_MARKER);
+    expect(joined).not.toContain("\x1b_pi:");
+    expect(joined).not.toContain("\x1b[7m");
+    expect(joined).toContain("> abcde");
+    // Cursor at the marker's column: visibleWidth("> ab") = 4, first (only)
+    // cluster line -> row 0.
+    expect(hardwareHidden.cursor).toEqual({ row: 0, col: 4 });
+    expect(hardwareShown.cursor).toEqual({ row: 0, col: 4 });
+  });
+
+  it("converts an unterminated FAKE_CURSOR_START to reverse video without inventing an ESC[27m", () => {
+    // FAKE_CURSOR_START with no matching END on the line: the resolver is a
+    // faithful line-by-line translator of the marker protocol, so START
+    // maps to ESC[7m exactly as when paired — it does not invent an ESC[27m
+    // reset the line never emitted. pi always closes the pair before the
+    // newline (its renderFakeCursor wraps the cursor char in START+END), so
+    // this pins malformed-input behavior, not the common path. pi-tui's
+    // resolveFakeCursor() performs the same unconditional
+    // START -> ESC[7m replacement, i.e. the cluster's behavior is parity,
+    // not an invention.
+    const line = "ab" + FAKE_CURSOR_START + "c";
+    const { lines, cursor } = renderFixedEditorCluster({
+      width: 80,
+      terminalRows: 40,
+      editorLines: ["> " + line],
+      showHardwareCursor: false,
+    });
+    const joined = lines.join("\n");
+    expect(joined).not.toContain(FAKE_CURSOR_START);
+    expect(joined).not.toContain("\x1b_pi:");
+    // START translated to reverse video on...
+    expect(joined).toContain("> ab\x1b[7mc");
+    // ...and no END means no reverse-video-off may appear.
+    expect(joined).not.toContain("\x1b[27m");
+    // No CURSOR_MARKER was present, so no cursor position is reported.
+    expect(cursor).toBeNull();
+  });
+
+  it("drops an unterminated focused fake cursor when the hardware cursor is shown", () => {
+    // CURSOR_MARKER immediately followed by FAKE_CURSOR_START but no
+    // FAKE_CURSOR_END: with showHardwareCursor, FOCUSED_FAKE_CURSOR's
+    // (?:ESC_pi:/fc BEL|$) alternative lets end-of-line act as the
+    // terminator, so replace(..., "$1$2") drops the unterminated START
+    // entirely — the line ends up as marker + plain text with NO reverse
+    // video. Correct because: when the hardware cursor is drawn at the
+    // marker position the fake cursor is redundant (pi-tui drops it
+    // wholesale), and emitting an unclosed ESC[7m for a malformed marker
+    // would leak reverse video into subsequent lines (SGR state persists
+    // past line boundaries), unlike the well-formed pair case which always
+    // closes its own reverse video.
+    const line = "ab" + CURSOR_MARKER + FAKE_CURSOR_START + "c";
+    const { lines, cursor } = renderFixedEditorCluster({
+      width: 80,
+      terminalRows: 40,
+      editorLines: ["> " + line],
+      showHardwareCursor: true,
+    });
+    const joined = lines.join("\n");
+    expect(joined).not.toContain(FAKE_CURSOR_START);
+    expect(joined).not.toContain(CURSOR_MARKER);
+    expect(joined).not.toContain("\x1b[7m");
+    expect(joined).not.toContain("\x1b_pi:");
+    expect(joined).toContain("> abc");
+    // The marker still reports the cursor position before being stripped.
+    expect(cursor).toEqual({ row: 0, col: 4 });
   });
 });
