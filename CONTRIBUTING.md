@@ -71,12 +71,22 @@ npx vitest run .pi/extensions/webui/          # one area
 npx vitest run .pi/extensions/subagent/runner-events.test.ts
 ```
 
-> **Never** run `npx vitest run bin/`, `npx vitest run scripts/`, or a bare
-> `npx vitest run` over the whole repo from a dev tree. The bolt/launcher tests
-> in `bin/` `rmSync` the real `./pi-bolt-runtime/` directory while setting up, so
-> those suites destroy the local runtime (and CI keeps them out of the coverage
-> run for the same reason). Whole-repo `npm test` in CI is fine because CI has no
-> runtime to lose; locally, scope your path.
+> **Whole-repo `npx vitest run` is safe.** It used to be the opposite: the bolt
+> suite renamed the real `./pi-bolt-runtime/` (~540 MB) aside for the duration of
+> the run and back afterwards, so a Ctrl-C, an OOM kill or a crashed worker in
+> that window left the checkout unable to boot bolt until
+> `scripts/fetch-pi-bolt.sh` re-downloaded ~240 MB. It now runs a **copy** of
+> `bin/` inside a throwaway package root, so every vendored path resolves under
+> the temp dir and the checkout is only ever read; `afterAll` compares the real
+> runtime's listing + sizes against what it saw at start and fails the file if
+> they differ. The single intentional write is recovery — a stray
+> `pi-bolt-runtime.test-aside-*` left by an older run gets adopted back, and only
+> when `pi-bolt-runtime/` is genuinely missing.
+>
+> Coverage stays scoped to `.pi/extensions` in CI, but for a quieter reason: that
+> is the tree `scripts/coverage-baseline.json` was measured against, and widening
+> the scope moves every total and would need a re-baselined floor. It is not
+> there for protection.
 
 ## Line endings (read this before chasing a red `format:check`)
 

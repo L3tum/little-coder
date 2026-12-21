@@ -10,10 +10,11 @@
 //
 // SCOPE: the summary must come from the scoped run
 //     npx vitest run .pi/extensions/ --coverage
-// NEVER a full-repo coverage run: bin/ and scripts/ tests execute
-// bolt/launcher code that rmSync's the real ./pi-bolt-runtime/ (a 240 MB
-// download + AOT recompile to restore). The CI workflow passes the
-// explicit .pi/extensions/ path for exactly this reason.
+// because this baseline was measured over that tree; a full-repo run reports
+// different totals and would need re-measuring (see the --update note below on
+// floors vs raw measurements). It is NOT a safety scope any more — the bolt and
+// launcher suites used to rmSync the real ./pi-bolt-runtime/ and were excluded
+// for that reason, but they now run against a copy of bin/ in a temp root.
 //
 // Usage:
 //   node scripts/coverage-ratchet.mjs                 # gate: exit 1 on drops

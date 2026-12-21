@@ -68,9 +68,12 @@ jobs:
       - name: Run Vitest suite
         run: npm test
 
-      # Coverage + rise-only ratchet. Scoped to .pi/extensions on purpose:
-      # a repo-wide run (bin/, scripts/) executes bolt/launcher tests that
-      # rmSync the real ./pi-bolt-runtime/ — forbidden in CI and locally.
+      # Coverage + rise-only ratchet, scoped to .pi/extensions: that is the
+      # tree scripts/coverage-baseline.json was measured against, so widening
+      # the path would move every total and require a re-baselined floor. (Not
+      # a safety scope: the bolt/launcher suites used to rmSync the real
+      # ./pi-bolt-runtime/ and were kept out for that reason; they are hermetic
+      # now and run in the npm test job above.)
       # The json-summary reporter (vitest.config.ts) feeds the ratchet, and
       # scripts/coverage-baseline.json is the committed floor: the gate
       # fails only on DROPS, never on "not high enough yet".
