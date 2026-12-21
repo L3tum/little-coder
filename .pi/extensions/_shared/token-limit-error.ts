@@ -23,9 +23,7 @@ const TOKEN_LIMIT_PATTERNS = [
 /**
  * Check whether the given error message indicates a token limit breach.
  */
-export function isTokenLimitError(
-  message: string | undefined | null,
-): boolean {
+export function isTokenLimitError(message: string | undefined | null): boolean {
   if (!message) return false;
   return TOKEN_LIMIT_PATTERNS.some((p) => p.test(message));
 }

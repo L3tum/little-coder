@@ -9,10 +9,7 @@ import { getToolPath } from "../_shared/get-tool-path.ts";
 // The attention cue (terminal bell + optional audio) — the SAME idiom the
 // permission-gate uses for its ask prompts, so every security prompt rings
 // the same notification as a gate prompt (TUI only, best-effort).
-import {
-  playCue,
-  readAudioCluesSettings,
-} from "../_shared/audio-cues.ts";
+import { playCue, readAudioCluesSettings } from "../_shared/audio-cues.ts";
 // Per-process human-wait marker (shared with the tool-timeout and
 // concurrency extensions): every interactive security confirm marks the
 // in-flight call as "blocked on a human" for the duration of the prompt,

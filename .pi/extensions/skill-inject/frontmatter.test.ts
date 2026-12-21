@@ -162,9 +162,14 @@ describe("parseSkillFile line-ending agnosticism", () => {
   });
 
   it("surfaces unparseable key-like lines as warnings instead of dropping them", () => {
-    const bad = ["---", "name: ok", "bad key: dropped", "# note: fine", "---", "b"].join(
-      "\n",
-    );
+    const bad = [
+      "---",
+      "name: ok",
+      "bad key: dropped",
+      "# note: fine",
+      "---",
+      "b",
+    ].join("\n");
     const p = parseSkillFile(bad);
     expect(p!.frontmatter.name).toBe("ok");
     expect(p!.warnings.length).toBe(1);
@@ -206,7 +211,8 @@ describe("parseSkillFile line-ending agnosticism", () => {
       readdirSync(join(skillsRoot, dir))
         .filter((f) => f.endsWith(".md"))
         .map(
-          (f) => parseCrlf(join(skillsRoot, dir, f))!.frontmatter.requires_tools,
+          (f) =>
+            parseCrlf(join(skillsRoot, dir, f))!.frontmatter.requires_tools,
         ),
     );
     expect(metadata.some(Array.isArray)).toBe(true);

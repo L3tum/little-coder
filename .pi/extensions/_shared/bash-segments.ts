@@ -22,7 +22,6 @@
 // no globalThis side-table needed (see the jiti rule in
 // _shared/subprocess.ts).
 
-
 /**
  * Detailed result of scanning a bash command for shell control operators.
  * - `segments`: the command split on top-level `;`, `&&`, `||`, `|`, and
