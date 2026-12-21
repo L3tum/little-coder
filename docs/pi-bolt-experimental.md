@@ -27,12 +27,12 @@ path.
 
 ## What changed on this branch
 
-| File                           | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bin/little-coder-bolt.mjs`    | New launcher that spawns the **native** Pi-Bolt binary instead of `node <piEntry>`. Replicates the Node launcher's AGENTS.md base prompt, cwd AGENTS.md append, full extension set, `quietStartup`/`lastChangelogVersion` settings stamps (now manifest-first — Known gap 7), the `footer.mode` stamp into `<agentDir>/extensions/pi-better-openai.json`, and signal forwarding — so the only _runtime-level_ variable vs the Node build is the runtime itself; the remaining launcher-level divergences are enumerated under Known gaps. Also: validates `LITTLE_CODER_BOLT_BINARY` fail-closed (a missing path or a non-regular file is a hard error, never a silent fall-through to another binary); emits the `little-coder launch timing:` stderr line under `LITTLE_CODER_TIMING=1`; deliberately does not export `LITTLE_CODER_MAX_OLD_SPACE_MB` (no V8 — Known gap 8). Prefers `pi-bolt-runtime/pi-compiled/pi` (the AOT build from `scripts/compile-pi-bolt.sh`) over the stock binary when both release versions match — see “Compiled build” below. |
-| `scripts/compile-pi-bolt.sh`   | Optional AOT step: bakes little-coder's bundled extensions (`.pi/extensions/*` plus the npm-package extensions from `littleCoder.packages`) into a new Pi-Bolt executable at `pi-bolt-runtime/pi-compiled/`, so they run as machine code instead of being transpiled by jiti at every start. Compiles from a symlink farm over the repo (scratch dir removed on exit); the first run downloads the release's runtime + compile kit (~53 MB, SHA-256-verified). See “Compiled build” below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `scripts/fetch-pi-bolt.sh`     | Downloads + SHA-256-verifies the Pi-Bolt release into `./pi-bolt-runtime/`, installing the **whole release payload** (the `pi` executable plus the runtime assets the binary expects next to it: `theme/`, `assets/`, `export-html/`, `photon_rs_bg.wasm`, `native/`, `pi-start`, manifests — see the 2026-12-16 addendum under Verified). Defaults to the PINNED `bolt-v1.4.9` tag; `PI_BOLT_VERSION=latest` resolves the newest tag via the GitHub API (fallback: the `/releases/latest` redirect target); supports the `baseline`/`jit`/`musl` variant family via `PI_BOLT_VARIANT` (musl auto-detected on linux-x64) and an optional `PI_BOLT_EXPECTED_SHA256` integrity pin. Manual/vendor step only; not part of the normal install; POSIX-only (Known gap 9).                                                                                                                                                                                                                                                                                                                                                                               |
-| `docs/pi-bolt-experimental.md` | This document.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| File                           | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bin/little-coder-bolt.mjs`    | New launcher that spawns the **native** Pi-Bolt binary instead of `node <piEntry>`. Replicates the Node launcher's AGENTS.md base prompt, cwd AGENTS.md append, full extension set, `quietStartup`/`lastChangelogVersion` settings stamps (now manifest-first — Known gap 7), the `footer.mode` stamp into `<agentDir>/extensions/pi-better-openai.json`, and signal forwarding — so the only _runtime-level_ variable vs the Node build is the runtime itself; the remaining launcher-level divergences are enumerated under Known gaps. Also: `LITTLE_CODER_BOLT_BINARY` is dev-gated behind `LITTLE_CODER_DEV=1` (mirroring `LITTLE_CODER_PI_ENTRY` in the Node launcher — same threat class: it points the launcher at an arbitrary executable that becomes the long-lived child), with fail-closed validation when honored (a missing path or a non-regular file is a hard error, never a silent fall-through to another binary); emits the `little-coder launch timing:` stderr line under `LITTLE_CODER_TIMING=1`; deliberately does not export `LITTLE_CODER_MAX_OLD_SPACE_MB` (no V8 — Known gap 8). Prefers `pi-bolt-runtime/pi-compiled/pi` (the AOT build from `scripts/compile-pi-bolt.sh`) over the stock binary when both release versions match — see “Compiled build” below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `scripts/compile-pi-bolt.sh`   | Optional AOT step: bakes little-coder's bundled extensions (`.pi/extensions/*` plus the npm-package extensions from `littleCoder.packages`) into a new Pi-Bolt executable at `pi-bolt-runtime/pi-compiled/`, so they run as machine code instead of being transpiled by jiti at every start. Compiles from a symlink farm over the repo (scratch dir removed on exit); the first run downloads the release's runtime + compile kit (~53 MB, SHA-256-verified). See “Compiled build” below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `scripts/fetch-pi-bolt.sh`     | Downloads + SHA-256-verifies the Pi-Bolt release into `./pi-bolt-runtime/`, installing the **whole release payload** (the `pi` executable plus the runtime assets the binary expects next to it: `theme/`, `assets/`, `export-html/`, `photon_rs_bg.wasm`, `native/`, `pi-start`, manifests — see the 2026-12-16 addendum under Verified). Defaults to the PINNED `bolt-v1.4.9` tag; `PI_BOLT_VERSION=latest` resolves the newest tag via the GitHub API (fallback: the `/releases/latest` redirect target); supports the `baseline`/`jit`/`musl` variant family via `PI_BOLT_VARIANT` (musl auto-detected on linux-x64) and an optional `PI_BOLT_EXPECTED_SHA256` integrity pin. Integrity model: the release's own `SHA256SUMS` is still fetched and checked first (as before), **and** the script now carries git-recorded SHA-256 anchors for the pinned `bolt-v1.4.9` assets — embedded in the script, recorded from the release's SHA256SUMS at pin time, tracked in git — so a compromised release account would have to publish a tarball whose hash differs from the values we recorded → the fetch fails. `PI_BOLT_EXPECTED_SHA256` remains an optional out-of-band override and takes precedence over the recorded anchor. The residual is accepted and documented: these recorded anchors are an initial trust anchor (bootstrap trust) — an attacker who had compromised the release account before we recorded the hashes would still pass, and `SHA256SUMS.sig`/`.sshsig` are deliberately not verified here (the official installer does). Also: the large download is retried (`curl --retry 3`), and a re-fetch re-syncs the sibling assets (incl. `pi-start`) into `pi-compiled/`. Manual/vendor step only; not part of the normal install; POSIX-only (Known gap 9). |
+| `docs/pi-bolt-experimental.md` | This document.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 The Node build is **untouched** — `bin/little-coder.mjs` and the whole
 extension set still work exactly as before. This branch only _adds_ an
@@ -52,8 +52,14 @@ alternative runtime path.
 #      PI_BOLT_VARIANT=baseline ./scripts/fetch-pi-bolt.sh
 #    Optional integrity pin (in addition to, never instead of, SHA256SUMS):
 #      PI_BOLT_EXPECTED_SHA256=<hex> ./scripts/fetch-pi-bolt.sh
-#    … or point at an existing binary:
+#    … or point at an existing binary (e.g. the install.ps1 result):
+#    export LITTLE_CODER_DEV=1
 #    export LITTLE_CODER_BOLT_BINARY=/path/to/pi
+#    (LITTLE_CODER_BOLT_BINARY is a test/debug hook — same treatment as
+#    LITTLE_CODER_PI_ENTRY in the Node launcher, so it takes effect only
+#    with LITTLE_CODER_DEV=1; scripts/fetch-pi-bolt.sh above is the
+#    self-contained path that installs the binary where the launcher
+#    finds it automatically — resolution candidate #3.)
 #
 #    Optional: bake the bundled extensions into the binary (AOT machine code;
 #    first run downloads the ~53 MB compile kit). Afterwards the launcher
@@ -67,9 +73,12 @@ node bin/little-coder-bolt.mjs --print "hi" # non-interactive smoke test
 
 The launcher finds the binary in this order:
 
-1. `LITTLE_CODER_BOLT_BINARY` — validated fail-closed: a missing path or a
-   non-regular file is a hard error, never a silent fall-through to another
-   binary.
+1. `LITTLE_CODER_BOLT_BINARY` — only takes effect with `LITTLE_CODER_DEV=1`
+   (a test/debug hook; same treatment as `LITTLE_CODER_PI_ENTRY` in the Node
+   launcher — a stray value without the dev flag is ignored with a warning
+   and the normal lookup proceeds). When honored: validated fail-closed — a
+   missing path or a non-regular file is a hard error, never a silent
+   fall-through to another binary.
 2. `<repo>/pi-bolt-runtime/pi-compiled/pi` — the output of
    `scripts/compile-pi-bolt.sh` (extensions baked in as machine code); used
    only when its release version (its `pi-bolt.txt` manifest) matches the
@@ -96,7 +105,7 @@ section of the `PI_TIMING` startup report; full launcher, full extension set):
 | ------------------------------------ | -------------- |
 | Stock binary, cold (fresh agent dir) | ~6335 ms       |
 | Stock binary, warm (jiti cache warm) | ~402 ms        |
-| **Compiled build, cold**               | **~430 ms**    |
+| **Compiled build, cold**             | **~430 ms**    |
 | **Compiled build, warm**             | **~127 ms**    |
 
 Two notes:
@@ -153,12 +162,30 @@ against):
   copies `package.json` next to `pi` + `pi-bolt.txt` so the vendored layout
   reports the true version too.
 - The fetch script's `latest` resolution (GitHub API + redirect fallback),
-  baseline tarball layout, SHA-256SUMS check, `PI_BOLT_EXPECTED_SHA256` pin,
-  and tar-traversal guard paths were re-verified end-to-end with a mock-curl
-  harness (`scripts/fetch-pi-bolt.test.mjs` — hermetic, 10/10 tests passing).
+  baseline tarball layout, SHA-256SUMS check, the git-recorded anchor for the
+  pinned `bolt-v1.4.9` assets (an initial trust anchor — an attacker who
+  compromised the release account before we recorded the hashes would still
+  pass; `SHA256SUMS.sig`/`.sshsig` are deliberately not verified here, unlike
+  the official installer), `PI_BOLT_EXPECTED_SHA256` (still an out-of-band
+  override that takes precedence over the anchor), pi-compiled/ re-sync on a
+  re-fetch (now incl. `pi-start`), and tar-traversal guard paths were
+  re-verified end-to-end with a mock-curl harness
+  (`scripts/fetch-pi-bolt.test.mjs` — hermetic, 15/15 tests passing). The new
+  compile-script suite (`scripts/compile-pi-bolt.test.mjs`) passes 5/5:
+  missing-stock guard, launcher output contract, symlink farm, destructive
+  start, sibling-asset copy.
 - The launcher's stamp semantics (manifest-first read, probe-only-when-a-stamp
   write would need a value, never-stamp `0.0.0`, `footer.mode` write) were
   re-verified with stub binaries.
+- `bin/little-coder-bolt.test.mjs` no longer renames the vendored runtime aside.
+  It runs a **copy** of `bin/` inside a throwaway package root, so the launcher's
+  `<pkgRoot>/pi-bolt-runtime/...` candidates resolve under the temp dir and the
+  checkout is only ever read. Its `afterAll` compares the real runtime's listing
+  and per-entry sizes against the values captured at start and fails the file if
+  they moved, then adopts back any `pi-bolt-runtime.test-aside-*` a pre-fix run
+  stranded (only when `pi-bolt-runtime/` is missing — if both exist it reports
+  instead of guessing). Checked by SIGKILLing the suite three times mid-run:
+  runtime byte-identical, nothing stranded, launcher still boots.
 - The items that were still unverified at the time of writing — a full
   interactive session under bolt (model/auth), subagent dispatch under
   bolt, the abort→kill runtime behavior under bolt (the 30-min stuck-tool
@@ -177,11 +204,11 @@ against):
   When `~/.pi/agent/settings.json` carries `"theme": "dark"` (the case on
   this machine), every bolt start with the old 3-file-only layout failed
   with `Error: Failed to load theme "dark": ENOENT ... Fell back to the
-  system theme.` and left the input box in a broken state on resume. The
+system theme.` and left the input box in a broken state on resume. The
   fetch script now installs the WHOLE release payload into
   `pi-bolt-runtime/` (verified live: with the real agent dir the banner is
   gone and `initTheme` loads `dark.json` in ~0–1 ms). `scripts/
-  compile-pi-bolt.sh` now copies the sibling assets into
+compile-pi-bolt.sh` now copies the sibling assets into
   `pi-bolt-runtime/pi-compiled/` too (that AOT binary's exeDir is its own
   directory), and the fetch script re-syncs them there on re-fetch.
 - **Input-latency A/B (pty keystroke harness).** Keystroke-to-screen
@@ -275,6 +302,10 @@ on/off, built <date>`; the binary path is realpath-resolved so a
    version from at runtime); that placeholder value is NEVER stamped
    (neither from the probe nor from a manifest) — stamping it would poison
    `lastChangelogVersion` and make pi's "What's New" render every launch.
+   On a bare-binary first launch where the stamped version already exists
+   in `settings.json`, the stamp stays (e.g. `0.85.1` from the Node build),
+   so "What's New" re-renders on every bolt launch; using a dedicated
+   `PI_CODING_AGENT_DIR` (gap 6) sidesteps it.
 
 8. **`LITTLE_CODER_MAX_OLD_SPACE_MB` is deliberately not exported.** The Node
    launcher exports the resolved heap cap into its child env; the bolt
@@ -286,7 +317,8 @@ on/off, built <date>`; the binary path is realpath-resolved so a
    (Apple-silicon arm64 only; stock macOS has no `sha256sum`, so the script
    falls back to `shasum`). Windows users should use the official installer
    (install.ps1 from the release page) and point `LITTLE_CODER_BOLT_BINARY`
-   at the result.
+   at the result (honored only with `LITTLE_CODER_DEV=1` — the knob is
+   dev-gated).
 
 ## Recommendation
 

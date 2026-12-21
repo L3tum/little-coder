@@ -21,12 +21,23 @@
 #                         only for linux-x64). "auto" picks the baseline build
 #                         when the CPU has no AVX2, and the musl build when the
 #                         system libc is musl (linux-x64 only).
-#     PI_BOLT_EXPECTED_SHA256  Optional integrity pin: when set, the tarball's
-#                         SHA-256 must also equal this value (in addition to,
-#                         never instead of, the SHA256SUMS check). Defends
-#                         against a compromised release account; the release
-#                         also ships SHA256SUMS.sig/.sshsig which the official
-#                         installer verifies - we keep this simple.
+#     PI_BOLT_EXPECTED_SHA256  Optional out-of-band integrity pin: when set,
+#                         the tarball's SHA-256 must also equal this value
+#                         (in addition to, never instead of, the SHA256SUMS
+#                         check) and it ALWAYS takes precedence over the
+#                         git-recorded anchor for bolt-v1.4.9 (see section 3).
+#
+#   Integrity model: the SHA256SUMS check alone only proves the tarball
+#   matches what the release account published - a compromised release
+#   account could ship a malicious tarball AND matching sums and pass.
+#   This script therefore carries git-recorded SHA-256 anchors for the
+#   pinned bolt-v1.4.9 assets (recorded in-repo at pin time, so a
+#   compromised release account would have to publish a tarball whose hash
+#   differs from what WE recorded -> the fetch fails). We deliberately do
+#   NOT verify SHA256SUMS.sig/.sshsig (the official installer does; kept
+#   simple here), so an attacker who compromised the release account
+#   pre-dating our recording would still pass; that residual risk is
+#   accepted and documented.
 #
 # Output layout (the WHOLE official release payload is installed, so the
 # binary finds the runtime assets it expects next to itself):
@@ -139,13 +150,38 @@ else
   sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
 fi
 
+# Git-recorded SHA-256 anchors for the pinned bolt-v1.4.9 assets. The values
+# were recorded from the release's own SHA256SUMS at pin time (initial trust
+# anchor) and are now trusted by git history; changing any of them requires
+# a deliberate commit. Unknown filename (another release/variant) -> empty.
+recorded_anchor() {
+  case "$1" in
+    pi-bolt-linux-x64.tar.gz)                echo "6dc3adbed32a866d8edd2c1cc2d6f6be64c6738663d93dc9467de8de9f4e3bb6" ;;
+    pi-bolt-linux-x64-baseline.tar.gz)       echo "59bcb7bd6159f7867c1458aaf1302b29b217e56c94c91c24d86953fe1cb5f1b2" ;;
+    pi-bolt-linux-x64-jit.tar.gz)            echo "a654285019604b266677ba4d8ceda3cd8907b97b17591c3c56899947a8b3772d" ;;
+    pi-bolt-linux-x64-musl.tar.gz)           echo "4a210a5654ce25bf78a0098582eb53c30965ae12c6c96c6dd25dbf2bead084e3" ;;
+    pi-bolt-linux-x64-musl-baseline.tar.gz)  echo "07e85c11939ab0786bbbed92db91c2726d7c8d63a755688fc24dd3980ddba1be" ;;
+    pi-bolt-linux-x64-musl-jit.tar.gz)       echo "a67c51f242bf1e29f3fb4ccf396721d2b09f66177feda624542df2481647c7bd" ;;
+    pi-bolt-linux-arm64.tar.gz)              echo "40a336b4bf8be69f141a6cf0831cd682f6831de7ca9edcd3a29344bd7a3638d8" ;;
+    pi-bolt-linux-arm64-jit.tar.gz)          echo "d68bf1ace985eac71e3a14b8ddbd63272760aa844b04627374a832216007a0e7" ;;
+    pi-bolt-darwin-arm64.tar.gz)             echo "104b50ab93f441a38894f29c66f9c1f61d501b3c61075b59c3c4111ae74a2806" ;;
+    pi-bolt-darwin-arm64-jit.tar.gz)         echo "5c135ed3de53234cc32ab4edfa04fea9924ae219b2a9368caadb459e82632f0f" ;;
+    *) echo "" ;;
+  esac
+}
+
 echo "==> downloading ${TARBALL}"
-curl -fL --progress-bar -o "$TMP/$TARBALL" "$URL"
+# --retry 3: large payload (~240 MB); transient network blips should not
+# fail the fetch (curl re-tries the transfer on transient errors).
+curl -fL --progress-bar --retry 3 -o "$TMP/$TARBALL" "$URL"
 
 echo "==> fetching SHA256SUMS for ${TAG}"
 curl -fsSL -o "$TMP/SHA256SUMS" "${REPO}/releases/download/${TAG}/SHA256SUMS"
 
-EXPECTED="$(grep " ${TARBALL}$" "$TMP/SHA256SUMS" | awk '{print $1}' | head -1)"
+# `|| true`: under set -euo pipefail, a tarball line MISSING from
+# SHA256SUMS makes grep exit 1 and would otherwise kill the script right
+# here (zero diagnostics) before the friendly error below could fire.
+EXPECTED="$(grep " ${TARBALL}$" "$TMP/SHA256SUMS" | awk '{print $1}' | head -1 || true)"
 if [ -z "$EXPECTED" ]; then
   echo "no SHA-256 found for ${TARBALL} in the release's SHA256SUMS" >&2
   exit 1
@@ -159,13 +195,23 @@ if [ "$EXPECTED" != "$ACTUAL" ]; then
 fi
 echo "==> SHA-256 verified: $ACTUAL"
 
-# Optional integrity pin: additionally require the tarball's hash to equal
-# PI_BOLT_EXPECTED_SHA256 (in addition to, never instead of, the SUMS check).
-if [ -n "${PI_BOLT_EXPECTED_SHA256:-}" ] \
-  && [ "${PI_BOLT_EXPECTED_SHA256}" != "$ACTUAL" ]; then
+# Integrity pin: PI_BOLT_EXPECTED_SHA256 (when non-empty) ALWAYS overrides;
+# otherwise the git-recorded anchor applies, but ONLY when the resolved tag
+# is the pinned bolt-v1.4.9 release we recorded. Any other tag bypasses the
+# anchor (the SHA256SUMS check above still applies either way).
+PIN_VALUE=""
+PIN_SOURCE=""
+if [ -n "${PI_BOLT_EXPECTED_SHA256:-}" ]; then
+  PIN_VALUE="$PI_BOLT_EXPECTED_SHA256"
+  PIN_SOURCE="PI_BOLT_EXPECTED_SHA256"
+elif [ "$TAG" = "bolt-v1.4.9" ]; then
+  PIN_VALUE="$(recorded_anchor "$TARBALL")"
+  PIN_SOURCE="git-recorded anchor for bolt-v1.4.9"
+fi
+if [ -n "$PIN_VALUE" ] && [ "$PIN_VALUE" != "$ACTUAL" ]; then
   echo "PIN MISMATCH!" >&2
-  echo "  expected (PI_BOLT_EXPECTED_SHA256): ${PI_BOLT_EXPECTED_SHA256}" >&2
-  echo "  actual:                             ${ACTUAL}" >&2
+  echo "  expected ($PIN_SOURCE): $PIN_VALUE" >&2
+  echo "  actual:                 $ACTUAL" >&2
   exit 1
 fi
 
@@ -207,9 +253,11 @@ chmod +x "$DEST/pi"
 
 # Keep the AOT build's sibling assets fresh (scripts/compile-pi-bolt.sh copies
 # them once at build time; a re-fetch of a newer release must not leave
-# pi-compiled/ on stale theme/asset files).
+# pi-compiled/ on stale theme/asset files). The release payload also ships
+# pi-start next to the binary - a runtime payload member the binary may use,
+# so it gets re-synced too.
 if [ -x "$DEST/pi-compiled/pi" ]; then
-  for asset in theme assets export-html photon_rs_bg.wasm native; do
+  for asset in theme assets export-html photon_rs_bg.wasm native pi-start; do
     if [ -e "$DEST/$asset" ]; then
       rm -rf "$DEST/pi-compiled/$asset"
       cp -r "$DEST/$asset" "$DEST/pi-compiled/$asset"
@@ -221,5 +269,6 @@ echo
 echo "==> done. Pi-Bolt binary at: $DEST/pi"
 "$DEST/pi" --version || true
 echo
-echo "Next:  ./bin/little-coder-bolt.mjs     (the experimental bolt launcher)"
-echo "       or: LITTLE_CODER_BOLT_BINARY=$DEST/pi node bin/little-coder-bolt.mjs"
+echo "Next:  node bin/little-coder-bolt.mjs     (the experimental bolt launcher;"
+echo "       it finds $DEST/pi automatically as resolution candidate #3)"
+echo "       dev override: LITTLE_CODER_DEV=1 LITTLE_CODER_BOLT_BINARY=$DEST/pi node bin/little-coder-bolt.mjs"

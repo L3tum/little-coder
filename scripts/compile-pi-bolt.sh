@@ -131,7 +131,9 @@ mv "$BUILD_OUT/pi-compiled" "$FINAL_OUT"
 # The stock fetch installs them into $RUNTIME_DIR/, but this binary's exeDir
 # is $FINAL_OUT/ - without its own copy, a settings.json theme ("dark")
 # makes startup fail with ENOENT + "Fell back to the system theme".
-for asset in theme assets export-html photon_rs_bg.wasm native; do
+# pi-start is a runtime payload member the binary may use (the release
+# payload ships it next to the binary), so it is copied like the rest.
+for asset in theme assets export-html photon_rs_bg.wasm native pi-start; do
   if [ -e "$RUNTIME_DIR/$asset" ]; then
     rm -rf "$FINAL_OUT/$asset"
     cp -r "$RUNTIME_DIR/$asset" "$FINAL_OUT/$asset"

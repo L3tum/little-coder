@@ -27,7 +27,7 @@ import {
   readdirSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -40,6 +40,11 @@ const API_URL =
   "https://api.github.com/repos/opensec-git/Pi-Bolt/releases/latest";
 const LATEST_URL = `${REPO}/releases/latest`;
 const TAG = "bolt-v1.4.9";
+
+// The fixtures are linux-x64-coupled (the "auto" variant picks the AVX2
+// default asset and glibc detection on this platform; arm64 or musl
+// machines would resolve to assets the fixture set cannot serve).
+const isLinuxX64 = process.platform === "linux" && process.arch === "x64";
 
 const FAKE_PI = "#!/bin/sh\necho fake-pi\n";
 const FAKE_PI_BASELINE = "#!/bin/sh\necho fake-pi-baseline\n";
@@ -145,14 +150,26 @@ function sha256Hex(path) {
 /**
  * Build a real .tar.gz named <topLevel>.tar.gz containing a single top-level
  * dir <topLevel>/ with a fake `pi` executable and pi-bolt.txt manifest.
+ * `extraFiles` maps relpaths (relative to the top-level dir) to file
+ * content, e.g. { "theme/dark.json": "...", "pi-start": "..." }.
  */
 function buildFixture(fixturesDir, stageDir, topLevel, opts = {}) {
-  const { withPi = true, piContent = FAKE_PI, manifestLine = MANIFEST } = opts;
+  const {
+    withPi = true,
+    piContent = FAKE_PI,
+    manifestLine = MANIFEST,
+    extraFiles = {},
+  } = opts;
   const dir = join(stageDir, topLevel);
   mkdirSync(dir, { recursive: true });
   if (withPi) writeFileSync(join(dir, "pi"), piContent);
   writeFileSync(join(dir, "pi-bolt.txt"), manifestLine + "\n");
   writeFileSync(join(dir, "package.json"), PKG_JSON);
+  for (const [rel, content] of Object.entries(extraFiles)) {
+    const p = join(dir, rel);
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, content);
+  }
   const outTar = join(fixturesDir, `${topLevel}.tar.gz`);
   const r = spawnSync("tar", ["-czf", outTar, "-C", stageDir, topLevel], {
     encoding: "utf8",
@@ -231,12 +248,19 @@ class Harness {
   /** Run the script with the mock curl first on PATH. */
   run(extraEnv = {}) {
     const mockbin = join(this.tmp, "mockbin");
+    // Env hygiene: a developer-exported PI_BOLT_VERSION / PI_BOLT_VARIANT /
+    // PI_BOLT_EXPECTED_SHA256 would silently change which tag / asset / pin
+    // the script exercises, so strip them from the inherited environment.
+    const baseEnv = { ...process.env };
+    delete baseEnv.PI_BOLT_VERSION;
+    delete baseEnv.PI_BOLT_VARIANT;
+    delete baseEnv.PI_BOLT_EXPECTED_SHA256;
     return spawnSync("bash", [this.scriptPath], {
       cwd: this.tmp,
       encoding: "utf8",
       timeout: 60_000,
       env: {
-        ...process.env,
+        ...baseEnv,
         PATH: `${mockbin}${delimiter}${process.env.PATH}`,
         MOCK_CURL_LOG: this.logPath,
         MOCK_FIXTURES_DIR: this.fixturesDir,
@@ -265,7 +289,7 @@ class Harness {
 
 // ---- tests -----------------------------------------------------------------
 
-describe("fetch-pi-bolt.sh", () => {
+describe.skipIf(!isLinuxX64)("fetch-pi-bolt.sh", () => {
   it("resolves latest via the GitHub API and installs the default asset", () => {
     const h = new Harness();
     try {
@@ -274,7 +298,16 @@ describe("fetch-pi-bolt.sh", () => {
       // Assumes the test machine is linux-x64 with AVX2 + glibc, so "auto"
       // selects the default (non-baseline, non-musl) asset. The default
       // version is now PINNED, so "latest" must be requested explicitly.
-      const r = h.run({ PI_BOLT_VERSION: "latest" });
+      // The resolved tag lands on bolt-v1.4.9 (the pinned anchor release),
+      // so the script's git-recorded anchor would reject this fake-content
+      // fixture; pinning the fixture's own hash exercises the "user env
+      // overrides the anchor" precedence and keeps the original semantics.
+      const r = h.run({
+        PI_BOLT_VERSION: "latest",
+        PI_BOLT_EXPECTED_SHA256: sha256Hex(
+          join(h.fixturesDir, "pi-bolt-linux-x64.tar.gz"),
+        ),
+      });
       expect(r.status).toBe(0);
       const urls = h.urls();
       expect(urls).toContain(API_URL);
@@ -300,7 +333,16 @@ describe("fetch-pi-bolt.sh", () => {
     try {
       h.fixture("pi-bolt-linux-x64");
       h.sums();
-      const r = h.run({ PI_BOLT_VERSION: "latest", MOCK_API_FAIL: "1" });
+      // Env pin (fixture's own hash) so the git-recorded anchor for the
+      // resolved bolt-v1.4.9 tag is overridden, preserving the test's
+      // original semantics.
+      const r = h.run({
+        PI_BOLT_VERSION: "latest",
+        MOCK_API_FAIL: "1",
+        PI_BOLT_EXPECTED_SHA256: sha256Hex(
+          join(h.fixturesDir, "pi-bolt-linux-x64.tar.gz"),
+        ),
+      });
       expect(r.status).toBe(0);
       const urls = h.urls();
       expect(urls).toContain(API_URL); // attempted
@@ -314,12 +356,35 @@ describe("fetch-pi-bolt.sh", () => {
     }
   });
 
+  it("fails clearly when tag resolution fails completely (API and redirect both yield nothing)", () => {
+    const h = new Harness();
+    try {
+      const r = h.run({
+        PI_BOLT_VERSION: "latest",
+        MOCK_API_FAIL: "1",
+        MOCK_REDIRECT_FAIL: "1",
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("could not resolve a Pi-Bolt release tag");
+      expect(existsSync(join(h.dest, "pi"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it("uses the pinned default (bolt-v1.4.9) without any tag resolution", () => {
     const h = new Harness();
     try {
       h.fixture("pi-bolt-linux-x64");
       h.sums();
-      const r = h.run(); // no PI_BOLT_VERSION → pinned default
+      const r = h.run({
+        // Pinned default tag = bolt-v1.4.9 (the anchor release); the env pin
+        // (fixture's own hash) overrides the recorded anchor for this
+        // fixture content.
+        PI_BOLT_EXPECTED_SHA256: sha256Hex(
+          join(h.fixturesDir, "pi-bolt-linux-x64.tar.gz"),
+        ),
+      }); // no PI_BOLT_VERSION → pinned default
       expect(r.status).toBe(0);
       const urls = h.urls();
       expect(urls).not.toContain(API_URL); // pinned tag skips resolution
@@ -362,7 +427,15 @@ describe("fetch-pi-bolt.sh", () => {
         manifestLine: MANIFEST_BASELINE,
       });
       h.sums();
-      const r = h.run({ PI_BOLT_VARIANT: "baseline" });
+      // Pinned default tag + real asset name → the recorded anchor for
+      // pi-bolt-linux-x64-baseline.tar.gz would fire against this fixture;
+      // the env pin (fixture's own hash) preserves the original semantics.
+      const r = h.run({
+        PI_BOLT_VARIANT: "baseline",
+        PI_BOLT_EXPECTED_SHA256: sha256Hex(
+          join(h.fixturesDir, "pi-bolt-linux-x64-baseline.tar.gz"),
+        ),
+      });
       expect(r.status).toBe(0);
       const urls = h.urls();
       expect(urls).toContain(
@@ -450,11 +523,102 @@ describe("fetch-pi-bolt.sh", () => {
       // Baseline-layout fixture whose top-level dir lacks the `pi` file.
       h.fixture("pi-bolt-linux-x64-baseline", { withPi: false });
       h.sums();
-      const r = h.run({ PI_BOLT_VARIANT: "baseline" });
+      // Env pin (fixture's own hash) so the recorded anchor does NOT fire
+      // first; the test's semantics is "fails at the layout check", not
+      // "fails at the pin check".
+      const r = h.run({
+        PI_BOLT_VARIANT: "baseline",
+        PI_BOLT_EXPECTED_SHA256: sha256Hex(
+          join(h.fixturesDir, "pi-bolt-linux-x64-baseline.tar.gz"),
+        ),
+      });
       expect(r.status).not.toBe(0);
       expect(r.stderr).toContain("pi-bolt-linux-x64-baseline");
       expect(r.stderr).toContain("may have changed");
       expect(existsSync(join(h.dest, "pi"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("surfaces the friendly 'no SHA-256 found' error when the SUMS line is missing (not a silent death)", () => {
+    const h = new Harness();
+    try {
+      // Pins the F1 fix: pre-fix, under set -euo pipefail the missing line
+      // made grep exit 1 inside the EXPECTED=$(...) pipeline and killed the
+      // script silently (zero diagnostics) before the friendly message.
+      h.fixture("pi-bolt-linux-x64");
+      // Canned SUMS WITHOUT the tarball's line (only another asset).
+      h.sums(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  pi-bolt-linux-arm64.tar.gz\n",
+      );
+      const r = h.run(); // pinned default tag, no env pin
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain(
+        "no SHA-256 found for pi-bolt-linux-x64.tar.gz in the release's SHA256SUMS",
+      );
+      expect(existsSync(join(h.dest, "pi"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("fails with PIN MISMATCH attributed to the git-recorded anchor when the fixture diverges from the recorded hash", () => {
+    const h = new Harness();
+    try {
+      // Pinned default tag (bolt-v1.4.9), real asset name, NO env pin, and
+      // fake fixture content → the hash cannot equal the git-recorded
+      // anchor, so the pin check must fail and name the anchor as source.
+      h.fixture("pi-bolt-linux-x64");
+      h.sums(); // SUMS line matches the fixture (SUMS check passes first)
+      const r = h.run();
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("PIN MISMATCH");
+      expect(r.stderr).toContain("git-recorded anchor for bolt-v1.4.9");
+      expect(r.stderr).toContain(
+        "6dc3adbed32a866d8edd2c1cc2d6f6be64c6738663d93dc9467de8de9f4e3bb6",
+      );
+      expect(existsSync(join(h.dest, "pi"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("re-syncs pi-compiled/ sibling assets on a re-fetch (fresh theme file arrives, stale file gone, pi-start copied)", () => {
+    const h = new Harness();
+    try {
+      // Release payload carries a new theme file and pi-start next to the
+      // binary (finding #5: pi-start is a runtime payload member).
+      h.fixture("pi-bolt-linux-x64", {
+        extraFiles: {
+          "theme/fresh-theme.json": '{"name":"fresh"}\n',
+          "pi-start": "#!/bin/sh\necho pi-start\n",
+        },
+      });
+      h.sums();
+      // Seed a STALE pi-compiled/ from an "older" fetch before running.
+      const compiledDir = join(h.dest, "pi-compiled");
+      mkdirSync(join(compiledDir, "theme"), { recursive: true });
+      writeFileSync(join(compiledDir, "pi"), FAKE_PI);
+      chmodSync(join(compiledDir, "pi"), 0o755);
+      const staleMarker = join(compiledDir, "theme", "stale-marker.json");
+      writeFileSync(staleMarker, "stale\n");
+      const r = h.run({
+        PI_BOLT_EXPECTED_SHA256: sha256Hex(
+          join(h.fixturesDir, "pi-bolt-linux-x64.tar.gz"),
+        ),
+      });
+      expect(r.status).toBe(0);
+      // Fresh theme file arrived in pi-compiled/theme/...
+      expect(
+        readFileSync(join(compiledDir, "theme", "fresh-theme.json"), "utf8"),
+      ).toBe('{"name":"fresh"}\n');
+      // ...the stale marker is GONE (the dir was replaced, not merged)...
+      expect(existsSync(staleMarker)).toBe(false);
+      // ...and pi-start was copied over.
+      expect(readFileSync(join(compiledDir, "pi-start"), "utf8")).toBe(
+        "#!/bin/sh\necho pi-start\n",
+      );
     } finally {
       h.cleanup();
     }
@@ -465,7 +629,15 @@ describe("fetch-pi-bolt.sh", () => {
     try {
       h.traversalFixture("pi-bolt-linux-x64"); // entry named "../evil.txt"
       h.sums();
-      const r = h.run();
+      const r = h.run({
+        // Pinned default tag + real asset name + fake content: without this
+        // env pin the recorded anchor would fail the fetch BEFORE the
+        // traversal guard; the fixture's own hash preserves the guard's
+        // semantics.
+        PI_BOLT_EXPECTED_SHA256: sha256Hex(
+          join(h.fixturesDir, "pi-bolt-linux-x64.tar.gz"),
+        ),
+      });
       expect(r.status).not.toBe(0);
       expect(r.stderr).toContain("refusing to extract");
       // "../evil.txt" relative to DEST would land at <tmp>/evil.txt.
