@@ -34,22 +34,22 @@ If you've never used pi, it's useful to skim [pi.dev](https://pi.dev) first.
 One-line install (Node.js 22.19+ required):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/L3tum/little-coder/v1.8.1/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/L3tum/little-coder/1.0.0/install.sh | bash
 ```
 
 Or with npm directly from this fork:
 
 ```bash
-npm install -g "github:L3tum/little-coder#v1.8.1"
+npm install -g "github:L3tum/little-coder#1.0.0"
 ```
 
 Or with [bun](https://bun.sh):
 
 ```bash
-bun add -g "github:L3tum/little-coder#v1.8.1"
+bun add -g "github:L3tum/little-coder#1.0.0"
 ```
 
-The commands above are pinned to release tag `v1.8.1` so a one-liner never pulls an unreviewed main-branch merge; to upgrade, bump the tag in the command (see the repo's [Releases page](https://github.com/L3tum/little-coder/releases)).
+The commands above are pinned to release tag `1.0.0` so a one-liner never pulls an unreviewed main-branch merge; to upgrade, bump the tag in the command (see the [tags page](https://github.com/L3tum/little-coder/tags)). Tags reach this repo by periodic sync rather than by direct push, so a tag published in the last few hours may 404 here before it appears.
 
 That's the whole install. No clone, no `npm install` in a workspace, no PATH fiddling. `little-coder` is now on your PATH and works from any directory.
 

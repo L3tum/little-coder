@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # install.sh — one-line installer for L3tum's little-coder fork
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/L3tum/little-coder/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/L3tum/little-coder/1.0.0/install.sh | bash
 set -euo pipefail
 
 say() { printf '\033[1;36m[little-coder]\033[0m %s\n' "$*"; }
 err() { printf '\033[1;31m[little-coder]\033[0m %s\n' "$*" >&2; }
 
 # Pinned to a release tag so the one-liner and any branch-ref npm update never pull an unreviewed main-branch merge; bump to the newest release tag (GitHub Releases page) to upgrade.
-PINNED_RELEASE="v1.8.1"
+PINNED_RELEASE="1.0.0"
 
 # 1. node + npm present?
 if ! command -v node >/dev/null 2>&1; then
