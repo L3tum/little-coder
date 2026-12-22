@@ -23,7 +23,7 @@
 # True binaries must never undergo line-ending conversion (git's `binary`
 # macro = -text -diff -merge). Only *.png is committed today (docs/figures/);
 # the rest guard the first commit of common binary types (web fonts and
-# archives for site/, screenshots, media) against silent CRLF corruption.
+# archives for screenshots, media) against silent CRLF corruption.
 *.png binary
 *.jpg binary
 *.jpeg binary

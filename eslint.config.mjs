@@ -168,7 +168,6 @@ export default tseslint.config(
       // package from the archive.
       "archive/**",
       ".pi/extensions/powerline-footer-unified/package.json",
-      "site/**",
       // Vendored third-party code. No vendor/ tree exists in the tree today
       // (the historical vendor/node-domexception/ override stub was removed with
       // the dependency cleanup — see CHANGELOG), but this stays as a DEFENSIVE
