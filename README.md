@@ -63,15 +63,17 @@ little-coder --model llamacpp/Qwen-3.8-27B          # the dense local model
 little-coder --model llamacpp/Qwen-3.8-Flash-Next   # same server, faster turns
 ```
 
-This is the canonical setup little-coder is tuned for: a local llama.cpp server hosting Qwen3.8-27B, or Qwen3.8-Flash-Next when latency matters more than depth. See **[Local model setup (optional)](#configuring-models)** below for how to serve it.
+This is the canonical setup little-coder is tuned for: a local llama.cpp server hosting Qwen3.8-27B, or Qwen3.8-Flash-Next when latency matters more than depth.
+
+**Nothing ships a model catalog, so local models are yours to declare.** A fresh install registers no local provider at all: the two commands above exit `Model "llamacpp/Qwen-3.8-27B" not found` until `~/.config/little-coder/models.json` declares that provider and id. [docs/models.md](./docs/models.md) has a paste-ready file for exactly these two models; **[Local model setup](#configuring-models)** covers running the server behind them. Cloud models need no such file.
 
 Cloud models work the same way:
 
 ```bash
 little-coder --model anthropic/claude-haiku-4-5
 little-coder --model openai/gpt-4o-mini "What does this codebase do?"
-little-coder --model ollama/qwen3.5             # local Ollama
-little-coder --model lmstudio/local-model       # local LM Studio (whatever model you have loaded)
+little-coder --model ollama/qwen3.5             # local Ollama (declare the provider first)
+little-coder --model lmstudio/local-model       # local LM Studio (same: whatever you have loaded)
 little-coder --list-models                      # see everything pi knows about
 ```
 
@@ -255,7 +257,7 @@ git clone https://github.com/L3tum/little-coder.git
 cd little-coder
 npm install
 npm link            # makes the local checkout available as `little-coder`
-little-coder --model llamacpp/Qwen-3.8-27B
+little-coder --model llamacpp/Qwen-3.8-27B   # a dev checkout needs your own model file too
 ```
 
 To unlink: `npm unlink -g little-coder`.
