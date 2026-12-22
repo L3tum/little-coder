@@ -14,7 +14,7 @@ User override resolution (first match wins):
 
 Merge semantics: each top-level provider key in your override file **fully replaces** the same key in the shipped `models.json`. Providers only in your file are added; providers only in the shipped file are kept. (We don't deep-merge per-model fields — you redeclare the whole provider entry, which avoids "your override silently inherited new fields from a future package release" surprises.)
 
-Example — switch the llama.cpp port and bump `qwen3.6-35b-a3b` to a 150K context, leave ollama untouched:
+Example — switch the llama.cpp port and bump `Qwen-3.8-27B` to a 150K context, leave ollama untouched:
 
 ```json
 {
@@ -25,8 +25,8 @@ Example — switch the llama.cpp port and bump `qwen3.6-35b-a3b` to a 150K conte
       "apiKey": "LLAMACPP_API_KEY",
       "models": [
         {
-          "id": "qwen3.6-35b-a3b",
-          "name": "Qwen3.6-35B-A3B (local llama.cpp, 150K)",
+          "id": "Qwen-3.8-27B",
+          "name": "Qwen3.8-27B (local llama.cpp, 150K)",
           "reasoning": true,
           "input": ["text"],
           "contextWindow": 150000,

@@ -20,7 +20,7 @@
 - Tuned for small models -- Failed tool call steering, Write Guards, CWD Guards, Looser Parameter Enforcement, Heuristical Improvements, etc.
 - Efficient Planning & Reviewing -- Two commands, `/deep-plan` and `/review` start subagent-focused pipelines that avoid many pitfalls
 - Workflows -- a static DAG of subagent calls, code steps, splits/joins, conditional `switch` branches and human gates behind one command (`/workflow <name> [json-args]`, `/workflows`, `/workflow-resume`, `/workflow-stop`), with live per-node progress and a visual JSON editor in the dashboard ([docs/workflows.md](./docs/workflows.md))
-- Efficient Context Compression (Experimental) -- pi-vcc integration for cheaper compaction, still in tuning
+- Efficient Context Compression -- pi-vcc integration for cheaper compaction, shipped in the default extension set and on out of the box
 - Fleet Web UI -- a loopback-only dashboard (`/web-ui on`) to watch and drive every little-coder session on the machine from your browser: live transcripts, owner controls (model/thinking/tools/compact/stop), message + stop + compact attached TUIs, and spawn/resume headless web-UI children with full control.
 - Bundled extensions -- [Ponytail](./skills/knowledge/ponytail.md), [powerline-footer-unified](./.pi/extensions/powerline-footer-unified) (vendored fork — the `pi-powerline-footer` npm package is no longer a dependency), [pi-insights](./.pi/extensions/pi-insights), [pi-inspect](https://www.npmjs.com/package/pi-inspect), [plannotator](https://www.npmjs.com/package/@plannotator/pi-extension), [pi-better-openai](https://www.npmjs.com/package/pi-better-openai), [pi-ask-user](https://www.npmjs.com/package/pi-ask-user), [pi-vcc](https://www.npmjs.com/package/@monotykamary/pi-vcc)
 - Audio clues -- two tones tell you from across the room whether the agent needs you: an "attention" tone the moment a **user-wait tool call** starts, and a softer "done" tone once a run fully settles -- TUI only, on by default, managed with `/clue`, and [docs/audio-clues.md](./docs/audio-clues.md) covers the trigger list, settings keys, players and terminal-bell modes
@@ -59,10 +59,11 @@ That's the whole install. No clone, no `npm install` in a workspace, no PATH fid
 
 ```bash
 cd ~/your-project
-little-coder --model llamacpp/qwen3.6-35b-a3b
+little-coder --model llamacpp/Qwen-3.8-27B          # the dense local model
+little-coder --model llamacpp/Qwen-3.8-Flash-Next   # same server, faster turns
 ```
 
-This is the canonical setup little-coder is tuned for: a local llama.cpp server hosting Qwen3.6-35B-A3B. See **[Local model setup (optional)](#configuring-models)** below for how to serve it.
+This is the canonical setup little-coder is tuned for: a local llama.cpp server hosting Qwen3.8-27B, or Qwen3.8-Flash-Next when latency matters more than depth. See **[Local model setup (optional)](#configuring-models)** below for how to serve it.
 
 Cloud models work the same way:
 
@@ -252,7 +253,7 @@ git clone https://github.com/L3tum/little-coder.git
 cd little-coder
 npm install
 npm link            # makes the local checkout available as `little-coder`
-little-coder --model llamacpp/qwen3.6-35b-a3b
+little-coder --model llamacpp/Qwen-3.8-27B
 ```
 
 To unlink: `npm unlink -g little-coder`.
