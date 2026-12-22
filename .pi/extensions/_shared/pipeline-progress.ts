@@ -83,6 +83,12 @@ export interface PipelinePhaseState {
   activity: string | null;
   /** Populated when status === "failed". */
   error: string | null;
+  /**
+   * Model this phase's subagent runs / ran with, fed from the streaming
+   * partials (seeded from the spawn config, then the child's own reported
+   * model). Survives finish — a settled row still shows what it ran with.
+   */
+  model?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -245,10 +251,13 @@ export function buildProgressSpec(
       tail = "queued";
     } else if (p.status === "running") {
       meta = formatElapsed(now - (p.startedAt ?? now));
+      if (p.model) meta += ` ${p.model}`;
       tail = p.activity ?? "(starting…)";
       tailColor = "toolOutput";
     } else {
       meta = formatElapsed((p.finishedAt ?? now) - (p.startedAt ?? now));
+      // Settled phases keep showing the model they ran with.
+      if (p.model) meta += ` ${p.model}`;
       if (p.status === "failed") {
         tail = truncateLine(p.error ?? "unknown error", 48);
         tailColor = "error";
@@ -325,8 +334,10 @@ const WIDGET_KEY_PREFIX = "lc-pipeline-progress";
 export interface PipelineProgress {
   /** Mark a phase started (pending → running). No-op for unknown/settled names. */
   start(name: string): void;
-  /** Update a running phase's activity line (throttled re-render). */
-  activity(name: string, line: string): void;
+  /** Update a running phase's activity line (throttled re-render). `model`
+   *  (when provided) records the model the phase's child runs with — shown
+   *  on the row while running and after it settles. */
+  activity(name: string, line: string, model?: string): void;
   /** Settle a running phase (running → ok|failed). */
   finish(name: string, ok: boolean, error?: string): void;
   /** Clear the widget and stop all timers. Idempotent; no-ops after. */
@@ -395,11 +406,13 @@ export function createPipelineProgress(
       p.startedAt = Date.now();
       renderNow();
     },
-    activity(name: string, line: string): void {
+    activity(name: string, line: string, model?: string): void {
       if (disposed) return;
       const p = find(name);
       if (!p || p.status !== "running") return;
-      if (p.activity === line) return;
+      const modelChanged = model !== undefined && p.model !== model;
+      if (modelChanged) p.model = model;
+      if (p.activity === line && !modelChanged) return;
       p.activity = line;
       const since = Date.now() - lastRenderAt;
       if (since >= ACTIVITY_RENDER_INTERVAL_MS) {

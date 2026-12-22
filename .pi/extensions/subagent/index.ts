@@ -88,6 +88,7 @@ import { getResultSummaryText } from "./runner-events.js";
 import {
   mapConcurrent,
   runAgent,
+  resolveChildModel,
   writeForkSessionToTempFile,
   MAX_SUBAGENT_PARALLEL_TASKS,
   DEFAULT_SUBAGENT_CONCURRENCY,
@@ -793,7 +794,7 @@ Use --spawn from a parent session, or re-run with the subagent tool (preventCycl
           (partial) => {
             const r = (partial?.details as SubagentDetails | undefined)
               ?.results?.[0];
-            if (r) progress.activity(agent.name, activityLine(r));
+            if (r) progress.activity(agent.name, activityLine(r), r.model);
           },
           makeDetails,
         );
@@ -1469,16 +1470,23 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
       };
     }
 
-    // Initialize placeholder results for streaming
-    const allResults: SingleResult[] = tasks.map((t) => ({
-      agent: t.agent,
-      agentSource: "unknown" as const,
-      task: t.task,
-      exitCode: -1,
-      messages: [],
-      stderr: "",
-      usage: emptyUsage(),
-    }));
+    // Initialize placeholder results for streaming. Seeded with each task's
+    // configured child model (same resolution the runner spawns with) so a
+    // task row shows its model before the first streaming update lands;
+    // once an attempt starts the runner's own seed/report replaces it.
+    const allResults: SingleResult[] = tasks.map((t) => {
+      const cfg = findAgentByName(agents, t.agent);
+      return {
+        agent: t.agent,
+        agentSource: "unknown" as const,
+        task: t.task,
+        exitCode: -1,
+        messages: [],
+        stderr: "",
+        usage: emptyUsage(),
+        model: cfg ? resolveChildModel(cfg) : undefined,
+      };
+    });
 
     const emitProgress = () => {
       if (!onUpdate) return;

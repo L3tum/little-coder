@@ -431,3 +431,65 @@ describe("createPipelineProgress", () => {
     p2.dispose();
   });
 });
+
+describe("phase model display (running and settled rows)", () => {
+  const t0 = 1_000_000;
+
+  function makeFake() {
+    const calls: { key: string; content: unknown }[] = [];
+    const ctx = {
+      ui: {
+        setWidget: (key: string, content: unknown) =>
+          calls.push({ key, content }),
+      },
+    };
+    return { calls, ctx };
+  }
+
+  it("buildProgressSpec: running + settled rows carry the model in meta; pending does not", () => {
+    const spec = buildProgressSpec(
+      "/review",
+      [
+        phase("A", "ok", {
+          startedAt: t0,
+          finishedAt: t0 + 5000,
+          model: "qwen-real",
+        }),
+        phase("B", "running", { startedAt: t0, model: "qwen-run" }),
+        phase("C", "pending"),
+      ],
+      t0 + 20_000,
+    );
+    expect(spec.rows[0].meta).toBe(" 00:05 qwen-real");
+    expect(spec.rows[1].meta).toBe(" 00:20 qwen-run");
+    expect(spec.rows[2].meta).toBe("");
+  });
+
+  it("activity(name, line, model) records the model; it re-renders on change and survives finish", () => {
+    vi.useFakeTimers();
+    const { calls, ctx } = makeFake();
+    const p = createPipelineProgress(ctx, "/review", ["A"]);
+    p.start("A");
+    p.activity("A", "→ bash ls", "seed-model");
+    expect(p.state[0].model).toBe("seed-model");
+    p.activity("A", "→ bash ls", "real-model"); // same line, new model
+    expect(p.state[0].model).toBe("real-model");
+    const rendersSoFar = calls.length;
+    vi.advanceTimersByTime(400); // model change fired a throttled render
+    expect(calls).toHaveLength(rendersSoFar + 1);
+    p.finish("A", true);
+    expect(p.state[0].model).toBe("real-model"); // settled row still shows it
+    p.dispose();
+  });
+
+  it("activity without model leaves the recorded model untouched", () => {
+    vi.useFakeTimers();
+    const { ctx } = makeFake();
+    const p = createPipelineProgress(ctx, "/review", ["A"]);
+    p.start("A");
+    p.activity("A", "one", "kept-model");
+    p.activity("A", "two");
+    expect(p.state[0]).toMatchObject({ activity: "two", model: "kept-model" });
+    p.dispose();
+  });
+});

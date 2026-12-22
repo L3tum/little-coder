@@ -59,7 +59,11 @@ function getMessageSignature(message) {
 
 function updateAssistantMetadata(result, message) {
   if (!message || message.role !== "assistant") return;
-  if (!result.model && message.model) result.model = message.model;
+  // The model the CHILD reports running with is authoritative: the runner
+  // seeds result.model with the configured/spawned model so the running
+  // display has something to show before the first turn completes, but once
+  // the child states its model, the real value replaces the seed.
+  if (message.model) result.model = message.model;
   if (message.stopReason) result.stopReason = message.stopReason;
   if (message.errorMessage) result.errorMessage = message.errorMessage;
 }

@@ -339,6 +339,20 @@ function cleanupTempDir(dir: string | null): void {
 const inheritedCliArgs = parseInheritedCliArgs(process.argv);
 
 /**
+ * The model a child run ACTUALLY runs with: the agent's configured model
+ * (already carrying the `subagent_models` override when overrides were
+ * applied) else the parent's inherited `--model`. SINGLE SOURCE OF TRUTH for
+ * both the `--model` spawn arg (buildPiArgs) and the model shown while the
+ * run is in flight / after it finished (attemptResult seed, failure
+ * results) — the display and the spawn can never drift. Once the child
+ * reports its own model (assistant message metadata) that real value
+ * replaces this configured guess (updateAssistantMetadata).
+ */
+export function resolveChildModel(agent: AgentConfig): string | undefined {
+  return agent.model ?? inheritedCliArgs.fallbackModel;
+}
+
+/**
  * Fresh-transcript path for a transient-retry attempt N ≥ 2: a retried child
  * must start a FRESH session, never continue the dead attempt's partial
  * transcript (it would re-read the failed turn as context). `<base>-r<N>.jsonl`
@@ -461,7 +475,7 @@ export function buildPiArgs(
     args.push("--session", forkSessionPath);
   }
 
-  const model = agent.model ?? inheritedCliArgs.fallbackModel;
+  const model = resolveChildModel(agent);
   if (model) args.push("--model", model);
 
   const thinking = agent.thinking ?? inheritedCliArgs.fallbackThinking;
@@ -721,7 +735,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       agent.source,
       task,
       "Cannot run in fork mode: missing parent session snapshot context.",
-      agent.model,
+      resolveChildModel(agent),
     );
   }
 
@@ -804,7 +818,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       `Failed to prepare subagent files: ${
         err instanceof Error ? err.message : String(err)
       }`,
-      agent.model,
+      resolveChildModel(agent),
     );
   }
 
@@ -842,7 +856,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       agent.source,
       task,
       reason ? `${base}: ${reason}` : `${base}.`,
-      agent.model,
+      resolveChildModel(agent),
     );
   };
   // Clean up the temp dirs created above — an early return never reaches
@@ -954,7 +968,10 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
       messages: [],
       stderr: "",
       usage: emptyUsage(),
-      model: agent.model,
+      // Seeded with the model this attempt is SPAWNED with so the running
+      // display shows it from the first frame; the child's own reported
+      // model takes over as soon as the first assistant message arrives.
+      model: resolveChildModel(agent),
     };
 
     const emitUpdate = () => {

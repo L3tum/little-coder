@@ -290,3 +290,51 @@ describe("tool_timeout_abort", () => {
     expect(result.toolTimeoutAbortReason).toBe("tool call x timed out");
   });
 });
+
+describe("assistant model metadata (real model beats the configured seed)", () => {
+  it("replaces the runner's configured-model seed with the child's reported model", () => {
+    // The runner seeds result.model with the configured/spawned model so
+    // the running display shows it immediately; once the child reports its
+    // own model, that real value wins.
+    const result = runningResult();
+    result.model = "spawned-model";
+    processPiEvent(
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          model: "actual-model",
+          content: [{ type: "text", text: "hi" }],
+        },
+      },
+      result,
+    );
+    expect(result.model).toBe("actual-model");
+  });
+
+  it("keeps the seed while no assistant message has reported a model", () => {
+    const result = runningResult();
+    result.model = "spawned-model";
+    processPiEvent(
+      { type: "tool_result", toolCallId: "t1", content: [] },
+      result,
+    );
+    expect(result.model).toBe("spawned-model");
+  });
+
+  it("records the reported model when no seed was set", () => {
+    const result = runningResult();
+    processPiEvent(
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          model: "first-report",
+          content: [{ type: "text", text: "hi" }],
+        },
+      },
+      result,
+    );
+    expect(result.model).toBe("first-report");
+  });
+});

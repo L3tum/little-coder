@@ -536,7 +536,7 @@ async function execSubagent(
       signal: controller.signal,
       onUpdate: (partial) => {
         const r = partial?.details?.results?.[0];
-        if (r) exec.progress.activity(nodeId, activityLine(r));
+        if (r) exec.progress.activity(nodeId, activityLine(r), r.model);
       },
       makeDetails: (results) => ({
         mode: "single",

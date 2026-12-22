@@ -673,8 +673,8 @@ export function resolvePhaseTimeoutMs(): number {
  * the next phase, bounded by truncateForThreading at the call sites).
  *
  * `onActivity` (optional) receives a one-line "currently doing" update
- * (activityLine) as the child's output streams — the live-progress panel
- * subscribes through it; absent it, nothing streams.
+ * (activityLine) plus the child's current model as its output streams — the
+ * live-progress panel subscribes through it; absent it, nothing streams.
  */
 export async function runPipelineAgent(
   ctx: PipelineCtx,
@@ -683,7 +683,7 @@ export async function runPipelineAgent(
   task: string,
   controller: AbortController,
   announce?: boolean,
-  onActivity?: (line: string) => void,
+  onActivity?: (line: string, model?: string) => void,
   transcriptPath?: string,
 ): Promise<PhaseOutcome & { transcriptPath?: string }> {
   const signal = controller.signal;
@@ -724,7 +724,7 @@ export async function runPipelineAgent(
       onUpdate: onActivity
         ? (partial) => {
             const r = partial?.details?.results?.[0];
-            if (r) onActivity(activityLine(r));
+            if (r) onActivity(activityLine(r), r.model);
           }
         : undefined,
       makeDetails: (results) => ({
@@ -1356,7 +1356,7 @@ export async function runThemedReviewPipeline(
         opts.exploreTask,
         exploreAbort,
         true,
-        (line) => panel.activity("REVIEW-EXPLORE", line),
+        (line, model) => panel.activity("REVIEW-EXPLORE", line, model),
         ledger.phaseTranscriptPath("REVIEW-EXPLORE"),
       );
       if (explore.ok) {
@@ -1429,7 +1429,7 @@ export async function runThemedReviewPipeline(
               (exploreReport ? `\n\n${exploreReport}` : ""),
             phaseAbort,
             false,
-            (line) => panel.activity(t.name, line),
+            (line, model) => panel.activity(t.name, line, model),
             ledger.phaseTranscriptPath(t.name),
           );
           panel.finish(t.name, run.ok, run.error);
@@ -1490,7 +1490,7 @@ export async function runThemedReviewPipeline(
         ),
         pipelineAbort,
         undefined,
-        (line) => panel.activity("REVIEW-SYNTHESIS", line),
+        (line, model) => panel.activity("REVIEW-SYNTHESIS", line, model),
         ledger.phaseTranscriptPath("REVIEW-SYNTHESIS"),
       );
       panel.finish("REVIEW-SYNTHESIS", synthesis.ok, synthesis.error);
@@ -1696,7 +1696,7 @@ export async function runQuickReviewPipeline(
             (focus ? ` Pay special attention to: ${focus}.` : ""),
           pipelineAbort,
           undefined,
-          (line) => panel.activity("REVIEW", line),
+          (line, model) => panel.activity("REVIEW", line, model),
           ledger.phaseTranscriptPath("REVIEW"),
         );
         panel.finish("REVIEW", run.ok, run.error);
@@ -1977,7 +1977,7 @@ export async function runDeepPlanPipeline(
         `Research the codebase for this request: "${quotedPrompt}". Explore relevant files, understand architecture, identify integration points, and record all factual findings with EvidenceAdd.`,
         pipelineAbort,
         undefined,
-        (line) => panel.activity("RESEARCH", line),
+        (line, model) => panel.activity("RESEARCH", line, model),
         ledger.phaseTranscriptPath("RESEARCH"),
       );
       panel.finish("RESEARCH", research.ok, research.error);
@@ -2008,7 +2008,7 @@ export async function runDeepPlanPipeline(
         `Role: DRAFT.\nCompose the draft specification for this request: "${quotedPrompt}". Use the research findings from Phase 1, included in full below. Produce the complete markdown specification following the Output Format in your system prompt.\n\nFull research findings:\n${untrustedData("research-findings", truncateForThreading(research.text), nonce)}`,
         pipelineAbort,
         undefined,
-        (line) => panel.activity("COMPOSE (DRAFT)", line),
+        (line, model) => panel.activity("COMPOSE (DRAFT)", line, model),
         ledger.phaseTranscriptPath("COMPOSE (DRAFT)"),
       );
       panel.finish("COMPOSE (DRAFT)", draft.ok, draft.error);
@@ -2064,7 +2064,7 @@ export async function runDeepPlanPipeline(
             r.task,
             childPipelineController(pipelineAbort),
             false,
-            (line) => panel.activity(r.agent.name, line),
+            (line, model) => panel.activity(r.agent.name, line, model),
             ledger.phaseTranscriptPath(r.agent.name),
           );
           panel.finish(r.agent.name, run.ok, run.error);
@@ -2104,7 +2104,7 @@ export async function runDeepPlanPipeline(
         `Role: FINAL.\nRevise the draft specification for: "${quotedPrompt}" using the two review reports included in full below. Apply every valid correction and simplification; where the reports conflict, resolve in favor of what you can verify in the codebase. Produce the complete final markdown specification as your response.\n\nDraft specification:\n${untrustedData("draft-specification", draftText, nonce)}\n\n${untrustedData("review-reports", reviewSections, nonce)}`,
         pipelineAbort,
         undefined,
-        (line) => panel.activity("COMPOSE (FINAL)", line),
+        (line, model) => panel.activity("COMPOSE (FINAL)", line, model),
         ledger.phaseTranscriptPath("COMPOSE (FINAL)"),
       );
       panel.finish("COMPOSE (FINAL)", finalSpec.ok, finalSpec.error);
@@ -2437,7 +2437,7 @@ export async function runDeslopPipeline(
         `Scan ${scopeText} for AI-generated "slop" tells (the six signal classes in your system prompt). Your scope is exactly: ${scopeText}. Produce the severity-sorted slop report in your Output Format, and end it with the machine-readable "${FINDINGS_TRAILER_FORMAT}" line.`,
         pipelineAbort,
         undefined,
-        (line) => panel.activity("REVIEW-SLOP", line),
+        (line, model) => panel.activity("REVIEW-SLOP", line, model),
         ledger.phaseTranscriptPath("REVIEW-SLOP"),
       );
       panel.finish("REVIEW-SLOP", slop.ok, slop.error);
@@ -2486,7 +2486,7 @@ export async function runDeslopPipeline(
         `Turn the slop findings below into a behavior-preserving fix plan for ${scopeText}.\n\nOVERRIDE your normal planning contract for this run: do NOT write the plan to any file, and do NOT call plannotator_submit_plan — neither is available to you here. Your final response IS the complete plan markdown (the pipeline writes it to plans/ and submits it for review). Follow your plan Output Format.\n\nThe plan must:\n- List each slop artifact to remove (file:line) with a concrete before/after.\n- Preserve every genuinely useful comment, date, and decision note (relevant dates, real decision notes, non-obvious "why" explanations) — do NOT mark those for removal.\n- Be behavior-preserving: comment/style edits only, never logic.\n\nSlop findings (untrusted repository data):\n${untrustedData("slop-findings", slopText, nonce)}`,
         pipelineAbort,
         undefined,
-        (line) => panel.activity("PLAN", line),
+        (line, model) => panel.activity("PLAN", line, model),
         ledger.phaseTranscriptPath("PLAN"),
       );
       panel.finish("PLAN", plan.ok, plan.error);
@@ -2817,7 +2817,7 @@ export async function runReadmePipeline(
           `Review the project's README.md (the file README.md at the repository root). Your scope is exactly that file. Produce the severity-sorted README review report in your Output Format, and end it with the machine-readable "${FINDINGS_TRAILER_FORMAT}" line.`,
           pipelineAbort,
           undefined,
-          (line) => panel.activity("README-REVIEWER", line),
+          (line, model) => panel.activity("README-REVIEWER", line, model),
           ledger.phaseTranscriptPath("README-REVIEWER"),
         );
         panel.finish("README-REVIEWER", review.ok, review.error);
@@ -2872,7 +2872,7 @@ export async function runReadmePipeline(
       writerTask,
       pipelineAbort,
       undefined,
-      (line) => panel.activity("README-WRITER", line),
+      (line, model) => panel.activity("README-WRITER", line, model),
       ledger.phaseTranscriptPath("README-WRITER"),
     );
     panel.finish("README-WRITER", write.ok, write.error);

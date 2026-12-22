@@ -461,7 +461,7 @@ function renderParallelExpanded(
     container.addChild(new Spacer(1));
     container.addChild(
       new Text(
-        `${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}`,
+        `${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}${r.model ? theme.fg("dim", ` ${r.model}`) : ""}`,
         0,
         0,
       ),
@@ -521,7 +521,11 @@ function renderParallelCollapsed(
   for (const r of details.results) {
     const rIcon = statusIcon(r, theme);
     const displayItems = getDisplayItems(r.messages);
-    text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}`;
+    // Model badge on every task row (running and settled alike): which
+    // model this child runs / ran with. Known from the spawn config seed
+    // once the attempt has started (queued tasks show nothing).
+    const modelBadge = r.model ? theme.fg("dim", ` ${r.model}`) : "";
+    text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}${modelBadge}`;
     if (displayItems.length === 0) {
       text += `\n${theme.fg(r.exitCode === -1 ? "muted" : isResultError(r) ? "error" : "muted", r.exitCode === -1 ? "(running...)" : getResultSummaryText(r))}`;
     } else {
