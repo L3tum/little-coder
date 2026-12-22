@@ -91,6 +91,20 @@ class PiRpc:
         full_env.setdefault("LLAMACPP_API_KEY", "noop")
         full_env.setdefault("OLLAMA_API_KEY", "noop")
         if benchmark:
+            # Selects `benchmark_overrides` inside the resolved model profile
+            # (.pi/extensions/benchmark-profiles). The harness used to get its
+            # per-benchmark tuning (terminal_bench: temperature 0.2 / max_turns
+            # 40; gaia: temperature 0.4 / max_turns 40 / context_limit 65536)
+            # from profiles in the shipped .pi/settings.json. Those keys named
+            # model ids that no longer exist, so every run silently resolved to
+            # default_model_profile and the overrides never fired.
+            #
+            # The package layer no longer carries profiles. To tune a
+            # benchmarked model, write a profile for its EXACT runtime id into
+            # the project's .pi/settings.json (project scope requires the
+            # project to be trusted) or the agent dir's global settings.json;
+            # max_turns also has a direct env path (LITTLE_CODER_MAX_TURNS
+            # below). Key case matters — see docs/models.md.
             full_env["LITTLE_CODER_BENCHMARK"] = benchmark
         if allowed_tools:
             full_env["LITTLE_CODER_ALLOWED_TOOLS"] = ",".join(allowed_tools)

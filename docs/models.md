@@ -60,4 +60,19 @@ Then verify with `little-coder --list-models` — you should see `llamacpp/Qwen-
 
 A live llama.cpp server also gets its `contextWindow` probed at startup (`GET /props` next to the `/v1` root, cached between launches, and the probed number **replaces** the one you wrote). Set `LITTLE_CODER_NO_CTX_PROBE=1` to skip the probe and pin your declared window; `LITTLE_CODER_CTX_PROBE_TIMEOUT_MS` bounds the request.
 
-`.pi/settings.json` is a separate concern: it controls per-model **profiles** (context_limit, temperature, max_tokens, benchmark_overrides) referenced by the `<provider>/<id>` key. Profiles don't register or describe models — they only tune how little-coder runs against models that are already registered. A profile's `max_tokens` is applied to the outgoing request (capped by the model's registered context window); `max_tokens: 0` disables the output cap **on local servers** (llama.cpp/ollama/lmstudio — the server clamps to the remaining context). On a remote provider `max_tokens: 0` simply omits the cap (the model catalog default applies — remote APIs reject the unlimited sentinel). Profiles resolve from the package default, your per-user `~/.pi/agent/settings.json`, and the per-repo `.pi/settings.json` (repo wins). A profile's `max_tokens` caps TOTAL output tokens — unlike the removed `thinking_budget` field, it does not separately cap the reasoning stream: there is no thinking-specific guard anymore.
+`.pi/settings.json` is a separate concern: it controls per-model **profiles** (context_limit, temperature, max_tokens, benchmark_overrides) referenced by the `<provider>/<id>` key. Profiles don't register or describe models — they only tune how little-coder runs against models that are already registered. A profile's `max_tokens` is applied to the outgoing request (capped by the model's registered context window); `max_tokens: 0` disables the output cap **on local servers** (llama.cpp/ollama/lmstudio — the server clamps to the remaining context). On a remote provider `max_tokens: 0` simply omits the cap (the model catalog default applies — remote APIs reject the unlimited sentinel). Profiles resolve per key across three scopes, deepest first: the repo's
+`.pi/settings.json` (honored only once that repo is trusted), your per-user
+`~/.pi/agent/settings.json`, then the package default. The shipped package
+default is deliberately tiny — `loop_detection` plus a `default_model_profile`
+carrying `max_tokens`, `system_prompt_budget` and `max_retries` — because it is
+the one scope an installed user cannot opt out of (project scope is gated on
+trust; package scope never is). So per-model and per-benchmark tuning does not
+belong there: put it in your user file, or in the repo you are working in.
+
+Keys match exactly except for separators: `normKey()` maps `:` to `-` (a key
+written `llamacpp/qwen3.6-35b-a3b` matches the runtime id
+`llamacpp/qwen3.6:35b-a3b`) but it does not fold case, and a miss is silent —
+you get `default_model_profile`. Write keys in the exact case of the model id
+(`llamacpp/Qwen-3.8-27B`, not `llamacpp/qwen-3.8-27b`).
+
+A profile's `max_tokens` caps TOTAL output tokens — unlike the removed `thinking_budget` field, it does not separately cap the reasoning stream: there is no thinking-specific guard anymore.

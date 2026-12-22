@@ -139,7 +139,7 @@ little-coder ships **no model catalog** — yours is the only one there is. The 
 
 Your file is the whole catalog, so there is no package list to inherit from and none to fight with. `LLAMACPP_BASE_URL`, `OLLAMA_BASE_URL` and `LMSTUDIO_BASE_URL` replace the `baseUrl` of a provider your file already declares (they never create one), and `little-coder --list-models` shows what registered.
 
-`.pi/settings.json` is a separate concern: it holds per-model **profiles** (`context_limit`, `temperature`, `max_tokens`, `benchmark_overrides`) that tune models which are already registered, resolved repo > user > package. The worked example, the merge rules, and what `max_tokens: 0` does on a local server versus a remote one: [docs/models.md](./docs/models.md).
+`.pi/settings.json` is a separate concern: it holds per-model **profiles** (`context_limit`, `temperature`, `max_tokens`, `benchmark_overrides`) that tune models which are already registered, resolved repo > user > package — and the shipped package layer is only a default profile, never anyone's tuning. The worked example, the merge rules, and what `max_tokens: 0` does on a local server versus a remote one: [docs/models.md](./docs/models.md).
 
 ---
 

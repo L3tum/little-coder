@@ -22,14 +22,30 @@ import benchmarkProfiles, {
   isLocalProvider,
 } from "./index.ts";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const settingsPath = join(here, "..", "..", "settings.json");
+// Fixture, not the repo's shipped file: what's under test here is the resolver.
+// (An earlier version read `../../../settings.json`, so trimming the shipped
+// default silently moved these assertions.) Keys are written in the EXACT case
+// of a runtime model id on purpose — normKey() only maps ':' to '-', so
+// matching is case-sensitive and a lowercase key silently falls through to
+// default_model_profile.
+const settings = {
+  default_model_profile: { max_tokens: 16384 },
+  model_profiles: {
+    "llamacpp/Qwen-3.8-27B": {
+      max_tokens: 16384,
+      temperature: 0.3,
+      benchmark_overrides: {
+        terminal_bench: { temperature: 0.2, max_turns: 40 },
+        gaia: { temperature: 0.4, max_turns: 40, context_limit: 65536 },
+      },
+    },
+    "llamacpp/Qwen-3.8-Flash-Next": { max_tokens: 16384, temperature: 0.3 },
+  },
+};
 
-describe("benchmark-profiles resolution against real settings.json", () => {
-  const settings = JSON.parse(readFileSync(settingsPath, "utf-8")).little_coder;
-
-  it("resolves base profile for llamacpp/qwen3.6-35b-a3b (max_tokens bumped to 16384)", () => {
-    const p = resolveProfileFrom(settings, "llamacpp/qwen3.6-35b-a3b");
+describe("benchmark-profiles resolution against a shipped-style default", () => {
+  it("resolves base profile for llamacpp/Qwen-3.8-27B (max_tokens bumped to 16384)", () => {
+    const p = resolveProfileFrom(settings, "llamacpp/Qwen-3.8-27B");
     expect(p.max_tokens).toBe(16384);
     // base profiles no longer hardcode context_limit — it derives from the
     // model's live registered window at runtime (see resolveContextLimit).
@@ -40,7 +56,7 @@ describe("benchmark-profiles resolution against real settings.json", () => {
   it("applies terminal_bench overrides", () => {
     const p = resolveProfileFrom(
       settings,
-      "llamacpp/qwen3.6-35b-a3b",
+      "llamacpp/Qwen-3.8-27B",
       "terminal_bench",
     );
     expect(p.temperature).toBe(0.2);
@@ -49,7 +65,7 @@ describe("benchmark-profiles resolution against real settings.json", () => {
   });
 
   it("applies gaia overrides", () => {
-    const p = resolveProfileFrom(settings, "llamacpp/qwen3.6-35b-a3b", "gaia");
+    const p = resolveProfileFrom(settings, "llamacpp/Qwen-3.8-27B", "gaia");
     expect(p.temperature).toBe(0.4);
     expect(p.max_turns).toBe(40);
     expect(p.context_limit).toBe(65536);
@@ -64,7 +80,7 @@ describe("benchmark-profiles resolution against real settings.json", () => {
   it("unknown benchmark name yields base profile unchanged", () => {
     const p = resolveProfileFrom(
       settings,
-      "llamacpp/qwen3.6-35b-a3b",
+      "llamacpp/Qwen-3.8-27B",
       "totally_made_up",
     );
     expect(p.max_tokens).toBe(16384);
@@ -135,8 +151,36 @@ describe("resolveContextLimit", () => {
 });
 
 // End-to-end: the before_agent_start handler must publish contextLimit from the
-// live model.contextWindow against the REAL shipped settings.json.
+// live model.contextWindow.
 describe("before_agent_start publishes a model-window contextLimit", () => {
+  // The extension resolves profiles through the shared settings helper, whose
+  // lowest layer is the package root. Point that layer at a known fixture so
+  // the gaia override below is ours rather than whatever the repo ships.
+  const fixturePkg = mkdtempSync(join(tmpdir(), "lcs-pkg-profile-"));
+  mkdirSync(join(fixturePkg, ".pi"));
+  writeFileSync(
+    join(fixturePkg, ".pi", "settings.json"),
+    JSON.stringify({
+      little_coder: {
+        model_profiles: {
+          "llamacpp/qwen3.6-35b-a3b": {
+            max_tokens: 16384,
+            benchmark_overrides: { gaia: { context_limit: 65536 } },
+          },
+        },
+      },
+    }),
+  );
+  const prevPkgRoot = process.env.LITTLE_CODER_PKG_ROOT;
+  beforeAll(() => {
+    process.env.LITTLE_CODER_PKG_ROOT = fixturePkg;
+  });
+  afterAll(() => {
+    if (prevPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
+    else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
+    rmSync(fixturePkg, { recursive: true, force: true });
+  });
+
   function fireWith(model: any, benchmark?: string) {
     const prev = process.env.LITTLE_CODER_BENCHMARK;
     if (benchmark) process.env.LITTLE_CODER_BENCHMARK = benchmark;
@@ -711,5 +755,44 @@ describe("maxTokensCapForRequest isLocal flag + isLocalProvider (M#)", () => {
     expect(isLocalProvider("openai")).toBe(false);
     expect(isLocalProvider(undefined)).toBe(false);
     expect(isLocalProvider(42 as any)).toBe(false);
+  });
+});
+
+// The package layer is the ONLY settings scope an installed user cannot opt out
+// of: our extensions read <pkgRoot>/.pi/settings.json and, unlike project scope,
+// it is never gated on trust (see index.ts "Global ... and package-shipped scopes
+// are never gated"). So it ships the smallest thing that configures anyone.
+describe("shipped package default is minimal", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const shipped = JSON.parse(
+    readFileSync(join(here, "..", "..", "settings.json"), "utf-8"),
+  );
+
+  it("carries only the little_coder namespace", () => {
+    // Pi-owned keys here (tuiMode, compaction, retry, quietStartup) are inert:
+    // pi reads <agentDir>/settings.json and the *project's* file, never our
+    // npm-installed copy — the launcher force-stamps quietStartup for exactly
+    // this reason (bin/little-coder.mjs). Shipping them reads as a default that
+    // nothing honours.
+    expect(Object.keys(shipped)).toEqual(["little_coder"]);
+  });
+
+  it("ships no per-model profiles and no benchmark overrides", () => {
+    // Per-model tuning belongs to whoever runs the model. Five such keys here
+    // all pointed at model ids that no catalog registered any more, two of them
+    // carrying benchmark-harness overrides — inert cargo, shipped as product.
+    const lc = shipped.little_coder;
+    expect(lc.model_profiles).toBeUndefined();
+    expect(Object.keys(lc)).toEqual([
+      "loop_detection",
+      "default_model_profile",
+    ]);
+  });
+
+  it("keeps the output cap every profile inherits", () => {
+    // maxTokensCapForRequest() returns undefined for a non-numeric value, so
+    // removing this would silently stop capping output for every user rather
+    // than falling back to a code default.
+    expect(shipped.little_coder.default_model_profile.max_tokens).toBe(16384);
   });
 });

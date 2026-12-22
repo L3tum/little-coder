@@ -17,13 +17,29 @@ describe("plan mode integration", () => {
     expect(pkg.dependencies["pi-ask-user"]).toBeDefined();
   });
 
-  it(".pi/settings.json pins compaction.reserveTokens at pi-core's 16384 default", () => {
-    // This pin changes compaction timing: pi-core compacts at
-    // contextWindow - reserveTokens, and the pi-vcc mirror patch reads the
-    // same value — a silent drift here shifts both. Full rationale:
-    // docs/architecture.md ("Compaction reservation").
+  it("compaction reservation resolves to pi-core's 16384 default", () => {
+    // We deliberately ship no `compaction` override. pi resolves
+    // `settings.compaction?.reserveTokens ?? 16384` from <agentDir>/ and the
+    // project's own .pi/settings.json — never from our npm-installed copy — so a
+    // pin in the shipped file only steered dev runs inside this repo while
+    // reading like a product default. The pi-vcc mirror patch falls back to the
+    // same number; assert both sides so drift in either trips this. Full
+    // rationale: docs/architecture.md ("Compaction reservation").
     const settings = JSON.parse(readFileSync(".pi/settings.json", "utf8"));
-    expect(settings.compaction.reserveTokens).toBe(16384);
+    expect(settings.compaction).toBeUndefined();
+
+    const mirror = PATCHES.find((p: { name: string }) =>
+      p.name.includes("mirrors pi-core reserveTokens"),
+    );
+    expect(mirror?.newText).toContain("return 16384;");
+
+    const piCoreSettings =
+      "node_modules/@earendil-works/pi-coding-agent/dist/core/settings-manager.js";
+    if (existsSync(piCoreSettings)) {
+      expect(readFileSync(piCoreSettings, "utf8")).toContain(
+        "compaction?.reserveTokens ?? 16384",
+      );
+    }
   });
 
   it("shared planning prompt prefers code-aware research and evidence", () => {

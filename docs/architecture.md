@@ -192,10 +192,14 @@ childIds: WeakMap}`), so the preload, every extension, and `/memory` see ONE
   `/store` shows, and the count + name/pid/elapsed of live tracked children
   from the shared registry (no output contents). No new env vars; `/store`
   remains the store-specific view.
-- **Compaction reservation**: `.pi/settings.json` pins
-  `compaction.reserveTokens: 16384` — pi-core's default, which was the
-  effective value all along (the earlier `compactPercent: 85` was a dead
-  key pi-core never reads). A larger fixed override (e.g. 20480) was
+- **Compaction reservation**: we deliberately do _not_ set
+  `compaction.reserveTokens`. The shipped `.pi/settings.json` carries no
+  `compaction` block at all (a pin there would be inert — pi reads
+  `<agentDir>/settings.json` and the _project's_ file, never our npm-installed
+  copy), so pi-core's default **16384** is the effective value, which is exactly
+  what the old explicit pin resolved to all along (the earlier
+  `compactPercent: 85` was a dead key pi-core never reads). A larger fixed
+  override (e.g. 20480) was
   considered and rejected: pi-core compacts at
   `contextWindow - reserveTokens`, so 20480 forces compaction at ~12.3k
   tokens on a 32k-window local model (~37% of the
