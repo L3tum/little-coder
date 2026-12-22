@@ -1,0 +1,11 @@
+# Ralph loop — round-by-round harness runs
+
+How `/ralph-research` and `/ralph-implement` judge their own rounds: the flags the harness accepts, the difference between in-session and `--fresh` mode, and every stop condition that can end a run.
+
+Overview and quick start: [README — Ralph loop](../README.md#ralph-loop----fresh-multi-agent-research--implementation-runs).
+
+- **`--target <text>`** — what the evaluator judges against (default: "the question is answered with evidence" / "the task is complete"). **`--verify <cmd>`** — a shell gate the harness runs after each round via `pi.exec` (a non-zero exit fails the round WITHOUT the evaluator; with no `--target` an exit 0 passes it directly). **`--max-rounds N`** — the loop cap (default 10, hard cap 50).
+- **In-session mode (default):** the loop runs in the main session, one turn per round. The model signals round end with the `ralphRoundDone` tool (it must be the ONLY tool call in the message — mixed calls don't end the round; the tool refuses any out-of-run call via a `tool_call` guard). Consecutive LLM error turns get a steer nudge (budget 5, reset on a clean turn or compaction) before the harness stops the run; token-limit error turns never consume that budget (token-limit-guard owns them).
+- **`--fresh`:** the main agent stays idle and a fresh RESEARCH/EXECUTION child does each round (the round report comes from a `RALPH_ROUND_REPORT:` trailer in the child's final message). A failed worker spawn re-spawns the SAME round (consecutive-failure budget 5, reset by a clean spawn); the run survives crashes — the run ledger below records each round start.
+- **Safeguards:** an evaluator that fails to produce a valid verdict is an infra strike (3 consecutive = terminal stop, never counted as fail); 10 total error turns stop the run; `/ralph-stop` (or aborting the run) ends it as a graceful `failed` with a self-report wrap-up. Every run writes a progress file under `~/.little-coder/delegations/<session>/` (the harness's only writer — the durable rolling memory each round sees) and records `pipeline:run-state` ledger entries + a `state.json` marker, so a crashed run is detected on the next launch like any other pipeline run.
+- Both commands refuse to run inside a subagent (env guard) — a child process must never drive the parent's loop.
