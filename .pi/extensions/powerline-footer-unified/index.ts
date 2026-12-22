@@ -4,6 +4,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { BashTranscriptStore } from "./bash-mode/transcript.ts";
 import { BashCompletionEngine } from "./bash-mode/completion.ts";
+import { createSubagentActivity } from "./subagent-tracker.ts";
 import {
   createEmptyUsageScan,
   parseBashModeSettings,
@@ -74,6 +75,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     currentThinkingLevel: null,
     liveAssistantUsage: null,
     subagentUsage: null,
+    subagentActivity: createSubagentActivity(),
     openaiUsageSnapshot: undefined,
     openaiUsageTimer: undefined,
     openaiUsageAbortController: undefined,

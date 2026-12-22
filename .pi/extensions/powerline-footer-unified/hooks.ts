@@ -13,6 +13,12 @@ import {
   PRESET_NAMES,
 } from "./gather.ts";
 import { resolveShortcutConfig } from "./shortcuts-config.ts";
+import {
+  applySubagentEnd,
+  applySubagentStart,
+  applySubagentUpdate,
+  createSubagentActivity,
+} from "./subagent-tracker.ts";
 import { parsePowerlineConfig } from "./powerline-config.ts";
 import { invalidateGitBranch, invalidateGitStatus } from "./git-status.ts";
 import {
@@ -77,6 +83,7 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
       state.isStreaming = false;
       state.liveAssistantUsage = null;
       state.subagentUsage = null;
+      state.subagentActivity = createSubagentActivity();
       state.stashedEditorText = null;
 
       const settings = readSettings(ctx.cwd);
@@ -141,6 +148,7 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
       state.currentThinkingLevel = null;
       state.liveAssistantUsage = null;
       state.subagentUsage = null;
+      state.subagentActivity = createSubagentActivity();
       deps.openai.stop();
       state.tuiRef = null;
       state.currentEditor = null;
@@ -206,6 +214,43 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
       deps.requestStatusRender();
     });
 
+    // Live subagent activity for the `subagents` segment: pi emits the
+    // start/update/end triple for EVERY tool call (gate-blocked and aborted
+    // paths included — same pairing the tool-timeout extension relies on),
+    // keyed by toolCallId, so the running count can never leak.
+    pi.on("tool_execution_start", async (event) => {
+      if (event.toolName !== "subagent") return;
+      if (
+        applySubagentStart(state.subagentActivity, event.toolCallId, event.args)
+      )
+        deps.requestStatusRender();
+    });
+
+    pi.on("tool_execution_update", async (event) => {
+      if (event.toolName !== "subagent") return;
+      if (
+        applySubagentUpdate(
+          state.subagentActivity,
+          event.toolCallId,
+          event.partialResult,
+        )
+      )
+        deps.requestStatusRender();
+    });
+
+    pi.on("tool_execution_end", async (event) => {
+      if (event.toolName !== "subagent") return;
+      if (
+        applySubagentEnd(
+          state.subagentActivity,
+          event.toolCallId,
+          event.result,
+          event.isError,
+        )
+      )
+        deps.requestStatusRender();
+    });
+
     // Also catch user escape commands (! prefix)
     // Note: This fires BEFORE execution, so we use a longer delay and multiple re-renders
     // to ensure we catch the update after the command completes.
@@ -241,6 +286,7 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
       state.currentThinkingLevel = null;
       state.liveAssistantUsage = null;
       state.subagentUsage = null;
+      state.subagentActivity = createSubagentActivity();
       deps.requestImmediateStatusRender({ deferDuringTyping: false });
     });
 

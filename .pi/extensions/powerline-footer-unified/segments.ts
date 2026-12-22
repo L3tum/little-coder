@@ -263,11 +263,23 @@ const thinkingSegment: StatusLineSegment = {
 
 const subagentsSegment: StatusLineSegment = {
   id: "subagents",
-  render() {
-    // Note: pi-mono doesn't have subagent tracking built-in
-    // This would require extension state management
-    // For now, return not visible
-    return { content: "", visible: false };
+  render(ctx) {
+    const icons = getIcons();
+    const { running, done, failed } = ctx.subagents;
+    if (running === 0 && done === 0 && failed === 0)
+      return { content: "", visible: false };
+    // Same glyph language as the subagent tool's own rows (⏳ running /
+    // ✓ ok / ✗ failed), each indicator its own color like the git segment.
+    const parts: string[] = [];
+    if (running > 0)
+      parts.push(applyColor(ctx.theme, "warning", `\u23F3${running}`));
+    if (done > 0) parts.push(applyColor(ctx.theme, "success", `\u2713${done}`));
+    if (failed > 0)
+      parts.push(applyColor(ctx.theme, "error", `\u2717${failed}`));
+    return {
+      content: withIcon(icons.agents, parts.join(" ")),
+      visible: true,
+    };
   },
 };
 

@@ -167,6 +167,14 @@ export interface SegmentContext {
   shellName: string | null;
   shellCwd: string | null;
 
+  // Subagent activity (this session branch): live task count + settled
+  // task outcomes, fed by the subagent tool's execution lifecycle.
+  subagents: {
+    running: number;
+    done: number;
+    failed: number;
+  };
+
   // Git
   git: GitStatus;
 

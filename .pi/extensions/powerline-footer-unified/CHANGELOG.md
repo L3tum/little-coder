@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Subagent activity segment** — the `subagents` segment (in the `full` and `nerd` presets) was declared but never rendered. It now shows live subagent task activity for the session: `⏳N` running (amber), `✓N` completed (green), `✗N` failed (red), fed by the subagent tool's execution lifecycle (start/update/end pairing per `toolCallId`, with streaming partials refining the running count; a queued call never reads as 0 running). Hidden while nothing has run.
+
 ### Fixed
 
 - **Copy no longer freezes the TUI** — Copying text (drag-select release, right-click, editor copy/cut) no longer blocks the UI when system clipboard tools hang. `xclip`/`xsel`/`wl-copy` are now probed asynchronously with a 1 s timeout and killed when they stall, instead of blocking the event loop for up to 10 s per copy. Copies fall back to OSC 52 and re-probe local tools every 15 s instead of caching a failed backend.

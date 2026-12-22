@@ -11,6 +11,7 @@ import { getPreset } from "./presets.ts";
 import { getDefaultColors } from "./theme.ts";
 import { getGitStatus } from "./git-status.ts";
 import { readCoreContextUsage } from "./context-usage.ts";
+import { subagentActivityCounts } from "./subagent-tracker.ts";
 import { computeResponsiveLayout } from "./layout.ts";
 import type { ColorScheme, SegmentContext } from "./types.ts";
 import {
@@ -140,6 +141,7 @@ export function createSegmentContextBuilder(
       shellRunning: state.bashSession?.state.running ?? false,
       shellName: state.bashSession?.state.shellName ?? null,
       shellCwd: state.bashSession?.state.cwd ?? null,
+      subagents: subagentActivityCounts(state.subagentActivity),
       git: gitStatus,
       extensionStatuses,
       hiddenExtensionStatusKeys,
