@@ -185,9 +185,10 @@ export async function acquireSettingsLock(settingsPath, opts = {}) {
  * an already-allowed prefix): the file's mtime is left untouched and the
  * result is still `{ ok: true, … }` with the read document.
  *
- * `opts` (optional) = `{ staleMs?, maxRetries?, retryDelayMs? }` tunes the
- * lock retry budget (production defaults in DEFAULT_LOCK_OPTS); primarily
- * for tests to drive contention to completion.
+ * `opts` (optional) = `{ staleMs?, maxRetries?, retryDelayMs?, repair? }`
+ * tunes the lock retry budget (production defaults in DEFAULT_LOCK_OPTS);
+ * `repair: true` changes the malformed-source policy (see below) and is
+ * meant for MACHINE-WRITTEN state files, not human settings.
  *
  * NEVER rejects: every failure (lock exhaustion, unreadable file,
  * malformed JSON, non-object root, write error) is returned as
@@ -197,6 +198,18 @@ export async function acquireSettingsLock(settingsPath, opts = {}) {
  * pi-better-openai.json — same writer, any settings file) and is the
  * contract both the TS delegate (returned as {ok:false}) and the
  * launcher delegate (re-thrown) expose.
+ *
+ * Malformed-source policy: by default an existing file that fails to
+ * parse (or is not a JSON object) REFUSES the write — a human-edited
+ * settings file is never silently clobbered. With `repair: true` such a
+ * document (including a zero-length one) is instead replaced by a fresh
+ * `{}` under the lock, the mutate runs against it, and the result carries
+ * `repaired: <why>`. This is deliberate for machine state (e.g. the
+ * concurrency slot file): a corrupted accounting file must self-heal at
+ * the next write — permanently refusing every update would brick the
+ * feature over a one-off truncated file, and losing a slot table costs
+ * only an under-count until the dead-pid reaper converges. The next
+ * successful write restores valid JSON, so the repair is one-shot.
  */
 export async function updateSettingsFile(settingsPath, mutate, opts = {}) {
   let release;
@@ -207,6 +220,7 @@ export async function updateSettingsFile(settingsPath, mutate, opts = {}) {
   }
   try {
     let doc = {};
+    let repaired;
     if (existsSync(settingsPath)) {
       let raw;
       try {
@@ -219,23 +233,37 @@ export async function updateSettingsFile(settingsPath, mutate, opts = {}) {
         };
       }
       let parsed;
+      let bad;
+      let badError;
       try {
         parsed = JSON.parse(raw);
       } catch (err) {
-        return {
-          ok: false,
-          path: settingsPath,
-          error: `existing ${basename(settingsPath)} is malformed JSON — fix it before saving: ${errMsg(err)}`,
-        };
+        bad = "malformed JSON";
+        badError = err;
       }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return {
-          ok: false,
-          path: settingsPath,
-          error: `existing ${basename(settingsPath)} is not a JSON object`,
-        };
+      if (
+        !bad &&
+        (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+      ) {
+        bad = "not a JSON object";
       }
-      doc = parsed;
+      if (bad) {
+        if (!opts.repair) {
+          return {
+            ok: false,
+            path: settingsPath,
+            error:
+              bad === "malformed JSON"
+                ? `existing ${basename(settingsPath)} is malformed JSON — fix it before saving: ${errMsg(badError)}`
+                : `existing ${basename(settingsPath)} is ${bad}`,
+          };
+        }
+        // Machine state: start from a fresh document under the same lock;
+        // the mutate below writes valid JSON, healing the file one-shot.
+        repaired = badError ? `${bad}: ${errMsg(badError)}` : bad;
+      } else {
+        doc = parsed;
+      }
     }
     // A mutate that returns false is a no-op (nothing changed under the
     // lock): skip the write so the file's mtime is left untouched.
@@ -243,7 +271,9 @@ export async function updateSettingsFile(settingsPath, mutate, opts = {}) {
     // costs one microtask — behavior unchanged).
     const skipWrite = (await mutate(doc)) === false;
     if (!skipWrite) atomicWriteJson(settingsPath, doc);
-    return { ok: true, path: settingsPath, value: doc };
+    return repaired
+      ? { ok: true, path: settingsPath, value: doc, repaired }
+      : { ok: true, path: settingsPath, value: doc };
   } catch (err) {
     return { ok: false, path: settingsPath, error: errMsg(err) };
   } finally {

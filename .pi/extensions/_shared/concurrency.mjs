@@ -748,25 +748,29 @@ export async function borrowSlot(slotId, borrowerPid) {
   // concurrent call can ever set it.
   let wonLoan = false;
   try {
-    const res = await updateSettingsFile(concurrencyStatePath(), (doc) => {
-      const originalSlots = Array.isArray(doc.slots) ? doc.slots : [];
-      const slots = reapDeadSlots(originalSlots);
-      const slot = slots.find((s) => s && s.slotId === slotId);
-      if (slot && !slot.borrowedBy) {
-        slot.borrowedBy = borrowerPid;
-        doc.slots = slots;
-        wonLoan = true;
-        return;
-      }
-      // No borrow (unknown/released/already-borrowed slot): still persist a
-      // reap of dead-pid entries so a borrow against a dead owner clears the
-      // stale entry; otherwise no-op (leave mtime untouched).
-      if (slots.length !== originalSlots.length) {
-        doc.slots = slots;
-        return;
-      }
-      return false;
-    });
+    const res = await updateSettingsFile(
+      concurrencyStatePath(),
+      (doc) => {
+        const originalSlots = Array.isArray(doc.slots) ? doc.slots : [];
+        const slots = reapDeadSlots(originalSlots);
+        const slot = slots.find((s) => s && s.slotId === slotId);
+        if (slot && !slot.borrowedBy) {
+          slot.borrowedBy = borrowerPid;
+          doc.slots = slots;
+          wonLoan = true;
+          return;
+        }
+        // No borrow (unknown/released/already-borrowed slot): still persist a
+        // reap of dead-pid entries so a borrow against a dead owner clears the
+        // stale entry; otherwise no-op (leave mtime untouched).
+        if (slots.length !== originalSlots.length) {
+          doc.slots = slots;
+          return;
+        }
+        return false;
+      },
+      { repair: true },
+    );
     // !res.ok: nothing was durably written by this call — even if the flag
     // was set in memory, the loan does not exist on disk, so don't claim it.
     if (!res.ok) return { ok: true, borrowed: false };
@@ -814,14 +818,18 @@ export function isSlotLendable(slotId) {
 export async function unborrowSlot(slotId, borrowerPid) {
   if (typeof slotId !== "string" || !slotId) return;
   try {
-    await updateSettingsFile(concurrencyStatePath(), (doc) => {
-      const slots = Array.isArray(doc.slots) ? doc.slots : [];
-      const slot = slots.find((s) => s && s.slotId === slotId);
-      if (!slot || slot.borrowedBy !== borrowerPid) return false;
-      delete slot.borrowedBy;
-      doc.slots = slots;
-      return;
-    });
+    await updateSettingsFile(
+      concurrencyStatePath(),
+      (doc) => {
+        const slots = Array.isArray(doc.slots) ? doc.slots : [];
+        const slot = slots.find((s) => s && s.slotId === slotId);
+        if (!slot || slot.borrowedBy !== borrowerPid) return false;
+        delete slot.borrowedBy;
+        doc.slots = slots;
+        return;
+      },
+      { repair: true },
+    );
   } catch {
     // fail-safe: an unborrow must never throw (the reaper is the backstop)
   }
@@ -839,24 +847,28 @@ export async function unborrowSlot(slotId, borrowerPid) {
  */
 export async function recordDegradedRun(reason) {
   try {
-    await updateSettingsFile(concurrencyStatePath(), (doc) => {
-      const degraded = (Array.isArray(doc.degraded) ? doc.degraded : []).filter(
-        (d) => d && typeof d === "object" && pidAlive(d.pid),
-      );
-      const existing = degraded.find((d) => d.pid === process.pid);
-      if (existing) {
-        existing.at = new Date().toISOString();
-        existing.reason = reason;
-      } else {
-        degraded.push({
-          pid: process.pid,
-          at: new Date().toISOString(),
-          reason,
-        });
-      }
-      doc.degraded = degraded;
-      return;
-    });
+    await updateSettingsFile(
+      concurrencyStatePath(),
+      (doc) => {
+        const degraded = (
+          Array.isArray(doc.degraded) ? doc.degraded : []
+        ).filter((d) => d && typeof d === "object" && pidAlive(d.pid));
+        const existing = degraded.find((d) => d.pid === process.pid);
+        if (existing) {
+          existing.at = new Date().toISOString();
+          existing.reason = reason;
+        } else {
+          degraded.push({
+            pid: process.pid,
+            at: new Date().toISOString(),
+            reason,
+          });
+        }
+        doc.degraded = degraded;
+        return;
+      },
+      { repair: true },
+    );
   } catch {
     // fail-safe: marking must never throw
   }
@@ -995,27 +1007,31 @@ export async function acquireSlot(opts = {}) {
         // The whole read-reap-check-register runs under the shared settings
         // lock (atomic across processes). mutate returns false when the pool
         // is full → no write, mtime untouched.
-        res = await updateSettingsFile(statePath, (doc) => {
-          const slots = reapDeadSlots(doc.slots);
-          max = effectiveMaxConcurrency(readMaxConcurrency());
-          if (slots.length >= max) {
-            count = slots.length;
-            return false;
-          }
-          slots.push({
-            slotId,
-            pid: process.pid,
-            startedAt: new Date().toISOString(),
-          });
-          // A successful acquire un-marks THIS process's degraded record in the
-          // same locked write (it now holds a real slot again, not uncounted).
-          doc.degraded = (
-            Array.isArray(doc.degraded) ? doc.degraded : []
-          ).filter(
-            (d) => !(d && typeof d === "object" && d.pid === process.pid),
-          );
-          doc.slots = slots;
-        });
+        res = await updateSettingsFile(
+          statePath,
+          (doc) => {
+            const slots = reapDeadSlots(doc.slots);
+            max = effectiveMaxConcurrency(readMaxConcurrency());
+            if (slots.length >= max) {
+              count = slots.length;
+              return false;
+            }
+            slots.push({
+              slotId,
+              pid: process.pid,
+              startedAt: new Date().toISOString(),
+            });
+            // A successful acquire un-marks THIS process's degraded record in the
+            // same locked write (it now holds a real slot again, not uncounted).
+            doc.degraded = (
+              Array.isArray(doc.degraded) ? doc.degraded : []
+            ).filter(
+              (d) => !(d && typeof d === "object" && d.pid === process.pid),
+            );
+            doc.slots = slots;
+          },
+          { repair: true },
+        );
       } catch {
         // updateSettingsFile never rejects, but never let the wait loop die.
         await recordDegradedRun("state-error");
@@ -1088,12 +1104,16 @@ export async function releaseSlot(slotId) {
   if (slotId === null || slotId === undefined) return;
   ownedSlotIds.delete(slotId);
   try {
-    await updateSettingsFile(concurrencyStatePath(), (doc) => {
-      const slots = Array.isArray(doc.slots) ? doc.slots : [];
-      const remaining = slots.filter((s) => !(s && s.slotId === slotId));
-      if (remaining.length === slots.length) return false;
-      doc.slots = remaining;
-    });
+    await updateSettingsFile(
+      concurrencyStatePath(),
+      (doc) => {
+        const slots = Array.isArray(doc.slots) ? doc.slots : [];
+        const remaining = slots.filter((s) => !(s && s.slotId === slotId));
+        if (remaining.length === slots.length) return false;
+        doc.slots = remaining;
+      },
+      { repair: true },
+    );
   } catch {
     // fail-safe: releasing must never throw
   }

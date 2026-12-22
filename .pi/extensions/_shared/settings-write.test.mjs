@@ -198,6 +198,105 @@ describe("settings-write.mjs (shared locked atomic writer)", () => {
     }
   });
 
+  it("repair: ZERO-LENGTH machine state self-heals (the incident: a truncated slot file must not brick concurrency)", async () => {
+    const root = mkTmp("r1");
+    try {
+      const path = join(root, "little-coder-concurrency.json");
+      writeFileSync(path, "");
+      const res = await updateSettingsFile(
+        path,
+        (doc) => {
+          doc.slots = [{ pid: 42 }];
+        },
+        { repair: true },
+      );
+      expect(res.ok).toBe(true);
+      expect(res.repaired).toMatch(/malformed JSON/);
+      expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({
+        slots: [{ pid: 42 }],
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("repair: garbage content is replaced under the same lock, annotated with the reason", async () => {
+    const root = mkTmp("r2");
+    try {
+      const path = join(root, "state.json");
+      writeFileSync(path, "{not-json");
+      const res = await updateSettingsFile(
+        path,
+        (doc) => {
+          doc.x = 1;
+        },
+        { repair: true },
+      );
+      expect(res.ok).toBe(true);
+      expect(res.repaired).toMatch(/malformed JSON/);
+      expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({ x: 1 });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("repair: non-object root also self-heals", async () => {
+    const root = mkTmp("r3");
+    try {
+      const path = join(root, "state.json");
+      writeFileSync(path, "[1, 2]");
+      const res = await updateSettingsFile(
+        path,
+        (doc) => {
+          doc.ok = true;
+        },
+        { repair: true },
+      );
+      expect(res.ok).toBe(true);
+      expect(res.repaired).toMatch(/not a JSON object/);
+      expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({ ok: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("repair: a no-op mutate (false) skips the write — the bad file survives to be retried next write", async () => {
+    const root = mkTmp("r4");
+    try {
+      const path = join(root, "state.json");
+      writeFileSync(path, "");
+      const res = await updateSettingsFile(path, () => false, {
+        repair: true,
+      });
+      expect(res.ok).toBe(true);
+      expect(readFileSync(path, "utf-8")).toBe("");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("repair: a VALID document is untouched by the policy (no repaired flag, normal RMW)", async () => {
+    const root = mkTmp("r5");
+    try {
+      const path = join(root, "state.json");
+      writeFileSync(path, JSON.stringify({ slots: [1] }));
+      const res = await updateSettingsFile(
+        path,
+        (doc) => {
+          doc.slots.push(2);
+        },
+        { repair: true },
+      );
+      expect(res.ok).toBe(true);
+      expect(res.repaired).toBeUndefined();
+      expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({
+        slots: [1, 2],
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("concurrent updateSettingsFile calls — no lost update (lock + under-lock re-read)", async () => {
     const root = mkTmp("w6");
     try {

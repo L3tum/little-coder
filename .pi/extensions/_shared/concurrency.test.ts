@@ -652,29 +652,33 @@ describe("acquireSlot / releaseSlot", () => {
     await expect(releaseSlot(undefined)).resolves.toBeUndefined();
   });
 
-  it("malformed state file degrades to run-anyway (never throws)", async () => {
+  it("malformed state file SELF-HEALS: the acquire succeeds and rewrites valid state (a truncated file must never brick the feature)", async () => {
     writeRaw(concurrencyStatePath(), "{not-json");
     const res = await acquireSlot({ waitMs: 5 });
-    expect(res).toEqual({
-      ok: true,
-      slotId: null,
-      degraded: true,
-      reason: "state-error",
-    });
-    // the corrupt file is never clobbered (and the degraded marker cannot
-    // be written either — the same writer refuses the malformed file)
-    expect(readFileSync(concurrencyStatePath(), "utf-8")).toBe("{not-json");
+    expect(res.ok).toBe(true);
+    expect(res.slotId).toBeTruthy();
+    expect(res.degraded).toBeUndefined();
+    const doc = readState();
+    expect(doc.slots.map((s) => (s as any).slotId)).toContain(res.slotId);
+    await releaseSlot(res.slotId);
   });
 
-  it("a non-object state root degrades (the writer refuses it)", async () => {
+  it("zero-length state file (the observed corruption) also self-heals on acquire", async () => {
+    writeRaw(concurrencyStatePath(), "");
+    const res = await acquireSlot({ waitMs: 5 });
+    expect(res.slotId).toBeTruthy();
+    expect(
+      readFileSync(concurrencyStatePath(), "utf-8").length,
+    ).toBeGreaterThan(0);
+    await releaseSlot(res.slotId);
+  });
+
+  it("a non-object state root self-heals the same way", async () => {
     writeRaw(concurrencyStatePath(), "[1, 2]");
     const res = await acquireSlot({ waitMs: 5 });
-    expect(res).toEqual({
-      ok: true,
-      slotId: null,
-      degraded: true,
-      reason: "state-error",
-    });
+    expect(res.ok).toBe(true);
+    expect(res.slotId).toBeTruthy();
+    await releaseSlot(res.slotId);
   });
 
   it("an already-aborted signal returns aborted without registering", async () => {
@@ -1138,11 +1142,19 @@ describe("degradedPids", () => {
     expect(degradedPids().size).toBe(0);
   });
 
-  it("recordDegradedRun never throws / does not clobber a corrupt state file", async () => {
+  it("recordDegradedRun never throws / repairs a corrupt state file with its marker", async () => {
     const path = concurrencyStatePath();
     writeRaw(path, "{not-json");
     await expect(recordDegradedRun("state-error")).resolves.toBeUndefined();
-    expect(readFileSync(path, "utf-8")).toBe("{not-json");
+    // self-heal: the corrupt file is replaced by a valid document carrying
+    // this process's degraded marker (the degraded-queue path still works
+    // after a one-off truncation instead of staying bricked).
+    const doc = JSON.parse(readFileSync(path, "utf-8"));
+    expect(doc.degraded).toHaveLength(1);
+    expect(doc.degraded[0]).toMatchObject({
+      pid: process.pid,
+      reason: "state-error",
+    });
   });
 });
 
