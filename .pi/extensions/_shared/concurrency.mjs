@@ -1095,16 +1095,21 @@ export async function acquireSlot(opts = {}) {
 /**
  * Release a previously acquired slot (remove the matching entry under the
  * shared lock). `null`/`undefined` is a no-op (degraded/aborted acquires
- * hold nothing). Returns `{ ok: false }`-shaped failures silently — a
- * release must never throw; the dead-pid reaper is the backstop.
+ * hold nothing). Failures never throw; they are REPORTED as a return value:
+ * `true` = the state file is in the released state (entry removed, already
+ * absent, or nothing to hold); `false` = the RMW failed and the entry may
+ * still be on disk. A false entry left behind is owned by THIS live pid,
+ * so the dead-pid reaper can never reclaim it — callers that track slots
+ * (the concurrency extension) must retry. The dead-pid reaper stays the
+ * backstop for callers that ignore the result.
  * @param {string | null | undefined} slotId
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>}
  */
 export async function releaseSlot(slotId) {
-  if (slotId === null || slotId === undefined) return;
+  if (slotId === null || slotId === undefined) return true;
   ownedSlotIds.delete(slotId);
   try {
-    await updateSettingsFile(
+    const res = await updateSettingsFile(
       concurrencyStatePath(),
       (doc) => {
         const slots = Array.isArray(doc.slots) ? doc.slots : [];
@@ -1114,7 +1119,11 @@ export async function releaseSlot(slotId) {
       },
       { repair: true },
     );
+    // The no-op skip (entry already absent) is ok:true — the file is in
+    // the released state either way. Only a failed RMW reports false.
+    return res.ok === true;
   } catch {
     // fail-safe: releasing must never throw
+    return false;
   }
 }

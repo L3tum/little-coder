@@ -469,7 +469,7 @@ describe("concurrency extension: session slot gate", () => {
         .mockResolvedValueOnce({ ok: true, slotId: "slot-stale" })
         .mockResolvedValueOnce({ ok: true, slotId: "slot-new" });
       await before({}, makeCtx());
-      vi.advanceTimersByTime(11 * 60 * 1000);
+      await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
       await before({}, makeCtx());
       expect(releaseMock).toHaveBeenCalledWith("slot-stale");
       expect(acquireMock).toHaveBeenCalledTimes(2);
@@ -489,7 +489,7 @@ describe("concurrency extension: session slot gate", () => {
         .mockResolvedValueOnce({ ok: true, slotId: "slot-stale" })
         .mockResolvedValueOnce({ ok: true, slotId: "slot-new" });
       await before({ prompt: "stale run" }, makeCtx());
-      vi.advanceTimersByTime(11 * 60 * 1000);
+      await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
       await before({ prompt: "new run" }, makeCtx());
       // the self-heal shift released the stale slot AND cleared its
       // durable record (no settle will ever fire for that run)
@@ -499,6 +499,59 @@ describe("concurrency extension: session slot gate", () => {
       // the NEW run's entry is untouched: only its own settle clears it
       expect(clearPromptMock).not.toHaveBeenCalledWith("outbox-new");
       expect(acquireMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("self-heal scans PAST a null marker: a degraded run at the stack bottom must not make every stale slot above it permanent", async () => {
+    vi.useFakeTimers();
+    try {
+      const { before } = setup();
+      acquireMock
+        .mockResolvedValueOnce({ ok: true, slotId: "slot-stale" })
+        .mockResolvedValueOnce({
+          ok: true,
+          slotId: null,
+          degraded: true,
+          reason: "queue-timeout",
+        })
+        .mockResolvedValueOnce({ ok: true, slotId: "slot-new" });
+      await before({}, makeCtx()); // stack: [slot-stale]
+      await before({}, makeCtx()); // stack: [slot-stale, null]  (degraded)
+      await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+      await before({}, makeCtx());
+      // the old bottom-anchored while-loop STOPPED at the null and leaked
+      // slot-stale for the life of the process — the in-place scan frees it
+      expect(releaseMock).toHaveBeenCalledWith("slot-stale");
+      expect(acquireMock).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a FAILED release is retried, parked, and drained by a later sweep (no live-pid orphan)", async () => {
+    vi.useFakeTimers();
+    try {
+      const { before, settled } = setup();
+      acquireMock.mockResolvedValue({ ok: true, slotId: "slot-x" });
+      await before({}, makeCtx());
+      // every release attempt fails (locked RMW failure reported as false)
+      releaseMock.mockResolvedValue(false);
+      const settling = settled({});
+      await vi.advanceTimersByTimeAsync(5000); // drain the retry backoffs
+      await settling;
+      // initial attempt + 3 retries + the settle's own trailing sweep,
+      // all failed → parked for a later sweep
+      expect(releaseMock).toHaveBeenCalledTimes(5);
+      // the next sweep (any settle) retries the parked release — now OK
+      releaseMock.mockResolvedValue(true);
+      await settled({});
+      expect(releaseMock).toHaveBeenLastCalledWith("slot-x");
+      // and parked no longer: a third sweep must NOT release it again
+      const calls = releaseMock.mock.calls.length;
+      await settled({});
+      expect(releaseMock).toHaveBeenCalledTimes(calls);
     } finally {
       vi.useRealTimers();
     }

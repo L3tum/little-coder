@@ -285,7 +285,17 @@ export function acquireSlot(
 ): Promise<AcquireSlotResult>;
 
 /**
- * Release a previously acquired slot. `null`/`undefined` is a no-op.
- * NEVER throws; the dead-pid reaper is the backstop for unreleased slots.
+ * Release a previously acquired slot. `null`/`undefined` is a no-op
+ * (returns true — nothing to hold).
+ *
+ * NEVER throws; failures are REPORTED, not swallowed: `true` = the state
+ * file is in the released state (entry removed or already absent),
+ * `false` = the locked RMW failed and the entry may still be on disk.
+ * A false entry is owned by THIS live pid, so the dead-pid reaper can
+ * never reclaim it — slot-tracking callers must retry (the concurrency
+ * extension parks failed releases and sweeps); callers that ignore the
+ * result rely on process-death reaping as the backstop.
  */
-export function releaseSlot(slotId: string | null | undefined): Promise<void>;
+export function releaseSlot(
+  slotId: string | null | undefined,
+): Promise<boolean>;

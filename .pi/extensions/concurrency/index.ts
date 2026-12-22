@@ -191,11 +191,117 @@ export default function (pi: ExtensionAPI) {
 
   /**
    * Release one held slot (the caller has already popped its marker).
+   *
+   * A FAILED release write matters: the entry stays on disk owned by THIS
+   * live pid while the marker is already off the stack — the dead-pid
+   * reaper waits for process death, and nothing in memory knows about the
+   * entry anymore. On a long-lived TUI that is a permanent leak (the old
+   * code swallowed the failure as "rare × rare, process death reaps it" —
+   * a TUI does not die, and the orphaned entries ate the pool cap until
+   * slots looked like "nothing ever releases"). So: retry briefly, then
+   * park in `failedReleases` for `staleSweep` to drain. Only a reported
+   * `false` counts as failure (shared-writer contract: `releaseSlot`
+   * returns false ONLY when its locked RMW failed; absence of the entry
+   * is a successful release).
    */
+  const RELEASE_RETRY_DELAYS_MS = [100, 500, 2000];
+
+  /** Retries exhausted — slot ids whose release the sweep must retry. */
+  const failedReleases: string[] = [];
+
+  /** The most recent handler ctx — the idle sweep has no event ctx. */
+  let lastCtx: ExtensionContext | undefined;
+
+  const sleep = (ms: number): Promise<void> =>
+    new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function tryReleaseSlot(slotId: string): Promise<boolean> {
+    return (await releaseSlot(slotId)) !== false;
+  }
+
   async function releaseHeldSlot(slotId: string): Promise<void> {
     repointLendableSlot(slotId);
-    await releaseSlot(slotId);
+    for (let attempt = 0; ; attempt++) {
+      if (await tryReleaseSlot(slotId)) return;
+      if (attempt >= RELEASE_RETRY_DELAYS_MS.length) break;
+      await sleep(RELEASE_RETRY_DELAYS_MS[attempt]);
+    }
+    if (!failedReleases.includes(slotId)) failedReleases.push(slotId);
   }
+
+  /**
+   * Retry every parked failed release (reverse order so a splice cannot
+   * skip an entry). Success removes it from the queue; failures stay for
+   * the next sweep — a live pid's orphaned entry is the ONE failure mode
+   * with no other recovery path short of process death, so we never give
+   * up on it.
+   */
+  async function drainFailedReleases(): Promise<void> {
+    for (let i = failedReleases.length - 1; i >= 0; i--) {
+      if (await tryReleaseSlot(failedReleases[i])) failedReleases.splice(i, 1);
+    }
+  }
+
+  const STALE_SWEEP_INTERVAL_MS = 60_000;
+  let sweeping = false;
+
+  /**
+   * Free any slot held for longer than the bound and drain failed releases.
+   * While a run streams, prompt() QUEUES a new message instead of starting
+   * a new run (isStreaming → followUp), so a fresh before_agent_start can
+   * only start while the previous run is done — a still-held slot this old
+   * therefore belongs to a run whose agent_settled never fired (the
+   * documented "skipped settle" case), not to a live run. The bound
+   * (DEFAULT_MAX_WAIT_MS = 10 min) is far above any overlapping pair's
+   * millisecond-scale acquire gap, so the overlap race is never touched.
+   *
+   * The scan covers EVERY marker, not just the stack bottom: the old
+   * bottom-anchored `while` stopped at the first null marker (a degraded
+   * run or a user-wait release), and one null at the bottom made every
+   * stale slot above it permanently unhealable — during a state-corruption
+   * storm degraded runs (null markers) are exactly what gets produced.
+   * Removal is in place: surviving markers keep their relative order, so
+   * the LIFO pops stay exact.
+   */
+  async function staleSweep(ctx?: ExtensionContext): Promise<void> {
+    if (sweeping) return;
+    sweeping = true;
+    try {
+      const ui = ctx ?? lastCtx;
+      const now = Date.now();
+      for (let i = 0; i < heldSlots.length; i++) {
+        const held = heldSlots[i];
+        if (held.slotId !== null && now - held.at > DEFAULT_MAX_WAIT_MS) {
+          heldSlots.splice(i, 1);
+          i--;
+          // Outbox: the stale run already started (its user message is
+          // persisted, so a recovery dedupe would drop it anyway) — clear
+          // the record to keep "every outboxId is explicitly cleared on
+          // every no-settle path" total; the TTL reaper is the backstop.
+          if (held.outboxId) void clearPendingPrompt(held.outboxId);
+          await releaseHeldSlot(held.slotId);
+          if (ui?.hasUI) {
+            ui.ui.notify(
+              "Concurrency: freed a slot whose run never settled (held > 10 min) — pool capacity restored.",
+              "info",
+            );
+          }
+        }
+      }
+      await drainFailedReleases();
+    } finally {
+      sweeping = false;
+    }
+  }
+
+  // An idle TUI that is never prompted again would otherwise hold a leaked
+  // slot until process death — sweep on a timer too. Unref'd: never keeps
+  // the process alive; when nothing is held the sweep is a no-op scan.
+  const staleSweepTimer = setInterval(
+    () => void staleSweep(),
+    STALE_SWEEP_INTERVAL_MS,
+  );
+  staleSweepTimer.unref?.();
 
   /**
    * The shared "queued, waiting for a free slot" notice (throttled by
@@ -235,30 +341,9 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("before_agent_start", async (event, ctx) => {
-    // Defensive self-heal: free any NON-NULL slot held for longer than the
-    // bound. While a run streams, prompt() QUEUES a new message instead of
-    // starting a new run (isStreaming → followUp), so a fresh
-    // before_agent_start can only start while the previous run is done —
-    // a still-held slot this old therefore belongs to a run whose
-    // agent_settled never fired (the documented "skipped settle" case),
-    // not to a live run. The bound (10 min) is far above any overlapping
-    // pair's millisecond-scale acquire gap, so the overlap race above is
-    // never touched by this. Stale entries can only sit at the BOTTOM of
-    // the stack (settles pop from the top), so scan from there.
-    const now = Date.now();
-    while (
-      heldSlots.length > 0 &&
-      heldSlots[0].slotId !== null &&
-      now - heldSlots[0].at > DEFAULT_MAX_WAIT_MS
-    ) {
-      const stale = heldSlots.shift();
-      // Outbox: the stale run already started (its user message is
-      // persisted, so a recovery dedupe would drop it anyway) — clear the
-      // record to keep "every outboxId is explicitly cleared on every
-      // no-settle path" total; the TTL reaper is the backstop.
-      if (stale?.outboxId) void clearPendingPrompt(stale.outboxId);
-      if (stale?.slotId) await releaseHeldSlot(stale.slotId);
-    }
+    // Defensive self-heal + failed-release drain (see staleSweep).
+    lastCtx = ctx;
+    await staleSweep(ctx);
     if (isSubagentProcess()) return;
 
     // DURABILITY (pending-prompt outbox — plans/pending-prompt-outbox.md):
@@ -342,7 +427,9 @@ export default function (pi: ExtensionAPI) {
     // 10-minute self-heal). The residual window (abort landing after this
     // check, before the handoff) is the same bounded, safe-direction case.
     if (ctx.signal?.aborted) {
-      await releaseSlot(result.slotId);
+      // A failed release here would orphan a live-pid entry with no memory
+      // trace — route it through the retry/retention path.
+      await releaseHeldSlot(result.slotId);
       // Outbox: no settle follows a skipped handoff — clear explicitly.
       if (outboxId) await clearPendingPrompt(outboxId);
       return;
@@ -439,9 +526,10 @@ export default function (pi: ExtensionAPI) {
     // "queued" working message so the run never keeps showing it.
     clearQueueWorkingMessage(ctx);
     // The run may have settled WHILE we queued (an abort landed mid-wait):
-    // the marker is popped — drop what we just took (nobody would release it).
+    // the marker is popped — drop what we just took (nobody would release
+    // it). Retried/retained: a failure here is a live-pid orphan.
     if (!heldSlots.includes(marker)) {
-      if (result.slotId !== null) await releaseSlot(result.slotId);
+      if (result.slotId !== null) await releaseHeldSlot(result.slotId);
       return;
     }
     if (result.slotId === null) {
@@ -459,12 +547,10 @@ export default function (pi: ExtensionAPI) {
     marker.slotId = result.slotId;
     marker.at = Date.now(); // keep the self-heal loop from treating it as stale
     setProcessSlotId(result.slotId);
-    // Known accepted failure mode: if the EARLIER releaseSlot's locked write
-    // had silently failed (lock exhaustion), the old entry is still in the
-    // pool and this re-acquire adds a second one — the process double-holds
-    // until process death reaps the stale entry by pid liveness. Rare ×
-    // rare; it shrinks pool capacity rather than over-admitting or hanging
-    // (same backstop class as the dead-pid reaper documented module-wide).
+    // If the EARLIER user-wait release's locked write failed, its entry is
+    // retried/retained by releaseHeldSlot's queue, so the window where this
+    // re-acquire double-holds is now seconds wide, not process-life wide —
+    // the sweep drains the old entry without waiting for pid death.
   }
 
   /**
@@ -511,9 +597,11 @@ export default function (pi: ExtensionAPI) {
         const slotId = m.slotId;
         m.slotId = null;
         call.state = "prompt-released";
-        repointLendableSlot(slotId);
-        void releaseSlot(slotId).catch(() => {
-          /* release failures degrade to over-holding — the safe direction */
+        // Retried/retained on failure (a failed write here would leak the
+        // entry for the life of a long-lived TUI — the user-wait double-
+        // hold "accepted failure mode" made permanent by process longevity).
+        void releaseHeldSlot(slotId).catch(() => {
+          /* never throws — belt only */
         });
         if (call.ctx.hasUI) {
           call.ctx.ui.notify(
@@ -593,8 +681,9 @@ export default function (pi: ExtensionAPI) {
     userWaitCalls.set(event.toolCallId, marker);
     const slotId = marker.slotId;
     marker.slotId = null;
-    repointLendableSlot(slotId);
-    await releaseSlot(slotId);
+    // Retried/retained on failure (repoint inside) — a failed write here
+    // would orphan a live-pid entry no memory trace can heal.
+    await releaseHeldSlot(slotId);
     if (ctx.hasUI) {
       ctx.ui.notify(
         `Waiting for user feedback (${toolName}) — concurrency slot released; re-acquiring when the tool returns.`,
@@ -657,6 +746,10 @@ export default function (pi: ExtensionAPI) {
     // A null marker (degraded run, or a run whose slot was released for a
     // user-wait tool and not yet re-acquired) releases nothing.
     if (held?.slotId) await releaseHeldSlot(held.slotId);
+    // Every settle is a cheap chance to free a skipped-settle slot and to
+    // retry any parked failed release (idle processes: the unref'd sweep
+    // timer covers them).
+    await staleSweep();
   });
 
   // ── crash recovery: prompts lost while queued ───────────────────────────

@@ -14,6 +14,7 @@ import {
   rmSync,
   readFileSync,
   existsSync,
+  chmodSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -647,10 +648,37 @@ describe("acquireSlot / releaseSlot", () => {
     await releaseSlot(b.slotId);
   });
 
-  it("releaseSlot(null) is a no-op (never throws)", async () => {
-    await expect(releaseSlot(null)).resolves.toBeUndefined();
-    await expect(releaseSlot(undefined)).resolves.toBeUndefined();
+  it("releaseSlot(null) is a no-op (never throws) and reports RELEASED", async () => {
+    await expect(releaseSlot(null)).resolves.toBe(true);
+    await expect(releaseSlot(undefined)).resolves.toBe(true);
   });
+
+  it("releaseSlot REPORTS the release: true on removal (and on an already-absent entry), false on a failed write — a live pid's orphaned entry has no other recovery and callers must retry", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    expect(await releaseSlot(a.slotId)).toBe(true);
+    // releasing an entry that is gone IS the released state
+    expect(await releaseSlot(a.slotId)).toBe(true);
+    // failure injection: the state dir unwritable → the locked RMW fails
+    // (lockfile cannot be created) → the caller learns the entry may still
+    // be on disk instead of it silently leaking for the life of the pid.
+    const b = await acquireSlot();
+    expect(b.slotId).toBeTruthy();
+    const dir = concurrencyStatePath().slice(
+      0,
+      concurrencyStatePath().lastIndexOf("/"),
+    );
+    chmodSync(dir, 0o500);
+    let reported;
+    try {
+      reported = await releaseSlot(b.slotId);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(reported).toBe(false);
+    // and the same release succeeds once the failure clears (retry works)
+    expect(await releaseSlot(b.slotId)).toBe(true);
+  }, 15000);
 
   it("malformed state file SELF-HEALS: the acquire succeeds and rewrites valid state (a truncated file must never brick the feature)", async () => {
     writeRaw(concurrencyStatePath(), "{not-json");
