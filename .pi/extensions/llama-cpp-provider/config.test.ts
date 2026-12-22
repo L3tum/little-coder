@@ -227,30 +227,33 @@ describe("loadProviders (filesystem)", () => {
   });
 });
 
-describe("shipped models.json", () => {
+describe("no shipped catalog (the user file is the only source)", () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const pkgRoot = resolve(here, "..", "..", "..");
 
-  it("registers lmstudio/local-model on http://127.0.0.1:1234/v1", () => {
+  it("ships no package-root models.json, and reports it as missing", () => {
+    // Guards the removal: a re-added package catalog would silently win over a
+    // user's own provider set for any key they forgot to redeclare.
+    expect(existsSync(join(pkgRoot, "models.json"))).toBe(false);
     const result = loadProviders(pkgRoot, {});
-    const lmstudio = result.providers.lmstudio;
-    expect(
-      lmstudio,
-      "lmstudio provider should be present in shipped models.json",
-    ).toBeDefined();
-    expect(lmstudio.baseUrl).toBe("http://127.0.0.1:1234/v1");
-    expect(lmstudio.api).toBe("openai-completions");
-    expect(lmstudio.apiKey).toBe("LMSTUDIO_API_KEY");
-    expect(lmstudio.models.find((m) => m.id === "local-model")).toBeDefined();
+    expect(result.providers).toEqual({});
+    const pkgSource = result.sources.find(
+      (s) => s.path === join(pkgRoot, "models.json"),
+    );
+    expect(pkgSource?.status).toBe("missing");
   });
 
-  it("still registers llamacpp and ollama alongside lmstudio", () => {
-    const result = loadProviders(pkgRoot, {});
-    expect(Object.keys(result.providers).sort()).toEqual([
-      "llamacpp",
-      "lmstudio",
-      "ollama",
-    ]);
+  it("a base-URL env var alone registers nothing (it patches, never creates)", () => {
+    // The sharp edge of removing the shipped file: LLAMACPP_BASE_URL used to
+    // rewrite an entry the package provided. With nothing shipped, env alone
+    // is not a working configuration -- a models file is required.
+    const result = loadProviders(pkgRoot, {
+      LLAMACPP_BASE_URL: "http://127.0.0.1:9999/v1",
+    });
+    expect(result.providers).toEqual({});
+    expect(
+      applyEnvOverrides({}, { LLAMACPP_BASE_URL: "http://h:1/v1" }),
+    ).toEqual({});
   });
 });
 
@@ -673,10 +676,17 @@ describe("ctx probe cache", () => {
 // ── index.ts probe flow (integration, stubbed fetch) ────────────────────────
 
 describe("llama-cpp-provider extension probe flow", () => {
-  const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+  // No catalog ships with the package any more, so the extension reads ONLY
+  // the user file. These tests therefore point LITTLE_CODER_MODELS_FILE at a
+  // temp catalog they own: neither a repo-root file nor the developer's real
+  // ~/.config/little-coder/models.json may decide these expectations.
+  const TEST_BASE_URL = "http://127.0.0.1:8888/v1";
+  const TEST_CTX = sampleProvider(TEST_BASE_URL, "m").models[0].contextWindow;
   let cacheDir: string;
+  let catalogDir: string;
   const savedEnv: Record<string, string | undefined> = {};
   const ENV_KEYS = [
+    "LITTLE_CODER_MODELS_FILE",
     "XDG_CACHE_HOME",
     "LITTLE_CODER_NO_CTX_PROBE",
     "LITTLE_CODER_LLAMACPP_PROPS_URL",
@@ -688,11 +698,19 @@ describe("llama-cpp-provider extension probe flow", () => {
 
   beforeEach(() => {
     cacheDir = mkdtempSync(join(tmpdir(), "lc-probe-flow-"));
+    catalogDir = mkdtempSync(join(tmpdir(), "lc-probe-catalog-"));
     for (const k of ENV_KEYS) {
       savedEnv[k] = process.env[k];
       delete process.env[k];
     }
     process.env.XDG_CACHE_HOME = cacheDir;
+    writeFileSync(
+      join(catalogDir, "models.json"),
+      JSON.stringify({
+        providers: { llamacpp: sampleProvider(TEST_BASE_URL, "test-model") },
+      }),
+    );
+    process.env.LITTLE_CODER_MODELS_FILE = join(catalogDir, "models.json");
   });
 
   afterEach(() => {
@@ -701,6 +719,7 @@ describe("llama-cpp-provider extension probe flow", () => {
       else process.env[k] = savedEnv[k]!;
     }
     rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(catalogDir, { recursive: true, force: true });
     vi.unstubAllGlobals();
   });
 
@@ -718,8 +737,7 @@ describe("llama-cpp-provider extension probe flow", () => {
 
   it("fresh cache: registers the cached window WITHOUT awaiting the network", async () => {
     // Pre-seed a fresh cache for the shipped llamacpp baseUrl.
-    const { providers } = loadProviders(pkgRoot);
-    const baseUrl = providers.llamacpp.baseUrl;
+    const baseUrl = TEST_BASE_URL;
     writeCtxProbeCache(baseUrl, 999999, { probedAt: Date.now() });
 
     // A fetch that NEVER resolves: if the extension awaited it, this test
@@ -732,8 +750,7 @@ describe("llama-cpp-provider extension probe flow", () => {
   });
 
   it("fresh cache: registers the cached window, fires exactly ONE background re-probe (never awaited); the fresh result applies to the NEXT launch", async () => {
-    const { providers } = loadProviders(pkgRoot);
-    const baseUrl = providers.llamacpp.baseUrl;
+    const baseUrl = TEST_BASE_URL;
     writeCtxProbeCache(baseUrl, 999999, { probedAt: Date.now() }); // fresh cache
 
     let fetchCalls = 0;
@@ -757,8 +774,7 @@ describe("llama-cpp-provider extension probe flow", () => {
   });
 
   it("stale cache: forces an AWAITED re-probe before use; on failure keeps the stale window and tracks the failure", async () => {
-    const { providers } = loadProviders(pkgRoot);
-    const baseUrl = providers.llamacpp.baseUrl;
+    const baseUrl = TEST_BASE_URL;
     writeCtxProbeCache(baseUrl, 424242, { probedAt: 0 }); // probedAt = 0 → stale
 
     let fetchCalls = 0;
@@ -782,8 +798,7 @@ describe("llama-cpp-provider extension probe flow", () => {
   });
 
   it("LITTLE_CODER_CTX_PROBE_TIMEOUT_MS reaches the warm re-probe (now awaited for a stale cache)", async () => {
-    const { providers } = loadProviders(pkgRoot);
-    const baseUrl = providers.llamacpp.baseUrl;
+    const baseUrl = TEST_BASE_URL;
     writeCtxProbeCache(baseUrl, 424242, { probedAt: 0 }); // stale → warm re-probe (awaited)
     process.env.LITTLE_CODER_CTX_PROBE_TIMEOUT_MS = "10";
 
@@ -815,9 +830,8 @@ describe("llama-cpp-provider extension probe flow", () => {
   });
 
   it("no cache + failing fetch: keeps the declared window and writes no cache", async () => {
-    const { providers } = loadProviders(pkgRoot);
-    const baseUrl = providers.llamacpp.baseUrl;
-    const declared = providers.llamacpp.models[0].contextWindow;
+    const baseUrl = TEST_BASE_URL;
+    const declared = TEST_CTX;
 
     const failing = (async () => {
       throw new Error("ECONNREFUSED");
@@ -828,8 +842,7 @@ describe("llama-cpp-provider extension probe flow", () => {
   });
 
   it("no cache + successful probe: registers probed window and writes the cache", async () => {
-    const { providers } = loadProviders(pkgRoot);
-    const baseUrl = providers.llamacpp.baseUrl;
+    const baseUrl = TEST_BASE_URL;
 
     const good = (async () =>
       okRes({
@@ -847,8 +860,7 @@ describe("llama-cpp-provider extension probe flow", () => {
   });
 
   it("LITTLE_CODER_NO_CTX_PROBE=1 skips the cache read entirely", async () => {
-    const { providers } = loadProviders(pkgRoot);
-    const baseUrl = providers.llamacpp.baseUrl;
+    const baseUrl = TEST_BASE_URL;
     writeCtxProbeCache(baseUrl, 999999, { probedAt: Date.now() });
     process.env.LITTLE_CODER_NO_CTX_PROBE = "1";
 
@@ -856,7 +868,7 @@ describe("llama-cpp-provider extension probe flow", () => {
       new Promise<Response>(() => {})) as unknown as typeof fetch;
     const registered = await runExtension(neverResolving);
     expect(registered.llamacpp.models[0].contextWindow).toBe(
-      providers.llamacpp.models[0].contextWindow, // declared, not cached
+      TEST_CTX, // declared, not cached
     );
   });
 });

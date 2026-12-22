@@ -198,7 +198,7 @@ childIds: WeakMap}`), so the preload, every extension, and `/memory` see ONE
   key pi-core never reads). A larger fixed override (e.g. 20480) was
   considered and rejected: pi-core compacts at
   `contextWindow - reserveTokens`, so 20480 forces compaction at ~12.3k
-  tokens on the 32k-window profiles in `models.json` (~37% of the
+  tokens on a 32k-window local model (~37% of the
   window), while the protected summary write is capped at
   `min(0.8 × reserve, model.maxTokens)` (≤ 8192 for every model here) —
   the extra reserve buys nothing. 16384 keeps compaction headroom for

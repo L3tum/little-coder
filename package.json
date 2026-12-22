@@ -37,7 +37,6 @@
     ".pi/extensions/",
     "!/.pi/extensions/powerline-footer-unified/package.json",
     ".pi/settings.json",
-    "models.json",
     "LICENSE",
     "NOTICE",
     "README.md",

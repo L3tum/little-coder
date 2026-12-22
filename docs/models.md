@@ -1,36 +1,49 @@
 # Configuring models
 
-How little-coder registers model providers and how per-model profiles are resolved. The package ships a model catalog; a user override file replaces it per provider, and profiles in `settings.json` tune registered models without registering anything.
+How little-coder registers model providers and how per-model profiles are resolved. Your model file is the whole catalog — the package ships none — and profiles in `settings.json` tune registered models without registering anything.
 
 Overview and quick start: [README — Configuring models](../README.md#configuring-models).
 
-The shipped model list lives in **`models.json`** at the package root. The `llama-cpp-provider` extension reads it at startup and registers each provider via pi's `registerProvider()`. Editing this file in your global install **does** take effect — but it's overwritten on the next `npm install -g github:L3tum/little-coder`, so for anything you want to keep, use a user override file instead.
+## The model file
 
-User override resolution (first match wins):
+The `llama-cpp-provider` extension reads one file at startup and registers every provider in it via pi's `registerProvider()`. Nothing ships at the package root any more, so there is no install-time copy to edit, no copy for `npm install -g` to overwrite, and no package provider that survives behind your back.
+
+Resolution order (one file wins outright; nothing merges across paths):
 
 1. `$LITTLE_CODER_MODELS_FILE` — explicit path, useful for ad-hoc tests.
-2. `$XDG_CONFIG_HOME/little-coder/models.json`
+2. `$XDG_CONFIG_HOME/little-coder/models.json` — chosen whenever `XDG_CONFIG_HOME` is set. It does **not** fall through to `~/.config` if that path is missing, so either leave `XDG_CONFIG_HOME` unset or put the file where it points.
 3. `~/.config/little-coder/models.json`
 
-Merge semantics: each top-level provider key in your override file **fully replaces** the same key in the shipped `models.json`. Providers only in your file are added; providers only in the shipped file are kept. (We don't deep-merge per-model fields — you redeclare the whole provider entry, which avoids "your override silently inherited new fields from a future package release" surprises.)
+If no file is found, the extension logs `[llama-cpp-provider] no providers loaded — checked: <paths and their status>` and registers nothing. pi's own cloud providers (Anthropic, OpenAI, Google, AWS Bedrock) are unaffected; `llamacpp/…`, `ollama/…` and `lmstudio/…` only exist if you declare them.
 
-Example — switch the llama.cpp port and bump `Qwen-3.8-27B` to a 150K context, leave ollama untouched:
+**No deep-merge, per provider or per model.** Each top-level provider key you write is taken verbatim; there is no shipped entry underneath it to inherit fields from, and no provider you omitted gets invented. To run two local servers, declare two provider keys.
+
+Example — one llama.cpp server with the two models little-coder is tuned for, on a non-default port:
 
 ```json
 {
   "providers": {
     "llamacpp": {
       "api": "openai-completions",
-      "baseUrl": "http://127.0.0.1:1234/v1",
+      "baseUrl": "http://127.0.0.1:8888/v1",
       "apiKey": "LLAMACPP_API_KEY",
       "models": [
         {
           "id": "Qwen-3.8-27B",
-          "name": "Qwen3.8-27B (local llama.cpp, 150K)",
+          "name": "Qwen3.8-27B (local llama.cpp, 64K)",
           "reasoning": true,
-          "input": ["text"],
-          "contextWindow": 150000,
-          "maxTokens": 4096,
+          "input": ["text", "image"],
+          "contextWindow": 65536,
+          "maxTokens": 0,
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        },
+        {
+          "id": "Qwen-3.8-Flash-Next",
+          "name": "Qwen3.8-Flash-Next (local llama.cpp, 128K)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 131072,
+          "maxTokens": 0,
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
         }
       ]
@@ -39,8 +52,12 @@ Example — switch the llama.cpp port and bump `Qwen-3.8-27B` to a 150K context,
 }
 ```
 
-Then verify with `little-coder --list-models` — you should see your overridden entry.
+Then verify with `little-coder --list-models` — you should see `llamacpp/Qwen-3.8-27B` and `llamacpp/Qwen-3.8-Flash-Next`.
 
-`LLAMACPP_BASE_URL`, `OLLAMA_BASE_URL`, and `LMSTUDIO_BASE_URL` env vars still beat both files for those three providers. A remote host can be set via the provider's `baseUrl` in `models.json` (or a user override file).
+`LLAMACPP_BASE_URL`, `OLLAMA_BASE_URL` and `LMSTUDIO_BASE_URL` replace the `baseUrl` of those three providers for a single run. They patch an entry your file already declared and never create one: with no file, setting `LLAMACPP_BASE_URL` alone registers nothing.
+
+**Provider names are load-bearing.** Three ids — `llamacpp`, `ollama`, `lmstudio` — are recognised as local servers, which is what makes `max_tokens: 0` mean "no output cap, let the server clamp". A provider declared under any other name (`vllm`, `llama-swap`, a per-host key) is treated as remote: its profiles miss, and `max_tokens: 0` falls back to "inject no cap" instead of the local path. Name local servers with one of the three.
+
+A live llama.cpp server also gets its `contextWindow` probed at startup (`GET /props` next to the `/v1` root, cached between launches, and the probed number **replaces** the one you wrote). Set `LITTLE_CODER_NO_CTX_PROBE=1` to skip the probe and pin your declared window; `LITTLE_CODER_CTX_PROBE_TIMEOUT_MS` bounds the request.
 
 `.pi/settings.json` is a separate concern: it controls per-model **profiles** (context_limit, temperature, max_tokens, benchmark_overrides) referenced by the `<provider>/<id>` key. Profiles don't register or describe models — they only tune how little-coder runs against models that are already registered. A profile's `max_tokens` is applied to the outgoing request (capped by the model's registered context window); `max_tokens: 0` disables the output cap **on local servers** (llama.cpp/ollama/lmstudio — the server clamps to the remaining context). On a remote provider `max_tokens: 0` simply omits the cap (the model catalog default applies — remote APIs reject the unlimited sentinel). Profiles resolve from the package default, your per-user `~/.pi/agent/settings.json`, and the per-repo `.pi/settings.json` (repo wins). A profile's `max_tokens` caps TOTAL output tokens — unlike the removed `thinking_budget` field, it does not separately cap the reasoning stream: there is no thinking-specific guard anymore.

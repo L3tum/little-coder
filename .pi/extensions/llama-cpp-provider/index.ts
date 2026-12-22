@@ -12,11 +12,13 @@ import {
 import { parseBoolean } from "../_shared/parse-boolean.ts";
 
 // Data-driven provider registration. Reads:
-//   1. <pkgRoot>/models.json                       (shipped default)
-//   2. $LITTLE_CODER_MODELS_FILE (if set), else
+//   1. $LITTLE_CODER_MODELS_FILE (if set), else
 //      $XDG_CONFIG_HOME/little-coder/models.json, else
-//      $HOME/.config/little-coder/models.json     (user override; per-provider replace)
-//   3. LLAMACPP_BASE_URL / OLLAMA_BASE_URL env    (per-provider baseUrl override)
+//      $HOME/.config/little-coder/models.json   -- the ONLY catalog: the package
+//      ships none, so llama.cpp / Ollama / LM Studio exist exactly when the
+//      user's file says they do (see docs/models.md).
+//   2. LLAMACPP_BASE_URL / OLLAMA_BASE_URL / LMSTUDIO_BASE_URL env
+//      (baseUrl override; patches a provider the file declared, never creates one)
 //
 // Issue #13: previously the model list was hardcoded here and models.json was
 // only documentation, which made any user edit a no-op until they forked.

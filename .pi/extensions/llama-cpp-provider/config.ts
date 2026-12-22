@@ -123,12 +123,14 @@ export function applyEnvOverrides(
 }
 
 /**
- * Merge: user file's providers fully replace package providers with the same
- * key. Providers only in the user file are added. Providers only in the
- * package default are kept. (We deliberately avoid deep per-model merging —
- * the user redeclares the whole provider entry if they want to change it,
- * which is far less surprising than "your override silently inherited fields
- * from a future package release.")
+ * Merge: the user file's providers fully replace lower-priority providers with
+ * the same key. Providers only in the user file are added. Providers only in
+ * the lower-priority map are kept. (We deliberately avoid deep per-model
+ * merging — the user redeclares the whole provider entry if they want to change
+ * it, which is far less surprising than "your override silently inherited fields
+ * from a future package release.". Since the package ships no catalog, the
+ * lower-priority map is normally empty and this reduces to "your file is the
+ * whole catalog"; the merge stays for callers that pass a base map.)
  */
 export function mergeProviders(
   pkgDefault: Record<string, ProviderEntry>,
@@ -139,9 +141,11 @@ export function mergeProviders(
 }
 
 /**
- * Load the package default models.json + (optionally) the user override file,
- * apply env-var baseUrl overrides for the legacy providers, and return the
- * merged provider map plus diagnostics for each source.
+ * Load the provider catalog: the user's models file (see resolveOverridePath),
+ * layered over a package-root models.json if one happens to exist at
+ * pkgRoot/models.json. The package ships none, so that source normally reports
+ * "missing". Applies env-var baseUrl overrides for the legacy providers, and
+ * returns the merged provider map plus diagnostics for each source.
  */
 export function loadProviders(
   pkgRoot: string,

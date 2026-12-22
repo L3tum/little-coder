@@ -98,7 +98,9 @@ export function resolveProfileFrom(
 }
 
 // Last-resort context window when neither an explicit profile override nor the
-// model's registered window is available (also the shipped models.json default).
+// model's registered window is available. (It matched the window the old
+// shipped models.json declared for small local models; that file is gone, so
+// this is now purely the unknown-model floor.)
 export const CONTEXT_FALLBACK = 32768;
 
 // little-coder's context budget follows the model's live registered window.
@@ -173,10 +175,13 @@ const BENCHMARK_REQUIRED_TOOLS: Record<string, string[]> = {
 // "omit the cap, catalog default applies"). See isLocalProvider below.
 export const NO_OUTPUT_LIMIT_SENTINEL = 2147483647;
 
-// Local openai-completions provider ids (the shipped providers). A static
-// set: a user-override models.json can register additional local servers
-// outside this set — for those, max_tokens: 0 degrades to "no cap injected"
-// (the catalog default), which is safe (no oversized request).
+// Local openai-completions provider ids. These are the three names the docs
+// use; nothing registers them automatically any more (the package ships no
+// models.json), so declaring a local server under any OTHER name — `vllm`,
+// `llama-swap` — lands outside this set, and there `max_tokens: 0` degrades to
+// "no cap injected" (the catalog default) instead of the local-server
+// unlimited path. Safe, but not what the author usually means: name local
+// providers llamacpp / ollama / lmstudio.
 export const LOCAL_OPENAI_COMPLETION_PROVIDERS = new Set([
   "llamacpp",
   "ollama",

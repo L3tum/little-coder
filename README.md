@@ -123,19 +123,21 @@ export OLLAMA_API_KEY=noop
 export LMSTUDIO_API_KEY=noop
 ```
 
-`LLAMACPP_BASE_URL`, `OLLAMA_BASE_URL` and `LMSTUDIO_BASE_URL` override the defaults (`http://127.0.0.1:8888/v1`, `http://127.0.0.1:11434/v1`, `http://127.0.0.1:1234/v1`); a remote host can also be set through a provider's `baseUrl` in `models.json` ([docs/models.md](./docs/models.md)).
+`baseUrl` comes from your own model file ([Configuring models](#configuring-models)); the conventional ports are `http://127.0.0.1:8080/v1` for llama.cpp, `http://127.0.0.1:11434/v1` for Ollama and `http://127.0.0.1:1234/v1` for LM Studio. `LLAMACPP_BASE_URL`, `OLLAMA_BASE_URL` and `LMSTUDIO_BASE_URL` replace that `baseUrl` for a one-off run — for a provider your file already declares.
 
 For cloud providers, set the standard env (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.) and pi will discover it.
 
 ## Configuring models
 
-The shipped model list lives in **`models.json`** at the package root: the `llama-cpp-provider` extension reads it at startup and registers each provider through pi's `registerProvider()`. Editing the copy in your global install works, but it is overwritten on the next install, so keep anything you want to keep in a user override file (first match wins):
+little-coder ships **no model catalog** — yours is the only one there is. The `llama-cpp-provider` extension reads the first path below at startup and registers each provider through pi's `registerProvider()`:
 
 1. `$LITTLE_CODER_MODELS_FILE` — explicit path, useful for ad-hoc tests.
-2. `$XDG_CONFIG_HOME/little-coder/models.json`
+2. `$XDG_CONFIG_HOME/little-coder/models.json` — used whenever `XDG_CONFIG_HOME` is set, even if that file does not exist.
 3. `~/.config/little-coder/models.json`
 
-An override **replaces the whole provider key** it repeats — there is no per-model deep-merge, so a provider you do not name is untouched. `LLAMACPP_BASE_URL`, `OLLAMA_BASE_URL`, and `LMSTUDIO_BASE_URL` still beat both files, and `little-coder --list-models` shows which won.
+**No file, no local providers.** pi registers its own cloud providers (Anthropic, OpenAI, Google, AWS Bedrock); `llamacpp/…`, `ollama/…` and `lmstudio/…` exist only because your file declares them. With nothing to read, the extension logs `[llama-cpp-provider] no providers loaded — checked: …` and starts with no local model at all. A minimal catalog is a dozen lines — [docs/models.md](./docs/models.md) has one to copy.
+
+Your file is the whole catalog, so there is no package list to inherit from and none to fight with. `LLAMACPP_BASE_URL`, `OLLAMA_BASE_URL` and `LMSTUDIO_BASE_URL` replace the `baseUrl` of a provider your file already declares (they never create one), and `little-coder --list-models` shows what registered.
 
 `.pi/settings.json` is a separate concern: it holds per-model **profiles** (`context_limit`, `temperature`, `max_tokens`, `benchmark_overrides`) that tune models which are already registered, resolved repo > user > package. The worked example, the merge rules, and what `max_tokens: 0` does on a local server versus a remote one: [docs/models.md](./docs/models.md).
 
