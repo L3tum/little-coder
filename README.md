@@ -6,6 +6,7 @@
 
 ## Highlights
 
+- Optional compiled runtime -- `little-coder-bolt` boots the same extensions on [Pi-Bolt](https://github.com/opensec-git/Pi-Bolt), a build of pi compiled ahead of time; `scripts/compile-pi-bolt.sh` bakes this repo's extensions in alongside it, so 52 of the 53 run as machine code. On one linux-x64 host that took extension load from ~6.3 s to ~430 ms cold, and ~402 ms to ~127 ms warm. Those two pairs are the stock Pi-Bolt binary vs the compiled Pi-Bolt build, so Pi on Node sits above the ~6.3 s figure (it additionally pays for a V8 isolate and the bundle import), not below it. Opt-in second command: the Node launcher is unchanged, and the binary is a separate download (`scripts/fetch-pi-bolt.sh`; ~246 MB on disk, +~300 MB once compiled in; linux-x64 + arm64, Apple-silicon macOS). Re-run the compile step after editing an extension. Numbers, setup and the known gaps (child-process visibility, the V8 heap cap): [docs/pi-bolt-experimental.md](./docs/pi-bolt-experimental.md)
 - Built on [pi](https://pi.dev) as the minimal core -- supports any pi extensions for customization
 - Efficient System Prompt -- standard system prompt [AGENTS.md](./AGENTS.md) clocks in at only ~3000 characters, including dynamic steering. At ~4 characters per token, that's only ~750 tokens!
 - Subagent support -- Select the model (`/subagent-model [subagent] [model]` or for all subagents `/subagent-model-all [model]`) and improve your context efficiency
