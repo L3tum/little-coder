@@ -539,6 +539,63 @@ function makeCtx(
   return { ctx, notifications, cwd, widgetCalls, statusCalls, workingMessages };
 }
 
+/**
+ * The 7 themed reviewers and the canned report each returns. One place because
+ * the same list was copy-pasted SIX times (twice as an identical 7-key output
+ * map, four times as a bare name array): adding a theme to the driver meant
+ * hunting six fixture sites, and a theme added to one copy and not the others
+ * silently narrowed the coverage.
+ */
+const THEMED_OUTPUTS: Record<string, string> = {
+  "REVIEW-SECURITY": "SEC-OUT",
+  "REVIEW-ARCHITECTURE": "ARCH-OUT",
+  "REVIEW-TESTS": "TESTS-OUT",
+  "REVIEW-BUGS": "BUGS-OUT",
+  "REVIEW-PERFORMANCE": "PERF-OUT",
+  "REVIEW-LINTING": "LINT-OUT",
+  "REVIEW-PONYTAIL": "PON-OUT",
+};
+const THEMED_NAMES = Object.keys(THEMED_OUTPUTS);
+
+/**
+ * Pin the delegation sidecar root under the per-test temp $HOME.
+ *
+ * Why it exists: os.homedir() ignores $HOME on win32, so a homedir-based
+ * sidecar root would write into the REAL user's home while the assertions read
+ * the temp dir. vi.unstubAllEnvs() in the global afterEach restores it. The
+ * global beforeEach calls this for every suite now — three describes used to
+ * re-pin it each with its own explanation of the same two facts, and a fourth
+ * suite had to know to copy one of them.
+ */
+function pinDelegationsRoot(): void {
+  vi.stubEnv(
+    "LITTLE_CODER_DELEGATIONS_DIR",
+    join(process.env.HOME as string, ".little-coder", "delegations"),
+  );
+}
+
+/** One session's sidecar root (after pinDelegationsRoot has run). */
+function delegationsRootOf(sessionId: string): string {
+  return join(process.env.LITTLE_CODER_DELEGATIONS_DIR as string, sessionId);
+}
+
+/** The ONE run marker a single-pipeline test should have left behind. */
+function readSoleRunState(sessionId: string): Record<string, unknown> {
+  const dir = delegationsRootOf(sessionId);
+  // One run dir per test (only the marker lives there — the (mock) child
+  // writes no transcript files).
+  const runs = fs.readdirSync(dir);
+  expect(runs).toHaveLength(1);
+  return JSON.parse(fs.readFileSync(join(dir, runs[0], "state.json"), "utf-8"));
+}
+
+/** The ledger entries the host received, in the order they were appended. */
+function runStateEntriesOf(appendEntry: ReturnType<typeof vi.fn>): any[] {
+  return (appendEntry.mock.calls as unknown[][])
+    .filter((c) => c[0] === "pipeline:run-state")
+    .map((c) => c[1]);
+}
+
 beforeEach(() => {
   // Fresh module state per test, and no ambient subagent markers: the
   // /deep-plan handler is interactive-only and bails when these are set —
@@ -560,6 +617,8 @@ beforeEach(() => {
   // the "pipeline agent overrides" describe redirects HOME again per test.
   vi.stubEnv("HOME", makeTempCwd());
   vi.stubEnv("PI_CODING_AGENT_DIR", "");
+  // The sidecar root follows the temp HOME (see pinDelegationsRoot).
+  pinDelegationsRoot();
   __resetSettingsCache();
 });
 
@@ -2022,24 +2081,7 @@ describe("detection-phase zero verdict (work-evidence gate)", () => {
   const CLEAN_README =
     "## README Review Report\n\n### Findings\n(none)\n\nFindings: 0";
 
-  beforeEach(() => {
-    vi.stubEnv(
-      "LITTLE_CODER_DELEGATIONS_DIR",
-      join(process.env.HOME as string, ".little-coder", "delegations"),
-    );
-  });
-
-  function readState(): Record<string, unknown> {
-    const dir = join(
-      process.env.LITTLE_CODER_DELEGATIONS_DIR as string,
-      SESSION_ID,
-    );
-    const runs = fs.readdirSync(dir);
-    expect(runs).toHaveLength(1);
-    return JSON.parse(
-      fs.readFileSync(join(dir, runs[0], "state.json"), "utf-8"),
-    );
-  }
+  const readState = (): Record<string, unknown> => readSoleRunState(SESSION_ID);
 
   it("/deslop: a zero backed by a scan exits early, closes ok, and says what it did", async () => {
     runnerState.output["REVIEW-SLOP"] = CLEAN_SLOP;
@@ -2487,15 +2529,7 @@ describe("parseFindingsCount", () => {
 });
 
 describe("/review programmatic pipeline", () => {
-  const THEMES: Record<string, string> = {
-    "REVIEW-SECURITY": "SEC-OUT",
-    "REVIEW-ARCHITECTURE": "ARCH-OUT",
-    "REVIEW-TESTS": "TESTS-OUT",
-    "REVIEW-BUGS": "BUGS-OUT",
-    "REVIEW-PERFORMANCE": "PERF-OUT",
-    "REVIEW-LINTING": "LINT-OUT",
-    "REVIEW-PONYTAIL": "PON-OUT",
-  };
+  const THEMES = THEMED_OUTPUTS;
 
   it("runs 1 explore + 7 themed reviewers + 1 synthesis; every reviewer task carries the explore report; message is the synthesis report", async () => {
     Object.assign(runnerState.output, THEMES);
@@ -2806,15 +2840,10 @@ describe("/review-quick programmatic pipeline", () => {
 });
 
 describe("/review with a focus argument (the former /review-focused)", () => {
-  const FOCUSED_THEMES: Record<string, string> = {
-    "REVIEW-SECURITY": "SEC-OUT",
-    "REVIEW-ARCHITECTURE": "ARCH-OUT",
-    "REVIEW-TESTS": "TESTS-OUT",
-    "REVIEW-BUGS": "BUGS-OUT",
-    "REVIEW-PERFORMANCE": "PERF-OUT",
-    "REVIEW-LINTING": "LINT-OUT",
-    "REVIEW-PONYTAIL": "PON-OUT",
-  };
+  // The SAME reviewer set as /review — that identity is the point of the
+  // focused variant, and it used to be spelled out as two byte-identical maps,
+  // so a theme could be added to one and missed in the other.
+  const FOCUSED_THEMES = THEMED_OUTPUTS;
 
   it("runs the SAME 7 themed reviewers + synthesis as /review, with the focus threaded into every task", async () => {
     Object.assign(runnerState.output, FOCUSED_THEMES);
@@ -2960,13 +2989,7 @@ describe("pipeline live progress panel", () => {
     expect(lines[0]).toContain("all 9 phases done");
     for (const name of [
       "REVIEW-EXPLORE",
-      "REVIEW-SECURITY",
-      "REVIEW-ARCHITECTURE",
-      "REVIEW-TESTS",
-      "REVIEW-BUGS",
-      "REVIEW-PERFORMANCE",
-      "REVIEW-LINTING",
-      "REVIEW-PONYTAIL",
+      ...THEMED_NAMES,
       "REVIEW-SYNTHESIS",
     ]) {
       expect(
@@ -2977,15 +3000,7 @@ describe("pipeline live progress panel", () => {
   });
 
   it("/review: the widget is still cleared when every theme fails (early return)", async () => {
-    for (const name of [
-      "REVIEW-SECURITY",
-      "REVIEW-ARCHITECTURE",
-      "REVIEW-TESTS",
-      "REVIEW-BUGS",
-      "REVIEW-PERFORMANCE",
-      "REVIEW-LINTING",
-      "REVIEW-PONYTAIL",
-    ]) {
+    for (const name of THEMED_NAMES) {
       runnerState.fail.add(name);
     }
     const { handlers } = await makePi();
@@ -3166,10 +3181,9 @@ describe("/review-project programmatic pipeline", () => {
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
     // The ledger records the run as FAILED (that status is what
     // /pipeline-resume offers to continue from).
-    const end = (appendEntry.mock.calls as unknown[][])
-      .filter((c) => c[0] === "pipeline:run-state")
-      .map((c) => c[1] as any)
-      .find((e) => e.phase === "end");
+    const end = runStateEntriesOf(appendEntry).find(
+      (e: any) => e.phase === "end",
+    );
     expect(end).toMatchObject({ status: "failed" });
   });
 });
@@ -3469,15 +3483,7 @@ describe("pipeline fan-out bounding", () => {
   // each slot is a full pi process, so the default stays conservative and
   // the setting is the only way to widen (or narrow) the fan-out.
   const seedThemeOutputs = () => {
-    for (const n of [
-      "REVIEW-SECURITY",
-      "REVIEW-ARCHITECTURE",
-      "REVIEW-TESTS",
-      "REVIEW-BUGS",
-      "REVIEW-PERFORMANCE",
-      "REVIEW-LINTING",
-      "REVIEW-PONYTAIL",
-    ]) {
+    for (const n of THEMED_NAMES) {
       runnerState.output[n] = "ok";
     }
     runnerState.output["REVIEW-SYNTHESIS"] = "synth";
@@ -3740,47 +3746,15 @@ describe("pipeline run ledger (custom entries + state.json marker)", () => {
   // The sidecar root resolves through delegationsRoot(), which honors
   // LITTLE_CODER_DELEGATIONS_DIR. Pinning the tree under the temp $HOME keeps
   // the state.json marker (written by the real pipeline) and the test's
-  // readState()/delegationsDir() in agreement on EVERY platform — on win32
+  // readState() in agreement on EVERY platform — on win32
   // os.homedir() ignores $HOME, so a homedir-based root would write into the
-  // real user's home; the env override points it at the temp dir instead.
+  // real user's home; the global beforeEach pins the env override (see
+  // pinDelegationsRoot) for every suite now.
   const SESSION_ID = "ledger-sess-123";
-  const THEMES = [
-    "REVIEW-SECURITY",
-    "REVIEW-ARCHITECTURE",
-    "REVIEW-TESTS",
-    "REVIEW-BUGS",
-    "REVIEW-PERFORMANCE",
-    "REVIEW-LINTING",
-    "REVIEW-PONYTAIL",
-  ];
+  const THEMES = THEMED_NAMES;
 
-  beforeEach(() => {
-    // The global beforeEach already redirected $HOME to a fresh temp dir; pin
-    // the sidecar root under it so the marker + assertions agree on win32 too.
-    // vi.unstubAllEnvs() in the global afterEach restores it (same as $HOME).
-    vi.stubEnv(
-      "LITTLE_CODER_DELEGATIONS_DIR",
-      join(process.env.HOME as string, ".little-coder", "delegations"),
-    );
-  });
-
-  function delegationsDir(): string {
-    return join(process.env.LITTLE_CODER_DELEGATIONS_DIR as string, SESSION_ID);
-  }
-  function readState(): Record<string, unknown> {
-    // One run dir per test run (only the marker lives there — the (mock)
-    // child writes no transcript files).
-    const runs = fs.readdirSync(delegationsDir());
-    expect(runs).toHaveLength(1);
-    return JSON.parse(
-      fs.readFileSync(join(delegationsDir(), runs[0], "state.json"), "utf-8"),
-    );
-  }
-  function runStateEntries(appendEntry: ReturnType<typeof vi.fn>): any[] {
-    return (appendEntry.mock.calls as unknown[][])
-      .filter((c) => c[0] === "pipeline:run-state")
-      .map((c) => c[1]);
-  }
+  const readState = (): Record<string, unknown> => readSoleRunState(SESSION_ID);
+  const runStateEntries = runStateEntriesOf;
 
   it("deep-plan: start + one entry per phase + end, in order; state.json running -> ok", async () => {
     runnerState.output["COMPOSE"] = "FINAL-SPEC";
@@ -4313,17 +4287,7 @@ describe("pipeline helpers (direct unit tests)", () => {
 describe("/pipeline-resume command", () => {
   const SESSION_ID = "resume-sess-900";
 
-  beforeEach(() => {
-    // Pin the sidecar tree under the temp $HOME (same pattern as the run
-    // ledger describe — win32's homedir ignores $HOME).
-    vi.stubEnv(
-      "LITTLE_CODER_DELEGATIONS_DIR",
-      join(process.env.HOME as string, ".little-coder", "delegations"),
-    );
-  });
-
-  const sessionDir = (): string =>
-    join(process.env.LITTLE_CODER_DELEGATIONS_DIR as string, SESSION_ID);
+  const sessionDir = (): string => delegationsRootOf(SESSION_ID);
 
   function seedRunCtx(
     runId: string,
@@ -4764,13 +4728,7 @@ describe("/pipeline-resume command", () => {
     // The explore is REUSED (no scout spawn) — only the 7 themes + synthesis
     // run, and every re-run theme carries the SAVED orientation report.
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
-      "REVIEW-SECURITY",
-      "REVIEW-ARCHITECTURE",
-      "REVIEW-TESTS",
-      "REVIEW-BUGS",
-      "REVIEW-PERFORMANCE",
-      "REVIEW-LINTING",
-      "REVIEW-PONYTAIL",
+      ...THEMED_NAMES,
       "REVIEW-SYNTHESIS",
     ]);
     for (const c of runnerState.calls) {
