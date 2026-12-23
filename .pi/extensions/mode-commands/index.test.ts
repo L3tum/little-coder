@@ -3044,8 +3044,7 @@ describe("pipeline live progress panel", () => {
       agent,
       "task",
       new AbortController(),
-      false,
-      (line) => seen.push(line),
+      { announce: false, onActivity: (line) => seen.push(line) },
     );
     expect(outcome.ok).toBe(true);
     expect(seen).toEqual(["→ bash ls -la", "writing… (10 chars)"]);

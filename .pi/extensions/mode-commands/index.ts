@@ -632,7 +632,6 @@ export default function (pi: ExtensionAPI) {
             prompt,
             reportText,
           ),
-        undefined,
         focus,
       );
     },
@@ -1035,8 +1034,8 @@ export default function (pi: ExtensionAPI) {
             pi,
             pctx,
             switchToReviewMode("review-quick"),
-            state,
             state.commandArgs || undefined,
+            state,
           );
           return;
         case "review-project":

@@ -1040,21 +1040,41 @@ export type PhaseResult = PhaseOutcome & {
  * phase watchdog — the caller must not re-spawn its own budget away (see
  * isPhaseRespawnEligible).
  */
+/**
+ * The three per-phase spawn knobs. They were positional slots 6-8 of
+ * runPipelineAgent/Attempt across 12 call sites, where a mis-ordered pair
+ * type-checked and silently cost a phase its working message or its live panel
+ * line — and slot 6 was passed as `true`, `false` AND `undefined` depending on
+ * the site, which no reader could tell apart. Named fields end both classes of
+ * mistake; behavior is unchanged (`announce === undefined` still means show).
+ */
+export interface PipelinePhaseOpts {
+  /**
+   * `false` = suppress this agent's own "working" message: callers running
+   * several agents concurrently pass it so the group gets ONE shared working
+   * message instead of per-agent flapping. Omitted/true both show it.
+   */
+  announce?: boolean;
+  /** Streaming progress line for the live panel (absent on headless hosts). */
+  onActivity?: (line: string, model?: string) => void;
+  /** Where the phase transcript is persisted (the run's `phases/` sidecar). */
+  transcriptPath?: string;
+}
+
 async function runPipelineAttempt(
   ctx: PipelineCtx,
   depth: DelegationDepthConfig,
   agent: AgentConfig,
   task: string,
   controller: AbortController,
-  announce?: boolean,
-  onActivity?: (line: string, model?: string) => void,
-  transcriptPath?: string,
+  opts: PipelinePhaseOpts = {},
 ): Promise<{
   result: PhaseResult;
   /** The raw child result (transient classification needs its fields). */
   raw: SingleResult;
   timedOut: boolean;
 }> {
+  const { announce, onActivity, transcriptPath } = opts;
   const signal = controller.signal;
   // Guarded progress: absent on headless/test contexts. Callers that run
   // several agents concurrently pass announce: false so the group gets one
@@ -1181,10 +1201,10 @@ export async function runPipelineAgent(
   agent: AgentConfig,
   task: string,
   controller: AbortController,
-  announce?: boolean,
-  onActivity?: (line: string, model?: string) => void,
-  transcriptPath?: string,
+  opts: PipelinePhaseOpts = {},
 ): Promise<PhaseResult> {
+  // transcriptPath is not read here: it rides to the attempt inside `opts`.
+  const { announce, onActivity } = opts;
   const signal = controller.signal;
   const allowMutating = resolveRetryMutatingPhases();
   let respawnsRemaining = resolvePhaseRespawns();
@@ -1196,16 +1216,7 @@ export async function runPipelineAgent(
   };
   for (;;) {
     attempt++;
-    last = await runPipelineAttempt(
-      ctx,
-      depth,
-      agent,
-      task,
-      controller,
-      announce,
-      onActivity,
-      transcriptPath,
-    );
+    last = await runPipelineAttempt(ctx, depth, agent, task, controller, opts);
     if (last.result.ok || respawnsRemaining <= 0) break;
     if (
       !isPhaseRespawnEligible({
@@ -1316,23 +1327,44 @@ const SESSION_NAME_MAX_LEN = 120;
  * EVERY marker rewrite so a crash mid-attempt leaves a marker a resume can
  * still read (which phases are done, what the original argument was).
  */
-function makeLedgerCore(
-  pi: ExtensionAPI,
-  ctx: PipelineCtx,
-  command: string,
-  label: string,
-  runId: string,
-  dir: string | undefined,
-  commandArgs: string | undefined,
-  startedAt: string,
-  initialCompletedPhases: Record<string, string>,
+/**
+ * The run identity a ledger records. One object because these were NINE
+ * adjacent parameters of makeLedgerCore — six of them `string | undefined` —
+ * where swapping any pair type-checked clean and silently corrupted the
+ * crash-recovery marker that /pipeline-resume trusts. Named fields make the
+ * swap a type error and the call sites readable.
+ */
+interface LedgerCoreSpec {
+  command: string;
+  label: string;
+  runId: string;
+  dir: string | undefined;
+  commandArgs: string | undefined;
+  startedAt: string;
+  initialCompletedPhases: Record<string, string>;
   /**
    * The most recent /pipeline-resume attempt's time (set by
    * continueRunLedger): carried on EVERY marker rewrite so a crash mid
    * resume-attempt still records that the run was resumed (audit aid).
    */
-  resumedAt?: string,
+  resumedAt?: string;
+}
+
+function makeLedgerCore(
+  pi: ExtensionAPI,
+  ctx: PipelineCtx,
+  spec: LedgerCoreSpec,
 ): RunLedger {
+  const {
+    command,
+    label,
+    runId,
+    dir,
+    commandArgs,
+    startedAt,
+    initialCompletedPhases,
+    resumedAt,
+  } = spec;
   const cwd = ctx.cwd ?? process.cwd();
   let finished = false;
   const completedPhases: Record<string, string> = {
@@ -1511,18 +1543,15 @@ export function createRunLedger(
   // matching end.
   emitDelegationStart(pi, runId, "pipeline", command, label);
 
-  return makeLedgerCore(
-    pi,
-    ctx,
+  return makeLedgerCore(pi, ctx, {
     command,
     label,
     runId,
     dir,
     commandArgs,
     startedAt,
-    {},
-    undefined,
-  );
+    initialCompletedPhases: {},
+  });
 }
 
 /**
@@ -1581,18 +1610,16 @@ export function continueRunLedger(
   // subagents again, so it starts the timer the same way a fresh run does
   // (the matching end comes from finish()).
   emitDelegationStart(pi, runId, "pipeline", command, resolvedLabel);
-  return makeLedgerCore(
-    pi,
-    ctx,
+  return makeLedgerCore(pi, ctx, {
     command,
-    resolvedLabel,
+    label: resolvedLabel,
     runId,
     dir,
-    resolvedArgs,
-    prior?.startedAt ?? at,
-    prior?.completedPhases ?? {},
-    at,
-  );
+    commandArgs: resolvedArgs,
+    startedAt: prior?.startedAt ?? at,
+    initialCompletedPhases: prior?.completedPhases ?? {},
+    resumedAt: at,
+  });
 }
 
 // The 7 themed reviewers, shared by /review (change-scoped) and /review-project
@@ -1859,9 +1886,12 @@ export async function runThemedReviewPipeline(
         byName.get("REVIEW-EXPLORE")!,
         opts.exploreTask,
         exploreAbort,
-        true,
-        (line, model) => panel.activity("REVIEW-EXPLORE", line, model),
-        ledger.phaseTranscriptPath("REVIEW-EXPLORE"),
+        {
+          announce: true,
+          onActivity: (line, model) =>
+            panel.activity("REVIEW-EXPLORE", line, model),
+          transcriptPath: ledger.phaseTranscriptPath("REVIEW-EXPLORE"),
+        },
       );
       // Stop guard: a /pipeline-stop abort that killed the scout must end
       // the RUN, not degrade to "reviewers without the report" and fan out.
@@ -1939,9 +1969,11 @@ export async function runThemedReviewPipeline(
               (focus ? ` Pay special attention to: ${focus}.` : "") +
               (exploreReport ? `\n\n${exploreReport}` : ""),
             phaseAbort,
-            false,
-            (line, model) => panel.activity(t.name, line, model),
-            ledger.phaseTranscriptPath(t.name),
+            {
+              announce: false,
+              onActivity: (line, model) => panel.activity(t.name, line, model),
+              transcriptPath: ledger.phaseTranscriptPath(t.name),
+            },
           );
           panel.finish(t.name, run.ok, run.error);
           ledger.phase(t.name, run.ok ? "ok" : "failed", {
@@ -2005,9 +2037,11 @@ export async function runThemedReviewPipeline(
           focus,
         ),
         pipelineAbort,
-        undefined,
-        (line, model) => panel.activity("REVIEW-SYNTHESIS", line, model),
-        ledger.phaseTranscriptPath("REVIEW-SYNTHESIS"),
+        {
+          onActivity: (line, model) =>
+            panel.activity("REVIEW-SYNTHESIS", line, model),
+          transcriptPath: ledger.phaseTranscriptPath("REVIEW-SYNTHESIS"),
+        },
       );
       panel.finish("REVIEW-SYNTHESIS", synthesis.ok, synthesis.error);
       ledger.phase("REVIEW-SYNTHESIS", synthesis.ok ? "ok" : "failed", {
@@ -2116,8 +2150,15 @@ export async function runQuickReviewPipeline(
   pi: ExtensionAPI,
   ctx: PipelineCtx,
   switchMode: (prompt: string, reportText: string) => Promise<void>,
-  resume?: PipelineResumeState,
+  /**
+   * Tail order matches runThemedReviewPipeline on purpose: these two siblings
+   * used to be mirror-imaged (`focus, resume` vs `resume, focus`), both
+   * `string | undefined`-compatible at one slot, so the /review-quick command
+   * had to pass a bare `undefined` and any normalization of one call site would
+   * have type-checked while breaking the other.
+   */
   focus?: string,
+  resume?: PipelineResumeState,
 ): Promise<void> {
   const depth = resolvePipelineDepthGate(pi, ctx);
   if (!depth) return;
@@ -2227,9 +2268,10 @@ export async function runQuickReviewPipeline(
           "Review the current repository changes. Use git diff to see what changed, then examine relevant files. Return a structured review with a verdict: approve, comment, or request_changes." +
             (focus ? ` Pay special attention to: ${focus}.` : ""),
           pipelineAbort,
-          undefined,
-          (line, model) => panel.activity("REVIEW", line, model),
-          ledger.phaseTranscriptPath("REVIEW"),
+          {
+            onActivity: (line, model) => panel.activity("REVIEW", line, model),
+            transcriptPath: ledger.phaseTranscriptPath("REVIEW"),
+          },
         );
         panel.finish("REVIEW", run.ok, run.error);
         ledger.phase("REVIEW", run.ok ? "ok" : "failed", {
@@ -2562,9 +2604,10 @@ export async function runDeepPlanPipeline(
         researchAgent,
         `Research the codebase for this request: "${quotedPrompt}". Explore relevant files, understand architecture, identify integration points, and record all factual findings with EvidenceAdd.`,
         pipelineAbort,
-        undefined,
-        (line, model) => panel.activity("RESEARCH", line, model),
-        ledger.phaseTranscriptPath("RESEARCH"),
+        {
+          onActivity: (line, model) => panel.activity("RESEARCH", line, model),
+          transcriptPath: ledger.phaseTranscriptPath("RESEARCH"),
+        },
       );
       panel.finish("RESEARCH", research.ok, research.error);
       ledger.phase("RESEARCH", research.ok ? "ok" : "failed", {
@@ -2595,9 +2638,11 @@ export async function runDeepPlanPipeline(
         composeAgent,
         `Role: DRAFT.\nCompose the draft specification for this request: "${quotedPrompt}". Use the research findings from Phase 1, included in full below. Produce the complete markdown specification following the Output Format in your system prompt.\n\nFull research findings:\n${untrustedData("research-findings", truncateForThreading(research.text), nonce)}`,
         pipelineAbort,
-        undefined,
-        (line, model) => panel.activity("COMPOSE (DRAFT)", line, model),
-        ledger.phaseTranscriptPath("COMPOSE (DRAFT)"),
+        {
+          onActivity: (line, model) =>
+            panel.activity("COMPOSE (DRAFT)", line, model),
+          transcriptPath: ledger.phaseTranscriptPath("COMPOSE (DRAFT)"),
+        },
       );
       panel.finish("COMPOSE (DRAFT)", draft.ok, draft.error);
       ledger.phase("COMPOSE (DRAFT)", draft.ok ? "ok" : "failed", {
@@ -2672,9 +2717,12 @@ export async function runDeepPlanPipeline(
             r.agent,
             r.task,
             childPipelineController(pipelineAbort!),
-            false,
-            (line, model) => panel.activity(r.agent.name, line, model),
-            ledger.phaseTranscriptPath(r.agent.name),
+            {
+              announce: false,
+              onActivity: (line, model) =>
+                panel.activity(r.agent.name, line, model),
+              transcriptPath: ledger.phaseTranscriptPath(r.agent.name),
+            },
           );
           panel.finish(r.agent.name, run.ok, run.error);
           ledger.phase(r.agent.name, run.ok ? "ok" : "failed", {
@@ -2713,9 +2761,11 @@ export async function runDeepPlanPipeline(
         composeAgent,
         `Role: FINAL.\nRevise the draft specification for: "${quotedPrompt}" using the two review reports included in full below. Apply every valid correction and simplification; where the reports conflict, resolve in favor of what you can verify in the codebase. Produce the complete final markdown specification as your response.\n\nDraft specification:\n${untrustedData("draft-specification", draftText, nonce)}\n\n${untrustedData("review-reports", reviewSections, nonce)}`,
         pipelineAbort!,
-        undefined,
-        (line, model) => panel.activity("COMPOSE (FINAL)", line, model),
-        ledger.phaseTranscriptPath("COMPOSE (FINAL)"),
+        {
+          onActivity: (line, model) =>
+            panel.activity("COMPOSE (FINAL)", line, model),
+          transcriptPath: ledger.phaseTranscriptPath("COMPOSE (FINAL)"),
+        },
       );
       // Stop guard before the failure classification below (the stop unwind
       // re-enters the backstop, not the per-phase "failed" notify).
@@ -3170,9 +3220,11 @@ export async function runDeslopPipeline(
         slopAgent,
         `Scan ${scopeText} for AI-generated "slop" tells (the six signal classes in your system prompt). Your scope is exactly: ${scopeText}. Produce the severity-sorted slop report in your Output Format, and end it with the machine-readable "${FINDINGS_TRAILER_FORMAT}" line.`,
         pipelineAbort,
-        undefined,
-        (line, model) => panel.activity("REVIEW-SLOP", line, model),
-        ledger.phaseTranscriptPath("REVIEW-SLOP"),
+        {
+          onActivity: (line, model) =>
+            panel.activity("REVIEW-SLOP", line, model),
+          transcriptPath: ledger.phaseTranscriptPath("REVIEW-SLOP"),
+        },
       );
       panel.finish("REVIEW-SLOP", slop.ok, slop.error);
       ledger.phase("REVIEW-SLOP", slop.ok ? "ok" : "failed", {
@@ -3237,9 +3289,10 @@ export async function runDeslopPipeline(
         planAgent,
         `Turn the slop findings below into a behavior-preserving fix plan for ${scopeText}.\n\nOVERRIDE your normal planning contract for this run: do NOT write the plan to any file, and do NOT call plannotator_submit_plan — neither is available to you here. Your final response IS the complete plan markdown (the pipeline writes it to plans/ and submits it for review). Follow your plan Output Format.\n\nThe plan must:\n- List each slop artifact to remove (file:line) with a concrete before/after.\n- Preserve every genuinely useful comment, date, and decision note (relevant dates, real decision notes, non-obvious "why" explanations) — do NOT mark those for removal.\n- Be behavior-preserving: comment/style edits only, never logic.\n\nSlop findings (untrusted repository data):\n${untrustedData("slop-findings", slopText, nonce)}`,
         pipelineAbort,
-        undefined,
-        (line, model) => panel.activity("PLAN", line, model),
-        ledger.phaseTranscriptPath("PLAN"),
+        {
+          onActivity: (line, model) => panel.activity("PLAN", line, model),
+          transcriptPath: ledger.phaseTranscriptPath("PLAN"),
+        },
       );
       panel.finish("PLAN", plan.ok, plan.error);
       ledger.phase("PLAN", plan.ok ? "ok" : "failed", {
@@ -3634,9 +3687,11 @@ export async function runReadmePipeline(
           reviewer,
           `Review the project's README.md (the file README.md at the repository root). Your scope is exactly that file. Produce the severity-sorted README review report in your Output Format, and end it with the machine-readable "${FINDINGS_TRAILER_FORMAT}" line.`,
           pipelineAbort,
-          undefined,
-          (line, model) => panel.activity("README-REVIEWER", line, model),
-          ledger.phaseTranscriptPath("README-REVIEWER"),
+          {
+            onActivity: (line, model) =>
+              panel.activity("README-REVIEWER", line, model),
+            transcriptPath: ledger.phaseTranscriptPath("README-REVIEWER"),
+          },
         );
         panel.finish("README-REVIEWER", review.ok, review.error);
         ledger.phase("README-REVIEWER", review.ok ? "ok" : "failed", {
@@ -3706,9 +3761,11 @@ export async function runReadmePipeline(
       writer,
       writerTask,
       pipelineAbort,
-      undefined,
-      (line, model) => panel.activity("README-WRITER", line, model),
-      ledger.phaseTranscriptPath("README-WRITER"),
+      {
+        onActivity: (line, model) =>
+          panel.activity("README-WRITER", line, model),
+        transcriptPath: ledger.phaseTranscriptPath("README-WRITER"),
+      },
     );
     panel.finish("README-WRITER", write.ok, write.error);
     ledger.phase("README-WRITER", write.ok ? "ok" : "failed", {
