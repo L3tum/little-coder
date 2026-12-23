@@ -7,10 +7,19 @@ import { __resetSettingsCache } from "../subagent/settings.js";
 import {
   createPipelineController,
   createRunLedger,
+  DEFAULT_PIPELINE_PHASE_RESPAWNS,
+  DEFAULT_PIPELINE_PHASE_RETRY_DELAY_MS,
+  isPhaseRespawnEligible,
+  isRespawnableChildDeath,
   listActivePipelines,
+  MAX_PIPELINE_PHASE_RESPAWNS,
   parseFindingsCount,
+  phaseCanMutate,
   PipelineStoppedError,
   releasePipelineController,
+  resolvePhaseRespawns,
+  resolvePhaseRetryDelayMs,
+  resolveRetryMutatingPhases,
   stopActivePipelines,
   throwIfPipelineStopped,
 } from "./pipeline.js";
@@ -76,6 +85,11 @@ const runnerState = vi.hoisted(() => ({
   // (e.g. "Role: FINAL."), where the agent name alone cannot distinguish two
   // passes of the same agent.
   failTaskFor: new Set<string>(),
+  // Fail only the FIRST N calls for an agent: a phase whose re-spawn succeeds.
+  failTimes: {} as Record<string, number>,
+  // Error text a simulated failure reports — drives the transient/hard-death
+  // classification that decides whether layer 2 re-spawns the phase.
+  failWith: {} as Record<string, string>,
   throwFor: new Set<string>(),
   hangFor: new Set<string>(),
   // Per-agent streamed partials (arrays of message arrays): when the agent is
@@ -95,6 +109,8 @@ const runnerState = vi.hoisted(() => ({
     this.output = {};
     this.fail.clear();
     this.failTaskFor.clear();
+    this.failTimes = {};
+    this.failWith = {};
     this.throwFor.clear();
     this.hangFor.clear();
     this.streamFor = {};
@@ -210,17 +226,23 @@ vi.mock("../subagent/runner.js", async (importOriginal) => {
           errorMessage: "Subagent was aborted.",
         };
       }
+      const timesLeft = runnerState.failTimes[agentName] ?? 0;
       if (
         runnerState.fail.has(agentName) ||
+        timesLeft > 0 ||
         [...runnerState.failTaskFor].some((needle) =>
           String(opts.task).includes(needle),
         )
       ) {
+        if (timesLeft > 0) runnerState.failTimes[agentName] = timesLeft - 1;
+        const stderr =
+          runnerState.failWith[agentName] ?? `${agentName} failed (simulated)`;
         return {
           ...base,
           exitCode: 1,
           stopReason: "error",
-          stderr: `${agentName} failed (simulated)`,
+          stderr,
+          errorMessage: stderr,
         };
       }
       // Feed streamed partials to the caller's onUpdate (the pipeline's
@@ -1223,6 +1245,10 @@ describe("deep-plan programmatic pipeline", () => {
   });
 
   it("a runAgent throw (spawn failure) is a phase failure, not a crash", async () => {
+    // A child that never launched is exactly what a fresh spawn fixes, so the
+    // phase is re-spawned once (see isRespawnableChildDeath). The backoff is
+    // stubbed to 0 so the retry is immediate.
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RETRY_DELAY_MS", "0");
     runnerState.throwFor.add("RESEARCH");
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
@@ -1234,7 +1260,12 @@ describe("deep-plan programmatic pipeline", () => {
         (n) => /RESEARCH phase failed/.test(n.text) && n.level === "error",
       ),
     ).toBe(true);
-    expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
+    // Both attempts threw (the throw is permanent), so the phase fails after
+    // its one re-spawn — bounded, and still no crash.
+    expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "RESEARCH",
+      "RESEARCH",
+    ]);
   });
 
   it("one Phase-3 reviewer failing -> FAILED placeholder in final task, pipeline completes", async () => {
@@ -2469,6 +2500,9 @@ describe("/review-quick programmatic pipeline", () => {
   });
 
   it("a runAgent throw (spawn failure) is a pipeline failure, not a crash", async () => {
+    // Spawn failures are re-spawned once (a launch failure is what a fresh
+    // spawn fixes); the backoff is stubbed to 0 so the retry is immediate.
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RETRY_DELAY_MS", "0");
     runnerState.throwFor.add("REVIEW");
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
@@ -2478,6 +2512,7 @@ describe("/review-quick programmatic pipeline", () => {
     expect(userMessages).toHaveLength(0);
     expect(notifications.some((n) => n.level === "error")).toBe(true);
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW", "REVIEW"]);
   });
 });
 
@@ -5131,5 +5166,391 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     // The mode prompt is the system prompt (fresh path).
     const modeResult: any = await beforeAgentStart["before_agent_start"]();
     expect(modeResult.systemPrompt).toContain("Deep Plan Pipeline");
+  });
+});
+
+describe("pipeline phase re-spawn (the transient second layer)", () => {
+  // A child that died on a transient provider error is re-spawned ONCE after a
+  // longer backoff (layer 1 — the subagent runner's own ~1.5 min respawn loop —
+  // has already run by the time a phase reports failure). These tests drive the
+  // pipeline commands end to end with the backoff stubbed down, so they assert
+  // spawn COUNTS (the observable difference) rather than wall time.
+  const TRANSIENT = "503 service unavailable";
+  const OVERFLOW = "prompt is too long: 213462 tokens > 200000 maximum";
+  const noWait = () =>
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RETRY_DELAY_MS", "0");
+  const agentsSpawned = () => runnerState.calls.map((c) => c.agent);
+  /** The RESEARCH phase's run-state entry (carries `attempts` when re-spawned). */
+  const runStateEntry = (appendEntry: any, phase: string) =>
+    appendEntry.mock.calls
+      .map((c: any) => ({ type: c[0], data: c[1] }))
+      .find(
+        (e: any) => e.type === "pipeline:run-state" && e.data?.phase === phase,
+      );
+
+  it("re-spawns a transiently-failed phase and the run completes normally", async () => {
+    noWait();
+    runnerState.failTimes.RESEARCH = 1; // only the FIRST attempt fails
+    runnerState.failWith.RESEARCH = TRANSIENT;
+    const { handlers, userMessages, appendEntry } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["deep-plan"]("some feature", ctx);
+    expect(agentsSpawned()).toEqual([
+      "RESEARCH",
+      "RESEARCH",
+      "COMPOSE",
+      "REVIEW-PLAN",
+      "REVIEW-PLAN-PONYTAIL",
+      "COMPOSE",
+    ]);
+    // The re-spawned phase is not a failure: no error notice, ordinary success
+    // delivery, and the ledger records that the phase took two spawns.
+    expect(
+      notifications.some(
+        (n) => /phase failed/.test(n.text) && n.level === "error",
+      ),
+    ).toBe(false);
+    expect(userMessages).toHaveLength(1);
+    expect(runStateEntry(appendEntry, "RESEARCH")?.data?.attempts).toBe(2);
+  });
+
+  it("does NOT re-spawn a failure a fresh spawn cannot fix (explicit context overflow)", async () => {
+    noWait();
+    runnerState.failTimes.RESEARCH = 5;
+    runnerState.failWith.RESEARCH = OVERFLOW;
+    const { handlers, userMessages, appendEntry } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["deep-plan"]("some feature", ctx);
+    expect(agentsSpawned()).toEqual(["RESEARCH"]);
+    expect(
+      notifications.some(
+        (n) => /RESEARCH phase failed/.test(n.text) && n.level === "error",
+      ),
+    ).toBe(true);
+    // Nothing finished, so nothing to salvage — an ordinary failure notice.
+    expect(userMessages).toHaveLength(0);
+    expect(
+      runStateEntry(appendEntry, "RESEARCH")?.data?.attempts,
+    ).toBeUndefined();
+  });
+
+  it("LITTLE_CODER_PIPELINE_PHASE_RESPAWNS=0 disables the layer entirely", async () => {
+    noWait();
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RESPAWNS", "0");
+    runnerState.failTimes.RESEARCH = 1;
+    runnerState.failWith.RESEARCH = TRANSIENT;
+    const { handlers } = await makePi();
+    const { ctx } = makeCtx();
+    await handlers["deep-plan"]("some feature", ctx);
+    expect(agentsSpawned()).toEqual(["RESEARCH"]);
+  });
+
+  it("the budget is bounded: a permanently-failing transient phase is spawned exactly 1 + respawns times", async () => {
+    noWait();
+    runnerState.fail.add("RESEARCH");
+    runnerState.failWith.RESEARCH = TRANSIENT;
+    const { handlers, userMessages } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["deep-plan"]("some feature", ctx);
+    // default resolvePhaseRespawns() === 1 → one re-spawn, then the phase fails.
+    expect(agentsSpawned()).toEqual(["RESEARCH", "RESEARCH"]);
+    expect(
+      notifications.some((n) => /RESEARCH phase failed/.test(n.text)),
+    ).toBe(true);
+    expect(userMessages).toHaveLength(0);
+  });
+
+  it("honors a stop that lands during the re-spawn backoff instead of sleeping through it", async () => {
+    // Direct call so the test owns the controller: the backoff is real (50 ms)
+    // and the abort fires at 0 ms, i.e. INSIDE the wait.
+    const { runPipelineAgent } = await import("./pipeline.ts");
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RETRY_DELAY_MS", "50");
+    runnerState.fail.add("RESEARCH");
+    runnerState.failWith.RESEARCH = TRANSIENT;
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error("pipeline-stop")), 0);
+    const started = Date.now();
+    const outcome = await runPipelineAgent(
+      { cwd: "/tmp", ui: { notify: () => undefined } } as any,
+      {
+        currentDepth: 0,
+        ancestorAgentStack: [],
+        maxDepth: 1,
+        preventCycles: true,
+      },
+      { name: "RESEARCH", description: "", tools: ["read"] } as any,
+      "task",
+      controller,
+      false,
+    );
+    expect(agentsSpawned()).toEqual(["RESEARCH"]);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.attempts).toBe(1);
+    // The wait was interrupted, not slept through.
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("reports the spawn count on the outcome (attempts = 2 after one re-spawn)", async () => {
+    const { runPipelineAgent } = await import("./pipeline.ts");
+    noWait();
+    runnerState.failTimes.RESEARCH = 1;
+    runnerState.failWith.RESEARCH = TRANSIENT;
+    const outcome = await runPipelineAgent(
+      { cwd: "/tmp", ui: { notify: () => undefined } } as any,
+      {
+        currentDepth: 0,
+        ancestorAgentStack: [],
+        maxDepth: 1,
+        preventCycles: true,
+      },
+      { name: "RESEARCH", description: "", tools: ["read"] } as any,
+      "task",
+      new AbortController(),
+      false,
+    );
+    expect(outcome.ok).toBe(true);
+    expect(outcome.attempts).toBe(2);
+    expect(agentsSpawned()).toEqual(["RESEARCH", "RESEARCH"]);
+  });
+
+  it("does NOT re-spawn a phase the pipeline's own watchdog cut off", async () => {
+    // Re-spawning a timeout would silently double the user's configured budget.
+    noWait();
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_TIMEOUT_MS", "5");
+    runnerState.hangFor.add("RESEARCH");
+    const { handlers } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["deep-plan"]("some feature", ctx);
+    expect(agentsSpawned()).toEqual(["RESEARCH"]);
+    expect(
+      notifications.some((n) => /RESEARCH phase failed/.test(n.text)),
+    ).toBe(true);
+  });
+
+  it("does NOT re-spawn a phase whose agent can edit files (the /readme writer)", async () => {
+    noWait();
+    const { handlers, userMessages } = await makePi();
+    const { ctx, cwd } = makeCtx();
+    fs.writeFileSync(
+      join(cwd, "README.md"),
+      "# T\n\nIt's not a toy, it's a tool.\n",
+    );
+    runnerState.output["README-REVIEWER"] =
+      "## README Review Report\n\n### Findings\n- [high] README.md:3 — negative definition\n\nFindings: 1";
+    runnerState.failTimes["README-WRITER"] = 1;
+    runnerState.failWith["README-WRITER"] = TRANSIENT;
+    await handlers["readme"](undefined, ctx);
+    // One writer spawn only — its partial edits may already be in the tree.
+    expect(agentsSpawned()).toEqual(["README-REVIEWER", "README-WRITER"]);
+    // The failure still relays the finished review instead of discarding it.
+    expect(userMessages).toHaveLength(1);
+    expect(String(userMessages[0])).toContain("/pipeline-resume");
+  });
+
+  it("LITTLE_CODER_PIPELINE_PHASE_RETRY_MUTATING=1 opts a write phase back in", async () => {
+    noWait();
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RETRY_MUTATING", "1");
+    const { handlers, userMessages } = await makePi();
+    const { ctx, cwd } = makeCtx();
+    fs.writeFileSync(
+      join(cwd, "README.md"),
+      "# T\n\nIt's not a toy, it's a tool.\n",
+    );
+    runnerState.output["README-REVIEWER"] =
+      "## README Review Report\n\n### Findings\n- [high] README.md:3 — negative definition\n\nFindings: 1";
+    runnerState.output["README-WRITER"] = "Applied 1 finding.";
+    runnerState.failTimes["README-WRITER"] = 1;
+    runnerState.failWith["README-WRITER"] = TRANSIENT;
+    await handlers["readme"](undefined, ctx);
+    expect(agentsSpawned()).toEqual([
+      "README-REVIEWER",
+      "README-WRITER",
+      "README-WRITER",
+    ]);
+    // The re-spawn succeeded, so this is the ordinary terminal message.
+    expect(userMessages).toHaveLength(1);
+    expect(String(userMessages[0])).toContain("Applied 1 finding.");
+  });
+
+  // -- Direct unit tests of the policy itself -------------------------------
+
+  const rawResult = (over: Record<string, unknown> = {}): any => ({
+    agent: "RESEARCH",
+    agentSource: "user",
+    task: "t",
+    exitCode: 1,
+    messages: [{ role: "assistant" }],
+    stderr: "",
+    usage: {},
+    stopReason: "error",
+    errorMessage: "boom",
+    ...over,
+  });
+  const READ_ONLY = {
+    name: "RESEARCH",
+    tools: ["read", "grep", "bash"],
+  } as any;
+  const WRITER = {
+    name: "README-WRITER",
+    tools: ["read", "edit", "write"],
+  } as any;
+  const LIVE = { aborted: false };
+
+  it("resolvePhaseRespawns defaults to 1, clamps to the max, and falls back on junk", () => {
+    expect(resolvePhaseRespawns()).toBe(DEFAULT_PIPELINE_PHASE_RESPAWNS);
+    expect(resolvePhaseRespawns()).toBe(1);
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RESPAWNS", "9");
+    expect(resolvePhaseRespawns()).toBe(MAX_PIPELINE_PHASE_RESPAWNS);
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RESPAWNS", "0");
+    expect(resolvePhaseRespawns()).toBe(0);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RESPAWNS", "lots");
+    expect(resolvePhaseRespawns()).toBe(DEFAULT_PIPELINE_PHASE_RESPAWNS);
+    expect(warn.mock.calls.map((c) => String(c[0])).join("\n")).toContain(
+      "LITTLE_CODER_PIPELINE_PHASE_RESPAWNS",
+    );
+    warn.mockRestore();
+  });
+
+  it("resolvePhaseRetryDelayMs defaults to 2 minutes and falls back on junk", () => {
+    expect(resolvePhaseRetryDelayMs()).toBe(
+      DEFAULT_PIPELINE_PHASE_RETRY_DELAY_MS,
+    );
+    expect(DEFAULT_PIPELINE_PHASE_RETRY_DELAY_MS).toBe(120_000);
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RETRY_DELAY_MS", "1500");
+    expect(resolvePhaseRetryDelayMs()).toBe(1500);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RETRY_DELAY_MS", "-5");
+    expect(resolvePhaseRetryDelayMs()).toBe(
+      DEFAULT_PIPELINE_PHASE_RETRY_DELAY_MS,
+    );
+    expect(warn.mock.calls.map((c) => String(c[0])).join("\n")).toContain(
+      "LITTLE_CODER_PIPELINE_PHASE_RETRY_DELAY_MS",
+    );
+    warn.mockRestore();
+  });
+
+  it("resolveRetryMutatingPhases is opt-in and only truthy spellings turn it on", () => {
+    expect(resolveRetryMutatingPhases()).toBe(false);
+    for (const yes of ["1", "true", "TRUE", "yes", "on"]) {
+      vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RETRY_MUTATING", yes);
+      expect(resolveRetryMutatingPhases()).toBe(true);
+    }
+    for (const no of ["", "0", "false", "no", "maybe"]) {
+      vi.stubEnv("LITTLE_CODER_PIPELINE_PHASE_RETRY_MUTATING", no);
+      expect(resolveRetryMutatingPhases()).toBe(false);
+    }
+  });
+
+  it("phaseCanMutate reads the agent's tool list (unknown counts as mutating)", () => {
+    expect(phaseCanMutate(READ_ONLY)).toBe(false);
+    expect(phaseCanMutate(WRITER)).toBe(true);
+    expect(phaseCanMutate({ name: "X" } as any)).toBe(true);
+    expect(phaseCanMutate({ name: "X", tools: [] } as any)).toBe(true);
+    expect(
+      phaseCanMutate({ name: "X", tools: ["read", "DELETE"] } as any),
+    ).toBe(true);
+  });
+
+  it("isRespawnableChildDeath covers transient errors, hard deaths, and launch failures only", () => {
+    // Layer 1's transient set (same classifier, so both layers agree).
+    expect(
+      isRespawnableChildDeath(rawResult({ errorMessage: TRANSIENT })),
+    ).toBe(true);
+    expect(
+      isRespawnableChildDeath(rawResult({ errorMessage: "socket hang up" })),
+    ).toBe(true);
+    // A hard failure a fresh spawn cannot fix.
+    expect(isRespawnableChildDeath(rawResult({ errorMessage: OVERFLOW }))).toBe(
+      false,
+    );
+    expect(isRespawnableChildDeath(rawResult({ exitCode: 1 }))).toBe(false);
+    // Never spawned / killed by a signal (an OOM-kill is 137).
+    expect(isRespawnableChildDeath(rawResult({ exitCode: -1 }))).toBe(true);
+    expect(isRespawnableChildDeath(rawResult({ exitCode: 137 }))).toBe(true);
+    // A launch failure: the OS message AND nothing was ever produced.
+    expect(
+      isRespawnableChildDeath(
+        rawResult({ messages: [], errorMessage: "spawn pi ENOENT" }),
+      ),
+    ).toBe(true);
+    expect(
+      isRespawnableChildDeath(
+        rawResult({
+          messages: [],
+          errorMessage: undefined,
+          stderr: "EMFILE: too many open files",
+        }),
+      ),
+    ).toBe(true);
+    // A child that got as far as producing output is NOT a launch failure,
+    // however launch-ish its error text reads.
+    expect(
+      isRespawnableChildDeath(
+        rawResult({ errorMessage: "the model kept spawn-ing tokens" }),
+      ),
+    ).toBe(false);
+    // A stop is a stop.
+    expect(
+      isRespawnableChildDeath(
+        rawResult({
+          exitCode: 130,
+          stopReason: "aborted",
+          errorMessage: "Subagent was aborted.",
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isRespawnableChildDeath(
+        rawResult({
+          exitCode: 137,
+          stopReason: "aborted",
+          errorMessage: "Subagent was aborted.",
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("isPhaseRespawnEligible gates on stop, timeout, loop/timeout aborts, and mutability", () => {
+    const transient = rawResult({ errorMessage: TRANSIENT });
+    const base = {
+      raw: transient,
+      agent: READ_ONLY,
+      timedOut: false,
+      signal: LIVE,
+      allowMutating: false,
+    };
+    expect(isPhaseRespawnEligible(base)).toBe(true);
+    // A stopped run / a watchdog cut-off.
+    expect(isPhaseRespawnEligible({ ...base, signal: { aborted: true } })).toBe(
+      false,
+    );
+    expect(isPhaseRespawnEligible({ ...base, timedOut: true })).toBe(false);
+    // A child that self-aborted on a confirmed loop or a hung tool call
+    // reproduces the same loop/hang when re-spawned.
+    expect(
+      isPhaseRespawnEligible({
+        ...base,
+        raw: { ...transient, loopAbortReason: "step loop confirmed" },
+      }),
+    ).toBe(false);
+    expect(
+      isPhaseRespawnEligible({
+        ...base,
+        raw: { ...transient, toolTimeoutAbortReason: "tool call hung" },
+      }),
+    ).toBe(false);
+    // Non-respawnable failure.
+    expect(
+      isPhaseRespawnEligible({
+        ...base,
+        raw: rawResult({ errorMessage: OVERFLOW }),
+      }),
+    ).toBe(false);
+    // A write phase only with the opt-in.
+    expect(isPhaseRespawnEligible({ ...base, agent: WRITER })).toBe(false);
+    expect(
+      isPhaseRespawnEligible({ ...base, agent: WRITER, allowMutating: true }),
+    ).toBe(true);
   });
 });

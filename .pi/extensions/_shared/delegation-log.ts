@@ -130,6 +130,13 @@ export interface RunStateEntryData {
   status: "running" | "ok" | "failed" | "rejected";
   transcriptPath?: string;
   error?: string;
+  /**
+   * Spawns this phase took, recorded only when it needed more than one
+   * (>1): the audit trail for a phase that died on a transient backend
+   * failure and was re-spawned (mode-commands runPipelineAgent). Absent means
+   * a single spawn, which is every phase of a healthy run.
+   */
+  attempts?: number;
   cwd?: string;
   startedAt?: string;
   finishedAt?: string;

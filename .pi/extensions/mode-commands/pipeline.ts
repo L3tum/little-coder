@@ -50,6 +50,7 @@ import {
   mapConcurrent,
   makeFailureResult,
   parseNonNegativeInt,
+  isTransientRemoteFailure,
   resolveDelegationDepthConfig,
   runAgent,
   toPhaseOutcome,
@@ -750,8 +751,203 @@ export function resolvePhaseTimeoutMs(): number {
   return parsed;
 }
 
+// ---------------------------------------------------------------------------
+// Phase re-spawn policy (the pipeline's SECOND retry layer)
+//
+// Layer 1 is the subagent runner: a child whose LLM call hit a transient
+// remote error is respawned up to SUBAGENT_MAX_ATTEMPTS times over a ~1.5 min
+// exponential backoff (~30 s, then ~60 s). Layer 2 (here) fires when that
+// budget is exhausted: it waits minutes, not seconds, and starts a genuinely
+// fresh phase attempt — a new child session, the same task, and a fresh
+// concurrency-slot queue wait.
+//
+// Env-only configuration, like the phase timeout above (both are operator
+// knobs about a flaky backend, not per-session preferences).
+// ---------------------------------------------------------------------------
+
+/** Extra spawns beyond the first. 0 disables layer 2 entirely. */
+export const DEFAULT_PIPELINE_PHASE_RESPAWNS = 1;
+/** More than two is indistinguishable from a wedged backend, and each attempt
+ *  costs a full child process. */
+export const MAX_PIPELINE_PHASE_RESPAWNS = 2;
+export const PIPELINE_PHASE_RESPAWNS_ENV =
+  "LITTLE_CODER_PIPELINE_PHASE_RESPAWNS";
+
 /**
- * Run one pipeline phase as an isolated subagent process. Fixed options for
+ * Backoff before a phase re-spawn: 2 minutes by default, deliberately far
+ * beyond the runner's ~1.5 min TOTAL window. The failures this exists for are
+ * a local model reloading (a 500-line prefill against a backend that is
+ * swapping slots), a gateway restarting, or a concurrency slot that only frees
+ * when a crashed sibling's owner is reaped — none of which clears in seconds.
+ */
+export const DEFAULT_PIPELINE_PHASE_RETRY_DELAY_MS = 120_000;
+export const PIPELINE_PHASE_RETRY_DELAY_ENV =
+  "LITTLE_CODER_PIPELINE_PHASE_RETRY_DELAY_MS";
+
+/**
+ * Opt in to re-spawning phases whose agent can edit files. OFF by default:
+ * a phase that died mid-flight may already have applied SOME of its edits, and
+ * re-running it with the same input risks applying them twice (the observed
+ * `/readme` writer death came after the reviewer's findings were partly
+ * applied — a second writer pass can duplicate a section). Read-only phases
+ * have no such risk, and they are every phase of every pipeline except
+ * `/readme`'s writer.
+ */
+export const PIPELINE_PHASE_RETRY_MUTATING_ENV =
+  "LITTLE_CODER_PIPELINE_PHASE_RETRY_MUTATING";
+
+/** Read `LITTLE_CODER_PIPELINE_PHASE_RESPAWNS` (default 1, clamped to
+ *  [0, MAX_PIPELINE_PHASE_RESPAWNS]; invalid input warns and falls back). */
+export function resolvePhaseRespawns(): number {
+  const raw = process.env[PIPELINE_PHASE_RESPAWNS_ENV];
+  if (raw === undefined || raw.trim() === "") {
+    return DEFAULT_PIPELINE_PHASE_RESPAWNS;
+  }
+  const parsed = parseNonNegativeInt(raw);
+  if (parsed === null) {
+    console.warn(
+      `[pi-pipeline] Ignoring invalid ${PIPELINE_PHASE_RESPAWNS_ENV}="${raw}". Expected a non-negative integer (0 disables the phase re-spawn; default ${DEFAULT_PIPELINE_PHASE_RESPAWNS}).`,
+    );
+    return DEFAULT_PIPELINE_PHASE_RESPAWNS;
+  }
+  return Math.min(parsed, MAX_PIPELINE_PHASE_RESPAWNS);
+}
+
+/** Read `LITTLE_CODER_PIPELINE_PHASE_RETRY_DELAY_MS` (default 120000; 0
+ *  re-spawns immediately, which is what a fast local restart looks like). */
+export function resolvePhaseRetryDelayMs(): number {
+  const raw = process.env[PIPELINE_PHASE_RETRY_DELAY_ENV];
+  if (raw === undefined || raw.trim() === "") {
+    return DEFAULT_PIPELINE_PHASE_RETRY_DELAY_MS;
+  }
+  const parsed = parseNonNegativeInt(raw);
+  if (parsed === null) {
+    console.warn(
+      `[pi-pipeline] Ignoring invalid ${PIPELINE_PHASE_RETRY_DELAY_ENV}="${raw}". Expected a non-negative integer of milliseconds (default ${DEFAULT_PIPELINE_PHASE_RETRY_DELAY_MS}).`,
+    );
+    return DEFAULT_PIPELINE_PHASE_RETRY_DELAY_MS;
+  }
+  return parsed;
+}
+
+/** Whether phases that can edit files are re-spawned (opt-in env). */
+export function resolveRetryMutatingPhases(): boolean {
+  const raw = process.env[PIPELINE_PHASE_RETRY_MUTATING_ENV];
+  return raw !== undefined && /^(1|true|yes|on)$/i.test(raw.trim());
+}
+
+/**
+ * Tools whose effects persist in the user's tree (unlike `bash`, which is
+ * deliberately NOT in this set: every read-only phase — reviewers, RESEARCH,
+ * PLAN — may legitimately run lint/test commands, so counting bash as mutating
+ * would disable the layer for 11 of the 12 pipeline phases, including the ones
+ * that matter. A phase whose agent declares edit/write/delete is the one whose
+ * partial work lands in files.)
+ */
+const MUTATING_PHASE_TOOLS = new Set(["edit", "write", "delete"]);
+
+/**
+ * Whether a phase's agent could have left edits in the working tree. An agent
+ * with NO explicit tool list inherits the parent's tools (which include the
+ * editors), so "unknown" counts as mutating — the conservative direction.
+ */
+export function phaseCanMutate(agent: AgentConfig): boolean {
+  if (!agent.tools || agent.tools.length === 0) return true;
+  return agent.tools.some((t) => MUTATING_PHASE_TOOLS.has(t.toLowerCase()));
+}
+
+/**
+ * Process-level launch failure text (`spawn pi ENOENT`, EACCES on the binary,
+ * EMFILE/EAGAIN exhausting fds or processes). These surface as a plain exit 1
+ * with the OS message, which no provider-text classifier can see.
+ */
+const LAUNCH_FAILURE_RE = /\b(ENOENT|EACCES|EMFILE|EAGAIN|spawn)\b/i;
+
+/**
+ * Whether a child's failure is one a FRESH SPAWN can plausibly fix (as opposed
+ * to a request the provider rejected, or a phase that genuinely could not do
+ * the work). True for:
+ *  - what layer 1 (the subagent runner) already treats as transient — the SAME
+ *    classifier, so both layers agree on what "transient" means: overloaded /
+ *    rate-limited / 5xx / connection-drop / stream cut short / timeout;
+ *  - a child that never spawned (`exitCode -1`) or died to a signal (exit
+ *    128+N — an OOM-kill is 137): layer 1 never retries these (its classifier
+ *    needs `stopReason: "error"` plus provider text), yet there is no failed
+ *    request to repeat, so a fresh spawn IS the fix;
+ *  - a launch failure: no message was ever produced AND the error reads like
+ *    the process could not be started. The no-messages condition is what makes
+ *    this safe — a child that got as far as the model is excluded.
+ *
+ * Never true for an aborted child (a stop is a stop, not a failure to redo).
+ */
+export function isRespawnableChildDeath(result: SingleResult): boolean {
+  if (result.stopReason === "aborted") return false;
+  if (isTransientRemoteFailure(result)) return true;
+  if (result.exitCode === -1) return true;
+  if (typeof result.exitCode === "number" && result.exitCode >= 128) {
+    return true;
+  }
+  return (
+    (result.messages?.length ?? 0) === 0 &&
+    LAUNCH_FAILURE_RE.test(
+      `${result.errorMessage ?? ""} ${result.stderr ?? ""}`.trim(),
+    )
+  );
+}
+
+/**
+ * Whether a failed phase attempt may be re-spawned. Deliberately NOT
+ * re-spawned:
+ *  - a stopped run (`/pipeline-stop` / session cancel) — the user asked for
+ *    this phase to stop, mid-backoff included;
+ *  - a phase the pipeline's OWN watchdog cut off (`timedOut`): the budget is
+ *    the user's configured ceiling, and re-spawning would silently double it
+ *    (or worse, loop forever on a wedged backend);
+ *  - a child that self-aborted on a CONFIRMED step loop, or whose tool call
+ *    hung past the per-call timeout: re-running reproduces the same loop/hang;
+ *  - a hard failure a fresh spawn cannot fix (explicit context overflow,
+ *    quota/billing exhaustion, an unknown agent, empty output on a clean
+ *    exit) — i.e. anything isRespawnableChildDeath rejects;
+ *  - by default, a phase whose agent can edit files (see
+ *    PIPELINE_PHASE_RETRY_MUTATING_ENV): its partial edits may already be in
+ *    the tree, and a second pass risks applying them twice.
+ */
+export function isPhaseRespawnEligible(opts: {
+  raw: SingleResult;
+  agent: AgentConfig;
+  timedOut: boolean;
+  signal: { aborted: boolean };
+  allowMutating: boolean;
+}): boolean {
+  if (opts.signal.aborted || opts.timedOut) return false;
+  if (opts.raw.loopAbortReason || opts.raw.toolTimeoutAbortReason) return false;
+  if (!isRespawnableChildDeath(opts.raw)) return false;
+  if (!opts.allowMutating && phaseCanMutate(opts.agent)) return false;
+  return true;
+}
+
+/**
+ * Sleep up to `ms`, resolving FALSE if `signal` aborts first (so a stop during
+ * the backoff is honored immediately instead of slept through).
+ */
+function sleepOrAbort(ms: number, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    const finish = (value: boolean) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(true), ms);
+    timer.unref?.();
+    if (signal.aborted) return finish(false);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Run ONE attempt of a pipeline phase as an isolated subagent process (the
+ * re-spawn loop and the retry policy live in runPipelineAgent). Fixed options for
  * every pipeline run: spawn mode (the task string carries all context) and
  * the per-pipeline abort signal (createPipelineController). The effective
  * delegation maxDepth / preventCycles come from the SAME config the subagent
@@ -778,7 +974,27 @@ export function resolvePhaseTimeoutMs(): number {
  * (activityLine) plus the child's current model as its output streams — the
  * live-progress panel subscribes through it; absent it, nothing streams.
  */
-export async function runPipelineAgent(
+/**
+ * A phase's recorded result: the outcome, the transcript its LAST spawn
+ * attempt wrote, and how many spawns the phase took (1 = never re-spawned).
+ * `attempts` rides into the run ledger so a phase that needed a re-spawn is
+ * visible in the recovery record, not just on the live panel.
+ */
+export type PhaseResult = PhaseOutcome & {
+  transcriptPath?: string;
+  attempts?: number;
+};
+
+/**
+ * Run ONE phase attempt: the child spawn, its watchdog, and outcome
+ * classification. Split out of runPipelineAgent (the re-spawn loop) so the
+ * per-attempt watchdog / announce lifecycle stays exactly as it was.
+ *
+ * `timedOut` reports whether THIS attempt was cut off by the pipeline's own
+ * phase watchdog — the caller must not re-spawn its own budget away (see
+ * isPhaseRespawnEligible).
+ */
+async function runPipelineAttempt(
   ctx: PipelineCtx,
   depth: DelegationDepthConfig,
   agent: AgentConfig,
@@ -787,7 +1003,12 @@ export async function runPipelineAgent(
   announce?: boolean,
   onActivity?: (line: string, model?: string) => void,
   transcriptPath?: string,
-): Promise<PhaseOutcome & { transcriptPath?: string }> {
+): Promise<{
+  result: PhaseResult;
+  /** The raw child result (transient classification needs its fields). */
+  raw: SingleResult;
+  timedOut: boolean;
+}> {
   const signal = controller.signal;
   // Guarded progress: absent on headless/test contexts. Callers that run
   // several agents concurrently pass announce: false so the group gets one
@@ -795,15 +1016,17 @@ export async function runPipelineAgent(
   const showWorking = announce !== false;
   if (showWorking) ctx.ui?.setWorkingMessage?.(`Running ${agent.name}...`);
   const timeoutMs = resolvePhaseTimeoutMs();
+  // Set by the watchdog when it fires (the only way to tell "the child ran
+  // out of its configured budget" from "the child died on its own").
+  let timedOut = false;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   if (timeoutMs > 0) {
-    timeout = setTimeout(
-      () =>
-        controller.abort(
-          new Error(`${agent.name} exceeded the ${timeoutMs} ms phase timeout`),
-        ),
-      timeoutMs,
-    );
+    timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort(
+        new Error(`${agent.name} exceeded the ${timeoutMs} ms phase timeout`),
+      );
+    }, timeoutMs);
     timeout.unref?.();
   }
   let result: SingleResult;
@@ -853,7 +1076,123 @@ export async function runPipelineAgent(
   }
   // `transcriptPath` (the LAST spawn attempt's actual sidecar path) is carried
   // back so the caller's run-state entry can reference the child transcript.
-  return { ...toPhaseOutcome(result), transcriptPath: result.transcriptPath };
+  return {
+    result: {
+      ...toPhaseOutcome(result),
+      transcriptPath: result.transcriptPath,
+    },
+    raw: result,
+    timedOut,
+  };
+}
+
+/**
+ * Run one pipeline phase as an isolated subagent process, re-spawning it on a
+ * transient death. Fixed options for every pipeline run: spawn mode (the task
+ * string carries all context) and the per-pipeline abort signal
+ * (createPipelineController). The effective delegation maxDepth /
+ * preventCycles come from the SAME config the subagent tool resolves (env, CLI
+ * + runtime flags) via resolveDelegationDepthConfig, passed in as `depth`
+ * (resolved once by the caller) so a user who caps delegation depth gets the
+ * same ceiling on pipeline children instead of hardcoded maxDepth:3.
+ *
+ * When enabled (resolvePhaseTimeoutMs() > 0 — disabled by default), a
+ * per-phase watchdog aborts the phase's controller if the child exceeds the
+ * budget; with it disabled, a wedged phase is stopped only by a user cancel
+ * (or the bounded queue wait for a phase still queued). Failure-fast
+ * pipelines pass the shared pipeline controller (a wedged phase sinks the
+ * run); failure-tolerant ones pass a per-phase child
+ * (childPipelineController) so a wedged phase takes down only itself.
+ *
+ * Success is classified by toPhaseOutcome (not a raw `exitCode !== 0` check):
+ * exitCode -1 means "running" and never counts as a failure, and a run that
+ * exits 0 with EMPTY output is a failure, not a silent success. Returns a
+ * PhaseResult whose `text` is the phase's full final output (threaded into the
+ * next phase, bounded by truncateForThreading at the call sites) and whose
+ * `attempts` is the number of spawns the phase took.
+ *
+ * `onActivity` (optional) receives a one-line "currently doing" update
+ * (activityLine) plus the child's current model as its output streams — the
+ * live-progress panel subscribes through it; absent it, nothing streams.
+ *
+ * The re-spawn loop below is the SECOND retry layer. The subagent runner
+ * already respawns a child that died on a transient remote error up to
+ * SUBAGENT_MAX_ATTEMPTS times across a ~1.5 min backoff; when that budget is
+ * spent the provider needs MINUTES, not seconds (a local model reloading, a
+ * gateway restarting, a slot freed by a crashed sibling), so this layer waits
+ * resolvePhaseRetryDelayMs() and starts a genuinely fresh phase attempt — a
+ * new child session, with the same task and a fresh concurrency-slot queue
+ * wait. It also covers what the runner deliberately never retries: a child
+ * that died without ever reporting an LLM error (spawn failure, killed by a
+ * signal — an OOM-kill reports no `stopReason: "error"` at all), where a fresh
+ * spawn IS the fix. Never re-spawned: a stopped run, a phase the pipeline's own
+ * watchdog cut off, and (unless opted in) a phase whose agent can edit files —
+ * see isPhaseRespawnEligible.
+ */
+export async function runPipelineAgent(
+  ctx: PipelineCtx,
+  depth: DelegationDepthConfig,
+  agent: AgentConfig,
+  task: string,
+  controller: AbortController,
+  announce?: boolean,
+  onActivity?: (line: string, model?: string) => void,
+  transcriptPath?: string,
+): Promise<PhaseResult> {
+  const signal = controller.signal;
+  const allowMutating = resolveRetryMutatingPhases();
+  let respawnsRemaining = resolvePhaseRespawns();
+  let attempt = 0;
+  let last: {
+    result: PhaseResult;
+    raw: SingleResult;
+    timedOut: boolean;
+  };
+  for (;;) {
+    attempt++;
+    last = await runPipelineAttempt(
+      ctx,
+      depth,
+      agent,
+      task,
+      controller,
+      announce,
+      onActivity,
+      transcriptPath,
+    );
+    if (last.result.ok || respawnsRemaining <= 0) break;
+    if (
+      !isPhaseRespawnEligible({
+        // The deaths a fresh spawn can fix: layer 1's transient set plus what
+        // it refuses to look at (never spawned / signal death / launch error).
+        raw: last.raw,
+        agent,
+        timedOut: last.timedOut,
+        signal,
+        allowMutating,
+      })
+    ) {
+      break;
+    }
+    const delayMs = resolvePhaseRetryDelayMs();
+    const reason = (last.result.error ?? "unknown error")
+      .replace(/\s+/g, " ")
+      .slice(0, 140);
+    onActivity?.(`${agent.name}: re-spawning the phase — ${reason}`);
+    if (announce !== false) {
+      ctx.ui?.setWorkingMessage?.(
+        `${agent.name} died (${reason}); retrying in ${Math.round(
+          delayMs / 1000,
+        )} s...`,
+      );
+    }
+    // A /pipeline-stop (or session cancel) during the backoff must NOT be
+    // slept through: the stop is honored mid-wait and the failed outcome is
+    // returned, so the driver's stop unwind sees the abort, not a delivery.
+    if (!(await sleepOrAbort(delayMs, signal))) break;
+    respawnsRemaining--;
+  }
+  return { ...last.result, attempts: attempt };
 }
 
 // ---------------------------------------------------------------------------
@@ -883,7 +1222,13 @@ export interface RunLedger {
   phase(
     phase: string,
     status: "ok" | "failed",
-    extra?: { transcriptPath?: string; error?: string; output?: string },
+    extra?: {
+      transcriptPath?: string;
+      error?: string;
+      output?: string;
+      /** Spawns the phase took (recorded only when > 1 — see RunStateEntryData). */
+      attempts?: number;
+    },
   ): void;
   /** Terminal marker + end entry (idempotent — a run finalizes once). */
   finish(
@@ -1003,6 +1348,10 @@ function makeLedgerCore(
         at,
         transcriptPath: extra?.transcriptPath,
         error: extra?.error,
+        // Only a re-spawn is worth recording: a healthy run's phases all took
+        // one spawn, and that is the default this field omits.
+        attempts:
+          extra?.attempts && extra.attempts > 1 ? extra.attempts : undefined,
       });
       // Keep the marker's "last phase reached" fresh (still running overall).
       writeMarker({ updatedAt: at, phase });
@@ -1476,6 +1825,7 @@ export async function runThemedReviewPipeline(
       }
       ledger.phase("REVIEW-EXPLORE", explore.ok ? "ok" : "failed", {
         transcriptPath: explore.transcriptPath,
+        attempts: explore.attempts,
         error: explore.error,
         output: explore.ok ? explore.text : undefined,
       });
@@ -1544,6 +1894,7 @@ export async function runThemedReviewPipeline(
           panel.finish(t.name, run.ok, run.error);
           ledger.phase(t.name, run.ok ? "ok" : "failed", {
             transcriptPath: run.transcriptPath,
+            attempts: run.attempts,
             error: run.error,
             output: run.ok ? run.text : undefined,
           });
@@ -1584,7 +1935,7 @@ export async function runThemedReviewPipeline(
     }
 
     const savedSynthesis = resume?.saved.get("REVIEW-SYNTHESIS");
-    let synthesis: PhaseOutcome & { transcriptPath?: string };
+    let synthesis: PhaseResult;
     if (savedSynthesis !== undefined) {
       // Resume: the synthesis already completed — deliver its preserved
       // report (no child spawn, no ledger re-record).
@@ -1609,6 +1960,7 @@ export async function runThemedReviewPipeline(
       panel.finish("REVIEW-SYNTHESIS", synthesis.ok, synthesis.error);
       ledger.phase("REVIEW-SYNTHESIS", synthesis.ok ? "ok" : "failed", {
         transcriptPath: synthesis.transcriptPath,
+        attempts: synthesis.attempts,
         error: synthesis.error,
         output: synthesis.ok ? synthesis.text : undefined,
       });
@@ -1804,7 +2156,7 @@ export async function runQuickReviewPipeline(
 
     pipelineAbort = createPipelineController(ctx, label);
     ctx.ui?.setWorkingMessage?.(`Running ${label}...`);
-    let run: PhaseOutcome & { transcriptPath?: string };
+    let run: PhaseResult;
     try {
       // Resume: reuse the preserved output of an already-completed phase —
       // no child spawn, no ledger re-record (the original attempt already
@@ -1830,6 +2182,7 @@ export async function runQuickReviewPipeline(
         panel.finish("REVIEW", run.ok, run.error);
         ledger.phase("REVIEW", run.ok ? "ok" : "failed", {
           transcriptPath: run.transcriptPath,
+          attempts: run.attempts,
           error: run.error,
           output: run.ok ? run.text : undefined,
         });
@@ -2142,7 +2495,7 @@ export async function runDeepPlanPipeline(
 
     // Phase 1: RESEARCH — explore the codebase and gather evidence.
     panel.start("RESEARCH");
-    let research: PhaseOutcome & { transcriptPath?: string };
+    let research: PhaseResult;
     const savedResearch = resume?.saved.get("RESEARCH");
     if (savedResearch !== undefined) {
       // Resume: reuse the preserved research output — no child spawn, no
@@ -2163,6 +2516,7 @@ export async function runDeepPlanPipeline(
       panel.finish("RESEARCH", research.ok, research.error);
       ledger.phase("RESEARCH", research.ok ? "ok" : "failed", {
         transcriptPath: research.transcriptPath,
+        attempts: research.attempts,
         error: research.error,
         output: research.ok ? research.text : undefined,
       });
@@ -2176,7 +2530,7 @@ export async function runDeepPlanPipeline(
     // Phase 2: COMPOSE (DRAFT) — the role word selects the draft pass; the
     // research output is appended (bounded by truncateForThreading).
     panel.start("COMPOSE (DRAFT)");
-    let draft: PhaseOutcome & { transcriptPath?: string };
+    let draft: PhaseResult;
     const savedDraft = resume?.saved.get("COMPOSE (DRAFT)");
     if (savedDraft !== undefined) {
       panel.finish("COMPOSE (DRAFT)", true);
@@ -2195,6 +2549,7 @@ export async function runDeepPlanPipeline(
       panel.finish("COMPOSE (DRAFT)", draft.ok, draft.error);
       ledger.phase("COMPOSE (DRAFT)", draft.ok ? "ok" : "failed", {
         transcriptPath: draft.transcriptPath,
+        attempts: draft.attempts,
         error: draft.error,
         output: draft.ok ? draft.text : undefined,
       });
@@ -2271,6 +2626,7 @@ export async function runDeepPlanPipeline(
           panel.finish(r.agent.name, run.ok, run.error);
           ledger.phase(r.agent.name, run.ok ? "ok" : "failed", {
             transcriptPath: run.transcriptPath,
+            attempts: run.attempts,
             error: run.error,
             output: run.ok ? run.text : undefined,
           });
@@ -2292,7 +2648,7 @@ export async function runDeepPlanPipeline(
     // Phase 4: COMPOSE (FINAL) — the bounded draft plus BOTH review reports
     // (or FAILED placeholders).
     panel.start("COMPOSE (FINAL)");
-    let finalSpec: PhaseOutcome & { transcriptPath?: string };
+    let finalSpec: PhaseResult;
     const savedFinal = resume?.saved.get("COMPOSE (FINAL)");
     if (savedFinal !== undefined) {
       panel.finish("COMPOSE (FINAL)", true);
@@ -2314,6 +2670,7 @@ export async function runDeepPlanPipeline(
       panel.finish("COMPOSE (FINAL)", finalSpec.ok, finalSpec.error);
       ledger.phase("COMPOSE (FINAL)", finalSpec.ok ? "ok" : "failed", {
         transcriptPath: finalSpec.transcriptPath,
+        attempts: finalSpec.attempts,
         error: finalSpec.error,
         output: finalSpec.ok ? finalSpec.text : undefined,
       });
@@ -2676,7 +3033,7 @@ export async function runDeslopPipeline(
 
     // Phase 1: REVIEW-SLOP — read-only scan for AI-artifact slop.
     panel.start("REVIEW-SLOP");
-    let slop: PhaseOutcome & { transcriptPath?: string };
+    let slop: PhaseResult;
     const savedSlop = resume?.saved.get("REVIEW-SLOP");
     if (savedSlop !== undefined) {
       // Resume: reuse the preserved review output — no child spawn, no ledger
@@ -2697,6 +3054,7 @@ export async function runDeslopPipeline(
       panel.finish("REVIEW-SLOP", slop.ok, slop.error);
       ledger.phase("REVIEW-SLOP", slop.ok ? "ok" : "failed", {
         transcriptPath: slop.transcriptPath,
+        attempts: slop.attempts,
         error: slop.error,
         output: slop.ok ? slop.text : undefined,
       });
@@ -2728,7 +3086,7 @@ export async function runDeslopPipeline(
     // COMPOSE convention applies — the final response IS the plan markdown.
     const slopText = truncateForThreading(slop.text);
     panel.start("PLAN");
-    let plan: PhaseOutcome & { transcriptPath?: string };
+    let plan: PhaseResult;
     const savedPlan = resume?.saved.get("PLAN");
     if (savedPlan !== undefined) {
       panel.finish("PLAN", true);
@@ -2747,6 +3105,7 @@ export async function runDeslopPipeline(
       panel.finish("PLAN", plan.ok, plan.error);
       ledger.phase("PLAN", plan.ok ? "ok" : "failed", {
         transcriptPath: plan.transcriptPath,
+        attempts: plan.attempts,
         error: plan.error,
         output: plan.ok ? plan.text : undefined,
       });
@@ -3111,7 +3470,7 @@ export async function runReadmePipeline(
     } else {
       // Phase 1: README-REVIEWER — read-only scan of README.md.
       panel.start("README-REVIEWER");
-      let review: PhaseOutcome & { transcriptPath?: string };
+      let review: PhaseResult;
       const saved = savedReview;
       if (saved !== undefined) {
         // Resume: reuse the preserved review output — no child spawn, no
@@ -3132,6 +3491,7 @@ export async function runReadmePipeline(
         panel.finish("README-REVIEWER", review.ok, review.error);
         ledger.phase("README-REVIEWER", review.ok ? "ok" : "failed", {
           transcriptPath: review.transcriptPath,
+          attempts: review.attempts,
           error: review.error,
           output: review.ok ? review.text : undefined,
         });
@@ -3189,6 +3549,7 @@ export async function runReadmePipeline(
     panel.finish("README-WRITER", write.ok, write.error);
     ledger.phase("README-WRITER", write.ok ? "ok" : "failed", {
       transcriptPath: write.transcriptPath,
+      attempts: write.attempts,
       error: write.error,
       output: write.ok ? write.text : undefined,
     });

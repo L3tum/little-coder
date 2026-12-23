@@ -20,6 +20,11 @@ export {
   runAgent,
   mapConcurrent,
   makeFailureResult,
+  // The runner's definition of a TRANSIENT remote failure (pi-ai's own
+  // retryable/overflow classifiers + the bare-400 rule). Re-exported so the
+  // pipelines' phase re-spawn means "transient" EXACTLY as the runner's own
+  // child retry does — one classifier for both retry layers.
+  isTransientRemoteFailure,
   TASK_INLINE_MAX_BYTES,
   MAX_SUBAGENT_PARALLEL_TASKS,
   DEFAULT_SUBAGENT_CONCURRENCY,
