@@ -1361,6 +1361,86 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
     await expect(sessionStart({}, ctx)).resolves.toBeUndefined();
     expect(lostPromptsMock).not.toHaveBeenCalled();
   });
+
+  // ── ORPHAN claim: the brand-new-session crash (option 1) ───────────────
+  it("claims a lost prompt from a NEVER-CREATED session in the SAME project dir (an exact match would strand it)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lc-orphan-"));
+    const curFile = join(dir, "current.jsonl"); // this session (also not yet on disk)
+    const ghostFile = join(dir, "ghost.jsonl"); // sibling path, NEVER created
+    lostPromptsMock.mockResolvedValue([
+      lostEntry({
+        id: "orphan-1",
+        prompt: "save the new session",
+        sessionFile: ghostFile,
+      }),
+    ]);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      sessionManager: {
+        getSessionFile: vi.fn(() => curFile),
+        getEntries: vi.fn(() => []),
+      },
+    });
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).toHaveBeenCalledWith("save the new session");
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("never started"),
+      "warning",
+    );
+    expect(clearPromptMock).toHaveBeenCalledWith("orphan-1");
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("does NOT claim a lost prompt whose session file EXISTS on disk (a real session — resume it, don't steal it)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lc-orphan-keep-"));
+    const curFile = join(dir, "current.jsonl");
+    const realFile = join(dir, "real.jsonl"); // EXISTS
+    writeFileSync(realFile, "");
+    lostPromptsMock.mockResolvedValue([
+      lostEntry({
+        id: "real-1",
+        prompt: "belongs to a resumable session",
+        sessionFile: realFile,
+      }),
+    ]);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      sessionManager: {
+        getSessionFile: vi.fn(() => curFile),
+        getEntries: vi.fn(() => []),
+      },
+    });
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
+    expect(clearPromptMock).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("does NOT claim a never-created session's prompt from a DIFFERENT project dir (leave it for that project)", async () => {
+    const here = mkdtempSync(join(tmpdir(), "lc-orphan-here-"));
+    const there = mkdtempSync(join(tmpdir(), "lc-orphan-there-"));
+    lostPromptsMock.mockResolvedValue([
+      lostEntry({
+        id: "cross-1",
+        prompt: "another project's prompt",
+        sessionFile: join(there, "ghost.jsonl"),
+      }),
+    ]);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      sessionManager: {
+        getSessionFile: vi.fn(() => join(here, "current.jsonl")),
+        getEntries: vi.fn(() => []),
+      },
+    });
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
+    expect(clearPromptMock).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+    rmSync(here, { recursive: true, force: true });
+    rmSync(there, { recursive: true, force: true });
+  });
 });
 
 // ---------------------------------------------------------------------------

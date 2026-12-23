@@ -12,6 +12,8 @@ import {
   releaseSlot,
   setProcessSlotId,
 } from "../_shared/concurrency.mjs";
+import { existsSync } from "node:fs";
+import { dirname } from "node:path";
 import {
   clearPendingPrompt,
   lostPendingPromptsAsync,
@@ -1073,11 +1075,41 @@ export default function (pi: ExtensionAPI) {
     // drift) for THIS session file = the crash candidates. An in-flight
     // owner (live, unrecycled pid) still owns its entry (it clears on
     // settle/abort) and never appears in the lost set.
+    // Crash candidates, two kinds:
+    //   • EXACT match — a lost entry for THIS session file: a PERSISTED
+    //     session that crashed mid-queue and is now reopened by path
+    //     (--session), or a resumed session that always had this file.
+    //     Restored as before.
+    //   • ORPHAN claim — a lost entry for a DIFFERENT session path that
+    //     WAS NEVER CREATED on disk, in the SAME project directory (the
+    //     path encodes the cwd: <agentDir>/sessions/<encoded-cwd>/<id>).
+    //     This is the brand-new session that queued a prompt then crashed
+    //     before its first message was written: pi creates the .jsonl
+    //     LAZILY, so that originating session is invisible to
+    //     --continue/--resume and an EXACT match could NEVER recover the
+    //     text — it would sit stranded until the 7-day TTL. Claim it into
+    //     the current editor instead. Two guardrails: an entry whose file
+    //     EXISTS on disk is NOT claimed (that is a real, resumable session
+    //     — recover it by resuming THAT session, never steal it into the
+    //     wrong one), and another project's orphan is left for that
+    //     project's next open. Owners here are already gone (the lost
+    //     set), so a claim can never race a live process.
+    const projectDir = dirname(file);
+    const orphanIds = new Set<string>();
     let entries;
     try {
-      entries = (await lostPendingPromptsAsync()).filter(
-        (e) => e.sessionFile === file,
-      );
+      entries = (await lostPendingPromptsAsync()).filter((e) => {
+        if (e.sessionFile === file) return true; // EXACT
+        if (
+          typeof e.sessionFile === "string" &&
+          dirname(e.sessionFile) === projectDir &&
+          !existsSync(e.sessionFile) // never-created ORPHAN
+        ) {
+          orphanIds.add(e.id);
+          return true;
+        }
+        return false;
+      });
     } catch {
       return; // recovery must never break session start
     }
@@ -1115,10 +1147,16 @@ export default function (pi: ExtensionAPI) {
           // the info notice below
         }
         if (restored) {
+          const orphanRestored = lost.filter((e) => orphanIds.has(e.id)).length;
+          const origin =
+            orphanRestored > 0
+              ? ` (${orphanRestored} from a session that never started — its file was never created, so it could not be resumed)`
+              : "";
           ctx.ui.notify(
-            lost.length === 1
-              ? "Recovered a prompt that was queued for a concurrency slot when this session's process crashed — restored to the editor, resubmit when ready."
-              : `Recovered ${lost.length} prompts that were queued for a concurrency slot when this session's process(es) crashed — restored to the editor, resubmit when ready.`,
+            (lost.length === 1
+              ? "Recovered a prompt that was queued for a concurrency slot when a process crashed"
+              : `Recovered ${lost.length} prompts that were queued for a concurrency slot when a process crashed`) +
+              ` — restored to the editor, resubmit when ready.${origin}`,
             "warning",
           );
           for (const e of lost) void clearPendingPrompt(e.id);
@@ -1131,7 +1169,7 @@ export default function (pi: ExtensionAPI) {
     // later TUI open with an empty editor restores. Tell the user once.
     if (ctx.hasUI) {
       ctx.ui.notify(
-        `Unrecovered queued prompt${lost.length > 1 ? "s" : ""} from a crashed process exist for this session — see the webui fleet view.`,
+        `Unrecovered queued prompt${lost.length > 1 ? "s" : ""} from a crashed process ${lost.length > 1 ? "are" : "is"} waiting in this project — see the webui fleet view.`,
         "info",
       );
     }
