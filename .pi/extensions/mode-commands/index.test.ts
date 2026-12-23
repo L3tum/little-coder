@@ -3068,18 +3068,19 @@ describe("pipeline live progress panel", () => {
 });
 
 describe("/review-project programmatic pipeline", () => {
+  const PROJECT_THEMES: Record<string, string> = {
+    "REVIEW-PROJECT-SECURITY": "PROJ-SEC-OUT",
+    "REVIEW-PROJECT-ARCHITECTURE": "PROJ-ARCH-OUT",
+    "REVIEW-PROJECT-TESTS": "PROJ-TESTS-OUT",
+    "REVIEW-PROJECT-BUGS": "PROJ-BUGS-OUT",
+    "REVIEW-PROJECT-PERFORMANCE": "PROJ-PERF-OUT",
+    "REVIEW-PROJECT-LINTING": "PROJ-LINT-OUT",
+    "REVIEW-PROJECT-PONYTAIL": "PROJ-PON-OUT",
+  };
+  const PROJECT_THEME_NAMES = Object.keys(PROJECT_THEMES);
+
   it("runs 7 REVIEW-PROJECT-* reviewers + the shared REVIEW-SYNTHESIS (overallProjectReviewPrompt)", async () => {
-    const themes = [
-      "SECURITY",
-      "ARCHITECTURE",
-      "TESTS",
-      "BUGS",
-      "PERFORMANCE",
-      "LINTING",
-      "PONYTAIL",
-    ];
-    for (const t of themes)
-      runnerState.output[`REVIEW-PROJECT-${t}`] = `PROJ-${t}-OUT`;
+    Object.assign(runnerState.output, PROJECT_THEMES);
     runnerState.output["REVIEW-SYNTHESIS"] = "PROJ-SYNTH";
     const { handlers, userMessages } = await makePi();
     const { ctx } = makeCtx();
@@ -3093,15 +3094,83 @@ describe("/review-project programmatic pipeline", () => {
 
     const agents = runnerState.calls.map((c) => c.agent);
     expect(agents).toHaveLength(9); // explore + 7 themes + 1 synthesis
-    for (const t of themes) expect(agents).toContain(`REVIEW-PROJECT-${t}`);
+    for (const t of PROJECT_THEME_NAMES) expect(agents).toContain(t);
     // /review-project reuses the one shared synthesis agent (not a duplicate).
     expect(agents.filter((a) => a === "REVIEW-SYNTHESIS")).toHaveLength(1);
     const synth = runnerState.calls.find(
       (c) => c.agent === "REVIEW-SYNTHESIS",
     )!;
     // ALL 7 themed findings are threaded into the synthesis task.
-    for (const t of themes) expect(synth.task).toContain(`PROJ-${t}-OUT`);
+    for (const [agent, out] of Object.entries(PROJECT_THEMES)) {
+      expect(synth.task).toContain(out);
+      expect(synth.task).toContain(agent);
+    }
     expect(userMessages[0]).toContain("PROJ-SYNTH");
+  });
+
+  // Below: the failure paths. /review has had these for ages and
+  // /review-project had none — the same driver with a different prefix, and the
+  // mode a user is most likely to run when the change-scoped one makes no
+  // sense, was the least-covered command in the extension.
+
+  it("one failed project theme -> FAILED note in synthesis input, still one message", async () => {
+    Object.assign(runnerState.output, PROJECT_THEMES);
+    runnerState.fail.add("REVIEW-PROJECT-SECURITY");
+    const { handlers, userMessages } = await makePi();
+    const { ctx } = makeCtx();
+    await handlers["review-project"](undefined, ctx);
+
+    // The synthesis is TOLD the theme failed instead of receiving silence for
+    // it (a missing section reads as "nothing found" otherwise).
+    const synth = runnerState.calls.find(
+      (c) => c.agent === "REVIEW-SYNTHESIS",
+    )!;
+    expect(synth.task).toContain("REVIEW-PROJECT-SECURITY FAILED");
+    expect(userMessages).toHaveLength(1);
+  });
+
+  it("a failed scout degrades to reviewers-without-context, it does not sink the run", async () => {
+    Object.assign(runnerState.output, PROJECT_THEMES);
+    runnerState.fail.add("REVIEW-EXPLORE");
+    const { handlers, userMessages } = await makePi();
+    const { ctx } = makeCtx();
+    await handlers["review-project"](undefined, ctx);
+
+    // A project-wide scout has the most to read, so it is the phase most
+    // likely to die — and the one failure designed not to end the run: all 9
+    // spawns still happen (the scout's attempt is in that count) and the 7
+    // reviewers + synthesis run WITHOUT its context, with no explore fence.
+    expect(runnerState.calls.map((c) => c.agent)).toHaveLength(9);
+    for (const name of PROJECT_THEME_NAMES) {
+      const call = runnerState.calls.find((c) => c.agent === name)!;
+      expect(call.task).not.toContain("<explore-report");
+    }
+    expect(userMessages).toHaveLength(1);
+  });
+
+  it("synthesis failure -> error notify, nothing delivered, no mode switch, ledger failed", async () => {
+    Object.assign(runnerState.output, PROJECT_THEMES);
+    runnerState.fail.add("REVIEW-SYNTHESIS");
+    const { handlers, beforeAgentStart, userMessages, appendEntry } =
+      await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["review-project"](undefined, ctx);
+
+    expect(userMessages).toHaveLength(0);
+    expect(
+      notifications.some(
+        (n) => /synthesis failed/.test(n.text) && n.level === "error",
+      ),
+    ).toBe(true);
+    // No stale prompt, and no clearing of an armed deep-plan handoff.
+    expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
+    // The ledger records the run as FAILED (that status is what
+    // /pipeline-resume offers to continue from).
+    const end = (appendEntry.mock.calls as unknown[][])
+      .filter((c) => c[0] === "pipeline:run-state")
+      .map((c) => c[1] as any)
+      .find((e) => e.phase === "end");
+    expect(end).toMatchObject({ status: "failed" });
   });
 });
 
@@ -4559,6 +4628,37 @@ describe("/pipeline-resume command", () => {
     expect(synthesis.agent).toBe("REVIEW-SYNTHESIS");
     expect(synthesis.task).toContain("SAVED-SECURITY-OUT");
     // The run succeeded: the follow-up message delivers the synthesis output.
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("OUTPUT-REVIEW-SYNTHESIS");
+  });
+
+  it("review-project: the resume dispatch reuses the saved scout and re-runs the PROJECT-prefixed themes", async () => {
+    // The dispatch case for review-project had never been entered by a test:
+    // it is the one place that decides a resumed project run keeps the
+    // project scope. Falling through to the change-scoped agents would
+    // re-review the diff of a repository the user asked to review whole.
+    const { ctx, host } = seedRunCtx("r9", "review-project", {
+      completed: { "REVIEW-EXPLORE": "SAVED-PROJECT-CONTEXT" },
+    });
+    const { handlers, userMessages } = await makePi({ host });
+    await handlers["pipeline-resume"]("r9", ctx);
+
+    const agents = runnerState.calls.map((c) => c.agent);
+    // The scout is NOT re-spawned (its preserved report is reused)…
+    expect(agents).not.toContain("REVIEW-EXPLORE");
+    // …and the reviewers are the project-scoped ones, then the shared synthesis.
+    expect(agents).toEqual([
+      "REVIEW-PROJECT-SECURITY",
+      "REVIEW-PROJECT-ARCHITECTURE",
+      "REVIEW-PROJECT-TESTS",
+      "REVIEW-PROJECT-BUGS",
+      "REVIEW-PROJECT-PERFORMANCE",
+      "REVIEW-PROJECT-LINTING",
+      "REVIEW-PROJECT-PONYTAIL",
+      "REVIEW-SYNTHESIS",
+    ]);
+    // The saved scout report is threaded into the re-run reviewers.
+    expect(runnerState.calls[0].task).toContain("SAVED-PROJECT-CONTEXT");
     expect(userMessages).toHaveLength(1);
     expect(userMessages[0]).toContain("OUTPUT-REVIEW-SYNTHESIS");
   });
