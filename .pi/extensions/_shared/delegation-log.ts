@@ -64,6 +64,7 @@ import lockfile from "proper-lockfile";
 // Re-exported (and typed via settings-write.d.mts) from atomic-write.mjs:
 // 0600 temp + rename with O_EXCL | O_NOFOLLOW temp creation — crash-safe.
 import { atomicWriteJson, atomicWriteText } from "./settings-write.mjs";
+import { pidAlive, pidStartedAfter } from "./concurrency.mjs";
 
 // ---------------------------------------------------------------------------
 // Custom-entry types + shared shapes
@@ -320,6 +321,22 @@ export interface RunState {
    * tolerate its absence (pre-node-status markers).
    */
   nodes?: Record<string, WorkflowNodeRunState>;
+  /**
+   * The PID of the process that LAST wrote this marker — i.e. the run's
+   * current owner (a resume re-stamps it to the resuming process). Written
+   * automatically by `writeRunState`; callers need not set it.
+   *
+   * It drives the orphan scan's OWNER-LIVENESS fast-path: a `running`
+   * marker whose owner pid is demonstrably GONE (dead, or recycled by a
+   * process that started after the run began) is a fresh crash and is
+   * surfaced immediately, WITHOUT waiting out the 24 h age gate — which is
+   * the only reason a crashed pipeline (especially a brand-new session
+   * whose .jsonl pi never created, so the ledger scan finds nothing) felt
+   * "lost" for a day. Additive-only: markers written before owner pid
+   * existed carry no pid and fall back to the 24 h age gate (which can
+   * never false-positive on a still-live owner).
+   */
+  pid?: number;
 }
 
 /**
@@ -335,7 +352,13 @@ export function writeRunState(
 ): void {
   if (!dir || !runId) return;
   try {
-    atomicWriteJson(join(dir, safeFilePart(runId), "state.json"), state);
+    // Stamp the writer as the run's owner (see RunState.pid). The process
+    // writing this marker IS the process running the pipeline; a later
+    // resume rewrites it from the resuming process and re-stamps correctly.
+    atomicWriteJson(join(dir, safeFilePart(runId), "state.json"), {
+      ...state,
+      pid: process.pid,
+    });
   } catch {
     /* best-effort recording */
   }
@@ -716,7 +739,23 @@ export function scanDelegations(
       }
       const since = Number.isFinite(started) ? started : mtimeMs;
       const ageMs = now - since;
-      if (ageMs > ORPHAN_RUNNING_MAX_AGE_MS) {
+      // OWNER-LIVENESS fast-path (mirrors the pending-prompt-outbox / fleet
+      // gone-owner rule in concurrency.mjs): a `running` marker whose owner
+      // pid is demonstrably GONE — dead, or recycled by a process that
+      // started after this run began — is a fresh crash; surface it NOW.
+      // This closes the fresh-session gap promptly: when pi never created
+      // the session .jsonl (it writes it lazily, only on the first assistant
+      // message), the in-branch ledger scan finds nothing and this marker is
+      // the ONLY durable survivor holding the run identity + commandArgs.
+      // A still-alive owner (a long run in another process, or this very
+      // process) is NOT flagged; the 24 h age gate stays as the backstop for
+      // pre-pid markers, and a live owner can never trip it into a false
+      // positive even if the run legitimately exceeds 24 h. pidStartedAfter
+      // self-guards (invalid/dead pid, tolerance window) and is memoized.
+      const ownerGone =
+        typeof state.pid === "number" &&
+        (!pidAlive(state.pid) || pidStartedAfter(state.pid, since));
+      if (ownerGone || ageMs > ORPHAN_RUNNING_MAX_AGE_MS) {
         orphans.push({
           runId: state.runId,
           sessionId,

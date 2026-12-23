@@ -202,13 +202,20 @@ describe("writeRunState / readRunState", () => {
     if (process.platform !== "win32") {
       expect(fs.statSync(p).mode & 0o777).toBe(0o600);
     }
-    expect(readRunState(tmp, "run-1")).toEqual(state);
+    // writeRunState stamps the writer's pid (the run owner); everything
+    // else round-trips verbatim.
+    expect(readRunState(tmp, "run-1")).toEqual({ ...state, pid: process.pid });
   });
 
   it("rewrites the same marker in place (terminal update)", () => {
     writeRunState(tmp, "run-1", state);
     writeRunState(tmp, "run-1", { ...state, status: "ok", finishedAt: "x" });
     expect(readRunState(tmp, "run-1")?.status).toBe("ok");
+  });
+
+  it("stamps the writer's pid as the owner (drives the orphan-liveness fast-path)", () => {
+    writeRunState(tmp, "run-1", state);
+    expect(readRunState(tmp, "run-1")?.pid).toBe(process.pid);
   });
 
   it("is a no-op for missing dir/runId and never throws", () => {
@@ -570,6 +577,78 @@ describe("orphanedRunningRuns / scanDelegations", () => {
     markRunIdsNotified(root, ["r-out"]);
     const orphans = scanDelegations(root, NOW);
     expect(orphans.map((o) => o.runId)).toEqual(["r-in"]);
+  });
+});
+
+describe("orphan scan: owner-liveness fast-path", () => {
+  // Exceeds every OS pid_max → process.kill(pid,0) is always ESRCH → the
+  // owner is unambiguously GONE. The canonical dead-owner signal.
+  const DEAD_PID = 2147483646;
+
+  // startedAt WITHIN the 5 s pid-start tolerance: pidStartedAfter early-
+  // returns false without a `ps` spawn, so these tests isolate the
+  // owner-gone DECISION (dead pid ⇒ gone; live pid ⇒ not gone) from the
+  // recycle probe, and never depend on how long the test process has run.
+  function writePidded(
+    root: string,
+    runId: string,
+    startedAt: string,
+    pid: number | undefined,
+  ): string {
+    const runDir = path.join(root, "s1", runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    const p = path.join(runDir, "state.json");
+    fs.writeFileSync(
+      p,
+      JSON.stringify({
+        runId,
+        command: "deep-plan",
+        prompt: "p",
+        cwd: "/",
+        status: "running",
+        startedAt,
+        updatedAt: startedAt,
+        ...(pid === undefined ? {} : { pid }),
+      }),
+    );
+    return p;
+  }
+
+  it("surfaces a FRESH (< 24 h) running marker whose owner pid is dead (closes the fresh-session gap)", () => {
+    const root = path.join(tmp, "root");
+    const now = Date.now();
+    writePidded(root, "r-dead", new Date(now - 1000).toISOString(), DEAD_PID);
+    expect(orphanedRunningRuns(root, now).map((o) => o.runId)).toEqual([
+      "r-dead",
+    ]);
+  });
+
+  it("the SAME fresh age WITHOUT a pid is NOT an orphan (the age gate still governs no-pid markers)", () => {
+    const root = path.join(tmp, "root");
+    const now = Date.now();
+    writePidded(root, "r-nopid", new Date(now - 1000).toISOString(), undefined);
+    expect(orphanedRunningRuns(root, now)).toEqual([]);
+  });
+
+  it("same fresh age, three owners: only the DEAD-owner marker surfaces (live + no-pid left alone)", () => {
+    const root = path.join(tmp, "root");
+    const now = Date.now();
+    const at = new Date(now - 1000).toISOString();
+    writePidded(root, "r-dead", at, DEAD_PID);
+    writePidded(root, "r-live", at, process.pid); // a still-running owner (could be this very process)
+    writePidded(root, "r-nopid", at, undefined); // pre-pid marker → 24 h backstop
+    expect(orphanedRunningRuns(root, now).map((o) => o.runId)).toEqual([
+      "r-dead",
+    ]);
+  });
+
+  it("the fast-path does not wait on prior dedupe: a dead-owner marker surfaces with empty exclude/notified sets", () => {
+    const root = path.join(tmp, "root");
+    const now = Date.now();
+    writePidded(root, "r-dead", new Date(now - 1000).toISOString(), DEAD_PID);
+    expect(
+      orphanedRunningRuns(root, now, new Set<string>()).map((o) => o.runId),
+    ).toEqual(["r-dead"]);
   });
 });
 
