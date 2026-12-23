@@ -1,7 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
-  applyHttpIdleTimeoutMs,
-  DEFAULT_CHILD_HTTP_IDLE_TIMEOUT_MS,
   DISABLE_ENV,
   getGlobalDispatcher,
   installHttpIdleTimeout,
@@ -40,8 +38,9 @@ import {
  *   2. `little_coder.http_idle_timeout_ms` (explicit; `/http-idle-timeout`)
  *   3. the user's own pi `httpIdleTimeoutMs` — applied here so that setting
  *      finally reaches the child processes pi ignores it in
- *   4. otherwise: the raised {@link DEFAULT_CHILD_HTTP_IDLE_TIMEOUT_MS}
- *      default for SUBAGENT CHILDREN ONLY. An interactive session is left
+ *   4. otherwise: the raised `DEFAULT_CHILD_HTTP_IDLE_TIMEOUT_MS` (defined in
+ *      the shared module above) — the default for SUBAGENT CHILDREN ONLY.
+ *      An interactive session is left
  *      exactly as pi configured it, because interactive mode already honors
  *      the user's setting and pi's own default is a deliberate choice there.
  *   `0` (or `disabled`) removes the timeout entirely.
