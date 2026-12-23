@@ -8,9 +8,11 @@ import {
   createPipelineController,
   createRunLedger,
   DEFAULT_PIPELINE_PHASE_RESPAWNS,
+  DEFAULT_MIN_SCAN_TOOL_CALLS,
   DEFAULT_PIPELINE_PHASE_RETRY_DELAY_MS,
   isPhaseRespawnEligible,
   isRespawnableChildDeath,
+  judgeZeroFindings,
   listActivePipelines,
   MAX_PIPELINE_PHASE_RESPAWNS,
   parseFindingsCount,
@@ -19,6 +21,7 @@ import {
   releasePipelineController,
   resolvePhaseRespawns,
   resolvePhaseRetryDelayMs,
+  resolveMinScanToolCalls,
   resolveRetryMutatingPhases,
   stopActivePipelines,
   throwIfPipelineStopped,
@@ -80,6 +83,12 @@ const runnerState = vi.hoisted(() => ({
     };
   }[],
   output: {} as Record<string, string>,
+  // Per-agent tool-call count in the simulated child's history. Detection
+  // phases (REVIEW-SLOP, README-REVIEWER) end their run on a self-reported
+  // "Findings: 0", which the pipeline now checks against the work actually
+  // done — so tests need to say how much work the child did. Default is above
+  // the gate's floor: a real scan makes dozens.
+  toolCalls: {} as Record<string, number>,
   fail: new Set<string>(),
   // Task-substring failures: fail ONLY the call whose task contains the needle
   // (e.g. "Role: FINAL."), where the agent name alone cannot distinguish two
@@ -107,6 +116,7 @@ const runnerState = vi.hoisted(() => ({
   reset() {
     this.calls.length = 0;
     this.output = {};
+    this.toolCalls = {};
     this.fail.clear();
     this.failTaskFor.clear();
     this.failTimes = {};
@@ -261,6 +271,11 @@ vi.mock("../subagent/runner.js", async (importOriginal) => {
         }
       }
       const text = runnerState.output[agentName] ?? `OUTPUT-${agentName}`;
+      // Tool-call parts precede the text so countToolCalls(result.messages)
+      // reports the work this simulated child did (the "Findings: 0" evidence
+      // gate reads it). getLastDisplayItem scans backwards, so the activity
+      // line still comes from the text part.
+      const calls = runnerState.toolCalls[agentName] ?? 5;
       return {
         ...base,
         exitCode: 0,
@@ -268,7 +283,20 @@ vi.mock("../subagent/runner.js", async (importOriginal) => {
         // path back on the result; the mock echoes the requested path so the
         // run-ledger phase entries' transcriptPath wiring is testable.
         ...(opts.transcriptPath ? { transcriptPath: opts.transcriptPath } : {}),
-        messages: [{ role: "assistant", content: [{ type: "text", text }] }],
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              ...Array.from({ length: calls }, (_, i) => ({
+                type: "toolCall",
+                id: `call-${agentName}-${i}`,
+                name: "read",
+                arguments: { path: `src/file-${i}.ts` },
+              })),
+              { type: "text", text },
+            ],
+          },
+        ],
       };
     }),
     // Bounded mapConcurrent: actually invokes fn for each item (so per-phase
@@ -1973,6 +2001,265 @@ describe("readme programmatic pipeline", () => {
     expect(result.message).toBeUndefined();
     // A second start stays quiet too (nothing re-arms the handoff).
     expect((await start()).message).toBeUndefined();
+  });
+});
+
+describe("detection-phase zero verdict (work-evidence gate)", () => {
+  // A detection phase ends its whole pipeline on a self-reported
+  // "Findings: 0". toPhaseOutcome cannot tell a scanned clean from a phase that
+  // looked at nothing — both exit 0 with a well-formed report — so the
+  // pipeline now checks the child's tool-call count before believing the zero
+  // (see judgeZeroFindings). The observed failure shape this exists for:
+  // "REVIEW-SLOP ok" -> plannotator disabled -> end of run, with no PLAN, no
+  // plan file, nothing delivered, and one easy-to-miss toast.
+  const SESSION_ID = "zero-gate-sess-1";
+  const SLOP_REPORT =
+    "## Slop Report\n\n### Findings\n- [med] src/a.ts:1 — restating comment\n\nFindings: 1";
+  const SLOP_PLAN = "## Deslop Plan\n\n- [ ] delete the restating comment";
+  const CLEAN_SLOP = "## Slop Report\n\n### Findings\n(none)\n\nFindings: 0";
+  const CLEAN_README =
+    "## README Review Report\n\n### Findings\n(none)\n\nFindings: 0";
+
+  beforeEach(() => {
+    vi.stubEnv(
+      "LITTLE_CODER_DELEGATIONS_DIR",
+      join(process.env.HOME as string, ".little-coder", "delegations"),
+    );
+  });
+
+  function readState(): Record<string, unknown> {
+    const dir = join(
+      process.env.LITTLE_CODER_DELEGATIONS_DIR as string,
+      SESSION_ID,
+    );
+    const runs = fs.readdirSync(dir);
+    expect(runs).toHaveLength(1);
+    return JSON.parse(
+      fs.readFileSync(join(dir, runs[0], "state.json"), "utf-8"),
+    );
+  }
+
+  it("/deslop: a zero backed by a scan exits early, closes ok, and says what it did", async () => {
+    runnerState.output["REVIEW-SLOP"] = CLEAN_SLOP;
+    const { handlers, userMessages } = await makePi();
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["deslop"](undefined, ctx);
+
+    // Clean scan: no PLAN spawn, no carrier.
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW-SLOP"]);
+    expect(userMessages).toHaveLength(0);
+    const notice = notifications.find((n) => n.text.includes("No slop found"));
+    expect(notice?.text).toContain("nothing to clean up");
+    // The reason, not just the verdict: how much work the scan did, and where
+    // its own report lives.
+    expect(notice?.text).toContain("REVIEW-SLOP 5 tool calls");
+    expect(readState()).toMatchObject({ status: "ok" });
+  });
+
+  it("/deslop: a zero with NO tool calls fails the phase instead of closing ok", async () => {
+    runnerState.output["REVIEW-SLOP"] = CLEAN_SLOP;
+    runnerState.toolCalls["REVIEW-SLOP"] = 0;
+    const { handlers, userMessages, beforeAgentStart } = await makePi();
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["deslop"](undefined, ctx);
+
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW-SLOP"]);
+    expect(userMessages).toHaveLength(0);
+    // No "no slop found" success toast — this is an error naming its evidence.
+    expect(notifications.some((n) => n.text.includes("No slop found"))).toBe(
+      false,
+    );
+    const err = notifications.find((n) => n.text.includes("REVIEW-SLOP phase"));
+    expect(err?.text).toContain('reported "Findings: 0" after 0 tool calls');
+    expect(err?.text).toContain(`below the ${DEFAULT_MIN_SCAN_TOOL_CALLS}`);
+    // And it is actionable: the recovery tail carries the run id / resume hint.
+    expect(err?.text).toContain("pipeline-resume");
+    // The run is recorded as failed, not ok, and no mode was armed. (The
+    // marker's phase is the phaseFailed label, "REVIEW-SLOP phase".)
+    expect(readState()).toMatchObject({
+      status: "failed",
+      phase: "REVIEW-SLOP phase",
+    });
+    expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
+  });
+
+  it("/deslop: the floor is inclusive — exactly the minimum is believed", async () => {
+    runnerState.output["REVIEW-SLOP"] = CLEAN_SLOP;
+    runnerState.toolCalls["REVIEW-SLOP"] = DEFAULT_MIN_SCAN_TOOL_CALLS;
+    const { handlers } = await makePi();
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["deslop"](undefined, ctx);
+    expect(notifications.some((n) => n.text.includes("No slop found"))).toBe(
+      true,
+    );
+    expect(readState()).toMatchObject({ status: "ok" });
+  });
+
+  it("/deslop: one under the floor is not believed", async () => {
+    runnerState.output["REVIEW-SLOP"] = CLEAN_SLOP;
+    runnerState.toolCalls["REVIEW-SLOP"] = DEFAULT_MIN_SCAN_TOOL_CALLS - 1;
+    const { handlers } = await makePi();
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["deslop"](undefined, ctx);
+    expect(notifications.some((n) => n.text.includes("No slop found"))).toBe(
+      false,
+    );
+    expect(readState()).toMatchObject({ status: "failed" });
+  });
+
+  it("/deslop: LITTLE_CODER_PIPELINE_MIN_SCAN_TOOL_CALLS moves the threshold", async () => {
+    vi.stubEnv("LITTLE_CODER_PIPELINE_MIN_SCAN_TOOL_CALLS", "4");
+    runnerState.output["REVIEW-SLOP"] = CLEAN_SLOP;
+    runnerState.toolCalls["REVIEW-SLOP"] = 3;
+    const { handlers } = await makePi();
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["deslop"](undefined, ctx);
+    expect(readState()).toMatchObject({ status: "failed" });
+    expect(
+      notifications.some((n) => n.text.includes("below the 4 needed")),
+    ).toBe(true);
+  });
+
+  it("/deslop: threshold 0 disables the gate (the pre-gate take-it-at-face-value run)", async () => {
+    vi.stubEnv("LITTLE_CODER_PIPELINE_MIN_SCAN_TOOL_CALLS", "0");
+    runnerState.output["REVIEW-SLOP"] = CLEAN_SLOP;
+    runnerState.toolCalls["REVIEW-SLOP"] = 0;
+    const { handlers, userMessages } = await makePi();
+    const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["deslop"](undefined, ctx);
+    expect(notifications.some((n) => n.text.includes("No slop found"))).toBe(
+      true,
+    );
+    expect(notifications.some((n) => n.text.includes("gate off"))).toBe(true);
+    expect(userMessages).toHaveLength(0);
+    expect(readState()).toMatchObject({ status: "ok" });
+  });
+
+  it("the gate only ever judges zeros — a report WITH findings is never blocked", async () => {
+    // A lazy child that found something must still proceed (the zero gate must
+    // not become a new way to stall a legitimate run).
+    runnerState.output["REVIEW-SLOP"] = SLOP_REPORT;
+    runnerState.output["PLAN"] = SLOP_PLAN;
+    runnerState.toolCalls["REVIEW-SLOP"] = 0;
+    const { handlers, userMessages } = await makePi();
+    const { ctx } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["deslop"](undefined, ctx);
+    expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "REVIEW-SLOP",
+      "PLAN",
+    ]);
+    expect(userMessages).toHaveLength(1);
+  });
+
+  it("a missing trailer with no tool calls still fails safe to PLAN", async () => {
+    // The other fail-safe (parse -> null) must keep working unchanged: no
+    // trailer means "assume findings", whatever the tool count.
+    runnerState.output["REVIEW-SLOP"] =
+      "## Slop Report\n\n### Findings\n- [low] src/b.ts:3 — no-owner TODO";
+    runnerState.output["PLAN"] = SLOP_PLAN;
+    runnerState.toolCalls["REVIEW-SLOP"] = 0;
+    const { handlers } = await makePi();
+    const { ctx } = makeCtx({ sessionId: SESSION_ID });
+    await handlers["deslop"](undefined, ctx);
+    expect(runnerState.calls.map((c) => c.agent)).toEqual([
+      "REVIEW-SLOP",
+      "PLAN",
+    ]);
+  });
+
+  it("/readme: a zero with NO tool calls fails the review phase, no writer spawn", async () => {
+    const { handlers, userMessages } = await makePi();
+    const made = makeCtx({ sessionId: SESSION_ID });
+    fs.writeFileSync(join(made.cwd, "README.md"), "# Project\nNope.\n");
+    runnerState.output["README-REVIEWER"] = CLEAN_README;
+    runnerState.toolCalls["README-REVIEWER"] = 0;
+    await handlers["readme"](undefined, made.ctx);
+
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["README-REVIEWER"]);
+    expect(userMessages).toHaveLength(0);
+    expect(
+      made.notifications.some((n) =>
+        n.text.includes('reported "Findings: 0" after 0 tool calls'),
+      ),
+    ).toBe(true);
+    expect(readState()).toMatchObject({ status: "failed" });
+  });
+
+  it("/readme: a zero backed by a read exits early ok and reports the evidence", async () => {
+    const { handlers, userMessages } = await makePi();
+    const made = makeCtx({ sessionId: SESSION_ID });
+    fs.writeFileSync(join(made.cwd, "README.md"), "# Project\nReal readme.\n");
+    runnerState.output["README-REVIEWER"] = CLEAN_README;
+    await handlers["readme"](undefined, made.ctx);
+
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["README-REVIEWER"]);
+    expect(userMessages).toHaveLength(0);
+    expect(
+      made.notifications.some((n) => n.text.includes("No LLM pitfalls found")),
+    ).toBe(true);
+    expect(
+      made.notifications.some((n) => n.text.includes("5 tool calls")),
+    ).toBe(true);
+    expect(readState()).toMatchObject({ status: "ok" });
+  });
+});
+
+describe("judgeZeroFindings / resolveMinScanToolCalls", () => {
+  it("believes a count at or above the floor, rejects one below it", () => {
+    expect(judgeZeroFindings({ ok: true, text: "", toolCalls: 9 }, 2)).toEqual({
+      credible: true,
+      evidence: "9 tool calls",
+    });
+    expect(judgeZeroFindings({ ok: true, text: "", toolCalls: 2 }, 2)).toEqual({
+      credible: true,
+      evidence: "2 tool calls",
+    });
+    expect(
+      judgeZeroFindings({ ok: true, text: "", toolCalls: 1 }, 2).credible,
+    ).toBe(false);
+    expect(
+      judgeZeroFindings({ ok: true, text: "", toolCalls: 0 }, 2).credible,
+    ).toBe(false);
+  });
+
+  it("reports the count and the bar in the reason (a false rejection must be debuggable)", () => {
+    const v = judgeZeroFindings({ ok: true, text: "", toolCalls: 1 }, 3);
+    expect(v.credible).toBe(false);
+    if (!v.credible)
+      expect(v.reason).toBe(
+        'reported "Findings: 0" after 1 tool call — below the 3 needed to show the scope was inspected',
+      );
+  });
+
+  it("a resumed phase has no evidence and is NOT failed for it", () => {
+    // /pipeline-resume reuses a preserved report without re-running the child.
+    // Missing evidence is not evidence of idleness.
+    expect(judgeZeroFindings({ ok: true, text: "" }, 2)).toEqual({
+      credible: true,
+      evidence: "work evidence unavailable (resumed phase output)",
+    });
+  });
+
+  it("min 0 disables the gate outright", () => {
+    expect(judgeZeroFindings({ ok: true, text: "", toolCalls: 0 }, 0)).toEqual({
+      credible: true,
+      evidence: "work-evidence gate off",
+    });
+  });
+
+  it("env: the floor is read from LITTLE_CODER_PIPELINE_MIN_SCAN_TOOL_CALLS", () => {
+    expect(resolveMinScanToolCalls()).toBe(DEFAULT_MIN_SCAN_TOOL_CALLS);
+    vi.stubEnv("LITTLE_CODER_PIPELINE_MIN_SCAN_TOOL_CALLS", "7");
+    expect(resolveMinScanToolCalls()).toBe(7);
+    vi.stubEnv("LITTLE_CODER_PIPELINE_MIN_SCAN_TOOL_CALLS", "0");
+    expect(resolveMinScanToolCalls()).toBe(0);
+  });
+
+  it("env: junk / negative / empty fall back to the default (never NaN, never negative)", () => {
+    for (const raw of ["lots", "-3", "", " ", "2.5"]) {
+      vi.stubEnv("LITTLE_CODER_PIPELINE_MIN_SCAN_TOOL_CALLS", raw);
+      expect(resolveMinScanToolCalls()).toBe(DEFAULT_MIN_SCAN_TOOL_CALLS);
+    }
   });
 });
 
@@ -4227,6 +4514,14 @@ describe("/pipeline-resume command", () => {
     expect(notifications.some((n) => n.text.includes("No slop found"))).toBe(
       true,
     );
+    // A resumed phase never re-ran its child, so it has no tool-call evidence
+    // to offer. Missing evidence is not evidence of idleness: the zero is
+    // believed, and the notice says why instead of implying a verified scan.
+    expect(
+      notifications.some((n) =>
+        n.text.includes("work evidence unavailable (resumed phase output)"),
+      ),
+    ).toBe(true);
     const entries = (appendEntry.mock.calls as unknown[][]).filter(
       (c) => c[0] === "pipeline:run-state",
     );

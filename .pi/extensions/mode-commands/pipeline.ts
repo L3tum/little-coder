@@ -54,6 +54,7 @@ import {
   resolveDelegationDepthConfig,
   runAgent,
   toPhaseOutcome,
+  countToolCalls,
   type AgentConfig,
   type DelegationDepthConfig,
   type PhaseOutcome,
@@ -983,6 +984,13 @@ function sleepOrAbort(ms: number, signal: AbortSignal): Promise<boolean> {
 export type PhaseResult = PhaseOutcome & {
   transcriptPath?: string;
   attempts?: number;
+  /**
+   * Tool calls the child made across its whole history (last spawn attempt).
+   * The "did it actually look" evidence behind a self-reported verdict; see
+   * judgeZeroFindings. Absent for a resumed phase (its child never re-ran, so
+   * there is nothing to count).
+   */
+  toolCalls?: number;
 };
 
 /**
@@ -1192,7 +1200,13 @@ export async function runPipelineAgent(
     if (!(await sleepOrAbort(delayMs, signal))) break;
     respawnsRemaining--;
   }
-  return { ...last.result, attempts: attempt };
+  return {
+    ...last.result,
+    attempts: attempt,
+    // The LAST attempt's history is the one that produced `text`, so that is
+    // the work the verdict rests on.
+    toolCalls: countToolCalls(last.raw.messages),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2906,6 +2920,72 @@ export function parseFindingsCount(report: string): number | null {
 }
 
 /**
+ * How much tool work a detection phase must show before its self-reported
+ * "Findings: 0" is allowed to END a pipeline (cancel the remaining phases, no
+ * mode switch, ledger closed ok).
+ *
+ * A zero is the one verdict a phase gets to make about work it chose NOT to
+ * do, and it is also the verdict that silently discards the rest of the run.
+ * `toPhaseOutcome` cannot help: a child that inspected nothing and a child that
+ * read the whole tree both exit 0 with a well-formed report, so both print as
+ * "ok" on the panel and the run just ends (the observed shape: "REVIEW-SLOP ok"
+ * → plannotator disabled → end of run, no PLAN, nothing delivered, one
+ * easy-to-miss toast). Requiring a couple of tool calls is the cheapest
+ * possible distinction between "looked, found nothing" and "did not look"; a
+ * real scan of a codebase is dozens. Set the env to 0 to restore the old
+ * take-it-at-face-value behavior.
+ */
+export const DEFAULT_MIN_SCAN_TOOL_CALLS = 2;
+const MIN_SCAN_TOOL_CALLS_ENV = "LITTLE_CODER_PIPELINE_MIN_SCAN_TOOL_CALLS";
+
+export function resolveMinScanToolCalls(): number {
+  return (
+    parseNonNegativeInt(process.env[MIN_SCAN_TOOL_CALLS_ENV]) ??
+    DEFAULT_MIN_SCAN_TOOL_CALLS
+  );
+}
+
+export type ZeroFindingsVerdict =
+  | /** the zero is believed; `evidence` is what to say about why */ {
+      credible: true;
+      evidence: string;
+    }
+  | /** the zero is not believed; `reason` is the failure to report */ {
+      credible: false;
+      reason: string;
+    };
+
+/**
+ * Judge a detection phase's "Findings: 0" against the work it performed.
+ *
+ * Deliberately conservative about failing a run: only a phase whose tool-call
+ * count is KNOWN and below the threshold is rejected. A resumed phase reuses a
+ * preserved report and never re-runs a child, so it has no count to offer
+ * (`toolCalls === undefined`) — that is missing evidence, not evidence of
+ * idleness, and rejecting it would break /pipeline-resume of a legitimately
+ * clean scan. The threshold being 0 (env) means the caller wants no gate at all.
+ */
+export function judgeZeroFindings(
+  phase: PhaseResult,
+  min: number = resolveMinScanToolCalls(),
+): ZeroFindingsVerdict {
+  if (min <= 0) return { credible: true, evidence: "work-evidence gate off" };
+  if (phase.toolCalls === undefined)
+    return {
+      credible: true,
+      evidence: "work evidence unavailable (resumed phase output)",
+    };
+  if (phase.toolCalls >= min)
+    return { credible: true, evidence: `${phase.toolCalls} tool calls` };
+  return {
+    credible: false,
+    reason: `reported "Findings: 0" after ${phase.toolCalls} tool call${
+      phase.toolCalls === 1 ? "" : "s"
+    } — below the ${min} needed to show the scope was inspected`,
+  };
+}
+
+/**
  * Run the deslop pipeline: REVIEW-SLOP (detect, read-only) -> PLAN (turn the
  * findings into a behavior-preserving fix plan) -> write the plan to
  * plans/ -> one follow-up user message carrying the plan path and the full
@@ -3070,8 +3150,24 @@ export async function runDeslopPipeline(
     // line (null) fails safe to "has findings" and falls through to Phase 2.
     const findingsCount = parseFindingsCount(slop.text);
     if (findingsCount === 0) {
+      const verdict = judgeZeroFindings(slop);
+      if (!verdict.credible) {
+        // A clean-scan claim with no scan behind it. Failing here is not
+        // pessimism: the alternative is closing the run as a success that
+        // silently cancelled PLAN, switched no mode, and left the user with a
+        // toast as their only signal that anything was supposed to have been
+        // looked at. phaseFailed gives them the run id and /pipeline-resume.
+        await phaseFailed("REVIEW-SLOP phase", verdict.reason);
+        return;
+      }
       ctx.ui?.notify?.(
-        `No slop found in ${scopeText} — nothing to clean up.`,
+        [
+          `No slop found in ${scopeText} — nothing to clean up.`,
+          `REVIEW-SLOP ${verdict.evidence}${
+            slop.transcriptPath ? `; report: ${slop.transcriptPath}` : ""
+          }.`,
+          `If that looks wrong, run /deslop ${ledgerCommandArgs} again (the scan's own report is kept in the run directory).`,
+        ].join("\n"),
         "info",
       );
       plannotator.markFailed();
@@ -3507,8 +3603,22 @@ export async function runReadmePipeline(
       // findings" and falls through.
       const findingsCount = parseFindingsCount(review.text);
       if (findingsCount === 0) {
+        const verdict = judgeZeroFindings(review);
+        if (!verdict.credible) {
+          // Same rule as /deslop: a clean verdict from an unread README is a
+          // failed phase, not a successful no-op. (No plannotator handshake to
+          // unwind here — /readme never enters the planning phase.)
+          await phaseFailed("review phase", verdict.reason);
+          return;
+        }
         ctx.ui?.notify?.(
-          "No LLM pitfalls found in README.md — nothing to fix.",
+          [
+            "No LLM pitfalls found in README.md — nothing to fix.",
+            `README-REVIEWER ${verdict.evidence}${
+              review.transcriptPath ? `; report: ${review.transcriptPath}` : ""
+            }.`,
+            `If that looks wrong, run /readme again (the review's own report is kept in the run directory).`,
+          ].join("\n"),
           "info",
         );
         ledger.finish("ok");

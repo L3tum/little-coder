@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   aggregateUsage,
   applyAbortOutcome,
+  countToolCalls,
   emptyUsage,
   formatSubagentResult,
   formatSubagentResults,
@@ -1012,5 +1013,80 @@ describe("applyAbortOutcome", () => {
     );
     expect(isResultError(r)).toBe(true);
     expect(isResultSuccess(r)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// countToolCalls
+// ---------------------------------------------------------------------------
+
+describe("countToolCalls", () => {
+  const call = (name = "read") => ({
+    type: "toolCall",
+    id: name,
+    name,
+    arguments: {},
+  });
+  const text = (t: string) => ({ type: "text", text: t });
+
+  it("counts tool-call parts across the whole history", () => {
+    const result = makeResult({
+      exitCode: 0,
+      messages: [
+        {
+          role: "assistant",
+          content: [call("grep"), text("looking"), call("read")],
+        },
+        { role: "assistant", content: [call("bash"), text("done")] },
+      ],
+    });
+    expect(countToolCalls(result.messages)).toBe(3);
+  });
+
+  it("returns 0 for a child that asserted a result without looking", () => {
+    // The shape the pipeline's zero-verdict gate rejects: a clean report with
+    // no work behind it reads exactly like a clean report with work behind it.
+    const result = makeResult({
+      exitCode: 0,
+      messages: [
+        { role: "assistant", content: [text("## Slop Report\n\nFindings: 0")] },
+      ],
+    });
+    expect(countToolCalls(result.messages)).toBe(0);
+    // ...while the phase outcome classifies both as success.
+    expect(toPhaseOutcome(result).ok).toBe(true);
+  });
+
+  it("ignores non-assistant messages (tool results are not work by the child)", () => {
+    const result = makeResult({
+      exitCode: 0,
+      messages: [
+        { role: "user", content: [call("read")] },
+        { role: "toolResult", content: [{ type: "text", text: "file body" }] },
+        { role: "assistant", content: [call("read"), text("ok")] },
+      ],
+    });
+    expect(countToolCalls(result.messages)).toBe(1);
+  });
+
+  it("counts calls that later failed — attempted work is still work", () => {
+    const result = makeResult({
+      exitCode: 0,
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "a", name: "read", arguments: {} },
+            { type: "toolCall", id: "b", name: "bash", arguments: {} },
+            text("Findings: 0"),
+          ],
+        },
+      ],
+    });
+    expect(countToolCalls(result.messages)).toBe(2);
+  });
+
+  it("empty history counts 0", () => {
+    expect(countToolCalls([])).toBe(0);
   });
 });

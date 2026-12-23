@@ -267,6 +267,30 @@ export function getFinalOutput(messages: Message[]): string {
 }
 
 /**
+ * How many tool calls a child actually made across its whole history.
+ *
+ * This is the "did it do the work" evidence a *self-reported verdict* cannot
+ * provide for itself. A detection phase (REVIEW-SLOP, README-REVIEWER) exits 0
+ * with a well-formed report either way, so `toPhaseOutcome` is happy whether
+ * the child scanned the repository or asserted a result from nothing — and a
+ * `Findings: 0` line that ends the whole pipeline is exactly the verdict that
+ * must not be taken on the child's word. Call counting follows
+ * getDisplayItems (assistant messages, `toolCall` parts); tool calls made by a
+ * nested delegation are not visible here, which only ever makes the number
+ * conservative.
+ */
+export function countToolCalls(messages: Message[]): number {
+  let n = 0;
+  for (const msg of messages) {
+    if (msg.role !== "assistant") continue;
+    for (const part of msg.content) {
+      if (part.type === "toolCall") n++;
+    }
+  }
+  return n;
+}
+
+/**
  * The normalized outcome of one pipeline phase. `ok` is true only when the
  * child exited successfully AND produced non-empty output — a completed run
  * that ends with no text is a failed phase, not a silent success (its

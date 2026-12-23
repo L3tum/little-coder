@@ -83,9 +83,14 @@ export {
   type DelegationDepthConfig,
 } from "./depth.js";
 
-// Phase outcome classification (single source of "did this phase succeed?").
+// Phase outcome classification (single source of "did this phase succeed?")
+// plus the work evidence that verdict cannot provide for itself: a phase that
+// exits 0 with a clean report looks identical whether it scanned anything or
+// not, so consumers that act on a self-reported count ("Findings: 0") need
+// countToolCalls to tell the two apart.
 export {
   toPhaseOutcome,
+  countToolCalls,
   type PhaseOutcome,
   type SingleResult,
 } from "./types.js";
