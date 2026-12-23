@@ -62,6 +62,7 @@ import { updateSettingsFile } from "../_shared/settings-write.mjs";
 // extensions — the import is direction-only: the gate never imports this
 // extension, so there is no cycle).
 import { scanBashSegments } from "../_shared/bash-segments.ts";
+import { analyzeFindSegment } from "../_shared/find-exec.ts";
 
 // Strictest-wins ranking for the per-segment prefix walk (mirrors the
 // gate's evaluateBashGated: deny blocks immediately, ask downgrades to a
@@ -550,9 +551,51 @@ export default function (pi: ExtensionAPI) {
             reason: `security prefix policy 'ask' (source: ${prefix.source}) denied by user`,
           };
       } else if (!gateApproved && prefix.policy === null) {
-        // No prefix policy → today's destructive-pattern confirm.
+        // A `find … -exec CMD …` clause runs CMD on every matched file, so
+        // the whole command's danger is CMD's danger. Treat a find as
+        // destructive only when it carries a non-exec destructive verb
+        // (-delete/-fprint*) or some exec INNER command is itself destructive
+        // (rm -rf, sudo, a protected write, a nested destructive find, …). A
+        // plain search, or `find … -exec grep … {} \;`, is NOT destructive and
+        // must not be confirmed — matching the permission-gate, which
+        // auto-approves it.
+        const innerIsDestructive = (inner: string, depth = 0): boolean => {
+          if (depth >= 4) return true; // fail closed on deep nesting
+          for (const { pattern, desc } of dangerousCommands) {
+            if (desc.startsWith("find")) {
+              // A nested find is judged structurally, not by its coarse regex.
+              const a = analyzeFindSegment(inner);
+              if (a.isFind) {
+                if (a.destructive.length) return true;
+                for (const e of a.execs)
+                  if (e.inner.trim() && innerIsDestructive(e.inner, depth + 1))
+                    return true;
+              }
+              continue;
+            }
+            if (pattern.test(inner)) return true;
+          }
+          for (const pattern of dangerousBashWrites) {
+            if (new RegExp(pattern.source, "g").test(inner)) return true;
+          }
+          return false;
+        };
+        const findIsDestructive = (cmd: string): boolean => {
+          const segs = scanBashSegments(cmd);
+          const list = segs && segs.length > 0 ? segs : [cmd];
+          for (const seg of list) {
+            const a = analyzeFindSegment(seg);
+            if (!a.isFind) continue;
+            if (a.destructive.length) return true;
+            for (const e of a.execs)
+              if (e.inner.trim() && innerIsDestructive(e.inner)) return true;
+          }
+          return false;
+        };
         for (const { pattern, desc } of dangerousCommands) {
           if (pattern.test(command)) {
+            // A find only confirms when it truly runs something destructive.
+            if (desc.startsWith("find") && !findIsDestructive(command)) continue;
             if (!ctx.hasUI)
               return {
                 block: true,

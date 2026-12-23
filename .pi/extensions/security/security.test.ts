@@ -159,6 +159,39 @@ describe("security extension", () => {
       }
     });
 
+    it("does not block find -exec whose inner command is safe", async () => {
+      // The find runs only a plain read; like `grep -r` it is not destructive,
+      // so it must not be confirmed — matching the permission-gate.
+      const handler = handlers.get("tool_call")![0];
+      const benign = [
+        "find . -exec grep x {} \\;",
+        "find . -exec grep -l foo {} +",
+        String.raw`find . -name '*.ts' -exec wc -l {} \;`,
+      ];
+      for (const command of benign) {
+        const result = await handler(
+          { toolName: "bash", input: { command } },
+          ctx,
+        );
+        expect(result, command).toBeUndefined();
+      }
+    });
+
+    it("blocks find -exec that runs a destructive inner command", async () => {
+      confirmMock.mockResolvedValue(false);
+      const handler = handlers.get("tool_call")![0];
+      for (const command of [
+        "find . -exec rm -rf {} \\;",
+        "find . -exec sudo rm {} +",
+      ]) {
+        const result = await handler(
+          { toolName: "bash", input: { command } },
+          ctx,
+        );
+        expect(result?.block, command).toBe(true);
+      }
+    });
+
     it("blocks sed substitution with the 'e' flag and prompts when UI is available", async () => {
       confirmMock.mockResolvedValue(false);
       const handler = handlers.get("tool_call")![0];

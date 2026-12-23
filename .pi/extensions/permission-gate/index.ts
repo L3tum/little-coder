@@ -94,6 +94,11 @@ import {
 // Locked/atomic settings writer for the PROJECT-file bash_allow migration
 // (the global file goes through updateGlobalSettings above).
 import { updateSettingsFile } from "../_shared/settings-write.mjs";
+import {
+  analyzeFindSegment,
+  EXEC_TERMINATORS,
+  FIND_EXEC_SENTINEL,
+} from "../_shared/find-exec.ts";
 // Re-exported for existing importers/tests (permission.test.ts imports
 // canonicalRepoKey from ./index.ts).
 export { canonicalRepoKey, isProjectTrustedFailClosed };
@@ -1551,17 +1556,23 @@ function checkPathArg(
 /** find gets its own walker: verbs (not "flags"), a closed set of
  *  value-verbs / path-verbs / booleans, and fail-closed on anything else
  *  (an unknown verb could be a new destructive form). */
-function findSegmentNote(words: string[], cwd?: string): string | null {
-  const BAIL = new Set([
-    "-delete",
-    "-exec",
-    "-execdir",
-    "-ok",
-    "-okdir",
-    "-fprint",
-    "-fprintf",
-    "-fls",
-  ]);
+/** find's exec verbs: they hand an arbitrary inner command to every matched
+ *  file, so the segment's danger is the INNER command's danger. -ok/-okdir
+ *  prompt per file at runtime but still execute the inner command, so they are
+ *  treated exactly like -exec/-execdir for pre-approval. */
+const FIND_EXEC_VERBS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+/** Guard against a self-nesting find (`find … -exec find … -exec …`) recursing
+ *  the inspector without bound; beyond this the segment fails closed. */
+const FIND_EXEC_MAX_DEPTH = 4;
+
+function findSegmentNote(
+  words: string[],
+  cwd?: string,
+  depth = 0,
+): string | null {
+  // Destructive verbs that act with NO inner command — they delete or write a
+  // named report file regardless of anything else, so they always fail closed.
+  const BAIL = new Set(["-delete", "-fprint", "-fprintf", "-fls"]);
   const PATH_VERBS = new Set(["-newer", "-anewer", "-cnewer", "-samefile"]);
   const VALUE_VERBS = new Set([
     "-name",
@@ -1623,7 +1634,34 @@ function findSegmentNote(words: string[], cwd?: string): string | null {
   for (let i = 1; i < words.length; i++) {
     const t = words[i];
     if (t.startsWith("-") && t.length > 1) {
-      if (BAIL.has(t)) return `carries the destructive/exec find verb "${t}"`;
+      if (FIND_EXEC_VERBS.has(t)) {
+        // find will run the INNER command on every matched file. Check the
+        // inner command's OWN boundary here — its paths must stay inside the
+        // workspace and off guarded secrets, and its write/exec flags must
+        // bail — exactly as if it ran standalone. Its COMMAND-level danger (an
+        // unknown program, `rm`, an interpreter, …) is decided by
+        // classifySegment, which scopes the whole find segment by its inner
+        // command; this note carries only the boundary. A bare exec verb with
+        // no inner command (e.g. `find . -okdir`) runs nothing, so it bails
+        // nowhere.
+        if (depth >= FIND_EXEC_MAX_DEPTH)
+          return `nests find ${t} beyond the safe inspection depth`;
+        const inner: string[] = [];
+        let j = i + 1;
+        for (; j < words.length; j++) {
+          if (EXEC_TERMINATORS.has(words[j])) break;
+          inner.push(words[j]);
+        }
+        const innerStr = inner.join(" ").trim();
+        if (innerStr) {
+          const innerNote = safePrefixBoundaryNote(innerStr, cwd, depth + 1);
+          if (innerNote)
+            return `runs "${innerStr}" via ${t}, which ${innerNote}`;
+        }
+        i = j; // resume after the exec terminator (or at end of segment)
+        continue;
+      }
+      if (BAIL.has(t)) return `carries the destructive find verb "${t}"`;
       if (PATH_VERBS.has(t)) {
         const note = checkPathArg(words[++i], cwd, "read");
         if (note) return note;
@@ -1647,9 +1685,10 @@ function inspectPrefixedArgs(
   words: string[],
   spec: PrefixArgSpec,
   cwd: string | undefined,
+  depth = 0,
 ): string | null {
   const cmd = words[0];
-  if (cmd === "find") return findSegmentNote(words, cwd);
+  if (cmd === "find") return findSegmentNote(words, cwd, depth);
   const positionals: string[] = [];
   let patternFlagSeen = false;
   let sawTargetDir = false;
@@ -1766,6 +1805,7 @@ function inspectPrefixedArgs(
 export function safePrefixBoundaryNote(
   segment: string,
   cwd?: string,
+  depth = 0,
 ): string | null {
   try {
     const c = segment.trim().replace(/\s+/g, " ");
@@ -1773,7 +1813,7 @@ export function safePrefixBoundaryNote(
     const words = c.split(" ");
     const spec = PREFIX_ARG_SPECS[words[0]];
     if (!spec) return null;
-    return inspectPrefixedArgs(words, spec, cwd);
+    return inspectPrefixedArgs(words, spec, cwd, depth);
   } catch {
     return "argument inspection failed (fail closed)";
   }
@@ -2159,11 +2199,13 @@ function classifySegment(
   segment: string,
   prefixes: readonly string[],
   policies: SandboxPolicies,
-  overlay?: { cwd?: string; explicitAllow?: boolean },
+  overlay?: { cwd?: string; explicitAllow?: boolean; depth?: number },
 ): SegmentClass {
   const c = segment.trim().replace(/\s+/g, " ");
   if (c.length === 0) return "dangerous";
   const inspect = overlay && !overlay.explicitAllow;
+  // Recursion guard for find -exec scoping (`find … -exec find …`).
+  if ((overlay?.depth ?? 0) >= FIND_EXEC_MAX_DEPTH) return "dangerous";
   if (isNonTsDiagnosticCommand(c)) return "safe";
   if (isTypescriptDiagnosticCommand(c))
     return policies.typescript === "allow" ? "safe" : "typescript";
@@ -2190,9 +2232,39 @@ function classifySegment(
   }
   if (matchesAllowList(c, prefixes)) {
     if (inspect && safePrefixBoundaryNote(c, overlay.cwd)) return "dangerous";
+    // A find with -exec is only as safe as the command it runs: scope the
+    // whole find segment by its INNER command (strictest wins), so a plain
+    // search and `find … -exec grep …` stay safe while `find … -exec rm …` /
+    // an unknown program fall under the (policy-governed) dangerous scope
+    // instead of being silently auto-approved. The inner command's file
+    // boundary was already checked by safePrefixBoundaryNote above.
+    if (inspect && isFindCommand(c)) {
+      const analysis = analyzeFindSegment(c);
+      if (analysis.execs.length > 0) {
+        let worst: SegmentClass = "safe";
+        for (const e of analysis.execs) {
+          if (!e.inner.trim()) continue; // a bare exec verb runs nothing
+          const inner = classifySegment(e.inner, prefixes, policies, {
+            ...overlay,
+            depth: (overlay?.depth ?? 0) + 1,
+          });
+          if (inner === "dangerous") return "dangerous";
+          if (inner === "typescript") worst = "typescript";
+          else if (inner === "python" && worst === "safe") worst = "python";
+        }
+        return worst;
+      }
+    }
     return "safe";
   }
   return "dangerous";
+}
+
+/** True when the segment's command name is `find` (bare or a path form). */
+function isFindCommand(segment: string): boolean {
+  const first = segment.trim().split(/\s+/)[0] ?? "";
+  const slash = first.lastIndexOf("/");
+  return (slash >= 0 ? first.slice(slash + 1) : first) === "find";
 }
 
 // ---------------------------------------------------------------------------
@@ -2513,7 +2585,107 @@ function stripSafeStderrRedirects(command: string): string {
   return command.replace(/[ \t]*2>&1(?![0-9])/g, "");
 }
 
+/** Replace a legitimate find `-exec … \;` terminator with the scanner-
+ *  invisible sentinel — but ONLY for a single, well-formed `find` command
+ *  whose only shell metacharacters are those exec terminators. The shared
+ *  bash scanner deliberately forbids an escaped `;` for EVERY command (an
+ *  anti-separator-smuggling guard), so the gate can't otherwise see
+ *  `find … -exec … \;` at all. After swapping outside-quote `\;` → sentinel
+ *  we REQUIRE the result to scan as exactly one `find` segment; anything
+ *  else (a real `;`/`&&`/`|`, a second command, a non-find head, an escaped
+ *  `\&` the scanner still forbids, `$(…`…) falls back to the ORIGINAL string,
+ *  so the scanner's guard keeps applying unchanged. The sentinel is undone
+ *  (desentinel) before anything reaches the user. */
+function normalizeFindExecTerminators(command: string): {
+  command: string;
+  used: boolean;
+} {
+  if (!command.includes("\\;")) return { command, used: false };
+  // Swap only OUTSIDE-QUOTE backslash-`;` for the sentinel; a `\;` inside
+  // quotes is literal data (bash keeps it), not a find terminator.
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      if (!quote && command[i + 1] === ";") {
+        out += FIND_EXEC_SENTINEL; // a legitimate find -exec terminator
+        i++;
+        continue;
+      }
+      out += ch;
+      if (quote !== "'") escaped = true; // a backslash is literal in single quotes
+      continue;
+    }
+    if (quote) {
+      out += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  // Carve out ONLY when the swapped string scans as a single find segment.
+  const scan = scanBashSegmentsDetailed(out);
+  const singleFind =
+    scan.kind === "segments" &&
+    scan.segments.length === 1 &&
+    isFindCommand(scan.segments[0].trim());
+  if (!singleFind) return { command, used: false };
+  return { command: out, used: true };
+}
+
+/** Undo the sentinel in any user-visible field of a decision. */
+function desentinel(decision: BashGateDecision): BashGateDecision {
+  let out = decision;
+  if (out.segment?.includes(FIND_EXEC_SENTINEL))
+    out = {
+      ...out,
+      segment: out.segment.replaceAll(FIND_EXEC_SENTINEL, "\\;"),
+    };
+  if (out.reason?.includes(FIND_EXEC_SENTINEL))
+    out = {
+      ...out,
+      reason: out.reason.replaceAll(FIND_EXEC_SENTINEL, "\\;"),
+    };
+  return out;
+}
+
 export function evaluateBashGated(
+  command: string,
+  prefixes: readonly string[] = getSafePrefixes(),
+  policies: SandboxPolicies = DEFAULT_SANDBOX_POLICIES,
+  cwd?: string,
+  prefixPolicy?: (segment: string) => PrefixPolicyResult | null,
+): BashGateDecision {
+  const c = (command ?? "").trim();
+  if (c.includes("\\;")) {
+    const norm = normalizeFindExecTerminators(c);
+    if (norm.used)
+      return desentinel(
+        evaluateBashGatedRaw(
+          norm.command,
+          prefixes,
+          policies,
+          cwd,
+          prefixPolicy,
+        ),
+      );
+  }
+  return evaluateBashGatedRaw(command, prefixes, policies, cwd, prefixPolicy);
+}
+
+function evaluateBashGatedRaw(
   command: string,
   prefixes: readonly string[] = getSafePrefixes(),
   policies: SandboxPolicies = DEFAULT_SANDBOX_POLICIES,

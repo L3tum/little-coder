@@ -100,6 +100,104 @@ describe("safe-prefix boundary: the audit PoCs now require a prompt", () => {
     // flag-only bail runs without any anchor too
     expect(isSafeBash("find / -delete")).toBe(false);
   });
+  it("auto-approves find -exec when the inner command is safe", () => {
+    // The escaped `\;` and `+` terminators must not force a prompt when the
+    // command find runs is itself an allow-listed read. These are the common
+    // agent forms that used to ask every time, even with dangerous allowed.
+    for (const cmd of [
+      String.raw`find . -exec grep x {} \;`,
+      String.raw`find . -name '*.ts' -exec grep -l foo {} \;`,
+      `find . -name x -exec wc -l {} +`,
+      String.raw`find . -maxdepth 1 -name '*.log' -exec ls -la {} \;`,
+    ])
+      expect(gated(cmd), cmd).toMatchObject({ kind: "allow" });
+  });
+  it("asks when find -exec runs a dangerous / unknown inner command", () => {
+    // The segment is scoped by the inner command: `rm` and an unrecognized
+    // program fall under the dangerous scope (ask by default).
+    for (const cmd of [
+      String.raw`find . -exec rm {} \;`,
+      String.raw`find . -exec rm -rf {} \;`,
+      String.raw`find . -exec ./deploy.sh {} \;`,
+      String.raw`find . -exec sh -c 'x' {} \;`,
+    ])
+      expect(gated(cmd), cmd).toMatchObject({ kind: "ask" });
+    // …and a `+`-terminated dangerous inner behaves the same.
+    expect(gated("find . -exec rm -rf {} +")).toMatchObject({ kind: "ask" });
+  });
+  it("enforces the inner command's own boundary", () => {
+    // The command find runs must itself respect the workspace / secret rules,
+    // exactly as if it ran standalone.
+    expect(gated(String.raw`find . -exec cat /etc/passwd {} \;`)).toMatchObject(
+      { kind: "ask" },
+    );
+    expect(gated(String.raw`find . -exec cat .env {} \;`)).toMatchObject({
+      kind: "ask",
+      reason: expect.stringContaining("write-guarded path"),
+    });
+  });
+  it("never loosens the guard for a find chained with a real operator", () => {
+    // The escaped-`;` carve-out is ONLY for a lone find; a real separator or
+    // chain still hits the shell-operator guard.
+    expect(gated(String.raw`find . -exec grep x {} \; ; rm -rf /`)).toMatchObject(
+      { kind: "ask" },
+    );
+    expect(
+      gated(String.raw`find . -exec grep x {} \; && echo done`),
+    ).toMatchObject({ kind: "ask" });
+  });
+  it("a find -exec ask names the real command, not the internal sentinel", () => {
+    const d = gated(String.raw`find . -exec rm -rf {} \;`);
+    expect(d.reason).not.toContain("find-exec-end");
+    expect(d.reason).toContain("\\;");
+  });
+  it("scopes find -exec rm by its inner, at parity with a bare rm (gate only)", () => {
+    // This is the GATE in isolation. The gate is a SCOPE policy: it classifies
+    // a find segment by its inner command's scope, so with the dangerous scope
+    // ALLOWED the gate lets `find … -exec rm -rf …` through — exactly as it
+    // lets a bare `rm -rf` through. It does NOT auto-run: the security layer's
+    // destructive-confirm net is scope-independent and still confirms every
+    // recursive delete regardless of this policy. That always-confirm property
+    // (find-exec rm -rf ≡ bare rm -rf, always prompted) is pinned end-to-end
+    // in guard-precedence.test.ts, "recursive delete always confirms".
+    const dangerousAllow = {
+      python: "allow",
+      typescript: "allow",
+      dangerous: "allow",
+    } as never;
+    const findKind = evaluateBashGated(
+      String.raw`find . -exec rm -rf {} \;`,
+      undefined,
+      dangerousAllow,
+      WS,
+    ).kind;
+    const bareKind = evaluateBashGated(
+      "rm -rf ./sweep",
+      undefined,
+      dangerousAllow,
+      WS,
+    ).kind;
+    expect(findKind).toBe(bareKind); // parity: the gate cannot diverge them
+    // …and under the DEFAULT (dangerous = ask) the gate itself prompts.
+    expect(
+      evaluateBashGated(
+        String.raw`find . -exec rm -rf {} \;`,
+        undefined,
+        undefined,
+        WS,
+      ).kind,
+    ).toBe("ask");
+    // A non-recursive inner (`rm file`) is NOT recursive delete, so it is not
+    // always-confirmed and tracks the scope like any other dangerous command.
+    expect(
+      evaluateBashGated(
+        String.raw`find . -exec rm file.txt {} \;`,
+        undefined,
+        dangerousAllow,
+        WS,
+      ).kind,
+    ).toBe("allow");
+  });
   it("blocks rg/grep --pre (arbitrary program execution via a reader)", () => {
     expect(gated("rg --pre=/bin/sh needle")).toMatchObject({ kind: "ask" });
     expect(gated("rg --pre x needle")).toMatchObject({ kind: "ask" });

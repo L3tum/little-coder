@@ -182,3 +182,129 @@ describe("tool_call guard precedence (host load order + first-block-wins)", () =
     expect(combined.reason).not.toContain("recursive delete"); // security wording
   });
 });
+
+// A sandbox policy is a SCOPE policy: it lives in the permission-gate and
+// never reaches the security layer's destructive-confirm net, which is keyed
+// on explicit prefix policies (not the dangerous scope). So a recursive
+// delete must stay user-confirmed even when `dangerous` is set to `allow` —
+// and `find … -exec rm -rf …` (which the gate now scopes by its inner
+// command) must inherit exactly that always-confirm property, not slip
+// through just because the gate's dangerous scope is allowed.
+describe("recursive delete always confirms, even with dangerous=allow", () => {
+  let agentDir: string;
+  let pkgRoot: string;
+  let projectCwd: string;
+  const prev = {
+    agent: process.env.PI_CODING_AGENT_DIR,
+    pkg: process.env.LITTLE_CODER_PKG_ROOT,
+    dangerous: process.env.LITTLE_CODER_SANDBOX_DANGEROUS,
+    python: process.env.LITTLE_CODER_SANDBOX_PYTHON,
+    typescript: process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT,
+  };
+
+  function makePi() {
+    const handlers = new Map<string, any[]>();
+    const pi = {
+      on: vi.fn((event: string, handler: any) => {
+        handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+      }),
+      registerCommand: vi.fn(),
+      registerTool: vi.fn(),
+      sendUserMessage: vi.fn(),
+    };
+    return { pi, handlers };
+  }
+
+  beforeEach(() => {
+    agentDir = mkdtempSync(join(tmpdir(), "rd-agent-"));
+    pkgRoot = mkdtempSync(join(tmpdir(), "rd-pkg-"));
+    projectCwd = mkdtempSync(join(tmpdir(), "rd-cwd-"));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.LITTLE_CODER_PKG_ROOT = pkgRoot;
+    process.env.LITTLE_CODER_SANDBOX_DANGEROUS = "allow"; // <-- the point
+    process.env.LITTLE_CODER_SANDBOX_PYTHON = "allow";
+    process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT = "allow";
+  });
+
+  afterEach(() => {
+    process.env.PI_CODING_AGENT_DIR = prev.agent;
+    process.env.LITTLE_CODER_PKG_ROOT = prev.pkg;
+    for (const [k, v] of [
+      ["LITTLE_CODER_SANDBOX_DANGEROUS", prev.dangerous],
+      ["LITTLE_CODER_SANDBOX_PYTHON", prev.python],
+      ["LITTLE_CODER_SANDBOX_TYPESCRIPT", prev.typescript],
+    ] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(pkgRoot, { recursive: true, force: true });
+    rmSync(projectCwd, { recursive: true, force: true });
+  });
+
+  async function both(command: string) {
+    vi.resetModules();
+    const gate = makePi();
+    const sec = makePi();
+    (await import("./index.ts")).default(gate.pi);
+    (await import("../security/index.ts")).default(sec.pi);
+    // hasUI:false makes any would-be confirm surface as a block, so "asks"
+    // and "auto-runs" are unambiguous (allow returns undefined, a confirm
+    // without UI blocks with the guard's own wording).
+    const ctx = {
+      hasUI: false,
+      cwd: projectCwd,
+      sessionManager: {
+        getSessionId: () => "rd-session",
+        getCwd: () => projectCwd,
+        getSessionFile: () => null,
+      },
+    };
+    const event = (id: string) => ({
+      toolName: "bash",
+      toolCallId: id,
+      input: { command },
+    });
+    const gateAlone = await gate.handlers.get("tool_call")![0](
+      event("rd-g"),
+      ctx,
+    );
+    const secAlone = await sec.handlers.get("tool_call")![0](
+      event("rd-s"),
+      ctx,
+    );
+    return { gateAlone, secAlone };
+  }
+
+  it("the gate defers to security for find -exec rm -rf, which still confirms", async () => {
+    const cmd = String.raw`find . -exec rm -rf {} \;`;
+    const { gateAlone, secAlone } = await both(cmd);
+    // The gate scopes the segment by its inner command (dangerous) and, with
+    // that scope allowed, lets it through silently — setting NO approval
+    // marker (silent allows never mark; only the gate's ask prompt marks).
+    expect(gateAlone, cmd).toBeUndefined();
+    // Security's destructive net is scope-independent, so it still confirms
+    // (blocks without UI). This is what makes recursive delete ALWAYS prompt.
+    expect(secAlone?.block, cmd).toBe(true);
+    expect(secAlone.reason).toContain("recursive delete");
+  });
+
+  it("matches a bare rm -rf under the very same policy (parity)", async () => {
+    // The find form and the standalone command cannot diverge: both are
+    // silently allowed by the gate and both are confirmed by security.
+    const bare = await both("rm -rf ./sweep");
+    const viaFind = await both(String.raw`find . -exec rm -rf {} \;`);
+    expect(viaFind.gateAlone).toBe(bare.gateAlone); // both undefined (allowed)
+    expect(viaFind.secAlone?.block).toBe(bare.secAlone?.block);
+    expect(viaFind.secAlone?.reason).toContain("recursive delete");
+  });
+
+  it("a find -exec with a SAFE inner flows through BOTH guards prompt-free", async () => {
+    // The whole point of the change: a plain read inside -exec is not
+    // destructive, so neither guard interrupts it even under no-UI.
+    const cmd = String.raw`find . -name '*.ts' -exec grep -l foo {} \;`;
+    const { gateAlone, secAlone } = await both(cmd);
+    expect(gateAlone, cmd).toBeUndefined();
+    expect(secAlone, cmd).toBeUndefined();
+  });
+});
