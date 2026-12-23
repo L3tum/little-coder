@@ -7,6 +7,8 @@ import { __resetSettingsCache } from "../subagent/settings.js";
 import {
   createPipelineController,
   createRunLedger,
+  DELIVERY_RECOVERY,
+  ensureDelivered,
   DEFAULT_PIPELINE_PHASE_RESPAWNS,
   DEFAULT_MIN_SCAN_TOOL_CALLS,
   DEFAULT_PIPELINE_PHASE_RETRY_DELAY_MS,
@@ -4903,6 +4905,18 @@ describe("/pipeline-resume command", () => {
   });
 });
 
+/**
+ * Make a simulated host look MID-SESSION (the pipeline then sends a mode
+ * message, because the mode context cannot be assumed into an existing
+ * transcript). Module-level: several suites need a non-fresh session.
+ */
+function seedMidSession(host: HostSim) {
+  host.branch.push(
+    { type: "message", message: { role: "user", content: "earlier work" } },
+    { type: "message", message: { role: "assistant", content: "..." } },
+  );
+}
+
 describe("ordered delivery (mode message before pipeline report)", () => {
   // The pipeline's deterministic ordered delivery: the mode message is sent
   // first and CONFIRMED landed in the session branch (ensureDelivered polls
@@ -4919,13 +4933,6 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     vi.stubEnv("LC_PIPELINE_DELIVERY_POLL_MS", "5");
     vi.stubEnv("LC_PIPELINE_DELIVERY_TOTAL_MS", "100");
   });
-
-  function seedMidSession(host: HostSim) {
-    host.branch.push(
-      { type: "message", message: { role: "user", content: "earlier work" } },
-      { type: "message", message: { role: "assistant", content: "..." } },
-    );
-  }
 
   it("mid-session /review-quick: mode message lands before the report", async () => {
     runnerState.output["REVIEW"] = "QUICK-REPORT";
@@ -5461,6 +5468,137 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     // The mode prompt is the system prompt (fresh path).
     const modeResult: any = await beforeAgentStart["before_agent_start"]();
     expect(modeResult.systemPrompt).toContain("Deep Plan Pipeline");
+  });
+});
+
+describe("delivery-failure recovery advice (per-message, not per-label)", () => {
+  // Without this the production 250 ms poll / 90 s window makes every lost
+  // message test time out (the window is read at call time from process env).
+  beforeEach(() => {
+    vi.stubEnv("LC_PIPELINE_DELIVERY_POLL_MS", "5");
+    vi.stubEnv("LC_PIPELINE_DELIVERY_TOTAL_MS", "100");
+  });
+  /**
+   * A host that never accepts anything, plus the minimal pi/ctx ensureDelivered
+   * touches. The advice is what is under test, so the loss itself is driven
+   * with the shortest possible window.
+   */
+  function neverLands() {
+    vi.stubEnv("LC_PIPELINE_DELIVERY_POLL_MS", "1");
+    vi.stubEnv("LC_PIPELINE_DELIVERY_TOTAL_MS", "5");
+    const host = makeHostSim();
+    host.deliver = () => {};
+    const notifications: { level: string; text: string }[] = [];
+    const pi: any = { sendUserMessage: (text: string) => host.deliver(text) };
+    const ctx: any = {
+      ui: {
+        notify: (text: string, level = "info") =>
+          notifications.push({ level, text }),
+      },
+      sessionManager: { getBranch: () => host.branch },
+    };
+    return { pi, ctx, notifications };
+  }
+
+  // The bug these lock out: the notice used to pick its advice by matching the
+  // `label` string, so any label it did not recognize ("deep-plan mode
+  // message", "deslop handoff message", …) fell through to "the pipeline run
+  // itself completed" — told to a user whose run had in fact FAILED.
+  it.each([
+    ["a mode context", DELIVERY_RECOVERY.mode, "re-run the mode command"],
+    [
+      "a salvaged phase output",
+      DELIVERY_RECOVERY.salvage,
+      "the pipeline run FAILED",
+    ],
+    [
+      "an artifact on disk",
+      DELIVERY_RECOVERY.artifactOnDisk("spec", "/tmp/spec.md"),
+      "IS on disk at /tmp/spec.md",
+    ],
+    [
+      "already-applied edits",
+      DELIVERY_RECOVERY.editsApplied("README.md"),
+      "ALREADY APPLIED to README.md",
+    ],
+  ])(
+    "a lost %s names its own way out and never claims the run completed",
+    async (_kind, hint, needle) => {
+      const { pi, ctx, notifications } = neverLands();
+      expect(await ensureDelivered(pi, ctx, "payload", "x label", hint)).toBe(
+        false,
+      );
+      const notice = notifications.at(-1)!;
+      expect(notice.level).toBe("error");
+      expect(notice.text).toContain(
+        "x label: the message was not delivered after two attempts",
+      );
+      expect(notice.text).toContain(needle);
+      expect(notice.text).not.toContain("itself completed");
+    },
+  );
+
+  it("falls back to the report copy only when the caller gave no advice", async () => {
+    const { pi, ctx, notifications } = neverLands();
+    expect(await ensureDelivered(pi, ctx, "payload", "review report")).toBe(
+      false,
+    );
+    expect(notifications.at(-1)!.text).toContain("itself completed");
+  });
+
+  it("/deslop: a lost handoff carrier agrees with the failure notice that follows it", async () => {
+    runnerState.output["REVIEW-SLOP"] =
+      "## Slop Report\n\n### Findings\n- [low] src/x.ts:1 — TODO — assign\n\nFindings: 1";
+    runnerState.output["PLAN"] = "## Deslop Plan\n\n- [ ] assign owner";
+    const host = makeHostSim();
+    seedMidSession(host);
+    host.deliver = () => {};
+    const { handlers } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    await handlers["deslop"](undefined, ctx);
+
+    const loss = notifications.find((n) =>
+      n.text.includes("deslop handoff message"),
+    );
+    expect(loss).toBeDefined();
+    // The one fact that matters: the plan exists and the run did not.
+    expect(loss!.text).toContain("fix plan IS on disk at");
+    expect(loss!.text).toContain("FAILED");
+    expect(loss!.text).not.toContain("itself completed");
+    // The next notice must not contradict it.
+    expect(
+      notifications.some(
+        (n) =>
+          n.level === "error" && n.text.includes("handoff message delivery"),
+      ),
+    ).toBe(true);
+  });
+
+  it("/deslop mid-session: a lost MODE message says to re-run the mode command", async () => {
+    runnerState.output["REVIEW-SLOP"] =
+      "## Slop Report\n\n### Findings\n- [low] src/x.ts:1 — TODO — assign\n\nFindings: 1";
+    runnerState.output["PLAN"] = "## Deslop Plan\n\n- [ ] assign owner";
+    const host = makeHostSim();
+    seedMidSession(host);
+    // Drop ONLY the mode message: the carrier (the run's real payload) lands,
+    // so the run succeeds — the loss is of the mode context alone.
+    const deliver = host.deliver;
+    host.deliver = (text: string) => {
+      if (text.includes("[MODE: deslop]")) return;
+      deliver(text);
+    };
+    const { handlers } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    await handlers["deslop"](undefined, ctx);
+
+    const loss = notifications.find((n) =>
+      n.text.includes("deslop mode message"),
+    );
+    expect(loss).toBeDefined();
+    expect(loss!.text).toContain("re-run the mode command");
+    // A mode message is not the run's report — never claim it is preserved.
+    expect(loss!.text).not.toContain("itself completed");
+    expect(loss!.text).not.toContain("sidecars");
   });
 });
 

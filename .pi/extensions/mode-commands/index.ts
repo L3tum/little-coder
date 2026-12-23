@@ -18,6 +18,7 @@ import {
   modeUserMessage,
 } from "../_shared/mode-prompts.js";
 import {
+  DELIVERY_RECOVERY,
   ensureDelivered,
   listActivePipelines,
   runDeepPlanPipeline,
@@ -267,7 +268,7 @@ async function switchModeAndDeliverReport(
 ): Promise<void> {
   await switchMode(pi, ctx, modeName, prompt, false, {
     ensureDelivered: (p, c, text) =>
-      ensureDelivered(p, c, text, "mode message"),
+      ensureDelivered(p, c, text, "mode message", DELIVERY_RECOVERY.mode),
   });
   await ensureDelivered(pi, ctx, reportText, "review report");
 }
@@ -729,7 +730,13 @@ export default function (pi: ExtensionAPI) {
             switchMode(pi, ctx, "deep-plan", prompt, armDeepPlan, {
               assumeFresh: switchOpts?.assumeFresh,
               ensureDelivered: (p, c, text) =>
-                ensureDelivered(p, c, text, "deep-plan mode message"),
+                ensureDelivered(
+                  p,
+                  c,
+                  text,
+                  "deep-plan mode message",
+                  DELIVERY_RECOVERY.mode,
+                ),
             }),
         },
       );
@@ -772,7 +779,13 @@ export default function (pi: ExtensionAPI) {
               switchMode(pi, ctx, "deslop", prompt, armDeslop, {
                 assumeFresh: switchOpts?.assumeFresh,
                 ensureDelivered: (p, c, text) =>
-                  ensureDelivered(p, c, text, "deslop mode message"),
+                  ensureDelivered(
+                    p,
+                    c,
+                    text,
+                    "deslop mode message",
+                    DELIVERY_RECOVERY.mode,
+                  ),
               }),
           },
         );
@@ -938,7 +951,13 @@ export default function (pi: ExtensionAPI) {
                 switchMode(pi, ctx, "deep-plan", prompt, armDeepPlan, {
                   assumeFresh: switchOpts?.assumeFresh,
                   ensureDelivered: (p, c, text) =>
-                    ensureDelivered(p, c, text, "deep-plan mode message"),
+                    ensureDelivered(
+                      p,
+                      c,
+                      text,
+                      "deep-plan mode message",
+                      DELIVERY_RECOVERY.mode,
+                    ),
                 }),
             },
             state,
@@ -961,7 +980,13 @@ export default function (pi: ExtensionAPI) {
                 switchMode(pi, ctx, "deslop", prompt, armDeslop, {
                   assumeFresh: switchOpts?.assumeFresh,
                   ensureDelivered: (p, c, text) =>
-                    ensureDelivered(p, c, text, "deslop mode message"),
+                    ensureDelivered(
+                      p,
+                      c,
+                      text,
+                      "deslop mode message",
+                      DELIVERY_RECOVERY.mode,
+                    ),
                 }),
             },
             state,
