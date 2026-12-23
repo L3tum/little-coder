@@ -4,7 +4,16 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetSettingsCache } from "../subagent/settings.js";
-import { createRunLedger, parseFindingsCount } from "./pipeline.js";
+import {
+  createPipelineController,
+  createRunLedger,
+  listActivePipelines,
+  parseFindingsCount,
+  PipelineStoppedError,
+  releasePipelineController,
+  stopActivePipelines,
+  throwIfPipelineStopped,
+} from "./pipeline.js";
 import {
   modeUserMessage,
   STATIC_QUICK_REVIEW_PROMPT,
@@ -2641,6 +2650,101 @@ describe("pipeline abort", () => {
     expect(
       notifications.some((n) => /RESEARCH phase failed/.test(n.text)),
     ).toBe(true);
+  });
+});
+
+describe("/pipeline-stop", () => {
+  it("stops a running phase, never schedules later phases, reports a resumable stop", async () => {
+    // deep-plan with a wedged RESEARCH: /pipeline-stop kills the in-flight
+    // phase through the controller chain and unwinds the driver — COMPOSE
+    // is never spawned, no carrier message arrives, and the run finalizes
+    // as a STOP (info, resumable), not an error.
+    runnerState.hangFor.add("RESEARCH");
+    const { handlers, userMessages } = await makePi();
+    // The ACTIVE pipeline registry lives in the driver's module instance —
+    // beforeEach's vi.resetModules() means the static top-level import above
+    // may be a stale copy, so reach the same live instance the handler just
+    // loaded (same fresh module record as "./index.ts" pulled in).
+    const pipeline = await import("./pipeline.js");
+    const { ctx, notifications } = makeCtx();
+    const pending = handlers["deep-plan"]("some feature", ctx);
+    for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
+    // The active run is listed in this process's registry while it runs.
+    expect(
+      pipeline.listActivePipelines().some((p) => /some feature/.test(p.label)),
+    ).toBe(true);
+    const { ctx: stopCtx, notifications: stopNotes } = makeCtx();
+    await handlers["pipeline-stop"](undefined, stopCtx);
+    await pending;
+    // Only the killed phase ever ran; nothing after it was scheduled.
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
+    expect(userMessages).toHaveLength(0);
+    // The driver released its registry entry on the way out.
+    expect(
+      pipeline.listActivePipelines().some((p) => /some feature/.test(p.label)),
+    ).toBe(false);
+    expect(stopNotes.some((n) => /Stopping 1 pipeline run/.test(n.text))).toBe(
+      true,
+    );
+    expect(
+      notifications.some(
+        (n) =>
+          n.level === "info" &&
+          /stopped/i.test(n.text) &&
+          /pipeline-resume/.test(n.text),
+      ),
+    ).toBe(true);
+    expect(notifications.some((n) => n.level === "error")).toBe(false);
+  });
+
+  it("says so when no pipeline is running", async () => {
+    const { handlers } = await makePi();
+    const { ctx, notifications } = makeCtx();
+    await handlers["pipeline-stop"](undefined, ctx);
+    expect(
+      notifications.some((n) => /No pipeline is running/.test(n.text)),
+    ).toBe(true);
+  });
+
+  it("registry: register, filtered stop, guard throw, release", () => {
+    const controller = createPipelineController({}, "unit-test-pipeline");
+    try {
+      expect(
+        listActivePipelines().some((p) => p.label === "unit-test-pipeline"),
+      ).toBe(true);
+      // Live controller: the guard is a no-op, a non-matching stop changes
+      // nothing.
+      expect(throwIfPipelineStopped(controller)).toBeUndefined();
+      expect(stopActivePipelines("no-such-label-xyz")).toHaveLength(0);
+      expect(controller.signal.aborted).toBe(false);
+      expect(stopActivePipelines("unit-test")).toHaveLength(1);
+      expect(controller.signal.aborted).toBe(true);
+      expect(controller.signal.reason).toBeInstanceOf(PipelineStoppedError);
+      expect(() => throwIfPipelineStopped(controller)).toThrow(
+        PipelineStoppedError,
+      );
+    } finally {
+      releasePipelineController(controller);
+    }
+    expect(
+      listActivePipelines().some((p) => p.label === "unit-test-pipeline"),
+    ).toBe(false);
+  });
+
+  it("non-user aborts fall through the guard (legacy per-phase failure path)", () => {
+    // The watchdog (and host cancels) abort WITHOUT a PipelineStoppedError
+    // reason: the guard must NOT hijack them — their "<PHASE> phase failed"
+    // classification stays intact (see the pipeline-abort describe).
+    const controller = createPipelineController({}, "unit-fallthrough");
+    try {
+      controller.abort(new Error("RESEARCH exceeded the phase timeout"));
+      expect(() => throwIfPipelineStopped(controller)).not.toThrow();
+    } finally {
+      releasePipelineController(controller);
+    }
   });
 });
 

@@ -106,6 +106,8 @@ Flags (`--target` / `--verify` / `--max-rounds`), in-session versus `--fresh` mo
 
 Every subagent run and every `/deep-plan` / `/review*` phase is recorded as a session ledger entry that survives `/resume`, and spawn-mode child transcripts are saved as sidecars under `~/.little-coder/delegations/<session>/` -- so a run that crashed mid-flight is noticed on the next launch and can be continued with `/pipeline-resume <run-id>`, which re-runs only the phases that never finished. That directory holds only your delegation artifacts, is never pruned automatically, and is safe to delete at any time.
 
+A running pipeline can be stopped at any time with `/pipeline-stop`: in-flight phases are killed, later phases are never scheduled, and the completed phases stay resumable with `/pipeline-resume`.
+
 Pipeline phases carry **no time budget by default** -- a wedged phase (a local model that stops producing output) is stopped only by cancelling the run -- until you set `LITTLE_CODER_PIPELINE_PHASE_TIMEOUT_MS` to positive milliseconds, after which an over-budget phase aborts as a phase failure, and in a failure-tolerant fan-out only that phase is affected.
 
 Aborted subagent runs report the reason -- `RESEARCH exceeded the 1800000 ms phase timeout`, or `Aborted while waiting for a global concurrency slot: user cancel` -- rather than a bare "Subagent was aborted."

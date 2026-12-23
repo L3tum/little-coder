@@ -19,12 +19,14 @@ import {
 } from "../_shared/mode-prompts.js";
 import {
   ensureDelivered,
+  listActivePipelines,
   runDeepPlanPipeline,
   runDeslopPipeline,
   runQuickReviewPipeline,
   runReadmePipeline,
   runThemedReviewPipeline,
   sessionHasMessages,
+  stopActivePipelines,
   type DeslopScope,
   type PipelineCtx,
   type PipelineResumeState,
@@ -779,6 +781,51 @@ export default function (pi: ExtensionAPI) {
 
   registerDeslopCommand("deslop", "changes");
   registerDeslopCommand("deslop-project", "project");
+
+  // The pipelines run as background drivers inside THIS process (their
+  // phases are headless subagent children), so nothing here is "streaming"
+  // for Esc to cancel — /pipeline-stop is the documented off-switch (same
+  // shape as /ralph-stop). It aborts each active run's controller: in-flight
+  // phase children are SIGTERM→SIGKILLed through the controller chain,
+  // queued phases stop spawning, and the driver unwinds to its stop path —
+  // finalizing the ledger so /pipeline-resume continues the run later.
+  pi.registerCommand("pipeline-stop", {
+    description:
+      "Stop active pipeline runs in this session (/review, /deep-plan, /deslop, /readme, …); completed phases stay resumable via /pipeline-resume",
+    handler: async (_args, ctx) => {
+      if (isSubagentProcess()) {
+        ctx.ui?.notify?.(
+          "/pipeline-stop is interactive-only and is disabled in subagent mode.",
+          "warning",
+        );
+        return;
+      }
+      const active = listActivePipelines();
+      if (active.length === 0) {
+        ctx.ui?.notify?.("No pipeline is running in this session.", "info");
+        return;
+      }
+      const stopped = stopActivePipelines();
+      if (stopped.length === 0) {
+        // Everything active was already aborting (watchdog/host cancel).
+        ctx.ui?.notify?.(
+          `Active pipeline(s) are already stopping: ${active
+            .map((p) => p.label)
+            .join(", ")}`,
+          "info",
+        );
+        return;
+      }
+      ctx.ui?.notify?.(
+        `Stopping ${stopped.length} pipeline run(s): ${stopped
+          .map((p) => p.label)
+          .join(
+            ", ",
+          )} — in-flight phases are being killed; completed phases are preserved for /pipeline-resume.`,
+        "info",
+      );
+    },
+  });
 
   pi.registerCommand("pipeline-resume", {
     description:

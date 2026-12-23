@@ -564,12 +564,107 @@ export function resolvePipelineDepthGate(
 }
 
 /**
+ * The error a pipeline unwinds on when its run-level controller aborts while
+ * the driver is between/inside phases: the guard (`throwIfPipelineStopped`)
+ * throws it at every phase boundary so the driver stops SCHEDULING work
+ * instead of treating the killed phase as an ordinary failure and marching
+ * on with the next one. It doubles as the abort reason set by
+ * `stopActivePipelines`. The name keeps "Pipeline" so logs distinguish it
+ * from a generic abort.
+ */
+export class PipelineStoppedError extends Error {
+  constructor(detail?: string) {
+    super(detail ? `pipeline stopped: ${detail}` : "pipeline stopped");
+    this.name = "PipelineStoppedError";
+  }
+}
+
+interface ActivePipeline {
+  key: string;
+  label: string;
+  controller: AbortController;
+  startedAt: number;
+}
+
+/**
+ * Pipeline runs live in THIS process (the driver is a promise inside the
+ * extension host), so the registry is per-process and `/pipeline-stop`
+ * stops the pipelines of the session it is typed in — the only session
+ * that can reach their controllers. Entries exist exactly as long as the
+ * driver runs: `createPipelineController` registers, and every driver's
+ * top-level finally calls `releasePipelineController`.
+ */
+const activePipelines = new Map<string, ActivePipeline>();
+let pipelineSeq = 0;
+
+/**
+ * Stop every non-aborted active pipeline (optionally only labels containing
+ * the case-insensitive `match`) by aborting its run controller with a
+ * PipelineStoppedError reason. In-flight phase children die through the
+ * controller chain (the subagent runner SIGTERMS→SIGKILLs on abort, queued
+ * waits cut short); the drivers halt at their next guard and finalize as
+ * stopped — completed phases stay resumable via /pipeline-resume.
+ */
+export function stopActivePipelines(match?: string): ActivePipeline[] {
+  const stopped: ActivePipeline[] = [];
+  const needle = match?.trim().toLowerCase();
+  for (const pipeline of activePipelines.values()) {
+    if (needle && !pipeline.label.toLowerCase().includes(needle)) continue;
+    if (pipeline.controller.signal.aborted) continue;
+    pipeline.controller.abort(new PipelineStoppedError("user request"));
+    stopped.push(pipeline);
+  }
+  return stopped;
+}
+
+/** Snapshot of the pipelines running in this process (for /pipeline-stop). */
+export function listActivePipelines(): ActivePipeline[] {
+  return [...activePipelines.values()];
+}
+
+/** Forget a finished driver (its finally); unknown controllers are no-ops. */
+export function releasePipelineController(controller: AbortController): void {
+  for (const [key, entry] of activePipelines) {
+    if (entry.controller === controller) activePipelines.delete(key);
+  }
+}
+
+/**
+ * Phase-boundary stop guard: once the RUN controller is aborted — by
+ * /pipeline-stop, by the host aborting the command (ctx.signal link), or by
+ * the failure-fast watchdog — the run is over; unwind to the backstop catch
+ * instead of continuing to the next phase. Per-phase CHILD controllers are
+ * never passed here: a wedged theme must stay a per-phase failure (the
+ * failure-tolerant contract), and only the run controller represents the
+ * whole run.
+ */
+export function throwIfPipelineStopped(
+  controller: AbortController | undefined,
+): void {
+  if (!controller?.signal.aborted) return;
+  // ONLY a user stop (/pipeline-stop) unwinds as a stop. Other run-level
+  // aborts — the watchdog (when re-enabled) and a host ctx.signal cancel —
+  // deliberately FALL THROUGH to the ordinary per-phase failure handling:
+  // the watchdog must report "<PHASE> phase failed: <timeout>" (a
+  // diagnosis), and a host cancel already fails every phase instantly
+  // through the controller chain, which the drivers' failure paths handle
+  // exactly as before this feature existed.
+  if (!(controller.signal.reason instanceof PipelineStoppedError)) return;
+  throw new PipelineStoppedError(
+    controller.signal.reason.message || "stopped by user",
+  );
+}
+
+/**
  * Per-pipeline abort controller. Command handlers run with ctx.signal
  * undefined while the agent is idle (it is "the current abort signal, or
  * undefined when the agent is not streaming"), and a pipeline entered from an
  * idle session must still be cancellable: this controller is the pipeline's
  * own signal and is linked to ctx.signal when the host does provide one (e.g.
- * a command run mid-stream).
+ * a command run mid-stream). Idle-session cancellation is the job of
+ * /pipeline-stop: the controller is REGISTERED here in `activePipelines` so
+ * the command can reach it, and the drivers' `throwIfPipelineStopped` guards
+ * turn an abort into a stop instead of "phase failed, continue anyway".
  *
  * Failure-tolerant pipelines (themed reviews: one failing theme becomes a
  * FAILED placeholder and the run continues) must NOT let a per-phase
@@ -577,7 +672,10 @@ export function resolvePipelineDepthGate(
  * in-flight sibling. They give each phase its own child via
  * childPipelineController, so only the wedged phase is aborted.
  */
-export function createPipelineController(ctx: PipelineCtx): AbortController {
+export function createPipelineController(
+  ctx: PipelineCtx,
+  label = "pipeline",
+): AbortController {
   const controller = new AbortController();
   if (ctx.signal) {
     if (ctx.signal.aborted) {
@@ -590,6 +688,8 @@ export function createPipelineController(ctx: PipelineCtx): AbortController {
       );
     }
   }
+  const key = `${label}#${++pipelineSeq}`;
+  activePipelines.set(key, { key, label, controller, startedAt: Date.now() });
   return controller;
 }
 
@@ -1270,6 +1370,7 @@ export async function runThemedReviewPipeline(
       total: THEMED_REVIEW_THEMES.length + 2, // explore + 7 themes + synthesis
       commandArgs: focus,
     });
+  let pipelineAbort: AbortController | undefined;
   let progress: PipelineProgress | null = null;
   // The backstop starts BEFORE the start notify: if anything between the
   // ledger creation and the first phase throws, the catch below finalizes
@@ -1281,7 +1382,7 @@ export async function runThemedReviewPipeline(
         ? `Resuming ${label} (reusing ${resume.saved.size} done phase${
             resume.saved.size === 1 ? "" : "s"
           })...`
-        : `Starting ${label} (explore + 7 focused reviews)...`,
+        : `Starting ${label} (explore + 7 focused reviews)... /pipeline-stop to stop.`,
       "info",
     );
     const themeAgents = THEMED_REVIEW_THEMES.map((theme) => ({
@@ -1324,7 +1425,7 @@ export async function runThemedReviewPipeline(
     ]);
     const panel = progress; // non-null local for the body (progress may be null pre-creation)
 
-    const pipelineAbort = createPipelineController(ctx);
+    pipelineAbort = createPipelineController(ctx, label);
     const nonce = createFenceNonce();
     const sharedWorkingMessage = `Running ${label} (explore + 7 themed reviews)...`;
     ctx.ui?.setWorkingMessage?.(sharedWorkingMessage);
@@ -1348,7 +1449,7 @@ export async function runThemedReviewPipeline(
       // so one wedged scout's watchdog must abort only itself — never the
       // pipeline controller the themed fan-out is about to share. A user
       // cancel on the parent still propagates down to every phase.
-      const exploreAbort = childPipelineController(pipelineAbort);
+      const exploreAbort = childPipelineController(pipelineAbort!);
       const explore = await runPipelineAgent(
         ctx,
         depth,
@@ -1359,6 +1460,9 @@ export async function runThemedReviewPipeline(
         (line, model) => panel.activity("REVIEW-EXPLORE", line, model),
         ledger.phaseTranscriptPath("REVIEW-EXPLORE"),
       );
+      // Stop guard: a /pipeline-stop abort that killed the scout must end
+      // the RUN, not degrade to "reviewers without the report" and fan out.
+      throwIfPipelineStopped(pipelineAbort);
       if (explore.ok) {
         exploreText = explore.text;
       } else {
@@ -1400,6 +1504,9 @@ export async function runThemedReviewPipeline(
         themeAgents,
         resolvePipelineConcurrency(),
         async (t) => {
+          // Stop guard: once the run is stopped, remaining themes are never
+          // spawned (in-flight siblings die through the controller chain).
+          throwIfPipelineStopped(pipelineAbort);
           panel.start(t.name);
           // Resume: reuse the preserved output of an already-completed
           // theme — no child spawn, no ledger re-record (the original
@@ -1414,7 +1521,7 @@ export async function runThemedReviewPipeline(
           // only itself — aborting the shared pipelineAbort would sink the
           // six healthy in-flight siblings. A user cancel on the parent still
           // propagates down to every phase.
-          const phaseAbort = childPipelineController(pipelineAbort);
+          const phaseAbort = childPipelineController(pipelineAbort!);
           const run = await runPipelineAgent(
             ctx,
             depth,
@@ -1445,6 +1552,10 @@ export async function runThemedReviewPipeline(
       // Reset the shared working message even if the fan-out throws.
       ctx.ui?.setWorkingMessage?.(undefined);
     }
+
+    // Stop guard: the themes' children are done (killed or not) — a stopped
+    // run must not spend a synthesis phase on stitched-together findings.
+    throwIfPipelineStopped(pipelineAbort);
 
     // Per-theme budget: the synthesis task stays bounded at ~7 × PHASE_THREAD_MAX_BYTES.
     const combinedFindings = themeRuns
@@ -1500,6 +1611,7 @@ export async function runThemedReviewPipeline(
         output: synthesis.ok ? synthesis.text : undefined,
       });
     }
+    throwIfPipelineStopped(pipelineAbort);
     if (!synthesis.ok) {
       ctx.ui?.notify?.(
         [
@@ -1536,21 +1648,34 @@ export async function runThemedReviewPipeline(
     );
     ledger.finish("ok");
   } catch (err) {
-    // Backstop: an unexpected throw is a pipeline failure, not a crash of
-    // the host's command dispatcher.
-    ledger.finish("failed", {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    ctx.ui?.notify?.(
-      [
-        `${label} failed unexpectedly: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-        ...recoveryTail(),
-      ].join("\n"),
-      "error",
-    );
+    // Stop unwind (the throwIfPipelineStopped guards + /pipeline-stop):
+    // an EXPECTED terminal state, not a failure — completed phases stay in
+    // the ledger, so /pipeline-resume continues this run.
+    if (err instanceof PipelineStoppedError) {
+      ledger.finish("failed", { error: err.message });
+      ctx.ui?.notify?.(
+        `${label} stopped — completed phases are preserved; /pipeline-resume continues this run.`,
+        "info",
+      );
+    } else {
+      // Backstop: an unexpected throw is a pipeline failure, not a crash of
+      // the host's command dispatcher.
+      ledger.finish("failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      ctx.ui?.notify?.(
+        [
+          `${label} failed unexpectedly: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+          ...recoveryTail(),
+        ].join("\n"),
+        "error",
+      );
+    }
   } finally {
+    // The driver is over: forget its controller (idempotent).
+    if (pipelineAbort) releasePipelineController(pipelineAbort);
     // Clear the live progress panel on EVERY exit path (success, per-phase
     // failure returns, and the backstop) so a finished or failed run never
     // leaves a stale panel above the editor. Nullable: a throw before
@@ -1635,6 +1760,7 @@ export async function runQuickReviewPipeline(
       total: 1,
       commandArgs: focus,
     });
+  let pipelineAbort: AbortController | undefined;
   let progress: PipelineProgress | null = null;
   // The backstop starts BEFORE the start notify: if anything between the
   // ledger creation and the first phase throws, the catch below finalizes
@@ -1646,7 +1772,7 @@ export async function runQuickReviewPipeline(
         ? `Resuming ${label} (reusing ${resume.saved.size} done phase${
             resume.saved.size === 1 ? "" : "s"
           })...`
-        : `Starting ${label} (1 reviewer)...`,
+        : `Starting ${label} (1 reviewer)... /pipeline-stop to stop.`,
       "info",
     );
     // Fail fast if the built-in was renamed: a diagnosable startup error,
@@ -1674,7 +1800,7 @@ export async function runQuickReviewPipeline(
     progress = createPipelineProgress(ctx, label, ["REVIEW"]);
     const panel = progress; // non-null local for the body (progress may be null pre-creation)
 
-    const pipelineAbort = createPipelineController(ctx);
+    pipelineAbort = createPipelineController(ctx, label);
     ctx.ui?.setWorkingMessage?.(`Running ${label}...`);
     let run: PhaseOutcome & { transcriptPath?: string };
     try {
@@ -1711,6 +1837,7 @@ export async function runQuickReviewPipeline(
       ctx.ui?.setWorkingMessage?.(undefined);
     }
 
+    throwIfPipelineStopped(pipelineAbort);
     if (!run.ok) {
       ctx.ui?.notify?.(
         [`${label}: ${run.error ?? "unknown error"}`, ...recoveryTail()].join(
@@ -1737,21 +1864,32 @@ export async function runQuickReviewPipeline(
     );
     ledger.finish("ok");
   } catch (err) {
-    // Backstop: an unexpected throw is a pipeline failure, not a crash of
-    // the host's command dispatcher.
-    ledger.finish("failed", {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    ctx.ui?.notify?.(
-      [
-        `${label} failed unexpectedly: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-        ...recoveryTail(),
-      ].join("\n"),
-      "error",
-    );
+    // Stop unwind (see the themed driver's backstop for the contract).
+    if (err instanceof PipelineStoppedError) {
+      ledger.finish("failed", { error: err.message });
+      ctx.ui?.notify?.(
+        `${label} stopped — completed phases are preserved; /pipeline-resume continues this run.`,
+        "info",
+      );
+    } else {
+      // Backstop: an unexpected throw is a pipeline failure, not a crash of
+      // the host's command dispatcher.
+      ledger.finish("failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      ctx.ui?.notify?.(
+        [
+          `${label} failed unexpectedly: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+          ...recoveryTail(),
+        ].join("\n"),
+        "error",
+      );
+    }
   } finally {
+    // The driver is over: forget its controller (idempotent).
+    if (pipelineAbort) releasePipelineController(pipelineAbort);
     // Clear the live progress panel on EVERY exit path (success, failure
     // returns, and the backstop) so a finished or failed run never leaves a
     // stale panel above the editor. Nullable: a throw before creation (e.g.
@@ -1829,7 +1967,7 @@ export async function runDeepPlanPipeline(
         }" (reusing ${resume.saved.size} done phase${
           resume.saved.size === 1 ? "" : "s"
         })...`
-      : `Starting deep plan: "${prompt.slice(0, 60)}${prompt.length > 60 ? "..." : ""}"`,
+      : `Starting deep plan: "${prompt.slice(0, 60)}${prompt.length > 60 ? "..." : ""}" — /pipeline-stop to stop.`,
     "info",
   );
 
@@ -1893,6 +2031,7 @@ export async function runDeepPlanPipeline(
   // path, self-heal a late enter response.
   const plannotator = createPlannotatorPlanPhase(pi, "deep-plan");
 
+  let pipelineAbort: AbortController | undefined;
   let progress: PipelineProgress | null = null;
   // The backstop starts right after the declarations its catch/finally
   // reference (plannotator, recoveryTail, progress): if anything in the
@@ -1946,7 +2085,7 @@ export async function runDeepPlanPipeline(
     const composeAgent = phaseAgents.get("COMPOSE")!;
     const cwd = ctx.cwd ?? process.cwd();
 
-    const pipelineAbort = createPipelineController(ctx);
+    pipelineAbort = createPipelineController(ctx, ledgerLabel);
     const nonce = createFenceNonce();
 
     // Live progress panel (one row per phase); cleared on EVERY exit path by
@@ -1987,6 +2126,7 @@ export async function runDeepPlanPipeline(
         output: research.ok ? research.text : undefined,
       });
     }
+    throwIfPipelineStopped(pipelineAbort);
     if (!research.ok) {
       await phaseFailed("RESEARCH phase", research.error);
       return;
@@ -2018,6 +2158,7 @@ export async function runDeepPlanPipeline(
         output: draft.ok ? draft.text : undefined,
       });
     }
+    throwIfPipelineStopped(pipelineAbort);
     if (!draft.ok) {
       await phaseFailed("COMPOSE (DRAFT) phase", draft.error);
       return;
@@ -2049,6 +2190,8 @@ export async function runDeepPlanPipeline(
         reviewers,
         resolvePipelineConcurrency(),
         async (r) => {
+          // Stop guard: a stopped run never spawns the next reviewer.
+          throwIfPipelineStopped(pipelineAbort);
           panel.start(r.agent.name);
           // Resume: reuse the preserved review output (no child spawn, no
           // ledger re-record).
@@ -2062,7 +2205,7 @@ export async function runDeepPlanPipeline(
             depth,
             r.agent,
             r.task,
-            childPipelineController(pipelineAbort),
+            childPipelineController(pipelineAbort!),
             false,
             (line, model) => panel.activity(r.agent.name, line, model),
             ledger.phaseTranscriptPath(r.agent.name),
@@ -2102,11 +2245,14 @@ export async function runDeepPlanPipeline(
         depth,
         composeAgent,
         `Role: FINAL.\nRevise the draft specification for: "${quotedPrompt}" using the two review reports included in full below. Apply every valid correction and simplification; where the reports conflict, resolve in favor of what you can verify in the codebase. Produce the complete final markdown specification as your response.\n\nDraft specification:\n${untrustedData("draft-specification", draftText, nonce)}\n\n${untrustedData("review-reports", reviewSections, nonce)}`,
-        pipelineAbort,
+        pipelineAbort!,
         undefined,
         (line, model) => panel.activity("COMPOSE (FINAL)", line, model),
         ledger.phaseTranscriptPath("COMPOSE (FINAL)"),
       );
+      // Stop guard before the failure classification below (the stop unwind
+      // re-enters the backstop, not the per-phase "failed" notify).
+      throwIfPipelineStopped(pipelineAbort);
       panel.finish("COMPOSE (FINAL)", finalSpec.ok, finalSpec.error);
       ledger.phase("COMPOSE (FINAL)", finalSpec.ok ? "ok" : "failed", {
         transcriptPath: finalSpec.transcriptPath,
@@ -2141,6 +2287,10 @@ export async function runDeepPlanPipeline(
         mode: 0o600,
       });
     } catch (err) {
+      // A STOP unwind must reach the backstop (whose catch leaves plannotator
+      // and reports the stop); it must not be re-classified here as a spec
+      // file write failure.
+      if (err instanceof PipelineStoppedError) throw err;
       // A failed write is a phase failure: do NOT arm the handoff or switch
       // modes — the spec the handoff would point at doesn't exist.
       await phaseFailed(
@@ -2208,7 +2358,9 @@ export async function runDeepPlanPipeline(
     ledger.finish("ok", { specPath: planPath });
   } catch (err) {
     // Backstop: an unexpected throw is a pipeline failure, not a crash of
-    // the host's command dispatcher (and plannotator must be left).
+    // the host's command dispatcher (and plannotator must be left — a stop
+    // too: it leaves the planning phase with no plan, exactly like a
+    // failure, and reports the resumable stop instead of an error).
     plannotator.markFailed();
     if (plannotator.entered()) {
       try {
@@ -2217,19 +2369,29 @@ export async function runDeepPlanPipeline(
         /* best-effort */
       }
     }
-    ctx.ui?.notify?.(
-      [
-        `Deep plan pipeline failed unexpectedly: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-        ...recoveryTail(),
-      ].join("\n"),
-      "error",
-    );
-    ledger.finish("failed", {
-      error: err instanceof Error ? err.message : String(err),
-    });
+    if (err instanceof PipelineStoppedError) {
+      ledger.finish("failed", { error: err.message });
+      ctx.ui?.notify?.(
+        `Deep plan stopped — completed phases are preserved; /pipeline-resume continues this run.`,
+        "info",
+      );
+    } else {
+      ctx.ui?.notify?.(
+        [
+          `Deep plan pipeline failed unexpectedly: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+          ...recoveryTail(),
+        ].join("\n"),
+        "error",
+      );
+      ledger.finish("failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   } finally {
+    // The driver is over: forget its controller (idempotent).
+    if (pipelineAbort) releasePipelineController(pipelineAbort);
     // Clear the live progress panel on EVERY exit path (success, phase
     // failure returns, spec-write failure, and the backstop) so a finished
     // or failed run never leaves a stale panel above the editor.
@@ -2321,7 +2483,7 @@ export async function runDeslopPipeline(
       ? `Resuming deslop (${scope}): reusing ${resume.saved.size} done phase${
           resume.saved.size === 1 ? "" : "s"
         }...`
-      : `Starting deslop (${scope}): scanning ${scopeText}...`,
+      : `Starting deslop (${scope}): scanning ${scopeText}... /pipeline-stop to stop.`,
     "info",
   );
 
@@ -2365,6 +2527,7 @@ export async function runDeslopPipeline(
   // path, self-heal a late enter response.
   const plannotator = createPlannotatorPlanPhase(pi, "deslop");
 
+  let pipelineAbort: AbortController | undefined;
   let progress: PipelineProgress | null = null;
   // The backstop starts right after the declarations its catch/finally
   // reference (plannotator, recoveryTail, progress): if anything in the
@@ -2412,7 +2575,7 @@ export async function runDeslopPipeline(
     const planAgent = phaseAgents.get("PLAN")!;
     const cwd = ctx.cwd ?? process.cwd();
 
-    const pipelineAbort = createPipelineController(ctx);
+    pipelineAbort = createPipelineController(ctx, ledgerLabel);
     const nonce = createFenceNonce();
 
     // Live progress panel (one row per phase); cleared on EVERY exit path by
@@ -2447,6 +2610,7 @@ export async function runDeslopPipeline(
         output: slop.ok ? slop.text : undefined,
       });
     }
+    throwIfPipelineStopped(pipelineAbort);
     if (!slop.ok) {
       await phaseFailed("REVIEW-SLOP phase", slop.error);
       return;
@@ -2496,6 +2660,7 @@ export async function runDeslopPipeline(
         output: plan.ok ? plan.text : undefined,
       });
     }
+    throwIfPipelineStopped(pipelineAbort);
     if (!plan.ok) {
       await phaseFailed("PLAN phase", plan.error);
       return;
@@ -2564,7 +2729,8 @@ export async function runDeslopPipeline(
     ledger.finish("ok", { specPath: planPath });
   } catch (err) {
     // Backstop: an unexpected throw is a pipeline failure, not a crash of the
-    // host's command dispatcher (and plannotator must be left).
+    // host's command dispatcher (and plannotator must be left — a stop too,
+    // reported as the resumable stop it is).
     plannotator.markFailed();
     if (plannotator.entered()) {
       try {
@@ -2573,19 +2739,29 @@ export async function runDeslopPipeline(
         /* best-effort */
       }
     }
-    ctx.ui?.notify?.(
-      [
-        `Deslop pipeline failed unexpectedly: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-        ...recoveryTail(),
-      ].join("\n"),
-      "error",
-    );
-    ledger.finish("failed", {
-      error: err instanceof Error ? err.message : String(err),
-    });
+    if (err instanceof PipelineStoppedError) {
+      ledger.finish("failed", { error: err.message });
+      ctx.ui?.notify?.(
+        `Deslop stopped — completed phases are preserved; /pipeline-resume continues this run.`,
+        "info",
+      );
+    } else {
+      ctx.ui?.notify?.(
+        [
+          `Deslop pipeline failed unexpectedly: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+          ...recoveryTail(),
+        ].join("\n"),
+        "error",
+      );
+      ledger.finish("failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   } finally {
+    // The driver is over: forget its controller (idempotent).
+    if (pipelineAbort) releasePipelineController(pipelineAbort);
     // Clear the live progress panel on EVERY exit path (success, early exit,
     // phase-failure returns, plan-write failure, and the backstop).
     progress?.dispose();
@@ -2669,7 +2845,7 @@ export async function runReadmePipeline(
       ? `Resuming ${label} (reusing ${resume.saved.size} done phase${
           resume.saved.size === 1 ? "" : "s"
         })...`
-      : `Starting ${label}...`,
+      : `Starting ${label}... /pipeline-stop to stop.`,
     "info",
   );
 
@@ -2728,7 +2904,7 @@ export async function runReadmePipeline(
   const reviewer = phaseAgents.get("README-REVIEWER")!;
   const writer = phaseAgents.get("README-WRITER")!;
 
-  const pipelineAbort = createPipelineController(ctx);
+  const pipelineAbort = createPipelineController(ctx, label);
   const nonce = createFenceNonce();
 
   // The result carrier builder: the single follow-up user message that hands
@@ -2827,6 +3003,7 @@ export async function runReadmePipeline(
           output: review.ok ? review.text : undefined,
         });
       }
+      throwIfPipelineStopped(pipelineAbort);
       if (!review.ok) {
         await phaseFailed("review phase", review.error);
         return;
@@ -2881,6 +3058,7 @@ export async function runReadmePipeline(
       error: write.error,
       output: write.ok ? write.text : undefined,
     });
+    throwIfPipelineStopped(pipelineAbort);
     if (!write.ok) {
       await phaseFailed("writer phase", write.error);
       return;
@@ -2905,21 +3083,32 @@ export async function runReadmePipeline(
     }
     ledger.finish("ok");
   } catch (err) {
-    // Backstop: an unexpected throw is a pipeline failure, not a crash of
-    // the host's command dispatcher.
-    ledger.finish("failed", {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    ctx.ui?.notify?.(
-      [
-        `Readme pipeline failed unexpectedly: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-        ...recoveryTail(),
-      ].join("\n"),
-      "error",
-    );
+    // Stop unwind (see the themed driver's backstop for the contract).
+    if (err instanceof PipelineStoppedError) {
+      ledger.finish("failed", { error: err.message });
+      ctx.ui?.notify?.(
+        `${label} stopped — completed phases are preserved; /pipeline-resume continues this run.`,
+        "info",
+      );
+    } else {
+      // Backstop: an unexpected throw is a pipeline failure, not a crash of
+      // the host's command dispatcher.
+      ledger.finish("failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      ctx.ui?.notify?.(
+        [
+          `Readme pipeline failed unexpectedly: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+          ...recoveryTail(),
+        ].join("\n"),
+        "error",
+      );
+    }
   } finally {
+    // The driver is over: forget its controller (idempotent).
+    if (pipelineAbort) releasePipelineController(pipelineAbort);
     // Clear the live progress panel on EVERY exit path (success, early
     // exit, phase-failure returns, and the backstop) so a finished or
     // failed run never leaves a stale panel above the editor.
