@@ -2777,7 +2777,10 @@ export async function runDeepPlanPipeline(
     } catch (err) {
       // A STOP unwind must reach the backstop (whose catch leaves plannotator
       // and reports the stop); it must not be re-classified here as a spec
-      // file write failure.
+      // file write failure. Nothing in this try throws that error TODAY (two
+      // sync fs calls), so this line is the invariant rather than a live path:
+      // if a stop check ever moves inside the try, the stop still reports as a
+      // stop. The deslop plan-write catch carries the same guard.
       if (err instanceof PipelineStoppedError) throw err;
       // A failed write is a phase failure: do NOT arm the handoff or switch
       // modes — the spec the handoff would point at doesn't exist. But the
@@ -3296,6 +3299,9 @@ export async function runDeslopPipeline(
         mode: 0o600,
       });
     } catch (err) {
+      // Same invariant as the deep-plan spec write: a STOP unwind belongs to
+      // the backstop, not to this catch.
+      if (err instanceof PipelineStoppedError) throw err;
       // A failed write is a phase failure: do NOT arm the handoff or switch
       // modes — the plan the handoff would point at doesn't exist.
       await phaseFailed(

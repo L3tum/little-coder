@@ -307,7 +307,13 @@ export interface RunState {
    * `phases/<phase>.txt` sidecar is still readable. Additive-only.
    */
   completedPhases?: Record<string, string>;
-  /** ISO time of the most recent /pipeline-resume attempt (audit aid). */
+  /**
+   * ISO time of the most recent /pipeline-resume attempt. NO programmatic
+   * reader: like `finishedAt` / `error` / `specPath` on this marker it exists
+   * for a human reconstructing a crash window (was this run resumed before it
+   * died?). Deliberately kept — do not "delete the unused field" without also
+   * deciding that forensic reconstruction is off the table for resumed runs.
+   */
   resumedAt?: string;
   /**
    * WORKFLOW runs only: the EFFECTIVE run args (declared defaults applied),
