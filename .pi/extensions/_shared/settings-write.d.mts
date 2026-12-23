@@ -17,6 +17,15 @@ export interface SettingsLockOptions {
   maxRetries?: number;
   /** Delay between ELOCKED retries (ms). Default 20. */
   retryDelayMs?: number;
+  /**
+   * `updateSettingsFile` only: change the MALFORMED-SOURCE policy. By
+   * default a malformed existing file fails the update (a user settings
+   * file is never silently clobbered); with `repair: true` a malformed
+   * source is treated as `{}` and the successful write restores valid
+   * JSON, reported through `repaired`. Deliberate for machine state (e.g.
+   * the concurrency slot file), never for user settings.
+   */
+  repair?: boolean;
 }
 
 /**
@@ -75,6 +84,11 @@ export interface SettingsFileUpdateResult {
   error?: string;
   /** The written document (ok path only). */
   value?: Record<string, unknown>;
+  /**
+   * Set when a MALFORMED source was repaired under `opts.repair` — the
+   * reason string; the write then proceeded against a `{}` base.
+   */
+  repaired?: string;
 }
 
 /**
@@ -90,8 +104,10 @@ export interface SettingsFileUpdateResult {
  */
 export function updateSettingsFile(
   settingsPath: string,
-  mutate: (
-    doc: Record<string, unknown>,
-  ) => void | false | Promise<void | false>,
+  // The parsed top-level JSON document — ANY key may exist, so element
+  // access is intentionally untyped; callers narrow the shape themselves
+  // (concurrency.mjs re-narrows `slots`, etc.).
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  mutate: (doc: Record<string, any>) => void | false | Promise<void | false>,
   opts?: SettingsLockOptions,
 ): Promise<SettingsFileUpdateResult>;
