@@ -1,9 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
+  __getEvidenceBridgeState,
   __getEvidenceStore,
+  evidenceBridgeSignature,
   evidenceBucket,
+  getLastEvidenceBridgeAnnouncement,
   getSessionStore,
   resetSessionStore,
+  setLastEvidenceBridgeAnnouncement,
   SNIPPET_CAP,
   type EvidenceEntry,
 } from "./evidence-store.ts";
@@ -25,6 +29,7 @@ import {
 // ---------------------------------------------------------------------------
 
 const EVIDENCE_STORE_GLOBAL_KEY = "__littleCoderEvidenceStore";
+const EVIDENCE_BRIDGE_STATE_GLOBAL_KEY = "__littleCoderEvidenceBridgeState";
 
 type LeafModule = typeof import("./evidence-store.ts");
 
@@ -189,5 +194,173 @@ describe("evidence store: shared across TWO separate jiti module instances", () 
     // Eviction through one instance is seen by the other.
     A.resetSessionStore(SID);
     expect(B.getSessionStore(SID)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Post-compaction bridge state (consumed by evidence-compact).
+//
+// This is what stops the bridge from re-announcing the same entry set on
+// every compaction — and it must be shared across jiti module instances for
+// the same reason the entries are: a duplicate copy of the extension is
+// precisely the case that used to double-announce.
+// ---------------------------------------------------------------------------
+const entry = (id: string): EvidenceEntry => ({
+  id,
+  source: "s",
+  note: "n",
+  snippet: "x",
+});
+
+describe("bridge state: signature identity", () => {
+  it("pins an empty set, a single entry, and the newest id of a longer one", () => {
+    expect(evidenceBridgeSignature([])).toBe("0:-");
+    expect(evidenceBridgeSignature([entry("e1")])).toBe("1:e1");
+    expect(evidenceBridgeSignature([entry("e1"), entry("e2")])).toBe("2:e2");
+  });
+
+  it("changes on every append and on a session reset", () => {
+    const before = evidenceBridgeSignature([entry("e1")]);
+    const after = evidenceBridgeSignature([entry("e1"), entry("e2")]);
+    expect(after).not.toBe(before);
+    expect(evidenceBridgeSignature([])).not.toBe(before);
+  });
+
+  it("distinguishes same-count-but-different-set (ids differ)", () => {
+    expect(evidenceBridgeSignature([entry("e1")])).not.toBe(
+      evidenceBridgeSignature([entry("e9")]),
+    );
+  });
+});
+
+describe("bridge state: per-session announcement bookkeeping", () => {
+  beforeEach(() => {
+    delete process.env.LITTLE_CODER_SESSION_ID;
+    resetSessionStore(SID);
+  });
+
+  afterEach(() => {
+    delete process.env.LITTLE_CODER_SESSION_ID;
+    resetSessionStore(SID);
+    delete (globalThis as Record<string, unknown>)[EVIDENCE_STORE_GLOBAL_KEY];
+    delete (globalThis as Record<string, unknown>)[
+      EVIDENCE_BRIDGE_STATE_GLOBAL_KEY
+    ];
+  });
+
+  it("unset until something is announced", () => {
+    expect(getLastEvidenceBridgeAnnouncement(SID)).toBeUndefined();
+  });
+
+  it("records and reads back signature + timestamp", () => {
+    setLastEvidenceBridgeAnnouncement(
+      { signature: "1:e1", at: 1234, compactionsSince: 2 },
+      SID,
+    );
+    expect(getLastEvidenceBridgeAnnouncement(SID)).toEqual({
+      signature: "1:e1",
+      at: 1234,
+      compactionsSince: 2,
+    });
+  });
+
+  it("announcements are keyed per session, like the entries", () => {
+    setLastEvidenceBridgeAnnouncement(
+      { signature: "1:e1", at: 1, compactionsSince: 0 },
+      SID,
+    );
+    expect(getLastEvidenceBridgeAnnouncement("other")).toBeUndefined();
+    setLastEvidenceBridgeAnnouncement(
+      { signature: "3:e3", at: 2, compactionsSince: 1 },
+      "other",
+    );
+    expect(getLastEvidenceBridgeAnnouncement(SID)?.signature).toBe("1:e1");
+    expect(getLastEvidenceBridgeAnnouncement("other")?.compactionsSince).toBe(
+      1,
+    );
+  });
+
+  it("uses LITTLE_CODER_SESSION_ID as the default key", () => {
+    process.env.LITTLE_CODER_SESSION_ID = SID;
+    setLastEvidenceBridgeAnnouncement({
+      signature: "2:e2",
+      at: 9,
+      compactionsSince: 0,
+    });
+    expect(getLastEvidenceBridgeAnnouncement()).toEqual({
+      signature: "2:e2",
+      at: 9,
+      compactionsSince: 0,
+    });
+    expect(getLastEvidenceBridgeAnnouncement(SID)?.signature).toBe("2:e2");
+  });
+
+  it("resetSessionStore evicts the entries AND the announcement together", () => {
+    evidenceBucket(SID).push(entry("e1"));
+    setLastEvidenceBridgeAnnouncement(
+      { signature: "1:e1", at: 5, compactionsSince: 3 },
+      SID,
+    );
+    resetSessionStore(SID);
+    expect(getSessionStore(SID)).toEqual([]);
+    expect(getLastEvidenceBridgeAnnouncement(SID)).toBeUndefined();
+  });
+
+  it("__getEvidenceBridgeState() is the identical object on globalThis, and a seeded slot is adopted", () => {
+    const state = __getEvidenceBridgeState();
+    expect(state).toBeInstanceOf(Map);
+    expect(
+      (globalThis as Record<string, unknown>)[EVIDENCE_BRIDGE_STATE_GLOBAL_KEY],
+    ).toBe(state);
+
+    const seeded = new Map([
+      [SID, { signature: "7:e7", at: 42, compactionsSince: 1 }],
+    ]);
+    (globalThis as Record<string, unknown>)[EVIDENCE_BRIDGE_STATE_GLOBAL_KEY] =
+      seeded;
+    expect(getLastEvidenceBridgeAnnouncement(SID)?.signature).toBe("7:e7");
+    expect(__getEvidenceBridgeState()).toBe(seeded);
+  });
+
+  it("a corrupted (non-Map) bridge-state slot is replaced, not crashed on", () => {
+    (globalThis as Record<string, unknown>)[EVIDENCE_BRIDGE_STATE_GLOBAL_KEY] =
+      42;
+    const state = __getEvidenceBridgeState();
+    expect(state).toBeInstanceOf(Map);
+    expect(
+      (globalThis as Record<string, unknown>)[EVIDENCE_BRIDGE_STATE_GLOBAL_KEY],
+    ).toBe(state);
+  });
+});
+
+describe("bridge state: shared across TWO separate jiti module instances", () => {
+  afterEach(() => {
+    delete (globalThis as Record<string, unknown>)[EVIDENCE_STORE_GLOBAL_KEY];
+    delete (globalThis as Record<string, unknown>)[
+      EVIDENCE_BRIDGE_STATE_GLOBAL_KEY
+    ];
+  });
+
+  it("an announcement written by instance A suppresses instance B (the duplicate-load case)", async () => {
+    const A = await loadLeafInstance();
+    const B = await loadLeafInstance();
+    expect(A.getLastEvidenceBridgeAnnouncement).not.toBe(
+      B.getLastEvidenceBridgeAnnouncement,
+    );
+
+    A.setLastEvidenceBridgeAnnouncement(
+      { signature: "4:e4", at: 7, compactionsSince: 0 },
+      SID,
+    );
+    expect(B.getLastEvidenceBridgeAnnouncement(SID)).toEqual({
+      signature: "4:e4",
+      at: 7,
+      compactionsSince: 0,
+    });
+    expect(B.__getEvidenceBridgeState()).toBe(A.__getEvidenceBridgeState());
+
+    // Eviction through one instance clears the other's dedup too.
+    A.resetSessionStore(SID);
+    expect(B.getLastEvidenceBridgeAnnouncement(SID)).toBeUndefined();
   });
 });

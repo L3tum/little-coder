@@ -98,5 +98,90 @@ export function getSessionStore(sessionId?: string): EvidenceEntry[] {
 
 /** Eviction primitive: drop one session's bucket (session_shutdown path). */
 export function resetSessionStore(sessionId?: string): void {
-  evidenceStoreMap().delete(sessionId ?? sessionKey());
+  const key = sessionId ?? sessionKey();
+  evidenceStoreMap().delete(key);
+  evidenceBridgeStateMap().delete(key);
+}
+
+// ---------------------------------------------------------------------------
+// Post-compaction bridge state (evidence-compact only)
+// ---------------------------------------------------------------------------
+// The bridge used to be re-emitted on EVERY compaction, so a session that
+// compacts every ~15 turns got the same "4 evidence entries remain
+// available" line 8+ times (measured: 8 bridges for 24 compactions in one
+// session, several of them back to back). Each one also woke the agent for a
+// turn of its own, because it was delivered with sendUserMessage, which
+// always triggers a turn — the model dutifully answered the notice
+// ("Standing by — tree clean…") three times in that session.
+//
+// evidence-compact now announces at most once per CHANGE: it remembers the
+// signature of the entry set it last announced and stays quiet while that
+// signature still describes the store AND the previous bridge is still in the
+// live context. The signature lives here, on globalThis, for the same reason
+// the entries do: a module-scoped Map would be private to one jiti module
+// instance, and a second instance of the extension (reload, duplicate load)
+// would then re-announce the identical line — which is precisely the noise
+// being fixed. Same seed-if-absent + `__get*()` test seam idiom as the store.
+
+/** sessionId -> what the bridge last announced, and when. */
+type EvidenceBridgeStateMap = Map<string, EvidenceBridgeAnnouncement>;
+
+/** One bridge announcement: the entry set it described, and its timestamp. */
+export interface EvidenceBridgeAnnouncement {
+  signature: string;
+  /** Date.now() at announcement; lets a same-burst duplicate be recognised. */
+  at: number;
+  /**
+   * Compactions seen since that announcement. Lets the caller keep an
+   * unchanged set quiet without having to observe whether its own notice
+   * landed (a `nextTurn` custom message is not persisted as a session entry),
+   * while still refreshing a long session occasionally.
+   */
+  compactionsSince: number;
+}
+
+const EVIDENCE_BRIDGE_STATE_GLOBAL_KEY = "__littleCoderEvidenceBridgeState";
+
+function evidenceBridgeStateMap(): EvidenceBridgeStateMap {
+  const g = globalThis as Record<string, unknown>;
+  let state = g[EVIDENCE_BRIDGE_STATE_GLOBAL_KEY] as
+    EvidenceBridgeStateMap | undefined;
+  if (!state || !(state instanceof Map)) {
+    state = new Map();
+    g[EVIDENCE_BRIDGE_STATE_GLOBAL_KEY] = state;
+  }
+  return state;
+}
+
+/**
+ * Test hook: the shared bridge-announcement state (the identical object on
+ * `globalThis.__littleCoderEvidenceBridgeState`).
+ */
+export function __getEvidenceBridgeState(): EvidenceBridgeStateMap {
+  return evidenceBridgeStateMap();
+}
+
+/**
+ * Identity of an evidence set. Buckets are append-only within a session, so
+ * `count + newest id` pins the whole set: any EvidenceAdd changes the count,
+ * and a session reset (or a different session) changes the newest id.
+ */
+export function evidenceBridgeSignature(entries: EvidenceEntry[]): string {
+  const last = entries[entries.length - 1];
+  return `${entries.length}:${last ? last.id : "-"}`;
+}
+
+/** What the bridge last announced for this session, if ever. */
+export function getLastEvidenceBridgeAnnouncement(
+  sessionId?: string,
+): EvidenceBridgeAnnouncement | undefined {
+  return evidenceBridgeStateMap().get(sessionId ?? sessionKey());
+}
+
+/** Record what the bridge just announced for this session. */
+export function setLastEvidenceBridgeAnnouncement(
+  announcement: EvidenceBridgeAnnouncement,
+  sessionId?: string,
+): void {
+  evidenceBridgeStateMap().set(sessionId ?? sessionKey(), announcement);
 }

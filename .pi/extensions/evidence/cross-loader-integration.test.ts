@@ -45,6 +45,7 @@ function makePi() {
     { execute: (id: string, args: any) => Promise<any> }
   > = {};
   const sent: Array<{ text: string; opts: unknown }> = [];
+  const custom: Array<{ msg: any; opts: unknown }> = [];
   const notified: string[] = [];
   const pi = {
     on: (event: string, handler: (...args: any[]) => any) => {
@@ -56,13 +57,17 @@ function makePi() {
     }) => {
       tools[tool.name] = tool;
     },
+    registerMessageRenderer: (_type: string, _renderer: unknown) => {},
     sendUserMessage: async (text: string, opts: unknown) => {
       sent.push({ text, opts });
+    },
+    sendMessage: (msg: any, opts: unknown) => {
+      custom.push({ msg, opts });
     },
     ui: { notify: (msg: string) => void notified.push(msg) },
   };
   // ExtensionAPI is structural here; the extensions only touch the bits above.
-  return { pi: pi as any, handlers, tools, sent, notified };
+  return { pi: pi as any, handlers, tools, sent, custom, notified };
 }
 
 const URL = "https://en.wikipedia.org/wiki/Regression_Capital";
@@ -79,6 +84,9 @@ describe("cross-extension evidence visibility under production (per-extension ji
     delete process.env.LITTLE_CODER_SESSION_ID;
     delete (globalThis as Record<string, unknown>)[
       "__littleCoderEvidenceStore"
+    ];
+    delete (globalThis as Record<string, unknown>)[
+      "__littleCoderEvidenceBridgeState"
     ];
   });
 
@@ -131,21 +139,58 @@ describe("cross-extension evidence visibility under production (per-extension ji
     compactMod.default(compactPi.pi);
     expect(compactPi.handlers.session_compact).toHaveLength(1);
     await compactPi.handlers.session_compact[0](
-      {},
+      { reason: "threshold" },
       { ui: { notify: (msg: string) => void compactPi.notified.push(msg) } },
     );
 
-    expect(compactPi.sent).toHaveLength(1);
-    expect(compactPi.sent[0].text).toContain(
-      "[Preserved evidence from earlier in the conversation follows.]",
+    // The bridge crosses the loader boundary (it sees instance 1's entry) and
+    // arrives as a nextTurn custom message, NOT a turn-triggering user
+    // message — sendUserMessage always triggers a turn, which had the agent
+    // answering its own notice.
+    expect(compactPi.sent).toHaveLength(0);
+    expect(compactPi.custom).toHaveLength(1);
+    expect(compactPi.custom[0].msg.customType).toBe("evidence-bridge");
+    expect(compactPi.custom[0].msg.content).toContain(
+      "Nothing follows this line",
     );
-    expect(compactPi.sent[0].text).toContain(
-      "1 evidence entry remains available via EvidenceList and EvidenceGet.",
+    expect(compactPi.custom[0].msg.content).toContain(
+      "1 evidence entry you saved earlier is kept out-of-band",
     );
-    expect(compactPi.sent[0].opts).toEqual({ deliverAs: "followUp" });
+    expect(compactPi.custom[0].msg.content).toContain("EvidenceList");
+    expect(compactPi.custom[0].msg.content).toContain("EvidenceGet");
+    expect(compactPi.custom[0].opts).toEqual({ deliverAs: "nextTurn" });
     expect(compactPi.notified.join("\n")).toContain(
-      "1 evidence entries preserved",
+      "1 evidence entry preserved",
     );
+
+    // --- instance 2b: a SECOND, independently loaded copy of the same
+    // extension (pi's duplicate-load / post-reload shape) must not announce
+    // the identical set again. Only the globalThis bridge state can enforce
+    // that across jiti instances.
+    const compactPi2 = makePi();
+    const compactMod2 = await loadExtension<LoadedExtension>(
+      "../evidence-compact/index.ts",
+    );
+    compactMod2.default(compactPi2.pi);
+    await compactPi2.handlers.session_compact[0](
+      { reason: "threshold" },
+      { ui: { notify: (msg: string) => void compactPi2.notified.push(msg) } },
+    );
+    expect(compactPi2.custom).toHaveLength(0);
+    expect(compactPi2.notified.join("\n")).toContain("not repeated");
+    // ...and a changed set is announced again, by whichever copy sees it.
+    await evidencePi.tools.EvidenceAdd.execute("t4", {
+      source: `${URL}#second`,
+      note: "second entry",
+      snippet: "y",
+    });
+    await compactPi2.handlers.session_compact[0](
+      { reason: "manual" },
+      { ui: { notify: (msg: string) => void compactPi2.notified.push(msg) } },
+    );
+    expect(compactPi2.custom).toHaveLength(1);
+    expect(compactPi2.custom[0].msg.content).toContain("2 evidence entries");
+    expect(compactPi2.custom[0].msg.content).toContain("Triggered by /compact");
 
     // --- instance 3: browser-extract-retention's context path MUST cite the entry
     const retentionPi = makePi();
@@ -229,7 +274,7 @@ describe("cross-extension evidence visibility under production (per-extension ji
       {},
       { ui: { notify: () => {} } },
     );
-    expect(compactPi.sent).toHaveLength(0); // no bridge: SID's store is empty
+    expect(compactPi.custom).toHaveLength(0); // no bridge: SID's store is empty
     evidenceBucket("other-session").splice(0);
   });
 });
