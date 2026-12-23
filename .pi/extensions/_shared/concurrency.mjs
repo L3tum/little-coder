@@ -908,6 +908,10 @@ export function degradedPids() {
  *     timed out OR state/lock failure; run anyway. A degraded outcome is
  *     MARKED in the state file (recordDegradedRun) so the fleet view can
  *     flag the uncounted process instead of showing it misleadingly idle.
+ *   { ok: true, slotId: null, expired,
+ *     waitedMs, count }                   — the queue wait timed out with
+ *     onTimeout: "fail": NOT started, nothing held, NOTHING marked
+ *     degraded (this is a refusal, not an uncounted run).
  *   { ok: true, slotId: null, aborted }   — signal aborted while waiting
  *
  * The queue wait is BOUNDED: after `maxWaitMs` of unsuccessful polling
@@ -917,6 +921,17 @@ export function degradedPids() {
  * slot-holder waits on its nested child's slot) — the run goes UNCOUNTED
  * above the cap for its whole duration (marked in the state file, flagged
  * in the fleet view) — never a hang.
+ *
+ * onTimeout: "fail" switches the timeout outcome from degrade to a FAILED
+ * refusal (the expired result above; no recordDegradedRun, no uncounted
+ * run). This is what a FAN-OUT must use: a machine-wide "run anyway" is
+ * sound for ONE interactive session (bounded over-admission: one extra
+ * process), but when N » max queued delegated tasks all hit the same
+ * deadline, degrade releases a simultaneous UNCOUNTED stampede — every
+ * waiter spawns a full process at once, which is exactly the OOM vector
+ * the cap exists to prevent. A refusal resolves the same deadlock the
+ * bound guards (the waiter stops waiting, the parent sees a retryable
+ * tool failure) without spending memory.
  *
  * `onWait` is throttled while the pool stays full at the same count: it fires
  * on the first poll, whenever the count changes, and at most once every
@@ -938,11 +953,13 @@ export function degradedPids() {
  * admission decision stays under the lock as always. Slot counts, state
  * file contents and the bounded-wait timeout are unchanged.
  *
- * @param {{onWait?: (count: number, max: number) => void, signal?: AbortSignal, waitMs?: number, maxWaitMs?: number, notifyThrottleMs?: number}} [opts]
+ * @param {{onWait?: (count: number, max: number) => void, signal?: AbortSignal, waitMs?: number, maxWaitMs?: number, notifyThrottleMs?: number, onTimeout?: "degrade" | "fail"}} [opts]
  *   `onWait(count, max)` is called (throttled) while full; `waitMs` overrides
  *   the poll interval; `maxWaitMs` the queue-wait bound; `notifyThrottleMs`
- *   the re-notify interval (tests).
- * @returns {Promise<{ok: true, slotId: string | null, degraded?: true, reason?: "queue-timeout" | "state-error", aborted?: true}>}
+ *   the re-notify interval (tests); `onTimeout` "fail" turns the deadline
+ *   into a failed refusal (fan-out default at the call site) instead of the
+ *   uncounted degrade (default, for interactive session waits).
+ * @returns {Promise<{ok: true, slotId: string | null, degraded?: true, reason?: "queue-timeout" | "state-error", expired?: true, waitedMs?: number, count?: number, aborted?: true}>}
  */
 export async function acquireSlot(opts = {}) {
   const onWait = typeof opts.onWait === "function" ? opts.onWait : undefined;
@@ -959,6 +976,10 @@ export async function acquireSlot(opts = {}) {
     typeof opts.notifyThrottleMs === "number" && opts.notifyThrottleMs >= 0
       ? opts.notifyThrottleMs
       : NOTIFY_THROTTLE_MS;
+  // "fail" = fan-out default (see the docstring): the deadline refuses the
+  // run instead of releasing an uncounted stampede. Anything else degrades
+  // (interactive sessions must not fail a user prompt over bookkeeping).
+  const onTimeout = opts.onTimeout === "fail" ? "fail" : "degrade";
   const startAt = Date.now();
   let lastCount = -1;
   let lastNotifyAt = 0;
@@ -975,8 +996,21 @@ export async function acquireSlot(opts = {}) {
       return { ok: true, slotId: null, aborted: true };
     }
     // Bounded wait: degrade to run-anyway instead of queueing forever
-    // (marked so the fleet view can flag the uncounted run).
+    // (marked so the fleet view can flag the uncounted run) — or, with
+    // onTimeout "fail", REFUSE the run: nothing held, nothing marked
+    // degraded, nothing spawned. Either way the deadlock bound holds.
     if (Date.now() - startAt >= maxWaitMs) {
+      if (onTimeout === "fail") {
+        return {
+          ok: true,
+          slotId: null,
+          expired: true,
+          waitedMs: Date.now() - startAt,
+          // Last pool count observed while polling (-1 = never observed
+          // the pool full, e.g. maxWaitMs ≈ 0).
+          count: lastCount,
+        };
+      }
       await recordDegradedRun("queue-timeout");
       return {
         ok: true,
@@ -1073,10 +1107,13 @@ export async function acquireSlot(opts = {}) {
     // Pool full this tick (or an unchanged full pool from the last tick):
     // throttled notice, poll, retry (or degrade once maxWaitMs elapses,
     // checked at the top of the loop).
+    // Track the observed count whether or not a notice is wired (the
+    // expired outcome reports it); notify only per the throttle.
+    const countChanged = count !== lastCount;
+    lastCount = count;
     if (onWait) {
       const now = Date.now();
-      if (count !== lastCount || now - lastNotifyAt >= notifyThrottleMs) {
-        lastCount = count;
+      if (countChanged || now - lastNotifyAt >= notifyThrottleMs) {
         lastNotifyAt = now;
         try {
           onWait(count, max);

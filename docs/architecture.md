@@ -131,6 +131,22 @@ Memory and long-lived processes are governed there:
   `effectiveMaxConcurrency` when free RAM is low) × per-process working set —
   `/memory` surfaces the implied worst case (heap limit × max_concurrency)
   so the operator can see the number before the tree OOMs.
+- **Fan-out cannot outrun the concurrency cap.** Two gates sit in front of
+  the machine-wide slot pool. (1) _In-process backpressure_: the subagent
+  runner counts ACTIVE (queued + running) `runAgent` calls in its own
+  process; past `little_coder.max_queued_subagents` (default 64, `0` =
+  unlimited) a call is REFUSED before queueing with a retryable error — a
+  runaway model fan-out (hundreds of tasks) never becomes hundreds of
+  shared-queue waiters. (2) _No-degrade rule for delegation_: a subagent's
+  queue wait uses `acquireSlot({ onTimeout: "fail" })` — passing the queue
+  deadline REFUSES the run (nothing held, no degraded marker, nothing
+  spawned) instead of degrading to an uncounted run. The degrade path stays
+  only for interactive session waits (bounded: one extra process per
+  session, marked in the state file). Degrading for fan-out would release
+  every N » cap waiter at the same deadline as a simultaneous UNCOUNTED
+  stampede of full pi processes — the exact OOM the cap exists to prevent
+  (a refusal breaks the nested-delegation deadlock just as cleanly as a
+  degrade did, without the memory).
 - **Browser session idle release**: the browser extension keeps one chromium
   session per pi session (`LITTLE_CODER_SESSION_ID`, else a single
   process-global key). When the LAST in-flight browser tool operation of a

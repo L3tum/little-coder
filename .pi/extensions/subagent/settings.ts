@@ -21,6 +21,7 @@ import {
   clearGlobalSettingsDocCache,
   getMaxConcurrency as sharedGetMaxConcurrency,
   getQueueMaxWaitMs as sharedGetQueueMaxWaitMs,
+  getMaxQueuedSubagents as sharedGetMaxQueuedSubagents,
 } from "../_shared/little-coder-settings.mjs";
 import { updateSettingsFile } from "../_shared/settings-write.mjs";
 import type { AgentConfig } from "./agents.js";
@@ -108,6 +109,16 @@ export interface LittleCoderSettings {
    * "wait forever"); capped at 1 hour.
    */
   concurrency_queue_max_wait_ms?: number;
+  /**
+   * Cap on concurrent ACTIVE (queued + running) subagent runs within this
+   * ONE process (default 64; 0 = unlimited). The subagent runner refuses a
+   * runAgent call PAST the cap with a retryable "too many subagent runs
+   * active" error — before it ever enters the machine-wide slot queue.
+   * A fan-out far above the slot pool otherwise queues hundreds of waiters
+   * whose deadline (concurrency_queue_max_wait_ms) would end in a refusal
+   * anyway — backpressure at the entry is earlier and cheaper.
+   */
+  max_queued_subagents?: number;
   [key: string]: unknown;
 }
 
@@ -254,6 +265,16 @@ export async function setMaxPipelineConcurrency(
  */
 export function getQueueMaxWaitMs(): number {
   return sharedGetQueueMaxWaitMs();
+}
+
+/**
+ * Read `little_coder.max_queued_subagents` — cap on concurrent ACTIVE
+ * (queued + running) subagent runs within this process. Thin wrapper over
+ * the canonical shared getter
+ * (_shared/little-coder-settings.mjs `getMaxQueuedSubagents()`).
+ */
+export function getMaxQueuedSubagents(): number {
+  return sharedGetMaxQueuedSubagents();
 }
 
 export async function setQueueMaxWaitMs(

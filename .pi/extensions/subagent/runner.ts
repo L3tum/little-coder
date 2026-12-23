@@ -42,6 +42,7 @@ type AgentToolResult<TDetails = unknown> = {
 import type { AgentConfig } from "./agents.ts";
 import { findAgentByName } from "./agents.ts";
 import { parseInheritedCliArgs } from "./runner-cli.js";
+import { getMaxQueuedSubagents } from "./settings.js";
 import { processPiJsonLine } from "./runner-events.js";
 import {
   type DelegationMode,
@@ -693,7 +694,49 @@ export async function withTransientRetry(
  * returned error text. Explicit context overflow, quota exhaustion, aborts,
  * timeouts, and spawn/prep failures are never retried.
  */
+/**
+ * In-process BACKPRESSURE for fan-out, in front of the machine-wide slot
+ * gate: counts ACTIVE (queued or running) runAgent calls in this process.
+ * Past `little_coder.max_queued_subagents` (default 64; 0 = unlimited) a
+ * call is refused with a retryable error BEFORE it queues — a runaway
+ * fan-out (a model spawning hundreds of tasks) must not turn the shared
+ * slot queue into hundreds of waiters, and its queue deadline ends in a
+ * refusal anyway (subagent waits use onTimeout: "fail", never the
+ * uncounted degrade — that combination is what keeps a fan-out from
+ * stampeding past the cap). The gate holds the full window a task can
+ * block: entry → slot queue → spawn → settle.
+ */
+let activeRunCount = 0;
+
+/** Live count of ACTIVE (queued or running) runAgent calls in this process. */
+export function activeSubagentRunCount(): number {
+  return activeRunCount;
+}
+
 export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
+  const cap = getMaxQueuedSubagents();
+  if (cap > 0 && activeRunCount >= cap) {
+    const refused = findAgentByName(opts.agents, opts.agentName);
+    return makeFailureResult(
+      opts.agentName,
+      refused?.source ?? "unknown",
+      opts.task,
+      `Too many subagent runs are already active in this process ` +
+        `(${activeRunCount}/${cap} queued or running — raise ` +
+        `little_coder.max_queued_subagents to allow more). This call was ` +
+        `refused before queueing; retry once some finish.`,
+      refused ? resolveChildModel(refused) : undefined,
+    );
+  }
+  activeRunCount++;
+  try {
+    return await runAgentInner(opts);
+  } finally {
+    activeRunCount--;
+  }
+}
+
+async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
   const {
     cwd,
     agents,
@@ -892,6 +935,11 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
   if (slotId === null) {
     const slot = await acquireSlot({
       signal,
+      // Fan-out rule: a queue deadline REFUSES the run (nothing held,
+      // nothing marked degraded, nothing spawned). Degrading instead would
+      // release every simultaneous waiter past the cap at once — the
+      // uncounted stampede this gate exists to prevent.
+      onTimeout: "fail",
       onWait: (count, max) => {
         if (!onUpdate) return;
         onUpdate({
@@ -907,6 +955,27 @@ export async function runAgent(opts: RunAgentOptions): Promise<SingleResult> {
     });
     if (slot.slotId === null && "aborted" in slot) {
       return abortBeforeSpawn(cleanupPrep);
+    }
+    if (slot.slotId === null && "expired" in slot) {
+      // Queue deadline passed (onTimeout: "fail"): refuse the run cleanly —
+      // no spawn, no degraded marker, a retryable tool error upstream.
+      cleanupPrep();
+      const waitedS = Math.max(1, Math.round((slot.waitedMs ?? 0) / 1000));
+      const poolNote =
+        slot.count >= 0
+          ? ` (${slot.count} slot${slot.count === 1 ? "" : "s"} still busy the whole time)`
+          : "";
+      return makeFailureResult(
+        agent.name,
+        agent.source,
+        task,
+        `Concurrency queue wait expired after ~${waitedS}s${poolNote}: ` +
+          `the run was NOT started and nothing was spawned. Raise ` +
+          `little_coder.concurrency_queue_max_wait_ms if this queue is ` +
+          `legitimately long, or stop the active runs (/pipeline-stop) ` +
+          `and retry.`,
+        resolveChildModel(agent),
+      );
     }
     if (slot.slotId === null && "degraded" in slot) {
       // Visible over-admission notice: this subagent starts UNCOUNTED

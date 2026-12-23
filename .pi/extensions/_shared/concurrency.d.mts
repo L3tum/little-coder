@@ -256,11 +256,23 @@ export interface AcquireSlotOptions {
    * count. 0 disables the throttle. Default NOTIFY_THROTTLE_MS.
    */
   notifyThrottleMs?: number;
+  /**
+   * Queue-wait deadline outcome. "degrade" (default) runs UNCOUNTED on
+   * timeout (marked in the state file) — sound for ONE interactive session.
+   * "fail" returns the `expired` result instead: the run is REFUSED (nothing
+   * held, nothing marked, nothing spawned). Fan-out callers (the subagent
+   * runner) must use "fail": N » max simultaneous waiters would otherwise
+   * all degrade at the same deadline — an uncounted stampede past the
+   * machine-wide cap (the OOM vector the cap exists to prevent).
+   */
+  onTimeout?: "degrade" | "fail";
 }
 
 /**
- * Acquire result: a held slot, or a fail-safe "run anyway" (degraded) /
- * aborted-while-waiting outcome (slotId null, nothing held).
+ * Acquire result: a held slot, a fail-safe "run anyway" (degraded), a
+ * queue-wait REFUSAL under onTimeout "fail" (expired — nothing held,
+ * nothing marked degraded), or an aborted-while-waiting outcome
+ * (slotId null, nothing held).
  */
 export type AcquireSlotResult =
   | { ok: true; slotId: string }
@@ -270,6 +282,15 @@ export type AcquireSlotResult =
       degraded: true;
       reason: "queue-timeout" | "state-error";
     }
+  | {
+      ok: true;
+      slotId: null;
+      expired: true;
+      /** Milliseconds actually waited before the refusal. */
+      waitedMs: number;
+      /** Last pool count observed while polling (-1 = never observed). */
+      count: number;
+    }
   | { ok: true; slotId: null; aborted: true };
 
 /**
@@ -277,8 +298,10 @@ export type AcquireSlotResult =
  * lock) while the pool is full. `max` is re-read on every attempt as the
  * RAM-aware effective cap (effectiveMaxConcurrency). The queue wait is
  * bounded (default DEFAULT_MAX_WAIT_MS): on timeout it degrades to
- * `{ ok: true, slotId: null, degraded: true }` (run anyway). NEVER rejects —
- * every failure degrades to run-anyway.
+ * `{ ok: true, slotId: null, degraded: true }` (run anyway), or — with
+ * `onTimeout: "fail"` — refuses with `{ ok: true, slotId: null,
+ * expired: true, waitedMs, count }` (fan-out default). NEVER rejects —
+ * every failure yields a decision, never a throw.
  */
 export function acquireSlot(
   opts?: AcquireSlotOptions,

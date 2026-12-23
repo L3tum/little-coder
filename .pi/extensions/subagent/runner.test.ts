@@ -67,6 +67,18 @@ vi.mock("../_shared/concurrency.mjs", async (importOriginal) => {
   };
 });
 
+// Backpressure seam: the tests drive little_coder.max_queued_subagents
+// directly. The closure indirection keeps the hoisted mock factory out of
+// the const's TDZ (the factory runs before the const is initialized).
+const maxQueuedSubagentsMock = vi.fn((): number => 64);
+vi.mock("./settings.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./settings.js")>();
+  return {
+    ...real,
+    getMaxQueuedSubagents: () => maxQueuedSubagentsMock(),
+  };
+});
+
 // Spawn seam for the runAgent gate tests: replace the real `pi` child with a
 // fake child that closes 0 immediately, so the tests exercise the
 // acquire→spawn→release ordering without launching a full pi process.
@@ -437,6 +449,8 @@ describe("runAgent global concurrency gate", () => {
     // (a pre-check returning false would skip the round-trip and fall
     // straight through to acquireSlot).
     isSlotLendableMock.mockReturnValue(true);
+    maxQueuedSubagentsMock.mockReset();
+    maxQueuedSubagentsMock.mockReturnValue(64);
     delete process.env[SUBAGENT_SLOT_ENV];
     // Clear the subagent markers so isSubagent is false unless a test sets
     // them (a top-level process must not borrow a foreign chain slot).
@@ -556,6 +570,85 @@ describe("runAgent global concurrency gate", () => {
     );
     // and the child inherits no lendable slot (nothing to lend)
     expect(startedSubprocesses[0].env?.[SUBAGENT_SLOT_ENV]).toBeUndefined();
+  });
+
+  it("queue-wait expiry (onTimeout fail): refuses — no spawn, nothing held", async () => {
+    // Subagent waits are fail-type, never degrade-type: N » cap waiters
+    // must not all "run anyway" past the cap at the same deadline (the
+    // uncounted stampede = OOM). The expired slot result is a refusal.
+    acquireSlotMock.mockResolvedValue({
+      ok: true,
+      slotId: null,
+      expired: true,
+      waitedMs: 600_000,
+      count: 4,
+    });
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "short task",
+    });
+    expect(result.stopReason).toBe("error");
+    expect(result.errorMessage).toContain("Concurrency queue wait expired");
+    expect(result.errorMessage).toContain("~600s");
+    expect(result.errorMessage).toContain("4 slots still busy");
+    expect(result.errorMessage).toContain("concurrency_queue_max_wait_ms");
+    expect(startedSubprocesses).toHaveLength(0);
+    expect(releaseSlotMock).not.toHaveBeenCalled();
+    // the wait itself is armed as fail-type
+    expect(acquireSlotMock.mock.calls[0][0]).toEqual(
+      expect.objectContaining({ onTimeout: "fail" }),
+    );
+  });
+
+  it("backpressure: past the in-process cap, runAgent is refused before queuing", async () => {
+    // little_coder.max_queued_subagents = 1: while one run is mid-flight
+    // (queued in the slot wait), a second call fails FAST — no prep, no
+    // acquire, no spawn. When the first finishes, admission reopens.
+    maxQueuedSubagentsMock.mockReturnValue(1);
+    let releaseFirst!: (v: { ok: true; slotId: string }) => void;
+    acquireSlotMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirst = resolve;
+        }),
+    );
+    const first = runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "t1",
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(acquireSlotMock).toHaveBeenCalledTimes(1);
+    const second = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "t2",
+    });
+    expect(second.stopReason).toBe("error");
+    expect(second.errorMessage).toContain(
+      "Too many subagent runs are already active",
+    );
+    expect(second.errorMessage).toContain("max_queued_subagents");
+    expect(acquireSlotMock).toHaveBeenCalledTimes(1); // refused BEFORE the queue
+    expect(startedSubprocesses).toHaveLength(0);
+    releaseFirst({ ok: true, slotId: "gate-slot" });
+    const firstResult = await first;
+    expect(firstResult.exitCode).toBe(0);
+    // capacity freed → the next call runs normally
+    const third = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "t3",
+    });
+    expect(third.exitCode).toBe(0);
+    // two children total: the first run's (after its slot resolved) and the
+    // third's — the refused second call never spawned anything.
+    expect(startedSubprocesses).toHaveLength(2);
   });
 
   it("borrows the session slot instead of acquiring (first subagent)", async () => {

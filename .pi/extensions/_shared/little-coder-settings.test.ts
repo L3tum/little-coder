@@ -44,10 +44,12 @@ import {
   clearGlobalSettingsDocCache,
   getMaxConcurrency,
   getQueueMaxWaitMs,
+  getMaxQueuedSubagents,
   getUserWaitTools,
   DEFAULT_MAX_CONCURRENCY,
   DEFAULT_QUEUE_MAX_WAIT_MS,
   MAX_QUEUE_WAIT_MS,
+  DEFAULT_MAX_QUEUED_SUBAGENTS,
   DEFAULT_USER_WAIT_TOOLS,
 } from "./little-coder-settings.mjs";
 
@@ -610,6 +612,46 @@ describe("getQueueMaxWaitMs (canonical queue-wait reader)", () => {
       little_coder: { concurrency_queue_max_wait_ms: 5 * 60 * 1000 },
     });
     expect(getQueueMaxWaitMs()).toBe(5 * 60 * 1000);
+  });
+});
+
+describe("getMaxQueuedSubagents (canonical fan-out backpressure reader)", () => {
+  const settingsPath = () => join(getAgentDir(), "settings.json");
+
+  it("defaults to 64 when the setting is missing", () => {
+    expect(getMaxQueuedSubagents()).toBe(DEFAULT_MAX_QUEUED_SUBAGENTS);
+    expect(getMaxQueuedSubagents()).toBe(64);
+  });
+
+  it("returns a valid positive integer", () => {
+    writeJson(settingsPath(), { little_coder: { max_queued_subagents: 12 } });
+    expect(getMaxQueuedSubagents()).toBe(12);
+  });
+
+  it("0 means unlimited and is honored as such", () => {
+    writeJson(settingsPath(), { little_coder: { max_queued_subagents: 0 } });
+    expect(getMaxQueuedSubagents()).toBe(0);
+  });
+
+  it("floors a fractional value", () => {
+    writeJson(settingsPath(), { little_coder: { max_queued_subagents: 9.7 } });
+    expect(getMaxQueuedSubagents()).toBe(9);
+  });
+
+  it("falls back to the default for invalid values", () => {
+    for (const bad of [-1, -100, "sixty-four", null, "64", Infinity, NaN]) {
+      writeJson(settingsPath(), {
+        little_coder: { max_queued_subagents: bad },
+      });
+      expect(getMaxQueuedSubagents()).toBe(DEFAULT_MAX_QUEUED_SUBAGENTS);
+    }
+  });
+
+  it("ignores a non-object settings root and a non-object little_coder", () => {
+    writeRaw(settingsPath(), "[1, 2]");
+    expect(getMaxQueuedSubagents()).toBe(DEFAULT_MAX_QUEUED_SUBAGENTS);
+    writeJson(settingsPath(), { little_coder: "oops" });
+    expect(getMaxQueuedSubagents()).toBe(DEFAULT_MAX_QUEUED_SUBAGENTS);
   });
 });
 

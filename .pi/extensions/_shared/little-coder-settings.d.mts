@@ -58,6 +58,13 @@ export interface LittleCoderNamespace {
    */
   concurrency_user_wait_tools?: unknown;
   /**
+   * Cap on concurrent ACTIVE (queued + running) subagent runs within ONE
+   * process — in-process backpressure in front of the slot pool (default
+   * 64, 0 = unlimited — see getMaxQueuedSubagents). Read from the GLOBAL
+   * file only.
+   */
+  max_queued_subagents?: unknown;
+  /**
    * InvoiceNinja AI time tracking (see extensions/invoiceninja). Opt-in:
    * inactive unless `enabled: true` is explicitly set. Shape:
    * { enabled?: boolean, api_base?: string, api_key?: string,
@@ -168,6 +175,8 @@ export const DEFAULT_MAX_CONCURRENCY: number;
 export const DEFAULT_QUEUE_MAX_WAIT_MS: number;
 /** Hard cap on the bounded queue wait (ms) — 1 hour. */
 export const MAX_QUEUE_WAIT_MS: number;
+/** Default cap on ACTIVE (queued + running) subagent runs per process — 64. */
+export const DEFAULT_MAX_QUEUED_SUBAGENTS: number;
 /** Default user-wait tool names (["ask_user", "plannotator_submit_plan", "dangerous_tool"]). */
 export const DEFAULT_USER_WAIT_TOOLS: string[];
 
@@ -195,6 +204,15 @@ export function getMaxConcurrency(): number;
  * DEFAULT_QUEUE_MAX_WAIT_MS (10 min).
  */
 export function getQueueMaxWaitMs(): number;
+
+/**
+ * `little_coder.max_queued_subagents`: cap on concurrent ACTIVE (queued or
+ * running) subagent runs within one process — the subagent runner refuses
+ * past it with a retryable error instead of queueing work that cannot run.
+ * Finite number ≥ 0 floored (0 = unlimited); missing/invalid →
+ * DEFAULT_MAX_QUEUED_SUBAGENTS (64).
+ */
+export function getMaxQueuedSubagents(): number;
 
 /**
  * `little_coder.concurrency_user_wait_tools`: an array of trimmed, non-empty

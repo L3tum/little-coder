@@ -820,6 +820,41 @@ describe("acquireSlot / releaseSlot", () => {
     await releaseSlot(held.slotId);
   });
 
+  it('onTimeout: "fail" refuses at the deadline — expired result, NOTHING marked degraded', async () => {
+    // The fan-out rule: the queue deadline must NOT open an uncounted
+    // stampede past the cap. Same full pool as the degrade test above, but
+    // the waiter carries onTimeout: "fail" — it comes back refused, with
+    // nothing held and, critically, NO degraded marker (this pid never ran
+    // uncounted; a stampede of these costs zero memory).
+    writeRaw(
+      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+      JSON.stringify({ little_coder: { max_concurrency: 1 } }),
+    );
+    const held = await acquireSlot();
+    expect(held.slotId).toBeTruthy();
+    const started = Date.now();
+    const res = await acquireSlot({
+      waitMs: 5,
+      maxWaitMs: 40,
+      onTimeout: "fail",
+    });
+    if (!("expired" in res))
+      throw new Error(
+        `expected the expired outcome, got ${JSON.stringify(res)}`,
+      );
+    expect(res.slotId).toBe(null);
+    expect(res.waitedMs).toBeGreaterThanOrEqual(40);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(40);
+    // the pool was observed full (the onWait-side count the caller reports)
+    expect(res.count).toBe(1);
+    // a refusal is NOT a degrade: no degraded entry, no extra slot
+    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.degraded ?? []).toEqual([]);
+    expect(degradedPids()).not.toContain(process.pid);
+    expect(readState().slots).toHaveLength(1);
+    await releaseSlot(held.slotId);
+  });
+
   it("a successful acquire clears this process's degraded record (M4) and no longer reaps dead-pid records (m10)", async () => {
     const deadPid = await getDeadPid();
     writeRaw(

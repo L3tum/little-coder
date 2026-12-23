@@ -370,6 +370,12 @@ export const DEFAULT_QUEUE_MAX_WAIT_MS = 10 * 60 * 1000;
  */
 export const MAX_QUEUE_WAIT_MS = 60 * 60 * 1000;
 /**
+ * Default cap on concurrent ACTIVE (queued + running) subagent runs in ONE
+ * process — the in-process backpressure in front of the machine-wide slot
+ * pool. See getMaxQueuedSubagents().
+ */
+export const DEFAULT_MAX_QUEUED_SUBAGENTS = 64;
+/**
  * Default "user-wait" tool names: tool calls that block until a HUMAN
  * responds (an interactive question, a plan review in the browser, or a
  * 'Dangerous Command, Execute?' sandbox prompt). While a top-level session
@@ -418,6 +424,30 @@ export function getQueueMaxWaitMs() {
     return Math.min(Math.floor(value), MAX_QUEUE_WAIT_MS);
   }
   return DEFAULT_QUEUE_MAX_WAIT_MS;
+}
+
+/**
+ * Read `little_coder.max_queued_subagents` — the cap on concurrent ACTIVE
+ * (queued or running) subagent runs WITHIN ONE PROCESS, enforced by the
+ * subagent runner before a task ever enters the machine-wide slot queue.
+ * A model can fan out far past the slot pool (hundreds of parallel tasks);
+ * without a bound, every excess task becomes a waiter in the shared queue
+ * (timer, temp files, notice churn) whose deadline ends in a refused or
+ * uncounted run — backpressure at the ENTRY is cheaper and earlier than
+ * queueing work that cannot run. Past the cap a runAgent call fails fast
+ * with a retryable "too many subagent runs active" error instead of
+ * queueing. `0` = unlimited (pure slot-pool gating); missing/invalid →
+ * DEFAULT_MAX_QUEUED_SUBAGENTS. Never throws.
+ * @returns {number}
+ */
+export function getMaxQueuedSubagents() {
+  const value = globalLittleCoder(
+    readGlobalSettingsDoc(),
+  )?.max_queued_subagents;
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return Math.floor(value);
+  }
+  return DEFAULT_MAX_QUEUED_SUBAGENTS;
 }
 
 /**
