@@ -55,6 +55,7 @@
     "test:concurrency-cross-process": "node scripts/concurrency-cross-process-e2e.mjs",
     "test:session-delete-blocked-write": "node scripts/session-delete-blocked-write-e2e.mjs",
     "test:e2e:tool-timeout": "node scripts/tool-timeout-e2e.mjs",
+    "test:e2e:session-affinity": "node scripts/session-affinity-e2e.mjs",
     "typecheck": "tsc --noEmit",
     "typecheck:checkjs": "tsc -p tsconfig.checkjs.json",
     "lint": "eslint . --max-warnings=0",

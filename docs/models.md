@@ -76,3 +76,34 @@ you get `default_model_profile`. Write keys in the exact case of the model id
 (`llamacpp/Qwen-3.8-27B`, not `llamacpp/qwen-3.8-27b`).
 
 A profile's `max_tokens` caps TOTAL output tokens — unlike the removed `thinking_budget` field, it does not separately cap the reasoning stream: there is no thinking-specific guard anymore.
+
+## Session affinity headers
+
+Routers and gateways in front of local servers — **llama-swap**, Basalt, OpenRouter, LLM Gateway, LiteLLM — group requests by a session header, so every turn of one conversation keeps hitting the same worker and reusing its KV/prefix cache instead of paying a cold prompt-eval per turn. llama-swap's documented default lookup order is `X-Session-ID`, then `X-Litellm-Session-Id` (case-insensitive, first non-empty wins); `x-session-id` is the name that works across all of them.
+
+Stock pi does not send one for the generic OpenAI-completions path: pi-ai's affinity headers sit behind a per-model `sendSessionAffinityHeaders` flag that defaults **off**, and pi-coding-agent's built-in session header (`x-opencode-session`) is emitted only for the opencode host. So a llama-swap or Basalt front-end sees every little-coder request as an anonymous one-off.
+
+The bundled `session-affinity` extension closes that on pi's `before_provider_headers` hook — which fires for **every** provider request regardless of how the model was registered (models.json, env base-url, pi's own config, cloud providers alike) — and stamps the live pi session id onto the request as `x-session-id`. The id changes on `/new-session`, a fork, or a resume into a new id, which is the right affinity granularity: one conversation, one cache.
+
+It never **overwrites** a header that is already there — pi's built-in provider attribution, a model's own `headers`, or a `null` delete all win — so turning on pi's native `sendSessionAffinityHeaders` alongside this stays coherent (the earlier value survives; the hook can also be used to send one extra header name a backend needs).
+
+Config lives in the `little_coder` namespace of the usual three scopes (repo `.pi/settings.json` — honored only in a trusted project — then `~/.pi/agent/settings.json`, then the package default):
+
+```json
+{
+  "little_coder": {
+    "session_id_headers": ["x-session-id", "x-litellm-session-id"]
+  }
+}
+```
+
+A string is accepted too and comma-split (`"x-session-id, x-session-affinity"`); names are lower-cased and de-duplicated. `false`, `[]`, `""`, or `"off"` **disables** the feature. The default is `["x-session-id"]` — on with no config.
+
+Env overrides (highest precedence, re-read per request):
+
+| Variable                          | Effect                                                                                                          |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `LITTLE_CODER_SESSION_ID_HEADERS` | Replace the header list for this run (`"off"`/`""` → send none). Present-but-empty still beats a settings list. |
+| `LITTLE_CODER_SESSION_AFFINITY`   | `off`/`0`/`false`/`no` disables the extension entirely; beats an explicit header list.                          |
+
+Verify it end-to-end (no real backend or network needed) with `npm run test:e2e:session-affinity` — it boots real `pi --mode rpc` children against an in-process mock and reads the request headers the mock received, asserting `x-session-id` arrives, equals pi's own session id, and obeys both env knobs.

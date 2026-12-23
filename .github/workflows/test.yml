@@ -154,6 +154,16 @@ jobs:
       - name: Run tool-timeout E2E
         run: node scripts/tool-timeout-e2e.mjs
 
+      # Hermetic (127.0.0.1 mock model, no network): boots four real --mode rpc
+      # pi children and reads the REQUEST HEADERS the mock actually received,
+      # pinning what unit tests fake away — that the session-affinity extension
+      # really puts `x-session-id` on the wire over pi's generic OpenAI-completions
+      # path (the before_provider_headers seam), that its value equals pi's own
+      # session id, is stable within one session and differs across sessions, and
+      # that the env kill switch / header-list override take effect on the wire.
+      - name: Run session-affinity E2E
+        run: node scripts/session-affinity-e2e.mjs
+
       - name: Web UI browser smoke (headless chromium)
         run: node scripts/webui-browser-smoke.mjs
 
