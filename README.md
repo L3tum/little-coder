@@ -108,7 +108,7 @@ Every subagent run and every `/deep-plan` / `/review*` phase is recorded as a se
 
 A running pipeline can be stopped at any time with `/pipeline-stop`: in-flight phases are killed, later phases are never scheduled, and the completed phases stay resumable with `/pipeline-resume`.
 
-A **late-phase failure never discards the phases that finished**: if `/readme`'s writer or `/deslop`'s planner dies (a local-model request timeout on a large README is the classic case), the completed reviewer / slop report is still delivered to the session as a fenced data message that names the failed phase, so the findings always arrive -- and `/pipeline-resume <run-id>` re-runs only the failed phase with that same report.
+A **late-phase failure never discards the phases that finished**: if `/readme`'s writer, `/deslop`'s planner, or any `/deep-plan` phase after `RESEARCH` dies (a local-model request timeout on a large README is the classic case), the work already done is still delivered to the session as a fenced data message naming the failed phase -- the reviewer or slop report, or deep-plan's research findings, draft spec, or the finished spec that could not reach disk -- so finished work always arrives, and `/pipeline-resume <run-id>` re-runs only the failed phase with that same input.
 
 Pipeline phases carry **no time budget by default** -- a wedged phase (a local model that stops producing output) is stopped only by cancelling the run -- until you set `LITTLE_CODER_PIPELINE_PHASE_TIMEOUT_MS` to positive milliseconds, after which an over-budget phase aborts as a phase failure, and in a failure-tolerant fan-out only that phase is affected.
 

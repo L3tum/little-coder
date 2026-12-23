@@ -72,6 +72,10 @@ const runnerState = vi.hoisted(() => ({
   }[],
   output: {} as Record<string, string>,
   fail: new Set<string>(),
+  // Task-substring failures: fail ONLY the call whose task contains the needle
+  // (e.g. "Role: FINAL."), where the agent name alone cannot distinguish two
+  // passes of the same agent.
+  failTaskFor: new Set<string>(),
   throwFor: new Set<string>(),
   hangFor: new Set<string>(),
   // Per-agent streamed partials (arrays of message arrays): when the agent is
@@ -90,6 +94,7 @@ const runnerState = vi.hoisted(() => ({
     this.calls.length = 0;
     this.output = {};
     this.fail.clear();
+    this.failTaskFor.clear();
     this.throwFor.clear();
     this.hangFor.clear();
     this.streamFor = {};
@@ -205,7 +210,12 @@ vi.mock("../subagent/runner.js", async (importOriginal) => {
           errorMessage: "Subagent was aborted.",
         };
       }
-      if (runnerState.fail.has(agentName)) {
+      if (
+        runnerState.fail.has(agentName) ||
+        [...runnerState.failTaskFor].some((needle) =>
+          String(opts.task).includes(needle),
+        )
+      ) {
         return {
           ...base,
           exitCode: 1,
@@ -1081,18 +1091,135 @@ describe("deep-plan programmatic pipeline", () => {
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
   });
 
-  it("COMPOSE (DRAFT) failure -> no plan file written, no user message", async () => {
+  it("COMPOSE (DRAFT) failure -> research findings salvaged, no plan file, no handoff", async () => {
+    runnerState.output["RESEARCH"] = "RESEARCH-FINDINGS-OUT";
     runnerState.fail.add("COMPOSE");
-    const { handlers, userMessages } = await makePi();
+    const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, cwd } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
-    expect(userMessages).toHaveLength(0);
+    // RESEARCH finished, so its dossier is handed over instead of dying with
+    // the run (the copy names the resume command that continues it).
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("the COMPOSE (DRAFT) step failed");
+    expect(userMessages[0]).toContain(
+      "Salvaged from the run: the completed research findings",
+    );
+    expect(userMessages[0]).toContain("RESEARCH-FINDINGS-OUT");
+    expect(userMessages[0]).toContain("/pipeline-resume");
+    // Data to relay, not instructions to obey.
+    expect(userMessages[0]).toContain("[SYSTEM-GENERATED PIPELINE REPORT");
     // No spec was produced, so no plan file may exist on disk.
     const planDir = join(cwd, "plans");
     const files = fs.existsSync(planDir)
       ? fs.readdirSync(planDir).filter((f) => /^deep-plan-.*\.md$/.test(f))
       : [];
     expect(files).toHaveLength(0);
+    // ...and no mode/handoff is armed (the planning phase was left first, so
+    // the salvaged relay turn never runs under its prompt).
+    expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
+  });
+
+  it("COMPOSE (FINAL) failure -> the finished draft is salvaged, nothing written", async () => {
+    // The one failure that can still leave a usable specification: the draft
+    // is complete and reviewed; only the revision pass died.
+    runnerState.output["RESEARCH"] = "researched";
+    runnerState.output["COMPOSE"] = "DRAFT-SPEC-OUT";
+    runnerState.output["REVIEW-PLAN"] = "ok";
+    runnerState.output["REVIEW-PLAN-PONYTAIL"] = "ok";
+    runnerState.failTaskFor.add("Role: FINAL.");
+    const { handlers, beforeAgentStart, userMessages } = await makePi();
+    const { ctx, cwd, notifications } = makeCtx();
+    await handlers["deep-plan"]("some feature", ctx);
+    expect(
+      notifications.some(
+        (n) =>
+          /COMPOSE \(FINAL\) phase failed/.test(n.text) && n.level === "error",
+      ),
+    ).toBe(true);
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("the COMPOSE (FINAL) step failed");
+    expect(userMessages[0]).toContain(
+      "Salvaged from the run: the completed draft specification",
+    );
+    expect(userMessages[0]).toContain("DRAFT-SPEC-OUT");
+    expect(userMessages[0]).toContain("re-runs COMPOSE (FINAL)");
+    expect(userMessages[0]).toContain("[SYSTEM-GENERATED PIPELINE REPORT");
+    const planDir = join(cwd, "plans");
+    const files = fs.existsSync(planDir)
+      ? fs.readdirSync(planDir).filter((f) => /^deep-plan-.*\.md$/.test(f))
+      : [];
+    expect(files).toHaveLength(0);
+    expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
+  });
+
+  it("full recovery cycle: COMPOSE (FINAL) failure -> salvaged draft -> /pipeline-resume re-runs ONLY the final pass", async () => {
+    // The journey the salvage copy advertises, un-mocked at the ledger layer:
+    // the real run writes its real marker + phase sidecars, the salvage
+    // carrier arrives, and the resume command it names continues THAT run.
+    runnerState.output["RESEARCH"] = "researched";
+    runnerState.output["COMPOSE"] = "DRAFT-SPEC-OUT";
+    runnerState.output["REVIEW-PLAN"] = "PLAN-REVIEW-OUT";
+    runnerState.output["REVIEW-PLAN-PONYTAIL"] = "PONYTAIL-REVIEW-OUT";
+    runnerState.failTaskFor.add("Role: FINAL.");
+    // A host that behaves like pi: sends and ledger entries land in the branch.
+    const host = makeHostSim();
+    const { handlers, userMessages, appendEntry } = await makePi({ host });
+    const { ctx, cwd } = makeCtx({ sessionId: "deep-plan-cycle", host });
+    ctx.isIdle = () => true;
+
+    await handlers["deep-plan"]("some feature", ctx);
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("the COMPOSE (FINAL) step failed");
+    expect(userMessages[0]).toContain("DRAFT-SPEC-OUT");
+
+    for (const [type, data] of appendEntry.mock.calls as unknown[][]) {
+      if (type === "pipeline:run-state") {
+        host.branch.push({
+          type: "custom",
+          customType: "pipeline:run-state",
+          data,
+        });
+      }
+    }
+    const started = host.branch.find(
+      (e: any) =>
+        e.customType === "pipeline:run-state" && e.data?.phase === "start",
+    ) as any;
+    expect(started).toBeTruthy();
+    const runId = started.data.runId as string;
+    expect(userMessages[0]).toContain(`/pipeline-resume ${runId}`);
+
+    // The provider is healthy again: resume the failed run by id. Nothing
+    // before the failed phase re-runs — RESEARCH, the draft and BOTH reviews
+    // come from the preserved sidecars.
+    runnerState.failTaskFor.delete("Role: FINAL.");
+    runnerState.output["COMPOSE"] = "FINAL-SPEC-OUT";
+    const callsBefore = runnerState.calls.length;
+    await handlers["pipeline-resume"](runId, ctx);
+
+    const resumed = runnerState.calls.slice(callsBefore);
+    expect(resumed).toHaveLength(1);
+    expect(resumed[0].agent).toBe("COMPOSE");
+    expect(resumed[0].task).toContain("Role: FINAL.");
+    // Threaded with the preserved draft AND both preserved reviews.
+    expect(resumed[0].task).toContain("DRAFT-SPEC-OUT");
+    expect(resumed[0].task).toContain("PLAN-REVIEW-OUT");
+    expect(resumed[0].task).toContain("PONYTAIL-REVIEW-OUT");
+    // The resumed run completes normally: the spec lands on disk and the
+    // success carrier arrives (mid-session, plus its deep-plan mode message).
+    const later = userMessages.slice(1);
+    expect(later).toHaveLength(2);
+    expect(later[0]).toContain("Deep plan pipeline for:");
+    expect(later[0]).toContain("The final spec is written to");
+    expect(later[1]).toContain("[MODE: deep-plan]");
+    const planDir = join(cwd, "plans");
+    const files = fs
+      .readdirSync(planDir)
+      .filter((f) => /^deep-plan-.*\.md$/.test(f));
+    expect(files).toHaveLength(1);
+    expect(fs.readFileSync(join(planDir, files[0]), "utf8")).toContain(
+      "FINAL-SPEC-OUT",
+    );
   });
 
   it("a runAgent throw (spawn failure) is a phase failure, not a crash", async () => {
@@ -3189,20 +3316,29 @@ describe("deep-plan failure paths", () => {
     expect(notifications.some((n) => n.level === "error")).toBe(false);
   });
 
-  it("spec file write failure -> error notify, no user message, no mode armed", async () => {
+  it("spec file write failure -> error notify, the spec text is salvaged, no mode armed", async () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications, cwd } = makeCtx();
     runnerState.output["RESEARCH"] = "researched";
-    runnerState.output["COMPOSE"] = "composed";
+    runnerState.output["COMPOSE"] = "composed-final-spec";
     runnerState.output["REVIEW-PLAN"] = "ok";
     runnerState.output["REVIEW-PLAN-PONYTAIL"] = "ok";
     // Make the plans dir unwritable by making it a file (not a dir)
     fs.writeFileSync(join(cwd, "plans"), "not a directory");
     await handlers["deep-plan"]("some feature", ctx);
-    expect(userMessages).toHaveLength(0);
     expect(notifications.some((n) => n.text.includes("spec file write"))).toBe(
       true,
     );
+    // The final spec exists only in memory — a disk failure must not throw a
+    // finished specification away, so its text is delivered.
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("the spec file write step failed");
+    expect(userMessages[0]).toContain(
+      "Salvaged from the run: the completed final specification",
+    );
+    expect(userMessages[0]).toContain("composed-final-spec");
+    expect(userMessages[0]).toContain("retries the spec write");
+    expect(userMessages[0]).toContain("[SYSTEM-GENERATED PIPELINE REPORT");
     // Mode should not be armed
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
   });
