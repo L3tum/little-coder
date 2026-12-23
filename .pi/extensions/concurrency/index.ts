@@ -7,6 +7,7 @@ import {
   acquireSlot,
   getProcessSlotId,
   isSlotBorrowed,
+  peekPoolFull,
   readUserWaitTools,
   releaseSlot,
   setProcessSlotId,
@@ -288,6 +289,24 @@ export default function (pi: ExtensionAPI) {
           }
         }
       }
+      // Input-gate handoffs that were never adopted: a delivered queued
+      // prompt whose run never started (the message rode another run as
+      // follow-up, or delivery raced a command's run). Same class as a
+      // stale marker — release under the same bound.
+      for (let i = queuedPrompts.length - 1; i >= 0; i--) {
+        const q = queuedPrompts[i];
+        if (q.slotId !== null && now - q.slotAt > DEFAULT_MAX_WAIT_MS) {
+          queuedPrompts.splice(i, 1);
+          if (q.outboxId) void clearPendingPrompt(q.outboxId);
+          await releaseHeldSlot(q.slotId);
+          if (ui?.hasUI) {
+            ui.ui.notify(
+              "Concurrency: freed a slot for a queued prompt that never started (held > 10 min) — pool capacity restored.",
+              "info",
+            );
+          }
+        }
+      }
       await drainFailedReleases();
     } finally {
       sweeping = false;
@@ -317,11 +336,14 @@ export default function (pi: ExtensionAPI) {
     let warned = false;
     return (count: number, max: number): void => {
       if (!ctx.hasUI) return;
-      // "Esc to cancel" — the preflight wait is abortable since the
-      // little-coder pi patch exposes the pending-prompt signal
-      // (TUI Esc cancels the queued prompt and restores its text to the
-      // editor; matches pi's own "Retrying … (esc to cancel)" indicator).
-      const line = `Max concurrency (${max}) reached — queued, waiting for a free slot (${count}/${max} running) — Esc to cancel`;
+      // "Esc to cancel" is TRUE only where the wait is abortable: the
+      // little-coder pi patch exposes the pending-prompt signal as
+      // ctx.signal (npm pi). On runtimes without the patch (Pi-Bolt) the
+      // signal is undefined, the wait is NOT interruptible, and claiming
+      // otherwise would be a lie — say nothing there (an Esc still lands
+      // as the delayed native abort once the run starts).
+      const cancelHint = ctx.signal ? " — Esc to cancel" : "";
+      const line = `Max concurrency (${max}) reached — queued, waiting for a free slot (${count}/${max} running)${cancelHint}`;
       ctx.ui.notify(line, warned ? "info" : "warning");
       warned = true;
       ctx.ui.setWorkingMessage(line);
@@ -340,11 +362,245 @@ export default function (pi: ExtensionAPI) {
     if (ctx.hasUI) ctx.ui.setWorkingMessage(undefined);
   }
 
+  // ── input-gate queue: prompts sent against a full pool ─────────────────
+  // The preflight queue below hangs off before_agent_start — and on pi
+  // RUNTIMES WITHOUT THE LITTLE-CODER PATCH (the Pi-Bolt binaries: the
+  // patches live in the npm pi bundle, not the compiled bolt release)
+  // ctx.signal is undefined there, so the user's Esc cannot reach the wait
+  // and cancelling only takes effect once the slot actually arrives.
+  // On the `input` event the session is still IDLE and stays idle while
+  // this handler waits — pi never enters preflight — so the extension can
+  // own the cancellation outright: /unqueue aborts the wait and the text
+  // comes BACK to the editor (uniform across every runtime, patched npm
+  // pi and bolt alike).
+  //
+  // Only intercept the narrow safe case: a fresh top-level TUI prompt,
+  // text-only, non-slash, with the pool LOOKING full (cheap lock-free
+  // peek). Everything else sails through to the untouched preflight
+  // machinery. A queued prompt that wins a slot is delivered with
+  // sendUserMessage; that run's before_agent_start ADOPTS the held slot as
+  // its marker (the handoff below) instead of acquiring a second time.
+
+  /** One intercepted prompt waiting for a slot (see the input-gate note). */
+  interface QueuedPrompt {
+    text: string;
+    ctx: ExtensionContext;
+    controller: AbortController;
+    /** The wait resolved (delivered or cancelled) — the FIFO tail moved on. */
+    done: boolean;
+    /** Handed to pi — the cancel window is closed (a run owns the slot now). */
+    delivered: boolean;
+    /** Won during the wait and carried for the handoff (null = still waiting/degraded). */
+    slotId: string | null;
+    slotAt: number;
+    outboxId: string | null;
+  }
+  const queuedPrompts: QueuedPrompt[] = [];
+  // FIFO serialization: each held prompt starts its own wait (and delivery)
+  // only after the previous one resolved — Enter order is run order.
+  let gateTail: Promise<void> = Promise.resolve();
+
+  function gateWaitNotice(ctx: ExtensionContext) {
+    let warned = false;
+    return (count: number, max: number): void => {
+      if (!ctx.hasUI) return;
+      // No "Esc to cancel" here — the session is IDLE during this wait and
+      // Esc belongs to the editor. /unqueue is the cancel surface (it runs
+      // even while an input handler is mid-wait — commands are dispatched
+      // before the input pipeline).
+      const line = `Max concurrency (${max}) reached — prompt queued (${count}/${max} running) — /unqueue to cancel (returns the text to the editor)`;
+      ctx.ui.notify(line, warned ? "info" : "warning");
+      warned = true;
+    };
+  }
+
+  /** Finish a cancelled wait: hand back the slot, drop the outbox record, restore the text. */
+  async function finishCancelled(entry: QueuedPrompt): Promise<void> {
+    const idx = queuedPrompts.indexOf(entry);
+    if (idx >= 0) queuedPrompts.splice(idx, 1);
+    entry.done = true;
+    if (entry.slotId) await releaseHeldSlot(entry.slotId);
+    entry.slotId = null;
+    if (entry.outboxId) {
+      await clearPendingPrompt(entry.outboxId);
+      entry.outboxId = null;
+    }
+    if (entry.ctx.hasUI) {
+      entry.ctx.ui.setWorkingMessage(undefined);
+      entry.ctx.ui.setEditorText(entry.text);
+      entry.ctx.ui.notify(
+        "Removed the queued prompt — its text is back in the editor.",
+        "info",
+      );
+    }
+  }
+
+  /**
+   * Wait for a slot for one intercepted prompt, then deliver it. Runs
+   * strictly one at a time (gateTail) so FIFO order holds.
+   */
+  async function runQueuedPrompt(entry: QueuedPrompt): Promise<void> {
+    const ctx = entry.ctx;
+    if (entry.controller.signal.aborted) {
+      await finishCancelled(entry);
+      return;
+    }
+    // Durability, same reasoning as the preflight outbox: the text exists
+    // only in this process's memory until a run persists it — record it
+    // before the wait window opens.
+    if (entry.text.trim() !== "") {
+      const rec = await recordPendingPrompt({
+        prompt: entry.text,
+        sessionFile: getSessionFilePath(ctx),
+      });
+      entry.outboxId = rec.ok ? rec.id : null;
+      if (entry.controller.signal.aborted) {
+        await finishCancelled(entry);
+        return;
+      }
+    }
+    const result = await acquireSlot({
+      signal: entry.controller.signal,
+      onWait: gateWaitNotice(ctx),
+    });
+    if ("aborted" in result) {
+      await finishCancelled(entry);
+      return;
+    }
+    if (result.slotId === null) {
+      // degraded (queue timeout / state error) — deliver UNCOUNTED: the
+      // preflight acquire will make the same bounded attempt and degrade
+      // the same way (with its own markers). Do not strand the user's
+      // Enter behind a bookkeeping failure.
+      await deliverQueuedPrompt(entry);
+      return;
+    }
+    entry.slotId = result.slotId;
+    entry.slotAt = Date.now();
+    await deliverQueuedPrompt(entry);
+  }
+
+  async function deliverQueuedPrompt(entry: QueuedPrompt): Promise<void> {
+    // NOTE: the entry STAYS in queuedPrompts on the success path — it is
+    // the handoff token the run's before_agent_start looks up (it splices
+    // the entry out when adopting the slot). Only terminal paths remove.
+    entry.done = true;
+    const ctx = entry.ctx;
+    if (ctx.hasUI) ctx.ui.setWorkingMessage(undefined);
+    if (!ctx.isIdle()) {
+      // A run started while we waited (a command tail or an extension
+      // message won the race). Deliver as follow-up — delivery is still
+      // guaranteed — and hand back the extra slot NOW: that run already
+      // holds one; keeping ours would double-count and cost the fleet
+      // capacity. The outbox record rides on: pi persists the follow-up
+      // when it delivers it, and recovery dedupes by text (same rules as
+      // the preflight crash window).
+      const idx = queuedPrompts.indexOf(entry);
+      if (idx >= 0) queuedPrompts.splice(idx, 1);
+      if (entry.slotId) await releaseHeldSlot(entry.slotId);
+      entry.slotId = null;
+      try {
+        pi.sendUserMessage(entry.text, { deliverAs: "followUp" });
+      } catch {
+        // fall through — the text restore below is the last resort
+      }
+      return;
+    }
+    entry.delivered = true;
+    try {
+      await pi.sendUserMessage(entry.text);
+    } catch {
+      // Delivery failed: hand the carried slot back and restore the text.
+      const idx = queuedPrompts.indexOf(entry);
+      if (idx >= 0) queuedPrompts.splice(idx, 1);
+      entry.delivered = false;
+      if (entry.slotId) await releaseHeldSlot(entry.slotId);
+      entry.slotId = null;
+      if (entry.outboxId) {
+        await clearPendingPrompt(entry.outboxId);
+        entry.outboxId = null;
+      }
+      if (ctx.hasUI) {
+        ctx.ui.setEditorText(entry.text);
+        ctx.ui.notify(
+          "Concurrency: could not deliver the queued prompt — text returned to the editor.",
+          "warning",
+        );
+      }
+    }
+  }
+
+  pi.on("input", async (event, ctx) => {
+    lastCtx = ctx;
+    if (isSubagentProcess()) return;
+    if (event.source !== "interactive") return;
+    // steer/followUp rides an already-running (already-slotted) run.
+    if (event.streamingBehavior) return;
+    // Slash shapes (skill commands, templates) keep the legacy path; an
+    // empty submit is image-only or noise — leave it alone too.
+    if (event.text.trim() === "" || event.text.startsWith("/")) return;
+    if (event.images && event.images.length > 0) return;
+    if (!peekPoolFull()) return; // pool has room: the unchanged legacy path
+    const entry: QueuedPrompt = {
+      text: event.text,
+      ctx,
+      controller: new AbortController(),
+      done: false,
+      delivered: false,
+      slotId: null,
+      slotAt: 0,
+      outboxId: null,
+    };
+    queuedPrompts.push(entry);
+    const mine = gateTail.then(() => runQueuedPrompt(entry));
+    gateTail = mine.catch(() => {});
+    return { action: "handled" };
+  });
+
+  pi.registerCommand("unqueue", {
+    description:
+      "Cancel the oldest prompt queued for a concurrency slot (text returns to the editor)",
+    handler: async (_args, ctx) => {
+      const entry = queuedPrompts.find((q) => !q.delivered);
+      if (!entry) {
+        if (ctx.hasUI)
+          ctx.ui.notify("No prompt is queued for a concurrency slot.", "info");
+        return;
+      }
+      entry.controller.abort();
+    },
+  });
+
   pi.on("before_agent_start", async (event, ctx) => {
     // Defensive self-heal + failed-release drain (see staleSweep).
     lastCtx = ctx;
     await staleSweep(ctx);
     if (isSubagentProcess()) return;
+
+    // Input-gate handoff (see pi.on("input") above): a queued prompt that
+    // won a slot was delivered with sendUserMessage — ADOPT its held slot
+    // as this run's marker instead of acquiring again. Adoption matches on
+    // `delivered`, not on prompt text: even when an unrelated run (a
+    // command's sendUserMessage tail) starts first, adopting keeps one
+    // slot per run exact, and the queued message still gets delivered (it
+    // rides that run as follow-up). Clearing slotId first makes the
+    // delivery-catch's release a no-op once adopted.
+    const handoff = queuedPrompts.find((q) => q.delivered && q.slotId !== null);
+    if (handoff) {
+      queuedPrompts.splice(queuedPrompts.indexOf(handoff), 1);
+      const carried = handoff.slotId;
+      handoff.slotId = null;
+      handoff.delivered = false;
+      heldSlots.push({
+        slotId: carried,
+        at: Date.now(),
+        userWaitDepth: 0,
+        outboxId: handoff.outboxId,
+      });
+      if (carried) setProcessSlotId(carried);
+      clearQueueWorkingMessage(ctx);
+      return;
+    }
 
     // DURABILITY (pending-prompt outbox — plans/pending-prompt-outbox.md):
     // record the prompt text BEFORE the queue wait begins. Until the run

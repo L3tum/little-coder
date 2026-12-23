@@ -1130,6 +1130,33 @@ export async function acquireSlot(opts = {}) {
 }
 
 /**
+ * Cheap LOCK-FREE peek at whether the pool looks full right now — the
+ * input-gate pre-check in the concurrency extension (only prompts sent
+ * against an evidently-full pool get intercepted; everyone else takes the
+ * unchanged preflight path).
+ *
+ * Deliberately approximate: a plain unlocked read + dead-pid filter, no
+ * reaping write and no lock — it may briefly report "full" when a slot
+ * just freed (worst case: one extra queue hop, later resolved by the
+ * normal wait loop) or "not full" when the last slot was taken a moment
+ * ago (the preflight queue then covers the race exactly as before).
+ * ANY read/parse failure reports false: a broken state file must never
+ * change the input path (fail open to the legacy preflight queue).
+ *
+ * @returns {boolean}
+ */
+export function peekPoolFull() {
+  try {
+    const raw = readFileSync(concurrencyStatePath(), "utf8");
+    const doc = JSON.parse(raw);
+    const slots = Array.isArray(doc?.slots) ? reapDeadSlots(doc.slots) : [];
+    return slots.length >= effectiveMaxConcurrency(readMaxConcurrency());
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Release a previously acquired slot (remove the matching entry under the
  * shared lock). `null`/`undefined` is a no-op (degraded/aborted acquires
  * hold nothing). Failures never throw; they are REPORTED as a return value:

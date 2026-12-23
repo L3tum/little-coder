@@ -322,3 +322,11 @@ export function acquireSlot(
 export function releaseSlot(
   slotId: string | null | undefined,
 ): Promise<boolean>;
+
+/**
+ * Cheap LOCK-FREE peek at whether the pool looks full right now (plain
+ * unlocked read + dead-pid filter, no reaping write, no lock). Approximate
+ * by design — see the .mjs docstring. ANY read/parse failure reports false
+ * (fail open to the legacy preflight queue).
+ */
+export function peekPoolFull(): boolean;

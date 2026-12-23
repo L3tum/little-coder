@@ -18,6 +18,7 @@ vi.mock("../_shared/concurrency.mjs", () => ({
   getProcessSlotId: vi.fn(() => null),
   isSlotBorrowed: vi.fn(() => false),
   readUserWaitTools: vi.fn(() => ["ask_user", "plannotator_submit_plan"]),
+  peekPoolFull: vi.fn(() => false),
   DEFAULT_MAX_WAIT_MS: 10 * 60 * 1000,
 }));
 
@@ -91,6 +92,7 @@ import {
   setProcessSlotId,
   getProcessSlotId,
   isSlotBorrowed,
+  peekPoolFull,
   readUserWaitTools,
   type AcquireSlotResult,
 } from "../_shared/concurrency.mjs";
@@ -102,6 +104,7 @@ const setProcessSlotIdMock = vi.mocked(setProcessSlotId);
 const getProcessSlotIdMock = vi.mocked(getProcessSlotId);
 const isSlotBorrowedMock = vi.mocked(isSlotBorrowed);
 const readUserWaitToolsMock = vi.mocked(readUserWaitTools);
+const peekPoolFullMock = vi.mocked(peekPoolFull);
 
 type BeforeAgentStartHandler = (
   event: unknown,
@@ -138,6 +141,7 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
       setEditorText: vi.fn(),
     },
     signal: undefined,
+    isIdle: vi.fn(() => true),
     cwd: "/tmp",
     sessionManager: {
       getSessionFile: vi.fn(() => SESSION_FILE),
@@ -169,6 +173,8 @@ beforeEach(() => {
     "ask_user",
     "plannotator_submit_plan",
   ]);
+  peekPoolFullMock.mockReset();
+  peekPoolFullMock.mockReturnValue(false);
   recordPromptMock.mockReset();
   recordPromptMock.mockResolvedValue({ ok: true, id: "outbox-1" });
   clearPromptMock.mockReset();
@@ -366,7 +372,7 @@ describe("concurrency extension: session slot gate", () => {
     const { before } = setup();
     const ctx = makeCtx();
     await before({}, ctx);
-    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running) — Esc to cancel`;
+    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running)`;
     // the first notice is prominent (a dim info line is easy to miss)
     expect(ctx.ui.notify).toHaveBeenCalledWith(line, "warning");
     expect(ctx.ui.setWorkingMessage).toHaveBeenCalledWith(line);
@@ -384,7 +390,7 @@ describe("concurrency extension: session slot gate", () => {
     const { before } = setup();
     const ctx = makeCtx();
     await before({}, ctx);
-    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running) — Esc to cancel`;
+    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running)`;
     // warning lines pile up in the TUI (no in-place merge), so only the
     // FIRST notice of a wait is a Warning line; re-notices are dim status
     // lines that the TUI merges in place
@@ -827,7 +833,7 @@ describe("concurrency extension: user-wait slot release / re-acquire", () => {
     });
     const ctx = makeCtx();
     await toolEnd({ toolCallId: "call-1", toolName: "ask_user" }, ctx);
-    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running) — Esc to cancel`;
+    const line = `Max concurrency (8) reached — queued, waiting for a free slot (8/8 running)`;
     // a fresh wait is a fresh prominent notice (the warned flag is per-wait)
     expect(ctx.ui.notify).toHaveBeenCalledWith(line, "warning");
     expect(ctx.ui.setWorkingMessage).toHaveBeenCalledWith(line);
@@ -1513,5 +1519,191 @@ describe("concurrency slot-wait loop: tick I/O (real acquireSlot)", () => {
     expect(
       doc.slots.some((s: { slotId?: string }) => s.slotId === result.slotId),
     ).toBe(true);
+  });
+});
+
+describe("input gate: prompts sent against a full pool are cancellable waits", () => {
+  function setupGate() {
+    const { pi, handlers } = createMockPi();
+    extension(pi as never);
+    const cmdCalls = (pi.registerCommand as ReturnType<typeof vi.fn>).mock
+      .calls;
+    return {
+      pi,
+      input: handlers.input[0] as (
+        e: Record<string, unknown>,
+        ctx: Record<string, unknown>,
+      ) => Promise<{ action?: string } | undefined>,
+      before: handlers.before_agent_start[0] as BeforeAgentStartHandler,
+      settled: handlers.agent_settled[0] as (e: unknown) => Promise<unknown>,
+      unqueueHandler: () => {
+        const call = cmdCalls.find(([name]) => name === "unqueue");
+        if (!call) throw new Error("unqueue command was not registered");
+        return (
+          call[1] as {
+            handler: (a: unknown, c: Record<string, unknown>) => Promise<void>;
+          }
+        ).handler;
+      },
+    };
+  }
+  const interactive = (text: string, extra: Record<string, unknown> = {}) => ({
+    type: "input",
+    text,
+    source: "interactive",
+    ...extra,
+  });
+
+  it("passes through (pool has room) without touching the slot machinery", async () => {
+    const { input } = setupGate();
+    const res = await input(interactive("do a thing"), makeCtx());
+    expect(res).toBeUndefined();
+    expect(acquireMock).not.toHaveBeenCalled();
+  });
+
+  it("passes through slash forms, images, steering, non-interactive sources, and blanks even when the pool is full", async () => {
+    peekPoolFullMock.mockReturnValue(true);
+    const { input } = setupGate();
+    const ctx = makeCtx();
+    expect(await input(interactive("/skill:x go"), ctx)).toBeUndefined();
+    expect(
+      await input(
+        interactive("look", { images: [{ data: "", mimeType: "image/png" }] }),
+        ctx,
+      ),
+    ).toBeUndefined();
+    expect(
+      await input(
+        interactive("steer this", { streamingBehavior: "steer" }),
+        ctx,
+      ),
+    ).toBeUndefined();
+    expect(
+      await input({ type: "input", text: "rpc prompt", source: "rpc" }, ctx),
+    ).toBeUndefined();
+    expect(await input(interactive("   "), ctx)).toBeUndefined();
+    expect(acquireMock).not.toHaveBeenCalled();
+  });
+
+  it("intercepts when the pool looks full, then hands off its slot to the run it delivers", async () => {
+    peekPoolFullMock.mockReturnValue(true);
+    let sawOwnSignal = false;
+    acquireMock.mockImplementation(async (opts) => {
+      // The wait MUST be interruptible by the extension's own controller —
+      // ctx.signal is undefined here (the session is idle while queued).
+      sawOwnSignal =
+        opts?.signal instanceof AbortSignal && opts.signal !== undefined;
+      opts?.onWait?.(8, 8);
+      return { ok: true, slotId: "gate-slot" };
+    });
+    const { pi, input, before, settled } = setupGate();
+    const gateCtx = makeCtx();
+    const res = await input(interactive("queued work"), gateCtx);
+    expect(res).toEqual({ action: "handled" });
+    await vi.waitFor(() =>
+      expect(pi.sendUserMessage).toHaveBeenCalledWith("queued work"),
+    );
+    expect(sawOwnSignal).toBe(true);
+    // durable outbox record before the wait; /unqueue hint, warning first
+    expect(recordPromptMock).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: "queued work" }),
+    );
+    expect(gateCtx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("/unqueue to cancel"),
+      "warning",
+    );
+    // The delivered run's before_agent_start ADOPTS the gate's slot: no
+    // second acquire, the slot becomes the process's lendable slot, and the
+    // run's settle releases it — the standard marker accounting.
+    await before({}, makeCtx());
+    expect(acquireMock).toHaveBeenCalledTimes(1);
+    expect(setProcessSlotIdMock).toHaveBeenCalledWith("gate-slot");
+    await settled({});
+    expect(releaseMock).toHaveBeenCalledWith("gate-slot");
+  });
+
+  it("cancels via /unqueue while waiting: no delivery, outbox cleared, text restored to the editor", async () => {
+    peekPoolFullMock.mockReturnValue(true);
+    acquireMock.mockImplementation(
+      (opts) =>
+        new Promise((resolve) => {
+          opts?.signal?.addEventListener("abort", () =>
+            resolve({ ok: true, slotId: null, aborted: true }),
+          );
+        }),
+    );
+    const { pi, input, unqueueHandler } = setupGate();
+    const gateCtx = makeCtx();
+    await input(interactive("cancel me"), gateCtx);
+    await vi.waitFor(() => expect(acquireMock).toHaveBeenCalledTimes(1));
+    await unqueueHandler()(null, makeCtx());
+    await vi.waitFor(() =>
+      expect(gateCtx.ui.setEditorText).toHaveBeenCalledWith("cancel me"),
+    );
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
+    // The wait never held a slot — nothing to release.
+    expect(releaseMock).not.toHaveBeenCalled();
+  });
+
+  it("/unqueue says so when nothing is queued", async () => {
+    const { unqueueHandler } = setupGate();
+    const ctx = makeCtx();
+    await unqueueHandler()(null, ctx);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("No prompt is queued"),
+      "info",
+    );
+  });
+
+  it("hands the slot back and follows up when delivery races a run that started meanwhile", async () => {
+    peekPoolFullMock.mockReturnValue(true);
+    acquireMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
+    const { pi, input } = setupGate();
+    const gateCtx = makeCtx({ isIdle: vi.fn(() => false) });
+    await input(interactive("rides the current run"), gateCtx);
+    await vi.waitFor(() =>
+      expect(pi.sendUserMessage).toHaveBeenCalledWith("rides the current run", {
+        deliverAs: "followUp",
+      }),
+    );
+    // The racing run already holds a slot — ours must not double-count.
+    expect(releaseMock).toHaveBeenCalledWith("gate-slot");
+    expect(setProcessSlotIdMock).not.toHaveBeenCalledWith("gate-slot");
+  });
+
+  it("hands the slot back and restores the text when delivery itself fails", async () => {
+    peekPoolFullMock.mockReturnValue(true);
+    acquireMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
+    const { pi, input } = setupGate();
+    pi.sendUserMessage.mockRejectedValueOnce(new Error("boom"));
+    const gateCtx = makeCtx();
+    await input(interactive("undeliverable"), gateCtx);
+    await vi.waitFor(() =>
+      expect(gateCtx.ui.setEditorText).toHaveBeenCalledWith("undeliverable"),
+    );
+    expect(releaseMock).toHaveBeenCalledWith("gate-slot");
+    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
+  });
+
+  it("keeps the preflight Esc hint only where the runtime exposes an abort signal", async () => {
+    acquireMock.mockImplementation(async (opts) => {
+      opts?.onWait?.(8, 8);
+      return { ok: true, slotId: "session-slot" };
+    });
+    const { before } = setup();
+    const abortable = makeCtx({ signal: new AbortController().signal });
+    await before({}, abortable);
+    expect(abortable.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("Esc to cancel"),
+      "warning",
+    );
+    const { before: before2 } = setup();
+    const blind = makeCtx(); // signal: undefined — bolt-style runtime
+    await before2({}, blind);
+    expect(blind.ui.notify).toHaveBeenCalledWith(
+      expect.not.stringContaining("Esc to cancel"),
+      "warning",
+    );
   });
 });
