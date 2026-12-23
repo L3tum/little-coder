@@ -166,6 +166,23 @@ Pipeline fan-out: the programmatic pipelines (`/review`, `/review-project`, `/re
 
 ---
 
+## HTTP idle timeout (slow local backends)
+
+Every LLM request runs through an HTTP client with an **idle timeout**: how long it will wait for the response headers, and then how long it will wait between chunks of the streamed response. On a self-hosted server the headers wait is effectively **the time allowed before the model's first token**, which is where a big prompt on a big context fails -- a 500-line README passed to a writer phase at high thinking can easily spend minutes in prefill before it emits anything, and the request is then cut off and retried (`Request timed out. (after 3 attempts)`) while the same prompt in the TUI would still be thinking.
+
+pi's own `httpIdleTimeoutMs` setting is only applied by its **interactive mode**: its other entry points (`--mode rpc`, `-p`/`--mode json`, the SDK) install the **5-minute** default and never read the setting -- and every little-coder subagent runs through one of those, so pipeline phases and delegated subagents were capped at 5 minutes to first token no matter what you configured. little-coder therefore aligns it for those processes (the `http-idle-timeout` extension), resolving in this order:
+
+1. `LITTLE_CODER_HTTP_IDLE_TIMEOUT_MS` (env; children inherit it from the session that spawned them)
+2. `little_coder.http_idle_timeout_ms` in your settings -- set and view with `/http-idle-timeout [n ms|n s|n min|disabled|off]`
+3. your own pi `httpIdleTimeoutMs` -- honored here so that setting finally reaches the child processes pi ignores it in
+4. otherwise: **15 minutes**, applied to **subagent children only** (an interactive session keeps pi's own behavior, which honors your setting natively)
+
+`disabled` (or `0`) removes the timeout; `off` stops little-coder overriding and falls back to pi; `LITTLE_CODER_NO_HTTP_IDLE_TIMEOUT=1` opts out of the extension entirely. The value is rewritten inside pi's own connection pool (its proxy handling and error guards untouched) rather than by replacing it, so a change made with `/http-idle-timeout` also applies to connections that are already open, and a mid-session edit is picked up by the next turn and by every subagent spawned after it.
+
+Trade-off worth knowing: the timeout is also what notices a genuinely wedged connection. With a long (or disabled) value, a stalled request hangs until you stop the run -- `/pipeline-stop`, `Ctrl+C`, or `LITTLE_CODER_PIPELINE_PHASE_TIMEOUT_MS` (off by default) remain the way to end a phase that is stuck rather than slow.
+
+---
+
 ## Web UI (fleet dashboard)
 
 little-coder ships a **loopback-only fleet dashboard** at **`http://127.0.0.1:15151`** — one page listing every little-coder process on the machine (cwd, mode, running/idle, live transcript tail) that lets you drive them from the browser: first-class controls for the owner session, send/stop/compact on your attached terminals, and headless `--mode rpc` children you spawn or resume there.
@@ -250,6 +267,8 @@ All runs used a consumer laptop: i9-14900HX, 32 GB RAM, **8 GB VRAM** on RTX 507
 **Output cut off repeatedly on a local server** — the token-limit auto-continue loop nudges the model to resume (up to 3 times, then a conciseness correction, then it backs off at 5; with compaction enabled (default) recovery is compaction, without it the turn aborts). Disable it with `little_coder.token_limit_auto_continue: false` in your settings file or `LITTLE_CODER_TOKEN_LIMIT_AUTO_CONTINUE=0` — the off-switch then intervenes (and aborts when compaction is disabled) on **every** token-limit turn. The per-repo `token_limit_auto_continue` is honored **only for trusted projects** (like `security.prefixes`); an untrusted repo cannot disable the safety net, so its per-user (global) value applies.
 
 **A subagent run was aborted with “loop detected: …” (or the model keeps repeating the same action)** — the bundled loop-detection guard found a repeated think→tool-call rhythm (the same step twice in a row, or an A-B-A-B cycle; similar thinking with identical tool calls counts, differently-argued calls do not). After one mid-run nudge to change approach it stops the run — in subagent runs the reason is delivered to the parent model, which re-delegates with a different approach. If your workflow legitimately repeats identical steps (long mechanical refactors, repeated polling), disable it with `little_coder.loop_detection: false` in your settings file (strict boolean only). The per-repo value is honored **only for trusted projects** (like `security.prefixes`); an untrusted repo cannot disable the safety net, so its per-user (global) value applies.
+
+**A phase or subagent fails with `Request timed out. (after 3 attempts)` while the same prompt works in the TUI** -- the HTTP idle timeout (see [HTTP idle timeout](#http-idle-timeout-slow-local-backends)). pi's `httpIdleTimeoutMs` setting only binds in interactive mode; the non-interactive processes that run every subagent and pipeline phase use pi's 5-minute default unless little-coder aligns it. Check what a session thinks is in force with `/http-idle-timeout`, raise it with `/http-idle-timeout 15m` (or `disabled`), and `LITTLE_CODER_HTTP_IDLE_TIMEOUT_DEBUG=1 little-coder` prints the decision per process.
 
 **Node version too old** — little-coder needs Node ≥ 22.19.0 (matching the minimum of the bundled `@earendil-works/pi-coding-agent` v0.75+). Check with `node --version`. Easiest fix: `nvm install 22 && nvm use 22`.
 
