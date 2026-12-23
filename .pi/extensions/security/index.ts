@@ -63,6 +63,7 @@ import { updateSettingsFile } from "../_shared/settings-write.mjs";
 // extension, so there is no cycle).
 import { scanBashSegments } from "../_shared/bash-segments.ts";
 import { analyzeFindSegment } from "../_shared/find-exec.ts";
+import { isPureTmpDeletion } from "../_shared/tmp-delete.ts";
 
 // Strictest-wins ranking for the per-segment prefix walk (mirrors the
 // gate's evaluateBashGated: deny blocks immediately, ask downgrades to a
@@ -592,10 +593,28 @@ export default function (pi: ExtensionAPI) {
           }
           return false;
         };
+        // Carve-out: the `dangerous` SCOPE is the user's explicit "let
+        // dangerous commands run" switch. When it is `allow` AND the command is
+        // a provably `/tmp`-scoped delete (an rm/find whose every path is under
+        // /tmp — see _shared/tmp-delete), the always-confirm stands down: the
+        // scope owner has opted in and the blast radius is /tmp. Every other
+        // destructive command, and every /tmp delete under ask/deny, still
+        // confirms exactly as before.
+        const relaxTmpDelete =
+          sandboxPolicyFor(cwd, sessionId, "dangerous").policy === "allow" &&
+          isPureTmpDeletion(command);
         for (const { pattern, desc } of dangerousCommands) {
           if (pattern.test(command)) {
             // A find only confirms when it truly runs something destructive.
             if (desc.startsWith("find") && !findIsDestructive(command)) continue;
+            // A provably /tmp delete is exactly the recursive `rm -rf` /
+            // `find -delete` this relaxation covers; no other destructive
+            // pattern (sudo, mkfs, git clean, …) may be skipped on its basis.
+            if (
+              relaxTmpDelete &&
+              (desc === "recursive delete" || desc.startsWith("find"))
+            )
+              continue;
             if (!ctx.hasUI)
               return {
                 block: true,
