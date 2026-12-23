@@ -1074,7 +1074,7 @@ Use --spawn from a parent session, or re-run with the subagent tool (preventCycl
         event.systemPrompt +
         `\n\n## Subagent tools
 
-- **\`subagents\`** — call this tool to list all available subagents (names, descriptions, sources).
+- **\`list_subagents\`** — call this tool to list all available subagents (names, descriptions, sources).
 - **\`subagent\`** — delegate work to a subagent by name. Use single mode for one task or parallel mode for independent tasks. Context modes: \`spawn\` (isolated) or \`fork\` (inherits session context).
 ${steeringForLevel(configuredLevel)}
 `,
@@ -1314,12 +1314,14 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
         ),
     });
 
-    // Register the subagents tool (lists available subagents)
+    // Register the list_subagents tool (lists available subagents). Named
+    // with the verb prefix on purpose — "subagents" sat one keystroke from
+    // the "subagent" delegate tool and models routinely confused the two.
     pi.registerTool({
-      name: "subagents",
-      label: "Subagents",
+      name: "list_subagents",
+      label: "List Subagents",
       description: "List all available subagents.",
-      promptSnippet: "subagents(): list available subagents.",
+      promptSnippet: "list_subagents(): list available subagents.",
       parameters: Type.Object({}),
       async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
         const discovery = discoverAgents(ctx.cwd, "both");
