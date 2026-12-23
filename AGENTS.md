@@ -20,7 +20,7 @@ Use registered tool names exactly.
 - File changes: prefer `edit` for existing files, `write` only for new files, `delete` only for files you wrote with `write` this session.
 - File discovery/content: `glob` for paths, `grep` for raw text, `findRead` for a few small matched files.
 - Shell: `bash` only when first-class tools do not fit or command execution is required.
-- Discovery: `tools`, `skills`, `/skills`, `subagents`, and `enableBrowserTools`.
+- Discovery: `list_tools`, `list_skills`, `/skills`, `list_subagents`, and `enableBrowserTools`.
 
 ## Task approach
 
@@ -28,7 +28,7 @@ For non-trivial work, identify inputs, outputs, edge cases, hardest parts, and a
 
 ## Skill discovery and injected context
 
-At task start, check `skills` for relevant skills. If no suitable skill exists and the user is asking about extending capabilities, use the `find-skills` skill. Per-turn injected tool guidance and knowledge references are selected by little-coder's extension stack; treat them as current task guidance, not permanent global rules.
+At task start, check `list_skills` for relevant skills. If no suitable skill exists and the user is asking about extending capabilities, use the `find-skills` skill. Per-turn injected tool guidance and knowledge references are selected by little-coder's extension stack; treat them as current task guidance, not permanent global rules.
 
 ## History after compaction
 

@@ -13,7 +13,7 @@
 - Dynamic Subagent Steering -- automatically injects a notice for subagent use depending on the selected level `/subagent-level (off|low|medium|high|xhigh)`
 - Dynamic Skill Steering -- reads frontmatter entries from skill files, including tools like [bash](./skills/tools/bash.md), to remind the agent how to do things
 - Extra-tooling support -- the `bash` tool takes an optional `cwd` parameter, so an agent that would otherwise open every command with `cd [cwd]` can run in a subdirectory directly.
-- Dynamic tool loading -- skills load on demand instead of at startup, and `tools` / `skills` print what is live right now, so the 500 tools you installed "just in case" cost no context.
+- Dynamic tool loading -- skills load on demand instead of at startup, and `list_tools` / `list_skills` print what is live right now, so the 500 tools you installed "just in case" cost no context.
 - LSP support -- building on top of [pi-hooks/lsp](https://github.com/prateekmedia/pi-hooks/tree/main/lsp) with some minor updates like C#/.NET support
 - Breadcrumbs -- Search through old sessions
 - Efficient browsing tools -- browser tools stay off by default (except `webfetch` / `websearch`) so they neither bloat context nor confuse the agent, and the agent enables them itself when a task needs them.
@@ -80,7 +80,7 @@ little-coder --list-models                      # see everything pi knows about
 
 The agent uses the directory you launched it from as its working directory — `read` / `write` / `edit` / `bash` operate on your project, not on little-coder's install path.
 
-In the TUI you can use `/tools` to list loaded tools and `/skills` to list available skills. The agent can also call `tools`, `skills`, and `enableBrowserTools` directly.
+In the TUI you can use `/tools` to list loaded tools and `/skills` to list available skills. The agent can also call `list_tools`, `list_skills`, and `enableBrowserTools` directly.
 
 Use `/plan` for browser-reviewed planning before implementation.
 Use `/deep-plan` for a subagent planning pipeline -- RESEARCH, a draft COMPOSE, dual parallel review (REVIEW-PLAN fact-check + REVIEW-PLAN-PONYTAIL lazy-engineering), final COMPOSE -- after which a fresh EXECUTION subagent implements the approved plan instead of the main agent.

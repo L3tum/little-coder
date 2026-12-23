@@ -532,7 +532,7 @@ helps!", "Let me know if you need more", "Great question!").
 - Verify every candidate by reading the actual code — do not guess.
 - Judgment: a comment that explains a non-obvious WHY or records a real
 decision is NOT slop — do not flag it.
-- Use the tools tool to list available tools if you are unsure which fits.
+- Use the list_tools tool to list available tools if you are unsure which fits.
 
 ### Output
 Produce a severity-sorted report, one entry per finding, in this shape:

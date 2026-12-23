@@ -640,10 +640,13 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.registerTool({
-    name: "skills",
-    label: "Skills",
+    // Verb-prefixed like list_subagents / list_tools (and distinct from the
+    // /skills and /skill COMMANDS, which keep their short human-facing
+    // names).
+    name: "list_skills",
+    label: "List Skills",
     description: "List all available skills.",
-    promptSnippet: "skills(): list installed skills.",
+    promptSnippet: "list_skills(): list installed skills.",
     parameters: Type.Object({}),
     async execute() {
       return {

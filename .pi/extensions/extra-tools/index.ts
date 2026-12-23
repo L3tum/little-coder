@@ -346,12 +346,14 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "tools",
-    label: "Tools",
+    // Verb-prefixed like list_subagents / list_skills — bare noun names
+    // collide with the models' mental model of "the tool about X".
+    name: "list_tools",
+    label: "List Tools",
     description:
       "List the current tool registry, including Browser* tools that are discoverable on demand.",
     promptSnippet:
-      "tools(): list currently loaded tools and on-demand Browser* tools.",
+      "list_tools(): list currently loaded tools and on-demand Browser* tools.",
     parameters: Type.Object({}),
     async execute() {
       return {
