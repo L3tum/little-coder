@@ -5656,6 +5656,47 @@ describe("delivery-failure recovery advice (per-message, not per-label)", () => 
     // A mode message is not the run's report — never claim it is preserved.
     expect(loss!.text).not.toContain("itself completed");
     expect(loss!.text).not.toContain("sidecars");
+    // The mode notice must agree with the loss. The footer reads
+    // "mode: deslop" while the model still has the PREVIOUS mode's
+    // instructions — that gap is the entire consequence of losing a mode
+    // message, and the switcher used to print "appended to the transcript"
+    // over the top of it.
+    expect(
+      notifications.some(
+        (n) =>
+          n.level === "warning" &&
+          n.text.includes("context message was NOT delivered") &&
+          n.text.includes("previous mode's instructions"),
+      ),
+    ).toBe(true);
+    expect(
+      notifications.some((n) => n.text.includes("appended to the transcript")),
+    ).toBe(false);
+  });
+
+  it("/deslop mid-session: a mode message that LANDS still says it was appended", async () => {
+    // The control for the assertion above: the warning must key on the
+    // delivery verdict, not on this being a mid-session switch. Without it, a
+    // change that always warned would pass.
+    runnerState.output["REVIEW-SLOP"] =
+      "## Slop Report\n\n### Findings\n- [low] src/x.ts:1 — TODO — assign\n\nFindings: 1";
+    runnerState.output["PLAN"] = "## Deslop Plan\n\n- [ ] assign owner";
+    const host = makeHostSim();
+    seedMidSession(host);
+    const { handlers } = await makePi({ host });
+    const { ctx, notifications } = makeCtx({ host });
+    await handlers["deslop"](undefined, ctx);
+
+    expect(
+      notifications.some((n) =>
+        n.text.includes(
+          "(appended to the transcript; system prompt unchanged)",
+        ),
+      ),
+    ).toBe(true);
+    expect(notifications.some((n) => n.text.includes("NOT delivered"))).toBe(
+      false,
+    );
   });
 });
 

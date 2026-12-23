@@ -239,14 +239,27 @@ async function switchMode(
   } else {
     activeModePrompt = undefined;
     const text = modeUserMessage(modeName, prompt);
+    // `landed` is a statement about the MODE STATE, not a delivery log: in a
+    // session that already has messages, the mode prompt travels ONLY as this
+    // user message. So a send that never lands leaves the mode armed (footer
+    // set, handoff armed) while the model keeps running under the PREVIOUS
+    // mode's instructions. The success notice used to fire either way — it
+    // told the user the prompt was "appended to the transcript" in the same
+    // turn that ensureDelivered reported it lost, and the reassuring one is
+    // the line people act on.
+    let landed = true;
     if (opts.ensureDelivered) {
-      await opts.ensureDelivered(pi, ctx, text);
+      landed = await opts.ensureDelivered(pi, ctx, text);
     } else {
+      // Manual /mode switch: fire-and-forget by design, so there is no verdict
+      // to report and the wording stays as it was.
       pi.sendUserMessage(text, { deliverAs: "followUp" });
     }
     ctx.ui?.notify?.(
-      `Mode: ${modeName} (appended to the transcript; system prompt unchanged).`,
-      "info",
+      landed
+        ? `Mode: ${modeName} (appended to the transcript; system prompt unchanged).`
+        : `Mode: ${modeName} is set in the footer, but its context message was NOT delivered — subsequent turns still run under the previous mode's instructions. Re-run the mode command to send it.`,
+      landed ? "info" : "warning",
     );
   }
   ctx.ui?.setStatus?.(MODE_STATUS_KEY, `mode: ${modeName}`);
