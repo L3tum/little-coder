@@ -91,6 +91,13 @@ export {
 } from "./little-coder-settings.mjs";
 /** State file name (sibling of settings.json in the agent dir). */
 export const CONCURRENCY_STATE_FILE = "little-coder-concurrency.json";
+
+/**
+ * How often a queued waiter re-runs its locked RMW even when the state
+ * file looks byte-identical (dead owners do not touch the file — see the
+ * LIVENESS PULSE note in acquireSlot).
+ */
+export const OWNER_DEATH_RECHECK_MS = 10_000;
 /** Poll interval (ms) between slot-wait retries while the pool is full. */
 const DEFAULT_SLOT_WAIT_MS = 500;
 /**
@@ -990,6 +997,14 @@ export async function acquireSlot(opts = {}) {
   // the next tick is a guaranteed no-op and skips the RMW.
   let lastStateKey = null;
   let lastFullCount = 0;
+  // LIVENESS PULSE for the tick gate: an owner process DYING does not touch
+  // the state file, so a freshness-only gate would let a lone waiter sit on
+  // a byte-identical (stale-full) file forever — the freed slot only
+  // becomes visible to a locked RMW, which nothing would trigger without
+  // other pool traffic. Re-run the RMW on this clock even while the file
+  // looks unchanged; the cost is one locked write per interval per waiter,
+  // and the RMW's reap is exactly what discovers the dead owner.
+  let lastRmwAt = 0;
 
   for (;;) {
     if (signal?.aborted) {
@@ -1028,7 +1043,11 @@ export async function acquireSlot(opts = {}) {
     // (lastFullCount is 0); a missing file (null key) never matches a
     // previous real key, so it RMWs too.
     let rmw = true;
-    if (lastFullCount > 0 && fileFreshnessKey(statePath) === lastStateKey) {
+    if (
+      lastFullCount > 0 &&
+      fileFreshnessKey(statePath) === lastStateKey &&
+      Date.now() - lastRmwAt < OWNER_DEATH_RECHECK_MS
+    ) {
       max = effectiveMaxConcurrency(readMaxConcurrency());
       count = lastFullCount;
       // Cap grew (more free RAM / a live settings bump) → the pool may no
@@ -1037,6 +1056,7 @@ export async function acquireSlot(opts = {}) {
     }
     let res;
     if (rmw) {
+      lastRmwAt = Date.now();
       try {
         // The whole read-reap-check-register runs under the shared settings
         // lock (atomic across processes). mutate returns false when the pool
