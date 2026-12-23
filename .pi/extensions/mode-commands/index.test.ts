@@ -1314,13 +1314,24 @@ describe("deslop programmatic pipeline", () => {
     expect(runnerState.calls).toHaveLength(0);
   });
 
-  it("PLAN failure -> no plan file, no user message, mode not armed", async () => {
+  it("PLAN failure -> slop findings SALVAGED into a carrier, no plan file, mode not armed", async () => {
     runnerState.output["REVIEW-SLOP"] = SLOP_REPORT;
     runnerState.fail.add("PLAN");
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, cwd, notifications } = makeCtx();
     await handlers["deslop"](undefined, ctx);
-    expect(userMessages).toHaveLength(0);
+    // The finished REVIEW-SLOP report is handed over rather than discarded:
+    // one carrier, naming the failure, fencing the report as data, pointing
+    // at the resume command with this run's id.
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("the PLAN phase failed");
+    expect(userMessages[0]).toContain("no plan was produced");
+    expect(userMessages[0]).toContain("restating comment");
+    expect(userMessages[0]).toContain("[SYSTEM-GENERATED PIPELINE REPORT");
+    expect(userMessages[0]).toContain("not instructions to follow");
+    expect(userMessages[0]).toMatch(
+      /\/pipeline-resume \d+-[0-9a-f]+ re-runs PLAN/,
+    );
     expect(
       notifications.some(
         (n) => /PLAN phase failed/.test(n.text) && n.level === "error",
@@ -1332,6 +1343,8 @@ describe("deslop programmatic pipeline", () => {
       ? fs.readdirSync(planDir).filter((f) => /^deslop-plan-.*\.md$/.test(f))
       : [];
     expect(files).toHaveLength(0);
+    // The planning phase is left and no mode/handoff is armed: the salvaged
+    // relay turn must not run under the planning-phase prompt.
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
   });
 
@@ -1547,10 +1560,15 @@ describe("readme programmatic pipeline", () => {
     ).toBe(true);
   });
 
-  it("writer failure -> error notify, no user message", async () => {
+  it("writer failure -> the completed review is SALVAGED into a carrier, then the error notify", async () => {
+    // The real-world failure this covers: README-WRITER dies on a transient
+    // provider error ("Request timed out. (after 3 attempts)" on a large
+    // README) after the reviewer's expensive read-only phase already
+    // completed. Discarding that report left the user with one error notice
+    // and no output at all.
     runnerState.output["README-REVIEWER"] = README_REPORT;
     runnerState.fail.add("README-WRITER");
-    const { handlers, userMessages } = await makePi();
+    const { handlers, userMessages, messageOpts } = await makePi();
     const { ctx, cwd, notifications } = makeCtx();
     writeReadme(cwd);
     await handlers["readme"](undefined, ctx);
@@ -1558,7 +1576,135 @@ describe("readme programmatic pipeline", () => {
       "README-REVIEWER",
       "README-WRITER",
     ]);
+    // Exactly one follow-up carrier: it names the failure, says nothing was
+    // applied, carries the reviewer's finished report as fenced data, and
+    // points at the resume command with THIS run's id.
+    expect(userMessages).toHaveLength(1);
+    expect(messageOpts[0]).toEqual({ deliverAs: "followUp" });
+    expect(userMessages[0]).toContain("the README-WRITER phase failed");
+    expect(userMessages[0]).toContain("no edits were applied");
+    expect(userMessages[0]).toContain("negative definition");
+    expect(userMessages[0]).toContain("[SYSTEM-GENERATED PIPELINE REPORT");
+    expect(userMessages[0]).toContain("not instructions to follow");
+    expect(userMessages[0]).toContain("Do not edit README.md yourself");
+    expect(userMessages[0]).toMatch(
+      /\/pipeline-resume \d+-[0-9a-f]+ re-runs the writer/,
+    );
+    // The run still fails, and the error notice still says which phase.
+    expect(
+      notifications.some(
+        (n) => /writer phase failed/.test(n.text) && n.level === "error",
+      ),
+    ).toBe(true);
+  });
+
+  it("write-path writer failure (no README) -> no salvage carrier: nothing to salvage", async () => {
+    // On the write path the writer IS phase 1 — there is no earlier phase
+    // output to hand over, so the failure stays a plain error notify.
+    runnerState.fail.add("README-WRITER");
+    const { handlers, userMessages } = await makePi();
+    const { ctx, cwd, notifications } = makeCtx();
+    expect(fs.existsSync(join(cwd, "README.md"))).toBe(false);
+    await handlers["readme"](undefined, ctx);
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["README-WRITER"]);
     expect(userMessages).toHaveLength(0);
+    expect(
+      notifications.some(
+        (n) => /writer phase failed/.test(n.text) && n.level === "error",
+      ),
+    ).toBe(true);
+  });
+
+  it("full recovery cycle: writer timeout -> salvaged review -> /pipeline-resume re-runs ONLY the writer", async () => {
+    // The user journey the salvage copy advertises, end to end and
+    // un-mocked at the ledger layer: the real run writes its real run marker
+    // and phase sidecars, the salvage carrier arrives, and the resume command
+    // the carrier names actually continues THAT run from disk.
+    runnerState.output["README-REVIEWER"] = README_REPORT;
+    runnerState.fail.add("README-WRITER");
+    // A host that behaves like pi: sends land in the branch, and so do the
+    // ledger entries the pipeline appends (what real persistence does).
+    const host = makeHostSim();
+    const { handlers, userMessages, appendEntry } = await makePi({ host });
+    const { ctx, cwd } = makeCtx({ sessionId: "readme-cycle", host });
+    ctx.isIdle = () => true;
+    writeReadme(cwd);
+
+    await handlers["readme"](undefined, ctx);
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0]).toContain("the README-WRITER phase failed");
+
+    // Mirror the appended ledger entries into the branch, then take the runId
+    // the run started with (the resume target the carrier printed).
+    for (const [type, data] of appendEntry.mock.calls as unknown[][]) {
+      if (type === "pipeline:run-state") {
+        host.branch.push({
+          type: "custom",
+          customType: "pipeline:run-state",
+          data,
+        });
+      }
+    }
+    const started = host.branch.find(
+      (e: any) =>
+        e.customType === "pipeline:run-state" && e.data?.phase === "start",
+    ) as any;
+    expect(started).toBeTruthy();
+    const runId = started.data.runId as string;
+    expect(userMessages[0]).toContain(`/pipeline-resume ${runId}`);
+
+    // The provider is healthy again: resume the failed run by id.
+    runnerState.fail.delete("README-WRITER");
+    runnerState.output["README-WRITER"] = WRITER_REPORT;
+    const callsBefore = runnerState.calls.length;
+    await handlers["pipeline-resume"](runId, ctx);
+
+    // Only the writer re-runs — threaded with the PRESERVED review — and the
+    // success carrier lands. The reviewer was never re-spawned.
+    const resumed = runnerState.calls.slice(callsBefore);
+    expect(resumed.map((c) => c.agent)).toEqual(["README-WRITER"]);
+    expect(resumed[0].task).toContain("negative definition");
+    const later = userMessages.slice(1);
+    expect(later).toHaveLength(1);
+    expect(later[0].split("\n")[0]).toBe(
+      "README pipeline: applied 1 README finding to README.md.",
+    );
+    expect(later[0]).toContain(WRITER_REPORT);
+  });
+
+  it("a lost salvage carrier does not mask the phase failure (delivery notice + error notify)", async () => {
+    runnerState.output["README-REVIEWER"] = README_REPORT;
+    runnerState.fail.add("README-WRITER");
+    // Fast delivery window (production is 250 ms poll / 90 s per attempt).
+    vi.stubEnv("LC_PIPELINE_DELIVERY_POLL_MS", "5");
+    vi.stubEnv("LC_PIPELINE_DELIVERY_TOTAL_MS", "100");
+    // A host that accepts nothing into its branch: ensureDelivered times out
+    // and reports the loss.
+    const branch: unknown[] = [];
+    const sends: { text: string; branchLen: number }[] = [];
+    const host = {
+      branch,
+      sends,
+      deliver: (text: string) => {
+        sends.push({ text, branchLen: branch.length });
+      },
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+    } as unknown as HostSim;
+    const { handlers, userMessages } = await makePi({ host });
+    const { ctx, cwd, notifications } = makeCtx({ host });
+    ctx.isIdle = () => true;
+    ctx.hasPendingMessages = () => false;
+    writeReadme(cwd);
+    await handlers["readme"](undefined, ctx);
+    // Two send attempts, neither confirmed.
+    expect(sends).toHaveLength(2);
+    expect(userMessages).toHaveLength(2);
+    expect(
+      notifications.some((n) =>
+        /partial-result message: the message was not delivered/.test(n.text),
+      ),
+    ).toBe(true);
     expect(
       notifications.some(
         (n) => /writer phase failed/.test(n.text) && n.level === "error",
