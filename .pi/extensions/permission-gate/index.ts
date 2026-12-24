@@ -67,6 +67,16 @@ import { fileFreshnessKey } from "../_shared/freshness.mjs";
 // confirmation mark the in-flight call as "blocked on a human" for the
 // duration of the prompt, so limits stop counting against it.
 import { beginHumanWait, endHumanWait } from "../_shared/human-wait.mjs";
+// /away stance (set by the away extension's /away command): when the user
+// is away, NO confirmation prompt may open. Both prompt paths below (this
+// gate's `ask` confirm and dangerous_tool's select) consult the shared
+// mode and convert the prompt into a policy-only decision — pass mode
+// executes iff `dangerous: allow`, disable mode rejects everything; see
+// _shared/away-state.mjs for the semantics and the note wording.
+import {
+  awayDangerousNote,
+  getAwayMode,
+} from "../_shared/away-state.mjs";
 // Per-session dangerous-call flags (TUI footer segment + the fleet web
 // UI's per-member danger badge): every dangerous-scope bash invocation —
 // approved, auto-allowed (session recall or the `dangerous: allow`
@@ -3600,6 +3610,36 @@ export default function (pi: ExtensionAPI) {
           );
         }
       }
+      // /away: nobody can answer this select. A command the user already
+      // approved "For this Session" ran above (recall precedes this check:
+      // an explicit pre-departure approval stays approved). Otherwise
+      // disable rejects outright; pass consults the EFFECTIVE dangerous
+      // policy — `allow` executes (flagged auto-allowed, exactly what the
+      // bash gate's dangerousAutoAllow path marks), `ask`/`deny` reject
+      // because the confirmation they demand cannot happen.
+      const away = getAwayMode(sessionId);
+      if (away !== null) {
+        const policyAllow =
+          away === "pass" &&
+          effectiveSandbox(ctx.cwd, sessionId).policies.dangerous === "allow";
+        if (!policyAllow) {
+          markDangerousCall(sessionId, command, "denied");
+          return {
+            content: [{ type: "text", text: awayDangerousNote({ mode: away }) }],
+            details: {},
+            isError: true,
+          };
+        }
+        markDangerousCall(sessionId, command, "auto-allowed");
+        return executeApprovedBash(
+          command,
+          ctx.cwd,
+          timeout,
+          signal,
+          ctx,
+          onProgress,
+        );
+      }
       // Publish that THIS call is now blocked on a human (the human-wait
       // marker, keyed by the in-flight toolCallId): the tool-timeout
       // extension re-arms its wall-clock timer on top of it, and the
@@ -4259,6 +4299,20 @@ export default function (pi: ExtensionAPI) {
               return {
                 block: true,
                 reason: `${decision.reason} (sandbox policy 'ask' but no UI available to confirm)`,
+              };
+            }
+            // /away: this `ask` decision demands a confirmation nobody can
+            // answer, so the prompt never opens — both modes block. (pass
+            // mode is not a loophole here: an `ask` decision means the
+            // governing policy is NOT allow — `allow` auto-approved upstream
+            // and never reaches a prompt; a prefix pinned to ask stays
+            // refused precisely because it demanded the impossible ask.)
+            const awayMode = getAwayMode(sessionId);
+            if (awayMode !== null) {
+              if (decision.scope === "dangerous") markDangerous("denied");
+              return {
+                block: true,
+                reason: awayDangerousNote({ mode: awayMode }),
               };
             }
             // Ring the bell + optional audio exactly like ask_user does

@@ -128,6 +128,16 @@ Use `/usage` for the inline usage dashboard and `/insights` for the vendored Pi 
 
 A small local working model can consult one stronger model the user configures: `/advisor-model <provider/model>` stores `little_coder.advisor_model` globally, and the `ask_advisor` tool (plus interactive `/advisor <question>`) runs a read-only one-shot consultation through the subagent runner. Without a configured model the tool says so and never guesses with the current model. See [docs/advisor-model.md](./docs/advisor-model.md).
 
+### Away mode — `/away`
+
+Stepping away from the machine? `/away` makes nothing block on a human answer until you're back. It gates the three interactive surfaces — `ask_user`, plan approval (`plannotator_submit_plan`) and the `Dangerous Command, Execute?` prompt (both the bash gate's `ask` path and `dangerous_tool`). `/away [mode]`, session-scoped and never persisted:
+
+- **`pass`** (default with a bare `/away`): dangerous execution is decided by policy only — a command runs iff the sandbox policy is `dangerous: allow` (the ordinary pre-approval path), and is rejected whenever it wants a confirmation (`ask`/`deny`), because the prompt cannot be answered. `ask_user` and plan approval answer instead with a note telling the agent to decide by itself with its own autonomy — and, when an advisor model is configured, pointing it at `ask_advisor`, which needs no human.
+- **`disable`**: all three are rejected outright with a short "user is away" note — even a `dangerous: allow` policy does not loosen it (ordinary pre-approved bash keeps flowing; that was never interactive).
+- **`off`** (and `status`): back to interactive.
+
+A command the user approved "For this Session" before leaving stays executable while away — an explicit pre-departure approval outranks the stance.
+
 ### Provider credentials
 
 For local providers (llama.cpp, Ollama, LM Studio) pi expects _some_ value in the API-key env even though local servers ignore it:

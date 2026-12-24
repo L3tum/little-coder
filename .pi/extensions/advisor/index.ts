@@ -21,6 +21,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { isSubagentProcess } from "../_shared/subagent-process.ts";
+import { setAdvisorConfiguredProbe } from "../_shared/away-state.mjs";
 import { consultAdvisor } from "./consult.js";
 import {
   clearAdvisorModel,
@@ -135,6 +136,13 @@ function notifySettingsResult(
 // ---------------------------------------------------------------------------
 
 export default function (pi: ExtensionAPI) {
+  // Publish "is an advisor model configured?" DOWN into _shared/away-state
+  // (the boundary forbids away/ from importing advisor/), so /away notes
+  // can hint at ask_advisor exactly when a consultation would work. The
+  // probe re-reads the setting per call, so /advisor-model changes are
+  // reflected immediately.
+  setAdvisorConfiguredProbe(() => getAdvisorModel() !== undefined);
+
   pi.registerCommand("advisor-model", {
     description:
       "Show or set the advisor model (a stronger model ask_advisor consults): /advisor-model [provider/model | clear]",
