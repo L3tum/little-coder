@@ -994,8 +994,9 @@ describe("compile-pi-bolt.sh kit archive member guards", () => {
   });
 
   it("the guard does NOT invert on >64 KB listings with the offending member FIRST (SIGPIPE/pipefail regression)", () => {
-    // The reviewer's repro: `tar -tzf | grep -q` under pipefail — grep's
-    // early exit SIGPIPEs tar (rc 141) once the listing exceeds the pipe
+    // The inversion being guarded against: `tar -tzf | grep -q` under
+    // pipefail — grep's early exit SIGPIPEs tar (rc 141) once the listing
+    // exceeds the pipe
     // buffer (~64 KB), and `if ! pipeline` read that as CLEAN, letting a
     // FLAGGED archive through to extraction. Real kit listings are ~660 KB,
     // so this was the normal case, not a corner. Offending member goes FIRST.

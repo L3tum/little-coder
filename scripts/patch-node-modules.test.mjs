@@ -155,7 +155,7 @@ describe("ensurePlannotatorLink (vendored planner compatibility link)", () => {
     }
   });
 
-  it("re-links a DANGLING symlink instead of erroring (the reviewer's silent-breakage case)", () => {
+  it("re-links a DANGLING symlink instead of erroring (silent-breakage case)", () => {
     // A symlink whose target no longer resolves (moved/deleted target) made
     // realpathSync throw ENOENT: the old code returned state "error", the
     // postinstall still exited 0, and the planner stayed broken FOREVER

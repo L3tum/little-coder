@@ -388,7 +388,7 @@ describe("manifest key path-traversal guards", () => {
   it("planRefresh refuses a crafted escaping manifest and touches NOTHING outside the vendor tree", () => {
     const h = fixture();
     try {
-      // The reviewer repro: a manifest key pointing at "authorized_keys"
+      // The exploit shape: a manifest key pointing at "authorized_keys"
       // OUTSIDE vendor/ whose recorded hash matches the real file, so the
       // plain (non-force) delete branch plans its rm.
       const outside = join(h.root, "authorized_keys");
