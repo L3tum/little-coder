@@ -5,6 +5,7 @@ import {
   SWITCH_OPS,
   addArg,
   addEdge,
+  ACTION_KINDS,
   addNode,
   addSwitchCase,
   cloneDoc,
@@ -15,8 +16,11 @@ import {
   renameNode,
   removeArg,
   removeSwitchCase,
+  ifPredicateOp,
   setArgField,
   setBindingField,
+  setIfPredicateOp,
+  setIfPredicateValue,
   setDescription,
   setEdgeKind,
   setEdgeLabel,
@@ -130,6 +134,57 @@ describe("workflow-editor-model: node defaults + ids", () => {
     expect(d.nodes.join.delimiter).toBe("\n");
     expect(d.nodes.switch.cases).toEqual([{ label: "default", default: true }]);
     expect(d.nodes.gate).toEqual({ type: "gate", prompt: "" });
+  });
+
+  it("uses the web defaults for the new node types (if, action)", () => {
+    let d = addNode(doc(), "if").doc;
+    d = addNode(d, "action").doc;
+    // An `if` starts as a bare predicate-less test — no cases array.
+    expect(d.nodes.if).toEqual({ type: "if", input: "" });
+    // An action defaults to the safest, side-effect-lightest variant.
+    expect(d.nodes.action).toEqual({
+      type: "action",
+      action: "notify",
+      message: "",
+    });
+    // The palette order matches the shared list (both editors read it).
+    expect(Object.keys(d.nodes)).toEqual(["if", "action"]);
+    expect(ACTION_KINDS).toEqual(["notify", "write_file", "plan_phase"]);
+  });
+
+  it("if predicate: the op picker moves the value, truthiness drops it", () => {
+    let d = addNode(doc(), "if").doc;
+    expect(ifPredicateOp(d.nodes.if)).toBe("");
+    d = setIfPredicateOp(d, "if", "contains").doc;
+    expect(d.nodes.if).toEqual({ type: "if", input: "", contains: "" });
+    d = setIfPredicateValue(d, "if", "TODO").doc;
+    expect(d.nodes.if.contains).toBe("TODO");
+    // Switching operator MOVES the value (never leaves a second op key).
+    d = setIfPredicateOp(d, "if", "matches").doc;
+    expect(d.nodes.if).toEqual({ type: "if", input: "", matches: "TODO" });
+    // Truthiness removes the predicate entirely.
+    d = setIfPredicateOp(d, "if", "").doc;
+    expect(d.nodes.if).toEqual({ type: "if", input: "" });
+    // Setting a value with no operator selected is a no-op with a reason.
+    const r = setIfPredicateValue(d, "if", "x");
+    expect(r.changed).toBe(false);
+    expect(r.error).toMatch(/predicate/i);
+  });
+
+  it("action fields are plain string fields (path included)", () => {
+    let d = addNode(doc(), "action").doc;
+    d = setNodeField(d, "action", "action", "write_file").doc;
+    d = setNodeField(d, "action", "path", "plans/x.md").doc;
+    d = setNodeField(d, "action", "content", "{{writer}}").doc;
+    d = setNodeField(d, "action", "op", "exit").doc;
+    expect(d.nodes.action).toEqual({
+      type: "action",
+      action: "write_file",
+      message: "",
+      path: "plans/x.md",
+      content: "{{writer}}",
+      op: "exit",
+    });
   });
 
   it("rejects an unknown node type (doc unchanged)", () => {

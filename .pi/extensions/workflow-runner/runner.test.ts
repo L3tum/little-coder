@@ -1,12 +1,14 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   mkdtempSync,
   readFileSync,
   rmSync,
   existsSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
@@ -87,12 +89,26 @@ interface LedgerEntry {
   data: Record<string, unknown> | undefined;
 }
 
-function makePi() {
+// The plannotator plan-mode handshake (_shared/pipeline-actions.ts) imports
+// @plannotator/pi-extension/plannotator-events dynamically; mocked so the
+// import resolves synchronously and the handshake's fallback timeout is
+// deterministic. TIMEOUT is 50 ms (mode-commands uses the real 5 s): a test
+// of the NO-LISTENER path must not sit on the fallback for five seconds.
+vi.mock("@plannotator/pi-extension/plannotator-events", () => ({
+  PLANNOTATOR_REQUEST_CHANNEL: "plannotator:request",
+  PLANNOTATOR_TIMEOUT_MS: 50,
+}));
+
+function makePi(opts: { respondPlannotator?: boolean } = {}) {
   const entries: LedgerEntry[] = [];
   // Delegation-timing signals (see _shared/delegation-timing.ts): the
   // runner emits start after preflight and end on every terminal path —
   // recorded here so tests can assert the lifecycle.
   const timingEvents: Array<Record<string, unknown>> = [];
+  // The plannotator plan-mode requests this run emitted ("enter"/"exit"), so
+  // a test can assert a `plan_phase` node drives the handshake AND that the
+  // run always leaves the phase it entered.
+  const planModeRequests: string[] = [];
   const pi = {
     getFlag: () => undefined,
     appendEntry: (type: string, data?: unknown) => {
@@ -100,17 +116,28 @@ function makePi() {
     },
     events: {
       emit: (_channel: string, data: unknown) => {
-        if (
-          typeof data === "object" &&
-          data !== null &&
-          "kind" in (data as Record<string, unknown>)
-        ) {
-          timingEvents.push(data as Record<string, unknown>);
+        const d = data as Record<string, unknown> | undefined;
+        if (d && typeof d === "object" && "kind" in d) {
+          timingEvents.push(d);
+        }
+        const payload = d?.payload as { mode?: string } | undefined;
+        if (d?.action === "plan-mode") {
+          planModeRequests.push(payload?.mode ?? "");
+          // Answer the handshake so the 5 s fallback timer never decides how
+          // long the test takes (respondPlannotator: false simulates
+          // plannotator being absent — the timeout path).
+          if (opts.respondPlannotator !== false)
+            (d.respond as ((r: unknown) => void) | undefined)?.({});
         }
       },
     },
   };
-  return { pi: pi as unknown as ExtensionAPI, entries, timingEvents };
+  return {
+    pi: pi as unknown as ExtensionAPI,
+    entries,
+    timingEvents,
+    planModeRequests,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2000,5 +2027,413 @@ describe("executeWorkflow — run-state marker node statuses", () => {
     expect(marker?.nodes?.gate?.status).toBe("skipped");
     expect(marker?.nodes?.otherBranch?.status).toBe("ok");
     expect(marker?.nodes?.sink?.status).toBe("ok");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// if nodes (authoring sugar) + action nodes (the side-effect primitive)
+// ---------------------------------------------------------------------------
+
+/** `flag` decides which branch runs; both branches end in a code node. */
+function ifRoutingDoc(flag: string) {
+  return {
+    name: "if-routing",
+    nodes: {
+      flag: { type: "code", code: `(ctx) => ${JSON.stringify(flag)}` },
+      check: { type: "if", input: "{{flag}}", equals: "go" },
+      yes: { type: "code", code: "(ctx) => 'YES'" },
+      no: { type: "subagent", agent: "fake-agent", task: "NO branch" },
+      sink: {
+        type: "code",
+        code: "(ctx) => 'sink:' + (ctx.inputs.yes || '') + (ctx.inputs.no || '')",
+      },
+    },
+    edges: [
+      { from: "flag", to: "check" },
+      { from: "check", to: "yes", label: "true" },
+      { from: "check", to: "no", label: "false" },
+      { from: "yes", to: "sink" },
+      { from: "no", to: "sink" },
+    ],
+  };
+}
+
+describe("executeWorkflow — if nodes", () => {
+  async function run(flag: string, runKey: string) {
+    const { pi } = makePi();
+    const tasks: string[] = [];
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "if-routing",
+      doc: ifRoutingDoc(flag),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn: async (o: RunAgentOptions) => {
+        tasks.push(o.task);
+        return fakeResult("spawned");
+      },
+      runKey,
+    });
+    return { res, tasks };
+  }
+
+  it("routes the true branch (predicate matches) without a subagent spawn", async () => {
+    const { res, tasks } = await run("go", "t-if-true");
+    expect(res.ok).toBe(true);
+    expect(tasks).toEqual([]);
+    expect(readResult(res.resultPath)).toContain("sink:YES");
+  });
+
+  it("routes the false branch and prunes the true one", async () => {
+    const { res, tasks } = await run("stop", "t-if-false");
+    expect(res.ok).toBe(true);
+    expect(tasks).toEqual(["NO branch"]);
+    expect(readResult(res.resultPath)).toContain("sink:spawned");
+  });
+
+  it("an empty-value if takes the false branch (truthiness sugar)", async () => {
+    const { pi } = makePi();
+    const doc = {
+      name: "if-truthy",
+      nodes: {
+        empty: { type: "code", code: "(ctx) => ''" },
+        check: { type: "if", input: "{{empty}}" },
+        yes: { type: "code", code: "(ctx) => 'YES'" },
+        no: { type: "code", code: "(ctx) => 'NO'" },
+      },
+      edges: [
+        { from: "empty", to: "check" },
+        { from: "check", to: "yes", label: "true" },
+        { from: "check", to: "no", label: "false" },
+      ],
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "if-truthy",
+      doc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-if-truthy",
+    });
+    expect(res.ok).toBe(true);
+    expect(readResult(res.resultPath)).toContain("NO");
+  });
+});
+
+describe("executeWorkflow — action nodes", () => {
+  function notifyDoc(message: string) {
+    return {
+      name: "act-notify",
+      nodes: {
+        src: { type: "code", code: "(ctx) => 'hi'" },
+        ping: { type: "action", action: "notify", message },
+      },
+      edges: [{ from: "src", to: "ping" }],
+    };
+  }
+
+  async function runNotify(
+    doc: unknown,
+    runKey: string,
+    opts: {
+      signal?: AbortSignal;
+      notify?: (m: string, l?: "info" | "warning" | "error") => void;
+    } = {},
+  ) {
+    const { pi } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: { ...makeCtx({ notify: opts.notify }), signal: opts.signal },
+      name: "act-notify",
+      doc: doc as never,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey,
+    });
+    return res;
+  }
+
+  it("notify fires ctx.ui.notify with the rendered message", async () => {
+    const seen: string[] = [];
+    const res = await runNotify(notifyDoc("done: {{src}}"), "t-act-notify", {
+      notify: (m) => seen.push(m),
+    });
+    expect(res.ok).toBe(true);
+    // The node's own notify + the run's terminal summary notify.
+    expect(seen).toContain("done: hi");
+    expect(seen.some((m) => m.includes('Workflow "act-notify" finished'))).toBe(
+      true,
+    );
+  });
+
+  it("falls back to the pi events channel when the ctx has no ui", async () => {
+    const { pi } = makePi();
+    const emitted: unknown[] = [];
+    (
+      pi as never as { events: { emit: (c: string, d: unknown) => void } }
+    ).events.emit = (channel: string, data: unknown) => {
+      if (channel === "notify") emitted.push(data);
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: { cwd: tmp, delegationDir: join(tmp, "delegations") },
+      name: "act-notify",
+      doc: notifyDoc("headless {{src}}") as never,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-act-notify-headless",
+    });
+    expect(res.ok).toBe(true);
+    expect(emitted).toEqual([{ message: "headless hi", type: "info" }]);
+  });
+
+  it("an abort before the notify node means the notify never fires", async () => {
+    const seen: string[] = [];
+    const ac = new AbortController();
+    ac.abort();
+    const res = await runNotify(notifyDoc("should not fire"), "t-act-abort", {
+      signal: ac.signal,
+      notify: (m) => seen.push(m),
+    });
+    expect(res.ok).toBe(false);
+    expect(seen.some((m) => m === "should not fire")).toBe(false);
+  });
+
+  it("write_file writes the rendered content under the cwd (default file mode)", async () => {
+    const { pi } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "act-write",
+      doc: {
+        name: "act-write",
+        nodes: {
+          src: { type: "code", code: "(ctx) => 'BODY'" },
+          w: {
+            type: "action",
+            action: "write_file",
+            path: "out/spec.md",
+            content: "# T\n\n{{src}}\n",
+          },
+        },
+        edges: [{ from: "src", to: "w" }],
+      } as never,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-act-write",
+    });
+    expect(res.ok).toBe(true);
+    const file = join(tmp, "out", "spec.md");
+    expect(existsSync(file)).toBe(true);
+    expect(readFileSync(file, "utf8")).toBe("# T\n\nBODY\n");
+    // Default file mode (0644-ish), NOT the 0600 private-credential mode.
+    expect(statSync(file).mode & 0o777).not.toBe(0o600);
+    // The node's value is the RESOLVED path, so a downstream ref can name the
+    // file unambiguously whatever the author wrote.
+    expect(readResult(res.resultPath)).toContain(join(tmp, "out", "spec.md"));
+  });
+
+  it("a path escaping the cwd fails the node and writes nothing", async () => {
+    const { pi } = makePi();
+    const escape = join(dirname(tmp), "escaped-lc-test.md");
+    if (existsSync(escape)) rmSync(escape);
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "act-escape",
+      doc: {
+        name: "act-escape",
+        nodes: {
+          w: {
+            type: "action",
+            action: "write_file",
+            path: escape,
+            content: "nope",
+          },
+        },
+        edges: [],
+      } as never,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-act-escape",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toMatch(/stay inside the working directory/);
+    expect(existsSync(escape)).toBe(false);
+  });
+
+  it("an empty path fails the node with a clear message (validator allows it)", async () => {
+    const { pi } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "act-empty-path",
+      doc: {
+        name: "act-empty-path",
+        nodes: {
+          w: { type: "action", action: "write_file", path: "", content: "x" },
+        },
+        edges: [],
+      } as never,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-act-empty-path",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toMatch(/must be non-empty/);
+  });
+
+  it("plan_phase enter/exit drives the plannotator handshake", async () => {
+    const { pi, planModeRequests } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "act-plan",
+      doc: {
+        name: "act-plan",
+        nodes: {
+          in: { type: "action", action: "plan_phase", op: "enter" },
+          work: { type: "code", code: "(ctx) => 'w'" },
+          out: { type: "action", action: "plan_phase", op: "exit" },
+        },
+        edges: [
+          { from: "in", to: "work" },
+          { from: "work", to: "out" },
+        ],
+      } as never,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-act-plan",
+    });
+    expect(res.ok).toBe(true);
+    expect(planModeRequests).toEqual(["enter", "exit"]);
+  });
+
+  it("a run that entered the phase always leaves it, even when it fails after", async () => {
+    const { pi, planModeRequests } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "act-plan-leak",
+      doc: {
+        name: "act-plan-leak",
+        nodes: {
+          in: { type: "action", action: "plan_phase", op: "enter" },
+          boom: { type: "code", code: "(ctx) => { throw new Error('boom'); }" },
+        },
+        edges: [{ from: "in", to: "boom" }],
+      } as never,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-act-plan-leak",
+    });
+    expect(res.ok).toBe(false);
+    // enter from the node + the finally's release valve — no leaked phase.
+    expect(planModeRequests).toEqual(["enter", "exit"]);
+  });
+
+  it("with plannotator absent (no responder) the run is unaffected", async () => {
+    const { pi, planModeRequests } = makePi({ respondPlannotator: false });
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "act-plan-absent",
+      doc: {
+        name: "act-plan-absent",
+        nodes: { n: { type: "action", action: "plan_phase", op: "enter" } },
+        edges: [],
+      } as never,
+      args: {},
+      settings: {
+        ...baseSettings,
+        codeNodeTimeoutMs: baseSettings.codeNodeTimeoutMs,
+      },
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-act-plan-absent",
+    });
+    expect(res.ok).toBe(true);
+    // Unanswered enter is retried once (bounded) by the shared handshake —
+    // still no exit, since nothing ever entered the planning phase.
+    expect(planModeRequests).toEqual(["enter", "enter"]);
+  });
+});
+
+describe("resolveWorkflowFilePath", () => {
+  it("resolves relative and absolute paths inside the cwd", async () => {
+    const { resolveWorkflowFilePath } = await import("./runner.js");
+    const root = resolve(tmp);
+    expect(resolveWorkflowFilePath(tmp, "a.md")).toBe(join(root, "a.md"));
+    expect(resolveWorkflowFilePath(tmp, "deep/inner/b.md")).toBe(
+      join(root, "deep", "inner", "b.md"),
+    );
+    expect(resolveWorkflowFilePath(tmp, join(root, "x.md"))).toBe(
+      join(root, "x.md"),
+    );
+  });
+
+  it("expands ~ to the home directory (allowed to sit outside the cwd)", async () => {
+    const { resolveWorkflowFilePath } = await import("./runner.js");
+    const home = resolve(homedir());
+    const p = resolveWorkflowFilePath(tmp, "~/notes/x.md");
+    expect(p).toBe(join(home, "notes", "x.md"));
+  });
+
+  it("refuses empty paths, cwd itself, escapes, and ~ paths outside home", async () => {
+    const { resolveWorkflowFilePath } = await import("./runner.js");
+    expect(resolveWorkflowFilePath(tmp, "")).toBeUndefined();
+    expect(resolveWorkflowFilePath(tmp, "   ")).toBeUndefined();
+    expect(resolveWorkflowFilePath(tmp, ".")).toBeUndefined();
+    expect(resolveWorkflowFilePath(tmp, "../out.md")).toBeUndefined();
+    expect(resolveWorkflowFilePath(tmp, "/etc/hosts")).toBeUndefined();
+    expect(resolveWorkflowFilePath(tmp, "~/../outside.md")).toBeUndefined();
+  });
+
+  it("follows a symlinked ancestor and refuses the escape it hides", async () => {
+    const { resolveWorkflowFilePath } = await import("./runner.js");
+    const outside = mkdtempSync(join(tmpdir(), "lc-wf-link-"));
+    try {
+      const link = join(tmp, "link");
+      // tmp/link -> outside: a path THROUGH it must resolve to the real
+      // target and fail the boundary check.
+      symlinkSync(outside, link, "dir");
+      expect(resolveWorkflowFilePath(tmp, "link/secret.md")).toBeUndefined();
+      // The real path outside cwd is refused too.
+      expect(
+        resolveWorkflowFilePath(tmp, join(outside, "secret.md")),
+      ).toBeUndefined();
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });

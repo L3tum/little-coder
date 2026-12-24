@@ -23,6 +23,22 @@ turn, the owner/child session stays responsive, and every transition is
 recorded in a per-run sidecar (below) so the web dashboard can render live
 progress.
 
+**A workflow is a configurable pipeline: the same thing a TS pipeline is,
+declared in JSON.** The node set covers the same ground — delegation
+(`subagent`), computation (`code`), fan-out (`split` + map edges), collection
+(`join`), conditional routing (`switch` / `if`), human review (`gate`) and side
+effects (`action`) — and the runner reuses the same delegation, threading,
+marker and plan-phase machinery the TS pipelines do. What a JSON workflow does
+NOT get is the three capabilities that need code in the loop: **delivery
+confirmation** of a handoff (an async extension-responder ack), **handoff
+arming** (re-checking that a mode's tool is actually live before telling a
+model to call it), and a **respawn policy** (re-issuing a handoff with a
+different transport when it self-declines). Use a TS pipeline when a step
+needs one of those; use a workflow for everything that is a graph of work.
+Note also that sibling nodes run **sequentially** (the runner walks the
+topological order with `await` per node), so a two-review fan-out is a queue,
+not a race.
+
 ## Where workflows live
 
 | Scope   | Path                                            | Notes                                                     |
@@ -110,6 +126,8 @@ argument in the web run dialog and in the tool's parameter schema.
 | `join`     | `input` (node id whose `string[]` to join), `delimiter`                            | a single string                                                               |
 | `gate`     | `prompt` (template shown to the human)                                             | its input, unchanged — the node is a checkpoint, not a transform              |
 | `switch`   | `input` (template), `cases` (ordered `{label, <op>}` / `{label, default: true}`)   | the rendered `input` string, unchanged — routing is via the chosen case label |
+| `if`       | `input` (template), optional predicate (`equals`/`notEquals`/`contains`/`matches`) | its input, unchanged — routing is via the `true`/`false` edge label           |
+| `action`   | `action` (`notify`/`write_file`/`plan_phase`) + that variant's fields              | the variant's name (side effects happen **before** it is recorded)            |
 
 `subagent.agent` must name an agent in the **catalog** — the built-in
 little-coder agents plus any user/project agents discovered on disk (see
@@ -128,14 +146,18 @@ _Security model_ for what that widening means).
 - Node ids match `[A-Za-z0-9._-]+`; the graph must be acyclic.
 - **A `gate` node must have exactly one outgoing edge** — Approve continues
   along it, Reject ends the run.
-- **Labeled edges** — only a `switch`'s outputs may carry a `label`, and it
-  must be one of that switch's case labels (each case label carried by
-  exactly one outgoing edge). The runner follows the one label that matched
-  and prunes the rest — see _Switching_ below.
+- **Labeled edges** — only a `switch`'s or an `if`'s outputs may carry a
+  `label`. A switch's must be one of its case labels (each case label carried
+  by exactly one outgoing edge); an `if`'s must be exactly `true` or `false`
+  (both present, one edge each). The runner follows the one label that matched
+  and prunes the rest — see _Switching_ and _Branching without a case list_
+  below.
 
 ### Templates
 
-`subagent.task`, `gate.prompt`, and `switch.input` are templates. Placeholders:
+`subagent.task`, `gate.prompt`, `switch.input`, `if.input`, `action.message`
+and `action.content` are templates. An `action.path` is deliberately **not** —
+see _Side effects: the `action` node_. Placeholders:
 
 | placeholder               | meaning                                                                                                                              |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
@@ -190,6 +212,62 @@ first case whose operator test passes.
   are pruned** — their nodes (and everything reachable only through them)
   never run: no subagent spawn, no gate prompt. If no case matches, the
   run fails naming the case labels.
+
+### Branching without a case list: `if`
+
+An `if` is the two-label branch you actually reach for: one input, an
+optional predicate, and exactly two outgoing edges labelled `true` and
+`false`.
+
+```json
+{ "type": "if", "input": "{{triage}}", "contains": "critical" }
+```
+
+- With **no** predicate the test is non-empty-ness, which composes with the
+  empty-ref rule below: an upstream `code` node returns `''` to mean "nothing
+  to do", and the `false` arm runs. That is how a workflow expresses an early
+  exit or an optional step without a case list.
+- The four predicates are the switch's (`equals`, `notEquals`, `contains`,
+  `matches`) and take the same value semantics — **at most one** may be
+  present.
+- Both arms must be wired. Unchosen arms are pruned exactly like a switch's,
+  so a node that only one branch reaches may still be referenced downstream:
+  it renders as an empty string (see _Templates_).
+- The `if` node itself desugars to a `switch` with two cases in the validator,
+  so the runner's branch pruning, seed re-derivation and marker bookkeeping
+  are the same code paths. The saved document keeps `"type": "if"` — the
+  sugar round-trips unchanged.
+
+### Side effects: the `action` node
+
+A workflow is otherwise a pure dataflow: its only effect on the world is what
+its subagents do. An `action` node is the one place a graph states an
+effect directly. It runs its effect FIRST, then records a value (the variant
+name), so a downstream reference never sees a half-done effect.
+
+| `action`     | fields                                 | effect                                                                                                                                                                         |
+| ------------ | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `notify`     | `message` (template)                   | `ctx.ui.notify(...)` — falls back to the `notify` event channel when the run has no UI (headless / tool). **Best effort**: an undeliverable notify still leaves the node `ok`. |
+| `write_file` | `path` (literal), `content` (template) | write `content` to `path` on disk.                                                                                                                                             |
+| `plan_phase` | `op` (`enter`/`exit`)                  | enter/leave plannotator's planning phase — the same handshake `/deep-plan` uses.                                                                                               |
+
+- **`path` is a literal, never a template.** Values produced by an LLM are
+  data, not instructions, and a path that changes per run makes a saved
+  workflow unreadable. Resolve it against the run's `cwd` (or `~/`); `..`
+  traversal, the cwd itself, absolute paths outside it, and symlinks that
+  resolve outside those bounds all FAIL the node rather than writing.
+  A `path` that is empty at authoring time is legal — templates are wired
+  after nodes are placed — but an empty path fails at run time with a clear
+  message.
+- An abort takes effect before an `action`'s effect: a stopped run does not
+  finish firing notifies or writing files mid-flight.
+- `plan_phase` is per run: a run that entered the phase **always** leaves it
+  when it ends (success, failure or abort), so a graph that enters and then
+  fails cannot leave the session stuck in planning mode. A document may still
+  pair `enter` with an explicit `exit` node for the precise ordering.
+- The plan phase is the shared leaf in `_shared/pipeline-actions.ts`, the
+  same handshake `/deep-plan` and `/deslop` drive — there is one
+  implementation, not a workflow-shaped copy of it.
 
 ## Workflow as command / tool
 
@@ -249,6 +327,13 @@ The workflow editor is a snapshot-based surface:
   toolbar Undo/Redo buttons mirror the stacks (disabled when empty).
 - Loading a starter template or opening an existing workflow resets the
   history.
+- The four starters are `split-review`, `triage`, `plan-dual-review-final`
+  and `deep-plan-lite` (an `if` + `action` graph that writes a plan file and
+  reports it — see _Branching without a case list_ and _Side effects_).
+- Both editors (here and the TUI) offer `if` and `action` in the add-node
+  palette, and both derive their node-type lists from the shared
+  `NODE_TYPES` / `ACTION_KINDS` constants, so a type added in one surface
+  appears in the other.
 
 ## Editor (TUI)
 
@@ -295,8 +380,17 @@ Editor-specific notes:
   only: for run arguments quit and use `/workflow <name> <json-args>`.
   A workflow containing a `gate` node cannot be run from the editor (the
   gate's interactive approve/reject prompt needs the main session — it
-  would swap the editor surface out mid-run): quit and run it with
-  `/workflow <name>` instead.
+  would swap the editor surface out mid-run), and neither can one
+  containing an `action` node (its side effect — a notice you should
+  actually see, a plan-phase handoff — belongs to the session): quit and
+  run it with `/workflow <name>` instead.
+- **`if` and `action` editing** — an `if` node shows its input, a predicate
+  menu (`(truthiness: non-empty)`, `equals`, `notEquals`, `contains`,
+  `matches` — picking one MOVES the current value, like a switch case), and
+  the predicate's value; wiring an edge out of it labels the first `true` and
+  the second `false` automatically. An `action` node shows its variant picker
+  (`notify` / `write_file` / `plan_phase`) and only the fields that variant
+  uses. `path` is a plain literal field, never a template.
 - **Switch case editing** — `a` (a switch node selected in the list)
   appends a new `caseN` case with an empty `equals` value. `u`/`i` and
   `c` act on the FOCUSED case row (tab to it): `u`/`i` move that case
@@ -479,6 +573,17 @@ widening points:
    accidentally-escaping user code), **not** an escape-proof security
    boundary against a determined local attacker — the workflow author is
    trusted to begin with, exactly as with any script you check into a repo.
+3. **`action` nodes write to disk.** The `write_file` variant is the only
+   place a workflow performs a filesystem write, and it is bounded: the path
+   is an author-written **literal** (never a template, so no upstream node
+   output — let alone model output — can choose it), resolved against the
+   run's `cwd` (or `~/`), and it FAILS rather than writes on `..` traversal,
+   on the cwd itself, on an absolute path outside those bounds, and on a
+   symlink that resolves outside them (an existing file keeps its mode; a new
+   file gets the default). `notify` only surfaces a UI notice (or the
+   `notify` event channel headless), and `plan_phase` only drives plannotator's
+   existing enter/exit handshake — which a run that entered always undoes when
+   it ends, so a failed graph cannot leave the session in planning mode.
 
 **Threading is injection-fenced.** Upstream node outputs and map items are
 wrapped in nonce-tagged untrusted-data fences (and byte-truncated) before
@@ -506,6 +611,14 @@ and it only ever removes the user's own global-scope file
 (`~/.little-coder/workflows/`) — never a file of the current project.
 
 ## Testing
+
+The `if` / `action` additions are pinned at every layer they touch: the
+validator rules and the `if` desugar (`_shared/workflow-def.test.mjs`), the
+runner's routing, pruning and each action variant including the path boundary
+and the always-exit guarantee (`workflow-runner/runner.test.ts`), the shared
+handshake itself (`_shared/pipeline-actions.test.ts`), the editor models'
+defaults and predicate moves (`workflow-editor-model.test.ts`), and TUI↔web
+model parity for both new node kinds (`webui/www/workflow-parity.test.ts`).
 
 - Unit: `workflow-def` (schema/validator, cycle detection), `code-sandbox`
   (context shape, timeout, output coercion), `workflow-runner` (topological

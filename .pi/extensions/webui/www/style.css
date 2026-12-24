@@ -1217,6 +1217,12 @@ button.mini {
 #wfWires path.wire-map {
   stroke-dasharray: 5 4;
 }
+/* A branch edge — one leaving a switch or an `if`. Coloured so the arms of a
+   decision read as a decision at a glance (an unlabelled `if` arm is labelled
+   with its target id by workflow.js, so both arms are named immediately). */
+#wfWires path.wire-branch {
+  stroke: #e8a33d;
+}
 #wfWires text.wf-wire-label {
   font-size: 10px;
   fill: var(--muted, #666);

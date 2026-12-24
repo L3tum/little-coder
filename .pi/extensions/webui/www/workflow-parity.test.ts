@@ -36,6 +36,8 @@ import {
   setEdgeKind,
   setEdgeLabel,
   setEdgeLimit,
+  setIfPredicateOp,
+  setIfPredicateValue,
   setNodeField,
   setSwitchCaseLabel,
   setSwitchCaseOp,
@@ -250,6 +252,16 @@ describe("workflow editor: TUI ↔ web model parity", () => {
       (d) => addNode(d, "gate").doc,
     );
     step(
+      "addNode if",
+      () => ops.addNode("if"),
+      (d) => addNode(d, "if").doc,
+    );
+    step(
+      "addNode action",
+      () => ops.addNode("action"),
+      (d) => addNode(d, "action").doc,
+    );
+    step(
       "code.code text",
       () => webNodeField("code", "code", "(ctx) => 'a'"),
       (d) => setNodeField(d, "code", "code", "(ctx) => 'a'").doc,
@@ -281,11 +293,78 @@ describe("workflow editor: TUI ↔ web model parity", () => {
       (d) => setSwitchCaseValue(d, "switch", 2, "b").doc,
     );
 
+    // ── if predicate + action fields (the two new node kinds) ──────────
+    step(
+      "if.input template",
+      () => webNodeField("if", "input", "{{code}}"),
+      (d) => setNodeField(d, "if", "input", "{{code}}").doc,
+    );
+    step(
+      "if predicate → contains (picker)",
+      () => webNodeField("if", "ifOp", "contains"),
+      (d) => setIfPredicateOp(d, "if", "contains").doc,
+    );
+    step(
+      "if predicate value 'a'",
+      () => webNodeField("if", "contains", "a"),
+      (d) => setIfPredicateValue(d, "if", "a").doc,
+    );
+    step(
+      "if predicate → matches MOVES the value",
+      () => webNodeField("if", "ifOp", "matches"),
+      (d) => setIfPredicateOp(d, "if", "matches").doc,
+    );
+    step(
+      "if predicate → truthiness drops it",
+      () => webNodeField("if", "ifOp", ""),
+      (d) => setIfPredicateOp(d, "if", "").doc,
+    );
+    step(
+      "action.action → write_file",
+      () => webNodeField("action", "action", "write_file"),
+      (d) => setNodeField(d, "action", "action", "write_file").doc,
+    );
+    step(
+      "action.path",
+      () => webNodeField("action", "path", "plans/x.md"),
+      (d) => setNodeField(d, "action", "path", "plans/x.md").doc,
+    );
+    step(
+      "action.content template",
+      () => webNodeField("action", "content", "# X\n{{code}}"),
+      (d) => setNodeField(d, "action", "content", "# X\n{{code}}").doc,
+    );
+    step(
+      "action.op → exit",
+      () => webNodeField("action", "op", "exit"),
+      (d) => setNodeField(d, "action", "op", "exit").doc,
+    );
+
     // ── edges ──────────────────────────────────────────────────────────
     step(
       "edge code→code2",
       () => ops.addEdge("code", "code2"),
       (d) => addEdge(d, "code", "code2").doc,
+    );
+    step(
+      "edge if→code auto-labels true",
+      () => ops.addEdge("if", "code"),
+      (d) => addEdge(d, "if", "code").doc,
+    );
+    step(
+      "edge if→code2 auto-labels false",
+      () => ops.addEdge("if", "code2"),
+      (d) => addEdge(d, "if", "code2").doc,
+    );
+    step(
+      "third if edge reuses 'true' (both labels used)",
+      () => ops.addEdge("if", "gate"),
+      (d) => addEdge(d, "if", "gate").doc,
+    );
+    step(
+      "edge action→code (no label)",
+      () => ops.addEdge("action", "code"),
+      (d) => addEdge(d, "action", "code").doc,
     );
     step(
       "self-edge refused",

@@ -1000,6 +1000,21 @@ export class WorkflowEditorComponent {
       );
       return;
     }
+    // An `action` node has the same problem in a different guise: its effect
+    // (a notify the user should actually see, a plan-phase handoff that swaps
+    // the surface) belongs to the SESSION, and `plan_phase` entering the
+    // planning phase from a surface about to be swapped out is exactly the
+    // stranded-state hazard. Runs belong in the session (docs/workflows.md).
+    const hasAction = Object.values(this.doc.nodes ?? {}).some(
+      (n) => n?.type === "action",
+    );
+    if (hasAction) {
+      this.status(
+        `cannot run from the editor — "${this.name}" has an action node (its side effect needs the main session); quit (q) and run it with /workflow ${this.name}`,
+        "error",
+      );
+      return;
+    }
     const untrusted = this.untrustedProjectAgents();
     if (untrusted === null) {
       this.status(

@@ -17,11 +17,19 @@
  * `validateWorkflow`, is the shared pure validator — no I/O.)
  */
 
-import { validateWorkflow } from "../_shared/workflow-def.mjs";
+import {
+  ACTION_KINDS,
+  NODE_TYPES,
+  validateWorkflow,
+} from "../_shared/workflow-def.mjs";
 
 // The def is the shared validator's input (workflow-def.mjs) — structurally
 // loose (per-type node fields, loose cases); strictness is the validator's
 // job, not the model's. Mirrors runner.ts's typed view.
+
+// Re-exported so the editor surfaces (TUI rows, web ui) pick their node
+// types and action variants from the SAME list the validator uses.
+export { ACTION_KINDS, NODE_TYPES };
 
 /** A switch case: `label` + exactly one op key (or `default`). */
 export interface WfCase {
@@ -54,6 +62,18 @@ export interface WfNodeDef {
   prompt?: string;
   /** switch node: the ordered case list. */
   cases?: WfCase[];
+  /** if node: the optional single predicate (none = test non-empty). */
+  equals?: string;
+  notEquals?: string;
+  contains?: string;
+  matches?: string;
+  /** action node: notify | write_file | plan_phase + its fields. */
+  action?: string;
+  message?: string;
+  path?: string;
+  content?: string;
+  /** action "plan_phase": enter | exit. */
+  op?: string;
   [k: string]: unknown;
 }
 
@@ -94,6 +114,18 @@ export const SWITCH_OPS = [
   "matches",
 ] as const;
 export type SwitchOp = (typeof SWITCH_OPS)[number] | "default";
+
+/** The predicate an `if` node may carry — the same four operators a switch
+ *  case takes, plus "" meaning NO predicate (test non-empty-ness). */
+export const IF_OPS = SWITCH_OPS;
+/** "" = truthiness (no predicate). */
+export type IfOp = (typeof IF_OPS)[number] | "";
+
+/** The predicate an `if` node currently carries ("" = test non-empty). */
+export function ifPredicateOp(def: WfNodeDef | undefined): IfOp {
+  for (const op of IF_OPS) if (def && typeof def[op] === "string") return op;
+  return "";
+}
 
 /** The operator a case carries (a case has exactly one; `default` wins
  *  over the op keys, and a missing op reads as `equals` — same precedence
@@ -178,6 +210,12 @@ const NODE_DEFAULTS: Record<string, (type: string) => WfNodeDef> = {
     input: "",
     cases: [{ label: "default", default: true }],
   }),
+  // `if` is the two-label switch you actually want to write: an optional
+  // predicate, and outgoing edges labelled true/false. No cases array — the
+  // validator derives it (see desugarIf in _shared/workflow-def).
+  if: (type) => ({ type, input: "" }),
+  // The graph's side-effect primitive: one node, one effect.
+  action: (type) => ({ type, action: "notify", message: "" }),
 };
 
 /** Add a node of `type` with a fresh unique id (web addNode defaults). */
@@ -277,17 +315,33 @@ export function addEdge(
       label =
         branches.find((b) => !(used.get(b) ?? 0)) ?? branches[0] ?? "default";
     }
+    // Wiring out of an `if` attaches the next UNWIRED branch label: first
+    // wire "true", second "false" (the only two labels the validator lets an
+    // `if` carry) — the switch precedent one level down. Mirrors the web.
+    let ifLabel: string | undefined;
+    if (src.type === "if") {
+      const used = new Set(
+        d.edges
+          .filter(
+            (e) => e.from === from && typeof e.label === "string" && e.label,
+          )
+          .map((e) => e.label as string),
+      );
+      ifLabel = ["true", "false"].find((l) => !used.has(l));
+    }
+    const isBranch = isSwitch || ifLabel !== undefined;
+    const edgeLabel = isSwitch ? label : ifLabel;
     const dup = d.edges.some(
       (e) =>
         e.from === from &&
         e.to === to &&
-        (!isSwitch || (e.label ?? "") === (label ?? "")),
+        (!isBranch || (e.label ?? "") === (edgeLabel ?? "")),
     );
     if (dup) return res(d, false, "edge already exists");
     if (src.type === "gate" && d.edges.some((e) => e.from === from)) {
       return res(d, false, "gate nodes have exactly one outgoing edge");
     }
-    d.edges.push(isSwitch ? { from, to, label } : { from, to });
+    d.edges.push(isBranch ? { from, to, label: edgeLabel } : { from, to });
     return res(d, true);
   });
 }
@@ -362,6 +416,13 @@ const NODE_FIELDS: Record<string, "string" | "boolean"> = {
   prompt: "string",
   trim: "boolean",
   dropEmpty: "boolean",
+  // action node (variant + its per-variant fields; path is a LITERAL, not a
+  // template — the runner owns the cwd-boundary check).
+  action: "string",
+  message: "string",
+  path: "string",
+  content: "string",
+  op: "string",
 };
 
 /** Set one field of a node def (web onFieldInput: raw string, or the
@@ -456,6 +517,48 @@ export function setSwitchCaseValue(
     if (!c) return res(d, false, `no such case: ${String(caseIdx)}`);
     const op = switchCaseOp(c);
     if (op !== "default") c[op] = String(raw ?? "");
+    return res(d, true);
+  });
+}
+
+/**
+ * Set an `if` node's predicate operator (the TUI/web picker). The current
+ * value MOVES to the new operator; `""` (the "(truthiness)" entry) drops the
+ * predicate entirely, and switching TO a real operator from truthiness seeds
+ * an empty value. Mirrors setSwitchCaseOp's shape.
+ */
+export function setIfPredicateOp(
+  doc: WorkflowDoc,
+  nodeId: string,
+  op: IfOp,
+): EditResult {
+  return edit(doc, (d) => {
+    const def = d.nodes[nodeId];
+    if (!def || def.type !== "if")
+      return res(d, false, `no such if node: ${nodeId}`);
+    const prevOp = ifPredicateOp(def);
+    const prevVal = prevOp === "" ? "" : String(def[prevOp] ?? "");
+    for (const o of IF_OPS) delete def[o];
+    if (op !== "") def[op] = prevVal;
+    return res(d, true);
+  });
+}
+
+/** Set an `if` node's predicate value. With no operator selected there is
+ *  nothing to set — picking an operator is the precondition (the row shows
+ *  the current op in its label). */
+export function setIfPredicateValue(
+  doc: WorkflowDoc,
+  nodeId: string,
+  raw: string,
+): EditResult {
+  return edit(doc, (d) => {
+    const def = d.nodes[nodeId];
+    if (!def || def.type !== "if")
+      return res(d, false, `no such if node: ${nodeId}`);
+    const op = ifPredicateOp(def);
+    if (op === "") return res(d, false, "pick a predicate first");
+    def[op] = String(raw ?? "");
     return res(d, true);
   });
 }

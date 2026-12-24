@@ -1279,6 +1279,132 @@ describe("WorkflowEditorComponent (headless)", () => {
     expect(fakes.doneCalled()).toBe(0);
   });
 
+  it("edit phase: r refuses to run a saved doc with an action node", () => {
+    const fakes = makeFakes(tmp);
+    // An action's side effect belongs to the session: a notify the user
+    // should see, a plan-phase handoff that swaps the surface. Same stance
+    // as the gate refusal above.
+    const doc: WorkflowDoc = {
+      name: "actwf",
+      version: 1,
+      description: "action pre-flight",
+      args: {},
+      nodes: {
+        a: { type: "subagent", agent: "RESEARCH", task: "t" },
+        n: { type: "action", action: "notify", message: "done: {{a}}" },
+      },
+      edges: [{ from: "a", to: "n" }],
+    };
+    const c = openSaved(fakes, "actwf", doc);
+    c.handleInput("r");
+    expect((c as any).statusText).toMatch(/action node/);
+    expect((c as any).statusText).toMatch(/\/workflow actwf/);
+    expect((c as any).running).toBe(false);
+    expect(fakes.doneCalled()).toBe(0);
+  });
+
+  it("edit phase: an if node gets input + predicate rows; an if edge gets a true/false picker", () => {
+    const fakes = makeFakes(tmp);
+    const doc: WorkflowDoc = {
+      name: "ifwf",
+      version: 1,
+      description: "if editing",
+      args: {},
+      nodes: {
+        src: { type: "code", code: "(ctx) => 'go'" },
+        check: { type: "if", input: "{{src}}", contains: "go" },
+        yes: { type: "code", code: "(ctx) => 'Y'" },
+        no: { type: "code", code: "(ctx) => 'N'" },
+      },
+      edges: [
+        { from: "src", to: "check" },
+        { from: "check", to: "yes", label: "true" },
+        { from: "check", to: "no", label: "false" },
+      ],
+    };
+    const c = makeEditor(fakes, { phase: "edit", name: "ifwf", doc });
+    const rows = () =>
+      (c as any).rows.map(
+        (r: { id: string; label?: string; display?: () => string }) => ({
+          id: r.id,
+          label: r.label,
+          text: r.display ? r.display() : "",
+        }),
+      );
+    // List order: workflow, src, check → 2 down selects the if node.
+    c.render(120);
+    selectDown(c, 2);
+    c.render(120);
+    const byId = Object.fromEntries(rows().map((r) => [r.id, r]));
+    expect(byId["n.check.input"].label).toMatch(/input/);
+    expect(byId["n.check.input"].text).toBe("{{src}}");
+    expect(byId["n.check.predicate"].text).toBe("contains");
+    // The predicate's value row shows the CURRENT operator's value.
+    expect(byId["n.check.predicateValue"].text).toBe("go");
+    // No case list: the two arms are the labelled edges, said by a hint row.
+    expect(byId["n.check.if-hint"].label).toMatch(/true and false/);
+
+    // An if-sourced edge's label is the BRANCH: a picker of exactly the two
+    // labels the validator accepts (a switch's label stays free text).
+    let hops = 0;
+    while (
+      hops < 8 &&
+      !c.render(120).map(rightPane).join("\n").includes("check → yes")
+    ) {
+      selectDown(c, 1);
+      hops += 1;
+    }
+    c.render(120);
+    const labelRow = (c as any).rows.find((r: { id: string }) =>
+      r.id.endsWith(".label"),
+    );
+    expect(labelRow).toBeDefined();
+    expect(labelRow.kind).toBe("picker");
+    expect(labelRow.options()).toEqual(["(none\u2026)", "true", "false"]);
+    expect(labelRow.display()).toBe("true");
+  });
+
+  it("edit phase: an action node composes only the active variant's rows", () => {
+    const fakes = makeFakes(tmp);
+    const doc: WorkflowDoc = {
+      name: "actdocwf",
+      version: 1,
+      description: "action editing",
+      args: {},
+      nodes: {
+        a: { type: "code", code: "(ctx) => 'x'" },
+        w: {
+          type: "action",
+          action: "write_file",
+          path: "plans/x.md",
+          content: "{{a}}",
+        },
+      },
+      edges: [{ from: "a", to: "w" }],
+    };
+    const c = makeEditor(fakes, { phase: "edit", name: "actdocwf", doc });
+    c.render(120);
+    selectDown(c, 2); // workflow, a, w → the action node
+    c.render(120);
+    const rows = (c as any).rows as Array<{
+      id: string;
+      display?: () => string;
+      options?: () => string[];
+    }>;
+    const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+    expect(byId["n.w.action"].options()).toEqual([
+      "notify",
+      "write_file",
+      "plan_phase",
+    ]);
+    expect(byId["n.w.path"].display()).toBe("plans/x.md");
+    expect(byId["n.w.content"].display()).toBe("{{a}}");
+    // The plan_phase-only `op` row is NOT composed for a write_file variant.
+    expect(byId["n.w.op"]).toBeUndefined();
+    // Neither is another variant's message field.
+    expect(byId["n.w.message"]).toBeUndefined();
+  });
+
   it("edit phase: re-opening a live-edited multi-line field keeps the previous edit (data loss)", () => {
     const fakes = makeFakes(tmp);
     const c = makeEditor(fakes, { phase: "edit", name: "wf", doc: validDoc() });

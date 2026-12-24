@@ -38,6 +38,8 @@ import {
   splitValue,
   starterTemplates,
   triageTemplate,
+  desugarIf,
+  deepPlanLiteTemplate,
   unknownTemplateRefs,
   validateWorkflow,
   workflowScope,
@@ -885,9 +887,13 @@ describe("starter templates", () => {
   it("triage passes validation (switch + labeled edges)", () => {
     expect(validateWorkflow(triageTemplate()).ok).toBe(true);
   });
-  it("starterTemplates() returns all three and they validate", () => {
+  it("deep-plan-lite passes validation (write_file + notify tail on a real graph)", () => {
+    expect(validateWorkflow(deepPlanLiteTemplate()).ok).toBe(true);
+  });
+  it("starterTemplates() returns all four and they validate", () => {
     const t = starterTemplates();
     expect(Object.keys(t).sort()).toEqual([
+      "deep-plan-lite",
       "plan-dual-review-final",
       "split-review",
       "triage",
@@ -1083,6 +1089,334 @@ describe("switch nodes + labeled edges", () => {
     const r = unwrap(validateWorkflow(doc));
     expect(r.ok).toBe(false);
     expect(r.errors.join()).toContain("unknown template reference");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// if nodes (authoring sugar for a two-label switch) + action nodes
+// ---------------------------------------------------------------------------
+
+/** `src` (code) → `f` (the node under test) → two code sinks, so an `if`'
+ *  true/false labels have somewhere to go. */
+function branchDoc(nodeDef) {
+  return {
+    name: "if-doc",
+    nodes: {
+      src: { type: "code", code: "(ctx) => 'x'" },
+      f: nodeDef,
+      yes: { type: "code", code: "(ctx) => 'yes'" },
+      no: { type: "code", code: "(ctx) => 'no'" },
+    },
+    edges: [
+      { from: "src", to: "f" },
+      { from: "f", to: "yes", label: "true" },
+      { from: "f", to: "no", label: "false" },
+    ],
+  };
+}
+
+const ifDef = (extra = {}) => ({ type: "if", input: "{{src}}", ...extra });
+
+describe("desugarIf", () => {
+  it("maps every predicate onto the true case, with false as the default", () => {
+    for (const op of ["equals", "notEquals", "contains", "matches"]) {
+      const out = unwrap(desugarIf(branchDoc(ifDef({ [op]: "v" }))));
+      expect(out.nodes.f).toEqual({
+        type: "switch",
+        input: "{{src}}",
+        cases: [
+          { label: "true", [op]: "v" },
+          { label: "false", default: true },
+        ],
+      });
+    }
+  });
+
+  it('no predicate ⇒ truthiness (notEquals "" == non-empty)', () => {
+    const out = unwrap(desugarIf(branchDoc(ifDef())));
+    expect(out.nodes.f.cases[0]).toEqual({ label: "true", notEquals: "" });
+  });
+
+  it("leaves a switch-only doc byte-identical (same object, no copy)", () => {
+    const doc = switchDoc();
+    expect(desugarIf(doc)).toBe(doc);
+  });
+
+  it("is idempotent and never mutates its input", () => {
+    const doc = branchDoc(ifDef({ equals: "x" }));
+    const once = unwrap(desugarIf(doc));
+    expect(desugarIf(once)).toBe(once);
+    expect(doc.nodes.f).toEqual(ifDef({ equals: "x" })); // untouched
+  });
+
+  it("a doc whose input is not an object passes through", () => {
+    for (const v of [null, 7, "x", []]) expect(desugarIf(v)).toBe(v);
+  });
+});
+
+describe("if nodes (validator)", () => {
+  it("accepts a well-formed if", () => {
+    expect(validateWorkflow(branchDoc(ifDef())).ok).toBe(true);
+  });
+
+  it("reports the accepted form as an ordinary switch", () => {
+    const r = unwrap(validateWorkflow(branchDoc(ifDef({ equals: "x" }))));
+    expect(r.ok).toBe(true);
+    expect(r.workflow.nodes.f.type).toBe("switch");
+  });
+
+  it("keeps the author's `if` in the caller's document (save-path contract)", () => {
+    const doc = branchDoc(ifDef({ equals: "x" }));
+    validateWorkflow(doc);
+    expect(doc.nodes.f.type).toBe("if");
+  });
+
+  it("round-trips through disk: the FILE says if, the runner's copy says switch", () => {
+    const branches = branchDoc(ifDef({ contains: "x" }));
+    const doc = baseDoc({
+      name: "if-round-trip",
+      nodes: branches.nodes,
+      edges: branches.edges,
+    });
+    expect(saveWorkflow(tmp, doc).ok).toBe(true);
+    const loaded = /** @type {any} */ (loadWorkflow(tmp, "if-round-trip"));
+    expect(loaded.nodes.f.type).toBe("if");
+    const v = unwrap(validateWorkflow(loaded));
+    expect(v.ok).toBe(true);
+    expect(v.workflow.nodes.f.type).toBe("switch");
+  });
+
+  it.each([
+    ["missing input", () => ({ type: "if" }), 'requires a non-empty "input"'],
+    [
+      "two predicates",
+      () => ifDef({ equals: "a", contains: "b" }),
+      "takes at most one predicate",
+    ],
+    [
+      "non-string predicate",
+      () => ifDef({ equals: 7 }),
+      '"equals" must be a string',
+    ],
+    [
+      "invalid regex predicate",
+      () => ifDef({ matches: "[unclosed" }),
+      "invalid regex",
+    ],
+    ["explicit cases", () => ifDef({ cases: [] }), '"cases" is implicit'],
+  ])("rejects an if with %s", (_label, def, needle) => {
+    const r = unwrap(validateWorkflow(branchDoc(def())));
+    expect(r.ok).toBe(false);
+    expect(r.errors.join()).toContain(needle);
+  });
+
+  it.each([
+    [
+      "an extra label",
+      (d) => (d.edges[1].label = "yes"),
+      'outgoing edge label "yes" must be "true" or "false"',
+    ],
+    [
+      "a duplicate label",
+      (d) => (d.edges[2].label = "true"),
+      'duplicate "true" outgoing edge',
+    ],
+    [
+      "a missing label",
+      (d) => d.edges.splice(2, 1),
+      'must have an outgoing edge labeled "false"',
+    ],
+    [
+      "three outgoing edges",
+      (d) => {
+        d.nodes.extra = { type: "code", code: "(ctx) => 1" };
+        d.edges.push({ from: "f", to: "extra", label: "true" });
+      },
+      "exactly two outgoing edges",
+    ],
+    [
+      "a map input",
+      (d) => (d.edges[0].kind = "map"),
+      'cannot take a "map" input',
+    ],
+  ])("rejects an if with %s", (_label, mutate, needle) => {
+    const doc = branchDoc(ifDef());
+    mutate(doc);
+    const r = unwrap(validateWorkflow(doc));
+    expect(r.ok).toBe(false);
+    expect(r.errors.join()).toContain(needle);
+  });
+
+  it("phrases an if's errors with the word if, never switch", () => {
+    const doc = branchDoc({ type: "if" });
+    doc.edges.splice(2, 1);
+    const r = unwrap(validateWorkflow(doc));
+    expect(r.ok).toBe(false);
+    expect(r.errors.join()).not.toMatch(/switch/);
+  });
+
+  it("checks the if's input template for unknown refs", () => {
+    const r = unwrap(
+      validateWorkflow(branchDoc(ifDef({ input: "{{ghost}}" }))),
+    );
+    expect(r.ok).toBe(false);
+    expect(r.errors.join()).toContain("unknown template reference");
+  });
+});
+
+describe("action nodes (validator)", () => {
+  const act = (def, extraEdges = []) => ({
+    name: "act",
+    nodes: {
+      src: { type: "code", code: "(ctx) => 'x'" },
+      a: def,
+    },
+    edges: [{ from: "src", to: "a" }, ...extraEdges],
+  });
+
+  it("accepts each variant", () => {
+    expect(
+      validateWorkflow(
+        act({ type: "action", action: "notify", message: "hi {{src}}" }),
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateWorkflow(
+        act({
+          type: "action",
+          action: "write_file",
+          path: "out.md",
+          content: "{{src}}",
+        }),
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateWorkflow(
+        act({ type: "action", action: "plan_phase", op: "enter" }),
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateWorkflow(
+        act({ type: "action", action: "plan_phase", op: "exit" }),
+      ).ok,
+    ).toBe(true);
+  });
+
+  it("rejects an unknown action", () => {
+    const r = unwrap(validateWorkflow(act({ type: "action", action: "nope" })));
+    expect(r.ok).toBe(false);
+    expect(r.errors.join()).toContain("notify | write_file | plan_phase");
+  });
+
+  it.each([
+    [
+      "notify without a message",
+      { type: "action", action: "notify" },
+      'requires a non-empty "message"',
+    ],
+    [
+      "notify with an empty message",
+      { type: "action", action: "notify", message: "" },
+      'requires a non-empty "message"',
+    ],
+    [
+      "write_file without content",
+      { type: "action", action: "write_file", path: "a" },
+      'requires a string "content"',
+    ],
+    [
+      "write_file with a non-string path",
+      { type: "action", action: "write_file", path: 7, content: "" },
+      'requires a string "path"',
+    ],
+    [
+      "plan_phase without op",
+      { type: "action", action: "plan_phase" },
+      'requires "op"',
+    ],
+    [
+      "plan_phase with a bad op",
+      { type: "action", action: "plan_phase", op: "maybe" },
+      'requires "op"',
+    ],
+  ])("rejects %s", (_label, def, needle) => {
+    const r = unwrap(validateWorkflow(act(def)));
+    expect(r.ok).toBe(false);
+    expect(r.errors.join()).toContain(needle);
+  });
+
+  it("an EMPTY write_file path is a runtime problem, not a validation error", () => {
+    expect(
+      validateWorkflow(
+        act({ type: "action", action: "write_file", path: "", content: "x" }),
+      ).ok,
+    ).toBe(true);
+  });
+
+  it("an escaping write_file path validates (the runtime owns the cwd check)", () => {
+    expect(
+      validateWorkflow(
+        act({
+          type: "action",
+          action: "write_file",
+          path: "../escape.md",
+          content: "x",
+        }),
+      ).ok,
+    ).toBe(true);
+  });
+
+  it("checks unknown refs in message and content", () => {
+    const r1 = unwrap(
+      validateWorkflow(
+        act({ type: "action", action: "notify", message: "{{ghost}}" }),
+      ),
+    );
+    expect(r1.errors.join()).toContain("unknown template reference");
+    const r2 = unwrap(
+      validateWorkflow(
+        act({
+          type: "action",
+          action: "write_file",
+          path: "a.md",
+          content: "{{ghost}}",
+        }),
+      ),
+    );
+    expect(r2.errors.join()).toContain("unknown template reference");
+  });
+
+  it("allows the map refs in a map-target action's template", () => {
+    const doc = {
+      name: "act-map",
+      nodes: {
+        src: { type: "split", input: "code1", delimiter: "," },
+        code1: { type: "code", code: "(ctx) => ['a','b']" },
+        a: {
+          type: "action",
+          action: "notify",
+          message: "{{item}} {{index}}/{{count}}",
+        },
+      },
+      edges: [
+        { from: "code1", to: "src" },
+        { from: "src", to: "a", kind: "map" },
+      ],
+    };
+    expect(validateWorkflow(doc).ok).toBe(true);
+  });
+
+  it("write_file.path is NOT a template field (no refs checked)", () => {
+    expect(
+      validateWorkflow(
+        act({
+          type: "action",
+          action: "write_file",
+          path: "{{ghost}}.md",
+          content: "x",
+        }),
+      ).ok,
+    ).toBe(true);
   });
 });
 

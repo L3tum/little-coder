@@ -80,6 +80,15 @@ better than an env var: it's per-user or per-repo instead of per-shell.
   does not see it — per-repo settings (`security.prefixes`, model profiles, the
   `token_limit_auto_continue` opt-out) stay off until the project is
   persistedly trusted (`/trust`) or a new session starts.
+- **A workflow's `action` `write_file` node bypasses the tool-level write
+  guard.** It is the runner writing the file inside the owner process, not a
+  tool call, so the tool-level write permission check never sees it. The
+  boundary is enforced at run time instead: the path is an author-written
+  literal (never a template), resolved against the run's `cwd` (or `~/`), and
+  refused if `..` traversal, an absolute path outside those bounds, or a
+  symlink resolving outside them. Same trusted-author stance as a `code`
+  node's `vm` boundary — hygiene against a sloppy path, not a sandbox against
+  a chosen one.
 - **Project-scope workflows are gated by the same project trust.** A repo's
   `.little-coder/workflows/*.json` executes code in the owner process (code
   nodes) and registers command/tool bindings at load, so an untrusted

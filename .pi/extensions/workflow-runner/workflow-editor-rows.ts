@@ -18,7 +18,10 @@
 
 import type { AgentConfig } from "../subagent/api.js";
 import {
+  ACTION_KINDS,
+  IF_OPS,
   SWITCH_OPS,
+  ifPredicateOp,
   renameArg,
   renameNode,
   setArgField,
@@ -27,12 +30,15 @@ import {
   setEdgeKind,
   setEdgeLabel,
   setEdgeLimit,
+  setIfPredicateOp,
+  setIfPredicateValue,
   setNodeField,
   setSwitchCaseLabel,
   setSwitchCaseOp,
   setSwitchCaseValue,
   switchCaseOp,
   type EditResult,
+  type IfOp,
   type SwitchOp,
   type WfCase,
   type WfEdge,
@@ -541,6 +547,140 @@ export function switchCaseValueRow(
   };
 }
 
+/**
+ * if node: the value to test. The outgoing edges are labelled `true`/`false`
+ * (the validator enforces exactly those two), so the two labelled edge rows
+ * ARE the branches — no case list to author here.
+ */
+export function ifInputRow(ctx: RowDocAccess, nodeId: string): Row {
+  return {
+    id: `n.${nodeId}.input`,
+    kind: "editor",
+    label: "input (value to test)",
+    focusable: true,
+    hint: `refs: ${
+      refsFor(ctx.doc(), nodeId)
+        .map((r) => `{{${r}}}`)
+        .join(" ") || "(none wired yet)"
+    }`,
+    display: () => String(ctx.doc().nodes?.[nodeId]?.input ?? ""),
+    applyText: (v) => {
+      const r = setNodeField(ctx.doc(), nodeId, "input", v);
+      ctx.setDoc(r.doc);
+      return { changed: r.changed, error: r.error };
+    },
+  };
+}
+
+/** if node: the predicate operator ("" = test non-empty). */
+export function ifPredicateOpRow(ctx: RowDocAccess, nodeId: string): Row {
+  const TRUTHY = "(truthiness: non-empty)";
+  return {
+    id: `n.${nodeId}.predicate`,
+    kind: "picker",
+    label: "predicate",
+    focusable: true,
+    display: () => ifPredicateOp(ctx.doc().nodes?.[nodeId]) || TRUTHY,
+    options: () => [TRUTHY, ...IF_OPS],
+    applyText: (v) => {
+      const r = setIfPredicateOp(
+        ctx.doc(),
+        nodeId,
+        v === TRUTHY ? "" : (v as IfOp),
+      );
+      ctx.setDoc(r.doc);
+      return { changed: r.changed, error: r.error };
+    },
+  };
+}
+
+/** if node: the predicate's value (only meaningful once an op is picked). */
+export function ifPredicateValueRow(ctx: RowDocAccess, nodeId: string): Row {
+  return {
+    id: `n.${nodeId}.predicateValue`,
+    kind: "input",
+    label: `value (${ifPredicateOp(ctx.doc().nodes?.[nodeId]) || "equals"})`,
+    focusable: true,
+    display: () => {
+      const def = ctx.doc().nodes?.[nodeId];
+      const op = ifPredicateOp(def);
+      return op === "" ? "" : String(def?.[op] ?? "");
+    },
+    applyText: (v) => {
+      const r = setIfPredicateValue(ctx.doc(), nodeId, v);
+      ctx.setDoc(r.doc);
+      return { changed: r.changed, error: r.error };
+    },
+  };
+}
+
+/** action node: the variant picker. Switching variants leaves the other
+ *  variants' fields in the def (harmless — the validator checks the ACTIVE
+ *  variant's fields only, and the runner reads the same field). */
+export function actionKindRow(ctx: RowDocAccess, nodeId: string): Row {
+  return {
+    id: `n.${nodeId}.action`,
+    kind: "picker",
+    label: "action",
+    focusable: true,
+    display: () => String(ctx.doc().nodes?.[nodeId]?.action ?? ACTION_KINDS[0]),
+    options: () => [...ACTION_KINDS],
+    applyText: (v) => {
+      const r = setNodeField(ctx.doc(), nodeId, "action", v);
+      ctx.setDoc(r.doc);
+      return { changed: r.changed, error: r.error };
+    },
+  };
+}
+
+/** action node: one text field (message / path / content). `editor` rows are
+ *  multi-line in the inspector, which is what `content` needs. */
+export function actionFieldRow(
+  ctx: RowDocAccess,
+  nodeId: string,
+  field: "message" | "path" | "content",
+  label: string,
+  hint?: string,
+): Row {
+  const multiline = field !== "path";
+  return {
+    id: `n.${nodeId}.${field}`,
+    kind: multiline ? "editor" : "input",
+    label,
+    focusable: true,
+    hint,
+    display: () => String(ctx.doc().nodes?.[nodeId]?.[field] ?? ""),
+    applyText: (v) => {
+      const r = setNodeField(ctx.doc(), nodeId, field, v);
+      ctx.setDoc(r.doc);
+      return { changed: r.changed, error: r.error };
+    },
+  };
+}
+
+/** action plan_phase: enter / exit. */
+export function actionOpRow(ctx: RowDocAccess, nodeId: string): Row {
+  return {
+    id: `n.${nodeId}.op`,
+    kind: "picker",
+    label: "op",
+    focusable: true,
+    display: () =>
+      ctx.doc().nodes?.[nodeId]?.op === "exit" ? "exit" : "enter",
+    options: () => ["enter", "exit"],
+    applyText: (v) => {
+      const r = setNodeField(
+        ctx.doc(),
+        nodeId,
+        "op",
+        v === "exit" ? "exit" : "enter",
+      );
+      ctx.setDoc(r.doc);
+      return { changed: r.changed, error: r.error };
+    },
+  };
+}
+
 export function nodeRenameRow(ctx: RowDocAccess, nodeId: string): Row {
   return {
     id: `n.${nodeId}.id`,
@@ -611,15 +751,32 @@ export function edgeLimitRow(
   };
 }
 
-export function edgeLabelRow(ctx: RowDocAccess, idx: number): Row {
+/**
+ * A branch edge's label. For a `switch` it is free text (any case label);
+ * for an `if` the label IS the branch, so `branchLabels` (true/false) turns
+ * it into a picker — the only two values the validator accepts.
+ */
+export function edgeLabelRow(
+  ctx: RowDocAccess,
+  idx: number,
+  branchLabels?: string[],
+): Row {
+  const NONE = "(none\u2026)";
   return {
     id: `e.${idx}.label`,
-    kind: "input",
-    label: "case label",
+    kind: branchLabels ? "picker" : "input",
+    label: branchLabels ? "branch" : "case label",
     focusable: true,
-    display: () => String((ctx.doc().edges ?? [])[idx]?.label ?? ""),
+    display: () =>
+      String((ctx.doc().edges ?? [])[idx]?.label ?? "") ||
+      (branchLabels ? NONE : ""),
+    options: branchLabels ? () => [NONE, ...branchLabels] : undefined,
     applyText: (v) => {
-      const r = setEdgeLabel(ctx.doc(), idx, v);
+      const r = setEdgeLabel(
+        ctx.doc(),
+        idx,
+        v === NONE ? "" : branchLabels?.includes(v) ? v : v,
+      );
       ctx.setDoc(r.doc);
       return { changed: r.changed, error: r.error };
     },

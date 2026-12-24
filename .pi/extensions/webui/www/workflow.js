@@ -234,12 +234,18 @@ function drawWires() {
       const mx = (x1 + x2) / 2;
       const cls = "wf-wire" + (state.selectedEdge === i ? " wire-active" : "");
       const isMap = e.kind === "map";
-      const label = typeof e.label === "string" && e.label ? e.label : "";
+      const srcDef = (state.doc.nodes || {})[e.from];
+      const srcType = srcDef && srcDef.type;
+      const isBranch = srcType === "switch" || srcType === "if";
+      const rawLabel = typeof e.label === "string" && e.label ? e.label : "";
+      // An `if` edge the user has not labelled yet still gets a name — the
+      // branch it leads to — so the graph shows both arms immediately.
+      const label = rawLabel || (srcType === "if" ? String(e.to || "") : "");
       const labelEl = label
         ? `<text class="wf-wire-label" x="${mx}" y="${(y1 + y2) / 2 - 6}" text-anchor="middle">${esc(label)}</text>`
         : "";
       return (
-        `<path class="${cls}${isMap ? " wire-map" : ""}" data-edge="${i}" ` +
+        `<path class="${cls}${isMap ? " wire-map" : ""}${isBranch ? " wire-branch" : ""}" data-edge="${i}" ` +
         `d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}"/>` +
         labelEl
       );
@@ -350,6 +356,55 @@ function nodeInspector(id) {
       <label>Prompt (shown to the user together with the gated value — one outgoing edge, the approve path)</label>
       ${chipHtml(refChips(id))}
       <textarea data-field="prompt" rows="4" placeholder="Approve this?">${esc(def.prompt || "")}</textarea>`;
+  } else if (t === "if") {
+    const op = ifOpOf(def);
+    const opOpts = [["", "(truthiness: non-empty)"]]
+      .concat(IF_OPS.map((o) => [o, o]))
+      .map(
+        ([v, label]) =>
+          `<option value="${esc(v)}"${v === op ? " selected" : ""}>${esc(label)}</option>`,
+      )
+      .join("");
+    fields = `
+      <label>Value to test ({{ref}} chip; evaluated at run time)</label>
+      ${chipHtml(refChips(id))}
+      <textarea data-field="input" rows="2" placeholder="e.g. {{status}}">${esc(def.input || "")}</textarea>
+      <label>Predicate (no predicate = test non-empty)</label>
+      <select data-field="ifOp">${opOpts}</select>
+      ${
+        op === ""
+          ? ""
+          : `<label>Compare against</label>
+             <input type="text" data-field="${esc(op)}" value="${esc(def[op] || "")}" spellcheck="false" />`
+      }
+      <div class="wf-muted">wire two edges out of this node, labelled <code>true</code> and <code>false</code></div>`;
+  } else if (t === "action") {
+    const kind = def.action || "notify";
+    const kindOpts = ACTION_KINDS.map(
+      (a) =>
+        `<option value="${esc(a)}"${a === kind ? " selected" : ""}>${esc(a)}</option>`,
+    ).join("");
+    const body =
+      kind === "notify"
+        ? `<label>Message ({{ref}} chips)</label>
+           ${chipHtml(refChips(id))}
+           <textarea data-field="message" rows="3" placeholder="Review is done: {{reviewer}}">${esc(def.message || "")}</textarea>`
+        : kind === "write_file"
+          ? `<label>Path (literal — NOT a template; relative to the working directory, or ~)</label>
+             <input type="text" data-field="path" value="${esc(def.path || "")}" spellcheck="false" placeholder="plans/report.md" />
+             <label>Content ({{ref}} chips)</label>
+             ${chipHtml(refChips(id))}
+             <textarea data-field="content" rows="8" spellcheck="false" placeholder="# Report\n\n{{writer}}">${esc(def.content || "")}</textarea>`
+          : `<label>Operation</label>
+             <select data-field="op">
+               <option value="enter"${def.op !== "exit" ? " selected" : ""}>enter</option>
+               <option value="exit"${def.op === "exit" ? " selected" : ""}>exit</option>
+             </select>
+             <div class="wf-muted">Plannotator's planning phase. A run that enters always leaves it when it ends.</div>`;
+    fields = `
+      <label>Kind</label>
+      <select data-field="action">${kindOpts}</select>
+      ${body}`;
   } else if (t === "switch") {
     fields = `
       <label>Value to switch on ({{ref}} chip; evaluated at run time)</label>
@@ -384,6 +439,7 @@ function edgeInspector(idx) {
   const e = (state.doc.edges || [])[idx] || {};
   const src = state.doc.nodes[e.from];
   const isSwitch = !!src && src.type === "switch";
+  const isIf = !!src && src.type === "if";
   const kindOpts = `
     <option value="normal"${e.kind !== "map" ? " selected" : ""}>normal</option>
     <option value="map"${e.kind === "map" ? " selected" : ""}>map (fan-out)</option>`;
@@ -395,7 +451,14 @@ function edgeInspector(idx) {
       isSwitch
         ? `<label>Case label (the case that takes this edge; must be a case label of the switch)</label>
            <input type="text" data-field="label" value="${esc(e.label || "")}" spellcheck="false" />`
-        : ""
+        : isIf
+          ? `<label>Branch (an if node has exactly two outgoing edges: true and false)</label>
+             <select data-field="label">
+               <option value=""${!e.label ? " selected" : ""}>(none…)</option>
+               <option value="true"${e.label === "true" ? " selected" : ""}>true</option>
+               <option value="false"${e.label === "false" ? " selected" : ""}>false</option>
+             </select>`
+          : ""
     }
     ${
       e.kind === "map"
@@ -422,7 +485,16 @@ function workflowInspector() {
       </div>`;
     })
     .join("");
-  const nodeTypes = ["subagent", "code", "split", "join", "switch", "gate"];
+  const nodeTypes = [
+    "subagent",
+    "code",
+    "split",
+    "join",
+    "switch",
+    "if",
+    "gate",
+    "action",
+  ];
   return `
     <h3>Workflow ${state.name ? "“" + esc(state.name) + "”" : "(unnamed)"}</h3>
     <div class="wf-muted" style="margin-bottom:8px">${esc(state.dir || "no dir")} — saves to project scope</div>
@@ -478,7 +550,11 @@ function addNode(type) {
                   input: "",
                   cases: [{ label: "default", default: true }],
                 }
-              : { type, prompt: "" };
+              : type === "if"
+                ? { type, input: "" }
+                : type === "action"
+                  ? { type, action: "notify", message: "" }
+                  : { type, prompt: "" };
   state.doc.nodes = state.doc.nodes || {};
   state.doc.nodes[id] = def;
   state.selectedNode = id;
@@ -551,12 +627,23 @@ function addEdge(from, to) {
     label =
       branches.find((b) => !(used.get(b) ?? 0)) ?? branches[0] ?? "default";
   }
-  const labelKey = isSwitch ? label : undefined;
+  // Wiring out of an `if` attaches the next UNWIRED branch label: the first
+  // wire becomes "true", the second "false" (the only two labels the
+  // validator accepts), so a freshly wired if reads as a branch immediately.
+  let ifLabel;
+  if (src && src.type === "if") {
+    const used = new Set(
+      edges.filter((e) => e.from === from && e.label).map((e) => e.label),
+    );
+    ifLabel = ["true", "false"].find((l) => !used.has(l));
+  }
+  const isBranch = isSwitch || !!ifLabel;
+  const labelKey = isSwitch ? label : ifLabel;
   const dup = edges.some(
     (e) =>
       e.from === from &&
       e.to === to &&
-      (!isSwitch || (e.label ?? "") === labelKey),
+      (!isBranch || (e.label ?? "") === labelKey),
   );
   if (dup) return;
   // gate: exactly one outgoing edge (validator enforces; UI enforces early
@@ -569,7 +656,7 @@ function addEdge(from, to) {
     flash("gate nodes have exactly one outgoing edge");
     return;
   }
-  edges.push(isSwitch ? { from, to, label: labelKey } : { from, to });
+  edges.push(isBranch ? { from, to, label: labelKey } : { from, to });
   state.selectedEdge = edges.length - 1;
   state.selectedNode = null;
   afterChange();
@@ -585,6 +672,34 @@ function deleteEdge(idx) {
 
 /** Case operator precedence for display (a case has exactly one). */
 const CASE_OPS = ["equals", "notEquals", "contains", "matches"];
+
+// The `if` node's predicate operators — the same four a switch case takes
+// (mirrors IF_OPS in _shared/workflow-def).
+const IF_OPS = CASE_OPS;
+// The `action` node's variants (mirrors ACTION_KINDS in _shared/workflow-def).
+const ACTION_KINDS = ["notify", "write_file", "plan_phase"];
+
+/** The predicate an `if` node carries ("" = test non-empty). */
+function ifOpOf(def) {
+  for (const op of IF_OPS) if (typeof def?.[op] === "string") return op;
+  return "";
+}
+
+/**
+ * Pick an `if` node's predicate operator: the current value MOVES to the new
+ * operator (mirrors the TUI's setIfPredicateOp) and "" (truthiness) drops the
+ * predicate entirely. Re-renders so the value field appears/disappears — the
+ * def is NEVER re-keyed, so the inspector never re-renders mid-keystroke.
+ */
+function setIfOp(nodeId, op) {
+  const def = (state.doc.nodes || {})[nodeId];
+  if (!def || def.type !== "if") return;
+  const prevOp = ifOpOf(def);
+  const prevVal = prevOp === "" ? "" : String(def[prevOp] || "");
+  for (const o of IF_OPS) delete def[o];
+  if (op !== "") def[op] = prevVal;
+  afterChange();
+}
 
 function caseOp(c) {
   if (c && c.default === true) return "default";
@@ -1010,7 +1125,11 @@ function onFieldInput(t) {
     if (def) {
       const f = t.dataset.field;
       if (f === "trim" || f === "dropEmpty") def[f] = t.checked;
-      else if (f === "limit") {
+      else if (f === "ifOp") {
+        // Moves the predicate value between operator keys and re-renders.
+        setIfOp(state.selectedNode, t.value);
+        return;
+      } else if (f === "limit") {
         // (edge field — handled below)
       } else def[f] = t.value;
       scheduleValidate();

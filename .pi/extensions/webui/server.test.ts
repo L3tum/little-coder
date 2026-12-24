@@ -4106,6 +4106,7 @@ describe("workflow ops", () => {
       const r = await postOps(base, { op: "workflow.templates" });
       expect(r.status).toBe(200);
       expect(Object.keys(r.body.templates).sort()).toEqual([
+        "deep-plan-lite",
         "plan-dual-review-final",
         "split-review",
         "triage",

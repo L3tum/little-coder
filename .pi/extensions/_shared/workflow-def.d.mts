@@ -26,8 +26,10 @@ export const WORKFLOW_NAME_RE: RegExp;
  * filename-safe lowercase identifiers, no length cap.
  */
 export const WORKFLOW_BINDING_NAME_RE: RegExp;
-/** The MVP node types. */
+/** The node types the format understands. */
 export const NODE_TYPES: string[];
+/** The `action` node's three variants. */
+export const ACTION_KINDS: ["notify", "write_file", "plan_phase"];
 
 /** True when `name` is a valid workflow name. */
 export function isValidWorkflowName(name: unknown): boolean;
@@ -114,6 +116,19 @@ export function validateWorkflow(
   doc: unknown,
   limits?: { maxFanOut?: number },
 ): WorkflowValidationResult;
+
+/**
+ * Rewrite every `if` node into the two-label `switch` it means (`true` = the
+ * node's single predicate, or `notEquals: ""` — non-empty — when it carries
+ * none; `false` = the `default` case). `validateWorkflow` applies this to the
+ * copy it RETURNS, so the runner executes an ordinary switch while the
+ * on-disk document and both editors keep `type: "if"`.
+ *
+ * Returns `doc` itself (no copy at all) when it contains no `if` node: the
+ * function is idempotent on a switch-only document and never mutates its
+ * input.
+ */
+export function desugarIf<T>(doc: T): T;
 
 // ---------------------------------------------------------------------------
 // Split / join pure semantics
@@ -216,6 +231,7 @@ export function deleteWorkflow(
 export function splitReviewTemplate(): Record<string, unknown>;
 export function planDualReviewFinalTemplate(): Record<string, unknown>;
 export function triageTemplate(): Record<string, unknown>;
+export function deepPlanLiteTemplate(): Record<string, unknown>;
 export function starterTemplates(): Record<string, Record<string, unknown>>;
 export interface CodeSnippet {
   id: string;

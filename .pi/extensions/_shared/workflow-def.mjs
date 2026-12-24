@@ -89,7 +89,7 @@ export const WORKFLOW_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
  */
 export const WORKFLOW_BINDING_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
 
-/** The set of node types the MVP understands. */
+/** The set of node types the format understands. */
 export const NODE_TYPES = [
   "subagent",
   "code",
@@ -97,10 +97,22 @@ export const NODE_TYPES = [
   "join",
   "gate",
   "switch",
+  "if",
+  "action",
 ];
 
 /** The node types that can PRODUCE a string[] (the only legal map sources). */
 const MAP_SOURCE_TYPES = new Set(["split", "code"]);
+
+/** The comparison operators an `if` node may carry (same four a switch case
+ *  takes; an `if` with none tests non-empty-ness). */
+const IF_OPS = ["equals", "notEquals", "contains", "matches"];
+
+/** The ONLY two labels an `if` node's outgoing edges may carry. */
+const IF_LABELS = ["true", "false"];
+
+/** The `action` node's variants. */
+export const ACTION_KINDS = ["notify", "write_file", "plan_phase"];
 
 // ---------------------------------------------------------------------------
 // Name sanitization
@@ -294,6 +306,159 @@ export function unknownTemplateRefs(template, args, inputs, mapMode) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Rewrite every `if` node into the two-label `switch` it means.
+ *
+ * `if` is AUTHORING SUGAR, not a second execution path: the on-disk document
+ * and both editors keep `type: "if"` (the word the author wants to write),
+ * while `validateWorkflow` returns this desugared copy and the runner
+ * executes that copy — so every switch site in the runner (dispatch, prune,
+ * seed re-derivation, map suppression, chosen-branch bookkeeping) and the
+ * validator's own "only switch outputs may carry a label" rule keep working
+ * untouched.
+ *
+ * Predicate mapping (identical to what `switchEval` already does):
+ *   { input, equals: "x" }      → case { label: "true", equals: "x" }
+ *   { input }                   → case { label: "true", notEquals: "" }
+ * (`notEquals: ""` IS "non-empty", i.e. plain truthiness on a trimmed value.)
+ * The false branch is always the switch's `default` case, so it needs no
+ * operator of its own.
+ *
+ * @param {any} doc any workflow document
+ * @returns {any} `doc` itself when it holds no `if` node (byte-identical
+ *   result on a switch-only doc — this function is idempotent and never
+ *   deep-copies unnecessarily), else a shallow copy with `nodes` replaced.
+ */
+export function desugarIf(doc) {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return doc;
+  const nodes = doc.nodes;
+  if (!nodes || typeof nodes !== "object" || Array.isArray(nodes)) return doc;
+  let touched = false;
+  /** @type {Record<string, any>} */
+  const outNodes = {};
+  for (const [id, def] of Object.entries(nodes)) {
+    if (
+      def &&
+      typeof def === "object" &&
+      !Array.isArray(def) &&
+      def.type === "if"
+    ) {
+      touched = true;
+      outNodes[id] = ifNodeToSwitch(def);
+    } else {
+      outNodes[id] = def;
+    }
+  }
+  return touched ? { ...doc, nodes: outNodes } : doc;
+}
+
+/** One `if` node def → one `switch` node def (see desugarIf). */
+function ifNodeToSwitch(def) {
+  const trueCase = { label: "true" };
+  const op = IF_OPS.find((o) => def[o] !== undefined);
+  if (op) trueCase[op] = def[op];
+  // No predicate at all: an `if` on its own tests non-empty-ness.
+  else trueCase.notEquals = "";
+  const sw = {
+    type: "switch",
+    cases: [trueCase, { label: "false", default: true }],
+  };
+  if (typeof def.input === "string") sw.input = def.input;
+  return sw;
+}
+
+/**
+ * The `if` node's OWN shape/wiring errors, phrased with the word `if`.
+ *
+ * Runs on the RAW document (before desugaring), because after the desugar
+ * there is no `if` left to name. Everything it does not catch is still
+ * caught downstream by the ordinary switch rules, so the two checks are
+ * complementary, not redundant.
+ */
+function ifShapeErrors(doc) {
+  const errors = [];
+  const nodes = doc.nodes;
+  if (!nodes || typeof nodes !== "object" || Array.isArray(nodes))
+    return errors;
+  const edges = Array.isArray(doc.edges) ? doc.edges : [];
+  for (const [id, def] of Object.entries(nodes)) {
+    if (!def || typeof def !== "object" || Array.isArray(def)) continue;
+    if (def.type !== "if") continue;
+    if (typeof def.input !== "string" || def.input.length === 0) {
+      errors.push(`if node ${id}: requires a non-empty "input" template`);
+    }
+    if (def.cases !== undefined) {
+      errors.push(
+        `if node ${id}: "cases" is implicit — an "if" always has the two labels "true" and "false"`,
+      );
+    }
+    const present = IF_OPS.filter((op) => def[op] !== undefined);
+    if (present.length > 1) {
+      errors.push(
+        `if node ${id}: takes at most one predicate (${IF_OPS.join(" | ")}) — got ${present.join(", ")}`,
+      );
+    }
+    for (const op of present) {
+      if (typeof def[op] !== "string") {
+        errors.push(`if node ${id}: "${op}" must be a string`);
+      } else if (op === "matches") {
+        try {
+          new RegExp(def[op]);
+        } catch {
+          errors.push(`if node ${id}: invalid regex "${def[op]}"`);
+        }
+      }
+    }
+    const outs = edges.filter(
+      (e) => e && typeof e === "object" && !Array.isArray(e) && e.from === id,
+    );
+    if (outs.length > 2) {
+      errors.push(
+        `if node ${id}: takes exactly two outgoing edges ("true" and "false" — got ${outs.length})`,
+      );
+    }
+    const labels = new Set();
+    for (const e of outs) {
+      if (e.kind === "map") {
+        errors.push(`if node ${id}: outgoing edges must be "normal" (no map)`);
+      }
+      if (typeof e.label !== "string" || e.label.length === 0) {
+        errors.push(
+          `if node ${id}: outgoing edge to ${JSON.stringify(e.to)} must be labeled "true" or "false"`,
+        );
+      } else if (!IF_LABELS.includes(e.label)) {
+        errors.push(
+          `if node ${id}: outgoing edge label "${e.label}" must be "true" or "false"`,
+        );
+      } else if (labels.has(e.label)) {
+        errors.push(`if node ${id}: duplicate "${e.label}" outgoing edge`);
+      } else {
+        labels.add(e.label);
+      }
+    }
+    for (const want of IF_LABELS) {
+      if (!labels.has(want)) {
+        errors.push(
+          `if node ${id}: must have an outgoing edge labeled "${want}"`,
+        );
+      }
+    }
+    if (
+      edges.some(
+        (e) =>
+          e &&
+          typeof e === "object" &&
+          !Array.isArray(e) &&
+          e.to === id &&
+          e.kind === "map",
+      )
+    ) {
+      errors.push(`if node ${id}: cannot take a "map" input`);
+    }
+  }
+  return errors;
+}
+
+/**
  * Validate a workflow definition document against ALL graph rules.
  *
  * Returns `{ ok: true, workflow }` (workflow normalized) or
@@ -317,6 +482,25 @@ export function validateWorkflow(doc, limits = {}) {
     return { ok: false, errors: ["workflow must be a JSON object"] };
   }
   const errors = [];
+
+  // `if` is authoring sugar for a two-label `switch` (see desugarIf): report
+  // the `if`-worded errors from the RAW doc first, then validate the
+  // desugared copy so every rule below — and the `workflow` this returns,
+  // which is what the runner executes — sees an ordinary switch. The caller's
+  // document (and therefore the saved file and both editors) keeps `if`.
+  errors.push(...ifShapeErrors(doc));
+  // The ids that WERE `if` nodes: `ifShapeErrors` above already covers
+  // exactly what the shape + switch-graph rules would say about them, in the
+  // author's own vocabulary, so those two rules are skipped for them here
+  // (one error per mistake, never a confusing `switch` message for an `if`).
+  const ifNodeIds = new Set(
+    doc.nodes && typeof doc.nodes === "object" && !Array.isArray(doc.nodes)
+      ? Object.entries(doc.nodes)
+          .filter(([, d]) => d && typeof d === "object" && d.type === "if")
+          .map(([id]) => id)
+      : [],
+  );
+  doc = desugarIf(doc);
 
   // Top-level scalar fields.
   if (typeof doc.name !== "string" || !isValidWorkflowName(doc.name)) {
@@ -437,6 +621,7 @@ export function validateWorkflow(doc, limits = {}) {
       continue;
     }
     nodeType.set(id, def.type);
+    if (ifNodeIds.has(id)) continue; // checked as an `if` above
     validateNodeShape(id, def, errors);
   }
 
@@ -562,7 +747,7 @@ export function validateWorkflow(doc, limits = {}) {
   // edges are normal only (no map fan-out out of a branch); a switch never
   // takes a map input (per-item routing is not part of the shape).
   for (const [id, def] of Object.entries(nodes)) {
-    if (def?.type !== "switch") continue;
+    if (def?.type !== "switch" || ifNodeIds.has(id)) continue;
     const outs = outgoing.get(id) ?? [];
     if (outs.length < 2) {
       errors.push(
@@ -666,6 +851,41 @@ export function validateWorkflow(doc, limits = {}) {
     }
   }
 
+  // action: the two templated variants (`notify.message`,
+  // `write_file.content`) go through the SAME unknown-ref check — docs
+  // promise an unknown `{{ref}}` is a validation error for every template
+  // field. A map-target action node may reference {{item}}/{{index}}/
+  // {{count}} (it runs once per item), hence mapMode like a subagent.
+  // `plan_phase` carries no template; `write_file.path` is a plain path
+  // (runtime-resolved under cwd), deliberately NOT a template field.
+  for (const [id, def] of Object.entries(nodes)) {
+    if (def?.type !== "action") continue;
+    const template =
+      def.action === "notify"
+        ? typeof def.message === "string"
+          ? def.message
+          : null
+        : def.action === "write_file"
+          ? typeof def.content === "string"
+            ? def.content
+            : null
+          : null;
+    if (!template) continue;
+    const inc = incoming.get(id) ?? [];
+    const inputIds = new Set(inc.map((e) => e.from));
+    const unknown = unknownTemplateRefs(
+      template,
+      argNames,
+      inputIds,
+      inc.some((e) => e.kind === "map"),
+    );
+    if (unknown.length > 0) {
+      errors.push(
+        `node ${id}: unknown template reference(s): ${unknown.map((r) => `{{${r}}}`).join(", ")}`,
+      );
+    }
+  }
+
   // Cycle detection (DFS over all edges). A cycle also means no entry node,
   // but we report it explicitly so the message is actionable.
   const cycle = findCycle(nodeIds, (id) =>
@@ -728,6 +948,44 @@ function validateNodeShape(id, def, errors) {
         errors.push(`node ${id}: gate requires a non-empty "prompt"`);
       }
       break;
+    case "action": {
+      // One node type, three variants. NO path rules here: `write_file`'s
+      // inside-cwd check is a RUNTIME check (the author is trusted — the same
+      // posture as a `code` node's `vm` boundary), so an empty or escaping
+      // path is a failed node, not an invalid document.
+      if (
+        typeof def.action !== "string" ||
+        !ACTION_KINDS.includes(def.action)
+      ) {
+        errors.push(
+          `node ${id}: action must be one of ${ACTION_KINDS.join(" | ")} (got ${JSON.stringify(def.action)})`,
+        );
+        break;
+      }
+      if (def.action === "notify") {
+        if (typeof def.message !== "string" || def.message.length === 0) {
+          errors.push(
+            `node ${id}: action "notify" requires a non-empty "message"`,
+          );
+        }
+      } else if (def.action === "write_file") {
+        if (def.path !== undefined && typeof def.path !== "string") {
+          errors.push(
+            `node ${id}: action "write_file" requires a string "path"`,
+          );
+        }
+        if (typeof def.content !== "string") {
+          errors.push(
+            `node ${id}: action "write_file" requires a string "content"`,
+          );
+        }
+      } else if (def.op !== "enter" && def.op !== "exit") {
+        errors.push(
+          `node ${id}: action "plan_phase" requires "op" to be "enter" or "exit" (got ${JSON.stringify(def.op)})`,
+        );
+      }
+      break;
+    }
     case "switch":
       if (typeof def.input !== "string" || def.input.length === 0) {
         errors.push(`node ${id}: switch requires a non-empty "input" template`);
@@ -1457,12 +1715,90 @@ export function triageTemplate() {
   };
 }
 
+/**
+ * Starter: the built-in `/deep-plan` flow expressed as a JSON graph —
+ * research → draft → two sibling reviews (fan-in merge, exactly like
+ * `plan-dual-review-final`) → final compose → write the spec to `plans/` →
+ * notify the user. It exists to prove the JSON format covers the built-in
+ * pipeline's BUILDING BLOCKS; the TS `/deep-plan`'s delivery confirmation,
+ * handoff arming and respawn policy are deliberately not reproduced (see
+ * docs/workflows.md — "What a JSON flow does NOT get").
+ *
+ * The two reviewers are SIBLING nodes, not a `map` fan-out: a map edge
+ * re-runs ONE node def with a static `agent`, and only `split`/`code` may
+ * source one. Sibling nodes run sequentially, in topological order.
+ *
+ * No `command` binding: `/deep-plan` is taken by the built-in pipeline and a
+ * binding may never shadow an existing command.
+ */
+export function deepPlanLiteTemplate() {
+  return {
+    name: "deep-plan-lite",
+    description:
+      "Deep-plan in JSON: research, draft, two reviews, a final spec written to plans/ and announced to you.",
+    version: WORKFLOW_VERSION,
+    args: {
+      change: { type: "string", required: true },
+    },
+    nodes: {
+      research: {
+        type: "subagent",
+        agent: "RESEARCH",
+        task: "Research the codebase for this change and report the files, symbols and conventions that matter. Be concrete; name files.\n\nChange: {{args.change}}",
+      },
+      draft: {
+        type: "subagent",
+        agent: "PLAN",
+        task: "Draft a step-by-step implementation plan for the change, using the research below. End with the open questions.\n\nResearch:\n{{research}}",
+      },
+      reviewA: {
+        type: "subagent",
+        agent: "REVIEW",
+        task: "Adversarially review this draft plan for correctness, missing steps and wrong assumptions:\n\n{{draft}}",
+      },
+      reviewB: {
+        type: "subagent",
+        agent: "REVIEW-PLAN",
+        task: "Review this draft plan for feasibility, scope creep and ordering:\n\n{{draft}}",
+      },
+      final: {
+        type: "subagent",
+        agent: "COMPOSE",
+        task: "Write the FINAL spec: the chosen approach and the concrete implementation steps, with both reviews' valid objections folded in. Output Markdown, starting with a `# ` title.\n\nDraft:\n{{draft}}\n\nReview A:\n{{reviewA}}\n\nReview B:\n{{reviewB}}",
+      },
+      spec: {
+        type: "action",
+        action: "write_file",
+        path: "plans/deep-plan-lite.md",
+        content: "{{final}}",
+      },
+      announce: {
+        type: "action",
+        action: "notify",
+        message:
+          "deep-plan-lite: spec written to {{spec}} — run /workflows to review it, or ask me to implement it.",
+      },
+    },
+    edges: [
+      { from: "research", to: "draft", kind: "normal" },
+      { from: "draft", to: "reviewA", kind: "normal" },
+      { from: "draft", to: "reviewB", kind: "normal" },
+      { from: "draft", to: "final", kind: "normal" },
+      { from: "reviewA", to: "final", kind: "normal" },
+      { from: "reviewB", to: "final", kind: "normal" },
+      { from: "final", to: "spec", kind: "normal" },
+      { from: "spec", to: "announce", kind: "normal" },
+    ],
+  };
+}
+
 /** The bundled starter templates (id → doc). */
 export function starterTemplates() {
   return {
     "split-review": splitReviewTemplate(),
     "plan-dual-review-final": planDualReviewFinalTemplate(),
     triage: triageTemplate(),
+    "deep-plan-lite": deepPlanLiteTemplate(),
   };
 }
 

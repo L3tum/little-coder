@@ -31,8 +31,9 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, dirname, relative, resolve } from "node:path";
 import {
   CUSTOM_TYPE_WORKFLOW_RUN_STATE,
   ensureDelegationDir,
@@ -54,6 +55,11 @@ import {
   createPipelineProgress,
   type PipelineProgress,
 } from "../_shared/pipeline-progress.js";
+// The plannotator plan-mode handshake, from the _shared leaf that BOTH the
+// mode-commands pipelines and this runner import (no cross-extension edge —
+// see _shared/pipeline-actions.ts). A workflow's `plan_phase` action node
+// drives the SAME enter/exit the /deep-plan pipeline drives.
+import { createPlannotatorPlanPhase } from "../_shared/pipeline-actions.js";
 import {
   applySubagentOverrides,
   areProjectAgentsTrusted,
@@ -117,6 +123,16 @@ interface NodeDef {
   prompt?: string;
   /** switch node: the ordered case list (validated by the shared validator). */
   cases?: unknown;
+  /** action node: which of the three side-effecting variants this is. */
+  action?: string;
+  /** action "notify": the message template. */
+  message?: string;
+  /** action "write_file": literal path (deliberately NOT a template field). */
+  path?: string;
+  /** action "write_file": content template. */
+  content?: string;
+  /** action "plan_phase": "enter" | "exit". */
+  op?: string;
 }
 
 interface Edge {
@@ -124,7 +140,7 @@ interface Edge {
   to: string;
   kind: "normal" | "map";
   limit?: number;
-  /** switch outputs only: the case label this edge carries. */
+  /** switch / if outputs only: the case label ("true"/"false" for an if). */
   label?: string;
 }
 
@@ -461,6 +477,26 @@ interface Exec {
   subagentExecutions: number;
   progress: PipelineProgress;
   runAgentFn: (opts: RunAgentOptions) => Promise<SingleResult>;
+  /**
+   * The run's ONE plannotator plan-mode handle, shared by every `plan_phase`
+   * action node (the handshake's entered/failed flags are per handle, so one
+   * per RUN is the unit that makes a late enter response self-heal). Created
+   * unconditionally; only a `plan_phase` node ever calls enter().
+   */
+  planPhase: {
+    enter: () => Promise<void>;
+    exit: () => Promise<void>;
+    entered: () => boolean;
+    markFailed: () => void;
+  };
+  /**
+   * True while the run HOLDS plannotator's planning phase: a `plan_phase
+   * "enter"` node sets it, the matching `"exit"` node clears it. The run's
+   * `finally` leaves the phase while this is still set — so a doc that ends
+   * without its exit (failure, abort, or none written) cannot leak the phase,
+   * and a doc that exits cleanly is not exited twice.
+   */
+  planPhaseHeld: boolean;
 }
 
 interface NodeExecResult {
@@ -762,6 +798,170 @@ function execSwitch(
 }
 
 /**
+ * Resolve a `write_file` action's literal path against the run's cwd.
+ *
+ * Rules (the runner owns these — the validator deliberately does NOT, so
+ * `path: ""` stays a VALID definition and fails at the node instead):
+ * - relative → resolved against `cwd`; absolute → used as-is;
+ * - a leading `~` expands to the user's home (the `delegations_root` idiom
+ *   in _shared/delegation-log.ts) and the result must stay inside $HOME;
+ * - the nearest EXISTING ancestor is realpath-resolved before the check, so
+ *   a symlinked directory cannot smuggle the write outside the boundary;
+ * - anything that escapes `cwd` (or $HOME for a `~` path) is refused.
+ *
+ * @returns the absolute path to write, or undefined when the path is empty
+ *   or lands outside the boundary (the caller turns that into a node error).
+ */
+export function resolveWorkflowFilePath(
+  cwd: string,
+  rawPath: string,
+): string | undefined {
+  const raw = String(rawPath ?? "").trim();
+  if (!raw) return undefined;
+  const home = homedir();
+  const tildeExpanded =
+    raw === "~" || raw.startsWith("~/") || raw.startsWith("~\\");
+  const expanded = tildeExpanded
+    ? join(home, raw.slice(1).replace(/^[\\/]/, ""))
+    : raw;
+  const abs = resolve(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
+  // Symlink-resolve the nearest existing ancestor: the target itself is
+  // usually not there yet (that's why we are writing it).
+  let anchor = abs;
+  while (!existsSync(anchor)) {
+    const parent = dirname(anchor);
+    if (parent === anchor) break;
+    anchor = parent;
+  }
+  let realAnchor: string;
+  try {
+    realAnchor = realpathSync(anchor);
+  } catch {
+    return undefined;
+  }
+  const real = join(realAnchor, relative(anchor, abs));
+  const boundary = tildeExpanded ? home : cwd;
+  let realBoundary: string;
+  try {
+    realBoundary = realpathSync(boundary);
+  } catch {
+    realBoundary = resolve(boundary);
+  }
+  const rel = relative(realBoundary, real);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+  return real;
+}
+
+/**
+ * Execute an `action` node: the graph's SIDE-EFFECT primitive. One node,
+ * one effect, one of three variants — `notify` (a notify carrying the
+ * rendered `message`), `write_file` (write `content` to the literal `path`),
+ * `plan_phase` (enter/exit plannotator's planning phase, the SAME handshake
+ * the /deep-plan pipeline drives). Always synchronous work (writeFileSync /
+ * an awaited channel emit), always fire-and-forget-safe, never prompts, and
+ * it NEVER throws — a failed effect is a node failure like any other, which
+ * the main loop records as `failed` with the run's normal terminal handling.
+ *
+ * The node's VALUE is a short string (the rendered message / the written
+ * path / the op), so a downstream `{{actionId}}` reference stays useful
+ * without embedding whole documents in the run ledger.
+ */
+async function execAction(
+  exec: Exec,
+  nodeId: string,
+  def: NodeDef,
+  inputs: Record<string, NodeValue>,
+  map: { item: string; index: number; count: number } | undefined,
+): Promise<NodeExecResult> {
+  const render = (tpl: string) =>
+    renderTemplate(tpl, {
+      args: exec.args,
+      inputs,
+      // Same map-var shape execSubagent uses ({{item}}/{{index}}/{{count}}
+      // only bind on a map edge).
+      mapMode: map !== undefined,
+      item: map?.item,
+      index: map?.index,
+      count: map?.count,
+      pruned: exec.prunedNodes,
+    });
+  // An action is the one node type whose effect is invisible in the run's
+  // VALUES — so it must not happen after a stop either. The main loop's
+  // top-of-iteration abort check already covers the normal case; this covers
+  // an abort that lands while a map fan-out of action nodes is in flight.
+  if (exec.ctx.signal?.aborted)
+    return { ok: false, error: "aborted (workflow stopped)" };
+  const kind = def.action;
+
+  if (kind === "notify") {
+    const r = render(String(def.message ?? ""));
+    if (!r.ok) return { ok: false, error: `action node ${nodeId}: ${r.error}` };
+    // The run's own notify path: ctx.ui.notify when present, else the pi
+    // events channel (same channel _shared/pipeline-progress.ts pushes to —
+    // the runner's Exec has no `pi`-level notify helper of its own).
+    try {
+      if (typeof exec.ctx.ui?.notify === "function")
+        exec.ctx.ui.notify(r.text, "info");
+      else exec.pi.events.emit("notify", { message: r.text, type: "info" });
+    } catch {
+      /* a notification is never load-bearing for the run */
+    }
+    return { ok: true, value: r.text };
+  }
+
+  if (kind === "write_file") {
+    const content = render(String(def.content ?? ""));
+    if (!content.ok)
+      return { ok: false, error: `action node ${nodeId}: ${content.error}` };
+    const target = resolveWorkflowFilePath(exec.cwd, String(def.path ?? ""));
+    if (!target)
+      return {
+        ok: false,
+        error: `action node ${nodeId}: write_file path must be non-empty and stay inside the working directory (got ${JSON.stringify(def.path ?? "")})`,
+      };
+    try {
+      // 0700 on the directories we CREATE (the result-file idiom: a
+      // workspace artifact, not the 0600 private-credential mode);
+      // default mode on the file itself — the caller chose the path.
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      writeFileSync(target, content.text);
+    } catch (err) {
+      return {
+        ok: false,
+        error: `action node ${nodeId}: write_file ${def.path}: ${errMessage(err)}`,
+      };
+    }
+    // The RESOLVED path, so a downstream ref names the file unambiguously
+    // (the author's literal may have been relative or `~`-rooted).
+    return { ok: true, value: target };
+  }
+
+  if (kind === "plan_phase") {
+    const op = def.op === "exit" ? "exit" : "enter";
+    try {
+      if (op === "enter") {
+        await exec.planPhase.enter();
+        exec.planPhaseHeld = true;
+      } else {
+        await exec.planPhase.exit();
+        exec.planPhaseHeld = false;
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: `action node ${nodeId}: plan_phase ${op}: ${errMessage(err)}`,
+      };
+    }
+    return { ok: true, value: op };
+  }
+
+  return {
+    ok: false,
+    error: `action node ${nodeId}: unknown action ${JSON.stringify(kind)} (expected notify | write_file | plan_phase)`,
+  };
+}
+
+/**
  * Execute ONE invocation of a node (single, or one map item). `inputs` are
  * the node's NORMAL wired inputs (keyed by source node id); `map` carries the
  * map refs when this is a fan-out item.
@@ -786,6 +986,8 @@ async function runNodeOnce(
       return execGate(exec, nodeId, def, inputs);
     case "switch":
       return execSwitch(exec, nodeId, def, inputs);
+    case "action":
+      return execAction(exec, nodeId, def, inputs, map);
     default:
       return { ok: false, error: `unknown node type: ${def.type}` };
   }
@@ -903,6 +1105,10 @@ export async function executeWorkflow(
     };
   }
   const wf = validation.workflow as unknown as WorkflowDoc;
+  // NB: `validation.workflow` is the DESUGARED copy — every `if` node is an
+  // ordinary two-label `switch` here (see desugarIf in _shared/workflow-def),
+  // which is why the switch-specific runner machinery (branch pruning, map
+  // suppression, seed re-derivation) needs no `if` branch of its own.
 
   // Delegation gate (the SAME gate the pipelines apply).
   const depth = opts.depthOverride ?? resolveDelegationDepthConfig(pi);
@@ -1113,6 +1319,8 @@ export async function executeWorkflow(
     subagentExecutions: 0,
     progress,
     runAgentFn: opts.runAgentFn ?? runAgent,
+    planPhase: createPlannotatorPlanPhase(pi, "workflow"),
+    planPhaseHeld: false,
   };
 
   let status: "ok" | "failed" | "rejected" = "ok";
@@ -1317,6 +1525,19 @@ export async function executeWorkflow(
       if (runEntry.runs.size === 0) activeRuns.delete(runKey);
     }
     progress.dispose();
+    // A `plan_phase` node may have ENTERED plannotator's planning phase and
+    // the run may have ended without the matching exit (failure, abort, or a
+    // doc that simply never exits it). Same discipline as the pipelines'
+    // failure paths; only while the run still HOLDS the phase, so a clean
+    // doc is not exited twice. Gated on entered() as well: the fallback-
+    // timeout path means plannotator is not active and has nothing to exit.
+    if (exec.planPhaseHeld && exec.planPhase.entered()) {
+      try {
+        await exec.planPhase.exit();
+      } catch {
+        /* best-effort release */
+      }
+    }
     const finishedAt = new Date().toISOString();
     append({
       runId,

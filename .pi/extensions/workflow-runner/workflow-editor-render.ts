@@ -28,7 +28,11 @@ import {
 } from "@earendil-works/pi-tui";
 import { type Theme } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "../subagent/api.js";
-import { switchCaseOp, type WfCase } from "./workflow-editor-model.js";
+import {
+  ifPredicateOp,
+  switchCaseOp,
+  type WfCase,
+} from "./workflow-editor-model.js";
 import {
   argDefaultRow,
   argDescriptionRow,
@@ -52,6 +56,12 @@ import {
   switchCaseOpRow,
   switchCaseValueRow,
   switchCasesHintRow,
+  actionFieldRow,
+  actionKindRow,
+  actionOpRow,
+  ifInputRow,
+  ifPredicateOpRow,
+  ifPredicateValueRow,
   switchInputRow,
   trimToggleRow,
   workflowArgsHintRow,
@@ -226,6 +236,51 @@ export function buildEditorRows(s: RowBuildState): Row[] {
       }
     } else if (type === "gate") {
       rows.push(gatePromptRow(s.access, nodeId));
+    } else if (type === "if") {
+      rows.push(ifInputRow(s.access, nodeId));
+      rows.push(ifPredicateOpRow(s.access, nodeId));
+      if (ifPredicateOp(def) !== "")
+        rows.push(ifPredicateValueRow(s.access, nodeId));
+      rows.push({
+        id: `n.${nodeId}.if-hint`,
+        kind: "hint",
+        label: "branches: wire two edges out, labelled true and false",
+        focusable: false,
+      });
+    } else if (type === "action") {
+      const kind = String(def?.action ?? "notify");
+      rows.push(actionKindRow(s.access, nodeId));
+      if (kind === "notify") {
+        rows.push(
+          actionFieldRow(
+            s.access,
+            nodeId,
+            "message",
+            "message",
+            "refs: {{node}}",
+          ),
+        );
+      } else if (kind === "write_file") {
+        rows.push(
+          actionFieldRow(
+            s.access,
+            nodeId,
+            "path",
+            "path (literal; cwd, ~ or a workflow dir)",
+          ),
+        );
+        rows.push(
+          actionFieldRow(
+            s.access,
+            nodeId,
+            "content",
+            "content",
+            "refs: {{node}}",
+          ),
+        );
+      } else {
+        rows.push(actionOpRow(s.access, nodeId));
+      }
     } else if (type === "switch") {
       rows.push(switchInputRow(s.access, nodeId));
       const cases: WfCase[] = def?.cases ?? [];
@@ -254,6 +309,9 @@ export function buildEditorRows(s: RowBuildState): Row[] {
     const src = e.from ? d.nodes?.[e.from] : undefined;
     if (src?.type === "switch") {
       rows.push(edgeLabelRow(s.access, idx));
+    } else if (src?.type === "if") {
+      // The label IS the branch: exactly true or false, so it is a picker.
+      rows.push(edgeLabelRow(s.access, idx, ["true", "false"]));
     }
     return rows;
   }
