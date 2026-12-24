@@ -23,6 +23,7 @@
 
 import {
   getFinalOutput,
+  READ_ONLY_TOOLS,
   runAgent,
   type AgentConfig,
   type SingleResult,
@@ -32,26 +33,19 @@ import {
 export const ADVISOR_AGENT_NAME = "advisor";
 
 /**
- * Read-only toolset for the advisor child — the SAME allowlist as the
- * subagent extension's READ_ONLY_TOOLS (see subagent/agents.ts
- * builtInLittleCoderAgents): no bash, no write/edit/delete, no subagent
- * delegation. websearch/webfetch stay in: an advisor asked about external
- * library behavior must be able to check the docs. Kept as a local literal
- * (mirroring, not importing) because the subagent side does not export it —
- * change one, reconsider the other.
+ * Read-only toolset for the advisor child — DERIVED from the subagent
+ * extension's exported READ_ONLY_TOOLS (subagent/agents.ts, surfaced through
+ * the curated barrel ../subagent/api.js), i.e. the SAME allowlist the
+ * read-only built-in agents run with: no bash, no write/edit/delete, no
+ * subagent delegation. websearch/webfetch stay in: an advisor asked about
+ * external library behavior must be able to check the docs.
+ *
+ * This used to be a hand-copied literal on the theory that the subagent side
+ * did not export the list — which is exactly how a mirror drifts. It is now
+ * one import; `advisor.test.ts` pins the equality so a change to the shared
+ * set is a deliberate, visible event for this extension too.
  */
-export const ADVISOR_TOOLS: readonly string[] = [
-  "read",
-  "findRead",
-  "glob",
-  "grep",
-  "lsp",
-  "websearch",
-  "webfetch",
-  "tools",
-  "EvidenceAdd",
-  "EvidenceList",
-];
+export const ADVISOR_TOOLS: readonly string[] = [...READ_ONLY_TOOLS];
 
 /**
  * System prompt for the advisor child (carried on --append-system-prompt by

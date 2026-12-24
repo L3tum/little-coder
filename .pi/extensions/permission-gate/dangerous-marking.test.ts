@@ -401,14 +401,30 @@ describe("permission-gate dangerous-call flagging", () => {
       (r) => r.count >= 3,
       "accumulate",
     );
+    // ORDER-INSENSITIVE BY CONTRACT: the marks are fire-and-forget (see
+    // markDangerousCall in index.ts — `void recordDangerousCall(...)`), so
+    // the shared lock makes them ATOMIC but never ORDERED: three unlocked
+    // calls can land as a→b→c or c→a→b. Asserting the arrival order made
+    // this test flaky; what is guaranteed is the commutative truth — the
+    // multiset of marks — plus that lastCommand/lastDecision describe the
+    // SAME (whichever) last-applied write, because one mutate sets both.
     expect(rec.count).toBe(3);
-    expect(rec.lastCommand).toBe("rm c");
-    expect(rec.lastDecision).toBe("approved");
-    expect(rec.recent.map((x) => x.decision)).toEqual([
-      "denied",
-      "denied",
-      "approved",
+    expect([...rec.recent.map((x) => x.command)].sort()).toEqual([
+      "rm a",
+      "rm b",
+      "rm c",
     ]);
+    expect([...rec.recent.map((x) => x.decision)].sort()).toEqual([
+      "approved",
+      "denied",
+      "denied",
+    ]);
+    expect(["rm a", "rm b", "rm c"]).toContain(rec.lastCommand);
+    expect(["approved", "denied"]).toContain(rec.lastDecision);
+    // Pair consistency (the only "approved" mark in this test is `rm c`).
+    expect(rec.lastDecision).toBe(
+      rec.lastCommand === "rm c" ? "approved" : "denied",
+    );
   });
 
   it("manual mode blocks a dangerous call AND marks it 'denied'", async () => {

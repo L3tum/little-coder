@@ -1,8 +1,9 @@
 /**
  * Curated PUBLIC API of the subagent extension, for cross-extension
  * consumers (today: the mode-commands programmatic pipelines in
- * ./../mode-commands/pipeline.js and the workflow-runner's run-level
- * project-agent trust gate).
+ * ./../mode-commands/pipeline.js, the workflow-runner's run-level
+ * project-agent trust gate, and the advisor extension's read-only tool
+ * allowlist).
  *
  * The two extensions are otherwise kept independent; the mode-commands side
  * imports subagent logic ONLY through this barrel, so the boundary is one
@@ -33,14 +34,19 @@ export {
 
 // Agent catalog for pipelines + the workflow builder. `builtInLittleCoderAgents`
 // is what resolvePipelineAgents uses (built-ins ONLY — project/user agents
-// normally go through the subagent tool's trust flow). `discoverAgentCatalog`
-// additionally surfaces discovered user/project agents: workflows are
-// user-authored and user-initiated, so spawning them via runAgent is a
-// deliberate, documented widening (docs/workflows.md).
+// normally go through the subagent tool's trust flow).
+// `discoverAgentCatalog` additionally surfaces discovered user/project agents:
+// workflows are user-authored and user-initiated, so spawning them via
+// runAgent is a deliberate, documented widening (docs/workflows.md).
+// `READ_ONLY_TOOLS` is the allowlist those read-only built-ins run with, and
+// the advisor extension (../advisor/consult.ts) derives its one-shot child's
+// `--tools` from it — that consumer is why the list is API rather than an
+// agents.ts local (a hand-copied mirror there drifted in review).
 export {
   builtInLittleCoderAgents,
   discoverAgentCatalog,
   redactProjectAgents,
+  READ_ONLY_TOOLS,
   REDACTED_PROJECT_AGENT_DESCRIPTION,
   type AgentConfig,
 } from "./agents.js";

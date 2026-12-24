@@ -26,6 +26,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+// The advisor's allowlist is DERIVED from this list (consult.ts) — imported
+// here so the equality is pinned, which is the whole point of exporting it.
+import { READ_ONLY_TOOLS } from "../subagent/api.js";
 import advisorExtension, {
   ADVISOR_UNSET_MESSAGE,
   isAdvisorUnsetValue,
@@ -399,6 +402,11 @@ describe("consult helpers", () => {
     expect(agent.model).toBe("anthropic/claude-sonnet-4");
     expect(agent.tools).toEqual([...ADVISOR_TOOLS]);
     expect(agent.tools).toContain("read");
+    // NOT a hand-copied list any more: the advisor's allowlist IS the
+    // subagent extension's shared read-only set. Pinned as a SET so an
+    // addition to that set (or a re-mirror here) fails here instead of
+    // drifting silently.
+    expect([...ADVISOR_TOOLS].sort()).toEqual([...READ_ONLY_TOOLS].sort());
     for (const forbidden of ["bash", "write", "edit", "delete", "subagent"]) {
       expect(agent.tools).not.toContain(forbidden);
     }

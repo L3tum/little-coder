@@ -236,6 +236,16 @@ describe("built-in agents", () => {
     expect(fixer.systemPrompt).toContain("Review-round rewrites");
     expect(fixer.systemPrompt).toContain("NEVER touch pushed history");
     expect(fixer.systemPrompt).toContain("git log @{u}..HEAD");
+    // …and the git-surgery GATE: the rule grants amend/reword, so the clean
+    // tree, the absent in-progress merge/rebase, the never-amend-AND-rebase
+    // rule and the no-upstream → report path are part of the contract, not
+    // implied vibes (a prompt without them lets a review phase rewrite the
+    // middle of a dirty tree it was never given).
+    expect(fixer.systemPrompt).toContain("git status --porcelain");
+    expect(fixer.systemPrompt).toContain("require it EMPTY");
+    expect(fixer.systemPrompt).toContain(".git/MERGE_HEAD");
+    expect(fixer.systemPrompt).toContain("NEVER both an amend AND a rebase");
+    expect(fixer.systemPrompt).toContain("in doubt → report");
     // README-REVIEWER flags the same tell in README/docs notes; README-WRITER
     // refuses to author it and rewrites flagged instances.
     const reviewer = agents.find((a) => a.name === "README-REVIEWER")!;

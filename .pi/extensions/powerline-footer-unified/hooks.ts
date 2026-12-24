@@ -47,6 +47,15 @@ import type { WelcomeSetup } from "./welcome-setup.ts";
 // pi.on event handlers
 // ═══════════════════════════════════════════════════════════════════════════
 
+/**
+ * How long after a badge-tool call ends the footer re-reads the shared
+ * dangerous-call store. The permission gate marks the store FIRE-AND-FORGET
+ * (off the command path), so the write typically lands a few ms AFTER the
+ * tool_execution events — this is the grace window that catches it.
+ * Exported for the wiring test (it drives the timer explicitly).
+ */
+export const DANGEROUS_BADGE_REREAD_MS = 250;
+
 export interface EventHooks {
   register(pi: ExtensionAPI): void;
 }
@@ -90,9 +99,58 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
         return null;
       }
     };
+    // A badge refresh may only ever fold the record of the session the footer
+    // IS showing. pi hands out a ctx per event, but the session id inside it
+    // is stable for the life of a session, so a ctx that carries a DIFFERENT
+    // id belongs to a previous session (a tool_execution_end that lands after
+    // a restart) and folding it would stamp the old session's flags onto the
+    // new footer. Fail-open when either side has no id: a ctx without a
+    // sessionManager must never switch the badge off.
+    const isFooterSession = (ctx: unknown): boolean => {
+      const current = sessionIdFor(state.currentCtx);
+      if (current === null) return true;
+      const mine = sessionIdFor(ctx);
+      return mine === null || mine === current;
+    };
     const refreshDangerousFor = (ctx: unknown): void => {
+      if (!isFooterSession(ctx)) return;
       if (refreshDangerousActivity(state.dangerousActivity, sessionIdFor(ctx)))
         deps.requestStatusRender();
+    };
+    // The delayed re-read is the ONLY timer on the badge path, and it is the
+    // only one that can outlive its session: the gate's mark is fire-and-
+    // forget, so the callback runs up to DANGEROUS_BADGE_REREAD_MS after the
+    // tool event. A session_start/session_tree/session_shutdown inside that
+    // window swaps state.dangerousActivity for a FRESH box, and the pending
+    // callback still closes over the OLD ctx — reading through it would paint
+    // the PREVIOUS session's flags onto the NEW session's footer (stale
+    // bleed). Two independent belts, both cheap:
+    //   1. the handle is cancelled wherever dangerousActivity is reset, and
+    //   2. the callback bails unless the session it was scheduled for is
+    //      still the footer's session — checked BOTH by session generation
+    //      (bumped by session_start/shutdown; authoritative even when pi
+    //      hands the same sessionManager object to every ctx) and by session
+    //      id (catches a branch/new session inside one generation).
+    // Only one re-read is ever in flight (a newer badge call replaces it).
+    let dangerousRereadTimer: ReturnType<typeof setTimeout> | null = null;
+    const cancelDangerousReread = (): void => {
+      if (dangerousRereadTimer === null) return;
+      clearTimeout(dangerousRereadTimer);
+      dangerousRereadTimer = null;
+    };
+    const scheduleDangerousReread = (ctx: unknown): void => {
+      const ownerSessionId = sessionIdFor(ctx);
+      const ownerGeneration = state.sessionGeneration;
+      cancelDangerousReread();
+      dangerousRereadTimer = setTimeout(() => {
+        dangerousRereadTimer = null;
+        if (state.sessionGeneration !== ownerGeneration) return;
+        // Belt 2 lives in refreshDangerousFor (isFooterSession), which also
+        // covers the case where the footer's session id moved within one
+        // generation (a branch).
+        if (ownerSessionId !== sessionIdFor(state.currentCtx)) return;
+        refreshDangerousFor(ctx);
+      }, DANGEROUS_BADGE_REREAD_MS);
     };
     const isDangerousBadgeTool = (toolName: string): boolean =>
       toolName === "bash" ||
@@ -111,6 +169,7 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
       state.liveAssistantUsage = null;
       state.subagentUsage = null;
       state.subagentActivity = createSubagentActivity();
+      cancelDangerousReread();
       state.dangerousActivity = createDangerousActivity();
       refreshDangerousFor(ctx);
       state.stashedEditorText = null;
@@ -157,6 +216,7 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
 
     pi.on("session_shutdown", async () => {
       state.sessionGeneration++;
+      cancelDangerousReread();
       state.dismissWelcomeOverlay?.();
       state.dismissWelcomeOverlay = null;
       state.welcomeHeaderActive = false;
@@ -294,7 +354,7 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
     pi.on("tool_execution_end", async (event, ctx) => {
       if (!isDangerousBadgeTool(event.toolName)) return;
       refreshDangerousFor(ctx);
-      setTimeout(() => refreshDangerousFor(ctx), 250);
+      scheduleDangerousReread(ctx);
     });
 
     // Also catch user escape commands (! prefix)
@@ -333,6 +393,7 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
       state.liveAssistantUsage = null;
       state.subagentUsage = null;
       state.subagentActivity = createSubagentActivity();
+      cancelDangerousReread();
       state.dangerousActivity = createDangerousActivity();
       refreshDangerousFor(ctx);
       deps.requestImmediateStatusRender({ deferDuringTyping: false });

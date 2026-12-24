@@ -52,46 +52,48 @@ export interface StarterAgentDiscoveryResult {
 export const STARTER_AGENT_NAME = "explorer";
 export const STARTER_AGENT_FILE_NAME = "explorer.md";
 
+/**
+ * The read-only tool allowlist, exported as the SINGLE source of truth.
+ *
+ * Used by the read-only built-ins here (PLAN, EXPLORE, REVIEW-PLAN,
+ * REVIEW-PLAN-PONYTAIL, REVIEW-SYNTHESIS, and — via REVIEW_TOOLS — the REVIEW
+ * and themed/project review agents) and, through the curated barrel
+ * (./api.ts), by the advisor extension's one-shot child (advisor/consult.ts
+ * derives ADVISOR_TOOLS from this list — the mirror was hand-copied before,
+ * which is exactly how allowlists drift).
+ *
+ * websearch/webfetch are read-only retrieval and belong in the set: reviewers
+ * often need external docs, upstream API behavior, or dependency versions.
+ * `tools` is the discovery tool these prompts tell the model to call when
+ * unsure which tool fits, so it must be in the allowlist. Distinct from
+ * REVIEW_TOOLS below, which additionally grants bash.
+ *
+ * Treat the CONTENTS as API: consumers copy it into a child's `--tools`.
+ */
+export const READ_ONLY_TOOLS = [
+  "read",
+  "findRead",
+  "glob",
+  "grep",
+  "lsp",
+  "websearch",
+  "webfetch",
+  "tools",
+  "EvidenceAdd",
+  "EvidenceList",
+];
+
 export function builtInLittleCoderAgents(): AgentConfig[] {
   const filePath = "little-coder:programmatic";
-  // Read-only tools shared by read-only agents (EXPLORE, REVIEW-PLAN,
-  // REVIEW-PLAN-PONYTAIL, REVIEW-SYNTHESIS, and — via REVIEW_TOOLS — the
-  // REVIEW and themed/project review agents). websearch/webfetch are
-  // read-only retrieval and belong in the read-only set: reviewers often
-  // need external docs, upstream API behavior, or dependency versions.
-  // `tools` is the discovery tool these prompts tell the model to call when
-  // unsure which tool fits, so it must be in the allowlist.
-  // Distinct from REVIEW_TOOLS, which also includes bash.
-  const READ_ONLY_TOOLS = [
-    "read",
-    "findRead",
-    "glob",
-    "grep",
-    "lsp",
-    "websearch",
-    "webfetch",
-    "tools",
-    "EvidenceAdd",
-    "EvidenceList",
-  ];
+  // Read-only tools shared by read-only agents (see READ_ONLY_TOOLS above);
+  // REVIEW_TOOLS is the same set plus bash.
   const REVIEW_TOOLS = [...READ_ONLY_TOOLS, "bash"];
   return [
     {
       name: "PLAN",
       description:
         "Planning specialist that produces evidence-backed executable plans.",
-      tools: [
-        "read",
-        "findRead",
-        "glob",
-        "grep",
-        "lsp",
-        "websearch",
-        "webfetch",
-        "tools",
-        "EvidenceAdd",
-        "EvidenceList",
-      ],
+      tools: [...READ_ONLY_TOOLS],
       thinking: "high",
       systemPrompt: modePrompt("PLAN"),
       source: "user",
@@ -607,12 +609,20 @@ When a finding flags a review-round reference in a commit message or a
 docs/CHANGELOG note ("review round-8 — address every themed-review
 finding", "per your review on <date>"), rewrite it to say EXACTLY what was
 done, derived from the commit's actual diff (or the file's actual change).
-- Commit messages: rewrite ONLY commits not pushed anywhere. Run
-  \`git log @{u}..HEAD\` to list them; with no upstream, only the recent
-  commits the task's scope names. Reword HEAD with \`git commit --amend -m\`;
-  older ones via a message-only reword (\`git rebase --exec\` / filter-branch
-  msg-filter), always non-interactively. NEVER touch pushed history. When in
-  doubt, report the needed rewrite instead of applying it.
+- Commit messages: rewrite ONLY commits not pushed anywhere. Gate FIRST: run
+  \`git status --porcelain\` and require it EMPTY, and require no in-progress
+  merge/rebase (no \`.git/MERGE_HEAD\`, \`.git/MERGE_MSG\`, \`.git/rebase-merge/\`
+  or \`.git/rebase-apply/\`); if the tree is dirty or a merge/rebase is
+  mid-flight, report the needed rewrite instead of applying it — never "clean
+  up" someone else's in-progress state to make your rewrite possible. Then run
+  \`git log @{u}..HEAD\` to list the unpushed commits; if \`@{u}\` fails (no
+  upstream configured), that counts as in doubt → report, and with no
+  upstream only the recent commits the task's scope names are in play. Reword
+  HEAD with \`git commit --amend -m\`; older ones via a message-only reword
+  (\`git rebase --exec\` / filter-branch msg-filter), always non-interactively
+  — and NEVER both an amend AND a rebase in one fix: the amend covers HEAD,
+  everything older is report-only. NEVER touch pushed history. When in doubt,
+  report the needed rewrite instead of applying it.
 - CHANGELOG/doc notes: rewrite the text in place.
 
 ### Output

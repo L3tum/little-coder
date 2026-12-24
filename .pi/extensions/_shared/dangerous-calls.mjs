@@ -11,6 +11,12 @@
 // counting every dangerous-scope invocation and remembering the recent
 // ones (command + decision + time).
 //
+// The command text that gets stored is REDACTED first (redactDangerousCommand
+// — a secret-looking VALUE becomes `[redacted]`, the key name stays): this
+// file is plain state in $PI_CODING_AGENT_DIR and the same records stream to
+// the fleet web UI, so `curl -H "Authorization: bearer sk-…"` must never
+// land verbatim anywhere.
+//
 // Design mirrors pending-prompt-outbox.mjs EXACTLY (it mirrors
 // concurrency.mjs): one shared JSON state file in the agent dir, every
 // read-modify-write under the SAME proper-lockfile writer
@@ -70,6 +76,114 @@ export const DANGEROUS_DEAD_GRACE_MS = 60 * 60 * 1000;
 /** lastCommand / recent[].command truncation (display payload, not an archive). */
 export const DANGEROUS_COMMAND_MAX_CHARS = 240;
 
+/** Marker that replaces every secret-looking VALUE the redactor finds. */
+export const DANGEROUS_SECRET_REDACTION = "[redacted]";
+
+/**
+ * Keyword alternation for a SECRET-ISH KEY (case-insensitive everywhere).
+ * Deliberately narrow: a bare word like `key` or `auth` would redact half of
+ * the sane commands in the world; the reviewed vocabulary is what actually
+ * carries a credential (`token`, `password`, `api_key`, …).
+ */
+const SECRET_KEYWORD =
+  "(?:authorization|bearer|token|api[-_]?key|password|passwd|secret|credential)";
+
+/**
+ * A KEY token containing a secret keyword, tolerant of the decorations real
+ * commands wear: `token`, `access_token`, `X-Api-Key`, `--password`,
+ * `AWS_SECRET_ACCESS_KEY`, `"token"`. Punctuation that ENDS a value (`=`,
+ * `:`, quotes, `,`, `&`, `;`, parens, whitespace) can never be part of the
+ * key, which is what keeps the value region unambiguous.
+ */
+const SECRET_KEY = `[^\\s"':;,&()=]*${SECRET_KEYWORD}[^\\s"':;,&()=]*`;
+/** Same, but requiring the dashed CLI-flag form (`--token`, `--password=…`). */
+const SECRET_FLAG = `-{1,2}[^\\s"':;,&()=]*${SECRET_KEYWORD}[^\\s"':;,&()=]*`;
+/** The Authorization/Bearer HEADER spelling (the space-separated form). */
+const SECRET_HEADER = `[A-Za-z0-9_.]*(?:authorization|bearer)[A-Za-z0-9_.-]*`;
+/** One bare (unquoted) value token. */
+const UNQUOTED_VALUE = "[^\\s\"']+";
+
+/**
+ * The redaction passes, IN ORDER (each one a single documented regex, all
+ * case-insensitive, all global, all idempotent — the output contains no
+ * VALUE for a later pass to re-discover):
+ *
+ *  A. secret key INSIDE a quoted region → mask everything to the closing
+ *     quote. A header value is a MULTI-WORD region (`-H "Authorization:
+ *     bearer abc"` — a space-separated scheme + credential), so the value
+ *     runs to the quote, not to the next space.
+ *  B. secret key with a QUOTED value (`--password="p q"`) → mask the whole
+ *     quoted region, spaces included.
+ *  C1. `key=value` / `key: value` (the generic assignment, incl. the query
+ *     form `?access_token=…` and the env form `API_KEY=…`).
+ *  C2. the SPACE-separated form, restricted to the unambiguous spellings —
+ *     a dashed CLI flag (`--token abc`) or an Authorization/Bearer header —
+ *     so that ordinary prose with the word "credentials" in it ("git commit
+ *     -m \"update credentials docs\"") is NOT rewritten.
+ *  D. generic long-token heuristic: a standalone 32+ char run of
+ *     [A-Za-z0-9_-] (an opaque key/jwt) keeps its first 4 chars and becomes
+ *     `abcd…[redacted]`, so an operator can still tell WHICH credential was
+ *     exposed without the payload being readable.
+ *
+ * Known, accepted over-redaction (the payload is a DISPLAY badge, so the
+ * bias is deliberately toward masking): a quoted message that happens to
+ * contain `token:` / `secret:` rewrites its tail (`echo token: hello`), and
+ * an ordinary 32+ char path segment / branch name is abbreviated by D.
+ */
+const SECRET_PATTERNS = [
+  {
+    re: new RegExp(
+      `(["'])([^"']*?${SECRET_KEY}\\s*["']?\\s*[=:]\\s*["']?\\s*)[^"']*\\1`,
+      "gi",
+    ),
+    rep: (_m, quote, head) =>
+      `${quote}${head}${DANGEROUS_SECRET_REDACTION}${quote}`,
+  },
+  {
+    re: new RegExp(
+      `(^|[^A-Za-z0-9_-])(${SECRET_KEY}\\s*(?:[=:])\\s*)(["'])(?:"[^"]*"|'[^']*'|[^"']*)\\3`,
+      "gi",
+    ),
+    rep: (_m, lead, head) => `${lead}${head}${DANGEROUS_SECRET_REDACTION}`,
+  },
+  {
+    re: new RegExp(
+      `(^|[^A-Za-z0-9_-])(${SECRET_KEY}[ \\t]*(?:[=:])[ \\t]*)(${UNQUOTED_VALUE})`,
+      "gi",
+    ),
+    rep: (_m, lead, head) => `${lead}${head}${DANGEROUS_SECRET_REDACTION}`,
+  },
+  {
+    re: new RegExp(
+      `(^|[^A-Za-z0-9_-])((?:${SECRET_FLAG}|${SECRET_HEADER})[ \\t]+)(${UNQUOTED_VALUE})`,
+      "gi",
+    ),
+    rep: (_m, lead, head) => `${lead}${head}${DANGEROUS_SECRET_REDACTION}`,
+  },
+  {
+    re: /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}(?![A-Za-z0-9_-])/g,
+    rep: (run) => `${run.slice(0, 4)}…${DANGEROUS_SECRET_REDACTION}`,
+  },
+];
+
+/**
+ * Redact secret-looking values out of a command about to be PERSISTED (and
+ * streamed to the fleet web UI). Total by construction: non-strings and the
+ * empty string come back as "", anything else runs through every pass and
+ * can never throw (pure regex replaces on a string).
+ *
+ * The key NAME is always kept — the badge's job is to tell the operator
+ * WHICH command was dangerous, only its credential is stripped.
+ * @param {unknown} text
+ * @returns {string}
+ */
+export function redactDangerousCommand(text) {
+  if (typeof text !== "string" || text === "") return "";
+  let out = text;
+  for (const { re, rep } of SECRET_PATTERNS) out = out.replace(re, rep);
+  return out;
+}
+
 /** Per-record ring of remembered calls (the web UI detail list). */
 export const DANGEROUS_RECENT_MAX = 20;
 
@@ -90,15 +204,16 @@ export const DANGEROUS_DECISIONS = ["approved", "auto-allowed", "denied"];
  *   after lastSeen) decides reaping; a live owner's record is the live
  *   session's tally.
  * @property {number} count total dangerous-scope invocations flagged.
- * @property {string} lastCommand the most recent command, truncated to
- *   DANGEROUS_COMMAND_MAX_CHARS.
+ * @property {string} lastCommand the most recent command, REDACTED per
+ *   redactDangerousCommand and truncated to DANGEROUS_COMMAND_MAX_CHARS.
  * @property {string} lastDecision the most recent outcome label
  *   (DANGEROUS_DECISIONS).
  * @property {string} firstSeen ISO timestamp of the first flagged call.
  * @property {string} lastSeen ISO timestamp of the most recent call (the
  *   activity clock: TTL + dead-grace both key on it).
  * @property {Array<{command: string, decision: string, at: string}>} recent
- *   the last DANGEROUS_RECENT_MAX calls, oldest first.
+ *   the last DANGEROUS_RECENT_MAX calls, oldest first (commands redacted the
+ *   same way as lastCommand).
  */
 
 /**
@@ -252,7 +367,8 @@ export async function reapDangerousCallsAsync(records, now = Date.now()) {
  * Flag one dangerous-scope bash invocation for THIS session. Fire-and-
  * forget at every call site: `void recordDangerousCall({...})` — the
  * command path never awaits it, so the locked write can never slow a
- * command execution.
+ * command execution. The stored text is REDACTED first (redactDangerousCommand
+ * — what the record keeps is the SHAPE of the call, never a credential).
  *
  * Never rejects: any failure (missing dir, malformed state, lock
  * exhaustion) is swallowed (the flagging is an affordance, never a gate).
@@ -266,10 +382,17 @@ export async function recordDangerousCall({ sessionId, command, decision }) {
         ? sessionId
         : `pid:${process.pid}`;
     const iso = new Date().toISOString();
-    const cmd =
+    // REDACT BEFORE STORING (the belt): the store is read by the footer AND
+    // by the 1 Hz fleet snapshot, so a raw `curl -H "Authorization: bearer
+    // sk-…"` would land in $PI_CODING_AGENT_DIR state and stream to the web
+    // UI verbatim. Cap first (bounds the regex work; the payload is capped
+    // anyway), redact, then re-apply the cap — a short secret like
+    // `--token=ab` GROWS into `--token=[redacted]`.
+    const cmd = redactDangerousCommand(
       typeof command === "string"
         ? command.slice(0, DANGEROUS_COMMAND_MAX_CHARS)
-        : "";
+        : "",
+    ).slice(0, DANGEROUS_COMMAND_MAX_CHARS);
     const dec = typeof decision === "string" ? decision.slice(0, 40) : "";
     const res = await updateSettingsFile(
       dangerousCallsStatePath(),

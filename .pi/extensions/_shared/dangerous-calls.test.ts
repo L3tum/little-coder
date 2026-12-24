@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   recordDangerousCall,
+  redactDangerousCommand,
   listDangerousCalls,
   listDangerousCallsAsync,
   reapDangerousCalls,
@@ -170,9 +171,13 @@ describe("recordDangerousCall", () => {
   });
 
   it("truncates commands to DANGEROUS_COMMAND_MAX_CHARS", async () => {
+    // A long path sweep: redaction-neutral, so the assertion below is about
+    // the CAP alone (see the redaction suite for what the text becomes).
     await recordDangerousCall({
       sessionId: "s1",
-      command: "e".repeat(DANGEROUS_COMMAND_MAX_CHARS + 100),
+      command: "rm -rf build/".repeat(
+        Math.ceil((DANGEROUS_COMMAND_MAX_CHARS + 100) / 13),
+      ),
       decision: "denied",
     });
     const rec = readRaw().records[0] as Record<string, unknown>;
@@ -380,6 +385,123 @@ describe("owner-gone rule + reaping", () => {
     expect(reapDangerousCalls(null)).toEqual([]);
     expect(reapDangerousCalls("x")).toEqual([]);
     expect(reapDangerousCalls([null, {}, { sessionId: "" }])).toEqual([]);
+  });
+});
+
+describe("redactDangerousCommand (secrets never reach the store)", () => {
+  // Exact-match: the KEY NAME (what the operator needs to recognise the
+  // call) survives, the VALUE never does.
+  const cases: Array<[string, string]> = [
+    // curl -H bearer header (a MULTI-WORD value: scheme + credential).
+    [
+      'curl -H "Authorization: bearer sk-proj-abcdefghijklmnop" https://api.openai.com/v1/models',
+      'curl -H "Authorization: [redacted]" https://api.openai.com/v1/models',
+    ],
+    // gh api with an inline token header.
+    [
+      'gh api /user -H "Authorization: token gho_1234567890abcdef1234567890abcdef"',
+      'gh api /user -H "Authorization: [redacted]"',
+    ],
+    // single-quoted header (the JSON body below keeps its non-secret keys).
+    [
+      "curl -H 'X-Api-Key: abc123' https://api/x",
+      "curl -H 'X-Api-Key: [redacted]' https://api/x",
+    ],
+    // query-parameter secret.
+    [
+      "curl 'https://api.example.com/v1?access_token=secret123&x=1'",
+      "curl 'https://api.example.com/v1?access_token=[redacted]'",
+    ],
+    // --password=p (bare) and the quoted form (spaces included).
+    [
+      "mysql --password=p@ssw0rd -h db.internal",
+      "mysql --password=[redacted] -h db.internal",
+    ],
+    [
+      "mysql --password='p w s' -h db.internal",
+      "mysql --password=[redacted] -h db.internal",
+    ],
+    // env assignment + JSON request body.
+    [
+      "export API_KEY=sk-abcdefghij0123456789 && curl https://x",
+      "export API_KEY=[redacted] && curl https://x",
+    ],
+    [
+      `curl -X POST -d '{"token":"abc123","name":"bob"}' https://api/x`,
+      `curl -X POST -d '{"token":"[redacted]","name":"bob"}' https://api/x`,
+    ],
+    // generic long-token heuristic: 4 chars of identity, nothing readable.
+    [
+      "deploy --rollout sk-" + "a".repeat(40),
+      "deploy --rollout sk-a…[redacted]",
+    ],
+  ];
+  for (const [input, expected] of cases) {
+    it(`masks ${input.slice(0, 42)}…`, () => {
+      expect(redactDangerousCommand(input)).toBe(expected);
+    });
+  }
+
+  const untouched = [
+    "rm -rf build/",
+    "git push origin main",
+    "rm -rf /",
+    "sleep 0",
+    "ls",
+    "gh auth token",
+    "docker login -u me --password-stdin",
+    "git commit -m 'update credentials docs'",
+    "rm -rf " + "build/".repeat(40),
+  ];
+  for (const cmd of untouched) {
+    it(`passes "${cmd.slice(0, 40)}" through UNCHANGED`, () => {
+      expect(redactDangerousCommand(cmd)).toBe(cmd);
+    });
+  }
+
+  it("is total (non-strings → '') and idempotent", () => {
+    expect(redactDangerousCommand(undefined)).toBe("");
+    expect(redactDangerousCommand(null)).toBe("");
+    expect(redactDangerousCommand(42)).toBe("");
+    expect(redactDangerousCommand("")).toBe("");
+    for (const [input] of cases) {
+      const once = redactDangerousCommand(input);
+      expect(redactDangerousCommand(once)).toBe(once);
+    }
+  });
+
+  it("recordDangerousCall stores the REDACTED text in lastCommand AND recent[].command", async () => {
+    await recordDangerousCall({
+      sessionId: "s1",
+      command: 'curl -H "Authorization: bearer sk-secretvalue" https://api/x',
+      decision: "approved",
+    });
+    const rec = readRaw().records[0] as Record<string, unknown>;
+    expect(rec.lastCommand).toBe(
+      'curl -H "Authorization: [redacted]" https://api/x',
+    );
+    const recent = rec.recent as Array<Record<string, unknown>>;
+    expect(recent[0].command).toBe(
+      'curl -H "Authorization: [redacted]" https://api/x',
+    );
+    // The credential is nowhere in the persisted file (the raw text would
+    // also reach the fleet web UI through this same record).
+    expect(readFileSync(dangerousCallsStatePath(), "utf-8")).not.toContain(
+      "sk-secretvalue",
+    );
+  });
+
+  it("keeps the 240-char cap even where redaction GROWS the text", async () => {
+    // `--token=ab` (10 chars) becomes `--token=[redacted]` (18), so the
+    // capped-and-redacted text can be LONGER than the capped input: the cap
+    // is re-applied after redaction (238 → 246 → 240).
+    const cmd = "rm -rf " + "b/".repeat(110) + " --token=ab";
+    expect(cmd.length).toBeLessThanOrEqual(DANGEROUS_COMMAND_MAX_CHARS);
+    await recordDangerousCall({ sessionId: "s1", command: cmd, decision: "x" });
+    const rec = readRaw().records[0] as Record<string, unknown>;
+    const stored = rec.lastCommand as string;
+    expect(stored.length).toBe(DANGEROUS_COMMAND_MAX_CHARS);
+    expect(stored).not.toContain(" --token=ab");
   });
 });
 

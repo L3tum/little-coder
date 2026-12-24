@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   applyDangerousRecord,
   createDangerousActivity,
@@ -75,8 +75,22 @@ describe("refreshDangerousActivity (reader seam)", () => {
 
 describe("dangerous segment rendering", () => {
   // Deterministic ASCII icons regardless of the test host's terminal env.
-  const savedNerd = process.env.POWERLINE_NERD_FONTS;
-  process.env.POWERLINE_NERD_FONTS = "0";
+  // MUST be per-test (not describe-body): a describe body runs at COLLECTION
+  // time, so setting/restoring there left the tests themselves running under
+  // whatever the host exports — on a nerd-font machine (TERM_PROGRAM=iTerm.app
+  // + no POWERLINE_NERD_FONTS) icons.ts auto-detected the glyph font and the
+  // ASCII-icon assertions below went deterministically RED.
+  let savedNerd: string | undefined;
+  beforeEach(() => {
+    savedNerd = process.env.POWERLINE_NERD_FONTS;
+    // hasNerdFonts() reads the env per render call (icons.ts), so pinning it
+    // per test is enough to make the glyph choice deterministic.
+    process.env.POWERLINE_NERD_FONTS = "0";
+  });
+  afterEach(() => {
+    if (savedNerd === undefined) delete process.env.POWERLINE_NERD_FONTS;
+    else process.env.POWERLINE_NERD_FONTS = savedNerd;
+  });
 
   function segCtx(dangerous: {
     count: number;
@@ -115,7 +129,4 @@ describe("dangerous segment rendering", () => {
       expect(preset.rightSegments, name).toContain("dangerous");
     }
   });
-
-  if (savedNerd === undefined) delete process.env.POWERLINE_NERD_FONTS;
-  else process.env.POWERLINE_NERD_FONTS = savedNerd;
 });

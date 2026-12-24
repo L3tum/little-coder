@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   applySubagentEnd,
   applySubagentStart,
@@ -180,8 +180,22 @@ describe("subagent activity lifecycle", () => {
 
 describe("subagents segment rendering", () => {
   // Deterministic ASCII icons regardless of the test host's terminal env.
-  const savedNerd = process.env.POWERLINE_NERD_FONTS;
-  process.env.POWERLINE_NERD_FONTS = "0";
+  // Per-test, NOT in the describe body: a describe body runs at COLLECTION
+  // time, so the set+restore there completed before any test executed and
+  // the tests ran under the host's own env — on a nerd-font terminal
+  // (TERM_PROGRAM=iTerm.app, POWERLINE_NERD_FONTS unset) the segment renders
+  // the glyph icon and the ASCII-icon assertions below go red.
+  let savedNerd: string | undefined;
+  beforeEach(() => {
+    savedNerd = process.env.POWERLINE_NERD_FONTS;
+    // hasNerdFonts() reads the env per render call (icons.ts), so pinning it
+    // per test is enough to make the glyph choice deterministic.
+    process.env.POWERLINE_NERD_FONTS = "0";
+  });
+  afterEach(() => {
+    if (savedNerd === undefined) delete process.env.POWERLINE_NERD_FONTS;
+    else process.env.POWERLINE_NERD_FONTS = savedNerd;
+  });
 
   function segCtx(subagents: {
     running: number;
@@ -223,7 +237,4 @@ describe("subagents segment rendering", () => {
     expect(r.content).toContain("[success]✓5");
     expect(r.content).toContain("[error]✗1");
   });
-
-  if (savedNerd === undefined) delete process.env.POWERLINE_NERD_FONTS;
-  else process.env.POWERLINE_NERD_FONTS = savedNerd;
 });
