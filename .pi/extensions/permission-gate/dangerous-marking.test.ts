@@ -136,7 +136,15 @@ describe("permission-gate dangerous-call flagging", () => {
     for (const k of SANDBOX_ENV_KEYS)
       if (prevSandboxEnv[k] === undefined) delete process.env[k];
       else process.env[k] = prevSandboxEnv[k];
-    rmSync(agentDir, { recursive: true, force: true });
+    // maxRetries: fire-and-forget dangerous-call store writes (the gate
+    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
+    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
+    rmSync(agentDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 30,
+    });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });

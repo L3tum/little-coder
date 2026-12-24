@@ -1464,7 +1464,15 @@ describe("resolveSandboxPolicies (settings + env + trust)", () => {
     if (prevEnvDangerous === undefined)
       delete process.env.LITTLE_CODER_SANDBOX_DANGEROUS;
     else process.env.LITTLE_CODER_SANDBOX_DANGEROUS = prevEnvDangerous;
-    rmSync(agentDir, { recursive: true, force: true });
+    // maxRetries: fire-and-forget dangerous-call store writes (the gate
+    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
+    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
+    rmSync(agentDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 30,
+    });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
@@ -1894,7 +1902,15 @@ describe("bash allowlist from settings files (little_coder.security.prefixes)", 
     else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
     if (prevEnv === undefined) delete process.env.LITTLE_CODER_BASH_ALLOW;
     else process.env.LITTLE_CODER_BASH_ALLOW = prevEnv;
-    rmSync(agentDir, { recursive: true, force: true });
+    // maxRetries: fire-and-forget dangerous-call store writes (the gate
+    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
+    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
+    rmSync(agentDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 30,
+    });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
@@ -2214,7 +2230,15 @@ describe("bash allowlist cache: per-repo LRU + trust recheck", () => {
     else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
     if (prevEnv === undefined) delete process.env.LITTLE_CODER_BASH_ALLOW;
     else process.env.LITTLE_CODER_BASH_ALLOW = prevEnv;
-    rmSync(agentDir, { recursive: true, force: true });
+    // maxRetries: fire-and-forget dangerous-call store writes (the gate
+    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
+    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
+    rmSync(agentDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 30,
+    });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
     rmSync(otherCwd, { recursive: true, force: true });
@@ -2400,7 +2424,15 @@ describe("mtime-gated trust recheck (freshness keys, not full re-reads)", () => 
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     if (prevPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
     else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
-    rmSync(agentDir, { recursive: true, force: true });
+    // maxRetries: fire-and-forget dangerous-call store writes (the gate
+    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
+    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
+    rmSync(agentDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 30,
+    });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
@@ -2541,7 +2573,15 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
     else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
     if (prevEnv === undefined) delete process.env.LITTLE_CODER_BASH_ALLOW;
     else process.env.LITTLE_CODER_BASH_ALLOW = prevEnv;
-    rmSync(agentDir, { recursive: true, force: true });
+    // maxRetries: fire-and-forget dangerous-call store writes (the gate
+    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
+    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
+    rmSync(agentDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 30,
+    });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
@@ -3273,7 +3313,15 @@ describe("bash_allow → security.prefixes one-time startup migration", () => {
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     if (prevPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
     else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
-    rmSync(agentDir, { recursive: true, force: true });
+    // maxRetries: fire-and-forget dangerous-call store writes (the gate
+    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
+    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
+    rmSync(agentDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 30,
+    });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
