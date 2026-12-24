@@ -52,6 +52,8 @@
 
 import { randomBytes } from "node:crypto";
 import {
+  copyFileSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -59,7 +61,7 @@ import {
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import lockfile from "proper-lockfile";
 // Re-exported (and typed via settings-write.d.mts) from atomic-write.mjs:
 // 0600 temp + rename with O_EXCL | O_NOFOLLOW temp creation — crash-safe.
@@ -890,6 +892,268 @@ export function markRunIdsNotified(
 }
 
 // ---------------------------------------------------------------------------
+// Marker-based resume (runs whose session ledger was never persisted)
+//
+// A crashed pipeline run usually leaves NO session file behind: pi creates
+// the session .jsonl lazily, only on the FIRST assistant message, and a
+// pipeline that dies mid-fan-out never emits one — the in-branch ledger scan
+// then has nothing to read, while the durable marker (`state.json`) + phase
+// sidecars under the delegations dir still hold EVERYTHING a resume needs
+// (command, commandArgs, cwd, completedPhases + outputs). /pipeline-resume
+// uses these helpers to find and CLAIM such runs from any session of the
+// same project: the crash warning's old advice ("open that session first")
+// was unactionable when the session file does not exist.
+// ---------------------------------------------------------------------------
+
+/** A durable run marker found by scanning the delegations root. */
+export interface MarkerRun {
+  /** Run id as recorded in the marker. */
+  runId: string;
+  /** Sanitized session id (the sidecar dir name). */
+  sessionId: string;
+  /** Absolute path of the sidecar session dir (the marker's home). */
+  sessionDir: string;
+  /** Run dir name inside the session dir (`safeFilePart(runId)` at write). */
+  dirName: string;
+  state: RunState;
+}
+
+/** True when a `running` marker's owner process is provably gone. */
+function markerOwnerGone(state: RunState, sinceMs: number): boolean {
+  return (
+    typeof state.pid === "number" &&
+    (!pidAlive(state.pid) || pidStartedAfter(state.pid, sinceMs))
+  );
+}
+
+/**
+ * Whether this marker describes a run /pipeline-resume may continue from
+ * disk: a graceful "failed" run, or a "running" run whose owner pid is
+ * provably gone (crash/kill). WORKFLOW markers are excluded (they resume
+ * through /workflow-resume against the workflow ledger); a LIVE owner —
+ * possibly this very process — is never resumable elsewhere. Exported for
+ * the /pipeline-resume marker fallback (a marker found BY ID carries no
+ * vetting; the list scan applies it internally).
+ */
+export function markerIsResumable(state: RunState, nowMs: number = Date.now()): boolean {
+  if (!state || typeof state.runId !== "string" || !state.runId) return false;
+  if (state.command === "workflow") return false;
+  if (state.status === "failed") return true;
+  if (state.status !== "running") return false;
+  const started = Date.parse(state.startedAt);
+  return markerOwnerGone(state, Number.isFinite(started) ? started : nowMs);
+}
+
+/** Parse one `<sessionDir>/<dirName>/state.json`; absent/malformed → undefined. */
+function readMarkerAt(
+  sessionDir: string,
+  dirName: string,
+): RunState | undefined {
+  try {
+    const parsed = JSON.parse(
+      readFileSync(join(sessionDir, dirName, "state.json"), "utf-8"),
+    );
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.runId === "string"
+    ) {
+      return parsed as RunState;
+    }
+  } catch {
+    /* not a run dir / unreadable */
+  }
+  return undefined;
+}
+
+/**
+ * Resumable runs of ONE PROJECT found purely on disk (no session ledger
+ * involved): every delegations dir's markers whose recorded `cwd` matches
+ * `cwd` and that pass `markerIsResumable`, newest started first. This is
+ * what makes `/pipeline-resume` work in a FRESH session after a crash —
+ * the ledger-less twin of `resumableRunsInBranch`.
+ */
+export function markerResumableRuns(
+  cwd: string,
+  root: string = delegationsRoot(),
+  nowMs: number = Date.now(),
+  excludeRunIds: ReadonlySet<string> = new Set(),
+): MarkerRun[] {
+  const out: MarkerRun[] = [];
+  if (!cwd) return out;
+  const want = resolve(cwd);
+  let sessionNames: string[];
+  try {
+    sessionNames = readdirSync(root);
+  } catch {
+    return out;
+  }
+  for (const sessionId of sessionNames) {
+    const sessionDir = join(root, sessionId);
+    let runNames: string[];
+    try {
+      if (!statSync(sessionDir).isDirectory()) continue;
+      runNames = readdirSync(sessionDir);
+    } catch {
+      continue;
+    }
+    for (const dirName of runNames) {
+      if (excludeRunIds.has(dirName)) continue;
+      const state = readMarkerAt(sessionDir, dirName);
+      if (!state || !markerIsResumable(state, nowMs)) continue;
+      if (typeof state.cwd !== "string" || resolve(state.cwd) !== want) {
+        continue;
+      }
+      out.push({ runId: state.runId, sessionId, sessionDir, dirName, state });
+    }
+  }
+  out.sort((a, b) => {
+    const ta = Date.parse(a.state.startedAt);
+    const tb = Date.parse(b.state.startedAt);
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+  });
+  return out;
+}
+
+/**
+ * Find one run's durable marker ANYWHERE under the root (no status/cwd
+ * filter — the CALLER decides what a hit means: resumable here, live
+ * elsewhere, already finished, or owned by another project). A resumed run
+ * can leave several copies of its marker; the most recently started wins.
+ */
+export function findMarkerRunById(
+  runId: string,
+  root: string = delegationsRoot(),
+): MarkerRun | undefined {
+  if (!runId) return undefined;
+  let best: MarkerRun | undefined;
+  let sessionNames: string[];
+  try {
+    sessionNames = readdirSync(root);
+  } catch {
+    return undefined;
+  }
+  for (const sessionId of sessionNames) {
+    const sessionDir = join(root, sessionId);
+    let runNames: string[];
+    try {
+      if (!statSync(sessionDir).isDirectory()) continue;
+      runNames = readdirSync(sessionDir);
+    } catch {
+      continue;
+    }
+    for (const dirName of runNames) {
+      const state = readMarkerAt(sessionDir, dirName);
+      if (!state || state.runId !== runId) continue;
+      const started = Number.isFinite(Date.parse(state.startedAt))
+        ? Date.parse(state.startedAt)
+        : 0;
+      const bestStarted = best
+        ? Number.isFinite(Date.parse(best.state.startedAt))
+          ? Date.parse(best.state.startedAt)
+          : 0
+        : -Infinity;
+      if (!best || started > bestStarted) {
+        best = { runId, sessionId, sessionDir, dirName, state };
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Claim a marker-run for the CURRENT session: copy `state.json` + the
+ * `phases/` sidecars into `<targetDir>/<runId>/` so `continueRunLedger`,
+ * `readCompletedPhaseOutputs` and every downstream path work UNCHANGED
+ * (the run dir contract is "marker + sidecars live in the running
+ * session's dir"), then RETIRE the source marker (status "failed" + a
+ * provenance note) so the orphan scan never nags about a run that is being
+ * resumed elsewhere. Returns false when the target run dir already carries
+ * a marker (a previous resume owns it) or the target is not writable.
+ */
+export function claimMarkerRun(
+  m: MarkerRun,
+  targetDir: string | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  const ensured = ensureDelegationDir(targetDir);
+  if (!ensured) return false;
+  const srcRun = join(m.sessionDir, m.dirName);
+  const dstRun = join(ensured, safeFilePart(m.runId));
+  if (resolve(srcRun) === resolve(dstRun)) return true; // same dir — nothing to copy
+  if (existsSync(join(dstRun, "state.json"))) return false;
+  try {
+    mkdirSync(dstRun, { recursive: true, mode: 0o700 });
+    copyFileSync(join(srcRun, "state.json"), join(dstRun, "state.json"));
+    const phasesSrc = join(srcRun, "phases");
+    if (existsSync(phasesSrc) && statSync(phasesSrc).isDirectory()) {
+      const phasesDst = join(dstRun, "phases");
+      mkdirSync(phasesDst, { recursive: true, mode: 0o700 });
+      for (const name of readdirSync(phasesSrc)) {
+        if (!name.endsWith(".txt")) continue;
+        try {
+          copyFileSync(join(phasesSrc, name), join(phasesDst, name));
+        } catch {
+          /* best-effort per file — a lost phase just re-runs */
+        }
+      }
+    }
+  } catch {
+    return false;
+  }
+  // Retire the source marker (see doc). writeRunState re-stamps pid —
+  // harmless: only `running` markers are ever scanned for liveness.
+  writeRunState(m.sessionDir, m.runId, {
+    ...m.state,
+    status: "failed",
+    error: m.state.error
+      ? `${m.state.error} (resumed from this marker into another session)`
+      : "resumed from this marker into another session",
+    updatedAt: new Date(nowMs).toISOString(),
+  });
+  return true;
+}
+
+/**
+ * Graceful-exit finalization: mark every `running` marker the CALLING
+ * process owns as failed when the session (or the app) shuts down. The
+ * detached pipeline drivers cannot finish their own ledger when the process
+ * is leaving, and a marker left `running` makes an ordinary Ctrl+C/quit
+ * look like a CRASH on next start (orphan warning + no distinction from a
+ * real kill). Synchronous by design — a shutdown tick gets no await budget.
+ * The runs stay resumable: `markerIsResumable` accepts "failed" markers.
+ */
+export function markOwnMarkersInterrupted(
+  dir: string | null | undefined,
+  pid: number = process.pid,
+  reason = "interrupted by application shutdown",
+  nowMs: number = Date.now(),
+): number {
+  if (!dir) return 0;
+  let finalized = 0;
+  let runNames: string[];
+  try {
+    runNames = readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  for (const dirName of runNames) {
+    const state = readMarkerAt(dir, dirName);
+    if (!state || state.status !== "running") continue;
+    if (state.pid !== pid) continue; // a live run of ANOTHER process
+    writeRunState(dir, state.runId, {
+      ...state,
+      status: "failed",
+      error: reason,
+      finishedAt: new Date(nowMs).toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+    finalized++;
+  }
+  return finalized;
+}
+
+// ---------------------------------------------------------------------------
 // In-branch ledger scan
 // ---------------------------------------------------------------------------
 
@@ -1366,10 +1630,16 @@ export function pipelineRecoveryTail(f: PipelineRecoveryFacts): string[] {
     return lines;
   }
   if (f.runDir) {
+    // Marker-claim resume (markerResumableRuns + claimMarkerRun) makes
+    // /pipeline-resume work from ANY session of the run's project, so the
+    // old "open that session, then" advice is dropped: it was unactionable
+    // whenever the crash never persisted the session file (pi writes it
+    // lazily, on the first assistant message — a mid-run crash produced
+    // none, so there was no session to open).
     lines.push(
-      `Resume where it left off: ${
-        f.sessionHint ? "open that session, then " : ""
-      }/pipeline-resume ${f.runId} (reuses the done phases, re-runs the rest).`,
+      `Resume where it left off: /pipeline-resume ${f.runId} (reuses the done phases, re-runs the rest${
+        f.sessionHint ? "; works from any session of this project" : ""
+      }).`,
     );
     const count =
       typeof f.completed === "number" && typeof f.total === "number"

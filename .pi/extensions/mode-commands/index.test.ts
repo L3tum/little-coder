@@ -342,7 +342,9 @@ async function makePi(
   // Dynamic import so each test gets the fresh module instance registered by
   // the resetModules() in beforeEach (mode-commands keeps module-level mode
   // and handoff state).
-  const { default: modeCommands } = await import("./index.ts");
+  const indexMod = await import("./index.ts");
+  const { default: modeCommands } = indexMod;
+  waitForPipelineRuns = indexMod.waitForPipelineRuns;
   const commands: string[] = [];
   const handlers: Record<string, (args?: string, ctx?: any) => Promise<void>> =
     {};
@@ -652,6 +654,10 @@ afterEach(() => {
   }
 });
 
+// Bound by makePi() to the FRESH module instance of each test (beforeEach's
+// vi.resetModules() makes a top-level static import stale — see makePi).
+let waitForPipelineRuns: () => Promise<void> = async () => {};
+
 describe("mode-commands command registration", () => {
   it("does not register prompt-only /plan", async () => {
     const { commands } = await makePi();
@@ -823,6 +829,7 @@ describe("/mode command (footer + manual mode switching)", () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi({ host });
     const { ctx } = makeCtx({ sessionId: "s-mid", host });
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
     // Mode message FIRST (confirmed landed via ensureDelivered) so the
     // mode context is in force when the model reads the report — the old
     // report-first order handed the report to the PREVIOUS mode (the mode
@@ -849,6 +856,7 @@ describe("deep-plan handoff lifecycle", () => {
 
     // Entering deep-plan mode arms the handoff and sends the pipeline message.
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(1);
     // The follow-up message must be persistent: it is the handoff rule's
     // primary carrier, so a regression to a non-followUp delivery would
@@ -884,6 +892,7 @@ describe("deep-plan handoff lifecycle", () => {
 
     // Re-running deep-plan re-arms the handoff for the new run.
     await handlers["deep-plan"]("another feature", ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(2);
     result = await start();
     expect(result.systemPrompt).toContain("Deep Plan Pipeline");
@@ -905,12 +914,14 @@ describe("deep-plan handoff lifecycle", () => {
     for (const mode of modes) {
       // Same starting state for every mode: a freshly armed deep-plan run.
       await handlers["deep-plan"]("some feature", ctx);
+      await waitForPipelineRuns();
       const armed = await start();
       expect(armed.systemPrompt, `${mode}: starting state`).toContain(
         "Deep Plan Pipeline",
       );
 
       await handlers[mode]("x", ctx);
+      await waitForPipelineRuns();
       const result: any = await start();
       expect(
         result,
@@ -928,7 +939,9 @@ describe("deep-plan handoff lifecycle", () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deep-plan"]("   ", ctx);
+    await waitForPipelineRuns();
     await handlers["deep-plan"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(
       notifications.filter((n) => n.text.includes("Usage: /deep-plan")),
     ).toHaveLength(2);
@@ -942,6 +955,7 @@ describe("deep-plan handoff lifecycle", () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(notifications.some((n) => n.text.includes("subagent mode"))).toBe(
       true,
     );
@@ -992,6 +1006,7 @@ describe("deep-plan handoff single source of truth", () => {
     const raw = 'Fix "user\'s" \\path\ntimeout';
     const escaped = 'Fix \\"user\'s\\" \\\\path\\ntimeout';
     await handlers["deep-plan"](raw, ctx);
+    await waitForPipelineRuns();
     expect(userMessages[0]).toContain(`Deep plan pipeline for: "${escaped}".`);
     // The unescaped form must not survive anywhere: a raw quote would
     // terminate the quoted request and let the remainder rewrite the
@@ -1005,6 +1020,7 @@ describe("deep-plan handoff single source of truth", () => {
       await import("./index.ts");
     const { ctx } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(userMessages[0]).toContain(DEEP_PLAN_HANDOFF_RULE);
     // The full rule must live in exactly one persistent carrier: the
     // follow-up message — not duplicated into the hidden reminder as well.
@@ -1019,6 +1035,7 @@ describe("deep-plan plannotator handshake", () => {
       const { handlers, userMessages } = await makePi();
       const { ctx } = makeCtx();
       await handlers["deep-plan"]("some feature", ctx);
+      await waitForPipelineRuns();
       // Handler completed (sendUserMessage called). If clearTimeout(fallback)
       // were missing, the 5 s fallback timer would still be pending.
       expect(userMessages).toHaveLength(1);
@@ -1037,6 +1054,7 @@ describe("deep-plan plannotator handshake", () => {
       // pipeline must still start, and the fallback timer must have been
       // cleared on the throw path.
       await handlers["deep-plan"]("some feature", ctx);
+      await waitForPipelineRuns();
       expect(userMessages).toHaveLength(1);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
@@ -1058,7 +1076,7 @@ describe("deep-plan plannotator handshake", () => {
       }
       expect(vi.getTimerCount()).toBeGreaterThan(0);
       await vi.advanceTimersByTimeAsync(10_000);
-      await pending;
+      await waitForPipelineRuns();
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
@@ -1083,6 +1101,7 @@ describe("deep-plan plannotator handshake", () => {
       });
       const { ctx, notifications } = makeCtx();
       await handlers["deep-plan"]("some feature", ctx);
+      await waitForPipelineRuns();
       expect(planModeRequests).toEqual(["enter", "enter"]);
       expect(userMessages).toHaveLength(1);
       expect(
@@ -1113,6 +1132,7 @@ describe("deep-plan plannotator handshake", () => {
       });
       const { ctx, notifications } = makeCtx();
       await handlers["deep-plan"]("some feature", ctx);
+      await waitForPipelineRuns();
       expect(planModeRequests).toEqual(["enter", "enter"]);
       expect(userMessages).toHaveLength(1);
       expect(
@@ -1167,6 +1187,7 @@ describe("deep-plan programmatic pipeline", () => {
     const { handlers, userMessages, messageOpts } = await makePi();
     const { ctx, cwd } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
 
     // Exact phase ordering (the mock runs mapConcurrent sequentially).
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
@@ -1209,6 +1230,7 @@ describe("deep-plan programmatic pipeline", () => {
     const { handlers } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     // The fixed per-phase spawn contract: isolated spawn, no parent depth,
     // default ceiling, cycles prevented.
     for (const c of runnerState.calls) {
@@ -1226,6 +1248,7 @@ describe("deep-plan programmatic pipeline", () => {
     const { handlers } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     // A user who caps delegation depth gets the same ceiling on pipeline
     // children — resolveDelegationDepthConfig (shared with the subagent tool)
     // picked up the env override instead of the hardcoded maxDepth:3.
@@ -1243,6 +1266,7 @@ describe("deep-plan programmatic pipeline", () => {
     const { handlers } = await makePi();
     const { ctx, cwd } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
 
     const planDir = join(cwd, "plans");
     const files = fs
@@ -1264,6 +1288,7 @@ describe("deep-plan programmatic pipeline", () => {
     const { handlers, beforeAgentStart } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     // /execute resolves latestPlan(cwd) — the file the pipeline just wrote —
     // and bakes it into the execution prompt.
     await handlers["execute"](undefined, ctx);
@@ -1276,6 +1301,7 @@ describe("deep-plan programmatic pipeline", () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     expect(
       notifications.some(
@@ -1292,6 +1318,7 @@ describe("deep-plan programmatic pipeline", () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, cwd } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     // RESEARCH finished, so its dossier is handed over instead of dying with
     // the run (the copy names the resume command that continues it).
     expect(userMessages).toHaveLength(1);
@@ -1325,6 +1352,7 @@ describe("deep-plan programmatic pipeline", () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, cwd, notifications } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(
       notifications.some(
         (n) =>
@@ -1363,6 +1391,7 @@ describe("deep-plan programmatic pipeline", () => {
     ctx.isIdle = () => true;
 
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(1);
     expect(userMessages[0]).toContain("the COMPOSE (FINAL) step failed");
     expect(userMessages[0]).toContain("DRAFT-SPEC-OUT");
@@ -1391,6 +1420,7 @@ describe("deep-plan programmatic pipeline", () => {
     runnerState.output["COMPOSE"] = "FINAL-SPEC-OUT";
     const callsBefore = runnerState.calls.length;
     await handlers["pipeline-resume"](runId, ctx);
+    await waitForPipelineRuns();
 
     const resumed = runnerState.calls.slice(callsBefore);
     expect(resumed).toHaveLength(1);
@@ -1426,6 +1456,7 @@ describe("deep-plan programmatic pipeline", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     // runPipelineAgent catches the reject and classifies it as a failure.
     expect(userMessages).toHaveLength(0);
     expect(
@@ -1448,6 +1479,7 @@ describe("deep-plan programmatic pipeline", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     // The pipeline still completes and sends the final message.
     expect(userMessages).toHaveLength(1);
     const final = runnerState.calls.find((c) =>
@@ -1480,6 +1512,7 @@ describe("deslop programmatic pipeline", () => {
     const { handlers, userMessages, messageOpts } = await makePi();
     const { ctx, cwd } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // Exact phase ordering: detect, then plan.
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
@@ -1518,6 +1551,7 @@ describe("deslop programmatic pipeline", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deslop-project"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(runnerState.calls[0].task).toContain("the entire codebase");
     expect(userMessages[0].split("\n")[0]).toBe(
       'Deslop pipeline for: "project".',
@@ -1530,6 +1564,7 @@ describe("deslop programmatic pipeline", () => {
     const { handlers } = await makePi();
     const { ctx, cwd } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     const planDir = join(cwd, "plans");
     const files = fs
       .readdirSync(planDir)
@@ -1550,6 +1585,7 @@ describe("deslop programmatic pipeline", () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     // Only the detector ran — no PLAN spawn, no carrier, no mode switch.
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW-SLOP"]);
     expect(userMessages).toHaveLength(0);
@@ -1568,6 +1604,7 @@ describe("deslop programmatic pipeline", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
       "REVIEW-SLOP",
       "PLAN",
@@ -1581,6 +1618,7 @@ describe("deslop programmatic pipeline", () => {
     const { handlers, beforeAgentStart } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     const result: any = await beforeAgentStart["before_agent_start"]();
     expect(result.systemPrompt).toContain("Deslop Pipeline");
     expect(result.message?.customType).toBe("deslop-handoff");
@@ -1592,6 +1630,7 @@ describe("deslop programmatic pipeline", () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     expect(
       notifications.some(
@@ -1619,6 +1658,7 @@ describe("deslop programmatic pipeline", () => {
       const { handlers, userMessages } = await makePi();
       const { ctx, notifications } = makeCtx();
       await handlers["deslop"](undefined, ctx);
+      await waitForPipelineRuns();
       expect(userMessages).toHaveLength(0);
       expect(runnerState.calls).toHaveLength(0);
       expect(
@@ -1639,9 +1679,11 @@ describe("deslop programmatic pipeline", () => {
     vi.stubEnv("LITTLE_CODER_SUBAGENT", "1");
     const { ctx, notifications } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(notifications[0].text).toContain("subagent mode");
     expect(runnerState.calls).toHaveLength(0);
     await handlers["deslop-project"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(runnerState.calls).toHaveLength(0);
   });
 
@@ -1651,6 +1693,7 @@ describe("deslop programmatic pipeline", () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, cwd, notifications } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     // The finished REVIEW-SLOP report is handed over rather than discarded:
     // one carrier, naming the failure, fencing the report as data, pointing
     // at the resume command with this run's id.
@@ -1685,6 +1728,7 @@ describe("deslop programmatic pipeline", () => {
     const { handlers } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     // The fixed per-phase spawn contract: isolated spawn, no parent depth,
     // default ceiling, cycles prevented.
     for (const c of runnerState.calls) {
@@ -1715,6 +1759,7 @@ describe("deslop programmatic pipeline", () => {
       const { handlers, planModeRequests } = await makePi();
       const { ctx, notifications } = makeCtx();
       await handlers["deslop"](undefined, ctx);
+      await waitForPipelineRuns();
       expect(planModeRequests).toEqual([]);
       expect(
         notifications.some(
@@ -1735,6 +1780,7 @@ describe("deslop programmatic pipeline", () => {
     // Occupy the plans/ path with a regular file so mkdirSync fails.
     fs.writeFileSync(join(cwd, "plans"), "not-a-dir");
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(planModeRequests).toEqual(["enter", "exit"]);
     expect(
       notifications.some(
@@ -1757,6 +1803,7 @@ describe("deslop programmatic pipeline", () => {
       },
     };
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(planModeRequests).toEqual(["enter", "exit"]);
     expect(
       notifications.some(
@@ -1798,6 +1845,7 @@ describe("readme programmatic pipeline", () => {
     const { ctx, cwd } = makeCtx();
     writeReadme(cwd);
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // Exact phase ordering: review, then fix.
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
@@ -1833,6 +1881,7 @@ describe("readme programmatic pipeline", () => {
     const { ctx, cwd, notifications } = makeCtx();
     writeReadme(cwd);
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["README-REVIEWER"]);
     expect(userMessages).toHaveLength(0);
     expect(
@@ -1851,6 +1900,7 @@ describe("readme programmatic pipeline", () => {
     const { ctx, cwd } = makeCtx();
     writeReadme(cwd);
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
       "README-REVIEWER",
       "README-WRITER",
@@ -1867,6 +1917,7 @@ describe("readme programmatic pipeline", () => {
     const { ctx, cwd } = makeCtx();
     expect(fs.existsSync(join(cwd, "README.md"))).toBe(false);
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["README-WRITER"]);
     // The write-path task triggers the writer's WRITE MODE contract.
     expect(runnerState.calls[0].task).toContain("WRITE MODE");
@@ -1883,6 +1934,7 @@ describe("readme programmatic pipeline", () => {
     const { ctx, cwd, notifications } = makeCtx();
     writeReadme(cwd);
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     expect(
       notifications.some(
@@ -1903,6 +1955,7 @@ describe("readme programmatic pipeline", () => {
     const { ctx, cwd, notifications } = makeCtx();
     writeReadme(cwd);
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
       "README-REVIEWER",
       "README-WRITER",
@@ -1937,6 +1990,7 @@ describe("readme programmatic pipeline", () => {
     const { ctx, cwd, notifications } = makeCtx();
     expect(fs.existsSync(join(cwd, "README.md"))).toBe(false);
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["README-WRITER"]);
     expect(userMessages).toHaveLength(0);
     expect(
@@ -1962,6 +2016,7 @@ describe("readme programmatic pipeline", () => {
     writeReadme(cwd);
 
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(1);
     expect(userMessages[0]).toContain("the README-WRITER phase failed");
 
@@ -1989,6 +2044,7 @@ describe("readme programmatic pipeline", () => {
     runnerState.output["README-WRITER"] = WRITER_REPORT;
     const callsBefore = runnerState.calls.length;
     await handlers["pipeline-resume"](runId, ctx);
+    await waitForPipelineRuns();
 
     // Only the writer re-runs — threaded with the PRESERVED review — and the
     // success carrier lands. The reviewer was never re-spawned.
@@ -2028,6 +2084,7 @@ describe("readme programmatic pipeline", () => {
     ctx.hasPendingMessages = () => false;
     writeReadme(cwd);
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     // Two send attempts, neither confirmed.
     expect(sends).toHaveLength(2);
     expect(userMessages).toHaveLength(2);
@@ -2061,6 +2118,7 @@ describe("readme programmatic pipeline", () => {
       const { handlers, userMessages } = await makePi();
       const { ctx, notifications } = makeCtx();
       await handlers["readme"](undefined, ctx);
+      await waitForPipelineRuns();
       expect(userMessages).toHaveLength(0);
       expect(runnerState.calls).toHaveLength(0);
       expect(
@@ -2081,6 +2139,7 @@ describe("readme programmatic pipeline", () => {
     vi.stubEnv("LITTLE_CODER_SUBAGENT", "1");
     const { ctx, notifications } = makeCtx();
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(notifications[0].text).toContain("subagent mode");
     expect(runnerState.calls).toHaveLength(0);
   });
@@ -2089,6 +2148,7 @@ describe("readme programmatic pipeline", () => {
     const { handlers } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["readme"]("rewrite it", ctx);
+    await waitForPipelineRuns();
     expect(notifications[0].text).toContain("Usage: /readme (no arguments)");
     expect(runnerState.calls).toHaveLength(0);
   });
@@ -2100,6 +2160,7 @@ describe("readme programmatic pipeline", () => {
     const { ctx, cwd } = makeCtx();
     writeReadme(cwd);
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     // The fixed per-phase spawn contract: isolated spawn, no parent depth,
     // default ceiling, cycles prevented.
     for (const c of runnerState.calls) {
@@ -2133,6 +2194,7 @@ describe("readme programmatic pipeline", () => {
     // turn whose only job is relaying the README report), and its budget
     // must not be spent there.
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(1);
     expect(userMessages[0].split("\n")[0]).toBe(
       "README pipeline: applied 1 README finding to README.md.",
@@ -2172,6 +2234,7 @@ describe("detection-phase zero verdict (work-evidence gate)", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // Clean scan: no PLAN spawn, no carrier.
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW-SLOP"]);
@@ -2190,6 +2253,7 @@ describe("detection-phase zero verdict (work-evidence gate)", () => {
     const { handlers, userMessages, beforeAgentStart } = await makePi();
     const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
 
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW-SLOP"]);
     expect(userMessages).toHaveLength(0);
@@ -2217,6 +2281,7 @@ describe("detection-phase zero verdict (work-evidence gate)", () => {
     const { handlers } = await makePi();
     const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(notifications.some((n) => n.text.includes("No slop found"))).toBe(
       true,
     );
@@ -2229,6 +2294,7 @@ describe("detection-phase zero verdict (work-evidence gate)", () => {
     const { handlers } = await makePi();
     const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(notifications.some((n) => n.text.includes("No slop found"))).toBe(
       false,
     );
@@ -2242,6 +2308,7 @@ describe("detection-phase zero verdict (work-evidence gate)", () => {
     const { handlers } = await makePi();
     const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(readState()).toMatchObject({ status: "failed" });
     expect(
       notifications.some((n) => n.text.includes("below the 4 needed")),
@@ -2255,6 +2322,7 @@ describe("detection-phase zero verdict (work-evidence gate)", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(notifications.some((n) => n.text.includes("No slop found"))).toBe(
       true,
     );
@@ -2272,6 +2340,7 @@ describe("detection-phase zero verdict (work-evidence gate)", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx } = makeCtx({ sessionId: SESSION_ID });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
       "REVIEW-SLOP",
       "PLAN",
@@ -2289,6 +2358,7 @@ describe("detection-phase zero verdict (work-evidence gate)", () => {
     const { handlers } = await makePi();
     const { ctx } = makeCtx({ sessionId: SESSION_ID });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(runnerState.calls.map((c) => c.agent)).toEqual([
       "REVIEW-SLOP",
       "PLAN",
@@ -2302,6 +2372,7 @@ describe("detection-phase zero verdict (work-evidence gate)", () => {
     runnerState.output["README-REVIEWER"] = CLEAN_README;
     runnerState.toolCalls["README-REVIEWER"] = 0;
     await handlers["readme"](undefined, made.ctx);
+    await waitForPipelineRuns();
 
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["README-REVIEWER"]);
     expect(userMessages).toHaveLength(0);
@@ -2319,6 +2390,7 @@ describe("detection-phase zero verdict (work-evidence gate)", () => {
     fs.writeFileSync(join(made.cwd, "README.md"), "# Project\nReal readme.\n");
     runnerState.output["README-REVIEWER"] = CLEAN_README;
     await handlers["readme"](undefined, made.ctx);
+    await waitForPipelineRuns();
 
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["README-REVIEWER"]);
     expect(userMessages).toHaveLength(0);
@@ -2411,6 +2483,7 @@ describe("deslop handoff lifecycle", () => {
 
     // Running /deslop arms the deslop handoff and sends the carrier.
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(1);
     expect(messageOpts[0]).toEqual({ deliverAs: "followUp" });
     // The carrier carries the full rule + points at the plan file.
@@ -2439,6 +2512,7 @@ describe("deslop handoff lifecycle", () => {
 
     // Re-running deslop re-arms the handoff for the new run.
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(2);
     result = await start();
     expect(result.systemPrompt).toContain("Deslop Pipeline");
@@ -2526,6 +2600,7 @@ describe("deslop handoff single source of truth", () => {
       await import("./index.ts");
     const { ctx } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(userMessages[0]).toContain(DESLOP_HANDOFF_RULE);
     // The full rule lives in exactly one persistent carrier: the follow-up
     // message — not duplicated into the hidden reminder as well.
@@ -2547,6 +2622,7 @@ describe("deslop plannotator plan-mode lifecycle", () => {
     const { handlers, planModeRequests } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(notifications.some((n) => /PLAN phase failed/.test(n.text))).toBe(
       true,
     );
@@ -2559,6 +2635,7 @@ describe("deslop plannotator plan-mode lifecycle", () => {
     const { handlers, userMessages, planModeRequests } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(1);
     expect(planModeRequests).toEqual(["enter"]);
   });
@@ -2579,7 +2656,7 @@ describe("deslop plannotator plan-mode lifecycle", () => {
         await vi.advanceTimersByTimeAsync(1);
       }
       await vi.advanceTimersByTimeAsync(10_000);
-      await pending;
+      await waitForPipelineRuns();
       // Unanswered enter is retried once (bounded), still no exit (never
       // entered, nothing to leave).
       expect(planModeRequests).toEqual(["enter", "enter"]); // no exit sent
@@ -2625,6 +2702,7 @@ describe("/review programmatic pipeline", () => {
       await makePi();
     const { ctx, workingMessages } = makeCtx();
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
 
     const agents = runnerState.calls.map((c) => c.agent);
     expect(agents).toHaveLength(9); // explore + 7 themes + 1 synthesis
@@ -2690,6 +2768,7 @@ describe("/review programmatic pipeline", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // The scout failed, but every reviewer + the synthesis still ran.
     const agents = runnerState.calls.map((c) => c.agent);
@@ -2720,6 +2799,7 @@ describe("/review programmatic pipeline", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx } = makeCtx();
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
     const synth = runnerState.calls.find(
       (c) => c.agent === "REVIEW-SYNTHESIS",
     )!;
@@ -2733,6 +2813,7 @@ describe("/review programmatic pipeline", () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
     // Themes succeeded but synthesis failed: no report is delivered and the
     // review mode prompt is NOT switched (a failed run leaves no stale state
     // and does not clear an armed deep-plan handoff).
@@ -2750,6 +2831,7 @@ describe("/review programmatic pipeline", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     expect(runnerState.calls.some((c) => c.agent === "REVIEW-SYNTHESIS")).toBe(
       false,
@@ -2765,6 +2847,7 @@ describe("/review-quick programmatic pipeline", () => {
       await makePi();
     const { ctx } = makeCtx();
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // One child, and it is the built-in REVIEW agent (no themed fan-out,
     // no synthesis).
@@ -2811,6 +2894,7 @@ describe("/review-quick programmatic pipeline", () => {
       await makePi();
     const { ctx } = makeCtx();
     await handlers["review-quick"]("error handling in auth", ctx);
+    await waitForPipelineRuns();
 
     // One child, and its task carries the focus (the former /review-focused
     // style narrowing, now an optional /review-quick argument).
@@ -2849,6 +2933,7 @@ describe("/review-quick programmatic pipeline", () => {
       await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
     // The run fails with the reviewer's error (and the recovery tail),
     // delivers nothing, and switches no mode.
     expect(userMessages).toHaveLength(0);
@@ -2888,6 +2973,7 @@ describe("/review-quick programmatic pipeline", () => {
     await expect(
       handlers["review-quick"](undefined, ctx),
     ).resolves.toBeUndefined();
+      await waitForPipelineRuns();
     expect(thrown).toBe(true);
     const timing = busEvents
       .filter((e) => e.channel === "little-coder:delegation-timing")
@@ -2918,6 +3004,7 @@ describe("/review-quick programmatic pipeline", () => {
     await expect(
       handlers["review-quick"](undefined, ctx),
     ).resolves.toBeUndefined();
+      await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     expect(notifications.some((n) => n.level === "error")).toBe(true);
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
@@ -2943,6 +3030,7 @@ describe("/review with a focus argument (the former /review-focused)", () => {
     } = await makePi();
     const { ctx } = makeCtx();
     await handlers["review"]("memory leaks in cache handling", ctx);
+    await waitForPipelineRuns();
 
     const agents = runnerState.calls.map((c) => c.agent);
     expect(agents).toHaveLength(9); // explore + 7 themes + 1 synthesis
@@ -3001,6 +3089,7 @@ describe("/review with a focus argument (the former /review-focused)", () => {
     const { handlers, beforeAgentStart, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["review"]("auth", ctx);
+    await waitForPipelineRuns();
     // Themes succeeded but synthesis failed: no report is delivered and the
     // review mode prompt is NOT switched.
     expect(userMessages).toHaveLength(0);
@@ -3017,6 +3106,7 @@ describe("/review with a focus argument (the former /review-focused)", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["review"]("auth", ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     expect(runnerState.calls.some((c) => c.agent === "REVIEW-SYNTHESIS")).toBe(
       false,
@@ -3032,6 +3122,7 @@ describe("/review with a focus argument (the former /review-focused)", () => {
     // The focus is now OPTIONAL: an empty/whitespace argument is a plain
     // change-scoped review (no usage warning, no special-attention line).
     await handlers["review"]("   ", ctx);
+    await waitForPipelineRuns();
 
     expect(runnerState.calls).toHaveLength(9); // explore + 7 themes + 1 synthesis
     for (const c of runnerState.calls)
@@ -3051,6 +3142,7 @@ describe("pipeline live progress panel", () => {
     const { handlers } = await makePi();
     const { ctx, widgetCalls } = makeCtx();
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // Created with a component factory, updated in place under ONE key,
     // and cleared (undefined content) exactly once, at the end.
@@ -3092,6 +3184,7 @@ describe("pipeline live progress panel", () => {
     const { handlers } = await makePi();
     const { ctx, widgetCalls } = makeCtx();
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(widgetCalls.length).toBeGreaterThanOrEqual(2);
     expect(widgetCalls[widgetCalls.length - 1].content).toBeUndefined();
   });
@@ -3101,6 +3194,7 @@ describe("pipeline live progress panel", () => {
     const { handlers } = await makePi();
     const { ctx, widgetCalls } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
 
     expect(widgetCalls.length).toBeGreaterThanOrEqual(2);
     expect(typeof widgetCalls[0].content).toBe("function");
@@ -3186,6 +3280,7 @@ describe("/review-project programmatic pipeline", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx } = makeCtx();
     await handlers["review-project"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // The scout explores the same scope as the reviewers: a project-wide
     // run has no diff, so the project explore task must NOT ask the scout
@@ -3220,6 +3315,7 @@ describe("/review-project programmatic pipeline", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx } = makeCtx();
     await handlers["review-project"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // The synthesis is TOLD the theme failed instead of receiving silence for
     // it (a missing section reads as "nothing found" otherwise).
@@ -3236,6 +3332,7 @@ describe("/review-project programmatic pipeline", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx } = makeCtx();
     await handlers["review-project"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // A project-wide scout has the most to read, so it is the phase most
     // likely to die — and the one failure designed not to end the run: all 9
@@ -3256,6 +3353,7 @@ describe("/review-project programmatic pipeline", () => {
       await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["review-project"](undefined, ctx);
+    await waitForPipelineRuns();
 
     expect(userMessages).toHaveLength(0);
     expect(
@@ -3311,6 +3409,7 @@ describe("pipeline agent overrides", () => {
       const { handlers } = await makePi();
       const { ctx } = makeCtx();
       await handlers["deep-plan"]("some feature", ctx);
+      await waitForPipelineRuns();
       const research = runnerState.calls.find((c) => c.agent === "RESEARCH");
       expect(research).toBeDefined();
       expect(research!.model).toBe("override-model");
@@ -3330,6 +3429,7 @@ describe("pipeline agent overrides", () => {
       const { handlers } = await makePi();
       const { ctx } = makeCtx();
       await handlers["deep-plan"]("some feature", ctx);
+      await waitForPipelineRuns();
       const research = runnerState.calls.find((c) => c.agent === "RESEARCH");
       expect(research).toBeDefined();
       expect(research!.model).toBe("all-model");
@@ -3345,6 +3445,7 @@ describe("pipeline abort", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx({ signal: ac.signal });
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     // Stops at the first phase (RESEARCH).
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
@@ -3365,7 +3466,7 @@ describe("pipeline abort", () => {
       // The 1000 ms watchdog fires, aborts the pipeline signal, and the
       // hanging mock resolves with an aborted result.
       await vi.advanceTimersByTimeAsync(2000);
-      await pending;
+      await waitForPipelineRuns();
       expect(userMessages).toHaveLength(0);
       expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
       expect(
@@ -3386,6 +3487,7 @@ describe("pipeline abort", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx({ signal: ac.signal });
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     // Every themed run is classified as a failure, so no synthesis runs.
     expect(runnerState.calls.some((c) => c.agent === "REVIEW-SYNTHESIS")).toBe(
@@ -3410,7 +3512,7 @@ describe("pipeline abort", () => {
     }
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
     ac.abort();
-    await pending;
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     expect(
       notifications.some((n) => /RESEARCH phase failed/.test(n.text)),
@@ -3443,7 +3545,7 @@ describe("/pipeline-stop", () => {
     ).toBe(true);
     const { ctx: stopCtx, notifications: stopNotes } = makeCtx();
     await handlers["pipeline-stop"](undefined, stopCtx);
-    await pending;
+    await waitForPipelineRuns();
     // Only the killed phase ever ran; nothing after it was scheduled.
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
     expect(userMessages).toHaveLength(0);
@@ -3522,6 +3624,7 @@ describe("deep-plan plannotator plan-mode lifecycle", () => {
     const { handlers, planModeRequests } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(
       notifications.some((n) => /RESEARCH phase failed/.test(n.text)),
     ).toBe(true);
@@ -3532,6 +3635,7 @@ describe("deep-plan plannotator plan-mode lifecycle", () => {
     const { handlers, userMessages, planModeRequests } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(1);
     expect(planModeRequests).toEqual(["enter"]);
   });
@@ -3552,7 +3656,7 @@ describe("deep-plan plannotator plan-mode lifecycle", () => {
         await vi.advanceTimersByTimeAsync(1);
       }
       await vi.advanceTimersByTimeAsync(10_000);
-      await pending;
+      await waitForPipelineRuns();
       // Unanswered enter is retried once (bounded), still no exit (never
       // entered, nothing to leave).
       expect(planModeRequests).toEqual(["enter", "enter"]); // no exit sent
@@ -3582,6 +3686,7 @@ describe("pipeline fan-out bounding", () => {
     const { handlers } = await makePi();
     const { ctx } = makeCtx();
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
     const { DEFAULT_SUBAGENT_CONCURRENCY } =
       await import("../subagent/runner.js");
     expect(runnerState.lastConcurrency).toBe(DEFAULT_SUBAGENT_CONCURRENCY);
@@ -3602,6 +3707,7 @@ describe("pipeline fan-out bounding", () => {
     const { handlers } = await makePi();
     const { ctx } = makeCtx();
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(runnerState.lastConcurrency).toBe(2);
   });
 
@@ -3620,6 +3726,7 @@ describe("pipeline fan-out bounding", () => {
     const { handlers } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     // The dual plan review is the deep-plan pipeline's ONLY mapConcurrent
     // call — it must receive the configured cap (mapConcurrent itself then
     // clamps it to the 2-item count; 1 runs the reviewers sequentially).
@@ -3633,6 +3740,7 @@ describe("pipeline delegation gate", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     expect(runnerState.calls).toHaveLength(0);
     expect(
@@ -3649,6 +3757,7 @@ describe("pipeline delegation gate", () => {
     const { handlers, userMessages, planModeRequests } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     expect(runnerState.calls).toHaveLength(0);
     // The gate runs before the plannotator handshake — nothing entered,
@@ -3712,6 +3821,7 @@ describe("deep-plan failure paths", () => {
       const { handlers, userMessages } = await makePi();
       const { ctx, notifications } = makeCtx();
       await handlers["deep-plan"]("some feature", ctx);
+      await waitForPipelineRuns();
       expect(userMessages).toHaveLength(0);
       expect(runnerState.calls).toHaveLength(0);
       expect(
@@ -3743,6 +3853,7 @@ describe("deep-plan failure paths", () => {
       const { handlers, userMessages } = await makePi();
       const { ctx, notifications } = makeCtx();
       await handlers["review"](undefined, ctx);
+      await waitForPipelineRuns();
       expect(userMessages).toHaveLength(0);
       expect(runnerState.calls).toHaveLength(0);
       expect(
@@ -3774,6 +3885,7 @@ describe("deep-plan failure paths", () => {
       const { handlers, userMessages } = await makePi();
       const { ctx, notifications } = makeCtx();
       await handlers["review"](undefined, ctx);
+      await waitForPipelineRuns();
       expect(userMessages).toHaveLength(0);
       expect(runnerState.calls).toHaveLength(0);
       expect(
@@ -3797,6 +3909,7 @@ describe("deep-plan failure paths", () => {
     runnerState.fail.add("REVIEW-PLAN");
     runnerState.fail.add("REVIEW-PLAN-PONYTAIL");
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     // The pipeline should still produce a final spec (COMPOSE succeeds)
     expect(userMessages).toHaveLength(1);
     expect(notifications.some((n) => n.level === "error")).toBe(false);
@@ -3812,6 +3925,7 @@ describe("deep-plan failure paths", () => {
     // Make the plans dir unwritable by making it a file (not a dir)
     fs.writeFileSync(join(cwd, "plans"), "not a directory");
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(notifications.some((n) => n.text.includes("spec file write"))).toBe(
       true,
     );
@@ -3849,6 +3963,7 @@ describe("pipeline run ledger (custom entries + state.json marker)", () => {
     const { handlers, appendEntry, setSessionName } = await makePi();
     const { ctx, cwd } = makeCtx({ sessionId: SESSION_ID });
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
 
     // Exact ledger shape: start, the five phases, terminal — in order.
     const entries = runStateEntries(appendEntry);
@@ -3906,6 +4021,7 @@ describe("pipeline run ledger (custom entries + state.json marker)", () => {
     const { handlers, appendEntry } = await makePi();
     const { ctx } = makeCtx({ sessionId: SESSION_ID });
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
 
     const entries = runStateEntries(appendEntry);
     expect(entries.map((e) => `${e.phase}:${e.status}`)).toEqual([
@@ -3929,6 +4045,7 @@ describe("pipeline run ledger (custom entries + state.json marker)", () => {
     const { handlers, appendEntry, setSessionName } = await makePi();
     const { ctx } = makeCtx({ sessionId: SESSION_ID });
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
 
     const entries = runStateEntries(appendEntry);
     expect(entries.map((e) => `${e.phase}:${e.status}`)).toEqual([
@@ -3952,6 +4069,7 @@ describe("pipeline run ledger (custom entries + state.json marker)", () => {
       sessionName: "my user name",
     });
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // The user's existing name wins: no pipeline-derived label is written.
     expect(setSessionName).not.toHaveBeenCalled();
@@ -3973,6 +4091,7 @@ describe("pipeline run ledger (custom entries + state.json marker)", () => {
     const { handlers, appendEntry } = await makePi();
     const { ctx } = makeCtx({ sessionId: SESSION_ID });
     await handlers["review"](undefined, ctx);
+    await waitForPipelineRuns();
 
     const entries = runStateEntries(appendEntry);
     expect(entries[0]).toMatchObject({ phase: "start", status: "running" });
@@ -4007,6 +4126,7 @@ describe("pipeline run ledger (custom entries + state.json marker)", () => {
 
     // The handler must NOT reject (the never-rejects contract).
     await expect(handlers["review"](undefined, ctx)).resolves.toBeUndefined();
+    await waitForPipelineRuns();
 
     // The marker was finalized `failed` (NOT left `running`), with a finishedAt
     // and an error carrying the simulated throw.
@@ -4455,6 +4575,7 @@ describe("/pipeline-resume command", () => {
     vi.stubEnv("LITTLE_CODER_SUBAGENT", "1");
     const { ctx, notifications } = makeCtx({ sessionId: SESSION_ID });
     await handlers["pipeline-resume"]("r1", ctx);
+    await waitForPipelineRuns();
     expect(notifications[0].text).toContain("subagent mode");
     expect(runnerState.calls).toHaveLength(0);
   });
@@ -4471,6 +4592,7 @@ describe("/pipeline-resume command", () => {
     runnerState.output["COMPOSE"] = "NEW-DRAFT";
     const { handlers, appendEntry, userMessages } = await makePi({ host });
     await handlers["pipeline-resume"]("r1", ctx);
+    await waitForPipelineRuns();
 
     // RESEARCH is REUSED (no child spawn) — only the remaining four phases
     // run, and the DRAFT is threaded with the SAVED research output.
@@ -4545,6 +4667,7 @@ describe("/pipeline-resume command", () => {
     runnerState.output["PLAN"] = "NEW-DE-SLOP-PLAN";
     const { handlers, userMessages, appendEntry } = await makePi({ host });
     await handlers["pipeline-resume"]("r4", ctx);
+    await waitForPipelineRuns();
 
     // REVIEW-SLOP is REUSED (no child spawn) — only PLAN runs, threaded with
     // the saved review output.
@@ -4598,6 +4721,7 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers, userMessages, appendEntry } = await makePi({ host });
     await handlers["pipeline-resume"]("r5", ctx);
+    await waitForPipelineRuns();
 
     // Zero child spawns — both phases came from the sidecar.
     expect(runnerState.calls).toHaveLength(0);
@@ -4629,6 +4753,7 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers, userMessages, appendEntry } = await makePi({ host });
     await handlers["pipeline-resume"]("r6", ctx);
+    await waitForPipelineRuns();
 
     // The saved report is clean — no PLAN spawn, no carrier, no mode switch.
     expect(runnerState.calls).toHaveLength(0);
@@ -4661,6 +4786,7 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers, userMessages } = await makePi({ host });
     await handlers["pipeline-resume"]("r2", ctx);
+    await waitForPipelineRuns();
 
     // The seeded run predates the explore phase, so the scout runs fresh
     // first (its report threads into the re-run themes), then the six
@@ -4694,6 +4820,7 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers, userMessages } = await makePi({ host });
     await handlers["pipeline-resume"]("r9", ctx);
+    await waitForPipelineRuns();
 
     const agents = runnerState.calls.map((c) => c.agent);
     // The scout is NOT re-spawned (its preserved report is reused)…
@@ -4722,6 +4849,7 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers, userMessages } = await makePi({ host });
     await handlers["pipeline-resume"]("r3", ctx);
+    await waitForPipelineRuns();
 
     // Exactly one phase runs (no synthesis, no themed fan-out), and the
     // report is delivered as a follow-up user message.
@@ -4742,6 +4870,7 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers, userMessages, beforeAgentStart } = await makePi({ host });
     await handlers["pipeline-resume"]("r7", ctx);
+    await waitForPipelineRuns();
 
     // The missing six themes + synthesis re-run (and, because the seeded run
     // predates the explore phase, the scout runs fresh first — 9 child runs),
@@ -4785,6 +4914,7 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers, userMessages, beforeAgentStart } = await makePi({ host });
     await handlers["pipeline-resume"]("r8", ctx);
+    await waitForPipelineRuns();
 
     // The re-run phases (six themes + synthesis) all carry the focus (the
     // themed reviewers via the special-attention line, the synthesis via its
@@ -4812,6 +4942,7 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers } = await makePi({ host });
     await handlers["pipeline-resume"]("r11", ctx);
+    await waitForPipelineRuns();
 
     // The explore is REUSED (no scout spawn) — only the 7 themes + synthesis
     // run, and every re-run theme carries the SAVED orientation report.
@@ -4833,6 +4964,7 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers, userMessages, beforeAgentStart } = await makePi({ host });
     await handlers["pipeline-resume"]("r10", ctx);
+    await waitForPipelineRuns();
 
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW"]);
     expect(runnerState.calls[0].task).toContain(
@@ -4863,6 +4995,7 @@ describe("/pipeline-resume command", () => {
     ];
     const { handlers } = await makePi();
     await handlers["pipeline-resume"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(notifications).toHaveLength(1);
     expect(notifications[0].text).toContain("r1");
     expect(notifications[0].text).toContain("deep-plan");
@@ -4877,6 +5010,7 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers } = await makePi();
     await handlers["pipeline-resume"]("nope", ctx);
+    await waitForPipelineRuns();
     expect(
       notifications.some((n) => n.text.includes("No resumable run with id")),
     ).toBe(true);
@@ -4901,6 +5035,7 @@ describe("/pipeline-resume command", () => {
     ];
     const { handlers } = await makePi();
     await handlers["pipeline-resume"]("r9", ctx);
+    await waitForPipelineRuns();
     expect(
       notifications.some((n) => n.text.includes("/deep-plan <prompt>")),
     ).toBe(true);
@@ -4911,6 +5046,7 @@ describe("/pipeline-resume command", () => {
     const { handlers } = await makePi();
     const { ctx, notifications } = makeCtx(); // no sessionId -> no header -> no sidecar dir
     await handlers["pipeline-resume"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(notifications[0].text).toContain("No resumable pipeline runs");
     expect(runnerState.calls).toHaveLength(0);
   });
@@ -4930,6 +5066,7 @@ describe("/pipeline-resume command", () => {
     });
     const { handlers, userMessages, appendEntry } = await makePi({ host });
     await handlers["pipeline-resume"]("r12", ctx);
+    await waitForPipelineRuns();
 
     // Zero child spawns — both phases came from the sidecar.
     expect(runnerState.calls).toHaveLength(0);
@@ -4968,6 +5105,7 @@ describe("/pipeline-resume command", () => {
     runnerState.output["README-WRITER"] = "NEW-WRITER-OUT";
     const { handlers, userMessages, appendEntry } = await makePi({ host });
     await handlers["pipeline-resume"]("r13", ctx);
+    await waitForPipelineRuns();
 
     // The reviewer is REUSED (no child spawn) — only the writer runs,
     // threaded with the SAVED review inside an untrusted fence.
@@ -5039,6 +5177,7 @@ describe("/pipeline-resume command", () => {
     // (spending its one-shot budget on the wrong turn), and the saved
     // writer report is still re-delivered.
     await handlers["pipeline-resume"]("r14", ctx);
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(1);
     expect(userMessages[0].split("\n")[0]).toBe(
       "README pipeline: applied 2 README findings to README.md.",
@@ -5086,6 +5225,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { handlers, userMessages, messageOpts } = await makePi({ host });
     const { ctx } = makeCtx({ host });
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // Mode message FIRST, report second — both follow-up user messages, so
     // the model reads the report with the mode context already in force.
@@ -5110,6 +5250,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { handlers } = await makePi({ host });
     const { ctx } = makeCtx({ host });
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     expect(host.sends).toHaveLength(2);
     expect(host.sends[0].text).toContain("[MODE: review-quick]");
@@ -5130,6 +5271,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { handlers, userMessages } = await makePi({ host });
     const { ctx, notifications } = makeCtx({ host });
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // Both mode attempts, then the report — the report still lands after
     // the (re-fired) mode message, and the successful re-fire produces no
@@ -5152,6 +5294,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { handlers, userMessages } = await makePi({ host });
     const { ctx, notifications } = makeCtx({ host });
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // Two attempts (both lost), then the report — the report must not be
     // held hostage to the mode message, and the user is told the mode
@@ -5186,6 +5329,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { ctx, notifications } = makeCtx({ host });
     ctx.isIdle = () => false; // a user run is active throughout
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     expect(userMessages).toHaveLength(2);
     expect(userMessages[0]).toBe(modeText);
@@ -5248,6 +5392,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { handlers } = await makePi({ host: stampedHost as HostSim });
     const { ctx, notifications } = makeCtx({ host: stampedHost as HostSim });
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     expect(sends).toHaveLength(2);
     expect(sends[0].text).toBe(modeText);
@@ -5303,6 +5448,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     ctx.isIdle = stalledHost.isIdle;
     ctx.hasPendingMessages = stalledHost.hasPendingMessages;
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // The queue says "held", not "lost": exactly one mode send (no
     // re-fire) and exactly one report — no duplicate delivery.
@@ -5394,6 +5540,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     ctx.isIdle = host.isIdle;
     ctx.hasPendingMessages = host.hasPendingMessages;
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // Two mode attempts (first rejected/lost, re-fire landed) + the report.
     expect(host.sends.filter((s) => s.text === modeText)).toHaveLength(2);
@@ -5439,6 +5586,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     ctx.isIdle = host.isIdle;
     ctx.hasPendingMessages = host.hasPendingMessages;
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     expect(host.sends.filter((s) => s.text === modeText)).toHaveLength(1); // exactly one mode send — no re-fire (duplicate)
     expect(userMessages).toHaveLength(2);
@@ -5467,6 +5615,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     ctx.isIdle = host.isIdle;
     ctx.hasPendingMessages = host.hasPendingMessages;
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // Two mode attempts (both rejected), then the report (two attempts too).
     expect(host.sends.filter((s) => s.text === modeText)).toHaveLength(2);
@@ -5505,6 +5654,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { ctx, notifications } = makeCtx({ host });
     ctx.isIdle = host.isIdle; // NO ctx.hasPendingMessages — minimal host
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     expect(host.sends.filter((s) => s.text === modeText)).toHaveLength(1);
     expect(notifications.some((n) => n.level === "error")).toBe(false);
@@ -5518,6 +5668,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { handlers, userMessages, beforeAgentStart } = await makePi({ host });
     const { ctx } = makeCtx({ host });
     await handlers["review-quick"](undefined, ctx);
+    await waitForPipelineRuns();
 
     expect(userMessages).toHaveLength(1);
     expect(userMessages[0]).toContain("QUICK-REPORT");
@@ -5531,6 +5682,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { handlers, userMessages, messageOpts } = await makePi({ host });
     const { ctx } = makeCtx({ host });
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
 
     // The carrier (plan path + full handoff rule) is delivered and
     // confirmed BEFORE the mode message — the half-armed state the old
@@ -5552,6 +5704,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { handlers, userMessages } = await makePi({ host });
     const { ctx, notifications } = makeCtx({ host });
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
 
     // The run fails at the delivery phase: the mode switch never runs
     // (no [MODE: deep-plan] message, handoff not armed), and the user is
@@ -5579,6 +5732,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { handlers, userMessages } = await makePi({ host });
     const { ctx, notifications } = makeCtx({ host });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
 
     // The run fails at the delivery phase: the mode switch never runs
     // (no [MODE: deslop] message, handoff not armed), and the user is
@@ -5602,6 +5756,7 @@ describe("ordered delivery (mode message before pipeline report)", () => {
     const { handlers, userMessages, beforeAgentStart } = await makePi({ host });
     const { ctx } = makeCtx({ host });
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
 
     // Only the carrier — no [MODE: deep-plan] message.
     expect(userMessages).toHaveLength(1);
@@ -5701,6 +5856,7 @@ describe("delivery-failure recovery advice (per-message, not per-label)", () => 
     const { handlers } = await makePi({ host });
     const { ctx, notifications } = makeCtx({ host });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
 
     const loss = notifications.find((n) =>
       n.text.includes("deslop handoff message"),
@@ -5735,6 +5891,7 @@ describe("delivery-failure recovery advice (per-message, not per-label)", () => 
     const { handlers } = await makePi({ host });
     const { ctx, notifications } = makeCtx({ host });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
 
     const loss = notifications.find((n) =>
       n.text.includes("deslop mode message"),
@@ -5774,6 +5931,7 @@ describe("delivery-failure recovery advice (per-message, not per-label)", () => 
     const { handlers } = await makePi({ host });
     const { ctx, notifications } = makeCtx({ host });
     await handlers["deslop"](undefined, ctx);
+    await waitForPipelineRuns();
 
     expect(
       notifications.some((n) =>
@@ -5814,6 +5972,7 @@ describe("pipeline phase re-spawn (the transient second layer)", () => {
     const { handlers, userMessages, appendEntry } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(agentsSpawned()).toEqual([
       "RESEARCH",
       "RESEARCH",
@@ -5840,6 +5999,7 @@ describe("pipeline phase re-spawn (the transient second layer)", () => {
     const { handlers, userMessages, appendEntry } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(agentsSpawned()).toEqual(["RESEARCH"]);
     expect(
       notifications.some(
@@ -5861,6 +6021,7 @@ describe("pipeline phase re-spawn (the transient second layer)", () => {
     const { handlers } = await makePi();
     const { ctx } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(agentsSpawned()).toEqual(["RESEARCH"]);
   });
 
@@ -5871,6 +6032,7 @@ describe("pipeline phase re-spawn (the transient second layer)", () => {
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     // default resolvePhaseRespawns() === 1 → one re-spawn, then the phase fails.
     expect(agentsSpawned()).toEqual(["RESEARCH", "RESEARCH"]);
     expect(
@@ -5940,6 +6102,7 @@ describe("pipeline phase re-spawn (the transient second layer)", () => {
     const { handlers } = await makePi();
     const { ctx, notifications } = makeCtx();
     await handlers["deep-plan"]("some feature", ctx);
+    await waitForPipelineRuns();
     expect(agentsSpawned()).toEqual(["RESEARCH"]);
     expect(
       notifications.some((n) => /RESEARCH phase failed/.test(n.text)),
@@ -5959,6 +6122,7 @@ describe("pipeline phase re-spawn (the transient second layer)", () => {
     runnerState.failTimes["README-WRITER"] = 1;
     runnerState.failWith["README-WRITER"] = TRANSIENT;
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     // One writer spawn only — its partial edits may already be in the tree.
     expect(agentsSpawned()).toEqual(["README-REVIEWER", "README-WRITER"]);
     // The failure still relays the finished review instead of discarding it.
@@ -5981,6 +6145,7 @@ describe("pipeline phase re-spawn (the transient second layer)", () => {
     runnerState.failTimes["README-WRITER"] = 1;
     runnerState.failWith["README-WRITER"] = TRANSIENT;
     await handlers["readme"](undefined, ctx);
+    await waitForPipelineRuns();
     expect(agentsSpawned()).toEqual([
       "README-REVIEWER",
       "README-WRITER",
@@ -6171,5 +6336,194 @@ describe("pipeline phase re-spawn (the transient second layer)", () => {
     expect(
       isPhaseRespawnEligible({ ...base, agent: WRITER, allowMutating: true }),
     ).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Crash recovery without a transcript: the state.json MARKER path.
+//
+// The crashed review-project run (see the marker in ~/.little-coder) proved
+// the transcript-ledger resume was dead for fresh sessions (a session file is
+// only created when the first assistant message lands). /pipeline-resume now
+// falls back to this PROJECT's markers across ALL sessions: a failed marker,
+// or a running marker whose owner pid is dead, can be claimed into the
+// current session's sidecar dir and continued phase-by-phase.
+// ---------------------------------------------------------------------------
+describe("/pipeline-resume marker fallback (fresh session after a crash)", () => {
+  const DEAD_PID = 2147483646; // > every OS pid_max → always ESRCH
+
+  /** Write a crashed-run marker for OLD_SESSION into its sidecar dir. */
+  function writeCrashedMarker(opts: {
+    oldSession: string;
+    runId: string;
+    cwd: string;
+    command?: string;
+    pid?: number | undefined;
+    status?: "running" | "failed" | "ok";
+    phases?: Record<string, string>;
+  }): string {
+    const runDir = join(
+      delegationsRootOf(opts.oldSession),
+      opts.runId,
+    );
+    fs.mkdirSync(join(runDir, "phases"), { recursive: true });
+    const now = new Date().toISOString();
+    const completedPhases: Record<string, string> = {};
+    for (const phase of Object.keys(opts.phases ?? {})) {
+      completedPhases[phase] = now;
+    }
+    fs.writeFileSync(
+      join(runDir, "state.json"),
+      JSON.stringify({
+        runId: opts.runId,
+        command: opts.command ?? "review-project",
+        prompt: "Project-wide themed code review",
+        cwd: opts.cwd,
+        status: opts.status ?? "running",
+        startedAt: now,
+        updatedAt: now,
+        ...(Object.keys(completedPhases).length
+          ? { completedPhases }
+          : {}),
+        ...(opts.pid === undefined ? {} : { pid: opts.pid }),
+      }),
+    );
+    for (const [phase, text] of Object.entries(opts.phases ?? {})) {
+      fs.writeFileSync(join(runDir, "phases", `${phase}.txt`), text);
+    }
+    return runDir;
+  }
+
+  it("claims a dead-owner marker of THIS project and re-runs only the missing phases", async () => {
+    const OLD = "marker-old-sess";
+    const RUN = "1798000000000-crash1";
+    const { ctx, cwd } = makeCtx({ sessionId: "marker-new-sess" });
+    writeCrashedMarker({
+      oldSession: OLD,
+      runId: RUN,
+      cwd,
+      pid: DEAD_PID,
+      phases: { "REVIEW-EXPLORE": "EXPLORE-OUT" },
+    });
+
+    const { handlers, userMessages } = await makePi();
+    await handlers["pipeline-resume"](RUN, ctx);
+    await waitForPipelineRuns();
+
+    // The completed phase was REUSED (never re-spawned); the rest ran.
+    const spawned = runnerState.calls.map((c) => c.agent);
+    expect(spawned).not.toContain("REVIEW-EXPLORE");
+    expect(spawned).toContain("REVIEW-PROJECT-PERFORMANCE");
+    // The report still lands as a fresh user message.
+    expect(userMessages).toHaveLength(1);
+    // Claim: the marker + phase outputs now live in THIS session's dir…
+    const claimedDir = join(delegationsRootOf("marker-new-sess"), RUN);
+    expect(
+      fs.readFileSync(join(claimedDir, "phases", "REVIEW-PROJECT-PERFORMANCE.txt"), "utf-8"),
+    ).toBeTruthy();
+    // …and the old session's marker was RETIRED (no more orphan notifications).
+    const retired = JSON.parse(
+      fs.readFileSync(join(delegationsRootOf(OLD), RUN, "state.json"), "utf-8"),
+    );
+    expect(retired.status).toBe("failed");
+    expect(retired.error).toContain("resumed");
+  });
+
+  it("with no arguments, the picker also lists marker runs for this project", async () => {
+    const OLD = "marker-list-sess";
+    const RUN = "1798000000000-list01";
+    const { ctx, cwd, notifications } = makeCtx({ sessionId: "marker-list-new" });
+    writeCrashedMarker({ oldSession: OLD, runId: RUN, cwd, pid: DEAD_PID });
+    const { handlers } = await makePi();
+    await handlers["pipeline-resume"](undefined, ctx);
+    expect(
+      notifications.some(
+        (n) => n.level === "info" && n.text.includes(RUN),
+      ),
+    ).toBe(true);
+  });
+
+  it("refuses a marker from a DIFFERENT project (cwd is the resume precondition)", async () => {
+    const OLD = "marker-other-sess";
+    const RUN = "1798000000000-other1";
+    const { ctx, notifications } = makeCtx({ sessionId: "marker-other-new" });
+    writeCrashedMarker({ oldSession: OLD, runId: RUN, cwd: "/some/other/project" });
+    const { handlers } = await makePi();
+    await handlers["pipeline-resume"](RUN, ctx);
+    expect(
+      notifications.some((n) => n.level === "warning" && n.text.includes(RUN)),
+    ).toBe(true);
+    // Nothing was claimed.
+    expect(
+      fs.existsSync(join(delegationsRootOf("marker-other-new"), RUN)),
+    ).toBe(false);
+  });
+
+  it("refuses a marker whose owner pid is still alive (that run is live)", async () => {
+    const OLD = "marker-alive-sess";
+    const RUN = "1798000000000-alive1";
+    const { ctx, cwd, notifications } = makeCtx({ sessionId: "marker-alive-new" });
+    writeCrashedMarker({ oldSession: OLD, runId: RUN, cwd, pid: process.pid });
+    const { handlers } = await makePi();
+    await handlers["pipeline-resume"](RUN, ctx);
+    expect(
+      notifications.some((n) => n.level === "warning" && n.text.includes("still recorded as running")),
+    ).toBe(true);
+  });
+
+  it("refuses a pipeline command while another pipeline is still running (detached)", async () => {
+    // The detached-launch guard: the first handler call RETURNS while the
+    // driver is still mid-phase, and a second pipeline start is refused
+    // until the first one unwinds.
+    runnerState.hangFor.add("REVIEW-EXPLORE");
+    const { handlers } = await makePi();
+    const { ctx, notifications } = makeCtx({ sessionId: "guard-sess" });
+    await handlers["review"]("memory leaks", ctx); // returns immediately now
+    for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW-EXPLORE"]);
+    const { ctx: secondCtx, notifications: secondNotes } = makeCtx({
+      sessionId: "guard-sess-2",
+    });
+    await handlers["review-project"](undefined, secondCtx);
+    expect(
+      secondNotes.some(
+        (n) => n.level === "warning" && n.text.includes("already running"),
+      ),
+    ).toBe(true);
+    // Stop the wedged run; the guard clears and a new run may start.
+    const { ctx: stopCtx } = makeCtx({ sessionId: "guard-sess" });
+    await handlers["pipeline-stop"](undefined, stopCtx);
+    await waitForPipelineRuns();
+    expect(notifications.map((n) => n.text).join()).not.toContain("already running");
+    runnerState.hangFor.delete("REVIEW-EXPLORE");
+    await handlers["review-quick"](undefined, makeCtx().ctx);
+    await waitForPipelineRuns();
+    expect(runnerState.calls.map((c) => c.agent)).toContain("REVIEW");
+  });
+
+  it("session_shutdown stops in-flight pipelines and finalizes this process's markers", async () => {
+    runnerState.hangFor.add("RESEARCH");
+    const { handlers, beforeAgentStart } = await makePi();
+    const { ctx } = makeCtx({ sessionId: "shutdown-sess-1" });
+    await handlers["deep-plan"]("some feature", ctx);
+    for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
+
+    await beforeAgentStart["session_shutdown"](
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
+    await waitForPipelineRuns();
+
+    // The hung phase was killed; the marker is terminal, not a phantom "running".
+    const st = readSoleRunState("shutdown-sess-1");
+    expect(st.status).toBe("failed");
+    // And the process registry is empty again.
+    const pipeline = await import("./pipeline.js");
+    expect(pipeline.listActivePipelines()).toEqual([]);
   });
 });

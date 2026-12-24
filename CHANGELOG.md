@@ -169,6 +169,53 @@ All notable changes to little-coder are documented here. The format follows [Kee
 
 ### Fixed
 
+- **The pipeline machinery no longer looks like a crash, `/pipeline-stop`
+  actually stops, and a crashed run is resumable from a FRESH session.** Three
+  bugs chained into the reported failure (review-project dying mid-run, the
+  orphan warning pointing at a resume that could not work, and
+  `/pipeline-stop` doing nothing). **The "crash" was the input loop, not the
+  app:** pi's interactive loop strictly awaits every submitted input, and a
+  command handler awaited its whole pipeline INSIDE `prompt()` — for a
+  ~45-minute review that froze the UI (no keystrokes drained, no commands
+  dispatched; killing the wedged app then left the `running` marker and the
+  never-persisted session file behind, which is everything the "crash" could
+  be observed as). Pipeline command handlers now START their driver detached
+  and return — the `launchPipeline` seam keeps the one-run-at-a-time
+  invariant (a second start is refused with a pointer to `/pipeline-stop`),
+  wraps the driver in a defensive catch so a future driver throw cannot
+  become the unhandled rejection that DOES take the process down, and exposes
+  `waitForPipelineRuns()` for callers (and the now-settling test suite) that
+  need the run to finish. **`/pipeline-stop` was collateral:** its handler was
+  fine, it could simply never be dispatched while the launching command held
+  the loop — with handlers returning immediately it runs mid-pipeline, kills
+  the in-flight phases through the controller chain, and finalizes the run as
+  a resumable STOP. **The dead resume was real:** pi creates the session file
+  lazily (first assistant message), so a session that crashed before the
+  synthesis report landed has NO ledger — the orphan warning's
+  `/pipeline-resume <runId>` pointed at a run no branch could list. The
+  durable `state.json` markers were always there, so `/pipeline-resume` now
+  falls back to them: `markerResumableRuns` lists this project's disk-only
+  runs (cwd must match; a `failed` marker or a `running` marker whose OWNER
+  PID IS DEAD is resumable — a live owner, any other project's run, or a
+  WORKFLOW run is refused), `findMarkerRunById` locates one by id across the
+  project's sessions, and `claimMarkerRun` copies the marker + completed
+  phase outputs into the current session's sidecar dir (never the
+  transcripts — resume does not read them) and retires the source marker so
+  the orphan scan stops re-notifying it; the normal phase-granular resume
+  then continues exactly as ledger-based resumes do (completed phases reused,
+  the rest re-run). The recovery message now names the run id directly and
+  says it works from ANY session of the project. Finally, graceful exits no
+  longer masquerade as crashes: a new `session_shutdown` handler stops active
+  pipelines deterministically and finalizes THIS process's `running` markers
+  as failed-with-reason (graceful quit stays resumable — `failed` markers
+  resume too). Verified end-to-end against the real crashed
+  review-project marker (dead owner pid, 6 completed phases): it now surfaces
+  in the picker and `markerIsResumable` accepts it; unit + e2e-style
+  regression tests added for every rule above (marker liveness matrix,
+  claim/retire/idempotence, cwd refusal, live-owner refusal, detached-launch
+  guard, `session_shutdown` marker finalization).
+
+
 - **Four real holes closed in the day's tooling and extensions, each repro'd
   first and followed by a regression test.**
   - **`scripts/vendor-plannotator.mjs`: manifest keys were trusted.** A crafted `UPSTREAM-SHA256SUMS` entry (`<hash>  ../../../../home/dev/.ssh/authorized_keys` — the shape a malicious "bump the vendor tree" PR would carry) was classified as a locally-edited deletion and **deleted outside `vendor/plannotator/` under the documented `--force` path** (escape reproduced). Keys are now validated at parse time (no absolute paths, no `..`, must resolve inside the vendor dir) with a second check before any delete or read, and `unpackTarball` refuses archives with absolute/`..`/symlink members (npm tarballs contain none) plus a post-extract dangling-link belt.

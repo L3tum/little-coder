@@ -1,8 +1,13 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { sessionDelegationDir } from "../_shared/delegation-log.js";
 import {
+  claimMarkerRun,
+  findMarkerRunById,
+  markOwnMarkersInterrupted,
+  markerIsResumable,
+  markerResumableRuns,
   readCompletedPhaseOutputs,
   readRunState,
   resumableRunsInBranch,
@@ -63,6 +68,101 @@ function pipelineCtx(
     delegationDir: ledgerDelegationDir(sessionManager),
     currentSessionName: sessionManager?.getSessionName?.(),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Background launch (command handlers RETURN; drivers keep running)
+//
+// pi's interactive main loop is strictly sequential: it awaits every
+// submitted input through session.prompt(), and extension commands execute
+// INSIDE prompt(). A command handler that awaits its whole pipeline
+// therefore blocks the input loop for the run's lifetime (tens of minutes):
+// keystrokes land in a queue the blocked loop never drains, so
+// /pipeline-stop, /pipeline-resume, and even ordinary chat are unreachable
+// until the run ends — which is exactly how a long review comes to look
+// like a "crash" (the only escape left is killing the app, which leaves
+// the run marker `running`, the session file unpersisted, and the user
+// convinced the machinery exploded). The ralph loop solved this by arming
+// and returning; pipelines now do the same: `launchPipeline` starts the
+// driver DETACHED and the input loop stays free, so /pipeline-stop
+// dispatches immediately (its design comment lives at its registration).
+// ---------------------------------------------------------------------------
+
+/** Label + in-flight bookkeeping for detached pipeline drivers. */
+let pipelineRunsPending = 0;
+let lastPipelineLaunchLabel = "";
+const pipelineRunPromises = new Set<Promise<void>>();
+
+/** True while a detached pipeline driver is in flight in this process. */
+export function hasPipelineRunPending(): boolean {
+  return pipelineRunsPending > 0;
+}
+
+/**
+ * Resolves once every detached pipeline driver has settled. Command
+ * handlers return IMMEDIATELY now (see above), so tests (and any caller
+ * that needs "the run is finished") await this instead of the handler.
+ */
+export async function waitForPipelineRuns(): Promise<void> {
+  while (pipelineRunPromises.size > 0) {
+    await Promise.allSettled([...pipelineRunPromises]);
+  }
+}
+
+/**
+ * Start a pipeline driver detached from the command handler. One pipeline
+ * at a time (the pre-detach design made concurrent launches impossible —
+ * the loop was blocked — and phase fan-out already pressures the model
+ * server hard enough): a second start is refused with a pointer to
+ * /pipeline-stop. Drivers are never-rejecting by contract; the defensive
+ * catch keeps a hypothetical throw from becoming an unhandled rejection
+ * (which in Node takes the whole app down — the old "crashes at the end"
+ * report has exactly this signature as its only surviving candidate).
+ */
+function launchPipeline(
+  ctx: PipelineCtx,
+  label: string,
+  start: () => Promise<void>,
+): void {
+  if (pipelineRunsPending > 0) {
+    ctx.ui?.notify?.(
+      `A pipeline is already running in this session${
+        lastPipelineLaunchLabel ? ` (${lastPipelineLaunchLabel})` : ""
+      } — use /pipeline-stop first.`,
+      "warning",
+    );
+    return;
+  }
+  pipelineRunsPending++;
+  lastPipelineLaunchLabel = label;
+  let run: Promise<void>;
+  try {
+    run = start();
+  } catch (err) {
+    pipelineRunsPending--;
+    ctx.ui?.notify?.(
+      `Pipeline ${label} failed to start: ${err instanceof Error ? err.message : String(err)}`,
+      "error",
+    );
+    return;
+  }
+  const settle: Promise<void> = run
+    .catch((err) => {
+      try {
+        ctx.ui?.notify?.(
+          `Pipeline ${label} ended abnormally: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+        );
+      } catch {
+        /* notify must never throw from a backstop */
+      }
+    })
+    .finally(() => {
+      pipelineRunsPending--;
+      if (lastPipelineLaunchLabel === label) lastPipelineLaunchLabel = "";
+      pipelineRunPromises.delete(settle);
+    });
+  pipelineRunPromises.add(settle);
 }
 
 function latestPlan(cwd: string): { path: string; text: string } | undefined {
@@ -608,13 +708,15 @@ export default function (pi: ExtensionAPI) {
       // The optional focus (the former /review-focused) narrows every themed
       // reviewer and the synthesis to the caller's concern.
       const focus = args?.trim() || undefined;
-      await runThemedReviewPipeline(
-        pi,
-        pipelineCtx(ctx, ctx.sessionManager),
-        "review",
-        (prompt, reportText) =>
-          switchModeAndDeliverReport(pi, ctx, "review", prompt, reportText),
-        focus,
+      launchPipeline(ctx, "/review", () =>
+        runThemedReviewPipeline(
+          pi,
+          pipelineCtx(ctx, ctx.sessionManager),
+          "review",
+          (prompt, reportText) =>
+            switchModeAndDeliverReport(pi, ctx, "review", prompt, reportText),
+          focus,
+        ),
       );
     },
   });
@@ -634,18 +736,20 @@ export default function (pi: ExtensionAPI) {
       // The optional focus narrows the single REVIEW subagent to the
       // caller's concern (the former /review-focused style).
       const focus = args?.trim() || undefined;
-      await runQuickReviewPipeline(
-        pi,
-        pipelineCtx(ctx, ctx.sessionManager),
-        (prompt, reportText) =>
-          switchModeAndDeliverReport(
-            pi,
-            ctx,
-            "review-quick",
-            prompt,
-            reportText,
-          ),
-        focus,
+      launchPipeline(ctx, "/review-quick", () =>
+        runQuickReviewPipeline(
+          pi,
+          pipelineCtx(ctx, ctx.sessionManager),
+          (prompt, reportText) =>
+            switchModeAndDeliverReport(
+              pi,
+              ctx,
+              "review-quick",
+              prompt,
+              reportText,
+            ),
+          focus,
+        ),
       );
     },
   });
@@ -662,18 +766,20 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      await runThemedReviewPipeline(
-        pi,
-        pipelineCtx(ctx, ctx.sessionManager),
-        "review-project",
-        (prompt, reportText) =>
-          switchModeAndDeliverReport(
-            pi,
-            ctx,
-            "review-project",
-            prompt,
-            reportText,
-          ),
+      launchPipeline(ctx, "/review-project", () =>
+        runThemedReviewPipeline(
+          pi,
+          pipelineCtx(ctx, ctx.sessionManager),
+          "review-project",
+          (prompt, reportText) =>
+            switchModeAndDeliverReport(
+              pi,
+              ctx,
+              "review-project",
+              prompt,
+              reportText,
+            ),
+        ),
       );
     },
   });
@@ -701,7 +807,9 @@ export default function (pi: ExtensionAPI) {
       // plan-approval turn needs. Resetting at pipeline entry keeps the
       // documented invariant ("entering any pipeline/mode resets the state").
       clearHandoffState();
-      await runReadmePipeline(pi, pipelineCtx(ctx, ctx.sessionManager));
+      launchPipeline(ctx, "/readme", () =>
+        runReadmePipeline(pi, pipelineCtx(ctx, ctx.sessionManager)),
+      );
     },
   });
 
@@ -731,26 +839,28 @@ export default function (pi: ExtensionAPI) {
       // write, and the mode switch + follow-up handoff message all live in
       // runDeepPlanPipeline (./pipeline.js) — same programmatic, never-
       // rejecting contract as the themed review pipeline.
-      await runDeepPlanPipeline(
-        pi,
-        pipelineCtx(ctx, ctx.sessionManager),
-        prompt,
-        {
-          modePrompt: STATIC_DEEP_PLAN_PROMPT,
-          handoffRule: DEEP_PLAN_HANDOFF_RULE,
-          switchMode: (prompt, armDeepPlan, switchOpts) =>
-            switchMode(pi, ctx, "deep-plan", prompt, armDeepPlan, {
-              assumeFresh: switchOpts?.assumeFresh,
-              ensureDelivered: (p, c, text) =>
-                ensureDelivered(
-                  p,
-                  c,
-                  text,
-                  "deep-plan mode message",
-                  DELIVERY_RECOVERY.mode,
-                ),
-            }),
-        },
+      launchPipeline(ctx, "/deep-plan", () =>
+        runDeepPlanPipeline(
+          pi,
+          pipelineCtx(ctx, ctx.sessionManager),
+          prompt,
+          {
+            modePrompt: STATIC_DEEP_PLAN_PROMPT,
+            handoffRule: DEEP_PLAN_HANDOFF_RULE,
+            switchMode: (prompt, armDeepPlan, switchOpts) =>
+              switchMode(pi, ctx, "deep-plan", prompt, armDeepPlan, {
+                assumeFresh: switchOpts?.assumeFresh,
+                ensureDelivered: (p, c, text) =>
+                  ensureDelivered(
+                    p,
+                    c,
+                    text,
+                    "deep-plan mode message",
+                    DELIVERY_RECOVERY.mode,
+                  ),
+              }),
+          },
+        ),
       );
     },
   });
@@ -780,26 +890,28 @@ export default function (pi: ExtensionAPI) {
         // The 2-phase pipeline (REVIEW-SLOP → PLAN), the plannotator plan-mode
         // handshake, the plan-file write, and the mode switch + follow-up
         // handoff message all live in runDeslopPipeline (./pipeline.js).
-        await runDeslopPipeline(
-          pi,
-          pipelineCtx(ctx, ctx.sessionManager),
-          scope,
-          {
-            modePrompt: STATIC_DESLOP_PROMPT,
-            handoffRule: DESLOP_HANDOFF_RULE,
-            switchMode: (prompt, armDeslop, switchOpts) =>
-              switchMode(pi, ctx, "deslop", prompt, armDeslop, {
-                assumeFresh: switchOpts?.assumeFresh,
-                ensureDelivered: (p, c, text) =>
-                  ensureDelivered(
-                    p,
-                    c,
-                    text,
-                    "deslop mode message",
-                    DELIVERY_RECOVERY.mode,
-                  ),
-              }),
-          },
+        launchPipeline(ctx, `/${name}`, () =>
+          runDeslopPipeline(
+            pi,
+            pipelineCtx(ctx, ctx.sessionManager),
+            scope,
+            {
+              modePrompt: STATIC_DESLOP_PROMPT,
+              handoffRule: DESLOP_HANDOFF_RULE,
+              switchMode: (prompt, armDeslop, switchOpts) =>
+                switchMode(pi, ctx, "deslop", prompt, armDeslop, {
+                  assumeFresh: switchOpts?.assumeFresh,
+                  ensureDelivered: (p, c, text) =>
+                    ensureDelivered(
+                      p,
+                      c,
+                      text,
+                      "deslop mode message",
+                      DELIVERY_RECOVERY.mode,
+                    ),
+                }),
+            },
+          ),
         );
       },
     });
@@ -807,13 +919,16 @@ export default function (pi: ExtensionAPI) {
   registerDeslopCommand("deslop", "changes");
   registerDeslopCommand("deslop-project", "project");
 
-  // The pipelines run as background drivers inside THIS process (their
-  // phases are headless subagent children), so nothing here is "streaming"
-  // for Esc to cancel — /pipeline-stop is the documented off-switch (same
-  // shape as /ralph-stop). It aborts each active run's controller: in-flight
-  // phase children are SIGTERM→SIGKILLed through the controller chain,
-  // queued phases stop spawning, and the driver unwinds to its stop path —
-  // finalizing the ledger so /pipeline-resume continues the run later.
+  // The pipelines run as background drivers DETACHED from their command
+  // handlers (see launchPipeline), so pi's input loop stays free while a run
+  // is in flight and this command dispatches immediately — that is what
+  // makes the documented off-switch actually reachable (a handler that
+  // awaited its pipeline blocked the loop, so /pipeline-stop could never
+  // run while it was needed — same lesson /ralph-stop learned). It aborts
+  // each active run's controller: in-flight phase children are
+  // SIGTERM→SIGKILLed through the controller chain, queued phases stop
+  // spawning, and the driver unwinds to its stop path — finalizing the
+  // ledger so /pipeline-resume continues the run later.
   pi.registerCommand("pipeline-stop", {
     description:
       "Stop active pipeline runs in this session (/review, /deep-plan, /deslop, /readme, …); completed phases stay resumable via /pipeline-resume",
@@ -854,7 +969,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("pipeline-resume", {
     description:
-      "Resume an interrupted or failed pipeline run, reusing its completed phases (no args: list resumable runs in this session)",
+      "Resume an interrupted or failed pipeline run, reusing its completed phases (no args: list resumable runs — this session's ledger plus this project's saved run markers)",
     handler: async (args, ctx) => {
       if (isSubagentProcess()) {
         ctx.ui?.notify?.(
@@ -872,14 +987,25 @@ export default function (pi: ExtensionAPI) {
             { getBranch?: () => unknown[] } | null | undefined
         )?.getBranch?.() ?? [];
       const runs = resumableRunsInBranch(branch);
+      // Marker fallback: runs of THIS project that survive only on disk. A
+      // run whose session died before the first assistant message has NO
+      // session file (pi writes it lazily), so its ledger is gone while the
+      // durable marker + phase sidecars survive — the ledger-only scan above
+      // cannot see it, which made every fresh-session crash unresumable
+      // (the warning told the user to resume a run that "did not exist").
+      // Newest first; ids already listed from the ledger are not duplicated.
+      const markerRuns = markerResumableRuns(
+        ctx.cwd ?? process.cwd(),
+        undefined,
+        undefined,
+        new Set(runs.map((r) => r.runId)),
+      );
 
-      // No args: list the resumable runs in THIS session's ledger. Runs of
-      // other sessions are surfaced by the delegation-log extension's
-      // orphan/or interruption notices (with the session to open).
+      // No args: list the resumable runs (ledger first, then markers).
       if (!arg) {
-        if (runs.length === 0) {
+        if (runs.length === 0 && markerRuns.length === 0) {
           ctx.ui?.notify?.(
-            "No resumable pipeline runs in this session's ledger (interrupted or failed runs with preserved phases).",
+            "No resumable pipeline runs in this session's ledger or this project's saved run markers (interrupted or failed runs with preserved phases).",
             "info",
           );
           return;
@@ -888,18 +1014,21 @@ export default function (pi: ExtensionAPI) {
           const label = r.label ? ` “${r.label}”` : "";
           return `${r.runId} — ${r.command}${label}, ${r.outcome}, last phase: ${r.lastPhase}`;
         });
+        for (const m of markerRuns) {
+          const label = m.state.prompt ? ` “${m.state.prompt}”` : "";
+          const outcome =
+            m.state.status === "failed" ? "failed" : "interrupted";
+          const lastPhase =
+            m.state.phase && m.state.phase !== "start"
+              ? `last phase: ${m.state.phase}`
+              : "no phase completed";
+          lines.push(
+            `${m.runId} — ${m.state.command}${label}, ${outcome}, ${lastPhase} (older session of this project — resuming claims its preserved outputs)`,
+          );
+        }
         ctx.ui?.notify?.(
           `Resumable pipeline runs:\n${lines.join("\n")}\nUse /pipeline-resume <runId> to continue one (completed phases are reused, the rest is re-run).`,
           "info",
-        );
-        return;
-      }
-
-      const run = runs.find((r) => r.runId === arg);
-      if (!run) {
-        ctx.ui?.notify?.(
-          `No resumable run with id “${arg}” in this session's ledger. Use /pipeline-resume (no args) to list resumable runs, or open the session that ran the pipeline.`,
-          "warning",
         );
         return;
       }
@@ -909,32 +1038,106 @@ export default function (pi: ExtensionAPI) {
       // lack commandArgs in the ledger — deep-plan / focused review cannot
       // faithfully resume them (their argument is gone from the ledger), so
       // those are pointed at a fresh restart instead.
+      let command: string;
       let state: PipelineResumeState;
-      if (dir) {
-        const marker = readRunState(dir, run.runId);
-        state = {
-          runId: run.runId,
-          label: run.label ?? marker?.prompt ?? run.command,
-          commandArgs: run.commandArgs ?? marker?.commandArgs ?? "",
-          saved: readCompletedPhaseOutputs(dir, run.runId),
-        };
+      const run = runs.find((r) => r.runId === arg);
+      if (run) {
+        command = run.command;
+        if (dir) {
+          const marker = readRunState(dir, run.runId);
+          state = {
+            runId: run.runId,
+            label: run.label ?? marker?.prompt ?? run.command,
+            commandArgs: run.commandArgs ?? marker?.commandArgs ?? "",
+            saved: readCompletedPhaseOutputs(dir, run.runId),
+          };
+        } else {
+          // In-memory session: nothing was persisted (no sidecar), so a resume
+          // cannot reuse any phase — it re-runs everything under the same runId.
+          ctx.ui?.notify?.(
+            "No sidecar outputs for this run (in-memory session) — the resume re-runs every phase under the same run.",
+            "warning",
+          );
+          state = {
+            runId: run.runId,
+            label: run.label ?? run.command,
+            commandArgs: run.commandArgs ?? "",
+            saved: new Map(),
+          };
+        }
       } else {
-        // In-memory session: nothing was persisted (no sidecar), so a resume
-        // cannot reuse any phase — it re-runs everything under the same runId.
+        // ---- Marker path: a run this session's ledger never saw ----
+        const m = findMarkerRunById(arg);
+        if (!m) {
+          ctx.ui?.notify?.(
+            `No resumable run with id “${arg}” in this session's ledger or in any saved run marker. Use /pipeline-resume (no args) to list everything resumable in this project.`,
+            "warning",
+          );
+          return;
+        }
+        if (m.state.command === "workflow") {
+          ctx.ui?.notify?.(
+            `Run ${arg} is a WORKFLOW run — resume it with /workflow-resume ${arg}.`,
+            "warning",
+          );
+          return;
+        }
+        if (
+          typeof m.state.cwd !== "string" ||
+          resolve(m.state.cwd) !== resolve(ctx.cwd ?? process.cwd())
+        ) {
+          ctx.ui?.notify?.(
+            `Run ${arg} belongs to the project “${typeof m.state.cwd === "string" ? m.state.cwd : "(unknown)"}” — open a session there and run /pipeline-resume ${arg} to continue it.`,
+            "warning",
+          );
+          return;
+        }
+        if (!markerIsResumable(m.state)) {
+          ctx.ui?.notify?.(
+            m.state.status === "running"
+              ? `Run ${arg} is still recorded as running (owner pid ${m.state.pid ?? "?"}) — stop it with /pipeline-stop in the session that runs it before resuming.`
+              : `Run ${arg} already terminated (status ${m.state.status}) — nothing to resume; start fresh with the matching /command.`,
+            "warning",
+          );
+          return;
+        }
+        if (!dir) {
+          ctx.ui?.notify?.(
+            "No sidecar dir for this session (in-memory) — the resume cannot claim the marker's outputs; it re-runs every phase.",
+            "warning",
+          );
+          state = {
+            runId: m.runId,
+            label: m.state.prompt || m.state.command,
+            commandArgs: m.state.commandArgs ?? "",
+            saved: new Map(),
+          };
+        } else if (claimMarkerRun(m, dir) || readRunState(dir, m.runId)) {
+          // Claimed (or already claimed by an earlier resume attempt): the
+          // run now lives in THIS session's sidecar dir — resume normally.
+          const marker = readRunState(dir, m.runId) ?? m.state;
+          state = {
+            runId: m.runId,
+            label: marker.prompt || m.state.command,
+            commandArgs: marker.commandArgs ?? "",
+            saved: readCompletedPhaseOutputs(dir, m.runId),
+          };
+        } else {
+          ctx.ui?.notify?.(
+            `Could not claim run ${arg} for this session (the marker dir is unwritable?) — resume it from the session that ran it, or start fresh.`,
+            "warning",
+          );
+          return;
+        }
+        command = m.state.command;
         ctx.ui?.notify?.(
-          "No sidecar outputs for this run (in-memory session) — the resume re-runs every phase under the same run.",
-          "warning",
+          `Claimed run ${arg} from session ${m.sessionId} into this session — its completed phases are now resumable here.`,
+          "info",
         );
-        state = {
-          runId: run.runId,
-          label: run.label ?? run.command,
-          commandArgs: run.commandArgs ?? "",
-          saved: new Map(),
-        };
       }
       if (state.saved.size > 0) {
         ctx.ui?.notify?.(
-          `Resuming ${run.command} ${run.runId}: reusing ${state.saved.size} completed phase${state.saved.size === 1 ? "" : "s"}.`,
+          `Resuming ${command} ${state.runId}: reusing ${state.saved.size} completed phase${state.saved.size === 1 ? "" : "s"}.`,
           "info",
         );
       }
@@ -943,7 +1146,7 @@ export default function (pi: ExtensionAPI) {
       const switchToReviewMode =
         (modeName: string) => (prompt: string, reportText: string) =>
           switchModeAndDeliverReport(pi, ctx, modeName, prompt, reportText);
-      switch (run.command) {
+      switch (command) {
         case "deep-plan":
           if (!state.commandArgs) {
             ctx.ui?.notify?.(
@@ -952,27 +1155,29 @@ export default function (pi: ExtensionAPI) {
             );
             return;
           }
-          await runDeepPlanPipeline(
-            pi,
-            pctx,
-            state.commandArgs,
-            {
-              modePrompt: STATIC_DEEP_PLAN_PROMPT,
-              handoffRule: DEEP_PLAN_HANDOFF_RULE,
-              switchMode: (prompt, armDeepPlan, switchOpts) =>
-                switchMode(pi, ctx, "deep-plan", prompt, armDeepPlan, {
-                  assumeFresh: switchOpts?.assumeFresh,
-                  ensureDelivered: (p, c, text) =>
-                    ensureDelivered(
-                      p,
-                      c,
-                      text,
-                      "deep-plan mode message",
-                      DELIVERY_RECOVERY.mode,
-                    ),
-                }),
-            },
-            state,
+          launchPipeline(ctx, "/pipeline-resume deep-plan", () =>
+            runDeepPlanPipeline(
+              pi,
+              pctx,
+              state.commandArgs,
+              {
+                modePrompt: STATIC_DEEP_PLAN_PROMPT,
+                handoffRule: DEEP_PLAN_HANDOFF_RULE,
+                switchMode: (prompt, armDeepPlan, switchOpts) =>
+                  switchMode(pi, ctx, "deep-plan", prompt, armDeepPlan, {
+                    assumeFresh: switchOpts?.assumeFresh,
+                    ensureDelivered: (p, c, text) =>
+                      ensureDelivered(
+                        p,
+                        c,
+                        text,
+                        "deep-plan mode message",
+                        DELIVERY_RECOVERY.mode,
+                      ),
+                  }),
+              },
+              state,
+            ),
           );
           return;
         case "deslop":
@@ -981,27 +1186,29 @@ export default function (pi: ExtensionAPI) {
           // change-scoped run.
           const scope: DeslopScope =
             state.commandArgs === "project" ? "project" : "changes";
-          await runDeslopPipeline(
-            pi,
-            pctx,
-            scope,
-            {
-              modePrompt: STATIC_DESLOP_PROMPT,
-              handoffRule: DESLOP_HANDOFF_RULE,
-              switchMode: (prompt, armDeslop, switchOpts) =>
-                switchMode(pi, ctx, "deslop", prompt, armDeslop, {
-                  assumeFresh: switchOpts?.assumeFresh,
-                  ensureDelivered: (p, c, text) =>
-                    ensureDelivered(
-                      p,
-                      c,
-                      text,
-                      "deslop mode message",
-                      DELIVERY_RECOVERY.mode,
-                    ),
-                }),
-            },
-            state,
+          launchPipeline(ctx, "/pipeline-resume deslop", () =>
+            runDeslopPipeline(
+              pi,
+              pctx,
+              scope,
+              {
+                modePrompt: STATIC_DESLOP_PROMPT,
+                handoffRule: DESLOP_HANDOFF_RULE,
+                switchMode: (prompt, armDeslop, switchOpts) =>
+                  switchMode(pi, ctx, "deslop", prompt, armDeslop, {
+                    assumeFresh: switchOpts?.assumeFresh,
+                    ensureDelivered: (p, c, text) =>
+                      ensureDelivered(
+                        p,
+                        c,
+                        text,
+                        "deslop mode message",
+                        DELIVERY_RECOVERY.mode,
+                      ),
+                  }),
+              },
+              state,
+            ),
           );
           return;
         case "review-focused":
@@ -1017,48 +1224,56 @@ export default function (pi: ExtensionAPI) {
             );
             return;
           }
-          await runThemedReviewPipeline(
-            pi,
-            pctx,
-            "review",
-            switchToReviewMode("review"),
-            state.commandArgs,
-            state,
+          launchPipeline(ctx, "/pipeline-resume review", () =>
+            runThemedReviewPipeline(
+              pi,
+              pctx,
+              "review",
+              switchToReviewMode("review"),
+              state.commandArgs,
+              state,
+            ),
           );
           return;
         case "review":
           // The focus, when the run was focused (/review <focus>), is the
           // run's commandArgs — it re-enters every themed reviewer and the
           // synthesis exactly as in the original run.
-          await runThemedReviewPipeline(
-            pi,
-            pctx,
-            "review",
-            switchToReviewMode("review"),
-            state.commandArgs || undefined,
-            state,
+          launchPipeline(ctx, "/pipeline-resume review", () =>
+            runThemedReviewPipeline(
+              pi,
+              pctx,
+              "review",
+              switchToReviewMode("review"),
+              state.commandArgs || undefined,
+              state,
+            ),
           );
           return;
         case "review-quick":
           // Single-phase run: a completed REVIEW phase means the run already
           // delivered its report, so a resume re-runs at most the one phase.
           // The focus, when the run was focused, is the run's commandArgs.
-          await runQuickReviewPipeline(
-            pi,
-            pctx,
-            switchToReviewMode("review-quick"),
-            state.commandArgs || undefined,
-            state,
+          launchPipeline(ctx, "/pipeline-resume review-quick", () =>
+            runQuickReviewPipeline(
+              pi,
+              pctx,
+              switchToReviewMode("review-quick"),
+              state.commandArgs || undefined,
+              state,
+            ),
           );
           return;
         case "review-project":
-          await runThemedReviewPipeline(
-            pi,
-            pctx,
-            "review-project",
-            switchToReviewMode("review-project"),
-            undefined,
-            state,
+          launchPipeline(ctx, "/pipeline-resume review-project", () =>
+            runThemedReviewPipeline(
+              pi,
+              pctx,
+              "review-project",
+              switchToReviewMode("review-project"),
+              undefined,
+              state,
+            ),
           );
           return;
         case "readme":
@@ -1069,15 +1284,44 @@ export default function (pi: ExtensionAPI) {
           // armed deep-plan/deslop reminder must not fire on this resume's
           // result-relay turn.
           clearHandoffState();
-          await runReadmePipeline(pi, pctx, state);
+          launchPipeline(ctx, "/pipeline-resume readme", () =>
+            runReadmePipeline(pi, pctx, state),
+          );
           return;
         default:
           ctx.ui?.notify?.(
-            `Cannot resume: unknown pipeline command “${run.command}”.`,
+            `Cannot resume: unknown pipeline command “${command}”.`,
             "warning",
           );
       }
     },
+  });
+
+  // Graceful exits (Ctrl+C twice, /quit, window close/SIGHUP) and session
+  // replacement (/new, /switchSession, /reload) emit session_shutdown right
+  // before the runtime (or the process) goes away. A detached driver cannot
+  // survive either — its command ctx goes stale and the process is leaving —
+  // so stop its children deterministically (instead of leaving them to die
+  // from stdin EOF whenever) and finalize the markers THIS process owns:
+  // an ordinary quit must not look like a crash on next start (orphan
+  // warning + "running" marker). The runs stay resumable either way: the
+  // marker fallback accepts "failed" markers too.
+  pi.on("session_shutdown", async (_event, sctx) => {
+    if (isSubagentProcess()) return;
+    try {
+      stopActivePipelines();
+    } catch {
+      /* best effort — the runtime is going away anyway */
+    }
+    try {
+      markOwnMarkersInterrupted(
+        ledgerDelegationDir(
+          sctx.sessionManager as { getHeader?: () => unknown } | null,
+        ),
+      );
+    } catch {
+      /* best effort */
+    }
   });
 
   pi.registerCommand("autoresearch", {

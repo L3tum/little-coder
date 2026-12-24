@@ -44,6 +44,12 @@ import {
   NOTIFIED_MAX_RUN_IDS,
   writePhaseOutput,
   writeRunState,
+  claimMarkerRun,
+  findMarkerRunById,
+  markOwnMarkersInterrupted,
+  markerIsResumable,
+  markerResumableRuns,
+  type MarkerRun,
   type RunState,
 } from "./delegation-log.js";
 
@@ -1519,7 +1525,7 @@ describe("pipelineRecoveryTail / pipelineRecoveryMessage", () => {
   it("sessionHint: the orphan variant opens that session first", () => {
     const tail = pipelineRecoveryTail({ ...base, sessionHint: "s1" });
     expect(tail[0]).toBe(
-      "Resume where it left off: open that session, then /pipeline-resume r1 (reuses the done phases, re-runs the rest).",
+      "Resume where it left off: /pipeline-resume r1 (reuses the done phases, re-runs the rest; works from any session of this project).",
     );
   });
 
@@ -1648,5 +1654,213 @@ describe("pipelineRecoveryTail / pipelineRecoveryMessage", () => {
         "Re-run from scratch: /workflow my-workflow",
       ].join("\n"),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Marker-based resume (the ledger-less crash recovery path)
+// ---------------------------------------------------------------------------
+
+describe("marker-based resume (markerResumableRuns / findMarkerRunById / claimMarkerRun)", () => {
+  const DEAD_PID = 2147483646; // > every OS pid_max → always ESRCH
+
+  function writeFullMarker(
+    root: string,
+    sessionId: string,
+    runId: string,
+    over: Partial<RunState> & { pid?: number | undefined } = {},
+  ): string {
+    const runDir = path.join(root, sessionId, safeFilePart(runId));
+    fs.mkdirSync(runDir, { recursive: true });
+    const startedAt = over.startedAt ?? "2025-12-24T12:00:00.000Z";
+    const state: RunState = {
+      runId,
+      command: "review",
+      prompt: "themed code review",
+      cwd: "/proj/a",
+      status: "running",
+      startedAt,
+      updatedAt: startedAt,
+      ...over,
+    } as RunState;
+    fs.writeFileSync(
+      path.join(runDir, "state.json"),
+      JSON.stringify({ ...state, ...(over.pid === undefined ? {} : { pid: over.pid }) }),
+    );
+    return runDir;
+  }
+
+  it("markerIsResumable: failed + dead-owner running are; live/ok/workflow/no-pid-running are not", () => {
+    const now = Date.now();
+    const base = {
+      runId: "r",
+      command: "review",
+      prompt: "p",
+      cwd: "/",
+      startedAt: new Date(now - 1000).toISOString(),
+      updatedAt: new Date(now - 1000).toISOString(),
+    } as unknown as RunState;
+    expect(
+      markerIsResumable({ ...base, status: "failed" }, now),
+    ).toBe(true);
+    expect(
+      markerIsResumable({ ...base, status: "running", pid: DEAD_PID }, now),
+    ).toBe(true);
+    expect(
+      markerIsResumable({ ...base, status: "running", pid: process.pid }, now),
+    ).toBe(false); // a LIVE owner (maybe this very process)
+    expect(
+      markerIsResumable({ ...base, status: "running" }, now),
+    ).toBe(false); // no pid → not provably dead
+    expect(markerIsResumable({ ...base, status: "ok" }, now)).toBe(false);
+    expect(
+      markerIsResumable(
+        { ...base, command: "workflow", status: "failed" } as RunState,
+        now,
+      ),
+    ).toBe(false); // workflows resume via /workflow-resume
+  });
+
+  it("markerResumableRuns: same cwd + resumable only, newest first, excludes listed ids", () => {
+    const root = path.join(tmp, "root");
+    const now = Date.now();
+    const at = (msAgo: number) => new Date(now - msAgo).toISOString();
+    writeFullMarker(root, "s1", "r-failed", {
+      status: "failed",
+      startedAt: at(5000),
+    });
+    writeFullMarker(root, "s1", "r-dead", {
+      pid: DEAD_PID,
+      startedAt: at(1000),
+    });
+    writeFullMarker(root, "s1", "r-live", {
+      pid: process.pid,
+      startedAt: at(1000),
+    });
+    writeFullMarker(root, "s2", "r-other", {
+      status: "failed",
+      cwd: "/proj/b",
+      startedAt: at(100),
+    });
+    writeFullMarker(root, "s2", "r-workflow", {
+      command: "workflow" as RunState["command"],
+      status: "failed",
+      startedAt: at(100),
+    });
+    const found = markerResumableRuns("/proj/a", root, now);
+    expect(found.map((m) => m.runId)).toEqual(["r-dead", "r-failed"]);
+    // run-dir-name exclusion (ids already covered by the ledger scan).
+    expect(
+      markerResumableRuns("/proj/a/", root, now, new Set(["r-dead"])).map(
+        (m) => m.runId,
+      ),
+    ).toEqual(["r-failed"]);
+    // Trailing-slash cwd normalizes to the same project.
+    expect(markerResumableRuns("/proj/a", root, now)[0].sessionId).toBe("s1");
+    expect(markerResumableRuns("/nope", root, now)).toEqual([]);
+  });
+
+  it("findMarkerRunById scans across sessions; the newest startedAt copy wins", () => {
+    const root = path.join(tmp, "root");
+    writeFullMarker(root, "s1", "r-x", { startedAt: "2025-01-01T00:00:00.000Z" });
+    writeFullMarker(root, "s2", "r-x", { startedAt: "2025-06-01T00:00:00.000Z" });
+    writeFullMarker(root, "s1", "r-other", {});
+    const hit = findMarkerRunById("r-x", root);
+    expect(hit).toBeDefined();
+    expect(hit?.sessionId).toBe("s2");
+    expect(findMarkerRunById("missing", root)).toBeUndefined();
+  });
+
+  it("claimMarkerRun copies state + phases and retires the source marker", () => {
+    const root = path.join(tmp, "root");
+    const runDir = writeFullMarker(root, "s1", "r-claim", {
+      pid: DEAD_PID,
+      commandArgs: "memory leaks",
+    });
+    fs.mkdirSync(path.join(runDir, "phases"), { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, "phases", "REVIEW-EXPLORE.txt"),
+      "EXPLORE-OUT",
+    );
+    fs.writeFileSync(path.join(runDir, "r-claim-REVIEW-EXPLORE.jsonl"), "{}\n");
+    const m: MarkerRun = {
+      runId: "r-claim",
+      sessionId: "s1",
+      sessionDir: path.join(root, "s1"),
+      dirName: "r-claim",
+      state: JSON.parse(
+        fs.readFileSync(path.join(runDir, "state.json"), "utf-8"),
+      ),
+    };
+    const target = path.join(tmp, "new-session-dir");
+    expect(claimMarkerRun(m, target)).toBe(true);
+    const claimedDir = path.join(target, "r-claim");
+    expect(
+      JSON.parse(
+        fs.readFileSync(path.join(claimedDir, "state.json"), "utf-8"),
+      ),
+    ).toMatchObject({ runId: "r-claim", commandArgs: "memory leaks" });
+    expect(
+      fs.readFileSync(path.join(claimedDir, "phases", "REVIEW-EXPLORE.txt"), "utf-8"),
+    ).toBe("EXPLORE-OUT");
+    // Transcripts are NOT copied (resume never reads them).
+    expect(
+      fs.existsSync(path.join(claimedDir, "r-claim-REVIEW-EXPLORE.jsonl")),
+    ).toBe(false);
+    // Source marker retired so the orphan scan stops surfacing it.
+    const retired = JSON.parse(
+      fs.readFileSync(path.join(runDir, "state.json"), "utf-8"),
+    );
+    expect(retired.status).toBe("failed");
+    expect(retired.error).toContain("resumed");
+    // Second claim: the target already carries a marker -> false.
+    expect(claimMarkerRun(m, target)).toBe(false);
+    expect(claimMarkerRun(m, undefined)).toBe(false);
+  });
+
+  it("claimMarkerRun on a marker already inside the target dir is a no-op success", () => {
+    const root = path.join(tmp, "root");
+    writeFullMarker(root, "s1", "r-here", { pid: DEAD_PID });
+    const m: MarkerRun = {
+      runId: "r-here",
+      sessionId: "s1",
+      sessionDir: path.join(root, "s1"),
+      dirName: "r-here",
+      state: { runId: "r-here" } as RunState,
+    };
+    expect(claimMarkerRun(m, path.join(root, "s1"))).toBe(true);
+    // Still running (not retired): it is the live record for THIS session.
+    expect(
+      JSON.parse(
+        fs.readFileSync(path.join(root, "s1", "r-here", "state.json"), "utf-8"),
+      ).status,
+    ).toBe("running");
+  });
+
+  it("markOwnMarkersInterrupted finalizes only THIS process's running markers", () => {
+    const dir = path.join(tmp, "session-dir");
+    // A live run of this process (writeRunState stamps process.pid).
+    writeRunState(dir, "r-mine", {
+      runId: "r-mine",
+      command: "review",
+      prompt: "p",
+      cwd: "/",
+      status: "running",
+      startedAt: "2025-12-24T12:00:00.000Z",
+      updatedAt: "2025-12-24T12:00:00.000Z",
+    });
+    // A run owned by another (dead) pid and a finished run: untouched.
+    writeFullMarker(dir, ".", "r-other", { pid: DEAD_PID });
+    writeFullMarker(dir, ".", "r-ok", { status: "ok" });
+    expect(markOwnMarkersInterrupted(dir)).toBe(1);
+    expect(readRunState(dir, "r-mine")).toMatchObject({
+      status: "failed",
+      error: "interrupted by application shutdown",
+    });
+    expect(readRunState(dir, "r-other")).toMatchObject({ status: "running" });
+    expect(readRunState(dir, "r-ok")).toMatchObject({ status: "ok" });
+    // Idempotent: no running markers left of ours.
+    expect(markOwnMarkersInterrupted(dir)).toBe(0);
+    expect(markOwnMarkersInterrupted(undefined)).toBe(0);
   });
 });
