@@ -124,6 +124,10 @@ Session learning is reusable: `/reflect`, `/reflect-review`, `/breadcrumbs`, `/s
 
 Use `/usage` for the inline usage dashboard and `/insights` for the vendored Pi Insights report.
 
+### Advisor model
+
+A small local working model can consult one stronger model the user configures: `/advisor-model <provider/model>` stores `little_coder.advisor_model` globally, and the `ask_advisor` tool (plus interactive `/advisor <question>`) runs a read-only one-shot consultation through the subagent runner. Without a configured model the tool says so and never guesses with the current model. See [docs/advisor-model.md](./docs/advisor-model.md).
+
 ### Provider credentials
 
 For local providers (llama.cpp, Ollama, LM Studio) pi expects _some_ value in the API-key env even though local servers ignore it:
@@ -227,7 +231,7 @@ Commands to know: `/security` (full status, with the source of every entry), `/s
 
 Two trust caveats worth reading before anything else: trusting a **parent** directory auto-approves `security.prefixes` for **every** repo under it (the grant is stored per agent dir in `trust.json`, not per repo), and pi's "trust for this session only" is **not** honored by this gate — per-repo settings stay off until `/trust` persists the decision.
 
-Precedence per scope, the settings-file migration rules, protected write targets, and the full `dangerous_tool` contract: **[docs/security-permissions.md](./docs/security-permissions.md)**.
+Whatever the outcome -- approved, auto-allowed, or denied -- every dangerous-scope bash call marks the session: a `⚠` segment appears in the footer with the running count, and the web UI badges the session likewise. Precedence per scope, the settings-file migration rules, protected write targets, and the full `dangerous_tool` contract: **[docs/security-permissions.md](./docs/security-permissions.md)**.
 
 ---
 
