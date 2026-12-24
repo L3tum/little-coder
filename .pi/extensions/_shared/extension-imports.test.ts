@@ -83,6 +83,10 @@ const ALLOWED_EDGES: string[] = [
   "workflow-runner/workflow-editor.ts|../subagent/api.js",
   "webui/index.ts|../subagent/api.ts",
   "ralph-loop/run.ts|../subagent/api.js",
+  // advisor/consult.ts — the one-shot advisor consultation runs through the
+  // subagent runner (one-shot -p child pi + --model override + --tools
+  // allowlist + slot/retry machinery) instead of hand-rolled provider calls.
+  "advisor/consult.ts|../subagent/api.js",
 ];
 
 /**
