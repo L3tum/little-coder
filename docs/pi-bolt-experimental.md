@@ -105,7 +105,10 @@ the vendored (non-installer) binary has no installation cache, the script
 keeps its own at `kit-cache/<release-tag>/<platform>/` under
 `$PI_BOLT_KIT_CACHE` (default `$PI_BOLT_BUILD_HOME`): first compile per
 release downloads + SHA-256-verifies both and caches them unpacked (behind a
-tar member guard that also refuses symlink/hardlink MEMBER TYPES, alongside an
+tar member guard — absolute/`..` member NAMES and hardlink members are refused
+outright; symlink members are vetted post-extract by CONTAINMENT, since the
+real kit ships npm-workspace links like `node_modules/@s/pkg ->
+../../packages/x` that must stay inside the unpacked tree — and an
 `EXTRACTED-SHA256SUMS` record published for HIT-time re-verification, under a
 mode-700 cache root); later
 compiles of the same tag pass them via `--kit`/`--runtime` and do **zero
@@ -120,7 +123,11 @@ leading `v` is normalized — or `latest`) and `PI_BOLT_KIT_PLATFORM`
 built, so a crafted value can never become a filesystem location the script
 deletes into. The tag comes from
 `pi-bolt-runtime/pi-bolt.txt` (or `PI_BOLT_VERSION`), so a version bump
-re-downloads exactly once. `PI_BOLT_NO_CACHE=1` restores the old
+re-downloads exactly once. Pairing caveat for `PI_BOLT_VERSION=latest`: the kit
+then tracks GitHub's NEWEST release while the compile is driven by the vendored
+binary's pinned version, so if `latest` moves ahead of the binary the cached
+compile can fail on the mismatch — which is exactly what the plain-compile
+fallback absorbs (loud warning, correct result, one re-download). `PI_BOLT_NO_CACHE=1` restores the old
 re-downloads-every-run behavior; every cache problem (offline MISS, SHA
 mismatch, refused archive, an old pi-bolt without the flags) degrades to that
 same plain compile with a warning instead of failing the build. Concurrent
