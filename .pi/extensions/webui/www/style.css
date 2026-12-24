@@ -195,6 +195,15 @@ main {
   background: #22303c;
   color: var(--accent);
 }
+/* Dangerous-scope flag (see _shared/dangerous-calls.mjs): this session
+   ran a bash command outside the safe allowlist — any outcome. Louder
+   than the muted status badges: red on the darkest red, bold. */
+.badge.danger {
+  background: #4d1a1a;
+  color: #ff7b72;
+  font-weight: 700;
+  border: 1px solid #7d2a2a;
+}
 .mini {
   border-top: 1px solid #1d242c;
   background: #0c0f12;

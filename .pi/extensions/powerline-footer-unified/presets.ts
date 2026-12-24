@@ -33,7 +33,9 @@ export const PRESETS: Record<StatusLinePreset, PresetDef> = {
       "cache_read",
       "cost",
     ],
-    rightSegments: [],
+    // The dangerous badge rides every preset (rightmost): a flagged
+    // session must stay visibly flagged regardless of the footer style.
+    rightSegments: ["dangerous"],
     secondarySegments: ["extension_statuses"],
     separator: "powerline-thin",
     colors: DEFAULT_COLORS,
@@ -51,7 +53,7 @@ export const PRESETS: Record<StatusLinePreset, PresetDef> = {
 
   minimal: {
     leftSegments: ["shell_mode", "path", "git"],
-    rightSegments: ["context_pct"],
+    rightSegments: ["context_pct", "dangerous"],
     separator: "slash",
     colors: MINIMAL_COLORS,
     segmentOptions: {
@@ -67,7 +69,7 @@ export const PRESETS: Record<StatusLinePreset, PresetDef> = {
 
   compact: {
     leftSegments: ["model", "shell_mode", "git"],
-    rightSegments: ["cost", "context_pct"],
+    rightSegments: ["cost", "context_pct", "dangerous"],
     separator: "powerline-thin",
     colors: DEFAULT_COLORS,
     segmentOptions: {
@@ -100,6 +102,7 @@ export const PRESETS: Record<StatusLinePreset, PresetDef> = {
       "time_spent",
       "time",
       "extension_statuses",
+      "dangerous",
     ],
     separator: "powerline",
     colors: DEFAULT_COLORS,
@@ -138,6 +141,7 @@ export const PRESETS: Record<StatusLinePreset, PresetDef> = {
       "time_spent",
       "time",
       "extension_statuses",
+      "dangerous",
     ],
     separator: "powerline",
     colors: NERD_COLORS,
@@ -156,7 +160,7 @@ export const PRESETS: Record<StatusLinePreset, PresetDef> = {
 
   ascii: {
     leftSegments: ["model", "shell_mode", "path", "git"],
-    rightSegments: ["token_total", "cost", "context_pct"],
+    rightSegments: ["token_total", "cost", "context_pct", "dangerous"],
     separator: "ascii",
     colors: MINIMAL_COLORS,
     segmentOptions: {
@@ -173,7 +177,7 @@ export const PRESETS: Record<StatusLinePreset, PresetDef> = {
 
   custom: {
     leftSegments: ["model", "shell_mode", "path", "git"],
-    rightSegments: ["token_total", "cost", "context_pct"],
+    rightSegments: ["token_total", "cost", "context_pct", "dangerous"],
     separator: "powerline-thin",
     colors: DEFAULT_COLORS,
     segmentOptions: {},

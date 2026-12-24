@@ -67,6 +67,14 @@ import { fileFreshnessKey } from "../_shared/freshness.mjs";
 // confirmation mark the in-flight call as "blocked on a human" for the
 // duration of the prompt, so limits stop counting against it.
 import { beginHumanWait, endHumanWait } from "../_shared/human-wait.mjs";
+// Per-session dangerous-call flags (TUI footer segment + the fleet web
+// UI's per-member danger badge): every dangerous-scope bash invocation —
+// approved, auto-allowed (session recall or the `dangerous: allow`
+// policy), or denied — is fire-and-forget recorded here, whatever the
+// outcome. The shared store mirrors the pending-prompt outbox (locked
+// read-modify-write, fail-safe: flagging is an affordance, never a gate,
+// and never on the command execution path).
+import { recordDangerousCall } from "../_shared/dangerous-calls.mjs";
 // Shared security-policy resolution (little_coder.security.*): the
 // per-prefix policies folded into the gate classification, and
 // little_coder.security.prefixes — the post-migration home of
@@ -2151,6 +2159,12 @@ export interface BashGateDecision {
   scope?: SandboxScope;
   /** The offending segment, if any (ask/block). */
   segment?: string;
+  /** Set on an allow decision that passed a DANGEROUS-scope segment by
+   *  the sandbox policy (dangerous: allow — the no-prompt auto-allow).
+   *  The dangerous-call flagging keys on this to mark the session
+   *  "auto-allowed"; absent on every other allow (allowlisted / scope
+   *  allow), so existing decision shapes are unchanged. */
+  dangerousAutoAllow?: boolean;
 }
 
 type SegmentClass = "safe" | SandboxScope;
@@ -2535,7 +2549,10 @@ function policyDecision(
   segment?: string,
 ): BashGateDecision {
   const policy = policies[scope];
-  if (policy === "allow") return { kind: "allow", reason: "" };
+  if (policy === "allow")
+    return scope === "dangerous"
+      ? { kind: "allow", reason: "", dangerousAutoAllow: true }
+      : { kind: "allow", reason: "" };
   if (policy === "ask")
     return { kind: "ask", reason: baseReason, scope, segment };
   return {
@@ -2737,6 +2754,10 @@ function evaluateBashGatedRaw(
     );
   }
   let firstAsk: BashGateDecision | null = null;
+  // True when any segment was allowed BY POLICY under the dangerous
+  // scope (dangerous: allow) — carried onto the final allow decision for
+  // the dangerous-call flagging (see recordDangerousCall call sites).
+  let dangerousAutoAllow = false;
   for (const segment of scan.segments) {
     // Per-segment PREFIX policy (little_coder.security.prefixes + the
     // session blanket), resolved ONCE per decision batch by the caller.
@@ -2785,11 +2806,14 @@ function evaluateBashGatedRaw(
       continue;
     }
     // scope allow — an `ask` prefix policy still downgrades it to a prompt.
+    if (decision.dangerousAutoAllow) dangerousAutoAllow = true;
     if (pp?.policy === "ask" && !firstAsk)
       firstAsk = prefixAskDecision(segment, pp);
   }
   if (firstAsk) return firstAsk;
-  return { kind: "allow", reason: "" };
+  return dangerousAutoAllow
+    ? { kind: "allow", reason: "", dangerousAutoAllow: true }
+    : { kind: "allow", reason: "" };
 }
 
 export function isSafeBash(
@@ -3387,6 +3411,23 @@ export default function (pi: ExtensionAPI) {
       return null;
     }
   };
+  /** Flag a dangerous-scope bash invocation on the shared per-session
+   *  store (drives the TUI footer segment and the fleet web UI badge).
+   *  FIRE-AND-FORGET: recordDangerousCall never rejects, and NOT awaiting
+   *  keeps the locked write off the command execution path entirely — the
+   *  flag lands shortly after the decision. Fail-safe by construction. */
+  const markDangerousCall = (
+    sessionId: string | null,
+    command: string,
+    decision: "approved" | "auto-allowed" | "denied",
+  ): void => {
+    try {
+      void recordDangerousCall({ sessionId, command, decision });
+    } catch {
+      /* fail-safe: flagging must never throw on the command path */
+    }
+  };
+
   const effectiveSandbox = (
     cwd: string,
     sessionId: string | null,
@@ -3493,6 +3534,9 @@ export default function (pi: ExtensionAPI) {
         };
       }
       if (!ctx.hasUI) {
+        // Headless denial is still a dangerous-scope outcome (auto-deny —
+        // same treatment as the bash gate's ask-without-UI block).
+        markDangerousCall(sessionIdOf(ctx), command, "denied");
         return {
           content: [
             {
@@ -3542,6 +3586,10 @@ export default function (pi: ExtensionAPI) {
             recallCoversSegment(segment, prefixPolicyFor),
           )
         ) {
+          // Session-recall auto-allow: flagged like any other dangerous-
+          // scope invocation (the earlier "For this Session" approval is
+          // what makes it run un-prompted).
+          markDangerousCall(sessionId, command, "auto-allowed");
           return executeApprovedBash(
             command,
             ctx.cwd,
@@ -3580,6 +3628,7 @@ export default function (pi: ExtensionAPI) {
       }
       const approved = choice === "Yes" || choice === "For this Session";
       if (!approved) {
+        markDangerousCall(sessionId, command, "denied");
         return {
           content: [
             {
@@ -3608,6 +3657,8 @@ export default function (pi: ExtensionAPI) {
             "warning",
           );
       }
+      // The user sat at this prompt and chose to execute: an approval.
+      markDangerousCall(sessionId, command, "approved");
       return executeApprovedBash(
         command,
         ctx.cwd,
@@ -4179,20 +4230,32 @@ export default function (pi: ExtensionAPI) {
             ctx.cwd,
             prefixPolicyFor,
           );
-          if (mode === "manual") {
+          // Every dangerous-scope outcome flags the session (whatever the
+          // outcome — approved, auto-allowed, denied). An `ask`/`block`
+          // decision carrying scope "dangerous" is exactly the catch-all
+          // classification (or an explicit prefix ask/deny, which reports
+          // the same scope); the auto-allow rides the
+          // dangerousAutoAllow flag on the allow decision.
+          const markDangerous = (
+            decisionLabel: "approved" | "auto-allowed" | "denied",
+          ) => markDangerousCall(sessionId, cmd, decisionLabel);
+          if (decision.kind === "allow") {
+            if (decision.dangerousAutoAllow) markDangerous("auto-allowed");
+          } else if (mode === "manual") {
             // manual = no auto-execution and no auto-prompt: anything not
             // pre-approved is blocked outright (policies may tighten, but
             // never loosen, the gate).
-            if (decision.kind !== "allow") {
-              return {
-                block: true,
-                reason: "manual permission mode: bash command not pre-approved",
-              };
-            }
+            if (decision.scope === "dangerous") markDangerous("denied");
+            return {
+              block: true,
+              reason: "manual permission mode: bash command not pre-approved",
+            };
           } else if (decision.kind === "block") {
+            if (decision.scope === "dangerous") markDangerous("denied");
             return { block: true, reason: decision.reason };
           } else if (decision.kind === "ask") {
             if (!ctx.hasUI) {
+              if (decision.scope === "dangerous") markDangerous("denied");
               return {
                 block: true,
                 reason: `${decision.reason} (sandbox policy 'ask' but no UI available to confirm)`,
@@ -4228,11 +4291,13 @@ export default function (pi: ExtensionAPI) {
               endHumanWait(waitId);
             }
             if (!approved) {
+              if (decision.scope === "dangerous") markDangerous("denied");
               return {
                 block: true,
                 reason: `user denied execution — ${decision.reason}`,
               };
             }
+            if (decision.scope === "dangerous") markDangerous("approved");
             // Record the approval for THIS exact call: the security
             // extension consumes the marker (same unique toolCallId) to
             // suppress the destructive-pattern double-prompt. Fail-safe —

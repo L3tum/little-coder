@@ -5,6 +5,7 @@ import type {
 import { BashTranscriptStore } from "./bash-mode/transcript.ts";
 import { BashCompletionEngine } from "./bash-mode/completion.ts";
 import { createSubagentActivity } from "./subagent-tracker.ts";
+import { createDangerousActivity } from "./dangerous-tracker.ts";
 import {
   createEmptyUsageScan,
   parseBashModeSettings,
@@ -76,6 +77,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     liveAssistantUsage: null,
     subagentUsage: null,
     subagentActivity: createSubagentActivity(),
+    dangerousActivity: createDangerousActivity(),
     openaiUsageSnapshot: undefined,
     openaiUsageTimer: undefined,
     openaiUsageAbortController: undefined,

@@ -13,6 +13,7 @@ import type { ManagedBashSession } from "./bash-mode/bash-session.ts";
 import type { TerminalSplitCompositor } from "./fixed-editor/terminal-split.ts";
 import type { UsageSnapshot } from "./vendor/pi-better-openai/usage.ts";
 import type { SubagentActivity } from "./subagent-tracker.ts";
+import type { DangerousActivity } from "./dangerous-tracker.ts";
 import type {
   SessionAssistantUsage,
   SessionUsageScan,
@@ -51,6 +52,10 @@ export interface PowerlineState {
   /** Live subagent task activity (running / done / failed) for the
    *  `subagents` footer segment; session-branch scoped like subagentUsage. */
   subagentActivity: SubagentActivity;
+  // Dangerous-scope call flags for this session (see dangerous-tracker.ts:
+  // fed by the shared dangerous-call store, rendered by the `dangerous`
+  // footer segment).
+  dangerousActivity: DangerousActivity;
   openaiUsageSnapshot: UsageSnapshot | undefined;
   openaiUsageTimer: NodeJS.Timeout | undefined;
   openaiUsageAbortController: AbortController | undefined;

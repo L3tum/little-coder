@@ -1086,6 +1086,50 @@ describe("startWebUiServer", () => {
     expect(snap.members[0].slotHeld).toBe(true);
     expect(snap.members[0].slotDegraded).toBe(true);
   });
+
+  it("buildFleetSnapshot carries the dangerous-scope flags from the shared store", async () => {
+    const dangerPath = join(
+      process.env.PI_CODING_AGENT_DIR!,
+      "little-coder-dangerous-calls.json",
+    );
+    // Missing store → empty list (never throws).
+    expect((await buildFleetSnapshot()).dangerous).toEqual([]);
+    const iso = new Date().toISOString();
+    writeFileSync(
+      dangerPath,
+      JSON.stringify({
+        records: [
+          {
+            sessionId: "sess-a",
+            pid: process.pid, // LIVE owner with fresh lastSeen → kept
+            count: 2,
+            lastCommand: "rm -rf /",
+            lastDecision: "denied",
+            firstSeen: iso,
+            lastSeen: iso,
+            recent: [
+              { command: "rm -rf /tmp", decision: "denied", at: iso },
+              { command: "rm -rf /", decision: "denied", at: iso },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(await buildFleetSnapshot()).toMatchObject({
+      dangerous: [
+        {
+          sessionId: "sess-a",
+          pid: process.pid,
+          count: 2,
+          lastCommand: "rm -rf /",
+          lastDecision: "denied",
+        },
+      ],
+    });
+    // A corrupt store degrades to "no flags" (the snapshot never rejects).
+    writeFileSync(dangerPath, "{not json");
+    expect((await buildFleetSnapshot()).dangerous).toEqual([]);
+  });
 });
 
 describe("same-origin guard (CSRF) + hardening", () => {

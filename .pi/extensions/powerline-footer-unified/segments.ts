@@ -283,6 +283,30 @@ const subagentsSegment: StatusLineSegment = {
   },
 };
 
+// Dangerous-scope call badge: the footer counterpart of the fleet web
+// UI's red ⚠. Shows whenever this session has flagged a dangerous-scope
+// bash invocation this run (whatever the outcome). Amber while every flag
+// so far ended in a denial; red once a dangerous command actually EXECUTED
+// (user-approved or auto-allowed) — a stronger "this really ran" signal.
+const dangerousSegment: StatusLineSegment = {
+  id: "dangerous",
+  render(ctx) {
+    const icons = getIcons();
+    const { count, lastDecision } = ctx.dangerous;
+    if (count === 0) return { content: "", visible: false };
+    const executed =
+      lastDecision === "approved" || lastDecision === "auto-allowed";
+    return {
+      content: applyColor(
+        ctx.theme,
+        executed ? "error" : "warning",
+        withIcon(icons.warning, String(count)),
+      ),
+      visible: true,
+    };
+  },
+};
+
 const tokenInSegment: StatusLineSegment = {
   id: "token_in",
   render(ctx) {
@@ -539,6 +563,7 @@ export const SEGMENTS: Record<BuiltinStatusLineSegmentId, StatusLineSegment> = {
   time: timeSegment,
   session: sessionSegment,
   hostname: hostnameSegment,
+  dangerous: dangerousSegment,
   cache_read: cacheReadSegment,
   cache_write: cacheWriteSegment,
   extension_statuses: extensionStatusesSegment,

@@ -514,6 +514,65 @@ describe("fleet wall", () => {
     expect(document.querySelector("#wall .card.lost-prompts")).toBeNull();
   });
 
+  it("danger badge renders from snapshot.dangerous, updates with the count, clears when reaped; detail pane too", async () => {
+    const es = await boot();
+    es.fireOpen();
+    await flush();
+    const frame = (dangerous: unknown[]) =>
+      JSON.stringify({
+        owner: { pid: 100, cwd: "/home/tom/owner" },
+        members: [member({ pid: 100, sessionName: "owner" })],
+        dangerous,
+      });
+    es.emit(
+      "fleet.update",
+      frame([
+        {
+          sessionId: "s-1",
+          pid: 100,
+          count: 2,
+          lastCommand: "rm -rf /",
+          lastDecision: "denied",
+          lastSeen: "2026-01-01T00:00:00.000Z",
+        },
+      ]),
+    );
+    await flush();
+    const card = () => document.querySelector('.card[data-pid="100"]')!;
+    const badge = () => card().querySelector(".badge.danger");
+    expect(badge()).not.toBeNull();
+    expect(badge()!.textContent).toBe("\u26a02");
+    expect(badge()!.getAttribute("title")).toContain("rm -rf /");
+    expect(badge()!.getAttribute("title")).toContain("denied");
+    // Detail pane carries the same badge.
+    card().click();
+    await flush();
+    expect(
+      document.getElementById("detailBadges")!.querySelector(".badge.danger"),
+    ).not.toBeNull();
+    // A growing count re-renders the card (the badge is in the card sig).
+    es.emit(
+      "fleet.update",
+      frame([
+        {
+          sessionId: "s-1",
+          pid: 100,
+          count: 3,
+          lastCommand: "dd if=/dev/zero of=/dev/sda",
+          lastDecision: "auto-allowed",
+          lastSeen: "2026-01-01T00:05:00.000Z",
+        },
+      ]),
+    );
+    await flush();
+    expect(badge()!.textContent).toBe("\u26a03");
+    expect(badge()!.getAttribute("title")).toContain("auto-allowed");
+    // Reaped / cleared flags → badge disappears (frame without it).
+    es.emit("fleet.update", frame([]));
+    await flush();
+    expect(badge()).toBeNull();
+  });
+
   it("renders slotDegraded cards: uncounted alone, or running (degraded badge lives in the detail pane)", async () => {
     const es = await boot();
     es.emit(

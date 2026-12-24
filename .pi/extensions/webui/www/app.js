@@ -470,9 +470,10 @@ function renderFleet(snap) {
     if (!memberPids.has(pid)) reapWall(pid);
   }
   // One card per standalone member.
+  const danger = dangerByMemberPid(snap.dangerous);
   for (const m of members) {
     if (isGrouped(m)) continue;
-    upsertCard(m, subByParent.get(m.pid) || []);
+    upsertCard(m, subByParent.get(m.pid) || [], danger.get(m.pid));
   }
   if (state.wallCards.size === 0) {
     wall.innerHTML = '<div class="wall-empty muted">no members yet</div>';
@@ -566,6 +567,53 @@ function renderLostPrompts(lost) {
     rows;
 }
 
+/** Index the snapshot's dangerous-call flags by member pid. The store is
+ *  per-SESSION (keyed by sessionId); the badge belongs to the member CARD
+ *  (the marking process). One record per pid is the norm; if a pid owns
+ *  several records (a session switch leaves the old-session record until
+ *  its TTL), the counts sum and the newest lastSeen's decision wins. */
+function dangerByMemberPid(dangerous) {
+  const byPid = new Map();
+  for (const r of dangerous || []) {
+    if (!r || typeof r.pid !== "number" || !(r.count > 0)) continue;
+    const cur = byPid.get(r.pid);
+    if (!cur) {
+      byPid.set(r.pid, {
+        count: r.count,
+        lastDecision: r.lastDecision,
+        lastCommand: r.lastCommand,
+        lastSeen: r.lastSeen,
+      });
+    } else {
+      cur.count += r.count;
+      if (String(r.lastSeen) > String(cur.lastSeen ?? "")) {
+        cur.lastDecision = r.lastDecision;
+        cur.lastCommand = r.lastCommand;
+        cur.lastSeen = r.lastSeen;
+      }
+    }
+  }
+  return byPid;
+}
+
+/** This member's danger badge markup ("" when unflagged). A red ⚠ +
+ *  count on the wall card; hover reveals the last dangerous command and
+ *  its outcome. Present for ANY outcome — approved, auto-allowed, denied. */
+function dangerBadgeHtml(d) {
+  if (!d || !(d.count > 0)) return "";
+  const tip =
+    `dangerous-scope call (last: ${d.lastDecision || "unknown"}) — ` +
+    (d.lastCommand || "command not recorded");
+  return `<span class="badge danger" title="${esc(tip)}">⚠${d.count}</span>`;
+}
+
+/** This member's dangerous record from the last fleet snapshot (null when
+ *  unflagged). Same pid→record fold as the wall cards (see
+ *  dangerByMemberPid). */
+function dangerForMemberPid(pid) {
+  return dangerByMemberPid(state.lastSnapshot?.dangerous).get(pid) ?? null;
+}
+
 function cardTitle(m) {
   if (m.sessionName) return m.sessionName;
   const base = (m.cwd || "")
@@ -576,7 +624,7 @@ function cardTitle(m) {
   return base || String(m.pid);
 }
 
-function upsertCard(m, subs) {
+function upsertCard(m, subs, danger) {
   const isOwner = state.lastOwnerPid !== null && m.pid === state.lastOwnerPid;
   let el = state.wallCards.get(m.pid);
   if (!el) {
@@ -601,7 +649,7 @@ function upsertCard(m, subs) {
   // innerHTML rebuild and the mini re-render when nothing rendered
   // differently. (`.selected` is managed by openMember/closeDetail, so
   // skipping the toggle on a no-op frame is safe.)
-  const sig = cardSigOf(m, subs, isOwner);
+  const sig = cardSigOf(m, subs, isOwner, danger);
   if (state.cardSig.get(m.pid) === sig) return;
   state.cardSig.set(m.pid, sig);
   const stateHtml = m.slotHeld
@@ -612,6 +660,7 @@ function upsertCard(m, subs) {
   const badges =
     (isOwner ? '<span class="badge owner">owner</span>' : "") +
     (m.subagent ? '<span class="badge subagent">subagent</span>' : "") +
+    dangerBadgeHtml(danger) +
     (subs.length
       ? `<span class="badge subcount" title="subagents running under this screen">⌁${subs.length} sub</span>`
       : "");
@@ -632,13 +681,14 @@ function upsertCard(m, subs) {
 
 /** Signature of everything a card renders (title, badges, state, mini
  *  lines) — the fleet.update no-op check (see upsertCard). */
-function cardSigOf(m, subs, isOwner) {
+function cardSigOf(m, subs, isOwner, danger) {
   const stateHtml = m.slotHeld ? "r" : m.slotDegraded ? "d" : "i";
   return sig(
     cardTitle(m),
     isOwner ? "o" : "",
     m.subagent ? "s" : "",
     subs.length,
+    danger ? `\u26a0${danger.count}:${danger.lastDecision ?? ""}` : "",
     stateHtml,
     miniLines(m.pid).join("\u0000"),
   );
@@ -944,6 +994,8 @@ function openMember(m) {
     parts.push(
       '<span class="badge degraded" title="concurrency degraded — a run started without a slot (uncounted against the cap)">uncounted</span>',
     );
+  const danger = dangerForMemberPid(m.pid);
+  if (danger) parts.push(dangerBadgeHtml(danger));
   if (!m.slotHeld && !m.slotDegraded)
     parts.push('<span class="badge idle">idle</span>');
   if (m.sessionName)

@@ -1,6 +1,6 @@
 # Permissions & security gates
 
-The shell gate end to end: the safe-prefix allowlist and where it may live, per-prefix and per-path `allow|deny|ask` policies, the three sandbox scopes and their precedence, session-scoped overrides, protected write targets, and the `dangerous_tool` execution channel.
+The shell gate end to end: the safe-prefix allowlist and where it may live, per-prefix and per-path `allow|deny|ask` policies, the three sandbox scopes and their precedence, session-scoped overrides, protected write targets, the `dangerous_tool` execution channel, and the dangerous-call flagging it leaves visible in the TUI and the fleet web UI.
 
 Overview and quick start: [README — Permissions](../README.md#permissions).
 
@@ -365,3 +365,30 @@ executes the command and returns its output._ (The old wording told agents to
   the slot when the prompt resolves; if the prompt never appears the slot is
   simply kept) and the tool is on the tool-timeout's human-wait exclusion
   list (waiting on a human is not waiting on CPU).
+
+### Dangerous-call flagging
+
+Every **dangerous-scope** bash invocation marks its session — whatever the
+outcome: prompt-approved, auto-allowed (a `For this Session` recall or a
+`dangerous: allow` policy), or denied/blocked. The flag is a visibility
+affordance, never a gate: the mark is written fire-and-forget to a
+per-session record in `$PI_CODING_AGENT_DIR/little-coder-dangerous-calls.json`
+(count, last command truncated to 240 chars, last decision, timestamps) and
+can never block or fail a command.
+
+Where the flag shows up:
+
+- **TUI footer** — a `dangerous` segment (same extension as the subagent
+  activity segment): a ⚠ badge with the count, amber while every flag so
+  far ended in a denial, red once a dangerous command actually executed.
+  Hidden while the session has no flags.
+- **Fleet web UI** — a red `⚠N` badge on the member's card and detail pane
+  (hover shows the last dangerous command and its outcome); see
+  [web-ui.md](web-ui.md).
+
+Records age out on their own: an entry is reaped when its owning process
+is gone for over an hour (dead or recycled pid, the same probe discipline
+as the pending-prompt outbox) or unconditionally after a 7-day TTL. One
+note on scope: `LITTLE_CODER_PERMISSION_MODE=accept-all` skips the gate
+entirely, so nothing is classified and nothing is flagged — flagging
+follows the gate.

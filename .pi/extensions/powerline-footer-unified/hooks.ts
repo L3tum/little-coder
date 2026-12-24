@@ -19,6 +19,10 @@ import {
   applySubagentUpdate,
   createSubagentActivity,
 } from "./subagent-tracker.ts";
+import {
+  createDangerousActivity,
+  refreshDangerousActivity,
+} from "./dangerous-tracker.ts";
 import { parsePowerlineConfig } from "./powerline-config.ts";
 import { invalidateGitBranch, invalidateGitStatus } from "./git-status.ts";
 import {
@@ -72,6 +76,29 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
   };
 
   function register(pi: ExtensionAPI) {
+    // Dangerous-scope badge plumbing (see dangerous-tracker.ts): read this
+    // session's shared-store record and re-render only when the visible
+    // snapshot changed. Fail-safe end to end — the refresh never throws,
+    // and a store failure just keeps the last-known badge.
+    const sessionIdFor = (ctx: unknown): string | null => {
+      try {
+        const s = (
+          ctx as { sessionManager?: { getSessionId?: () => unknown } }
+        )?.sessionManager?.getSessionId?.();
+        return typeof s === "string" ? s : null;
+      } catch {
+        return null;
+      }
+    };
+    const refreshDangerousFor = (ctx: unknown): void => {
+      if (refreshDangerousActivity(state.dangerousActivity, sessionIdFor(ctx)))
+        deps.requestStatusRender();
+    };
+    const isDangerousBadgeTool = (toolName: string): boolean =>
+      toolName === "bash" ||
+      toolName === "Bash" ||
+      toolName === "dangerous_tool";
+
     pi.on("session_start", async (event, ctx) => {
       state.bashSession?.dispose();
       state.bashSession = null;
@@ -84,6 +111,8 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
       state.liveAssistantUsage = null;
       state.subagentUsage = null;
       state.subagentActivity = createSubagentActivity();
+      state.dangerousActivity = createDangerousActivity();
+      refreshDangerousFor(ctx);
       state.stashedEditorText = null;
 
       const settings = readSettings(ctx.cwd);
@@ -149,6 +178,7 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
       state.liveAssistantUsage = null;
       state.subagentUsage = null;
       state.subagentActivity = createSubagentActivity();
+      state.dangerousActivity = createDangerousActivity();
       deps.openai.stop();
       state.tuiRef = null;
       state.currentEditor = null;
@@ -251,6 +281,22 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
         deps.requestStatusRender();
     });
 
+    // Dangerous-scope badge for the `dangerous` segment: the gate marks
+    // the shared store during its tool_call hook (fire-and-forget — the
+    // write lands ~ms later, deliberately OFF the command path) and
+    // inside dangerous_tool execute. The start/end pair covers blocked
+    // and executed calls alike (pi emits the triple on every path); the
+    // delayed re-read catches the async mark landing after the event.
+    pi.on("tool_execution_start", async (event, ctx) => {
+      if (!isDangerousBadgeTool(event.toolName)) return;
+      refreshDangerousFor(ctx);
+    });
+    pi.on("tool_execution_end", async (event, ctx) => {
+      if (!isDangerousBadgeTool(event.toolName)) return;
+      refreshDangerousFor(ctx);
+      setTimeout(() => refreshDangerousFor(ctx), 250);
+    });
+
     // Also catch user escape commands (! prefix)
     // Note: This fires BEFORE execution, so we use a longer delay and multiple re-renders
     // to ensure we catch the update after the command completes.
@@ -287,6 +333,8 @@ export function createEventHooks(deps: EventHooksDeps): EventHooks {
       state.liveAssistantUsage = null;
       state.subagentUsage = null;
       state.subagentActivity = createSubagentActivity();
+      state.dangerousActivity = createDangerousActivity();
+      refreshDangerousFor(ctx);
       deps.requestImmediateStatusRender({ deferDuringTyping: false });
     });
 

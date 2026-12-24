@@ -43,6 +43,7 @@ export type BuiltinStatusLineSegmentId =
   | "time"
   | "session"
   | "hostname"
+  | "dangerous"
   | "cache_read"
   | "cache_write"
   | "thinking"
@@ -173,6 +174,14 @@ export interface SegmentContext {
     running: number;
     done: number;
     failed: number;
+  };
+
+  // Dangerous-scope call flags (this session): count of bash invocations
+  // the permission gate flagged as dangerous-scope (whatever the outcome)
+  // + the latest decision label, fed by _shared/dangerous-calls.mjs.
+  dangerous: {
+    count: number;
+    lastDecision: string | null;
   };
 
   // Git

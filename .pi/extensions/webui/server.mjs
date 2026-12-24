@@ -64,6 +64,12 @@ import {
   pidAlive,
 } from "../_shared/concurrency.mjs";
 import { lostPendingPromptsAsync } from "../_shared/pending-prompt-outbox.mjs";
+// Per-session dangerous-scope call flags (see _shared/dangerous-calls.mjs):
+// every dangerous-scope bash invocation — approved, auto-allowed, or
+// denied — marks its session; the fleet view renders a per-member ⚠ badge
+// from the same store the TUI footer reads. Async list = the same
+// non-blocking owner probe as the lost-prompts path below.
+import { listDangerousCallsAsync } from "../_shared/dangerous-calls.mjs";
 import { tailWindowEntries } from "../_shared/entry-stream.mjs";
 import { createSessionTailers } from "./fleet-bridge.mjs";
 import {
@@ -345,6 +351,14 @@ const CHILD_OPS = {
  *     sessionFile: string | null,
  *     submittedAt: string,
  *     prompt: string
+ *   }>,
+ *   dangerous: Array<{
+ *     sessionId: string,
+ *     pid: number,
+ *     count: number,
+ *     lastCommand: string,
+ *     lastDecision: string,
+ *     lastSeen: string
  *   }>
  * }} FleetSnapshot
  */
@@ -412,7 +426,19 @@ export async function buildFleetSnapshot() {
     submittedAt: e.submittedAt,
     prompt: e.prompt,
   }));
-  return { owner, members, lostPrompts };
+  // Dangerous-scope flags (whatever the outcome): one record per session
+  // that ran a dangerous-scope bash command this window (dead/aged ones
+  // reaped by the same async probe pass). The browser keys these to
+  // member cards by pid for the ⚠ badge.
+  const dangerous = (await listDangerousCallsAsync()).map((r) => ({
+    sessionId: r.sessionId,
+    pid: r.pid,
+    count: r.count,
+    lastCommand: r.lastCommand,
+    lastDecision: r.lastDecision,
+    lastSeen: r.lastSeen,
+  }));
+  return { owner, members, lostPrompts, dangerous };
 }
 
 /** Pids currently holding a concurrency slot (never throws). */
