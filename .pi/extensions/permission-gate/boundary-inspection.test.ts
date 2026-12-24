@@ -139,9 +139,9 @@ describe("safe-prefix boundary: the audit PoCs now require a prompt", () => {
   it("never loosens the guard for a find chained with a real operator", () => {
     // The escaped-`;` carve-out is ONLY for a lone find; a real separator or
     // chain still hits the shell-operator guard.
-    expect(gated(String.raw`find . -exec grep x {} \; ; rm -rf /`)).toMatchObject(
-      { kind: "ask" },
-    );
+    expect(
+      gated(String.raw`find . -exec grep x {} \; ; rm -rf /`),
+    ).toMatchObject({ kind: "ask" });
     expect(
       gated(String.raw`find . -exec grep x {} \; && echo done`),
     ).toMatchObject({ kind: "ask" });

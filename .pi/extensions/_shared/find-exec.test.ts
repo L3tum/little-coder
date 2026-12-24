@@ -5,7 +5,8 @@ import {
   FIND_EXEC_SENTINEL,
 } from "./find-exec.ts";
 
-const inners = (cmd: string) => analyzeFindSegment(cmd).execs.map((e) => e.inner);
+const inners = (cmd: string) =>
+  analyzeFindSegment(cmd).execs.map((e) => e.inner);
 
 describe("analyzeFindSegment", () => {
   it("recognises find (bare or a path form) and nothing else", () => {
@@ -16,10 +17,12 @@ describe("analyzeFindSegment", () => {
   });
 
   it("reports non-exec destructive verbs", () => {
-    expect(analyzeFindSegment("find . -delete").destructive).toEqual(["-delete"]);
-    expect(analyzeFindSegment("find . -name x -fprint out").destructive).toEqual(
-      ["-fprint"],
-    );
+    expect(analyzeFindSegment("find . -delete").destructive).toEqual([
+      "-delete",
+    ]);
+    expect(
+      analyzeFindSegment("find . -name x -fprint out").destructive,
+    ).toEqual(["-fprint"]);
     expect(analyzeFindSegment("find . -exec grep x {} ;").destructive).toEqual(
       [],
     );
@@ -36,7 +39,10 @@ describe("analyzeFindSegment", () => {
   });
 
   it("handles several exec clauses and a bare exec verb (runs nothing)", () => {
-    expect(inners("find . -exec a {} ; -exec b {} +")).toEqual(["a {}", "b {}"]);
+    expect(inners("find . -exec a {} ; -exec b {} +")).toEqual([
+      "a {}",
+      "b {}",
+    ]);
     // a bare -okdir with no following command yields an empty inner
     expect(inners("find /tmp -okdir")).toEqual([""]);
     // exec clause followed by a real expression: inner stops at the terminator

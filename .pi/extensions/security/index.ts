@@ -606,7 +606,8 @@ export default function (pi: ExtensionAPI) {
         for (const { pattern, desc } of dangerousCommands) {
           if (pattern.test(command)) {
             // A find only confirms when it truly runs something destructive.
-            if (desc.startsWith("find") && !findIsDestructive(command)) continue;
+            if (desc.startsWith("find") && !findIsDestructive(command))
+              continue;
             // A provably /tmp delete is exactly the recursive `rm -rf` /
             // `find -delete` this relaxation covers; no other destructive
             // pattern (sudo, mkfs, git clean, …) may be skipped on its basis.

@@ -236,7 +236,9 @@ const VISIT_MAX = 256;
  * Bounded (VISIT_MAX nodes, symbol-keyed edges only) and never throws.
  *
  * @param {number} ms  0 disables the timeout.
- * @param {unknown} [root]  defaults to the installed global dispatcher.
+ * @param {{dispatch?: unknown}} [root]  defaults to the installed global
+ *   dispatcher. Typed structurally (not `unknown`) so the dispatch-probe
+ *   below is checkjs-clean; any undici Dispatcher satisfies it.
  * @returns {{ ok: boolean, patched: string[], already?: number, reason?: string }}
  *   `ok` is true when the dispatcher is (or already was) at `ms`; `patched`
  *   lists what changed, `already` counts fields that already held `ms`.
