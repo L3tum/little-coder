@@ -334,7 +334,10 @@ at [vendor/plannotator](./vendor/plannotator) with its local edits as ordinary
 source changes, postinstall keeps `node_modules/@plannotator/pi-extension` as
 a symlink to it, and its upstream runtime dependencies are promoted to direct
 dependencies (upstream's exact ranges) so resolution does not change — see
-[VENDORING.md](./vendor/plannotator/VENDORING.md) for the update recipe.
+[VENDORING.md](./vendor/plannotator/VENDORING.md) for the update recipe. The
+install story is npm-specific: that symlink is materialized by the postinstall
+script against npm's plain `node_modules` layout, so pnpm, yarn, bun, and PnP
+are unsupported.
 
 ---
 

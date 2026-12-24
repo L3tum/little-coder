@@ -20,13 +20,80 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveAgentDir, stampGlobalSettings } from "./launcher-internal.mjs";
+import {
+  bundledPackageArgs,
+  resolveAgentDir,
+  setPkgRoot,
+  stampGlobalSettings,
+} from "./launcher-internal.mjs";
 
 const LABEL = "little-coder-test";
 
 function readJsonFile(path) {
   return JSON.parse(readFileSync(path, "utf-8"));
 }
+
+describe("bundledPackageArgs: unresolvable package warning", () => {
+  // A littleCoder.packages entry whose package.json cannot be read used to be
+  // skipped SILENTLY — with the vendored planner now load-bearing through the
+  // postinstall symlink at node_modules/@plannotator/pi-extension, a missing
+  // planner must announce itself (a broken planner otherwise looks like a
+  // working launch).
+  it("warns once per package whose node_modules package.json is unreadable", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bundle-warn-"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      setPkgRoot(tmp);
+      const args = bundledPackageArgs({
+        littleCoder: { packages: ["@plannotator/pi-extension"] },
+      });
+      expect(args).toEqual([]); // still a skip, not a crash
+      expect(warn.mock.calls.length).toBe(1);
+      expect(warn.mock.calls[0][0]).toBe(
+        "little-coder: bundled package @plannotator/pi-extension not found under node_modules — skipping (run npm install / postinstall?)",
+      );
+
+      // A package that IS installed with a pi manifest: no warning.
+      warn.mockClear();
+      const pkgDir = join(tmp, "node_modules", "ok-pkg");
+      mkdirSync(pkgDir, { recursive: true });
+      writeFileSync(
+        join(pkgDir, "package.json"),
+        JSON.stringify({ name: "ok-pkg", pi: { extensions: ["index.js"] } }),
+      );
+      writeFileSync(join(pkgDir, "index.js"), "export default {}");
+      bundledPackageArgs({ littleCoder: { packages: ["ok-pkg"] } });
+      expect(warn.mock.calls.length).toBe(0);
+
+      // Installed but WITHOUT a pi manifest: silently not an extension
+      // source (pre-existing contract — no warning).
+      warn.mockClear();
+      const noPi = join(tmp, "node_modules", "no-pi-pkg");
+      mkdirSync(noPi, { recursive: true });
+      writeFileSync(
+        join(noPi, "package.json"),
+        JSON.stringify({ name: "no-pi-pkg" }),
+      );
+      expect(
+        bundledPackageArgs({ littleCoder: { packages: ["no-pi-pkg"] } }),
+      ).toEqual([]);
+      expect(warn.mock.calls.length).toBe(0);
+
+      // Scoped entry with a CORRUPT (unreadable) package.json: warns too.
+      warn.mockClear();
+      const corrupt = join(tmp, "node_modules", "@scope", "bad-pkg");
+      mkdirSync(corrupt, { recursive: true });
+      writeFileSync(join(corrupt, "package.json"), "{ not json");
+      bundledPackageArgs({ littleCoder: { packages: ["@scope/bad-pkg"] } });
+      expect(warn.mock.calls.length).toBe(1);
+      expect(warn.mock.calls[0][0]).toContain("@scope/bad-pkg not found");
+    } finally {
+      warn.mockRestore();
+      setPkgRoot(null);
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("resolveAgentDir", () => {
   it("defaults to ~/.pi/agent when PI_CODING_AGENT_DIR is unset", () => {

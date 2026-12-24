@@ -1282,6 +1282,10 @@ function resolveAgentDir() {
  * that contract with a relative SYMLINK (idempotent):
  *   - link missing            -> create vendor-relative link
  *   - link points elsewhere   -> remove + recreate (warn)
+ *   - link target unresolvable (dangling link, e.g. the target was moved) ->
+ *     remove + recreate (warn) — the RE-LINK case, NOT an error: throwing on
+ *     the unresolvable target used to return state "error" while postinstall
+ *     still exited 0, leaving the planner silently broken on every later run
  *   - real directory present  -> npm installed the old dependency (stale lock
  *     / older install): warn LOUDLY that the vendor copy is authoritative;
  *     never delete a real directory automatically
@@ -1316,11 +1320,21 @@ export function ensurePlannotatorLink(root = process.cwd()) {
     }
     if (st.isSymbolicLink()) {
       const target = resolve(dirname(linkPath), readlinkSync(linkPath));
-      if (realpathSync(target) === realpathSync(vendorDir)) {
+      // A DANGLING link (target missing / on a moved volume) makes realpathSync
+      // throw ENOENT — that is precisely the case the link exists to heal, so
+      // an unresolvable target counts as "points elsewhere" (unlink + recreate)
+      // instead of bailing out as state:"error" forever.
+      let pointsAtVendor = false;
+      try {
+        pointsAtVendor = realpathSync(target) === realpathSync(vendorDir);
+      } catch {
+        pointsAtVendor = false;
+      }
+      if (pointsAtVendor) {
         return { state: "already-linked" };
       }
       warn(
-        `node_modules/@plannotator/pi-extension links to ${target}, not the vendor copy — re-pointing it to ${relative(root, vendorDir)}`,
+        `node_modules/@plannotator/pi-extension links to ${target} (dangling or not the vendor copy) — re-pointing it to ${relative(root, vendorDir)}`,
       );
       unlinkSync(linkPath);
       symlinkSync(relative(dirname(linkPath), vendorDir), linkPath);

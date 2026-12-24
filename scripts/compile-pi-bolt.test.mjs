@@ -56,8 +56,10 @@ import {
   rmSync,
   readFileSync,
   readdirSync,
+  statSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -249,8 +251,13 @@ exit 0
 // ---- harness ---------------------------------------------------------------
 
 class Harness {
-  constructor() {
-    this.tmp = mkdtempSync(join(tmpdir(), "compile-pi-bolt-test-"));
+  /**
+   * base/prefix control the mktemp location — tests pass a base containing
+   * an apostrophe ("O'Brien") to prove the script survives repo paths that
+   * break naive shell->JS string interpolation.
+   */
+  constructor({ base = tmpdir(), prefix = "compile-pi-bolt-test-" } = {}) {
+    this.tmp = mkdtempSync(join(base, prefix));
 
     // <tmp>/scripts/compile-pi-bolt.sh <- copy of the real script, so its
     // dirname-based REPO resolution lands in <tmp>/.
@@ -445,6 +452,91 @@ function sanitize(pkg) {
   return pkg.replace(/^@/, "").replace(/\//g, "-");
 }
 
+/**
+ * Build a deterministic gzipped USTAR archive (see the vendor-plannotator
+ * test suite for the identical builder): hand-built because GNU tar
+ * normalizes/refuses "../"-prefixed member names at STORE time, so the
+ * adversarial fixtures need exact member names AND member types (symlink).
+ * members: {name, body?, type? ("0" regular, "2" symlink, "1" hardlink),
+ * linkname?, mode?}
+ */
+function buildTarGz(members) {
+  const octal = (n, len) => n.toString(8).padStart(len - 1, "0") + "\0";
+  const blocks = [];
+  for (const m of members) {
+    if (m.name.length > 99) throw new Error("fixture member name too long");
+    const data = Buffer.from(m.body ?? "");
+    const h = Buffer.alloc(512, 0);
+    h.write(m.name, 0, "utf8");
+    h.write(octal(m.mode ?? (m.type === "2" ? 0o777 : 0o644), 8), 100);
+    h.write(octal(0, 8), 108);
+    h.write(octal(0, 8), 116);
+    h.write(octal(data.length, 12), 124);
+    h.write(octal(1700000000, 12), 136);
+    h.write("        ", 148); // checksum placeholder: 8 spaces
+    h.write(m.type ?? "0", 156);
+    if (m.linkname) h.write(m.linkname, 157, "utf8");
+    h.write("ustar\0", 257);
+    h.write("00", 263);
+    let sum = 0;
+    for (const b of h) sum += b;
+    h.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+    blocks.push(h);
+    if (data.length > 0) {
+      const pad = Buffer.alloc(Math.ceil(data.length / 512) * 512, 0);
+      data.copy(pad);
+      blocks.push(pad);
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0)); // two zero end-blocks
+  return gzipSync(Buffer.concat(blocks));
+}
+
+/** The clean kit payload the script's cache_ready gate + mock compiler want. */
+function cleanKitMembers() {
+  return [
+    {
+      name: "pi-bolt-kit-linux-x64/kit.json",
+      body: '{"piBolt":"1.4.9","platform":"linux-x64"}\n',
+    },
+    {
+      name: "pi-bolt-kit-linux-x64/gen-plugin-manifest.mjs",
+      body: "// mock generator\n",
+    },
+  ];
+}
+
+/** N padding members with long names: N * ~135-byte `tar -tzvf` lines. */
+function padKitMembers(n) {
+  return Array.from({ length: n }, (_, i) => ({
+    name: `pi-bolt-kit-linux-x64/pad/padmodule-${String(i).padStart(5, "0")}-${"x".repeat(35)}.ts`,
+    body: "// pad\n",
+  }));
+}
+
+/** Replace the mock release's KIT asset with a hand-built one (the runtime
+ *  asset stays the clean one), and refresh the mock release SHA256SUMS so
+ *  the script's SHA check passes and the guard is what decides. */
+function setKitFixture(h, members) {
+  writeFileSync(
+    join(h.fixturesDir, "pi-bolt-kit-linux-x64.tar.gz"),
+    buildTarGz(members),
+  );
+  h.sumsFromFixtures();
+}
+
+/** Seed the standard cache-test repo: stock binary WITH a release
+ *  manifest (the tag source), mock release kit/runtime + sums, one
+ *  extension and the installed npm package. */
+function seeded() {
+  const h = new Harness();
+  h.stock(MANIFEST);
+  h.releaseKitAssets("1.4.9");
+  h.extension("fake-ext");
+  h.nodePackage(h.firstPackage);
+  return h;
+}
+
 // ---- tests -----------------------------------------------------------------
 
 describe("compile-pi-bolt.sh", () => {
@@ -600,18 +692,6 @@ describe("compile-pi-bolt.sh", () => {
 // lines".
 
 describe("compile-pi-bolt.sh kit/runtime cache", () => {
-  /** Seed the standard cache-test repo: stock binary WITH a release
-   *  manifest (the tag source), mock release kit/runtime + sums, one
-   *  extension and the installed npm package. */
-  function seeded() {
-    const h = new Harness();
-    h.stock(MANIFEST);
-    h.releaseKitAssets("1.4.9");
-    h.extension("fake-ext");
-    h.nodePackage(h.firstPackage);
-    return h;
-  }
-
   const assetUrl = (tag, asset) =>
     `${REPO_URL}/releases/download/${tag}/${asset}`;
   const lastLine = (text, prefix) => {
@@ -804,6 +884,344 @@ describe("compile-pi-bolt.sh kit/runtime cache", () => {
       expect(h.log()).not.toContain("--kit:");
     } finally {
       h.cleanup();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Kit/runtime ARCHIVE MEMBER GUARDS: downloaded kit/runtime tarballs must be
+// refused when they carry absolute/".." MEMBER NAMES or hardlink members,
+// or when an unpacked SYMLINK resolves outside the unpacked tree — the
+// compile later COPIES and EXECUTES what it finds, so an escaping link is a
+// read/write path out of the sandbox. In-tree links stay ACCEPTED: the real
+// pi-bolt kits ship npm-workspace links (tree/node_modules/@s/pkg ->
+// ../../packages/x, dangling and ".."-bearing but same-tree), and refusing
+// them unconditionally made the cache permanently unusable (live-verified
+// against bolt-v1.4.9 — every compile fell back to a plain re-download).
+// ---------------------------------------------------------------------------
+
+describe("compile-pi-bolt.sh kit archive member guards", () => {
+  it("refuses a kit archive whose symlink escapes the unpacked tree (plain-compile fallback, nothing cached)", () => {
+    // All member NAMES are in-tree; the member is a symlink whose TARGET is
+    // foreign — post-extract containment must catch it before publish, and
+    // the compile must fall back to the plain (uncached) path.
+    const h = seeded();
+    try {
+      setKitFixture(h, [
+        ...cleanKitMembers(),
+        {
+          name: "pi-bolt-kit-linux-x64/evil-link",
+          type: "2",
+          linkname: "/etc/passwd",
+        },
+      ]);
+      const r = h.run();
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain(
+        "an unpacked symlink resolves outside the unpacked tree",
+      );
+      expect(r.stderr).toContain("falling back to the plain compile");
+      // the compile ran WITHOUT a kit, and no cache was published
+      expect(h.log()).toContain("compile --out");
+      expect(h.log()).not.toContain("--kit:");
+      // no cache ENTRY was published (the cache root itself may exist — the
+      // refusal happens after its creation; the entry never is)
+      expect(existsSync(h.cacheDir("bolt-v1.4.9"))).toBe(false);
+      expect(existsSync(join(h.finalOut, "pi"))).toBe(true); // soft-fail intact
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("ACCEPTS in-tree workspace symlinks — the real kit shape — publishes, and the HIT is zero-curl", () => {
+    // Mirrors the eight symlinks the REAL bolt-v1.4.9 kit ships: dangling
+    // relative targets containing '..' that resolve INSIDE the tree. A
+    // blanket symlink refusal used to reject this archive, re-downloading
+    // ~53 MB on EVERY compile (the gap this cache exists to close).
+    const h = seeded();
+    try {
+      setKitFixture(h, [
+        ...cleanKitMembers(),
+        {
+          name: "pi-bolt-kit-linux-x64/tree/node_modules/@s/pkg",
+          type: "2",
+          linkname: "../../packages/pkg",
+        },
+        {
+          name: "pi-bolt-kit-linux-x64/tree/node_modules/@s/two",
+          type: "2",
+          linkname: "../../packages/two",
+        },
+      ]);
+      const r = h.run();
+      expect(r.status).toBe(0);
+      expect(r.stderr).not.toContain("refusing");
+      expect(h.log()).toContain("--kit: "); // compiled FROM the kit
+      expect(h.log()).not.toContain("ESCAPED");
+      // the link survived into the cache and stayed in-tree
+      expect(
+        existsSync(join(h.cacheDir("bolt-v1.4.9"), "kit", "kit.json")),
+      ).toBe(true);
+      h.resetLogs();
+      const r2 = h.run();
+      expect(r2.status).toBe(0);
+      expect(h.urls()).toEqual([]); // zero-curl HIT on the link-bearing cache
+      expect(r2.stdout).toContain("from cache");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("refuses a hardlink member (name checks pass — the TYPE guard decides)", () => {
+    const h = seeded();
+    try {
+      setKitFixture(h, [
+        ...cleanKitMembers(),
+        {
+          name: "pi-bolt-kit-linux-x64/linked.json",
+          type: "1",
+          linkname: "pi-bolt-kit-linux-x64/kit.json",
+        },
+      ]);
+      const r = h.run();
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain("refusing pi-bolt-kit-linux-x64.tar.gz");
+      expect(r.stderr).toContain("hardlink member");
+      expect(existsSync(join(h.buildHome, "kit-cache"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("the guard does NOT invert on >64 KB listings with the offending member FIRST (SIGPIPE/pipefail regression)", () => {
+    // The reviewer's repro: `tar -tzf | grep -q` under pipefail — grep's
+    // early exit SIGPIPEs tar (rc 141) once the listing exceeds the pipe
+    // buffer (~64 KB), and `if ! pipeline` read that as CLEAN, letting a
+    // FLAGGED archive through to extraction. Real kit listings are ~660 KB,
+    // so this was the normal case, not a corner. Offending member goes FIRST.
+    const h = seeded();
+    try {
+      setKitFixture(h, [
+        { name: "../ESCAPED.txt", body: "escaped\n" },
+        {
+          name: "pi-bolt-kit-linux-x64/evil-link",
+          type: "2",
+          linkname: "/etc/shadow",
+        },
+        ...cleanKitMembers(),
+        ...padKitMembers(2500), // ~340 KB of `tar -tzvf` lines
+      ]);
+      const r = h.run();
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain("refusing pi-bolt-kit-linux-x64.tar.gz");
+      expect(h.log()).not.toContain("--kit:");
+      expect(existsSync(join(h.buildHome, "kit-cache"))).toBe(false);
+      // nothing escaped: neither the stage dir nor the build home gained the
+      // member (GNU tar would have stripped the "../" INTO the stage; BSD
+      // tar would have walked it out) — either way the archive is refused
+      // BEFORE extraction, so neither dir may contain it.
+      expect(existsSync(join(h.buildHome, "ESCAPED.txt"))).toBe(false);
+      expect(existsSync(join(h.tmp, "ESCAPED.txt"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("a CLEAN kit with a >64 KB listing still passes the guard (no always-refuse regression)", () => {
+    const h = seeded();
+    try {
+      setKitFixture(h, [...cleanKitMembers(), ...padKitMembers(2500)]);
+      const r = h.run();
+      expect(r.status).toBe(0);
+      expect(r.stderr).not.toContain("refusing");
+      expect(h.log()).toContain("--kit: "); // compiled from the (large) kit
+      expect(
+        existsSync(join(h.cacheDir("bolt-v1.4.9"), "kit", "kit.json")),
+      ).toBe(true);
+      // ...and the NEXT compile is a zero-curl cache HIT despite the size
+      h.resetLogs();
+      const r2 = h.run();
+      expect(r2.status).toBe(0);
+      expect(h.urls()).toEqual([]);
+      expect(r2.stdout).toContain("from cache");
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CACHE INTEGRITY: a published cache entry records the SHA-256 of every
+// unpacked file (EXTRACTED-SHA256SUMS); every HIT re-verifies against it
+// BEFORE the cached bun is executed. A same-user tamper must warn and
+// repopulate — and must never turn into a hard build failure.
+// ---------------------------------------------------------------------------
+
+describe("compile-pi-bolt.sh kit cache checksum re-verification", () => {
+  it("publishes EXTRACTED-SHA256SUMS, cache root is 700, and a clean HIT still costs ZERO curl", () => {
+    const h = seeded();
+    try {
+      expect(h.run().status).toBe(0);
+      const cache = h.cacheDir("bolt-v1.4.9");
+      expect(existsSync(join(cache, "EXTRACTED-SHA256SUMS"))).toBe(true);
+      // the sums file covers the unpacked content, paths relative to the entry
+      const sums = readFileSync(join(cache, "EXTRACTED-SHA256SUMS"), "utf8");
+      expect(sums).toContain("kit/kit.json");
+      expect(sums).toContain("runtime/bun");
+      // cache root is owner-only (it holds the kit we later EXECUTE)
+      expect(statSync(join(h.buildHome, "kit-cache")).mode & 0o777).toBe(0o700);
+      h.resetLogs();
+      const r2 = h.run();
+      expect(r2.status).toBe(0);
+      expect(h.urls()).toEqual([]); // re-verification is offline
+      expect(r2.stdout).toContain("from cache");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("a tampered cached byte is DETECTED on HIT: warn, repopulate, compile succeeds from a verified cache", () => {
+    const h = seeded();
+    try {
+      expect(h.run().status).toBe(0);
+      const cache = h.cacheDir("bolt-v1.4.9");
+      const kitJson = join(cache, "kit", "kit.json");
+      writeFileSync(kitJson, readFileSync(kitJson, "utf8") + "TAMPERED");
+      h.resetLogs();
+      const r = h.run();
+      expect(r.status).toBe(0);
+      expect(r.stderr).toMatch(/no longer matches|tampered/i);
+      expect(r.stdout).toContain("downloaded once, verified"); // re-populated
+      expect(h.log()).toContain("--kit: ");
+      // the kit on disk is the pristine one again
+      expect(readFileSync(kitJson, "utf8")).not.toContain("TAMPERED");
+      // and a later run is a clean zero-curl HIT
+      h.resetLogs();
+      const r2 = h.run();
+      expect(r2.status).toBe(0);
+      expect(h.urls()).toEqual([]);
+      expect(r2.stdout).toContain("from cache");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("tampered cache + NO network: warns, falls back to the plain compile, NEVER hard-fails", () => {
+    const h = seeded();
+    try {
+      expect(h.run().status).toBe(0);
+      const cache = h.cacheDir("bolt-v1.4.9");
+      writeFileSync(join(cache, "runtime", "bun"), "# tampered\n");
+      rmSync(h.sumsPath); // no network: repopulation cannot succeed
+      h.resetLogs();
+      const r = h.run();
+      expect(r.status).toBe(0); // soft-fail contract holds
+      expect(r.stderr).toMatch(/no longer matches|tampered/i);
+      expect(h.log()).toContain("compile --out"); // plain compile ran
+      expect(h.log()).not.toContain("--kit:");
+      expect(existsSync(join(h.finalOut, "pi"))).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Release INPUT VALIDATION: PI_BOLT_VERSION / PI_BOLT_KIT_PLATFORM are
+// interpolated into cache paths (which get deleted and re-published) —
+// implausible values are refused with a warning BEFORE any network,
+// soft-failing to the plain compile.
+// ---------------------------------------------------------------------------
+
+describe("compile-pi-bolt.sh release input validation", () => {
+  it("PI_BOLT_VERSION with path traversal: warned, ZERO curl calls, plain compile, nothing published outside the cache", () => {
+    const h = seeded();
+    try {
+      const r = h.run({ PI_BOLT_VERSION: "x/../evil" });
+      expect(r.status).toBe(0);
+      expect(r.stderr).toMatch(/implausible/);
+      expect(h.urls()).toEqual([]); // refused BEFORE the fallback's network use
+      expect(h.log()).toContain("compile --out");
+      expect(h.log()).not.toContain("--kit:");
+      expect(existsSync(join(h.buildHome, "kit-cache"))).toBe(false);
+      expect(existsSync(join(h.buildHome, "evil"))).toBe(false); // the delete/publish target was never touched
+      expect(existsSync(join(h.finalOut, "pi"))).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("PI_BOLT_KIT_PLATFORM with path traversal is refused the same way", () => {
+    const h = seeded();
+    try {
+      const r = h.run({ PI_BOLT_KIT_PLATFORM: "../../evil" });
+      expect(r.status).toBe(0);
+      expect(r.stderr).toMatch(/implausible/);
+      expect(h.urls()).toEqual([]);
+      expect(h.log()).not.toContain("--kit:");
+      expect(existsSync(join(h.tmp, "evil"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("PI_BOLT_VERSION=v1.4.9 normalizes to bolt-v1.4.9 (single v), not bolt-vv1.4.9", () => {
+    const h = seeded();
+    try {
+      const r = h.run({ PI_BOLT_VERSION: "v1.4.9" });
+      expect(r.status).toBe(0);
+      expect(r.stderr).not.toMatch(/implausible|unknown PI_BOLT_VERSION/);
+      // the FETCHED release tag (not just the cache dir name) proves the
+      // normalization happened before the URL was built
+      expect(h.urls()).toEqual([
+        `${REPO_URL}/releases/download/bolt-v1.4.9/SHA256SUMS`,
+        `${REPO_URL}/releases/download/bolt-v1.4.9/pi-bolt-kit-linux-x64.tar.gz`,
+        `${REPO_URL}/releases/download/bolt-v1.4.9/pi-bolt-runtime-linux-x64.tar.gz`,
+      ]);
+      expect(existsSync(h.cacheDir("bolt-v1.4.9"))).toBe(true);
+      expect(existsSync(join(h.buildHome, "kit-cache", "bolt-vv1.4.9"))).toBe(
+        false,
+      );
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Repo paths that break naive shell->JS interpolation: the PKGS read embeds
+// $REPO into a node -p single-quoted string — an apostrophe in the path used
+// to SYNTAX-ERROR it (leaving the bundled-package farm silently EMPTY, or
+// worse: a path designed to inject JS). The fix passes the path via env.
+// ---------------------------------------------------------------------------
+
+describe("compile-pi-bolt.sh repo paths with shell-hostile characters", () => {
+  it("a repo path containing an apostrophe (O'Brien) still reads littleCoder.packages", () => {
+    const root = mkdtempSync(join(tmpdir(), "lc-apos-"));
+    const base = join(root, "it's a repo"); // a path with a shell-hostile char
+    mkdirSync(base, { recursive: true });
+    const h = new Harness({ base });
+    try {
+      h.stock();
+      h.extension("fake-ext");
+      const pkgDir = h.nodePackage(h.firstPackage); // installed: joins the farm
+      const r = h.run();
+      expect(r.status).toBe(0);
+      // the parse WORKED: the installed package entered the farm ...
+      expect(h.farmEntries()).toContain(
+        `farm-entry: ${sanitize(h.firstPackage)} -> ${pkgDir}`,
+      );
+      // ... and every not-installed entry hit the per-package warning (an
+      // empty silent parse would warn for NONE of them)
+      for (const pkg of h.packages.slice(1)) {
+        expect(r.stderr).toContain(
+          `warning: ${pkg} is in littleCoder.packages but not installed`,
+        );
+      }
+      expect(existsSync(join(h.finalOut, "pi"))).toBe(true);
+    } finally {
+      h.cleanup();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

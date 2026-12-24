@@ -99,7 +99,18 @@ export function bundledPackageArgs(pkgJson, opts = {}) {
       "package.json",
     );
     const depPkgJson = readJson(pkgJsonPath);
-    const manifest = depPkgJson?.pi;
+    if (!depPkgJson) {
+      // Missing/corrupt package.json for a declared bundled package. This
+      // used to be a silent skip; with the vendored planner load-bearing
+      // through the postinstall symlink (node_modules/@plannotator/pi-extension
+      // -> vendor/plannotator), a planner that silently vanished from the
+      // launch args is exactly what must NOT go unannounced.
+      console.warn(
+        `little-coder: bundled package ${packageName} not found under node_modules — skipping (run npm install / postinstall?)`,
+      );
+      continue;
+    }
+    const manifest = depPkgJson.pi;
     if (!manifest || typeof manifest !== "object") continue;
     const depRoot = dirname(pkgJsonPath);
     addPiResources(args, "--extension", depRoot, manifest.extensions);

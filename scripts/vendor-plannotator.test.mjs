@@ -1,18 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import {
   MANIFEST_FILE,
+  applyRefresh,
+  assertNoSymlinks,
   parseManifest,
   planRefresh,
   refreshFromUnpacked,
@@ -294,6 +299,243 @@ describe("tarball + integrity", () => {
     try {
       const f = put(root, "a.txt", "hello");
       expect(sha256File(f)).toBe(sha256("hello"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---- path-traversal guards (security review hardening) ----------------------
+// Manifest KEYS are joined onto the vendor dir for reads AND (--force)
+// deletes, and tarball members are unpacked by name — both inputs must refuse
+// anything that could touch paths outside the intended root. Reviewer repros:
+// a crafted manifest key `../../.../authorized_keys` deleted a file OUTSIDE
+// vendor/plannotator; a symlink member in a (registry-signed) tarball imported
+// foreign file contents into the vendor tree via listFiles/cpSync.
+
+/**
+ * Build a deterministic gzipped USTAR archive from member specs
+ * ({name, body?, type? ("0"|"2"|"1"|"5"), linkname?, mode?}). Hand-built on
+ * purpose: GNU tar normalizes/refuses "../"-prefixed names at STORE time, so
+ * adversarial fixtures need a way to embed EXACT member names and types.
+ */
+function buildTarGz(members) {
+  const octal = (n, len) => n.toString(8).padStart(len - 1, "0") + "\0";
+  const blocks = [];
+  for (const m of members) {
+    if (m.name.length > 99) throw new Error("fixture member name too long");
+    const data = Buffer.from(m.body ?? "");
+    const h = Buffer.alloc(512, 0);
+    h.write(m.name, 0, "utf8");
+    h.write(octal(m.mode ?? (m.type === "2" ? 0o777 : 0o644), 8), 100);
+    h.write(octal(0, 8), 108);
+    h.write(octal(0, 8), 116);
+    h.write(octal(data.length, 12), 124);
+    h.write(octal(1700000000, 12), 136);
+    h.write("        ", 148); // checksum placeholder: 8 spaces
+    h.write(m.type ?? "0", 156);
+    if (m.linkname) h.write(m.linkname, 157, "utf8");
+    h.write("ustar\0", 257);
+    h.write("00", 263);
+    let sum = 0;
+    for (const b of h) sum += b;
+    h.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+    blocks.push(h);
+    if (data.length > 0) {
+      const pad = Buffer.alloc(Math.ceil(data.length / 512) * 512, 0);
+      data.copy(pad);
+      blocks.push(pad);
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0)); // two zero end-blocks
+  return gzipSync(Buffer.concat(blocks));
+}
+
+describe("manifest key path-traversal guards", () => {
+  const H = "a".repeat(64);
+  const line = (k, star = false) => `${H} ${star ? "*" : " "}${k}\n`;
+
+  it("parseManifest rejects absolute, ..-segment and outside-vendor keys", () => {
+    const base = "/repo/vendor/plannotator";
+    // always rejected, even without a base dir:
+    expect(() => parseManifest(line("../../etc/passwd"))).toThrowError(
+      /unsafe manifest key/,
+    );
+    expect(() =>
+      parseManifest(line("/home/dev/.ssh/authorized_keys")),
+    ).toThrowError(/unsafe manifest key/);
+    expect(() => parseManifest(line("ok/../../../escape"))).toThrowError(
+      /unsafe manifest key/,
+    );
+    // star form (sha256sum -b) gets the same guard:
+    expect(() => parseManifest(line("../e", true))).toThrowError(
+      /unsafe manifest key/,
+    );
+    // containment belt when the vendor dir is known ("." resolves to the
+    // base itself -> not a file inside it):
+    expect(() => parseManifest(line("."), base)).toThrowError(
+      /unsafe manifest key/,
+    );
+    // legitimate keys parse fine, with and without a base dir:
+    expect(parseManifest(line("index.ts"), base)).toEqual(
+      new Map([["index.ts", H]]),
+    );
+    expect(parseManifest(line("generated/config.ts"))).toEqual(
+      new Map([["generated/config.ts", H]]),
+    );
+  });
+
+  it("planRefresh refuses a crafted escaping manifest and touches NOTHING outside the vendor tree", () => {
+    const h = fixture();
+    try {
+      // The reviewer repro: a manifest key pointing at "authorized_keys"
+      // OUTSIDE vendor/ whose recorded hash matches the real file, so the
+      // plain (non-force) delete branch plans its rm.
+      const outside = join(h.root, "authorized_keys");
+      writeFileSync(outside, "ssh-rsa AAAAEVIL attacker@evil\n");
+      const mp = join(h.vendor, MANIFEST_FILE);
+      writeFileSync(
+        mp,
+        readFileSync(mp, "utf8") + line(`../${"authorized_keys"}`),
+      );
+      expect(() => planRefresh(h.vendor, h.upstream)).toThrowError(
+        /unsafe manifest key/,
+      );
+      expect(() =>
+        planRefresh(h.vendor, h.upstream, { force: true }),
+      ).toThrowError(/unsafe manifest key/);
+      expect(() =>
+        refreshFromUnpacked(h.vendor, h.upstream, { force: true }),
+      ).toThrowError(/unsafe manifest key/);
+      expect(readFileSync(outside, "utf8")).toContain("EVIL");
+      // ...and the vendor tree itself was not modified either:
+      expect(readFileSync(join(h.vendor, "index.ts"), "utf8")).toContain(
+        "LOCAL EDIT",
+      );
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("applyRefresh re-checks every planned path (belt against hand-built plans)", () => {
+    const h = fixture();
+    try {
+      const outside = join(h.root, "keep.txt");
+      writeFileSync(outside, "must survive\n");
+      expect(() =>
+        applyRefresh(h.vendor, h.upstream, {
+          writes: [],
+          deletes: [`../keep.txt`],
+        }),
+      ).toThrowError(/unsafe plan entry/);
+      expect(() =>
+        applyRefresh(h.vendor, h.upstream, {
+          writes: [`../evil-write.txt`],
+          deletes: [],
+        }),
+      ).toThrowError(/unsafe plan entry/);
+      expect(existsSync(outside)).toBe(true);
+      expect(existsSync(join(h.root, "evil-write.txt"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+describe("tarball member guards (unpackTarball)", () => {
+  const clean = [
+    {
+      name: "package/package.json",
+      body: '{"name":"x","version":"1.0.0"}',
+    },
+    { name: "package/index.ts", body: "// hi\n" },
+  ];
+
+  function unpack(members, opts = {}) {
+    const root = mktmp();
+    try {
+      const tgz = join(root, "p.tgz");
+      writeFileSync(tgz, buildTarGz(members));
+      const dest = join(root, "out");
+      const run = () => unpackTarball(tgz, dest);
+      return { root, dest, run, ...opts };
+    } finally {
+      /* root cleaned by caller */
+    }
+  }
+
+  it("refuses a symlink member BEFORE extracting anything", () => {
+    const { root, dest, run } = unpack([
+      ...clean,
+      { name: "package/stolen.txt", type: "2", linkname: "/etc/passwd" },
+    ]);
+    try {
+      expect(run).toThrowError(/symlink\/hardlink member/);
+      // refused BEFORE extraction: nothing landed in dest at all
+      expect(existsSync(join(dest, "package"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a hardlink member", () => {
+    const { root, run } = unpack([
+      ...clean,
+      { name: "package/hard.txt", type: "1", linkname: "package/index.ts" },
+    ]);
+    try {
+      expect(run).toThrowError(/symlink\/hardlink member/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a ".."-traversing member and writes nothing outside dest', () => {
+    const { root, run } = unpack([
+      ...clean,
+      { name: "../ESCAPED.txt", body: "escaped\n" },
+    ]);
+    try {
+      expect(run).toThrowError(/absolute or "\.\."-traversing member/);
+      expect(existsSync(join(root, "ESCAPED.txt"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an absolute member", () => {
+    const { root, run } = unpack([
+      ...clean,
+      { name: "/tmp/abs-victim.txt", body: "x\n" },
+    ]);
+    try {
+      expect(run).toThrowError(/absolute or "\.\."-traversing member/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("post-extraction belt: assertNoSymlinks aborts on a dangling link too", () => {
+    const root = mktmp();
+    try {
+      put(root, "tree/package.json", "{}");
+      expect(() => assertNoSymlinks(join(root, "tree"))).not.toThrow();
+      symlinkSync(join(root, "nowhere"), join(root, "tree", "link"));
+      expect(() => assertNoSymlinks(join(root, "tree"))).toThrowError(
+        /contains a symlink/,
+      );
+      expect(lstatSync(join(root, "tree", "link")).isSymbolicLink()).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("a clean npm-style tarball still unpacks (guard is not always-refuse)", () => {
+    const { root, dest, run } = unpack(clean);
+    try {
+      const pkgRoot = run();
+      expect(readFileSync(join(pkgRoot, "index.ts"), "utf8")).toBe("// hi\n");
+      expect(existsSync(dest)).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

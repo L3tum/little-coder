@@ -25,12 +25,19 @@
 #     PI_BOLT_KIT_CACHE     Kit-cache root (default $PI_BOLT_BUILD_HOME/kit-cache)
 #     PI_BOLT_NO_CACHE=1    Ignore the cache: always the old plain compile
 #                           (pi-bolt re-downloads its kit every run)
-#     PI_BOLT_VERSION       Release tag to fetch the kit/runtime for: a
-#                           "bolt-vX.Y.Z" tag, a bare "X.Y.Z", or "latest"
-#                           (resolved via the GitHub API). Default: read from
+#     PI_BOLT_VERSION       Release tag to fetch the kit/runtime for. Accepted
+#                           shapes (validated; anything else is refused with a
+#                           warning and falls back to the plain compile):
+#                           "bolt-vX.Y.Z", "vX.Y.Z" or "X.Y.Z" — a leading v
+#                           is normalized, so v1.4.9 and 1.4.9 both mean
+#                           bolt-v1.4.9 — or "latest" (resolved via the GitHub
+#                           API). Default: read from
 #                           pi-bolt-runtime/pi-bolt.txt (zero network).
 #     PI_BOLT_KIT_PLATFORM  Force the kit/runtime asset platform name
-#                           (debug/test override of the auto-detected one)
+#                           (debug/test override of the auto-detected one).
+#                           Must match ^[a-z0-9_-]+$ (e.g. linux-x64);
+#                           anything else is refused with a warning and falls
+#                           back to the plain compile.
 #
 #   Output (in pi-bolt-runtime/, gitignored):
 #     pi-bolt-runtime/pi-compiled/pi          <- the executable to run
@@ -72,13 +79,19 @@
 #     folders to pi-bolt compile and touches NO network at all; on a MISS it
 #     downloads both archives + the release SHA256SUMS once, verifies every
 #     SHA-256 (same machinery as fetch-pi-bolt.sh), and publishes the cache
-#     atomically. The release tag comes from pi-bolt-runtime/pi-bolt.txt
-#     (or PI_BOLT_VERSION), so a version bump changes the cache key and
-#     invalidates the old entry automatically.
+#     atomically — including an EXTRACTED-SHA256SUMS record of every published
+#     file, so a HIT can re-verify the tree it is about to EXECUTE before
+#     trusting it (a mismatch warns and repopulates). The release tag comes
+#     from pi-bolt-runtime/pi-bolt.txt (or PI_BOLT_VERSION), so a version bump
+#     changes the cache key and invalidates the old entry automatically.
 #   - The compile stages .pibolt-plugins INSIDE the kit folder it is given
 #     (it mutates it), so the cached kit is never compiled from directly:
 #     the script makes a per-build copy of the cached kit and passes that,
-#     keeping the cache pristine and two concurrent compiles safe. A
+#     keeping the cache pristine. Concurrent compiles are NOT serialized (the
+#     scratch farm and the kit COPY both sit outside the atomic publish): the
+#     atomic mv guarantees the cache is never left half-written, but two
+#     overlapping compiles can still make one of them fail loudly and fall
+#     back to the plain compile — see docs/pi-bolt-experimental.md. A
 #     --runtime folder must contain a `bun` executable - the release payload
 #     in pi-bolt-runtime/ does NOT (the vendored pi only acts as bun when
 #     BUN_BE_BUN=1, and the compile strips that), so the runtime does need
@@ -130,12 +143,16 @@ for d in "$EXT_DIR"/*/; do
 done
 
 # Bundled npm-package extensions (same set the launcher passes with -e).
-PKGS="$(node -p "
+# The repo path arrives via the REPO_PATH env var, NEVER interpolated into
+# the JS source: a repo path containing an apostrophe (/home/jo/O'Brien/dev)
+# used to SYNTAX-ERROR the node -p program — silently emptying PKGS, and a
+# crafted path could have injected arbitrary JS.
+PKGS="$(env REPO_PATH="$REPO/package.json" node -p '
   try {
-    (JSON.parse(require('fs').readFileSync('$REPO/package.json', 'utf8'))
-      .littleCoder?.packages ?? []).join(' ')
-  } catch { '' }
-")"
+    (JSON.parse(require("fs").readFileSync(process.env.REPO_PATH, "utf8"))
+      .littleCoder?.packages ?? []).join(" ")
+  } catch { "" }
+')"
 for pkg in $PKGS; do
   src="$REPO/node_modules/$pkg"
   [ -d "$src" ] || {
@@ -158,11 +175,16 @@ REPO_URL="https://github.com/opensec-git/Pi-Bolt"
 API_URL="https://api.github.com/repos/opensec-git/Pi-Bolt"
 
 # Pick the checksum tool once: stock macOS has no sha256sum (it has shasum).
+# sha256_of prints "<hex>"; SHA_RECORD/SHA_CHECK are the bulk record/verify
+# commands used for EXTRACTED-SHA256SUMS.
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256_of() { sha256sum "$1" | awk '{print $1}'; }
+  SHA_RECORD=(sha256sum)
+  SHA_CHECK=(sha256sum -c)
 else
-  sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+  SHA_RECORD=(shasum -a 256)
+  SHA_CHECK=(shasum -a 256 -c)
 fi
+sha256_of() { "${SHA_RECORD[@]}" "$1" | awk '{print $1}'; }
 
 # Release tag of the vendored binary: PI_BOLT_VERSION wins ("bolt-vX.Y.Z",
 # bare "X.Y.Z", or "latest" resolved via the GitHub API like fetch-pi-bolt.sh
@@ -185,7 +207,14 @@ detect_tag() {
       case "$tag" in bolt-v*) printf '%s' "$tag" ;; esac
       return ;;
     "") : ;;                       # no override: fall through to the manifest
-    *) printf 'bolt-v%s' "$v"; return ;;
+    *)
+      # Bare version — "1.4.9" or "v1.4.9" -> "bolt-v1.4.9". The leading v is
+      # normalized HERE (not at the call sites), so v1.4.9 and 1.4.9 are the
+      # same release URL and the same cache dir — no "bolt-vv1.4.9" ghosts.
+      # Shape validation of the result happens in the caller.
+      v="${v#[vV]}"
+      printf 'bolt-v%s' "$v"; return
+      ;;
   esac
   if [ -f "$RUNTIME_DIR/pi-bolt.txt" ]; then
     ver="$(head -1 "$RUNTIME_DIR/pi-bolt.txt" | sed -n 's/^Pi-Bolt \([0-9][0-9.]*\).*/\1/p')"
@@ -233,6 +262,102 @@ cache_ready() {
   [ -f "$1/kit/kit.json" ] && [ -f "$1/runtime/bun" ]
 }
 
+# Record the SHA-256 of every file about to be published as a cache entry
+# (paths RELATIVE to the entry dir, so the record survives the atomic mv).
+# Called only after cache_ready passed on the stage, so the file list is
+# non-empty by construction; an empty record is treated as a failure and
+# refuses the publish.
+write_extracted_checksums() {
+  local dir="$1"
+  (
+    cd "$dir" || exit 1
+    find kit runtime -type f -print0 | LC_ALL=C sort -z | xargs -0 "${SHA_RECORD[@]}"
+  ) > "$dir/EXTRACTED-SHA256SUMS" 2>/dev/null
+  [ -s "$dir/EXTRACTED-SHA256SUMS" ]
+}
+
+# Re-verify a cache entry against its published EXTRACTED-SHA256SUMS BEFORE
+# anything cached is EXECUTED (a HIT's runtime/bun is executed by the
+# compile). Offline and cheap (<1 s for ~50 MB). Non-zero when the record is
+# missing (an entry from an older script — repopulate once) or when any
+# published file changed since.
+cache_checksums_ok() {
+  local dir="$1"
+  [ -s "$dir/EXTRACTED-SHA256SUMS" ] || return 1
+  ( cd "$dir" && "${SHA_CHECK[@]}" EXTRACTED-SHA256SUMS ) >/dev/null 2>&1
+}
+
+# Post-extract symlink containment: a symlink whose resolved target leaves
+# DIR is refused (the compile COPIES and EXECUTES what it finds, so an
+# escaping link is a read/write path outside the tree — e.g. a `.pibolt-plugins`
+# link aimed at ~/.pi/agent/extensions would run code next startup). Links
+# whose target stays inside DIR are ACCEPTED even when they are dangling or
+# traverse `..`: the real pi-bolt kit ships npm-workspace links
+# (tree/node_modules/@scope/pkg -> ../../packages/x) that are exactly that
+# shape, and a same-tree `..` hop is harmless. `realpath -m --relative-base`
+# canonicalizes the target against the dir without requiring it to exist
+# (dangling links print . when contained, an absolute path when escaping);
+# fall back to readlink+prefix math where realpath lacks those flags.
+escaping_symlinks() {
+  local dir="$1" link target resolved
+  # Canonicalize the base once: find/links may reach it through a symlinked
+  # tmpdir prefix (/var -> /private/var on macOS), which would otherwise
+  # make every contained link look like it lives below a different base.
+  if [ -n "$realpath_has_relbase" ]; then
+    dir="$(realpath -- "$dir" 2>/dev/null || printf '%s' "$dir")"
+  fi
+  while IFS= read -r -d '' link; do
+    target="$(readlink "$link" 2>/dev/null)" || continue
+    resolved="$(realpath -m --relative-base="$dir" -- "$link" 2>/dev/null)" || resolved=""
+    if [ -n "$realpath_has_relbase" ]; then
+      # GNU realpath: below the base it prints a RELATIVE path (base itself
+      # prints "."); anything not below the base comes back ABSOLUTE; a
+      # failure prints nothing. Relative = contained; the rest is refused —
+      # a link we cannot vet is not a link we execute.
+      case "$resolved" in
+        /* | "") return 0 ;;
+        *) continue ;;
+      esac
+    fi
+    # Fallback (BSD realpath): resolve the target against the link's own
+    # directory, then fold the path lexically (segment walk — dangling
+    # targets make filesystem-only answers impossible).
+    local base seg
+    base="$(cd "$(dirname "$link")" 2>/dev/null && pwd -P)" || return 0
+    case "$target" in /*) resolved="$target" ;; *) resolved="$base/$target" ;; esac
+    local -a _segs=() _out=()
+    IFS=/ read -r -a _segs <<<"$resolved"
+    for seg in "${_segs[@]}"; do
+      case "$seg" in
+        "" | .) ;;
+        ..)
+          if [ "${#_out[@]}" -gt 0 ]; then
+            _out=("${_out[@]:0:${#_out[@]} - 1}")
+          fi
+          ;;
+        *) _out+=("$seg") ;;
+      esac
+    done
+    if [ "${#_out[@]}" -gt 0 ]; then
+      resolved="$(IFS=/; printf '%s\n' "${_out[*]}")"
+      resolved="/$resolved"
+    else
+      resolved="/"
+    fi
+    case "$resolved" in
+      "$dir" | "$dir"/*) continue ;;
+      *) return 0 ;;
+    esac
+  done < <(find "$dir" -type l -print0 2>/dev/null)
+  return 1
+}
+# Does this realpath support the containment flags? (BSD realpath does not.)
+if realpath -m --relative-base=. -- . >/dev/null 2>&1; then
+  realpath_has_relbase=1
+else
+  realpath_has_relbase=""
+fi
+
 # Download kit + runtime for TAG/PLATFORM, verify both against the release's
 # SHA256SUMS, and publish CACHE_DIR atomically. Returns non-zero (after a
 # warning) whenever that fails, so the caller falls back to a plain compile.
@@ -274,16 +399,40 @@ populate_cache() {
     echo "==> SHA-256 verified: $asset $actual"
   done
 
-  # Traversal guard (same pattern as fetch-pi-bolt.sh section 4): refuse
-  # archives whose entries contain absolute paths or ".." components.
-  local t entries
+  # Traversal + member-type guard (hardened from the fetch-pi-bolt.sh
+  # pattern, section 4): refuse archives with absolute or ".." MEMBER NAMES
+  # and hardlink members. Symlink members are NOT blanket-refused: real
+  # pi-bolt kits ship npm-workspace in-tree links
+  # (node_modules/@scope/pkg -> ../../packages/x), so symlinks are vetted
+  # POST-extraction by CONTAINMENT (see has_escaping_symlink) — a link whose
+  # resolved target leaves the unpacked tree is what the compile would write
+  # or read through, and that shape is refused; in-tree links are the
+  # archive's own business.
+  # NO PIPE into grep here: `tar ... | grep -q` under pipefail let grep's
+  # early exit SIGPIPE tar (rc 141) as soon as the listing exceeded the ~64 KB
+  # pipe buffer — REAL kit listings are ~660 KB — and `if ! pipeline` read
+  # that as CLEAN, inverting the guard exactly for the biggest archives. A
+  # here-string feeds grep a string, so no writer can ever be SIGPIPE'd.
+  # The name check runs against `tar -tzf` (NAMES ONLY): the verbose listing
+  # embeds symlink targets after ' -> ', and legitimate '../../'-style
+  # targets would trip the '..'-segment rule on the NAME guard otherwise.
+  local t names vlist
   for t in "$KIT_ASSET" "$RT_ASSET"; do
-    if ! entries="$(tar -tzf "$DL_TMP/$t")" ||
-      printf '%s\n' "$entries" | grep -qE '^/|(^|/)\.\.(/|$)'; then
-      echo "warning: refusing $t: unreadable, or it has an absolute path / '..' entry; falling back to the plain compile" >&2
+    if ! names="$(tar -tzf "$DL_TMP/$t")" ||
+      ! vlist="$(tar -tzvf "$DL_TMP/$t")" ||
+      grep -qE '^/|(^|/)\.\.(/|$)' <<<"$names" ||
+      grep -qE '^h' <<<"$vlist"; then
+      echo "warning: refusing $t: unreadable, or it has an absolute path / '..' entry / hardlink member; falling back to the plain compile" >&2
       return 1
     fi
   done
+
+  # The cache root holds the kit/runtime trees we publish — and from which a
+  # HIT EXECUTES the cached bun — so create it owner-only.
+  if [ ! -d "$CACHE_ROOT" ] && ! { mkdir -p "$CACHE_ROOT" && chmod 700 "$CACHE_ROOT"; }; then
+    echo "warning: cannot create the kit cache root $CACHE_ROOT; falling back to the plain compile" >&2
+    return 1
+  fi
 
   # Unpack + verify layout in a staging dir, then rename into place. Both
   # archives hold a single top-level dir (pi-bolt-kit-<platform>/ etc - what
@@ -312,8 +461,18 @@ populate_cache() {
       fi
     fi
   done
+  if escaping_symlinks "$stage"; then
+    echo "warning: refusing the kit/runtime archives: an unpacked symlink resolves outside the unpacked tree; falling back to the plain compile" >&2
+    rm -rf "$stage"
+    return 1
+  fi
   if ! cache_ready "$stage"; then
     echo "warning: unexpected kit/runtime archive layout (need kit/kit.json + runtime/bun); falling back to the plain compile" >&2
+    rm -rf "$stage"
+    return 1
+  fi
+  if ! write_extracted_checksums "$stage"; then
+    echo "warning: could not record the extracted-file checksums for the cache entry; falling back to the plain compile" >&2
     rm -rf "$stage"
     return 1
   fi
@@ -343,20 +502,36 @@ else
   PLATFORM="$(detect_platform)"
   if [ -z "$TAG" ] || [ -z "$PLATFORM" ]; then
     echo "warning: cannot determine this release's tag (pi-bolt.txt / PI_BOLT_VERSION) or a platform with kit assets; falling back to the plain compile (it re-downloads the kit each run)" >&2
+  elif ! [[ "$TAG" =~ ^bolt-v[A-Za-z0-9._+-]+$ ]] || ! [[ "$PLATFORM" =~ ^[a-z0-9_-]+$ ]]; then
+    # TAG/PLATFORM build the release URL AND cache paths that populate_cache
+    # DELETES and PUBLISHES (rm -rf + mv): a crafted PI_BOLT_VERSION or
+    # PI_BOLT_KIT_PLATFORM ("x/../evil") must never become a filesystem
+    # location. Implausible shapes are refused BEFORE any network use.
+    echo "warning: implausible kit/runtime inputs (tag=$TAG platform=$PLATFORM): expected a bolt-vX.Y.Z release tag and a plain platform name like linux-x64; falling back to the plain compile" >&2
   else
-    CACHE_DIR="${PI_BOLT_KIT_CACHE:-$BUILD_HOME/kit-cache}/$TAG/$PLATFORM"
+    CACHE_ROOT="${PI_BOLT_KIT_CACHE:-$BUILD_HOME/kit-cache}"
+    CACHE_DIR="$CACHE_ROOT/$TAG/$PLATFORM"
     KIT_ASSET="pi-bolt-kit-${PLATFORM}.tar.gz"
     RT_ASSET="pi-bolt-runtime-${PLATFORM}.tar.gz"
-    if cache_ready "$CACHE_DIR"; then
+    if cache_ready "$CACHE_DIR" && cache_checksums_ok "$CACHE_DIR"; then
       echo "==> compile kit + runtime for $TAG/$PLATFORM: from cache ($CACHE_DIR) - no network this compile"
-    elif populate_cache && cache_ready "$CACHE_DIR"; then
-      echo "==> compile kit + runtime for $TAG/$PLATFORM: downloaded once, verified, now cached"
+    else
+      if cache_ready "$CACHE_DIR"; then
+        echo "warning: the cached kit/runtime at $CACHE_DIR no longer matches its published EXTRACTED-SHA256SUMS (tampered, corrupt, or an older entry without one); treating it as a cache MISS and re-verifying by re-download" >&2
+      fi
+      if populate_cache && cache_ready "$CACHE_DIR"; then
+        echo "==> compile kit + runtime for $TAG/$PLATFORM: downloaded once, verified, now cached"
+      fi
     fi
-    if cache_ready "$CACHE_DIR"; then
+    # Consume the cache only when it is complete AND its published checksums
+    # still match (the compile EXECUTES the cached bun; a tampered entry that
+    # could not be repopulated offline must not be executed either).
+    if cache_ready "$CACHE_DIR" && cache_checksums_ok "$CACHE_DIR"; then
       RT_DIR="$CACHE_DIR/runtime"
       # The compile stages .pibolt-plugins INSIDE the kit folder (it mutates
-      # it), so compile from a per-build copy: the cached kit stays pristine
-      # and concurrent compiles cannot step on each other.
+      # it), so compile from a per-build copy: the cached kit stays pristine.
+      # (Concurrent compiles are still NOT serialized — the shared scratch
+      # farm can make one of them fail loudly into the plain fallback.)
       mkdir -p "$BUILD_OUT/kit"
       if (cd "$CACHE_DIR/kit" && tar cf - .) | tar xf - -C "$BUILD_OUT/kit"; then
         KIT_DIR="$BUILD_OUT/kit"

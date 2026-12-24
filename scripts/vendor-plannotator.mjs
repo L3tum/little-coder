@@ -41,6 +41,11 @@
  * The network layer (registry metadata + tarball) is thin and separate; the
  * refresh logic (planRefresh/applyRefresh/refreshFromUnpacked) is pure
  * filesystem work exercised hermetically by scripts/vendor-plannotator.test.mjs.
+ * Everything that touches the disk by NAME is guarded: manifest keys are
+ * validated at parse time and re-checked before writes/deletes, and unpackTarball
+ * refuses archives with absolute/".." members or symlink/hardlink member types
+ * — a crafted manifest or a malicious (registry-signed) tarball must never be
+ * able to read, write, or delete OUTSIDE vendor/plannotator.
  */
 
 import { createHash } from "node:crypto";
@@ -56,7 +61,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -97,14 +102,60 @@ export function listFiles(dir, prefix = "") {
   return out.sort();
 }
 
-export function parseManifest(text) {
+/**
+ * Validate one vendor-relative path (manifest key or plan entry): it must be
+ * non-empty, relative, free of ".." segments, and — when a base dir is given
+ * — resolve INSIDE that base. These paths are joined onto the vendor dir for
+ * READS (sha256File) and, with --force, DELETES, so a crafted manifest must
+ * not be able to point at ~/.ssh/authorized_keys. Throws on anything unsafe.
+ */
+export function assertSafeVendorRelPath(
+  rel,
+  baseDir = null,
+  what = "manifest key",
+) {
+  const segments = rel.split(/[\\/]/);
+  if (rel.length === 0 || isAbsolute(rel) || segments.includes("..")) {
+    throw new Error(
+      `unsafe ${what}: ${JSON.stringify(rel)} — absolute paths and ".." segments are rejected`,
+    );
+  }
+  if (baseDir) {
+    const base = resolve(baseDir);
+    const relCheck = relative(base, resolve(base, rel));
+    if (
+      relCheck === "" ||
+      relCheck === ".." ||
+      relCheck.startsWith(`..${sep}`) ||
+      isAbsolute(relCheck)
+    ) {
+      throw new Error(
+        `unsafe ${what}: ${JSON.stringify(rel)} resolves outside ${base}`,
+      );
+    }
+  }
+  return rel;
+}
+
+/**
+ * Parse a sha256sum-format manifest. EVERY key is validated at parse time
+ * (see assertSafeVendorRelPath): absolute keys and ".." segments are always
+ * rejected; when `vendorDir` is given the resolved-containment check runs
+ * too. A manifest that fails validation throws — callers must not get a
+ * partially-trusted map back, because planRefresh reads AND (with --force)
+ * deletes everything it contains.
+ */
+export function parseManifest(text, vendorDir = null) {
   const map = new Map();
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
     // sha256sum format: "<hex>  <path>" (two spaces) or "<hex> *<path>"
     const m = trimmed.match(/^([0-9a-f]{64}) [ *](.+)$/);
-    if (m) map.set(m[2], m[1]);
+    if (m) {
+      assertSafeVendorRelPath(m[2], vendorDir);
+      map.set(m[2], m[1]);
+    }
   }
   return map;
 }
@@ -144,7 +195,10 @@ export function planRefresh(vendorDir, newRoot, { force = false } = {}) {
       `${manifestPath} is missing — cannot tell pristine from locally-edited files`,
     );
   }
-  const manifest = parseManifest(readFileSync(manifestPath, "utf8"));
+  // Parse-time validation rejects keys that could escape vendorDir; the
+  // delete loop below still re-checks before any plan entry is produced
+  // (belt and suspenders — plan output must be safe to hand applyRefresh).
+  const manifest = parseManifest(readFileSync(manifestPath, "utf8"), vendorDir);
   const newFiles = listFiles(newRoot);
   const newSet = new Set(newFiles);
 
@@ -183,6 +237,7 @@ export function planRefresh(vendorDir, newRoot, { force = false } = {}) {
 
   for (const rel of manifest.keys()) {
     if (newSet.has(rel)) continue;
+    assertSafeVendorRelPath(rel, vendorDir); // belt: this feeds deletes
     const curPath = join(vendorDir, rel);
     if (!existsSync(curPath)) continue; // upstream removed, we removed: nothing
     if (sha256File(curPath) !== manifest.get(rel)) {
@@ -199,14 +254,20 @@ export function planRefresh(vendorDir, newRoot, { force = false } = {}) {
   return { writes, deletes, conflicts, unchanged };
 }
 
-/** Execute a planRefresh(). Returns counts. */
+/**
+ * Execute a planRefresh(). Returns counts. Re-validates every planned path
+ * against the vendor dir right before the write/delete (a hand-built or
+ * tampered plan cannot turn this function into an outside-the-tree rm).
+ */
 export function applyRefresh(vendorDir, newRoot, plan) {
   for (const rel of plan.writes) {
+    assertSafeVendorRelPath(rel, vendorDir, "plan entry");
     const dest = join(vendorDir, rel);
     mkdirSync(dirname(dest), { recursive: true });
     cpSync(join(newRoot, rel), dest);
   }
   for (const rel of plan.deletes) {
+    assertSafeVendorRelPath(rel, vendorDir, "plan entry");
     rmSync(join(vendorDir, rel), { force: true });
   }
   return { written: plan.writes.length, deleted: plan.deletes.length };
@@ -283,14 +344,70 @@ export async function download(url, destPath) {
   return buf.byteLength;
 }
 
+/** Refuse a tarball BEFORE extracting it: no absolute members, no ".."
+ *  traversal members, and no symlink/hardlink member TYPES. Member names
+ *  come from `tar -tzf` (one name per line, exact); member types from
+ *  `tar -tzvf`, whose first field is the mode string whose leading char is
+ *  the type: 'l' symlink, 'h' hardlink. Registry tarballs contain neither
+ *  (npm records symlink/hardlink members as their target file at pack time);
+ *  a symlink member would otherwise survive unpacking, be followed by
+ *  listFiles/cpSync, and import FOREIGN file contents into vendor/. */
+function guardTarballMembers(tgzPath) {
+  const list = (flag) => {
+    try {
+      return execFileSync("tar", [flag, tgzPath], {
+        encoding: "utf8",
+        maxBuffer: 256 * 1024 * 1024,
+      });
+    } catch {
+      throw new Error(
+        `${tgzPath} cannot be inspected with "tar ${flag}" (corrupt archive?) — refusing to unpack an archive whose members we cannot check`,
+      );
+    }
+  };
+  for (const name of list("-tzf").split("\n")) {
+    if (!name) continue;
+    if (isAbsolute(name) || /(^|\/)\.\.(\/|$)/.test(name)) {
+      throw new Error(
+        `${tgzPath} has an absolute or ".."-traversing member (${JSON.stringify(name)}) — refusing to unpack`,
+      );
+    }
+  }
+  for (const line of list("-tzvf").split("\n")) {
+    if (!line) continue;
+    if (line[0] === "l" || line[0] === "h") {
+      throw new Error(
+        `${tgzPath} contains a symlink/hardlink member (${JSON.stringify(line)}) — registry tarballs do not; refusing to unpack`,
+      );
+    }
+  }
+}
+
+/** Post-extraction belt: walk an unpacked tree and abort on ANY symlink
+ *  (lstat semantics — dangling links count). Catches symlink members even
+ *  if a listing-based pre-check were ever bypassed. */
+export function assertNoSymlinks(dir, what = "unpacked archive") {
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, ent.name);
+    if (ent.isSymbolicLink()) {
+      throw new Error(
+        `${what} contains a symlink at ${abs} — refusing to use it`,
+      );
+    }
+    if (ent.isDirectory()) assertNoSymlinks(abs, what);
+  }
+}
+
 /** npm tarballs unpack to `<dest>/package/`. Returns that dir. */
 export function unpackTarball(tgzPath, destDir) {
+  guardTarballMembers(tgzPath); // refuse flagged archives BEFORE extraction
   mkdirSync(destDir, { recursive: true });
   execFileSync("tar", ["xzf", tgzPath, "-C", destDir], { stdio: "pipe" });
   const root = join(destDir, "package");
   if (!existsSync(join(root, "package.json"))) {
     throw new Error(`${tgzPath} did not unpack to package/package.json`);
   }
+  assertNoSymlinks(destDir); // belt AFTER extraction
   return root;
 }
 
@@ -339,6 +456,7 @@ function diffDeps(before, after) {
 export function getVendorPatches(vendorDir) {
   const manifest = parseManifest(
     readFileSync(join(vendorDir, MANIFEST_FILE), "utf8"),
+    vendorDir,
   );
   const out = [];
   for (const [rel, pristine] of [...manifest.entries()].sort()) {

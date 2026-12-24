@@ -155,6 +155,34 @@ describe("ensurePlannotatorLink (vendored planner compatibility link)", () => {
     }
   });
 
+  it("re-links a DANGLING symlink instead of erroring (the reviewer's silent-breakage case)", () => {
+    // A symlink whose target no longer resolves (moved/deleted target) made
+    // realpathSync throw ENOENT: the old code returned state "error", the
+    // postinstall still exited 0, and the planner stayed broken FOREVER
+    // (every later run hit the same dangling link). It is the RE-LINK case.
+    const h = fixture();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mkdirSync(join(h.dir, "node_modules", "@plannotator"), {
+        recursive: true,
+      });
+      symlinkSync(join("..", "..", "vendor", "deleted-target"), h.link);
+      const r = ensurePlannotatorLink(h.dir);
+      expect(r.state).toBe("relinked");
+      expect(readlinkSync(h.link)).toBe(
+        join("..", "..", "vendor", "plannotator"),
+      );
+      // The link now RESOLVES (realpath succeeds — the planner is loadable).
+      expect(realpathSync(h.link)).toBe(realpathSync(h.vendor));
+      // Idempotent from here on:
+      expect(ensurePlannotatorLink(h.dir).state).toBe("already-linked");
+      expect(warn.mock.calls.flat().join(" ")).toMatch(/re-pointing/i);
+    } finally {
+      warn.mockRestore();
+      h.cleanup();
+    }
+  });
+
   it("a real directory is NEVER deleted: loud warning, vendor stays authoritative", () => {
     const h = fixture();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
