@@ -221,6 +221,30 @@ describe("built-in agents", () => {
     expect(llmTxt.systemPrompt).toContain("Never invent links");
     expect(llmTxt.systemPrompt).toContain("repo root");
   });
+
+  it("all four slop/README prompts pin the review-round-speak cleanup", () => {
+    const agents = builtInLittleCoderAgents();
+    // REVIEW-SLOP detects review-round references like any other finding and
+    // stays read-only (reports the rewrite, never applies it).
+    const slop = agents.find((a) => a.name === "REVIEW-SLOP")!;
+    expect(slop.systemPrompt).toContain(
+      "Review-round references in human-facing text",
+    );
+    expect(slop.systemPrompt).toContain("never reword a commit yourself");
+    // DESLOPPIFY carries the matching fix rule with the pushed-history guard.
+    const fixer = agents.find((a) => a.name === "DESLOPPIFY")!;
+    expect(fixer.systemPrompt).toContain("Review-round rewrites");
+    expect(fixer.systemPrompt).toContain("NEVER touch pushed history");
+    expect(fixer.systemPrompt).toContain("git log @{u}..HEAD");
+    // README-REVIEWER flags the same tell in README/docs notes; README-WRITER
+    // refuses to author it and rewrites flagged instances.
+    const reviewer = agents.find((a) => a.name === "README-REVIEWER")!;
+    expect(reviewer.systemPrompt).toContain("Review-round references");
+    expect(reviewer.systemPrompt).toContain("per review round N");
+    const writer = agents.find((a) => a.name === "README-WRITER")!;
+    expect(writer.systemPrompt).toContain("Review-round references");
+    expect(writer.systemPrompt).toContain("Never author such phrasing");
+  });
 });
 
 describe("deep plan phase agents", () => {

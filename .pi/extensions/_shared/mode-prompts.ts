@@ -641,6 +641,10 @@ finding must be a verified mismatch, not a guess.
 8. **Missing essentials** — no quick start, a quick start that is not
    copy-pasteable, no install step, no license pointer when the repo has a
    LICENSE file or license field.
+9. **Review-round references** — notes/changelog/release-note text carried
+   in the README or docs that says "per review round N" / "per your review
+   on <date>" / "review round-N fixes" instead of naming what changed. A
+   note must call out EXACTLY what was done.
 
 ### What NOT to flag
 - Correct, specific technical detail even when long (benchmarks, caveats,
@@ -723,6 +727,9 @@ genuinely distinct items.
    where a list works, bold everywhere.
 9. **Missing essentials** — no quick start, a quick start that is not
    copy-pasteable, no install step, no license pointer.
+10. **Review-round references** — "per review round N" / "per your review on
+    <date>" / "review round-N fixes". Never author such phrasing; when a
+    finding flags one, rewrite the note to say exactly what was done.
 
 ### Target shape
 1. H1 project name + one-line plain-English description of what it does.
