@@ -85,6 +85,13 @@ import {
   truncateForThreading,
   untrustedData,
 } from "../_shared/threading.js";
+// The plannotator plan-phase handshake, extracted to a _shared leaf (it needs
+// nothing but the extension API) so the workflow runner's `plan_phase` action
+// executes the SAME handshake the TS pipelines do. Import for use + re-export
+// so existing pipeline consumers/tests keep the same import surface.
+import { createPlannotatorPlanPhase } from "../_shared/pipeline-actions.js";
+
+export { createPlannotatorPlanPhase };
 
 export {
   createFenceNonce,
@@ -180,79 +187,8 @@ export function sessionHasMessages(
 // Plannotator plan-phase handshake (shared by /deep-plan and /deslop)
 // ---------------------------------------------------------------------------
 
-/**
- * The plannotator plan-mode handshake, shared by the /deep-plan and /deslop
- * pipelines. A pipeline enters plannotator's planning phase (which registers
- * plannotator_submit_plan) only AFTER the pipeline is known to be runnable
- * — entering is a side effect — and must LEAVE that phase again on every
- * failure path (a run that failed has no plan to submit; leaving is a no-op
- * when plannotator is not active — its handlePlanMode ignores an exit while
- * the phase is idle).
- *
- * The returned handle owns the two state flags the failure paths need:
- * - `entered()` — true only when a listener answered the enter request (the
- *   fallback-timeout path means plannotator is not active, nothing to exit).
- * - `markFailed()` — set by every failure path so a LATE enter response
- *   (arriving after the fallback timeout already resolved and the failure
- *   path already issued its exit) can self-heal: plannotator would enter the
- *   planning phase NOW, after our exit — leave it again.
- *
- * `label` only prefixes the request ids (`<label>-<ms>-<mode>`) so two
- * pipelines in the same session stay distinguishable in logs.
- */
-export function createPlannotatorPlanPhase(
-  pi: ExtensionAPI,
-  label: string,
-): {
-  enter: () => Promise<void>;
-  exit: () => Promise<void>;
-  entered: () => boolean;
-  markFailed: () => void;
-} {
-  let entered = false;
-  let failed = false;
-  const planMode = async (mode: "enter" | "exit") => {
-    try {
-      const { PLANNOTATOR_REQUEST_CHANNEL, PLANNOTATOR_TIMEOUT_MS } =
-        await import("@plannotator/pi-extension/plannotator-events");
-      const requestId = `${label}-${Date.now()}-${mode}`;
-      await new Promise<void>((resolve) => {
-        // Fallback timeout in case no listener exists; cleared when
-        // respond() fires (or if emit throws) so the timer doesn't
-        // outlive the handler.
-        const fallback = setTimeout(resolve, PLANNOTATOR_TIMEOUT_MS);
-        try {
-          pi.events.emit(PLANNOTATOR_REQUEST_CHANNEL, {
-            requestId,
-            action: "plan-mode",
-            payload: { mode },
-            respond(_resp: unknown) {
-              if (mode === "enter") {
-                entered = true;
-                if (failed) void planMode("exit");
-              }
-              clearTimeout(fallback);
-              resolve();
-            },
-          });
-        } catch (err) {
-          clearTimeout(fallback);
-          throw err;
-        }
-      });
-    } catch {
-      // Plannotator not installed or not active — no-op
-    }
-  };
-  return {
-    enter: () => planMode("enter"),
-    exit: () => planMode("exit"),
-    entered: () => entered,
-    markFailed: () => {
-      failed = true;
-    },
-  };
-}
+// createPlannotatorPlanPhase lives in ../_shared/pipeline-actions.ts (moved
+// verbatim) — imported + re-exported at the top of this file.
 
 // Delivery timing: poll interval + total window per message (ms). The env
 // overrides exist for tests only (the handler module is re-imported fresh
@@ -2991,6 +2927,20 @@ export async function runDeepPlanPipeline(
       return;
     }
 
+    // plannotator_submit_plan is only ACTIVE while plannotator's planning
+    // phase is (registration is unconditional; the phase profile strips it
+    // while idle). If the handshake never confirmed planning — no listener,
+    // or one answering unavailable — the carrier above orders a call the
+    // model cannot make (2026-12-23 misfire: the tool appeared in listings,
+    // every submit attempt degraded into stray writes). Surface it instead
+    // of dead-ending silently.
+    if (!plannotator.armed()) {
+      ctx.ui?.notify?.(
+        `Deep plan: plannotator plan mode is NOT active (the plan-phase handshake was never confirmed) — plannotator_submit_plan will reject submissions right now. Enter plan mode (/plan), then submit ${planPath}; or review the spec file directly.`,
+        "warning",
+      );
+    }
+
     // Enter deep plan mode with the SHORT static prompt, arming the
     // one-time handoff reminder for this run in the SAME call (entering any
     // other mode command clears it). The full handoff rule is deliberately
@@ -3400,6 +3350,16 @@ export async function runDeslopPipeline(
         "the follow-up carrier was not delivered after two attempts",
       );
       return;
+    }
+
+    // Same unarmed guard as the deep-plan handoff (see the note there): the
+    // carrier orders a plannotator_submit_plan call that only works while
+    // plannotator's planning phase is active.
+    if (!plannotator.armed()) {
+      ctx.ui?.notify?.(
+        `Deslop: plannotator plan mode is NOT active (the plan-phase handshake was never confirmed) — plannotator_submit_plan will reject submissions right now. Enter plan mode (/plan), then submit ${planPath}; or review the fix plan directly.`,
+        "warning",
+      );
     }
 
     // Enter deslop mode with the SHORT static prompt, arming the one-time

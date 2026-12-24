@@ -319,6 +319,18 @@ async function makePi(
     respondPlannotator?: boolean;
     emitThrows?: boolean;
     /**
+     * Fixed response body for the plannotator plan-mode handshake (default
+     * `{}` — a legacy no-status responder). Lets tests simulate a listener
+     * that ANSWERS but does not enter planning (`{ status: "unavailable" }`).
+     */
+    plannotatorResponse?: unknown;
+    /**
+     * Response queue consumed per plan-mode request (first enter, retry
+     * enter, exits fall through to the default `{}`). Takes precedence over
+     * plannotatorResponse while non-empty.
+     */
+    plannotatorResponses?: unknown[];
+    /**
      * Host delivery simulation (ordered-delivery tests): a "sent"
      * follow-up message is appended to host.branch as a user entry — the
      * acceptance signal ensureDelivered polls — with optional delay or
@@ -383,7 +395,17 @@ async function makePi(
         // Answer plannotator's plan-mode request immediately (unless told
         // otherwise) so the handler's fallback timeout is cleared and the
         // test doesn't wait on it.
-        if (opts.respondPlannotator !== false) payload.respond?.({});
+        if (opts.respondPlannotator !== false) {
+          if (
+            payload.action === "plan-mode" &&
+            opts.plannotatorResponses &&
+            opts.plannotatorResponses.length > 0
+          ) {
+            payload.respond?.(opts.plannotatorResponses.shift());
+          } else {
+            payload.respond?.(opts.plannotatorResponse ?? {});
+          }
+        }
       },
     },
     sendUserMessage: (text: string, options?: unknown) => {
@@ -1037,6 +1059,68 @@ describe("deep-plan plannotator handshake", () => {
       expect(vi.getTimerCount()).toBeGreaterThan(0);
       await vi.advanceTimersByTimeAsync(10_000);
       await pending;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries an unconfirmed enter once; a confirmed retry silences the handoff warning", async () => {
+    // A listener that answers `unavailable` (e.g. its session context is not
+    // ready yet) resolves the handshake WITHOUT entering planning. The retry
+    // covers exactly this late-ready case: the second enter is confirmed and
+    // the handoff proceeds without the unarmed warning.
+    vi.useFakeTimers();
+    try {
+      const { handlers, planModeRequests, userMessages } = await makePi({
+        plannotatorResponses: [
+          {
+            status: "unavailable",
+            error: "Plannotator context is not ready yet.",
+          },
+          { status: "handled", result: { phase: "planning" } },
+        ],
+      });
+      const { ctx, notifications } = makeCtx();
+      await handlers["deep-plan"]("some feature", ctx);
+      expect(planModeRequests).toEqual(["enter", "enter"]);
+      expect(userMessages).toHaveLength(1);
+      expect(
+        notifications.some(
+          (n) =>
+            n.level === "warning" && /plannotator_submit_plan/.test(n.text),
+        ),
+      ).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an enter only ever answered `unavailable` warns at the handoff (no silent dead end)", async () => {
+    // The 2026-12-23 misfire shape: the handshake resolves but the planning
+    // phase is never confirmed, so plannotator_submit_plan stays OUT of the
+    // active tools while the carrier orders the model to call it. The run
+    // still completes (the spec on disk is real work), but the handoff MUST
+    // warn that the submit tool is not callable.
+    vi.useFakeTimers();
+    try {
+      const { handlers, planModeRequests, userMessages } = await makePi({
+        plannotatorResponse: {
+          status: "unavailable",
+          error: "Plannotator context is not ready yet.",
+        },
+      });
+      const { ctx, notifications } = makeCtx();
+      await handlers["deep-plan"]("some feature", ctx);
+      expect(planModeRequests).toEqual(["enter", "enter"]);
+      expect(userMessages).toHaveLength(1);
+      expect(
+        notifications.some(
+          (n) =>
+            n.level === "warning" && /plannotator_submit_plan/.test(n.text),
+        ),
+      ).toBe(true);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
@@ -2496,7 +2580,9 @@ describe("deslop plannotator plan-mode lifecycle", () => {
       }
       await vi.advanceTimersByTimeAsync(10_000);
       await pending;
-      expect(planModeRequests).toEqual(["enter"]); // no exit sent
+      // Unanswered enter is retried once (bounded), still no exit (never
+      // entered, nothing to leave).
+      expect(planModeRequests).toEqual(["enter", "enter"]); // no exit sent
     } finally {
       vi.useRealTimers();
     }
@@ -3467,7 +3553,9 @@ describe("deep-plan plannotator plan-mode lifecycle", () => {
       }
       await vi.advanceTimersByTimeAsync(10_000);
       await pending;
-      expect(planModeRequests).toEqual(["enter"]); // no exit sent
+      // Unanswered enter is retried once (bounded), still no exit (never
+      // entered, nothing to leave).
+      expect(planModeRequests).toEqual(["enter", "enter"]); // no exit sent
     } finally {
       vi.useRealTimers();
     }
