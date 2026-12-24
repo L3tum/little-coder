@@ -14,6 +14,13 @@
 //                                         hits the "not installed" warning)
 //   <tmp>/pi-bolt-runtime/pi           <- mock stock binary
 //   <tmp>/mock-stock.log               <- mock's argv / env / farm listing log
+//   <tmp>/mockbin/curl                 <- mock curl (same contract as
+//                                         fetch-pi-bolt.test.mjs), FIRST on
+//                                         PATH so no run can reach a real
+//                                         network; logs URLs to
+//                                         <tmp>/curl-urls.log and serves
+//                                         kit/runtime fixtures + SHA256SUMS
+//   <tmp>/fixtures/*.tar.gz            <- mock kit/runtime release assets
 //
 // The mock stock binary logs its argv and the PI_CODING_AGENT_DIR it was
 // given to <tmp>/mock-stock.log and, when invoked as `compile --out DIR`,
@@ -23,13 +30,19 @@
 // launcher's version-match gate reads), and DIR/package.json. It also
 // dumps the extensions-farm listing (name -> symlink target) into the
 // log at compile time, so farm-content tests can assert without racing
-// the script's trap cleanup of the scratch dir.
+// the script's trap cleanup of the scratch dir. --kit/--runtime values are
+// logged as `--kit: DIR` / `--runtime: DIR` lines and validated (a real
+// pi-bolt fails on "no kit.json" / "no bun"); non-empty MOCK_KIT_REJECT
+// makes the mock refuse compiles that pass a kit (canned failure for the
+// fallback test).
 //
 // Runs use PI_BOLT_BUILD_HOME=<tmp>/builds and a fake HOME=<tmp>/home so
-// the script's real ~/.pi-bolt-builds default is never touched. The
-// spawned env is built from scratch (PATH, HOME, PI_BOLT_BUILD_HOME,
-// MOCK_LOG) — no PI_BOLT_* / LITTLE_CODER_* developer exports are
-// forwarded.
+// the script's real ~/.pi-bolt-builds default is never touched, and pin
+// PI_BOLT_KIT_PLATFORM=linux-x64 so the kit/runtime asset names are
+// deterministic on musl hosts and non-linux dev boxes. The spawned env is
+// built from scratch (PATH, HOME, PI_BOLT_BUILD_HOME, MOCK_LOG, MOCK_*,
+// PI_BOLT_KIT_PLATFORM) — no PI_BOLT_* / LITTLE_CODER_* developer exports
+// are forwarded.
 
 import { describe, it, expect } from "vitest";
 import {
@@ -44,8 +57,9 @@ import {
   readFileSync,
   readdirSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
@@ -61,6 +75,97 @@ const MANIFEST =
 const COMPILED_PKG_JSON =
   '{"name":"@earendil-works/pi-coding-agent","version":"1.10.0"}\n';
 const FAKE_PI_BODY = "#!/bin/sh\necho mock-compiled-pi\n";
+const REPO_URL = "https://github.com/opensec-git/Pi-Bolt";
+
+function sha256Hex(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+// Mock curl source — the SAME contract as fetch-pi-bolt.test.mjs (serves
+// *.tar.gz fixtures by basename and the SHA256SUMS mock file, logs every
+// URL). Kept as a copy (test files stay standalone, like the fetch suite).
+// Written to avoid bash brace-expansions (except one escaped ${url##*/}
+// below) so the JS template literal needs no other $-escaping. The printf
+// format strings use \\n / \\r\\n in this JS source, which land in the mock
+// file as \n / \r\n (interpreted by bash printf as newline / CRLF).
+const MOCK_CURL = `#!/usr/bin/env bash
+# Mock curl for the compile-pi-bolt.sh tests. Logs every URL to $MOCK_CURL_LOG;
+# serves canned responses. Non-empty MOCK_API_FAIL / MOCK_REDIRECT_FAIL force
+# failures on the API / redirect-resolution requests.
+log="$MOCK_CURL_LOG"
+fixtures="$MOCK_FIXTURES_DIR"
+sumsfile="$MOCK_SUMS_FILE"
+if [ -z "$log" ] || [ -z "$fixtures" ]; then
+  echo "mock curl: MOCK_CURL_LOG / MOCK_FIXTURES_DIR not set" >&2
+  exit 1
+fi
+
+url=""
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then
+    out="$a"
+  elif [[ "$a" == http* ]]; then
+    url="$a"
+  fi
+  prev="$a"
+done
+printf '%s\\n' "$url" >> "$log"
+
+head_mode=0
+for a in "$@"; do
+  if [ "$a" = "-fsSI" ] || [ "$a" = "-I" ]; then
+    head_mode=1
+  fi
+done
+
+if [ "$url" = "https://api.github.com/repos/opensec-git/Pi-Bolt/releases/latest" ]; then
+  if [ -n "$MOCK_API_FAIL" ]; then
+    echo "mock curl: API request failed (canned failure)" >&2
+    exit 1
+  fi
+  printf '{\\n  "tag_name": "bolt-v1.4.9",\\n  "name": "Bolt v1.4.9"\\n}\\n'
+  exit 0
+fi
+
+if [ "$url" = "https://github.com/opensec-git/Pi-Bolt/releases/latest" ]; then
+  if [ "$head_mode" = "1" ]; then
+    if [ -n "$MOCK_REDIRECT_FAIL" ]; then
+      echo "mock curl: redirect resolution failed (canned failure)" >&2
+      exit 1
+    fi
+    printf 'HTTP/2 302\\r\\nlocation: https://github.com/opensec-git/Pi-Bolt/releases/tag/bolt-v1.4.9\\r\\n\\r\\n'
+    exit 0
+  fi
+  echo "mock curl: unexpected GET of the releases/latest HTML page" >&2
+  exit 1
+fi
+
+base="\${url##*/}"
+case "$base" in
+  *.tar.gz)
+    if [ -f "$fixtures/$base" ]; then
+      cat "$fixtures/$base" > "$out"
+      exit 0
+    fi
+    echo "mock curl: HTTP 404 (no such asset: $base)" >&2
+    exit 22
+    ;;
+  SHA256SUMS)
+    if [ -n "$sumsfile" ] && [ -f "$sumsfile" ]; then
+      cp "$sumsfile" "$out"
+      exit 0
+    fi
+    echo "mock curl: HTTP 404 (no SHA256SUMS)" >&2
+    exit 22
+    ;;
+  *)
+    echo "mock curl: unhandled URL: $url" >&2
+    exit 1
+    ;;
+esac
+`;
 
 // Mock stock binary source. Written with unbraced bash variables so the JS
 // template literal needs no $-escaping except one escaped
@@ -72,7 +177,9 @@ const MOCK_STOCK_PI = `#!/usr/bin/env bash
 # Mock Pi-Bolt stock binary for the compile-pi-bolt.sh tests. Logs argv +
 # PI_CODING_AGENT_DIR to $MOCK_LOG; for "compile --out DIR" materializes
 # the release output contract (DIR/pi, DIR/pi-bolt.txt, DIR/package.json)
-# and dumps the extensions-farm listing into the log.
+# and dumps the extensions-farm listing into the log. --kit/--runtime are
+# logged and validated (mirroring the real binary's "no bun"-style refusals);
+# MOCK_KIT_REJECT makes any compile that passes a kit fail.
 log="$MOCK_LOG"
 if [ -z "$log" ]; then
   echo "mock pi: MOCK_LOG not set" >&2
@@ -87,14 +194,38 @@ if [ "$1" != "compile" ]; then
 fi
 
 out=""
+kit=""
+rt=""
 prev=""
 for a in "$@"; do
   if [ "$prev" = "--out" ]; then out="$a"; fi
+  if [ "$prev" = "--kit" ]; then kit="$a"; fi
+  if [ "$prev" = "--runtime" ]; then rt="$a"; fi
   prev="$a"
 done
+if [ -n "$kit" ]; then printf -- '--kit: %s\\n' "$kit" >> "$log"; fi
+if [ -n "$rt" ]; then printf -- '--runtime: %s\\n' "$rt" >> "$log"; fi
 if [ -z "$out" ]; then
   echo "mock pi: compile without --out DIR" >&2
   exit 1
+fi
+if [ -n "$MOCK_KIT_REJECT" ] && [ -n "$kit" ]; then
+  echo "mock pi: refusing the given kit/runtime (canned failure)" >&2
+  exit 1
+fi
+if [ -n "$kit" ] || [ -n "$rt" ]; then
+  if [ -z "$kit" ] || [ -z "$rt" ]; then
+    echo "mock pi: --kit and --runtime go together" >&2
+    exit 1
+  fi
+  if [ ! -f "$kit/kit.json" ]; then
+    echo "mock pi: no kit.json in $kit" >&2
+    exit 1
+  fi
+  if [ ! -f "$rt/bun" ]; then
+    echo "mock pi: no bun in $rt" >&2
+    exit 1
+  fi
 fi
 
 mkdir -p "$out"
@@ -145,17 +276,39 @@ class Harness {
     this.scratch = join(this.tmp, ".pi-bolt-compile-scratch");
     this.logPath = join(this.tmp, "mock-stock.log");
 
+    // Mock curl FIRST on PATH (same contract as fetch-pi-bolt.test.mjs):
+    // no run can ever reach a real network, and the kit/runtime cache
+    // tests assert on the URLs it logged.
+    this.mockbin = join(this.tmp, "mockbin");
+    mkdirSync(this.mockbin);
+    const mockCurl = join(this.mockbin, "curl");
+    writeFileSync(mockCurl, MOCK_CURL);
+    chmodSync(mockCurl, 0o755);
+    this.fixturesDir = join(this.tmp, "fixtures");
+    this.stageDir = join(this.tmp, "stage");
+    mkdirSync(this.fixturesDir);
+    mkdirSync(this.stageDir);
+    this.sumsPath = join(this.tmp, "SHA256SUMS.mock");
+    this.curlLogPath = join(this.tmp, "curl-urls.log");
+
     const realPkgs = JSON.parse(readFileSync(REAL_PKG, "utf8")).littleCoder;
     this.packages = realPkgs.packages;
     this.firstPackage = this.packages[0];
   }
 
-  /** Install the mock stock binary at <tmp>/pi-bolt-runtime/pi. */
-  stock() {
+  /**
+   * Install the mock stock binary at <tmp>/pi-bolt-runtime/pi; when a
+   * manifest line is given, ship pi-bolt.txt next to it too (the script
+   * derives the kit-cache release tag from that file).
+   */
+  stock(manifestLine = null) {
     mkdirSync(this.runtimeDir, { recursive: true });
     const bin = join(this.runtimeDir, "pi");
     writeFileSync(bin, MOCK_STOCK_PI);
     chmodSync(bin, 0o755);
+    if (manifestLine !== null) {
+      writeFileSync(join(this.runtimeDir, "pi-bolt.txt"), manifestLine + "\n");
+    }
     return bin;
   }
 
@@ -176,9 +329,10 @@ class Harness {
   }
 
   /**
-   * Run the script. Env is built from scratch — PATH (bash/node/sed/
-   * coreutils), fake HOME, PI_BOLT_BUILD_HOME, MOCK_LOG — so no
-   * developer-exported PI_BOLT_* / LITTLE_CODER_* var can leak in.
+   * Run the script. Env is built from scratch — PATH (mock curl first, then
+   * bash/node/sed/coreutils), fake HOME, PI_BOLT_BUILD_HOME, MOCK_LOG, the
+   * mock-curl contract vars, PI_BOLT_KIT_PLATFORM — so no developer-exported
+   * PI_BOLT_* / LITTLE_CODER_* var can leak in.
    */
   run(extraEnv = {}) {
     return spawnSync("bash", [this.scriptPath], {
@@ -186,13 +340,86 @@ class Harness {
       encoding: "utf8",
       timeout: 60_000,
       env: {
-        PATH: process.env.PATH,
+        PATH: `${this.mockbin}${delimiter}${process.env.PATH}`,
         HOME: this.homeDir,
         PI_BOLT_BUILD_HOME: this.buildHome,
         MOCK_LOG: this.logPath,
+        // Mock curl contract (empty = no canned failure / no sums served).
+        MOCK_CURL_LOG: this.curlLogPath,
+        MOCK_FIXTURES_DIR: this.fixturesDir,
+        MOCK_SUMS_FILE: this.sumsPath,
+        MOCK_API_FAIL: "",
+        MOCK_REDIRECT_FAIL: "",
+        // Canned "old pi-bolt rejects --kit" failure for the fallback test.
+        MOCK_KIT_REJECT: "",
+        // Pin the kit/runtime asset platform (deterministic on musl hosts
+        // and non-linux dev boxes; the script's own detection is covered by
+        // the fetch-side platform logic instead).
+        PI_BOLT_KIT_PLATFORM: "linux-x64",
         ...extraEnv,
       },
     });
+  }
+
+  /** Build the mock kit + runtime release assets and their SHA256SUMS. */
+  releaseKitAssets(version = "1.4.9", platform = "linux-x64") {
+    const mkFixture = (top, files) => {
+      const dir = join(this.stageDir, top);
+      mkdirSync(dir, { recursive: true });
+      for (const [name, body] of Object.entries(files)) {
+        const p = join(dir, name);
+        writeFileSync(p, body);
+        if (name === "bun") chmodSync(p, 0o755);
+      }
+      const r = spawnSync(
+        "tar",
+        [
+          "-czf",
+          join(this.fixturesDir, `${top}.tar.gz`),
+          "-C",
+          this.stageDir,
+          top,
+        ],
+        { encoding: "utf8" },
+      );
+      if (r.status !== 0) throw new Error(`tar fixture failed: ${r.stderr}`);
+    };
+    mkFixture(`pi-bolt-kit-${platform}`, {
+      "kit.json": `{"piBolt":"${version}","platform":"${platform}"}\n`,
+      "gen-plugin-manifest.mjs": "// mock generator\n",
+    });
+    mkFixture(`pi-bolt-runtime-${platform}`, {
+      bun: "#!/bin/sh\necho mock-bun\n",
+    });
+    this.sumsFromFixtures();
+  }
+
+  /** SHA256SUMS over the built fixtures (the mock release's own sums). */
+  sumsFromFixtures() {
+    const lines = readdirSync(this.fixturesDir)
+      .filter((f) => f.endsWith(".tar.gz"))
+      .map((f) => `${sha256Hex(join(this.fixturesDir, f))}  ${f}`);
+    writeFileSync(this.sumsPath, lines.join("\n") + "\n");
+  }
+
+  /** The kit-cache dir the script should use for a tag (default root). */
+  cacheDir(tag, platform = "linux-x64") {
+    return join(this.buildHome, "kit-cache", tag, platform);
+  }
+
+  /** URLs the mock curl was called with, in order. */
+  urls() {
+    if (!existsSync(this.curlLogPath)) return [];
+    return readFileSync(this.curlLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+  }
+
+  /** Forget all mock logs (isolate the observations of the next run). */
+  resetLogs() {
+    rmSync(this.logPath, { force: true });
+    rmSync(this.curlLogPath, { force: true });
   }
 
   /** The mock stock binary's log (argv lines, env lines, farm entries). */
@@ -357,6 +584,224 @@ describe("compile-pi-bolt.sh", () => {
       // from runtime/theme (FINAL_OUT is wiped wholesale at start anyway;
       // see the SENTINEL test).
       expect(existsSync(join(h.finalOut, "theme", "STALE.json"))).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+// ---- kit/runtime cache -----------------------------------------------------
+// These exercise the script's persistent compile-kit cache (see its header):
+// MISS downloads the release's kit + runtime once (SHA-256-verified against
+// the release SHA256SUMS served by the mock curl); HIT passes
+// --kit/--runtime folders and touches NO network. The mock curl on PATH
+// makes any accidental real network use impossible AND observable: every
+// hermetic expectation below is "the curl log is empty / has exactly N
+// lines".
+
+describe("compile-pi-bolt.sh kit/runtime cache", () => {
+  /** Seed the standard cache-test repo: stock binary WITH a release
+   *  manifest (the tag source), mock release kit/runtime + sums, one
+   *  extension and the installed npm package. */
+  function seeded() {
+    const h = new Harness();
+    h.stock(MANIFEST);
+    h.releaseKitAssets("1.4.9");
+    h.extension("fake-ext");
+    h.nodePackage(h.firstPackage);
+    return h;
+  }
+
+  const assetUrl = (tag, asset) =>
+    `${REPO_URL}/releases/download/${tag}/${asset}`;
+  const lastLine = (text, prefix) => {
+    const lines = text.split("\n").filter((l) => l.startsWith(prefix));
+    return lines[lines.length - 1] ?? "";
+  };
+
+  it("cache MISS downloads kit + runtime + SHA256SUMS once, verifies, and compiles from the populated cache", () => {
+    const h = seeded();
+    try {
+      const r = h.run();
+      expect(r.status).toBe(0);
+
+      // Exactly three network hits, sums-first (the fetch script's verify
+      // pattern: checksums in hand before any payload is trusted).
+      expect(h.urls()).toEqual([
+        assetUrl("bolt-v1.4.9", "SHA256SUMS"),
+        assetUrl("bolt-v1.4.9", "pi-bolt-kit-linux-x64.tar.gz"),
+        assetUrl("bolt-v1.4.9", "pi-bolt-runtime-linux-x64.tar.gz"),
+      ]);
+
+      // Cache published under PI_BOLT_BUILD_HOME, keyed by tag + platform.
+      const cache = h.cacheDir("bolt-v1.4.9");
+      expect(readFileSync(join(cache, "kit", "kit.json"), "utf8")).toContain(
+        '"piBolt":"1.4.9"',
+      );
+      accessSync(join(cache, "runtime", "bun"), constants.R_OK);
+      expect(existsSync(join(cache, "SHA256SUMS"))).toBe(true);
+
+      // --kit is a per-build copy (the trap deletes it — assert from the
+      // mock's log); --runtime is the cached folder itself.
+      const log = h.log();
+      expect(lastLine(log, "--kit: ")).toMatch(/builds\/build-\d+\/kit$/);
+      expect(lastLine(log, "--runtime: ")).toBe(
+        `--runtime: ${join(cache, "runtime")}`,
+      );
+      expect(r.stdout).toContain("downloaded once, verified");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("cache HIT: the second compile passes --kit/--runtime and hits ZERO curl", () => {
+    const h = seeded();
+    try {
+      expect(h.run().status).toBe(0); // populate the cache
+
+      h.resetLogs();
+      const r = h.run();
+      expect(r.status).toBe(0);
+      expect(h.urls()).toEqual([]); // ZERO curl invocations, not even sums
+      expect(r.stdout).toContain("from cache");
+      const log = h.log();
+      expect(log).toContain("--kit: ");
+      expect(log).toContain(
+        `--runtime: ${join(h.cacheDir("bolt-v1.4.9"), "runtime")}`,
+      );
+      expect(existsSync(join(h.finalOut, "pi"))).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("a changed release version invalidates the cache (new tag -> new downloads, new cache dir)", () => {
+    const h = seeded();
+    try {
+      expect(h.run().status).toBe(0); // cache bolt-v1.4.9
+
+      writeFileSync(
+        join(h.runtimeDir, "pi-bolt.txt"),
+        "Pi-Bolt 1.5.0 (Pi 1.10.0), linux-x64, JIT off, built 2026-12-12\n",
+      );
+      h.resetLogs();
+      const r = h.run();
+      expect(r.status).toBe(0);
+      expect(h.urls()).toEqual([
+        assetUrl("bolt-v1.5.0", "SHA256SUMS"),
+        assetUrl("bolt-v1.5.0", "pi-bolt-kit-linux-x64.tar.gz"),
+        assetUrl("bolt-v1.5.0", "pi-bolt-runtime-linux-x64.tar.gz"),
+      ]);
+      expect(existsSync(h.cacheDir("bolt-v1.5.0"))).toBe(true);
+      expect(lastLine(h.log(), "--runtime: ")).toBe(
+        `--runtime: ${join(h.cacheDir("bolt-v1.5.0"), "runtime")}`,
+      );
+      // The old tag's cache is left alone (separate key, never shared).
+      expect(existsSync(h.cacheDir("bolt-v1.4.9"))).toBe(true);
+      expect(r.stdout).toContain("no kit/runtime cached for bolt-v1.5.0");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("PI_BOLT_NO_CACHE=1 bypasses the cache: plain compile, zero curl, no --kit", () => {
+    const h = seeded();
+    try {
+      const r = h.run({ PI_BOLT_NO_CACHE: "1" });
+      expect(r.status).toBe(0);
+      expect(h.urls()).toEqual([]);
+      expect(h.log()).toContain("compile --out");
+      expect(h.log()).not.toContain("--kit:");
+      expect(r.stdout).toContain("PI_BOLT_NO_CACHE=1");
+      expect(existsSync(join(h.buildHome, "kit-cache"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("MISS with an unreachable SHA256SUMS falls back to the plain compile with a warning (nothing cached, output still produced)", () => {
+    const h = seeded();
+    try {
+      rmSync(h.sumsPath, { force: true }); // sums "gone" -> offline-MISS behavior
+      const r = h.run();
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain("could not download the release SHA256SUMS");
+      expect(r.stderr).toContain("falling back to the plain compile");
+      expect(h.log()).toContain("compile --out");
+      expect(h.log()).not.toContain("--kit:");
+      // No cache, and no .tmp-$$ leftovers of the failed populate.
+      expect(existsSync(join(h.buildHome, "kit-cache"))).toBe(false);
+      expect(existsSync(join(h.finalOut, "pi"))).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("a SHA-256 mismatch is refused and falls back to the plain compile (cache stays empty)", () => {
+    const h = seeded();
+    try {
+      // Corrupt the kit line of the mock release sums (runtime stays true).
+      const runtimeSha = sha256Hex(
+        join(h.fixturesDir, "pi-bolt-runtime-linux-x64.tar.gz"),
+      );
+      writeFileSync(
+        h.sumsPath,
+        `${"0".repeat(64)}  pi-bolt-kit-linux-x64.tar.gz\n${runtimeSha}  pi-bolt-runtime-linux-x64.tar.gz\n`,
+      );
+      const r = h.run();
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain(
+        "SHA-256 MISMATCH for pi-bolt-kit-linux-x64.tar.gz",
+      );
+      expect(r.stderr).toContain("falling back to the plain compile");
+      expect(h.log()).not.toContain("--kit:");
+      expect(existsSync(join(h.buildHome, "kit-cache"))).toBe(false);
+      expect(existsSync(join(h.finalOut, "pi"))).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("when the cached kit/runtime is REJECTED, retries with the plain compile (the old behavior)", () => {
+    const h = seeded();
+    try {
+      expect(h.run().status).toBe(0); // populate the cache
+
+      h.resetLogs();
+      // Cache HIT, but the "installed pi-bolt" (MOCK_KIT_REJECT) refuses
+      // --kit/--runtime: simulates an old pi-bolt or a mismatched kit.
+      const r = h.run({ MOCK_KIT_REJECT: "1" });
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain("retrying with the plain compile");
+      const argLines = h
+        .log()
+        .split("\n")
+        .filter((l) => l.startsWith("args: "));
+      expect(argLines.length).toBe(2);
+      expect(argLines[0]).toContain("--kit");
+      expect(argLines[1]).not.toContain("--kit");
+      // The fallback needs no network either (the cache HIT path downloads
+      // nothing, and the mock stock compiler fetches nothing itself).
+      expect(h.urls()).toEqual([]);
+      expect(existsSync(join(h.finalOut, "pi"))).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("without a release manifest it stays off the network: warning + plain compile", () => {
+    const h = new Harness();
+    try {
+      h.stock(); // no pi-bolt.txt -> the tag cannot be determined
+      h.releaseKitAssets(); // assets exist but must NOT be fetched
+      h.extension("fake-ext");
+      h.nodePackage(h.firstPackage);
+      const r = h.run();
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain("cannot determine this release's tag");
+      expect(h.urls()).toEqual([]);
+      expect(h.log()).toContain("compile --out");
+      expect(h.log()).not.toContain("--kit:");
     } finally {
       h.cleanup();
     }
