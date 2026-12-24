@@ -4,6 +4,8 @@ Use `/plan` to enter planning mode. This is the canonical command.
 
 `/plannotator` is retained only as a compatibility shim for existing users and invokes the same handler as `/plan`.
 
+The planner itself is fully vendored at `vendor/plannotator/` (no longer an npm dependency): `node_modules/@plannotator/pi-extension` is a postinstall symlink to it, and [vendor/plannotator/VENDORING.md](../vendor/plannotator/VENDORING.md) documents the local edits and the scripted upstream-update path.
+
 ## Interactive workflow
 
 In planning mode the agent should research before proposing changes:

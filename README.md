@@ -23,7 +23,7 @@
 - Efficient Context Compression -- pi-vcc integration for cheaper compaction, shipped in the default extension set and on out of the box
 - Full scrollback -- the chat keeps rendering your whole session branch, so scrolling up reaches the session start even after compaction and on resume (`little_coder.full_transcript: false` to opt out)
 - Fleet Web UI -- a loopback-only dashboard (`/web-ui on`) to watch and drive every little-coder session on the machine from your browser: live transcripts, owner controls (model/thinking/tools/compact/stop), message + stop + compact attached TUIs, and spawn/resume headless web-UI children with full control.
-- Bundled extensions -- [Ponytail](./skills/knowledge/ponytail.md), [powerline-footer-unified](./.pi/extensions/powerline-footer-unified) (vendored fork — the `pi-powerline-footer` npm package is no longer a dependency), [pi-insights](./.pi/extensions/pi-insights), [pi-inspect](https://www.npmjs.com/package/pi-inspect), [plannotator](https://www.npmjs.com/package/@plannotator/pi-extension), [pi-better-openai](https://www.npmjs.com/package/pi-better-openai), [pi-ask-user](https://www.npmjs.com/package/pi-ask-user), [pi-vcc](https://www.npmjs.com/package/@monotykamary/pi-vcc)
+- Bundled extensions -- [Ponytail](./skills/knowledge/ponytail.md), [powerline-footer-unified](./.pi/extensions/powerline-footer-unified) (vendored fork — the `pi-powerline-footer` npm package is no longer a dependency), [pi-insights](./.pi/extensions/pi-insights), [pi-inspect](https://www.npmjs.com/package/pi-inspect), [plannotator](./vendor/plannotator) (fully vendored — the `@plannotator/pi-extension` npm package is no longer a dependency; postinstall links `node_modules/@plannotator/pi-extension` to `vendor/plannotator`, see [VENDORING.md](./vendor/plannotator/VENDORING.md)), [pi-better-openai](https://www.npmjs.com/package/pi-better-openai), [pi-ask-user](https://www.npmjs.com/package/pi-ask-user), [pi-vcc](https://www.npmjs.com/package/@monotykamary/pi-vcc)
 - Audio clues -- two tones tell you from across the room whether the agent needs you: an "attention" tone the moment a **user-wait tool call** starts, and a softer "done" tone once a run fully settles -- TUI only, on by default, managed with `/clue`, and [docs/audio-clues.md](./docs/audio-clues.md) covers the trigger list, settings keys, players and terminal-bell modes
 
 Want to read more? The easiest way is to read the source code, but just open an issue with any questions you have. There's also still plenty of experimental features in this repo that aren't mentioned. Any suggestions are welcome :)
@@ -328,6 +328,13 @@ not bloat the `node_modules` that ships inside the npm package. **Do not add a
 dependency without verifying it loads under pi's ESM extension system** and
 measuring its startup cost — see [docs/startup-performance.md](docs/startup-performance.md)
 for the budget and the profiling recipe.
+
+Some third-party code is deliberately **vendored** instead: the planner lives
+at [vendor/plannotator](./vendor/plannotator) with its local edits as ordinary
+source changes, postinstall keeps `node_modules/@plannotator/pi-extension` as
+a symlink to it, and its upstream runtime dependencies are promoted to direct
+dependencies (upstream's exact ranges) so resolution does not change — see
+[VENDORING.md](./vendor/plannotator/VENDORING.md) for the update recipe.
 
 ---
 

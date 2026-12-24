@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   planningModePrompt,
   SHARED_PLANNING_GUIDANCE,
@@ -9,6 +10,7 @@ import {
   isPatchApplied,
   PATCHES,
 } from "../../../scripts/patch-node-modules.mjs";
+import { getVendorPatches } from "../../../scripts/vendor-plannotator.mjs";
 
 describe("plan mode integration", () => {
   it("adds pi-ask-user to package directives and dependencies", () => {
@@ -61,138 +63,98 @@ describe("plan mode integration", () => {
     expect(prompt).toContain("Do not call ask_user");
   });
 
-  it("postinstall patch makes /plan canonical and /plannotator-plan-mode a compat alias", () => {
-    const patch = PATCHES.find(
-      (p) => p.name === "plannotator /plan canonical command shim",
-    );
-    expect(patch).toBeDefined();
-    const patched = applyTextPatch(patch!.oldText, patch!);
-    expect(patched).toContain('registerCommand("plan"');
-    expect(patched).toContain('registerCommand("plannotator-plan-mode"');
+  // plannotator is FULLY VENDORED at vendor/plannotator (the old postinstall
+  // patches became baked-in source edits — vendor/plannotator/VENDORING.md).
+  // These are the same contracts, re-anchored from PATCHES onto the vendor
+  // copy itself.
+  const vendorDir = "vendor/plannotator";
+  const vendorIndex = () => readFileSync(join(vendorDir, "index.ts"), "utf8");
+  const vendorManifestJson = () =>
+    readFileSync(join(vendorDir, "plannotator.json"), "utf8");
+
+  it("vendored plannotator keeps /plan canonical and /plannotator-plan-mode a compat alias", () => {
+    const text = vendorIndex();
+    expect(text).toContain('registerCommand("plan"');
+    expect(text).toContain('registerCommand("plannotator-plan-mode"');
     // Both commands route through the shared handler (no duplicated logic).
-    const handlerRefs = patched.match(/handler: planCommandHandler/g) ?? [];
+    const handlerRefs = text.match(/handler: planCommandHandler/g) ?? [];
     expect(handlerRefs).toHaveLength(2);
   });
 
-  it("planning prompt patches drop the missing code_search tool", () => {
-    const base = PATCHES.find(
-      (p) => p.name === "plannotator planning prompt guidance",
-    );
-    const dropTool = PATCHES.find(
-      (p) =>
-        p.name ===
-        "plannotator planning prompt guidance (drop missing code_search)",
-    );
-    expect(base).toBeDefined();
-    expect(dropTool).toBeDefined();
-    // Fresh install chain: upstream text -> base patch -> drop-tool patch,
-    // leaving no code_search in the result.
-    const fresh = applyTextPatch(
-      applyTextPatch(base!.oldText, base!),
-      dropTool!,
-    );
-    expect(fresh).not.toContain("code_search");
-    expect(fresh).toContain("Available tools include lsp, findRead");
+  it("vendored planning prompt guidance drops the missing code_search tool", () => {
+    const manifest = vendorManifestJson();
+    expect(manifest).not.toContain("code_search");
+    expect(manifest).toContain("Available tools include lsp, findRead");
   });
 
-  it("planning prompt guidance uses the literal submit tool name (no unknown template variable)", () => {
-    const base = PATCHES.find(
-      (p) => p.name === "plannotator planning prompt guidance",
-    );
-    const dropTool = PATCHES.find(
-      (p) =>
-        p.name ===
-        "plannotator planning prompt guidance (drop missing code_search)",
-    );
-    const literal = PATCHES.find(
-      (p) =>
-        p.name ===
-        "plannotator planning prompt guidance (literal submit tool name)",
-    );
-    expect(base).toBeDefined();
-    expect(dropTool).toBeDefined();
-    expect(literal).toBeDefined();
-    // Fresh install chain: upstream -> base -> drop-tool -> literal name.
-    const v3 = applyTextPatch(
-      applyTextPatch(applyTextPatch(base!.oldText, base!), dropTool!),
-      literal!,
-    );
-    expect(v3).not.toContain("code_search");
-    expect(v3).not.toContain("${PLAN_SUBMIT_TOOL}");
-    expect(v3).toContain("edit (markdown only), plannotator_submit_plan");
-    // Idempotent on the final state (newText is the marker).
-    expect(isPatchApplied(v3, literal!)).toBe(true);
-    expect(applyTextPatch(v3, literal!)).toBe(v3);
+  it("vendored planning prompt guidance uses the literal submit tool name (no unknown template variable)", () => {
+    const manifest = vendorManifestJson();
+    expect(manifest).not.toContain("${PLAN_SUBMIT_TOOL}");
+    expect(manifest).toContain("edit (markdown only), plannotator_submit_plan");
   });
 
-  it("planning prompt guidance matches the installed dependency", () => {
-    const literal = PATCHES.find(
-      (p) =>
-        p.name ===
-        "plannotator planning prompt guidance (literal submit tool name)",
-    );
-    expect(literal).toBeDefined();
-    const file = literal!.path.join("/");
-    if (!existsSync(file)) return; // node_modules absent (CI pruned install)
-    const current = readFileSync(file, "utf8");
-    expect(isPatchApplied(current, literal!)).toBe(true);
-    expect(current).not.toContain("${PLAN_SUBMIT_TOOL}");
-  });
-
-  it("phase-exit patches stop plannotator re-applying the stale plan-entry model and thinking level", () => {
-    const stage1 = PATCHES.find(
-      (p) => p.name === "plannotator skip stale model restore on phase exit",
-    );
-    const stage2 = PATCHES.find(
-      (p) =>
-        p.name ===
-        "plannotator skip stale thinking-level restore on phase exit",
-    );
-    expect(stage1).toBeDefined();
-    expect(stage2).toBeDefined();
-    // Fresh-install chain: upstream -> stage 1 -> stage 2.
-    const v1 = applyTextPatch(stage1!.oldText, stage1!);
-    // Stage 1: model re-apply gone, thinking level still restores.
-    expect(v1).not.toContain("applyModelRef(savedState.model");
-    expect(v1).toContain("pi.setThinkingLevel(savedState.thinkingLevel)");
-    // Stage 2: thinking-level re-apply gone too; nothing of savedState is
-    // re-applied on phase exit (the user's current model and thinking
-    // level win).
-    const v2 = applyTextPatch(v1, stage2!);
-    expect(v2).not.toContain("applyModelRef(savedState.model");
-    expect(v2).not.toContain("pi.setThinkingLevel(savedState.thinkingLevel)");
-    expect(v2).toContain(
+  it("vendored phase-exit restore stops re-applying the stale plan-entry model and thinking level", () => {
+    const text = vendorIndex();
+    // The user's current model and thinking level win on plan-phase exit:
+    // restoreSavedState re-applies neither.
+    expect(text).not.toContain("applyModelRef(savedState.model");
+    expect(text).not.toContain("pi.setThinkingLevel(savedState.thinkingLevel)");
+    expect(text).toContain(
       "little-coder: intentionally do NOT re-apply savedState.model or",
     );
-    // Both stages idempotent on their respective states.
-    expect(isPatchApplied(v1, stage1!)).toBe(true);
-    expect(isPatchApplied(v2, stage1!)).toBe(true);
-    expect(isPatchApplied(v2, stage2!)).toBe(true);
-    expect(applyTextPatch(v2, stage2!)).toBe(v2);
   });
 
-  it("stale restore patches match the installed dependency", () => {
-    const stage1 = PATCHES.find(
-      (p) => p.name === "plannotator skip stale model restore on phase exit",
+  it("the vendor local-edit ledger is exactly the edits documented in VENDORING.md", () => {
+    // getVendorPatches diffs the vendor tree against UPSTREAM-SHA256SUMS:
+    // every baked-in upstream patch shows up as a locally edited file. A
+    // vendor refresh that silently loses an edit (or a stray local edit)
+    // drifts this list.
+    expect(getVendorPatches(vendorDir).map((p) => p.path)).toEqual([
+      "generated/ai/providers/claude-agent-sdk.ts",
+      "generated/ai/providers/opencode-sdk.ts",
+      "generated/html-to-markdown.ts",
+      "index.ts",
+      "plannotator-browser.ts",
+      "plannotator.json",
+    ]);
+  });
+
+  it("tsc stubs for optional upstream provider SDKs stay minimal", () => {
+    // Upstream ships source importing SDKs we do not install; the vendor copy
+    // replaces those files with 3-line stubs so npm run typecheck passes
+    // (providers unused by little-coder). Stubs growing past stub size means
+    // they are being restored to broken upstream source.
+    for (const rel of [
+      "generated/ai/providers/claude-agent-sdk.ts",
+      "generated/ai/providers/opencode-sdk.ts",
+      "generated/html-to-markdown.ts",
+    ]) {
+      const text = readFileSync(join(vendorDir, rel), "utf8");
+      expect(text.length).toBeLessThan(200);
+      expect(text).toContain("as any");
+    }
+  });
+
+  it("every bare specifier the vendored code imports is a direct dependency", () => {
+    // The vendor tree resolves bare imports by walking up to the root
+    // node_modules in this repo — but a PUBLISHED install resolves them from
+    // installed dependencies (npm pack drops nested node_modules), and tsc
+    // resolves all of them through the postinstall link. Anything upstream's
+    // code imports that is not a direct dependency breaks silently there.
+    const deps = Object.keys(
+      JSON.parse(readFileSync("package.json", "utf8")).dependencies,
     );
-    const stage2 = PATCHES.find(
-      (p) =>
-        p.name ===
-        "plannotator skip stale thinking-level restore on phase exit",
-    );
-    expect(stage1).toBeDefined();
-    expect(stage2).toBeDefined();
-    const file = stage2!.path.join("/");
-    if (!existsSync(file)) return; // node_modules absent (CI pruned install)
-    const current = readFileSync(file, "utf8");
-    // Installed file must be at the final state (both stages applied):
-    // restoreSavedState re-applies neither the model nor the thinking level.
-    expect(isPatchApplied(current, stage1!)).toBe(true);
-    expect(isPatchApplied(current, stage2!)).toBe(true);
-    expect(current).not.toContain("applyModelRef(savedState.model");
-    expect(current).not.toContain(
-      "pi.setThinkingLevel(savedState.thinkingLevel)",
-    );
+    for (const spec of [
+      "@pierre/diffs",
+      "@plannotator/webtui",
+      "chokidar",
+      "diff",
+      "parse5",
+    ]) {
+      expect(deps).toContain(spec);
+    }
+    // and the removed npm dependency stays removed (vendor is authoritative):
+    expect(deps).not.toContain("@plannotator/pi-extension");
   });
 
   it("pi-vcc proactive trigger patch guards against double compaction", () => {

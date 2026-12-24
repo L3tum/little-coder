@@ -1,0 +1,514 @@
+#!/usr/bin/env node
+/**
+ * Upstream update tool for the vendored planner (vendor/plannotator).
+ *
+ * HOW THE VENDORING WORKS (full story: vendor/plannotator/VENDORING.md)
+ *   - vendor/plannotator/ is the authoritative copy of @plannotator/pi-extension:
+ *     a pristine npm unpack of one upstream version plus little-coder's local
+ *     edits baked in (the converted postinstall patches, the three tsc stubs,
+ *     a locally authored VENDORING.md, and this file's manifest).
+ *   - vendor/plannotator/UPSTREAM-SHA256SUMS records the SHA-256 of EVERY file
+ *     of the pristine upstream import (paths relative to vendor/plannotator;
+ *     node_modules/ and dot-directories excluded). It is what makes "was this
+ *     file edited locally?" a mechanical question.
+ *
+ * WHAT THIS SCRIPT DOES
+ *   --check                 print the vendored version vs the npm registry
+ *                           latest (no writes).
+ *   --to <version>          refresh vendor/plannotator from that registry
+ *   --latest                version. Tarball fetched over HTTPS, sha512
+ *                           integrity verified against registry metadata.
+ *   --force                 overwrite locally-edited files instead of stopping.
+ *   --dry-run               print the plan (writes/deletes/conflicts) only.
+ *
+ *   MERGE RULE (manifest-based three-way, deliberately the simple honest one):
+ *     every file the new upstream ships —
+ *       current content == manifest hash (pristine, or absent) -> overwrite
+ *       current content != manifest hash (LOCAL EDIT)           -> CONFLICT:
+ *         the local edit would be lost, so without --force the script stops
+ *         BEFORE writing anything and lists the conflicting files for a human
+ *         to re-apply the edits onto the new version.
+ *     files upstream deleted   -> deleted locally too when pristine, otherwise
+ *                                 a conflict.
+ *     files only we have (VENDORING.md, node_modules/, manifest) -> untouched.
+ *   A fresh manifest for the new version is written after a successful refresh.
+ *
+ *   Local `node_modules/` inside the vendor tree and the promoted direct
+ *   dependencies in the root package.json are NOT updated here — after any
+ *   version bump the script prints the upstream dependency-list diff so the
+ *   human reviewer updates those deliberately.
+ *
+ * The network layer (registry metadata + tarball) is thin and separate; the
+ * refresh logic (planRefresh/applyRefresh/refreshFromUnpacked) is pure
+ * filesystem work exercised hermetically by scripts/vendor-plannotator.test.mjs.
+ */
+
+import { createHash } from "node:crypto";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, sep } from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const REGISTRY_META_URL =
+  "https://registry.npmjs.org/@plannotator%2fpi-extension";
+export const MANIFEST_FILE = "UPSTREAM-SHA256SUMS";
+
+/** Default vendor root: <repo>/vendor/plannotator (relative to this script). */
+export function defaultVendorDir() {
+  return join(
+    dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "vendor",
+    "plannotator",
+  );
+}
+
+export function sha256File(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+/** Relative paths of every regular file under dir, sorted; skips node_modules,
+ *  dot-directories, and the manifest itself (all vendor-local, never upstream). */
+export function listFiles(dir, prefix = "") {
+  const out = [];
+  for (const name of readdirSync(dir)) {
+    const abs = join(dir, name);
+    const rel = prefix ? `${prefix}${sep}${name}` : name;
+    const st = statSync(abs);
+    if (st.isDirectory()) {
+      if (name === "node_modules" || name.startsWith(".")) continue;
+      out.push(...listFiles(abs, rel));
+    } else if (st.isFile()) {
+      if (prefix === "" && name === MANIFEST_FILE) continue;
+      out.push(rel);
+    }
+  }
+  return out.sort();
+}
+
+export function parseManifest(text) {
+  const map = new Map();
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    // sha256sum format: "<hex>  <path>" (two spaces) or "<hex> *<path>"
+    const m = trimmed.match(/^([0-9a-f]{64}) [ *](.+)$/);
+    if (m) map.set(m[2], m[1]);
+  }
+  return map;
+}
+
+export function renderManifest(map) {
+  const header =
+    "# SHA-256 manifest of the PRISTINE upstream @plannotator/pi-extension\n" +
+    "# import for vendor/plannotator (node_modules/ and dotfiles excluded).\n" +
+    "# Written by scripts/vendor-plannotator.mjs — do not hand-edit: files whose\n" +
+    "# content stops matching this manifest count as LOCAL EDITS, which the\n" +
+    "# update tool refuses to overwrite without --force. See VENDORING.md.\n";
+  const lines = [...map.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    .map(([p, h]) => `${h}  ${p}`)
+    .join("\n");
+  return `${header}${lines}\n`;
+}
+
+/**
+ * Compute the refresh plan. Pure: reads only.
+ *
+ * `conflicts` (files whose local content differs from the manifest) is ALWAYS
+ * reported. Without `force` they are excluded from writes/deletes — the
+ * caller must stop. With `force` they are additionally included (upstream
+ * wins: overwrite where upstream ships the file, delete where upstream
+ * removed it), so the plan IS the full "adopt upstream" changeset.
+ *
+ * @param {string} vendorDir
+ * @param {string} newRoot unpacked new upstream package root
+ * @param {{force?: boolean}} [opts]
+ * @returns {{writes: string[], deletes: string[], conflicts: {path: string, reason: string}[], unchanged: number}}
+ */
+export function planRefresh(vendorDir, newRoot, { force = false } = {}) {
+  const manifestPath = join(vendorDir, MANIFEST_FILE);
+  if (!existsSync(manifestPath)) {
+    throw new Error(
+      `${manifestPath} is missing — cannot tell pristine from locally-edited files`,
+    );
+  }
+  const manifest = parseManifest(readFileSync(manifestPath, "utf8"));
+  const newFiles = listFiles(newRoot);
+  const newSet = new Set(newFiles);
+
+  const writes = [];
+  const deletes = [];
+  const conflicts = [];
+  let unchanged = 0;
+
+  for (const rel of newFiles) {
+    const curPath = join(vendorDir, rel);
+    const newPath = join(newRoot, rel);
+    const newSha = sha256File(newPath);
+    if (!existsSync(curPath)) {
+      writes.push(rel); // new upstream file (or previously deleted)
+      continue;
+    }
+    const curSha = sha256File(curPath);
+    if (curSha === newSha) {
+      unchanged++;
+      continue;
+    }
+    const tracked = manifest.get(rel);
+    const localEdit =
+      tracked === undefined
+        ? "untracked local content where upstream ships a file"
+        : curSha !== tracked
+          ? "locally edited (differs from manifest)"
+          : null;
+    if (localEdit !== null) {
+      conflicts.push({ path: rel, reason: localEdit });
+      if (force) writes.push(rel); // --force: upstream wins
+      continue;
+    }
+    writes.push(rel); // pristine, safe to replace
+  }
+
+  for (const rel of manifest.keys()) {
+    if (newSet.has(rel)) continue;
+    const curPath = join(vendorDir, rel);
+    if (!existsSync(curPath)) continue; // upstream removed, we removed: nothing
+    if (sha256File(curPath) !== manifest.get(rel)) {
+      conflicts.push({
+        path: rel,
+        reason: "upstream removed it but the local copy is edited",
+      });
+      if (force) deletes.push(rel); // --force: upstream wins
+      continue;
+    }
+    deletes.push(rel); // upstream removed it, locally pristine
+  }
+
+  return { writes, deletes, conflicts, unchanged };
+}
+
+/** Execute a planRefresh(). Returns counts. */
+export function applyRefresh(vendorDir, newRoot, plan) {
+  for (const rel of plan.writes) {
+    const dest = join(vendorDir, rel);
+    mkdirSync(dirname(dest), { recursive: true });
+    cpSync(join(newRoot, rel), dest);
+  }
+  for (const rel of plan.deletes) {
+    rmSync(join(vendorDir, rel), { force: true });
+  }
+  return { written: plan.writes.length, deleted: plan.deletes.length };
+}
+
+/**
+ * Full offline refresh: plan, refuse on conflicts (unless force), apply, and
+ * write the fresh manifest for the new upstream.
+ *
+ * @returns {{plan: object, applied: {written: number, deleted: number}|null}}
+ */
+export function refreshFromUnpacked(
+  vendorDir,
+  newRoot,
+  { force = false } = {},
+) {
+  const plan = planRefresh(vendorDir, newRoot, { force });
+  if (!force && plan.conflicts.length > 0) {
+    return { plan, applied: null };
+  }
+  const applied = applyRefresh(vendorDir, newRoot, plan);
+  const manifest = new Map();
+  for (const rel of listFiles(newRoot))
+    manifest.set(rel, sha256File(join(newRoot, rel)));
+  writeFileSync(join(vendorDir, MANIFEST_FILE), renderManifest(manifest));
+  return { plan, applied };
+}
+
+// ---------------------------------------------------------------------------
+// Registry + tarball layer (network; kept out of the tested refresh logic)
+// ---------------------------------------------------------------------------
+
+export async function fetchRegistryMeta() {
+  const res = await fetch(REGISTRY_META_URL, {
+    headers: {
+      accept: "application/vnd.npm.install-v1+json, application/json",
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`registry metadata fetch failed: HTTP ${res.status}`);
+  }
+  return await res.json();
+}
+
+export async function latestVersion() {
+  const meta = await fetchRegistryMeta();
+  if (!meta?.["dist-tags"]?.latest) {
+    throw new Error("registry metadata has no dist-tags.latest");
+  }
+  return meta["dist-tags"].latest;
+}
+
+export function verifyIntegrity(tgzPath, integrity) {
+  if (!integrity || !integrity.startsWith("sha512-")) {
+    throw new Error(`unsupported integrity value: ${integrity}`);
+  }
+  const want = integrity.slice("sha512-".length);
+  const got = createHash("sha512")
+    .update(readFileSync(tgzPath))
+    .digest("base64");
+  if (got !== want) {
+    throw new Error(
+      `tarball integrity mismatch (sha512) for ${tgzPath} — refusing to unpack`,
+    );
+  }
+  return true;
+}
+
+export async function download(url, destPath) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`download failed: HTTP ${res.status} ${url}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  writeFileSync(destPath, buf);
+  return buf.byteLength;
+}
+
+/** npm tarballs unpack to `<dest>/package/`. Returns that dir. */
+export function unpackTarball(tgzPath, destDir) {
+  mkdirSync(destDir, { recursive: true });
+  execFileSync("tar", ["xzf", tgzPath, "-C", destDir], { stdio: "pipe" });
+  const root = join(destDir, "package");
+  if (!existsSync(join(root, "package.json"))) {
+    throw new Error(`${tgzPath} did not unpack to package/package.json`);
+  }
+  return root;
+}
+
+export function vendoredVersion(vendorDir) {
+  try {
+    return JSON.parse(readFileSync(join(vendorDir, "package.json"), "utf8"))
+      .version;
+  } catch {
+    return "(unreadable)";
+  }
+}
+
+function upstreamDeps(pkgRoot) {
+  const pkg = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8"));
+  return {
+    ...(pkg.dependencies ?? {}),
+    ...(pkg.optionalDependencies ?? {}),
+  };
+}
+
+function diffDeps(before, after) {
+  const lines = [];
+  for (const [name, range] of Object.entries(after)) {
+    if (!(name in before)) lines.push(`  + ${name}@${range}`);
+    else if (before[name] !== range)
+      lines.push(`  ~ ${name}: ${before[name]} -> ${range}`);
+  }
+  for (const name of Object.keys(before)) {
+    if (!(name in after)) lines.push(`  - ${name}@${before[name]}`);
+  }
+  return lines;
+}
+
+/**
+ * Derive the LOCAL-EDIT list of a vendor tree straight from its manifest:
+ * tracked files whose current content no longer matches the recorded pristine
+ * upstream hash. "Baked-in upstream patches" are just local edits this lists —
+ * VENDORING.md documents each one's purpose, and
+ * .pi/extensions/plan-mode/index.test.ts asserts the list itself (a baked
+ * patch silently lost upstream would otherwise rot unnoticed). Pure: reads
+ * only.
+ *
+ * @param {string} vendorDir
+ * @returns {{path: string, sha256: string}[]} sorted by path
+ */
+export function getVendorPatches(vendorDir) {
+  const manifest = parseManifest(
+    readFileSync(join(vendorDir, MANIFEST_FILE), "utf8"),
+  );
+  const out = [];
+  for (const [rel, pristine] of [...manifest.entries()].sort()) {
+    const abs = join(vendorDir, rel);
+    if (!existsSync(abs)) continue; // upstream-removed: planRefresh's domain
+    if (sha256File(abs) !== pristine)
+      out.push({ path: rel, sha256: sha256File(abs) });
+  }
+  return out;
+}
+
+async function main(argv) {
+  const args = argv.slice(2);
+  const flags = new Set(args.filter((a) => a.startsWith("--")));
+  const flagValue = (name) => {
+    const i = args.indexOf(name);
+    return i >= 0 ? args[i + 1] : undefined;
+  };
+  const force = flags.has("--force");
+  const vendorDir = flagValue("--vendor-dir") ?? defaultVendorDir();
+  const checkOnly =
+    flags.has("--check") && !flags.has("--to") && !flags.has("--latest");
+  const wantTo = flagValue("--to") ?? (flags.has("--latest") ? "latest" : null);
+
+  if (!existsSync(join(vendorDir, "package.json"))) {
+    console.error(`vendor package not found at ${vendorDir}`);
+    return 1;
+  }
+  if (!checkOnly && !wantTo) {
+    console.log(
+      "usage: node scripts/vendor-plannotator.mjs --check | --to <version> | --latest [--force] [--dry-run] [--vendor-dir <dir>]",
+    );
+    return 0;
+  }
+
+  const vendored = vendoredVersion(vendorDir);
+  let meta;
+  try {
+    meta = await fetchRegistryMeta();
+  } catch (e) {
+    console.error(
+      `--check needs the npm registry (${REGISTRY_META_URL}): ${e.message}`,
+    );
+    return 1;
+  }
+  const latest = meta?.["dist-tags"]?.latest ?? "(unknown)";
+
+  if (checkOnly) {
+    console.log(`@plannotator/pi-extension`);
+    console.log(`  vendored: ${vendored}  (vendor/plannotator/package.json)`);
+    console.log(`  latest:   ${latest}  (npm registry dist-tags.latest)`);
+    if (vendored === latest) console.log("  status:   up to date");
+    else
+      console.log(
+        `  status:   OUT OF DATE — run: node scripts/vendor-plannotator.mjs --to ${latest}`,
+      );
+    return 0;
+  }
+
+  const target = wantTo === "latest" ? latest : wantTo;
+  const versionMeta = meta?.versions?.[target];
+  if (!versionMeta?.dist?.tarball) {
+    console.error(`version ${target} not found in registry metadata`);
+    return 1;
+  }
+  console.log(`@plannotator/pi-extension: ${vendored} -> ${target}`);
+  if (target === vendored && !force) {
+    console.log("already at that version (use --force to re-import)");
+    return 0;
+  }
+
+  const tmp = mkdtempSync(join(tmpdir(), "vendor-plannotator-"));
+  try {
+    const tgz = join(tmp, "package.tgz");
+    const bytes = await download(versionMeta.dist.tarball, tgz);
+    verifyIntegrity(tgz, versionMeta.dist.integrity);
+    console.log(
+      `  downloaded ${(bytes / 1024 / 1024).toFixed(1)} MB (sha512 integrity OK)`,
+    );
+    const newRoot = unpackTarball(tgz, join(tmp, "unpack"));
+
+    const beforeDeps = upstreamDeps(vendorDir);
+    const afterDeps = upstreamDeps(newRoot);
+    const { plan, applied } = refreshFromUnpacked(vendorDir, newRoot, {
+      force,
+    });
+
+    if (applied === null) {
+      console.error(
+        `\nCONFLICTS (${plan.conflicts.length}) — local edits the refresh would overwrite. Nothing was written.`,
+      );
+      for (const c of plan.conflicts) {
+        console.error(`  ${c.path} — ${c.reason}`);
+      }
+      console.error(
+        "\nRe-apply these edits onto the new upstream text (VENDORING.md lists\n" +
+          "every local modification), refresh UPSTREAM-SHA256SUMS for the\n" +
+          "re-applied state, and re-run. --force overwrites them instead.",
+      );
+      return 1;
+    }
+
+    console.log(
+      `  updated ${plan.writes.length} file(s), deleted ${plan.deletes.length} (upstream removals), ` +
+        `${plan.unchanged} unchanged` +
+        (plan.conflicts.length > 0
+          ? `, ${plan.conflicts.length} conflict(s) FORCE-OVERWRITTEN`
+          : ""),
+    );
+    const depChanges = diffDeps(beforeDeps, afterDeps);
+    console.log(
+      depChanges.length === 0
+        ? "  upstream dependencies: unchanged"
+        : "  upstream dependency changes (review!):\n" + depChanges.join("\n"),
+    );
+    console.log(
+      "  reminder: vendor/plannotator/node_modules/ and the promoted direct\n" +
+        "  dependencies in the root package.json are NOT touched by this script —\n" +
+        "  reconcile them manually, then run npm install and the test suite.",
+    );
+    console.log(
+      `  wrote a fresh ${MANIFEST_FILE}. Review with: git diff vendor/plannotator`,
+    );
+    return 0;
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// --dry-run support: wrap refreshFromUnpacked so the plan prints and nothing
+// is written. (Kept out of main() to keep the flow readable.)
+async function mainWithDryRun(argv) {
+  const args = argv.slice(2);
+  if (!args.includes("--dry-run")) return main(argv);
+  const vi = args.indexOf("--vendor-dir");
+  // Dry-run runs the real refresh against a throwaway COPY of the vendor tree,
+  // so the plan output is exactly what the real run would do — and the real
+  // tree is guaranteed untouched.
+  const vendorDir = vi >= 0 ? args[vi + 1] : defaultVendorDir();
+  const tmp = mkdtempSync(join(tmpdir(), "vendor-plannotator-dryrun-"));
+  const copy = join(tmp, "plannotator");
+  cpSync(vendorDir, copy, { recursive: true });
+  const forwarded =
+    vi >= 0
+      ? [
+          argv[0],
+          argv[1],
+          ...args.slice(0, vi),
+          "--vendor-dir",
+          copy,
+          ...args.slice(vi + 2),
+        ]
+      : [...argv, "--vendor-dir", copy];
+  try {
+    const code = await main(forwarded);
+    console.log(
+      "(--dry-run ran against a throwaway copy — the real vendor tree is untouched)",
+    );
+    return code;
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  mainWithDryRun(process.argv).then(
+    (code) => process.exit(code),
+    (e) => {
+      console.error(`vendor-plannotator: ${e?.message ?? e}`);
+      process.exit(1);
+    },
+  );
+}

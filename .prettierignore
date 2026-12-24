@@ -11,6 +11,11 @@ build/
 .git/
 coverage/
 
+# Vendored third-party source (vendor/plannotator = @plannotator/pi-extension,
+# see vendor/plannotator/VENDORING.md): shipped as-upstream formatting; the
+# prettier gate must never reflow it, same as eslint's vendor/** ignore.
+vendor/
+
 # Python test sandbox + bytecode (not gitignored, would otherwise be scanned).
 .venv-test/
 .pytest_cache/

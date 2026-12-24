@@ -168,13 +168,12 @@ export default tseslint.config(
       // package from the archive.
       "archive/**",
       ".pi/extensions/powerline-footer-unified/package.json",
-      // Vendored third-party code. No vendor/ tree exists in the tree today
-      // (the historical vendor/node-domexception/ override stub was removed with
-      // the dependency cleanup — see CHANGELOG), but this stays as a DEFENSIVE
-      // ignore: anything dropped here is third-party by definition (often
-      // CommonJS), so it must never be linted as repo source. Review M-4 asked
-      // whether this ignore is stale — it hides no live code, and a stale ignore
-      // on non-source is the correct state, so it stays.
+      // Vendored third-party code. vendor/plannotator/ is the fully vendored
+      // @plannotator/pi-extension (see vendor/plannotator/VENDORING.md): by
+      // definition third-party source with baked-in local edits, formatted and
+      // versioned the way upstream ships it, linted only as much as node_modules
+      // ever was (which is not at all). Anything under vendor/ must never be
+      // linted as repo source.
       "vendor/**",
       // Vendored Pi-Bolt release payload (third-party minified JS, installed
       // by scripts/fetch-pi-bolt.sh); gitignored, but ESLint does not honor

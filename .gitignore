@@ -1,5 +1,10 @@
 # Node / TypeScript
 node_modules/
+# Nested node_modules under vendor/ would be tracked source if one ever
+# survived an npm install (in practice npm hoists/dedupes the planner's
+# declared deps to the root — see vendor/plannotator/VENDORING.md), so the
+# generic node_modules/ rule above must not swallow them.
+!vendor/**/node_modules/
 .DS_Store
 
 # Generated test coverage output (vitest v8)
