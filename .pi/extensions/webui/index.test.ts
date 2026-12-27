@@ -128,8 +128,8 @@ import {
   readSettings,
   redactProjectAgents,
   type AgentConfig,
-} from "../subagent/api.ts";
-import { __resetSettingsCache } from "../subagent/settings.ts";
+} from "../_shared/delegation/api.ts";
+import { __resetSettingsCache } from "../_shared/delegation/settings.ts";
 
 const startMock = vi.mocked(startWebUiServer);
 

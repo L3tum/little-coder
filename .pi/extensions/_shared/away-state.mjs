@@ -40,11 +40,37 @@
 
 const AWAY_MODES = new Set(["disable", "pass"]);
 
-/** @type {Map<string, AwayMode>} */
-const modesBySession = new Map();
+/**
+ * Pi can give each importing extension a fresh copy of this module. Keep both
+ * pieces of mutable state on globalThis so every copy shares the same
+ * per-process away stance (and advisor probe). This is the same side-table
+ * pattern used by the other _shared in-process registries; a module-scoped
+ * Map would be private to whichever copy happened to evaluate it.
+ *
+ * @typedef {{
+ *   modesBySession: Map<string, AwayMode>,
+ *   advisorConfiguredProbe: null | (() => boolean),
+ * }} AwayState
+ */
+const AWAY_STATE_GLOBAL_KEY = "__littleCoderAwayState";
 
-/** @type {null | (() => boolean)} */
-let advisorConfiguredProbe = null;
+/** @returns {AwayState} */
+function awayState() {
+  const g = /** @type {Record<string, unknown>} */ (globalThis);
+  let state = /** @type {AwayState | undefined} */ (g[AWAY_STATE_GLOBAL_KEY]);
+  if (!state || !(state.modesBySession instanceof Map)) {
+    state = { modesBySession: new Map(), advisorConfiguredProbe: null };
+    g[AWAY_STATE_GLOBAL_KEY] = state;
+  } else if (typeof state.advisorConfiguredProbe !== "function") {
+    state.advisorConfiguredProbe = null;
+  }
+  return state;
+}
+
+/** @returns {Map<string, AwayMode>} */
+function modesBySession() {
+  return awayState().modesBySession;
+}
 
 /** Is `value` one of the two away modes? */
 export function isAwayMode(value) {
@@ -58,26 +84,26 @@ export function isAwayMode(value) {
  */
 export function setAwayMode(sessionId, mode) {
   if (typeof sessionId !== "string" || sessionId === "") return;
-  if (isAwayMode(mode)) modesBySession.set(sessionId, mode);
-  else modesBySession.delete(sessionId);
+  if (isAwayMode(mode)) modesBySession().set(sessionId, mode);
+  else modesBySession().delete(sessionId);
 }
 
 /** The session's current away mode, or null when interactive. */
 export function getAwayMode(sessionId) {
   if (typeof sessionId !== "string" || sessionId === "") return null;
-  return modesBySession.get(sessionId) ?? null;
+  return modesBySession().get(sessionId) ?? null;
 }
 
 /** Forget a session's mode (session shutdown hook / test isolation). */
 export function clearAwayMode(sessionId) {
   if (typeof sessionId === "string" && sessionId !== "")
-    modesBySession.delete(sessionId);
+    modesBySession().delete(sessionId);
 }
 
 /** Drop every session (test isolation). */
 export function resetAwayState() {
-  modesBySession.clear();
-  advisorConfiguredProbe = null;
+  modesBySession().clear();
+  awayState().advisorConfiguredProbe = null;
 }
 
 /**
@@ -88,14 +114,16 @@ export function resetAwayState() {
  * @param {null | (() => boolean)} probe
  */
 export function setAdvisorConfiguredProbe(probe) {
-  advisorConfiguredProbe = typeof probe === "function" ? probe : null;
+  awayState().advisorConfiguredProbe =
+    typeof probe === "function" ? probe : null;
 }
 
 /** Never throws: a broken probe just means "no advisor hint". */
 export function advisorIsConfigured() {
-  if (!advisorConfiguredProbe) return false;
+  const probe = awayState().advisorConfiguredProbe;
+  if (!probe) return false;
   try {
-    return advisorConfiguredProbe() === true;
+    return probe() === true;
   } catch {
     return false;
   }

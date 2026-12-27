@@ -1,10 +1,11 @@
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   recordDangerousCall,
+  drainDangerousCallWrites,
   redactDangerousCommand,
   listDangerousCalls,
   listDangerousCallsAsync,
@@ -85,7 +86,8 @@ beforeEach(() => {
   process.env.PI_CODING_AGENT_DIR = mkTmp("agent");
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await drainDangerousCallWrites();
   if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
   for (const p of tmpRoots.splice(0))
@@ -421,6 +423,110 @@ describe("redactDangerousCommand (secrets never reach the store)", () => {
       "mysql --password='p w s' -h db.internal",
       "mysql --password=[redacted] -h db.internal",
     ],
+    // A quoted value after a SPACE-separated option is also one credential,
+    // including its spaces. Keep the useful option name, not the payload.
+    [
+      'deploy --token "abc def" --verbose',
+      "deploy --token [redacted] --verbose",
+    ],
+    ["deploy --token 'abc def'", "deploy --token [redacted]"],
+    ['deploy --token "abc def', "deploy --token [redacted]"],
+    ["deploy --token \"abc\"'def'", "deploy --token [redacted]"],
+    [
+      "deploy --token abc\\ def --verbose",
+      "deploy --token [redacted] --verbose",
+    ],
+    ['deploy --token="abc def', "deploy --token=[redacted]"],
+    ["sh -c 'deploy --token \"abc def\"'", "sh -c 'deploy --token [redacted]'"],
+    ["deploy --token \"abc 'def'\"", "deploy --token [redacted]"],
+    ['deploy --token "abc \\"def\\" rest"', "deploy --token [redacted]"],
+    // curl's short user option and URL userinfo use a different grammar
+    // from key=value assignments: mask only the password, retain context.
+    [
+      "curl -u user:password123 https://api.example.com/v1",
+      "curl -u user:[redacted] https://api.example.com/v1",
+    ],
+    [
+      'curl --user "user:password123" https://api.example.com/v1',
+      'curl --user "user:[redacted]" https://api.example.com/v1',
+    ],
+    [
+      "curl -uuser:password123 https://api.example.com/v1",
+      "curl -uuser:[redacted] https://api.example.com/v1",
+    ],
+    [
+      "curl --user=user:password123 https://api.example.com/v1",
+      "curl --user=user:[redacted] https://api.example.com/v1",
+    ],
+    [
+      "curl -HAuthorization:Bearer secret123 https://example.com",
+      "curl -HAuthorization:[redacted] https://example.com",
+    ],
+    [
+      'curl -HAuthorization:"Bearer secret123" https://example.com',
+      "curl -HAuthorization:[redacted] https://example.com",
+    ],
+    [
+      'curl https://url-user:"urlpass 123"@example.com/v1',
+      "curl https://url-user:[redacted]@example.com/v1",
+    ],
+    [
+      "curl https://url-user:urlpass\\ 123@example.com/v1",
+      "curl https://url-user:[redacted]@example.com/v1",
+    ],
+    [
+      'curl -u"user:password123" https://api.example.com/v1',
+      'curl -u"user:[redacted]" https://api.example.com/v1',
+    ],
+    [
+      "curl -u 'user:pa'\\''ss' https://api.example.com/v1",
+      "curl -u 'user:[redacted]' https://api.example.com/v1",
+    ],
+    [
+      "curl -u user:pa\\ ss https://api.example.com/v1",
+      "curl -u user:[redacted] https://api.example.com/v1",
+    ],
+    ['curl -u "user:password123 with spaces', 'curl -u "user:[redacted]"'],
+    [
+      `sh -c 'curl -uuser:password123 https://example.com'`,
+      "sh -c 'curl -uuser:[redacted] https://example.com'",
+    ],
+    [
+      `sh -c 'curl -HAuthorization:Bearer secret123 https://example.com'`,
+      "sh -c 'curl -HAuthorization:[redacted] https://example.com'",
+    ],
+    [
+      `sh -c 'curl -H "Authorization: Bearer secret123" https://example.com'`,
+      `sh -c 'curl -H "Authorization: [redacted]" https://example.com'`,
+    ],
+    [
+      "eval curl -u user:password123 https://example.com",
+      "eval curl -u user:[redacted] https://example.com",
+    ],
+    [
+      "eval curl -HAuthorization:Bearer secret123 https://example.com",
+      "eval curl -HAuthorization:[redacted] https://example.com",
+    ],
+    [
+      "curl https://user:password123@example.com/v1",
+      "curl https://user:[redacted]@example.com/v1",
+    ],
+    [
+      "sudo curl -u user:password123 https://api.example.com/v1",
+      "sudo curl -u user:[redacted] https://api.example.com/v1",
+    ],
+    [
+      "curl 2>&1 -u user:password123 https://api.example.com/v1",
+      "curl 2>&1 -u user:[redacted] https://api.example.com/v1",
+    ],
+    [
+      "/usr/bin/curl -u user:password123 https://api.example.com/v1",
+      "/usr/bin/curl -u user:[redacted] https://api.example.com/v1",
+    ],
+    [
+      'curl "https://example.com/a;b" -u user:password123',
+      'curl "https://example.com/a;b" -u user:[redacted]',
+    ],
     // env assignment + JSON request body.
     [
       "export API_KEY=sk-abcdefghij0123456789 && curl https://x",
@@ -429,6 +535,84 @@ describe("redactDangerousCommand (secrets never reach the store)", () => {
     [
       `curl -X POST -d '{"token":"abc123","name":"bob"}' https://api/x`,
       `curl -X POST -d '{"token":"[redacted]","name":"bob"}' https://api/x`,
+    ],
+    // Shell operators terminate unquoted values; they must survive so the
+    // following command is still recognized as a command boundary.
+    [
+      "deploy --token abc; curl -u user:password123 https://example.com",
+      "deploy --token [redacted]; curl -u user:[redacted] https://example.com",
+    ],
+    // Shell option spellings and nested command forms.
+    [
+      "sh -c -- 'deploy --token \"abc def\"'",
+      "sh -c -- 'deploy --token [redacted]'",
+    ],
+    [
+      "/bin/sh -c 'deploy --token \"abc def\"'",
+      "/bin/sh -c 'deploy --token [redacted]'",
+    ],
+    [
+      "bash -x -c 'deploy --token \"abc def\"'",
+      "bash -x -c 'deploy --token [redacted]'",
+    ],
+    [
+      "eval 'echo hi;' 'curl -u user:password123 https://example.com'",
+      "eval 'echo hi;' 'curl -u user:[redacted] https://example.com'",
+    ],
+    ['deploy "--token" "abc def"', "deploy --token [redacted]"],
+    [
+      'curl "--user=user:password123" https://example.com',
+      "curl --user=user:[redacted] https://example.com",
+    ],
+    // A terminal backslash in a truncated quoted value is still a value.
+    ['deploy --token "abc\\', "deploy --token [redacted]"],
+    ['curl -u "user:password123\\', 'curl -u "user:[redacted]"'],
+    // Command substitutions execute even when enclosed in double quotes.
+    [
+      'echo "$(curl -u user:password123 https://example.com)"',
+      'echo "$(curl -u user:[redacted] https://example.com)"',
+    ],
+    [
+      String.raw`echo "$(deploy --token \"abc def\")"`,
+      'echo "$(deploy --token [redacted])"',
+    ],
+    [
+      "result=$(curl -u user:password123 https://example.com)",
+      "result=$(curl -u user:[redacted] https://example.com)",
+    ],
+    [
+      "if curl -u user:password123 https://example.com; then echo ok; fi",
+      "if curl -u user:[redacted] https://example.com; then echo ok; fi",
+    ],
+    // Single-quoted backslashes are literal and must not grow on each pass.
+    ["curl -u 'u\\s:p' https://x", "curl -u 'u\\s:[redacted]' https://x"],
+    // A substitution used as a credential is itself secret material.
+    ["deploy --token $(echo s3cr3t)", "deploy --token [redacted]"],
+    ["deploy --token `echo s3cr3t`", "deploy --token [redacted]"],
+    [
+      "curl -u user:$(echo password123) https://example.com",
+      "curl -u user:[redacted] https://example.com",
+    ],
+    [
+      "curl https://user:$(echo urlpass123)@example.com/v1",
+      "curl https://user:[redacted]@example.com/v1",
+    ],
+    // Quotes can be concatenated inside an option name, and shell quote
+    // removal also applies to backslash and ANSI-C spellings.
+    ["deploy --to''ken=s3cr3t", "deploy --token=[redacted]"],
+    ["deploy --to''ken=\"abc def\"", "deploy --token=[redacted]"],
+    [String.raw`deploy --to\ken abc123`, "deploy --token [redacted]"],
+    ["deploy $'--token' abc123", "deploy --token [redacted]"],
+    ["deploy $'--to\\x6b''en' abc123", "deploy --token [redacted]"],
+    ['export "API_KEY"=abc123', "export API_KEY=[redacted]"],
+    [String.raw`export API\_KEY=abc123`, "export API_KEY=[redacted]"],
+    [
+      'curl "https://user:pass word@example.com/v1"',
+      'curl "https://user:[redacted]@example.com/v1"',
+    ],
+    [
+      'echo "x"; curl "https://user:pass word@example.com/v1"',
+      'echo "x"; curl "https://user:[redacted]@example.com/v1"',
     ],
     // generic long-token heuristic: 4 chars of identity, nothing readable.
     [
@@ -450,7 +634,14 @@ describe("redactDangerousCommand (secrets never reach the store)", () => {
     "ls",
     "gh auth token",
     "docker login -u me --password-stdin",
+    "echo curl -u user:password123",
+    'echo "x; curl -u user:password123"',
+    "echo sh -c 'curl -uuser:password123 https://example.com'",
+    "echo \"sh -c 'curl -uuser:password123 https://example.com'\"",
+    'echo "curl -HAuthorization:Bearer secret123"',
+    'git commit -m "see https://user:password@example.com"',
     "git commit -m 'update credentials docs'",
+    "git commit -m \"update --token 'abc def' docs\"",
     "rm -rf " + "build/".repeat(40),
   ];
   for (const cmd of untouched) {
@@ -468,6 +659,34 @@ describe("redactDangerousCommand (secrets never reach the store)", () => {
       const once = redactDangerousCommand(input);
       expect(redactDangerousCommand(once)).toBe(once);
     }
+  });
+
+  it("stays idempotent when a large malformed command needs another pass", () => {
+    const input = '-Hpassword "|" :password123' + " ".repeat(5000);
+    const once = redactDangerousCommand(input);
+    expect(once).not.toContain("password123");
+    expect(redactDangerousCommand(once)).toBe(once);
+  });
+
+  it("handles repeated empty quote pairs without changing them", () => {
+    const input = '""'.repeat(10000);
+    expect(redactDangerousCommand(input)).toBe(input);
+  });
+
+  it("does not repeatedly rescan unchanged nested substitutions", () => {
+    let input = 'echo "x"';
+    for (let i = 0; i < 20; i++) input = `$(${input})`;
+    const once = redactDangerousCommand(input);
+    expect(once).toBe(input);
+    expect(redactDangerousCommand(once)).toBe(once);
+  });
+
+  it("does not exponentially re-escape malformed nested substitutions", () => {
+    const input =
+      'secret123{token:"abc123"}"$(curl sh -c "`password123https://user:pass@example.com$(echo x)"&&then && )|--token ';
+    const once = redactDangerousCommand(input);
+    expect(once.length).toBeLessThan(1000);
+    expect(redactDangerousCommand(once)).toBe(once);
   });
 
   it("recordDangerousCall stores the REDACTED text in lastCommand AND recent[].command", async () => {
@@ -488,6 +707,171 @@ describe("redactDangerousCommand (secrets never reach the store)", () => {
     // also reach the fleet web UI through this same record).
     expect(readFileSync(dangerousCallsStatePath(), "utf-8")).not.toContain(
       "sk-secretvalue",
+    );
+  });
+
+  it("persists redacted chained, nested, quoted, and substituted credentials", async () => {
+    const commands = [
+      "deploy --token abc; curl -u user:password123 https://example.com",
+      "sh -c -- 'deploy --token \"abc def\"'",
+      "eval 'echo hi;' 'curl -u user:password123 https://example.com'",
+      'deploy "--token" "quoted-secret value"',
+      "deploy --to''ken=s3cr3t",
+      "deploy --token $(echo s3cr3t)",
+      "curl -u user:$(echo password123) https://example.com",
+      "curl https://user:$(echo urlpass123)@example.com/v1",
+      'deploy --token "terminal-secret\\',
+    ];
+    for (let i = 0; i < commands.length; i++) {
+      await recordDangerousCall({
+        sessionId: `redactor-${i}`,
+        command: commands[i],
+        decision: "approved",
+      });
+    }
+    const raw = readFileSync(dangerousCallsStatePath(), "utf-8");
+    for (const secret of [
+      "password123",
+      "abc def",
+      "quoted-secret",
+      "s3cr3t",
+      "urlpass123",
+      "terminal-secret",
+    ])
+      expect(raw).not.toContain(secret);
+    expect(raw).toContain("--token");
+  });
+
+  it("keeps all three new credential forms out of the persisted record", async () => {
+    await recordDangerousCall({
+      sessionId: "s1",
+      command:
+        'deploy --token "abc def" && curl -u user:password123 https://url-user:urlpass123@example.com/v1',
+      decision: "approved",
+    });
+    const raw = readFileSync(dangerousCallsStatePath(), "utf-8");
+    for (const secret of ["abc def", "password123", "urlpass123"])
+      expect(raw).not.toContain(secret);
+    expect(raw).toContain("--token");
+    expect(raw).toContain("-u user:");
+    expect(raw).toContain("https://url-user:");
+  });
+
+  it("persists no raw credentials for decoded names and quoted URL userinfo", async () => {
+    const commands = [
+      [String.raw`deploy --to\ken abc123`, "abc123"],
+      ["deploy $'--token' abc456", "abc456"],
+      ['export "API_KEY"=abc789', "abc789"],
+      ['curl "https://user:pass word@example.com/v1"', "pass word"],
+    ] as const;
+    for (let i = 0; i < commands.length; i++) {
+      const [command] = commands[i];
+      const result = await recordDangerousCall({
+        sessionId: `decoded-${i}`,
+        command,
+        decision: "approved",
+      });
+      expect(result.ok).toBe(true);
+    }
+    const raw = readFileSync(dangerousCallsStatePath(), "utf-8");
+    for (const [, secret] of commands) expect(raw).not.toContain(secret);
+    expect(raw).toContain("--token");
+    expect(raw).toContain("API_KEY");
+    expect(raw).toContain("https://user:");
+  });
+
+  it("redacts all three credential forms before the display cap can cut them", async () => {
+    const cases = [
+      {
+        head: "deploy",
+        tail: '--token "abc def ghijklmnopqrstuvwxyz"',
+        secret: "abc def",
+      },
+      {
+        head: "deploy",
+        tail: '--token "abc def ghijklmnopqrstuvwxyz',
+        secret: "abc def",
+      },
+      {
+        head: "curl",
+        tail: '-u "user:password123 with spaces"',
+        secret: "password123",
+      },
+      {
+        head: "curl",
+        tail: "https://url-user:urlpass123@example.com/v1",
+        secret: "urlpass123",
+      },
+      {
+        head: "curl",
+        tail: "-HAuthorization:Bearer secret123 https://example.com",
+        secret: "secret123",
+      },
+      {
+        head: "curl",
+        tail: 'https://url-user:"urlpass 123"@example.com/v1',
+        secret: "urlpass 123",
+      },
+      {
+        head: "curl",
+        tail: '"https://user:pass word@example.com/v1"',
+        secret: "pass word",
+      },
+      {
+        head: "sh -c",
+        tail: `'deploy --token "abc def ghijklmnopqrstuvwxyz"'`,
+        secret: "abc def",
+      },
+    ];
+    for (const { head, tail, secret } of cases) {
+      // Put the value five characters before the cap. Cap-first would leave
+      // an unterminated quote (or no trailing @), exposing those five chars.
+      const offset = tail.indexOf(secret);
+      const spaces = Math.max(
+        0,
+        DANGEROUS_COMMAND_MAX_CHARS - 5 - head.length - 1 - offset,
+      );
+      const command = `${head}${" ".repeat(spaces)} ${tail}`;
+      await recordDangerousCall({ sessionId: "s1", command, decision: "x" });
+      const raw = readFileSync(dangerousCallsStatePath(), "utf-8");
+      expect(raw).not.toContain(secret);
+      expect(raw).not.toContain(secret.slice(0, 5));
+      const rec = readRaw().records[0] as Record<string, unknown>;
+      expect((rec.lastCommand as string).length).toBeLessThanOrEqual(
+        DANGEROUS_COMMAND_MAX_CHARS,
+      );
+    }
+  });
+
+  it("bounds deeply nested substitutions through the real record path", () => {
+    const moduleUrl = new URL("./dangerous-calls.mjs", import.meta.url).href;
+    const script = [
+      `import { recordDangerousCall } from ${JSON.stringify(moduleUrl)};`,
+      "const quote = String.fromCharCode(34);",
+      "let command = 'deploy --token \"abc def\"';",
+      'for (let i = 0; i < 40; i++) command = quote + "$(" + command + ")" + quote;',
+      'const result = await recordDangerousCall({ sessionId: "nested-heap", command, decision: "approved" });',
+      'if (!result.ok) throw new Error("record failed");',
+    ].join("\n");
+    const child = spawnSync(
+      process.execPath,
+      ["--max-old-space-size=512", "--input-type=module", "-e", script],
+      {
+        env: {
+          ...process.env,
+          PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+        },
+        encoding: "utf8",
+        timeout: 30_000,
+      },
+    );
+    expect(child.error).toBeUndefined();
+    expect(child.status).toBe(0);
+    const raw = readFileSync(dangerousCallsStatePath(), "utf-8");
+    expect(raw).not.toContain("abc def");
+    const rec = readRaw().records[0] as Record<string, unknown>;
+    expect((rec.lastCommand as string).length).toBeLessThanOrEqual(
+      DANGEROUS_COMMAND_MAX_CHARS,
     );
   });
 

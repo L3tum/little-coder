@@ -166,11 +166,13 @@ function makeTerminals({ agentDir, log, captureStdout = false }) {
 function makeLifecycle({ tmp, harness, killAll, watchdogMs, onWatchdog }) {
   const { log, fail, isFailed } = harness;
   const finish = () => {
-    log(isFailed() ? "RESULT: FAIL" : "RESULT: PASS");
+    const failed = isFailed();
+    log(failed ? "RESULT: FAIL" : "RESULT: PASS");
     killAll();
     setTimeout(() => {
-      rmSync(tmp, { recursive: true, force: true });
-      process.exit(isFailed() ? 1 : 0);
+      if (!failed) rmSync(tmp, { recursive: true, force: true });
+      else log(`temporary files retained at ${tmp}`);
+      process.exit(failed ? 1 : 0);
     }, 500);
   };
   process.on("SIGINT", () => {
@@ -204,8 +206,20 @@ const { terminals, spawnTerminal, killAll } = makeTerminals({
   captureStdout: true,
 });
 
-function typeInto(t, text) {
-  t.handle.proc.stdin.write(text + "\r");
+async function typeInto(t, text, typescript) {
+  // Pi can open an extension selector while extensions finish starting.
+  // Cancel it with the selector's Escape binding, then wait for the editor
+  // to be ready before typing. The retry is bounded so a genuinely broken
+  // TUI still fails the gate instead of hanging forever.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    t.handle.proc.stdin.write("\x1b");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    t.handle.proc.stdin.write(text);
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    t.handle.proc.stdin.write("\r");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    if (/web UI enabled/.test(readFileText(typescript))) return;
+  }
 }
 
 /** Discover the pi pid for a terminal from the fleet state (by cwd). */
@@ -273,7 +287,7 @@ async function main() {
   pass("dashboard HTML served");
 
   // /web-ui status typed into the PTY → notification in the typescript.
-  typeInto(a, "/web-ui status");
+  await typeInto(a, "/web-ui status", tsA);
   const statusShown = await until(
     async () => /web UI enabled/.test(readFileText(tsA)),
     15_000,

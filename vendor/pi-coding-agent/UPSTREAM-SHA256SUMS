@@ -1,0 +1,5 @@
+# SHA-256 manifest of the PRISTINE upstream @earendil-works/pi-coding-agent
+# 0.85.1 files vendored here. Paths are relative to vendor/pi-coding-agent/.
+# The runtime chunk below was formatted and locally patched after import; this
+# hash describes the pristine npm file, not the vendored working copy.
+3d8b2dec97ff9fe4cabef1c69899b00cb8257c625fb0f66c52f4d9914a6b4232  dist/bundle/chunks/chunk-JVUZSMYM.js

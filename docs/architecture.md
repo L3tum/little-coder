@@ -42,8 +42,11 @@ Shared utilities that are used by multiple extensions belong under `.pi/extensio
 - discovers labeled issues and PRs,
 - checks model availability before spawning work,
 - checks out worktrees under the configured workdir,
-- runs a subagent through `.pi/extensions/subagent/runner.ts`,
+- runs a subagent through `.pi/extensions/_shared/delegation/runner.ts`,
 - posts plans, execution summaries, PR reviews, and state-label transitions.
+
+The `.pi/extensions/subagent/runner.ts` path remains only as a compatibility
+re-export wrapper for existing consumers.
 
 The issue-agent uses labels as its durable state machine. Global in-process variables are used only for the currently running queue loop and active work item.
 
@@ -114,7 +117,7 @@ Memory and long-lived processes are governed there:
 
 - **Per-process heap cap**: the launcher prepends
   `--max-old-space-size=<N>` to the child pi argv, and the subagent runner
-  does the same for every delegated child (`.pi/extensions/subagent/runner.ts`).
+  does the same for every delegated child (`.pi/extensions/_shared/delegation/runner.ts`).
   Both resolve through the SAME shared policy module
   (`.pi/extensions/_shared/process-policy.mjs`, re-exported by
   `bin/launcher-helpers.mjs`), so no extension layer imports from `bin/`.
@@ -231,7 +234,8 @@ childIds: WeakMap}`), so the preload, every extension, and `/memory` see ONE
 Benchmark integration lives under `benchmarks/`.
 
 - Python adapters spawn pi in RPC mode.
-- `benchmarks/test_rpc_client.py` is an optional Python/pytest smoke suite for RPC startup and extension propagation.
+- The Python/pytest benchmark suite covers RPC startup, extension propagation,
+  and GAIA scorer behavior; `npm run test:py` runs the full `benchmarks/` suite.
 - Benchmark-specific profile overrides are stored in `.pi/settings.json` and implemented by `benchmark-profiles`.
 
 ## Postinstall patches
@@ -271,8 +275,8 @@ npm run typecheck
 node bin/little-coder.mjs --help
 ```
 
-The optional Python benchmark smoke tests require `pytest`:
+The Python benchmark tests require `pytest` and run as the full benchmarks suite:
 
 ```sh
-python3 -m pytest benchmarks/test_rpc_client.py -q
+npm run test:py
 ```

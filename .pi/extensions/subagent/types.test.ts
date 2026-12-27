@@ -14,7 +14,7 @@ import {
   isResultSuccess,
   normalizeCompletedResult,
   toPhaseOutcome,
-} from "./types.js";
+} from "../_shared/delegation/types.js";
 
 // ---------------------------------------------------------------------------
 // Helpers for building test results

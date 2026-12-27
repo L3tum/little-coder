@@ -4,7 +4,7 @@
  * Runs a question (plus optional context) against the configured advisor
  * model as an ISOLATED one-shot child pi process and returns its answer as
  * plain text. The child is spawned through the subagent extension's curated
- * public API (../subagent/api.js → runner runAgent) — the same machinery
+ * public API (../_shared/delegation/api.js → runner runAgent) — the same machinery
  * that powers /subagent and the programmatic pipelines: one-shot `-p`
  * `--mode json` spawn, `--model <advisor>` override, `--tools` allowlist
  * restriction, machine-wide concurrency slot, transient-error retry, temp
@@ -27,7 +27,7 @@ import {
   runAgent,
   type AgentConfig,
   type SingleResult,
-} from "../subagent/api.js";
+} from "../_shared/delegation/api.js";
 
 /** The advisor child's name in delegation plumbing (env stack, logs). */
 export const ADVISOR_AGENT_NAME = "advisor";
@@ -35,7 +35,7 @@ export const ADVISOR_AGENT_NAME = "advisor";
 /**
  * Read-only toolset for the advisor child — DERIVED from the subagent
  * extension's exported READ_ONLY_TOOLS (subagent/agents.ts, surfaced through
- * the curated barrel ../subagent/api.js), i.e. the SAME allowlist the
+ * the curated barrel ../_shared/delegation/api.js), i.e. the SAME allowlist the
  * read-only built-in agents run with: no bash, no write/edit/delete, no
  * subagent delegation. websearch/webfetch stay in: an advisor asked about
  * external library behavior must be able to check the docs.

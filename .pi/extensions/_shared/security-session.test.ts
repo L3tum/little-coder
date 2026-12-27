@@ -11,12 +11,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 import {
   clearSecuritySessionOverrides,
   consumeGateApproval,
@@ -40,15 +42,125 @@ function withAgentDir(fn) {
   }
 }
 
+async function withAgentDirAsync(fn) {
+  const dir = mkdtempSync(join(tmpdir(), "ss-agent-async-"));
+  const prev = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    return await fn(dir);
+  } finally {
+    if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+// Eval workers keep the regression self-contained in this focused test file.
+// They start together on a SharedArrayBuffer barrier, then perform disjoint
+// read-modify-write updates in separate module isolates.
+const concurrentWorkerSource = `
+const { parentPort, workerData } = require("node:worker_threads");
+(async () => {
+  process.env.PI_CODING_AGENT_DIR = workerData.agentDir;
+  const store = await import(workerData.moduleUrl);
+  parentPort.postMessage({ type: "ready" });
+  Atomics.wait(workerData.gate, 1, 0);
+  const results = [];
+  for (let index = 0; index < workerData.writesPerWorker; index++) {
+    const command = "worker-" + workerData.workerId + "-" + index;
+    results.push(store.writeSecuritySessionOverrides(workerData.sessionId, {
+      prefixes: { [command]: "allow" },
+      exactPrefixes: { [command]: true },
+    }));
+  }
+  parentPort.postMessage({ type: "done", results });
+})().catch((error) => {
+  parentPort.postMessage({ type: "error", error: String(error) });
+});
+`;
+
+async function runConcurrentWorkerWrites(
+  agentDir,
+  sessionId,
+  workerCount,
+  writesPerWorker,
+) {
+  const gate = new Int32Array(new SharedArrayBuffer(8));
+  const moduleUrl = new URL("./security-session.mjs", import.meta.url).href;
+  const handles = [];
+  try {
+    for (let workerId = 0; workerId < workerCount; workerId++) {
+      const ready = deferred();
+      const done = deferred();
+      const worker = new Worker(concurrentWorkerSource, {
+        eval: true,
+        workerData: {
+          agentDir,
+          sessionId,
+          workerId,
+          writesPerWorker,
+          moduleUrl,
+          gate,
+        },
+      });
+      handles.push({ worker, ready, done });
+      worker.on("message", (message) => {
+        if (message.type === "ready") ready.resolve();
+        else if (message.type === "done") done.resolve(message.results);
+        else if (message.type === "error") {
+          const error = new Error(message.error);
+          ready.reject(error);
+          done.reject(error);
+        }
+      });
+      worker.on("error", (error) => {
+        ready.reject(error);
+        done.reject(error);
+      });
+    }
+    await Promise.all(handles.map((handle) => handle.ready.promise));
+    Atomics.store(gate, 1, 1);
+    Atomics.notify(gate, 1);
+    const batches = await Promise.all(
+      handles.map((handle) => handle.done.promise),
+    );
+    return batches.flat();
+  } finally {
+    await Promise.all(handles.map((handle) => handle.worker.terminate()));
+  }
+}
+
 const overrideFile = (agentDir, id) =>
   join(agentDir, "security-session", `${sanitizeSecurityId(id)}.json`);
 const approvalFile = (agentDir, id) =>
   join(agentDir, "security-approval", `${sanitizeSecurityId(id)}.json`);
 
 describe("sanitizeSecurityId", () => {
-  it("keeps [A-Za-z0-9._-] and replaces everything else with '-'", () => {
+  it("keeps safe ids verbatim and hashes ids whose characters were replaced", () => {
     expect(sanitizeSecurityId("abc-123_XY.z")).toBe("abc-123_XY.z");
-    expect(sanitizeSecurityId("a/b c$d")).toBe("a-b-c-d");
+    expect(sanitizeSecurityId("a/b c$d")).toMatch(/^a-b-c-d-h-[0-9a-f]{16}$/);
+  });
+
+  it("does not collide when different ids sanitize to the same string", () => {
+    const ids = ["a/b", "a\\b", "a?b", "\uD800", "\uDC00"];
+    const names = ids.map((id) => sanitizeSecurityId(id));
+    expect(new Set(names).size).toBe(ids.length);
+    for (const name of names) expect(name).toMatch(/-h-[0-9a-f]{16}$/);
+
+    // A safe id deliberately equal to a generated name is reserved too.
+    const generated = sanitizeSecurityId("a/b");
+    expect(generated).not.toBeNull();
+    expect(sanitizeSecurityId(generated!)).not.toBe(generated);
   });
 
   it("falls back to a sha256-based name for overlong ids (distinct ids stay distinct)", () => {
@@ -94,6 +206,188 @@ describe("session override store (read/write/clear)", () => {
     });
   });
 
+  it("round-trips exact command markers and clears them on prefix updates", () => {
+    withAgentDir(() => {
+      const command = "curl -s https://api.example.com";
+      expect(
+        writeSecuritySessionOverrides("exact-1", {
+          prefixes: { [command]: "allow", "mkdir ": "allow" },
+          exactPrefixes: { [command]: true },
+        }),
+      ).toBe(true);
+      expect(readSecuritySessionOverrides("exact-1")).toEqual({
+        prefixes: { [command]: "allow", "mkdir ": "allow" },
+        exactPrefixes: { [command]: true },
+      });
+
+      // A user prefix update without an exact marker turns the entry back
+      // into an ordinary word-boundary prefix; unrelated entries survive.
+      expect(
+        writeSecuritySessionOverrides("exact-1", {
+          prefixes: { [command]: "allow" },
+        }),
+      ).toBe(true);
+      expect(readSecuritySessionOverrides("exact-1")).toEqual({
+        prefixes: { [command]: "allow", "mkdir ": "allow" },
+      });
+    });
+  });
+
+  it("keeps unrelated exact approvals during partial and per-entry writes", () => {
+    withAgentDir(() => {
+      const first = "sleep 0";
+      const second = "mkdir ";
+      expect(
+        writeSecuritySessionOverrides("exact-2", {
+          prefixes: { [first]: "allow", [second]: "allow" },
+          exactPrefixes: { [first]: true, [second]: true },
+        }),
+      ).toBe(true);
+      // An unrelated policy update must not turn either approval back into
+      // an ordinary prefix.
+      expect(writeSecuritySessionOverrides("exact-2", { python: "deny" })).toBe(
+        true,
+      );
+      expect(readSecuritySessionOverrides("exact-2")).toEqual({
+        python: "deny",
+        prefixes: { [first]: "allow", [second]: "allow" },
+        exactPrefixes: { [first]: true, [second]: true },
+      });
+      // Updating one prefix clears only that command's marker.
+      expect(
+        writeSecuritySessionOverrides("exact-2", {
+          prefixes: { [first]: "allow" },
+        }),
+      ).toBe(true);
+      expect(readSecuritySessionOverrides("exact-2")).toEqual({
+        python: "deny",
+        prefixes: { [first]: "allow", [second]: "allow" },
+        exactPrefixes: { [second]: true },
+      });
+    });
+  });
+
+  it("preserves exact overlays across ask/deny entries and blanket prefix writes", () => {
+    withAgentDir(() => {
+      const command = "printf exact-overlay";
+      expect(
+        writeSecuritySessionOverrides("exact-overlay", {
+          prefixes: { [command]: "allow" },
+          exactPrefixes: { [command]: true },
+        }),
+      ).toBe(true);
+
+      for (const policy of ["ask", "deny"] as const) {
+        expect(
+          writeSecuritySessionOverrides("exact-overlay", {
+            prefixes: { [command]: policy },
+          }),
+        ).toBe(true);
+        expect(readSecuritySessionOverrides("exact-overlay")).toEqual({
+          prefixes: { [command]: policy },
+          exactPrefixes: { [command]: true },
+        });
+      }
+
+      // Blanket strings do not erase overlays, and replacing that blanket
+      // with an ask/deny entry preserves them as well.
+      expect(
+        writeSecuritySessionOverrides("exact-overlay", { prefixes: "deny" }),
+      ).toBe(true);
+      expect(
+        readSecuritySessionOverrides("exact-overlay")?.exactPrefixes,
+      ).toEqual({ [command]: true });
+      expect(
+        writeSecuritySessionOverrides("exact-overlay", {
+          prefixes: { [command]: "ask" },
+        }),
+      ).toBe(true);
+      expect(readSecuritySessionOverrides("exact-overlay")).toEqual({
+        prefixes: { [command]: "ask" },
+        exactPrefixes: { [command]: true },
+      });
+    });
+  });
+
+  it("applies same-call exact markers on blanket and ask/deny prefix writes", () => {
+    withAgentDir(() => {
+      const command = "printf same-call-overlay";
+      const session = "exact-same-call";
+      expect(
+        writeSecuritySessionOverrides(session, {
+          prefixes: { [command]: "ask" },
+          exactPrefixes: { [command]: true },
+        }),
+      ).toBe(true);
+      expect(readSecuritySessionOverrides(session)).toEqual({
+        prefixes: { [command]: "ask" },
+        exactPrefixes: { [command]: true },
+      });
+
+      // Clear only the overlay, then supply it together with a blanket.
+      expect(
+        writeSecuritySessionOverrides(session, { exactPrefixes: null }),
+      ).toBe(true);
+      expect(
+        writeSecuritySessionOverrides(session, {
+          prefixes: "deny",
+          exactPrefixes: { [command]: true },
+        }),
+      ).toBe(true);
+      expect(readSecuritySessionOverrides(session)).toEqual({
+        prefixes: "deny",
+        exactPrefixes: { [command]: true },
+      });
+
+      // And together with a per-entry deny update.
+      expect(
+        writeSecuritySessionOverrides(session, { exactPrefixes: null }),
+      ).toBe(true);
+      expect(
+        writeSecuritySessionOverrides(session, {
+          prefixes: { [command]: "deny" },
+          exactPrefixes: { [command]: true },
+        }),
+      ).toBe(true);
+      expect(readSecuritySessionOverrides(session)).toEqual({
+        prefixes: { [command]: "deny" },
+        exactPrefixes: { [command]: true },
+      });
+    });
+  });
+
+  it("round-trips a standalone exact marker map across unrelated writes", () => {
+    withAgentDir(() => {
+      const command = "sleep 0";
+      expect(
+        writeSecuritySessionOverrides("exact-3", {
+          exactPrefixes: { [command]: true },
+        }),
+      ).toBe(true);
+      expect(readSecuritySessionOverrides("exact-3")).toEqual({
+        exactPrefixes: { [command]: true },
+      });
+      expect(writeSecuritySessionOverrides("exact-3", { python: "deny" })).toBe(
+        true,
+      );
+      expect(readSecuritySessionOverrides("exact-3")).toEqual({
+        python: "deny",
+        exactPrefixes: { [command]: true },
+      });
+      // Invalid per-entry values are skipped, not treated as a prefix
+      // replacement that would discard the standalone marker.
+      expect(
+        writeSecuritySessionOverrides("exact-3", {
+          prefixes: { invalid: "ALWAYS" },
+        }),
+      ).toBe(true);
+      expect(readSecuritySessionOverrides("exact-3")).toEqual({
+        python: "deny",
+        exactPrefixes: { [command]: true },
+      });
+    });
+  });
+
   it("merges read-modify-write: later writes keep untouched fields", () => {
     withAgentDir(() => {
       expect(writeSecuritySessionOverrides("s2", { python: "deny" })).toBe(
@@ -110,6 +404,39 @@ describe("session override store (read/write/clear)", () => {
       });
     });
   });
+
+  it("loses no disjoint entries during concurrent worker-thread RMW", async () => {
+    await withAgentDirAsync(async (agentDir) => {
+      const sessionId = "worker-rmw";
+      const workerCount = 6;
+      const writesPerWorker = 5;
+      const results = await runConcurrentWorkerWrites(
+        agentDir,
+        sessionId,
+        workerCount,
+        writesPerWorker,
+      );
+      expect(results).toHaveLength(workerCount * writesPerWorker);
+      expect(results.every((result) => result === true)).toBe(true);
+
+      const prefixes = {};
+      const exactPrefixes = {};
+      for (let workerId = 0; workerId < workerCount; workerId++) {
+        for (let index = 0; index < writesPerWorker; index++) {
+          const command = `worker-${workerId}-${index}`;
+          prefixes[command] = "allow";
+          exactPrefixes[command] = true;
+        }
+      }
+      expect(readSecuritySessionOverrides(sessionId)).toEqual({
+        prefixes,
+        exactPrefixes,
+      });
+      expect(existsSync(`${overrideFile(agentDir, sessionId)}.lock`)).toBe(
+        false,
+      );
+    });
+  }, 20_000);
 
   it("null/undefined values remove a key; an empty result deletes the file", () => {
     withAgentDir((agentDir) => {
@@ -157,23 +484,24 @@ describe("session override store (read/write/clear)", () => {
     });
   });
 
-  it("exotic ids round-trip through sanitization (colliding sanitized ids share one file)", () => {
-    withAgentDir(() => {
-      // NOTE: 'a/b' and 'a\\b' both sanitize to 'a-b' and deliberately share
-      // the same store file (the documented collision behavior — only
-      // empty/overlong ids get the hashed fallback). Writing the same policy
-      // to both keeps the round-trip meaningful.
+  it("exotic ids round-trip without sharing files after sanitization", () => {
+    withAgentDir((agentDir) => {
       const ids = ["a/b", "a\\b", "café☕", "###"];
-      for (const id of ids) {
-        const policy = "allow";
-        expect(writeSecuritySessionOverrides(id, { prefixes: policy })).toBe(
-          true,
-        );
+      const policies = ["allow", "deny", "ask", "deny"] as const;
+      for (const [index, id] of ids.entries()) {
+        expect(
+          writeSecuritySessionOverrides(id, { prefixes: policies[index] }),
+        ).toBe(true);
       }
-      for (const id of ids)
+      for (const [index, id] of ids.entries())
         expect(readSecuritySessionOverrides(id)).toEqual({
-          prefixes: "allow",
+          prefixes: policies[index],
         });
+      expect(
+        readdirSync(join(agentDir, "security-session")).filter((entry) =>
+          entry.endsWith(".json"),
+        ),
+      ).toHaveLength(ids.length);
     });
   });
 
@@ -243,6 +571,39 @@ describe("session override store (read/write/clear)", () => {
         paths: { "/a": "ask", "/b": "deny", "/c": "allow" },
         prefixes: { make: "deny" },
       });
+    });
+  });
+
+  it("round-trips __proto__ keys in per-entry and exact-prefix dictionaries", () => {
+    withAgentDir(() => {
+      const id = "proto-keys";
+      expect(
+        writeSecuritySessionOverrides(id, {
+          prefixes: { safe: "deny" },
+          exactPrefixes: { safe: true },
+        }),
+      ).toBe(true);
+      const update = JSON.parse(
+        '{"prefixes":{"__proto__":"allow","other":"ask"},"exactPrefixes":{"__proto__":true,"other":true}}',
+      );
+      expect(writeSecuritySessionOverrides(id, update)).toBe(true);
+
+      const loaded = readSecuritySessionOverrides(id);
+      expect(loaded).not.toBeNull();
+      const prefixes = loaded!.prefixes as Record<string, unknown>;
+      const exact = loaded!.exactPrefixes as Record<string, unknown>;
+      expect(Object.prototype.hasOwnProperty.call(prefixes, "__proto__")).toBe(
+        true,
+      );
+      expect(prefixes.__proto__).toBe("allow");
+      expect(prefixes.safe).toBe("deny");
+      expect(prefixes.other).toBe("ask");
+      expect(Object.prototype.hasOwnProperty.call(exact, "__proto__")).toBe(
+        true,
+      );
+      expect(exact.__proto__).toBe(true);
+      expect(exact.safe).toBe(true);
+      expect(exact.other).toBe(true);
     });
   });
 
@@ -380,6 +741,9 @@ describe("gate-approval markers (the double-prompt protocol)", () => {
     withAgentDir((agentDir) => {
       expect(markGateApproval("tc-1")).toBe(true);
       expect(existsSync(approvalFile(agentDir, "tc-1"))).toBe(true);
+      expect(
+        JSON.parse(readFileSync(approvalFile(agentDir, "tc-1"), "utf-8")),
+      ).toMatchObject({ toolCallId: "tc-1" });
       expect(consumeGateApproval("tc-1")).toBe(true);
       // Consumed (read + unlinked) — a second consume finds nothing.
       expect(existsSync(approvalFile(agentDir, "tc-1"))).toBe(false);
@@ -394,6 +758,24 @@ describe("gate-approval markers (the double-prompt protocol)", () => {
       // Consuming a foreign id leaves the real marker intact.
       expect(existsSync(approvalFile(agentDir, "tc-a"))).toBe(true);
       expect(consumeGateApproval("tc-a")).toBe(true);
+    });
+  });
+
+  it("rejects missing and mismatched toolCallId metadata", () => {
+    withAgentDir((agentDir) => {
+      const file = approvalFile(agentDir, "tc-metadata");
+      mkdirSync(join(agentDir, "security-approval"), { recursive: true });
+      for (const marker of [
+        { at: Date.now() }, // legacy marker: no binding
+        { toolCallId: "a-different-call", at: Date.now() },
+        {},
+      ]) {
+        writeFileSync(file, JSON.stringify(marker));
+        expect(consumeGateApproval("tc-metadata")).toBe(false);
+      }
+      // A fresh mark replaces the bad metadata and remains consumable.
+      expect(markGateApproval("tc-metadata")).toBe(true);
+      expect(consumeGateApproval("tc-metadata")).toBe(true);
     });
   });
 

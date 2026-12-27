@@ -16,8 +16,8 @@ import {
   type AgentConfig,
   type RunAgentOptions,
   type SingleResult,
-} from "../subagent/api.js";
-import { __resetSettingsCache } from "../subagent/settings.js";
+} from "../_shared/delegation/api.js";
+import { __resetSettingsCache } from "../_shared/delegation/settings.js";
 import {
   executeWorkflow,
   getActiveRun,

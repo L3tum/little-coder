@@ -144,9 +144,9 @@ describe("/away extension", () => {
     expect((await gate("ask_user")) as any).not.toContain("ask_advisor");
     setAdvisorConfiguredProbe(() => true);
     expect(((await gate("ask_user")) as any).reason).toContain("ask_advisor");
-    expect(
-      ((await gate("plannotator_submit_plan")) as any).reason,
-    ).toContain("ask_advisor");
+    expect(((await gate("plannotator_submit_plan")) as any).reason).toContain(
+      "ask_advisor",
+    );
   });
 
   it("non-interactive tools are never touched", async () => {

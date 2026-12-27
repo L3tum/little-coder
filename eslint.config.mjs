@@ -315,19 +315,6 @@ export default tseslint.config(
     languageOptions: { globals: browserGlobals },
     rules: jsRecommendedRules,
   },
-  {
-    // KNOWN BUG, handed to the owner (review M-2) — bin/ is another lane's file
-    // this session, so it is not edited here. bin/update-check.test.mjs:160
-    // calls bare `require("node:fs")` from an ESM module: that only works
-    // because vitest's vite-node injects a `require` shim into transformed
-    // modules (node_modules/vite-node/dist/client.mjs:371
-    // `require: createRequire(href)`); under plain `node` it is a
-    // ReferenceError. One-line fix: import writeFileSync from "node:fs" at the
-    // top of that file (it already imports readFileSync) and delete this block.
-    files: ["bin/update-check.test.mjs"],
-    languageOptions: { globals: { require: "readonly" } },
-  },
-
   // ── Extension-import boundary (one-time wiring from the plugin header) ──
   // Same edge policy as _shared/extension-imports.test.ts, now also enforced
   // at lint time: a production file in one extension must not import another

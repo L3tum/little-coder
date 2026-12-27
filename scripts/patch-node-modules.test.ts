@@ -67,6 +67,45 @@ describe("applyPostinstallPatches failure handling", () => {
     expect(stderrOutput).toContain("fake pkg marker");
   });
 
+  it("fails when a required target file is missing", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const root = makeTempRoot("const OLD = 1;\n");
+    rmSync(join(root, "node_modules", "fake-pkg", "file.js"));
+
+    const result = applyPostinstallPatches(
+      root,
+      [{ ...fakePatch, required: true }],
+      [],
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.entries[0].state).toBe("failed");
+    expect(result.summary).toEqual({ failed: 1 });
+    expect(errorSpy.mock.calls.flat().join(" ")).toContain(
+      "required target file not found",
+    );
+  });
+
+  it("fails when a required dynamic target cannot be resolved", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const root = makeTempRoot("const OLD = 1;\n");
+    const requiredDynamicPatch = {
+      ...fakePatch,
+      required: true,
+      resolvePath: () => null,
+    };
+
+    const result = applyPostinstallPatches(root, [requiredDynamicPatch], []);
+
+    expect(result.ok).toBe(false);
+    expect(result.entries[0].state).toBe("failed");
+    expect(result.failed.map((f: { name: string }) => f.name)).toContain(
+      fakePatch.name,
+    );
+  });
+
   it("returns ok=true and rewrites the file when oldText matches", () => {
     const root = makeTempRoot("const OLD = 1;\n");
 

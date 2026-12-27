@@ -7,7 +7,7 @@
  * definition core lives in _shared/workflow-def, the threading primitives in
  * _shared/threading, and the crash-visibility ledger in
  * _shared/delegation-log). The runner deliberately imports the subagent
- * extension ONLY through its curated public barrel (../subagent/api.js) and
+ * extension ONLY through its curated public barrel (../_shared/delegation/api.js) and
  * the _shared leaf modules — it has NO deep import into mode-commands, so
  * the cross-extension boundary stays one reviewable list.
  *
@@ -38,7 +38,7 @@ import {
   CUSTOM_TYPE_WORKFLOW_RUN_STATE,
   ensureDelegationDir,
   makeRunId,
-  safeFilePart,
+  resolveRunDirectoryByRunId,
   writePhaseOutput,
   writeRunState,
   type RunState,
@@ -79,7 +79,7 @@ import {
   type RunAgentOptions,
   type SingleResult,
   type SubagentLevel,
-} from "../subagent/api.js";
+} from "../_shared/delegation/api.js";
 import {
   joinValue,
   renderTemplate,
@@ -1503,10 +1503,12 @@ export async function executeWorkflow(
         "",
       ].join("\n");
       try {
-        const runDir = join(dir, safeFilePart(runId));
-        mkdirSync(runDir, { recursive: true, mode: 0o700 });
-        resultPath = join(runDir, "result.md");
-        writeFileSync(resultPath, md, { mode: 0o600 });
+        const runDirectory = resolveRunDirectoryByRunId(dir, runId);
+        if (runDirectory) {
+          mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
+          resultPath = join(runDirectory, "result.md");
+          writeFileSync(resultPath, md, { mode: 0o600 });
+        }
       } catch {
         /* best-effort persistence */
       }

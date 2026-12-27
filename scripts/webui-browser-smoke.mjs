@@ -260,43 +260,34 @@ async function main() {
     });
     pass("auth prompt shown on load (initial ops 401)");
 
-    // submit() stores the RAW password in sessionStorage and
-    // location.reload()s — postOp then carries it in the X-Web-UI-Password
-    // header and the server re-derives the PBKDF2 digest. So the
-    // deterministic wait is the reload navigation itself (armed BEFORE the
-    // click; the loopback reload is too fast for a detached-state wait on the
-    // overlay to be reliable). A fresh helper for both submits below.
-    const waitForReload = (timeoutMs) =>
-      pageB.waitForEvent("framenavigated", (f) => f === pageB.mainFrame(), {
-        timeout: timeoutMs,
-      });
-
-    // WRONG password: the reloaded page 401s again — postOp drops the stale
-    // token and re-shows the prompt with the server error.
+    // A wrong password stays on the current page and shows an inline error.
+    // The right password performs a one-shot header handshake, persists the
+    // server cookie, then reloads so the fleet can sync with that cookie.
     await pageB.fill(authInput, "totally-wrong-pass");
-    const reloadWrong = waitForReload(15000);
     await pageB.click(authBtn);
-    await reloadWrong;
-    await pageB.waitForSelector("#authOverlay", {
-      state: "visible",
-      timeout: 10000,
-    });
-    pass("wrong password → reload → auth prompt re-shown");
+    await pageB.waitForFunction(
+      () =>
+        document
+          .querySelector("#authOverlay .auth-error")
+          ?.textContent?.includes("wrong password"),
+      undefined,
+      { timeout: 10000 },
+    );
+    pass("wrong password → inline auth error without reload");
 
-    // RIGHT password: submit → reload. The fresh page's ops now carry the
-    // correct token → 200 → no prompt, and the fleet renders.
     await pageB.fill(authInput, PASSWORD);
-    const reloadRight = waitForReload(15000);
+    const reloadRight = pageB.waitForEvent(
+      "framenavigated",
+      (f) => f === pageB.mainFrame(),
+      { timeout: 15000 },
+    );
     await pageB.click(authBtn);
     await reloadRight;
-    // NEW client scheme: the browser stores the RAW password (no
-    // client-side digest) for the tab's lifetime — assert it verbatim.
     const storedPw = await pageB.evaluate(() =>
       sessionStorage.getItem("webuiAuthPassword"),
     );
-    if (storedPw === PASSWORD)
-      pass("browser stores the raw password (v2 client scheme)");
-    else fail("browser did not store the raw password: " + storedPw);
+    if (storedPw === null) pass("browser keeps no raw password in web storage");
+    else fail("browser persisted the raw password: " + storedPw);
     // Member row rendering proves the (authed) fleet.update arrived.
     await pageB.waitForSelector(memberRow, { timeout: 10000 });
     if (await pageB.$("#authOverlay")) {

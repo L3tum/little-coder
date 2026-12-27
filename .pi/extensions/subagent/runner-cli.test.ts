@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseInheritedCliArgs } from "./runner-cli.js";
+import { parseInheritedCliArgs } from "../_shared/delegation/runner-cli.js";
 
 // ---------------------------------------------------------------------------
 // parseInheritedCliArgs — system-prompt inheritance

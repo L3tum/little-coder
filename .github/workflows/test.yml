@@ -94,16 +94,10 @@ jobs:
         run: npm run lint
 
       # Python lint gate (ruff, config in ruff.toml): benchmarks/, skills/,
-      # docs/figures/. Gated alongside the JS lint above.
-      #
-      # Runs the pinned binary directly rather than `npm run lint:python`: that
-      # script is `npx ruff@latest check .`, and npm's `ruff` is an unrelated
-      # 2017 package (ES6 generators, latest 1.5.4) with no executable, so npx
-      # fails with "could not determine executable to run" — the step could never
-      # lint anything. Switch it back once package.json's `lint:python` points at
-      # a real, pinned ruff (`ruff check .`).
+      # docs/figures/. Use the same npm script locally and in CI; the Ruff
+      # installation above is pinned to ruff.toml's required-version.
       - name: Lint Python
-        run: ruff check .
+        run: npm run lint:python
 
       - name: Run web-UI child E2E
         run: node scripts/webui-child-e2e.mjs
@@ -172,14 +166,6 @@ jobs:
 
       - name: Run Python tests
         run: npm run test:py
-
-      # The GAIA scorer gates every benchmark number we publish, so its
-      # normalization/match rules are pinned here (false-positive regressions
-      # silently inflate scores — see the suite's header). Listed separately
-      # from `npm run test:py` because that script pins test_rpc_client.py
-      # and package.json is another lane's file right now.
-      - name: Run GAIA scorer tests
-        run: python -m pytest benchmarks/test_gaia_scorer.py -q
 
       - name: Run typecheck
         run: npm run typecheck

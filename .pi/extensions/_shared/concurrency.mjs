@@ -646,8 +646,13 @@ function reapDeadSlots(slots) {
   return slots.filter((s) => s && typeof s === "object" && pidAlive(s.pid));
 }
 
-/** Sleep up to `ms`; resolves `false` if `signal` aborts first. */
-function sleepAbortable(ms, signal) {
+/**
+ * Sleep up to `ms`; resolves `false` if `signal` aborts first.
+ * @param {number} ms
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<boolean>}
+ */
+export function sleepAbortable(ms, signal) {
   return new Promise((resolve) => {
     if (signal?.aborted) {
       resolve(false);

@@ -14,10 +14,12 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import {
   allAllowPrefixes,
@@ -256,6 +258,21 @@ describe("serializePrefixDoc", () => {
     });
     expect(out).toEqual({ global: { "git ": "ask" }, "/repo/a": ["make "] });
   });
+
+  it("preserves __proto__ as own prefix and repo keys", () => {
+    const doc = parsePrefixDoc(
+      JSON.parse('{"__proto__":{"__proto__":"deny","safe":"allow"}}'),
+    );
+    const out = serializePrefixDoc(doc!) as Record<
+      string,
+      Record<string, string>
+    >;
+    expect(Object.prototype.hasOwnProperty.call(out, "__proto__")).toBe(true);
+    const repo = out.__proto__;
+    expect(Object.prototype.hasOwnProperty.call(repo, "__proto__")).toBe(true);
+    expect(repo.__proto__).toBe("deny");
+    expect(repo.safe).toBe("allow");
+  });
 });
 
 describe("normalizePathPolicyKey (the single path keying rule)", () => {
@@ -270,10 +287,129 @@ describe("normalizePathPolicyKey (the single path keying rule)", () => {
     expect(normalizePathPolicyKey(cwd, "/abs/path/")).toBe("/abs/path");
   });
 
+  it("expands ~+, ~-, and ~username using cwd, OLDPWD, and userInfo", () => {
+    const cwd = "/home/u/proj";
+    const previousOldPwd = process.env.OLDPWD;
+    const info = userInfo();
+    const namedHome = (() => {
+      try {
+        for (const line of readFileSync("/etc/passwd", "utf8").split("\n")) {
+          const fields = line.split(":");
+          if (fields[0] === info.username && fields[5]) return fields[5];
+        }
+      } catch {
+        // Fall back to the platform home below.
+      }
+      return homedir();
+    })();
+    process.env.OLDPWD = "/home/u/old";
+    try {
+      expect(normalizePathPolicyKey(cwd, "~+")).toBe(cwd);
+      expect(normalizePathPolicyKey(cwd, "~+/next")).toBe(join(cwd, "next"));
+      expect(normalizePathPolicyKey(cwd, "~-")).toBe("/home/u/old");
+      expect(normalizePathPolicyKey(cwd, "~-/next")).toBe(
+        join("/home/u/old", "next"),
+      );
+
+      const named = `~${info.username}`;
+      expect(normalizePathPolicyKey(cwd, named)).toBe(namedHome);
+      expect(normalizePathPolicyKey(cwd, `${named}/secrets`)).toBe(
+        join(namedHome, "secrets"),
+      );
+    } finally {
+      if (previousOldPwd === undefined) delete process.env.OLDPWD;
+      else process.env.OLDPWD = previousOldPwd;
+    }
+  });
+
+  it("fails closed for an unknown user and missing OLDPWD", () => {
+    const previousOldPwd = process.env.OLDPWD;
+    delete process.env.OLDPWD;
+    try {
+      expect(
+        normalizePathPolicyKey(
+          "/home/u/proj",
+          "~little-coder-no-such-user-9f3c/file",
+        ),
+      ).toBeNull();
+      expect(normalizePathPolicyKey("/home/u/proj", "~-/file")).toBeNull();
+    } finally {
+      if (previousOldPwd === undefined) delete process.env.OLDPWD;
+      else process.env.OLDPWD = previousOldPwd;
+    }
+  });
+
+  it("re-reads cwd and OLDPWD for sequential expansions", () => {
+    const previousOldPwd = process.env.OLDPWD;
+    try {
+      process.env.OLDPWD = "/home/u/old-one";
+      expect(normalizePathPolicyKey("/home/u/project-one", "~+/leaf")).toBe(
+        "/home/u/project-one/leaf",
+      );
+      expect(normalizePathPolicyKey("/home/u/project-one", "~-/leaf")).toBe(
+        "/home/u/old-one/leaf",
+      );
+
+      process.env.OLDPWD = "/home/u/old-two";
+      expect(normalizePathPolicyKey("/home/u/project-two", "~+/leaf")).toBe(
+        "/home/u/project-two/leaf",
+      );
+      expect(normalizePathPolicyKey("/home/u/project-two", "~-/leaf")).toBe(
+        "/home/u/old-two/leaf",
+      );
+    } finally {
+      if (previousOldPwd === undefined) delete process.env.OLDPWD;
+      else process.env.OLDPWD = previousOldPwd;
+    }
+  });
+
+  it("preserves link/.. ordering after ~+ and ~- expansion", () => {
+    const base = realpathSync(mkTmp("tilde-dotdot"));
+    const root = join(base, "root");
+    const outside = join(base, "outside");
+    mkdirSync(root);
+    mkdirSync(outside);
+    symlinkSync(outside, join(root, "link"));
+    const previousOldPwd = process.env.OLDPWD;
+    process.env.OLDPWD = root;
+    try {
+      const suffix = "link/../outside/missing.txt";
+      const expected = join(outside, "missing.txt");
+      expect(normalizePathPolicyKey(root, `~+/${suffix}`)).toBe(expected);
+      expect(normalizePathPolicyKey(root, `~-/${suffix}`)).toBe(expected);
+    } finally {
+      if (previousOldPwd === undefined) delete process.env.OLDPWD;
+      else process.env.OLDPWD = previousOldPwd;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it("non-string / empty input → null", () => {
     expect(normalizePathPolicyKey("/cwd", "")).toBeNull();
     expect(normalizePathPolicyKey("/cwd", null)).toBeNull();
     expect(normalizePathPolicyKey("/cwd", 5)).toBeNull();
+  });
+
+  it("resolves a symlink before applying a raw .. component", () => {
+    const base = mkTmp("dotdot");
+    const root = join(base, "root");
+    const outside = join(base, "outside");
+    mkdirSync(root);
+    mkdirSync(outside);
+    symlinkSync(outside, join(root, "link"));
+    try {
+      // path.join would collapse this spelling before the helper sees it;
+      // keep the raw string so the regression exercises link/../outside.
+      const raw = `${root}/link/../outside/missing.txt`;
+      expect(normalizePathPolicyKey(root, raw)).toBe(
+        join(outside, "missing.txt"),
+      );
+      expect(normalizePathPolicyKey(root, "new/leaf.txt")).toBe(
+        join(root, "new", "leaf.txt"),
+      );
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });
 
@@ -582,6 +718,189 @@ describe("session per-entry scopes (paths/prefixes) — /insecure-session store"
         prefix: "npm run test ",
         source: "session",
       });
+    });
+    cleanup();
+  });
+
+  it("prefixes: dangerous_tool exact markers do not change user prefix behavior", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      const approved = "sleep 0";
+      writeSecuritySessionOverrides(session, {
+        prefixes: { [approved]: "allow", "mkdir ": "allow" },
+        exactPrefixes: { [approved]: true },
+      });
+      const { prefixSources } = loadSecurityViews(projectCwd, session);
+      expect(prefixSources.exactPrefixes).toEqual(new Set([approved]));
+      const walk = (segment) =>
+        effectivePrefixPolicyForSources(segment, prefixSources);
+      expect(walk(approved)).toEqual({
+        policy: "allow",
+        prefix: approved,
+        source: "session",
+        exact: true,
+      });
+      expect(walk("sleep 0 1")).toEqual({
+        policy: null,
+        prefix: null,
+        source: null,
+      });
+      // Ordinary user-configured prefixes still match extra arguments.
+      expect(walk("mkdir -p one two")).toEqual({
+        policy: "allow",
+        prefix: "mkdir ",
+        source: "session",
+      });
+
+      // Updating the prefix without the dangerous_tool marker removes the
+      // exactness, restoring the user's intended prefix behavior.
+      writeSecuritySessionOverrides(session, {
+        prefixes: { [approved]: "allow" },
+      });
+      const updated = loadSecurityViews(projectCwd, session).prefixSources;
+      expect(updated.exactPrefixes).toBeUndefined();
+      expect(effectivePrefixPolicyForSources("sleep 0 1", updated)).toEqual({
+        policy: "allow",
+        prefix: approved,
+        source: "session",
+      });
+    });
+    cleanup();
+  });
+
+  it("prefixes: exact approval overlays ask/deny entries and blankets without weakening siblings", () => {
+    const approved = "sleep 0";
+    for (const policy of ["ask", "deny"]) {
+      const sources = {
+        ...emptySources({
+          blanket: null,
+          entries: new Map([[approved, policy]]),
+        }),
+        exactPrefixes: new Set([approved]),
+      };
+      expect(effectivePrefixPolicyForSources(approved, sources)).toEqual({
+        policy: "allow",
+        prefix: approved,
+        source: "session",
+        exact: true,
+      });
+      expect(
+        effectivePrefixPolicyForSources(`${approved} extra`, sources),
+      ).toEqual({ policy, prefix: approved, source: "session" });
+    }
+    for (const blanket of ["ask", "deny"]) {
+      const sources = {
+        ...emptySources(blanket),
+        exactPrefixes: new Set([approved]),
+      };
+      expect(effectivePrefixPolicyForSources(approved, sources)).toEqual({
+        policy: "allow",
+        prefix: approved,
+        source: "session",
+        exact: true,
+      });
+      expect(effectivePrefixPolicyForSources("sleep 0 extra", sources)).toEqual(
+        {
+          policy: blanket,
+          prefix: null,
+          source: "session",
+        },
+      );
+    }
+  });
+
+  it("prefixes: exact-only allow entries leave strict sibling prefixes intact", () => {
+    const approved = "sleep 0";
+    const sources = {
+      ...emptySources({
+        blanket: null,
+        entries: new Map([
+          [approved, "allow"],
+          ["sleep ", "deny"],
+          ["mkdir ", "ask"],
+        ]),
+      }),
+      exactPrefixes: new Set([approved]),
+    };
+    expect(
+      effectivePrefixPolicyForSources(`${approved} extra`, sources),
+    ).toEqual({
+      policy: "deny",
+      prefix: "sleep ",
+      source: "session",
+    });
+    expect(effectivePrefixPolicyForSources("mkdir -p one", sources)).toEqual({
+      policy: "ask",
+      prefix: "mkdir ",
+      source: "session",
+    });
+  });
+
+  it("prefixes: exact raw chained commands overlay a deny blanket", () => {
+    const chain = "sleep 0 && sleep 0";
+    const sources = {
+      ...emptySources("deny"),
+      exactPrefixes: new Set([chain]),
+    };
+    expect(effectivePrefixPolicyForSources(chain, sources)).toEqual({
+      policy: "allow",
+      prefix: chain,
+      source: "session",
+      exact: true,
+    });
+    expect(effectivePrefixPolicyForSources("sleep 0", sources)).toEqual({
+      policy: "deny",
+      prefix: null,
+      source: "session",
+    });
+  });
+
+  it("prefixes: exact keys and lookups normalize leading whitespace", () => {
+    const { agentDir, projectCwd, cleanup } = sandbox();
+    withEnv(agentDir, projectCwd, () => {
+      const approved = "sleep 0";
+      writeSecuritySessionOverrides(session, {
+        prefixes: { [`  ${approved}`]: "deny" },
+        exactPrefixes: { [`  ${approved}`]: true },
+      });
+      const loaded = loadSecurityViews(projectCwd, session).prefixSources;
+      expect(loaded.exactPrefixes).toEqual(new Set([approved]));
+      expect(effectivePrefixPolicyForSources(`\t ${approved}`, loaded)).toEqual(
+        {
+          policy: "allow",
+          prefix: approved,
+          source: "session",
+          exact: true,
+        },
+      );
+      expect(
+        effectivePrefixPolicyForSources(`  ${approved} extra`, loaded),
+      ).toEqual({
+        policy: "deny",
+        prefix: approved,
+        source: "session",
+      });
+
+      writeSecuritySessionOverrides(session, {
+        prefixes: "ask",
+        exactPrefixes: { [`  ${approved}`]: true },
+      });
+      const blanket = loadSecurityViews(projectCwd, session).prefixSources;
+      expect(effectivePrefixPolicyForSources(`  ${approved}`, blanket)).toEqual(
+        {
+          policy: "allow",
+          prefix: approved,
+          source: "session",
+          exact: true,
+        },
+      );
+      expect(effectivePrefixPolicyForSources("sleep 0 extra", blanket)).toEqual(
+        {
+          policy: "ask",
+          prefix: null,
+          source: "session",
+        },
+      );
     });
     cleanup();
   });

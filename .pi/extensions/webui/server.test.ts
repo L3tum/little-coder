@@ -37,7 +37,7 @@ import {
   projectAgentsDirFor,
   readSettings,
   redactProjectAgents,
-} from "../subagent/api.ts";
+} from "../_shared/delegation/api.ts";
 
 const tmpRoots: string[] = [];
 const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -3794,9 +3794,162 @@ describe("P3 owner controls + RPC child ops", () => {
   });
 });
 
+describe("operation registry scopes", () => {
+  // This is the black-box counterpart of the registry's scope declarations:
+  // every operation must be present and must enforce the declared gate. Keep
+  // the child list in sync with CHILD_OPS; the length/uniqueness assertions
+  // below make an accidental omission or duplicate visible in this test.
+  const publicOps = [
+    "tail",
+    "untail",
+    "send",
+    "abort",
+    "compact",
+    "stream_ticket",
+  ];
+  const ownerControlOps = [
+    "owner_control",
+    "owner_models",
+    "owner_thinking",
+    "owner_tools",
+    "owner_usage",
+    "owner_commands",
+  ];
+  const ownerOps = [
+    ...ownerControlOps,
+    "workflow.validate",
+    "workflow.templates",
+    "workflow.status",
+  ];
+  const managerOps = [
+    "child_spawn",
+    "child_resume",
+    "child_prompt",
+    "child_steer",
+    "child_follow_up",
+    "child_abort",
+    "child_abort_bash",
+    "child_compact",
+    "child_set_model",
+    "child_cycle_model",
+    "child_set_thinking",
+    "child_new_session",
+    "child_switch_session",
+    "child_fork",
+    "child_clone",
+    "child_export_html",
+    "child_get_entries",
+    "child_get_tree",
+    "child_get_session_stats",
+    "child_set_session_name",
+    "child_get_session_id",
+    "child_get_commands",
+    "child_ext_pending",
+    "child_ext_response",
+    "child_close",
+    "children",
+    "dirs",
+    "add_dir",
+    "remove_dir",
+    "sessions",
+    "workflow.list",
+    "workflow.get",
+    "workflow.save",
+    "workflow.delete",
+    "workflow.agents",
+    "workflow.run",
+  ];
+  const allOps = [...publicOps, ...ownerOps, ...managerOps];
+
+  function ownerState(pid: number) {
+    return { owner: { pid, startedAt: 1, claimedAt: "t" }, members: [] };
+  }
+
+  async function post(port: number, op: string) {
+    const result = await postOpsRaw(port, { op });
+    const body = result.body as { error?: unknown };
+    return {
+      status: result.status,
+      error: typeof body.error === "string" ? body.error : "",
+    };
+  }
+
+  it("declares a scope for every op and enforces it in the dispatcher", async () => {
+    expect(allOps).toHaveLength(51);
+    expect(new Set(allOps).size).toBe(allOps.length);
+
+    // Another pid owns the fleet: every owner/manager entry fails with the
+    // existing 403, while the six formerly unguarded public ops still reach
+    // their own validation/response paths instead of becoming owner-only.
+    writeState(ownerState(999999));
+    const nonOwner = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+    });
+    try {
+      for (const op of allOps) {
+        const result = await post(nonOwner.port, op);
+        expect(result.error, `${op} must be registered`).not.toBe(
+          `unsupported op: ${op}`,
+        );
+        if (publicOps.includes(op)) {
+          expect(result.error, `${op} must remain public`).not.toBe(
+            "owner only",
+          );
+        } else {
+          expect(result.status, `${op} must require owner`).toBe(403);
+          expect(result.error, `${op} must fail closed`).toBe("owner only");
+        }
+      }
+    } finally {
+      nonOwner.close();
+    }
+
+    // A fresh server avoids the snapshot freshness cache. With the owner
+    // present but no RPC manager, manager entries must fail at the central
+    // manager gate; owner/public entries must not acquire that new gate.
+    writeState(ownerState(process.pid));
+    const ownerWithoutManager = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+    });
+    try {
+      for (const op of managerOps) {
+        const result = await post(ownerWithoutManager.port, op);
+        expect(result.status, `${op} must require the manager`).toBe(400);
+        expect(result.error, `${op} manager gate`).toMatch(
+          /child manager unavailable/,
+        );
+      }
+      // The control surface has its own fail-closed guard as well; it must
+      // survive the move into registry metadata.
+      for (const op of ownerControlOps) {
+        const result = await post(ownerWithoutManager.port, op);
+        expect(result.status, `${op} must require controls`).toBe(400);
+        expect(result.error, `${op} controls gate`).toMatch(
+          /owner controls unavailable/,
+        );
+      }
+      for (const op of [...ownerOps, ...publicOps]) {
+        const result = await post(ownerWithoutManager.port, op);
+        expect(result.error, `${op} must not require the manager`).not.toMatch(
+          /child manager unavailable/,
+        );
+        expect(result.error, `${op} must remain registered`).not.toBe(
+          `unsupported op: ${op}`,
+        );
+      }
+    } finally {
+      ownerWithoutManager.close();
+    }
+  });
+});
+
 describe("workflow ops", () => {
   /** Minimal fake rpc manager: only the surfaces the workflow.* ops
-   *  touch (listAllowedDirs, spawnChild) + the bookkeeping the op switch
+   *  touch (listAllowedDirs, spawnChild) + the bookkeeping the registry
    *  may call (listChildren/close). */
   function wfFakeMgr(
     allowed: string[],

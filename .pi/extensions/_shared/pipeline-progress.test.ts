@@ -13,7 +13,7 @@ import {
   type PipelinePhaseState,
   type ProgressTheme,
 } from "./pipeline-progress.ts";
-import type { SingleResult } from "../subagent/api.ts";
+import type { SingleResult } from "./delegation/api.ts";
 
 const FAKE_THEME: ProgressTheme = { fg: (_c, t) => t, bold: (t) => t };
 

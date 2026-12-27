@@ -47,6 +47,7 @@
 // several targets in one decision batch should call loadSecurityViews
 // ONCE and reuse the result (bounds hot-path I/O).
 
+import { lstatSync, readFileSync, readlinkSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -248,7 +249,7 @@ export function serializePrefixDoc(doc) {
     if (!scope || scope.size === 0) return [];
     const hasNonAllow = [...scope.values()].some((p) => p !== "allow");
     if (!hasNonAllow) return scopeValueToArray(scope);
-    const obj = {};
+    const obj = Object.create(null);
     for (const [prefix, policy] of scope.entries()) obj[prefix] = policy;
     return obj;
   };
@@ -259,7 +260,7 @@ export function serializePrefixDoc(doc) {
     Array.isArray(v) ? v.length > 0 : Object.keys(v).length > 0;
   const repoEntries = repos ? [...repos.entries()] : [];
   if (repoEntries.length === 0) return serializeScope(global);
-  const out = {};
+  const out = Object.create(null);
   const g = serializeScope(global);
   if (hasEntries(g)) out.global = g;
   for (const [repoKey, scope] of repoEntries) {
@@ -269,9 +270,146 @@ export function serializePrefixDoc(doc) {
   return out;
 }
 
+const MAX_SYMLINK_EXPANSIONS = 40;
+
+/** Resolve one ~username home without importing the shell scanner. */
+function homeForUser(username) {
+  try {
+    for (const line of readFileSync("/etc/passwd", "utf8").split("\n")) {
+      const fields = line.split(":");
+      if (fields[0] === username && fields[5]) return fields[5];
+    }
+  } catch {
+    // Fall through to the current user's home below.
+  }
+  try {
+    if (os.userInfo().username === username) return os.homedir();
+  } catch {
+    // An unknown user is unresolved; the policy-key wrapper fails closed.
+  }
+  throw new Error(`unknown home directory for ~${username}`);
+}
+
+/** Split an absolute (or symlink-target) path without path.resolve's
+ * lexical collapsing of `..`.  The caller supplies the root separately so
+ * a symlink target can change roots (notably on Windows). */
+function pathParts(pathname) {
+  const root = path.parse(pathname).root;
+  const separator = path.sep === "\\" ? /[\\/]+/ : "/";
+  return {
+    root,
+    components: pathname
+      .slice(root.length)
+      .split(separator)
+      .filter((component) => component.length > 0),
+  };
+}
+
 /**
- * Normalize a policy PATH KEY: expand a leading `~` (or `~/…`) to the home
- * dir, then resolve (absolute + normalized) against `cwd`. This is the
+ * Canonicalize an absolute path one component at a time.  In particular,
+ * do not call path.resolve on the raw input: `link/..` must first resolve
+ * `link`, then apply `..` to the link target.  Missing components are kept
+ * lexically so a not-yet-created final destination can still be checked.
+ */
+function canonicalizeAbsolute(pathname) {
+  const initial = pathParts(pathname);
+  let root = initial.root;
+  let current = root;
+  let pending = initial.components;
+  let expansions = 0;
+
+  while (pending.length > 0) {
+    const component = pending.shift();
+    if (component.length === 0 || component === ".") continue;
+    if (component === "..") {
+      current = current === root ? root : path.dirname(current);
+      continue;
+    }
+
+    const candidate = path.join(current, component);
+    let stats;
+    try {
+      stats = lstatSync(candidate);
+    } catch (error) {
+      // A missing suffix is normal for write targets and policy keys.  Keep
+      // processing the remaining components rather than requiring the whole
+      // destination to exist.
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+        current = candidate;
+        continue;
+      }
+      throw error;
+    }
+
+    if (!stats.isSymbolicLink()) {
+      current = candidate;
+      continue;
+    }
+
+    expansions += 1;
+    if (expansions > MAX_SYMLINK_EXPANSIONS) {
+      throw Object.assign(
+        new Error(`Too many symlink expansions: ${pathname}`),
+        { code: "ELOOP" },
+      );
+    }
+
+    const target = readlinkSync(candidate);
+    const targetParts = pathParts(target);
+    if (path.isAbsolute(target)) {
+      root = targetParts.root;
+      current = root;
+    }
+    // For a relative target, current is already the directory containing
+    // the link, which is exactly the base required for target/.. processing.
+    pending = [...targetParts.components, ...pending];
+  }
+
+  return current;
+}
+
+/**
+ * Resolve a raw path against cwd using the same component-wise rules for
+ * policy keys and workspace checks.  Leading `~`, `~/`, `~+`, `~-`, and
+ * `~username` are expanded without first collapsing any following `..`
+ * components.  Symlinks are resolved before `..`, including when the final
+ * destination does not exist yet.
+ * @throws when the path cannot be canonicalized (the policy-key wrapper
+ *   below turns that into null; workspace callers have a lexical fallback).
+ */
+export function canonicalizePath(cwd, rawPath) {
+  if (typeof rawPath !== "string") throw new TypeError("path must be a string");
+  const base = typeof cwd === "string" && cwd.length > 0 ? cwd : process.cwd();
+  const absoluteBase = path.isAbsolute(base)
+    ? base
+    : `${process.cwd()}${path.sep}${base}`;
+  let p = rawPath;
+  if (p === "~") p = os.homedir();
+  else if (p.startsWith("~/")) p = `${os.homedir()}${path.sep}${p.slice(2)}`;
+  else if (p === "~+" || p.startsWith("~+/")) {
+    p = p === "~+" ? absoluteBase : `${absoluteBase}${path.sep}${p.slice(3)}`;
+  } else if (p === "~-" || p.startsWith("~-/")) {
+    const old = process.env.OLDPWD;
+    if (!old) throw new Error("OLDPWD is not available");
+    p = p === "~-" ? old : `${old}${path.sep}${p.slice(3)}`;
+  } else {
+    const namedUser = /^~([A-Za-z0-9_.-]+)(\/.*)?$/.exec(p);
+    if (namedUser) {
+      const home = homeForUser(namedUser[1]);
+      p = namedUser[2] ? `${home}${namedUser[2]}` : home;
+    }
+  }
+
+  // Preserve the raw spelling until canonicalizeAbsolute has seen every
+  // component.  path.resolve(base, p) would incorrectly erase link/.. before
+  // the link can be resolved.
+  const raw = path.isAbsolute(p) ? p : `${absoluteBase}${path.sep}${p}`;
+  return canonicalizeAbsolute(raw);
+}
+
+/**
+ * Normalize a policy PATH KEY: expand leading `~`, `~/`, `~+`, `~-`, or
+ * `~username`, then resolve (absolute + normalized) against `cwd`. This is the
  * single keying rule shared by settings entries, session checks, and
  * write-target extraction — a lookup is exact-string on this form.
  * @returns the normalized absolute path, or null for non-string/empty
@@ -280,12 +418,7 @@ export function serializePrefixDoc(doc) {
 export function normalizePathPolicyKey(cwd, rawPath) {
   if (typeof rawPath !== "string" || rawPath.length === 0) return null;
   try {
-    let p = rawPath;
-    if (p === "~") p = os.homedir();
-    else if (p.startsWith("~/")) p = path.join(os.homedir(), p.slice(2));
-    const base =
-      typeof cwd === "string" && cwd.length > 0 ? cwd : process.cwd();
-    return path.resolve(base, p);
+    return canonicalizePath(cwd, rawPath);
   } catch {
     return null;
   }
@@ -306,6 +439,13 @@ function pathPolicyObject(value) {
       out.set(rawKey, policy);
   }
   return out;
+}
+
+// Exact approvals use the same leading-whitespace rule as session prefix
+// keys.  The gate trims command input before lookup; keeping this helper in
+// the shared resolver makes hand-built and file-backed sources agree too.
+function normalizeExactCommand(command) {
+  return typeof command === "string" ? command.trimStart() : "";
 }
 
 /**
@@ -366,6 +506,18 @@ export function loadSecurityViews(cwd, sessionId) {
     global: null,
     env,
   };
+  // dangerous_tool's "For this Session" approvals are stored as ordinary
+  // session prefix entries plus this exact-command marker set. Keep the
+  // marker separate from user-configured prefixes, which retain their
+  // normal word-boundary matching.
+  const exactPrefixes = new Set();
+  if (isPlainObject(session?.exactPrefixes)) {
+    for (const [command, exact] of Object.entries(session.exactPrefixes)) {
+      const key = normalizeExactCommand(command);
+      if (exact === true && key.length > 0) exactPrefixes.add(key);
+    }
+  }
+  if (exactPrefixes.size > 0) prefixSources.exactPrefixes = exactPrefixes;
   // True when a settings doc still carries the legacy `bash_allow` key
   // with NO usable `security.prefixes` — the gate keeps serving that doc's
   // allowlist from the legacy key (per-document fallback), so the status
@@ -448,18 +600,67 @@ export function loadSecurityViews(cwd, sessionId) {
  * "global" → env (allow only). Within every other scope the longest
  * matching prefix wins, too. `sources.session` accepts both the loaded
  * view shape ({blanket, entries} | null) and the legacy blanket string.
+ * Exact approvals are an allow overlay for the complete normalized raw
+ * command, independently of the ordinary session entry or blanket policy.
+ * A marked allow entry remains exact-only for sibling segments; marked
+ * ask/deny entries retain their ordinary word-boundary behavior. Exact
+ * matches are identified with `exact: true` so the permission gate can
+ * distinguish an off-allowlist dangerous_tool approval from an ordinary
+ * built-in safe prefix.
  * @returns {{policy: "allow"|"deny"|"ask"|null, prefix: string|null,
- *            source: "session"|"project"|"repo"|"global"|"env"|null}}
+ *            source: "session"|"project"|"repo"|"global"|"env"|null,
+ *            exact?: boolean}}
  */
 export function effectivePrefixPolicyForSources(segment, sources) {
   if (!isPlainObject(sources))
     return { policy: null, prefix: null, source: null };
-  const inScope = (map) => {
+  const normalizedSegment =
+    typeof segment === "string" ? segment.trimStart() : segment;
+  const exactSessionPrefixes = new Set();
+  const rawExactPrefixes = sources.exactPrefixes;
+  if (
+    rawExactPrefixes &&
+    (typeof rawExactPrefixes === "object" ||
+      typeof rawExactPrefixes === "function")
+  ) {
+    if (typeof rawExactPrefixes[Symbol.iterator] === "function") {
+      for (const command of rawExactPrefixes) {
+        const key = normalizeExactCommand(command);
+        if (key.length > 0) exactSessionPrefixes.add(key);
+      }
+    } else if (typeof rawExactPrefixes.has === "function") {
+      // Retain compatibility with minimal hand-built ReadonlySet-like
+      // objects. Loaded sources are real Sets and take the branch above.
+      for (const command of [normalizedSegment, segment]) {
+        if (typeof command === "string" && rawExactPrefixes.has(command)) {
+          const key = normalizeExactCommand(command);
+          if (key.length > 0) exactSessionPrefixes.add(key);
+        }
+      }
+    }
+  }
+  if (
+    typeof normalizedSegment === "string" &&
+    normalizedSegment.length > 0 &&
+    exactSessionPrefixes.has(normalizedSegment)
+  )
+    return {
+      policy: "allow",
+      prefix: normalizedSegment,
+      source: "session",
+      exact: true,
+    };
+
+  const inScope = (map, exactCommands = null) => {
     let best = null;
     if (map)
       for (const [prefix, policy] of map.entries()) {
+        // The exact overlay above handles the one approved command. Skip a
+        // marked ALLOW entry for every sibling; ask/deny entries must still
+        // participate in ordinary longest-prefix matching.
+        if (policy === "allow" && exactCommands?.has(prefix)) continue;
         if (
-          matchPolicyPrefix(segment, prefix) &&
+          matchPolicyPrefix(normalizedSegment, prefix) &&
           (!best || prefix.length > best.prefix.length)
         )
           best = { prefix, policy };
@@ -470,7 +671,7 @@ export function effectivePrefixPolicyForSources(segment, sources) {
   // longest match wins), then the blanket. Both report source "session".
   const sessionScope = normalizeSessionSources(sources.session);
   if (sessionScope) {
-    const perEntry = inScope(sessionScope.entries);
+    const perEntry = inScope(sessionScope.entries, exactSessionPrefixes);
     if (perEntry)
       return {
         policy: perEntry.policy,
@@ -494,7 +695,7 @@ export function effectivePrefixPolicyForSources(segment, sources) {
     return { policy: global.policy, prefix: global.prefix, source: "global" };
   if (Array.isArray(sources.env))
     for (const prefix of sources.env)
-      if (matchPolicyPrefix(segment, prefix))
+      if (matchPolicyPrefix(normalizedSegment, prefix))
         return { policy: "allow", prefix, source: "env" };
   return { policy: null, prefix: null, source: null };
 }

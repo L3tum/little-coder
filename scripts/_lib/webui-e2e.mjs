@@ -34,7 +34,11 @@ export function writeAgentSettings(agentDir) {
   mkdirSync(agentDir, { recursive: true });
   writeFileSync(
     join(agentDir, "settings.json"),
-    JSON.stringify({ little_coder: { web_ui: true } }),
+    JSON.stringify({
+      little_coder: { web_ui: true },
+      skipWelcome: true,
+      trust: { acceptRisk: true },
+    }),
   );
 }
 

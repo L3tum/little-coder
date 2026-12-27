@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -19,11 +20,12 @@ import {
   ensurePlannotatorLink,
   isPatchApplied,
   resolvePiBundleChunk,
+  syncPiBundleChunk,
 } from "./patch-node-modules.mjs";
 
 const root = process.cwd();
 
-/** The file a patch targets (dynamic for the pi bundle chunk patches). */
+/** The file targeted by one of the remaining exact-text patches. */
 function patchTargetFile(patch) {
   return patch.resolvePath
     ? patch.resolvePath(root)
@@ -84,6 +86,26 @@ describe("postinstall node_modules patches", () => {
     }
   });
 
+  it("keeps the pi runtime edits in the vendor tree, not the patch series", () => {
+    expect(PATCHES.some((patch) => patch.name.startsWith("pi bundle:"))).toBe(
+      false,
+    );
+    expect(PATCHES.every((patch) => patch.required)).toBe(true);
+    expect(
+      existsSync(
+        join(
+          root,
+          "vendor",
+          "pi-coding-agent",
+          "dist",
+          "bundle",
+          "chunks",
+          "chunk-JVUZSMYM.js",
+        ),
+      ),
+    ).toBe(true);
+  });
+
   it("the patched pi bundle chunk stays valid JS (syntax)", () => {
     const chunk = resolvePiBundleChunk(root);
     if (!chunk) return; // package/layout absent — nothing to check
@@ -91,6 +113,211 @@ describe("postinstall node_modules patches", () => {
     // "type": "module"): catches brace/semicolon breakage from a chunk
     // patch that text-matches but produces invalid JS.
     execFileSync(process.execPath, ["--check", chunk], { stdio: "pipe" });
+  });
+});
+
+describe("vendored pi runtime chunk synchronization", () => {
+  const anchor =
+    "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.";
+  const chunkName = "chunk-JVUZSMYM.js";
+  const hash = (text) => createHash("sha256").update(text).digest("hex");
+  const chunk = (body) =>
+    `const anchor = ${JSON.stringify(anchor)};\n${body}\n`;
+
+  function fixture(current, vendored, targetName = chunkName) {
+    const dir = mkdtempSync(join(tmpdir(), "pi-vendor-"));
+    const chunks = join(
+      dir,
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "chunks",
+    );
+    mkdirSync(chunks, { recursive: true });
+    const target = join(chunks, targetName);
+    writeFileSync(target, current);
+    const vendorDir = join(dir, "vendor", "pi-coding-agent");
+    const vendorChunks = join(vendorDir, "dist", "bundle", "chunks");
+    mkdirSync(vendorChunks, { recursive: true });
+    writeFileSync(join(vendorChunks, chunkName), vendored);
+    return {
+      dir,
+      target,
+      cleanup: () => rmSync(dir, { recursive: true, force: true }),
+    };
+  }
+
+  it("copies the vendor chunk over the known pristine npm chunk", () => {
+    const pristine = chunk("export const upstream = true;");
+    const vendored = chunk("export const littleCoder = true;");
+    const h = fixture(pristine, vendored);
+    try {
+      const result = syncPiBundleChunk(h.dir, {
+        upstreamSha256: hash(pristine),
+        legacyPatchedSha256: hash("different legacy input"),
+      });
+      expect(result.state).toBe("applied");
+      expect(readFileSync(h.target, "utf8")).toBe(vendored);
+      expect(syncPiBundleChunk(h.dir).state).toBe("no-op");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("accepts the exact minified result of the former patch series", () => {
+    const legacy = chunk("export const legacyPatch = true;");
+    const vendored = chunk("export const formattedVendor = true;");
+    const h = fixture(legacy, vendored);
+    try {
+      const result = syncPiBundleChunk(h.dir, {
+        upstreamSha256: hash("different upstream input"),
+        legacyPatchedSha256: hash(legacy),
+      });
+      expect(result.state).toBe("applied");
+      expect(readFileSync(h.target, "utf8")).toBe(vendored);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("accepts the previous formatted vendor chunk when upgrading", () => {
+    const previous = chunk("export const previousFormatted = true;");
+    const vendored = chunk("export const nextFormatted = true;");
+    const h = fixture(previous, vendored);
+    try {
+      const result = syncPiBundleChunk(h.dir, {
+        upstreamSha256: hash("different upstream input"),
+        legacyPatchedSha256: hash("different legacy input"),
+        previousFormattedSha256: hash(previous),
+      });
+      expect(result.state).toBe("applied");
+      expect(readFileSync(h.target, "utf8")).toBe(vendored);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("is a no-op when the installed chunk is already vendored", () => {
+    const vendored = chunk("export const alreadyVendored = true;");
+    const h = fixture(vendored, vendored);
+    try {
+      expect(syncPiBundleChunk(h.dir).state).toBe("no-op");
+      expect(readFileSync(h.target, "utf8")).toBe(vendored);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("fails loudly and preserves an unrecognized installed chunk", () => {
+    const current = chunk("export const localEdit = true;");
+    const vendored = chunk("export const vendored = true;");
+    const h = fixture(current, vendored);
+    try {
+      const result = syncPiBundleChunk(h.dir, {
+        upstreamSha256: hash("known upstream"),
+        legacyPatchedSha256: hash("known legacy"),
+      });
+      expect(result.state).toBe("failed");
+      expect(result.error).toMatch(/neither the known pristine/);
+      expect(readFileSync(h.target, "utf8")).toBe(current);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("fails when the vendored chunk is missing", () => {
+    const pristine = chunk("export const upstream = true;");
+    const vendored = chunk("export const vendored = true;");
+    const h = fixture(pristine, vendored);
+    try {
+      rmSync(
+        join(
+          h.dir,
+          "vendor",
+          "pi-coding-agent",
+          "dist",
+          "bundle",
+          "chunks",
+          chunkName,
+        ),
+      );
+      const result = syncPiBundleChunk(h.dir, {
+        upstreamSha256: hash(pristine),
+        legacyPatchedSha256: hash("known legacy"),
+      });
+      expect(result.state).toBe("failed");
+      expect(result.error).toMatch(/vendored chunk is missing/);
+      expect(readFileSync(h.target, "utf8")).toBe(pristine);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("requires a pi chunk rename to be reviewed instead of re-targeting", () => {
+    const pristine = chunk("export const upstream = true;");
+    const vendored = chunk("export const vendored = true;");
+    const h = fixture(pristine, vendored, "chunk-NEW.js");
+    try {
+      const result = syncPiBundleChunk(h.dir, {
+        upstreamSha256: hash(pristine),
+        legacyPatchedSha256: hash("known legacy"),
+      });
+      expect(result.state).toBe("failed");
+      expect(result.error).toMatch(/filename changed/);
+      expect(readFileSync(h.target, "utf8")).toBe(pristine);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("fails when an installed pi package has no resolvable chunk", () => {
+    const h = fixture(chunk("export const upstream = true;"), chunk("vendor"));
+    try {
+      rmSync(h.target);
+      const result = syncPiBundleChunk(h.dir);
+      expect(result.state).toBe("failed");
+      expect(result.error).toMatch(/could not be resolved/);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("skips synchronization for a partial install without pi", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-vendor-absent-"));
+    try {
+      expect(syncPiBundleChunk(dir).state).toBe("skipped-target");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("patch application edge cases", () => {
+  it("throws when oldText is missing", () => {
+    const patch = { name: "missing oldText", oldText: "old", newText: "new" };
+    expect(() => applyTextPatch("unrelated source", patch)).toThrow(
+      /missing oldText: expected text not found/,
+    );
+  });
+
+  it("returns an already-applied patch unchanged", () => {
+    const current = "before\nnew text\nafter";
+    const patch = {
+      name: "already applied",
+      oldText: "old",
+      newText: "new text",
+    };
+    expect(applyTextPatch(current, patch)).toBe(current);
+    expect(
+      applyTextPatch("marker: yes", {
+        name: "already applied marker",
+        oldText: "old",
+        newText: "new",
+        alreadyAppliedText: ["marker: yes"],
+      }),
+    ).toBe("marker: yes");
   });
 });
 

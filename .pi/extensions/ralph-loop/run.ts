@@ -73,7 +73,7 @@ import {
   toPhaseOutcome,
   type AgentConfig,
   type SingleResult,
-} from "../subagent/api.js";
+} from "../_shared/delegation/api.js";
 import { isTokenLimitError } from "../_shared/token-limit-error.ts";
 import {
   createFenceNonce,

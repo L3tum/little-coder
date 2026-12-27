@@ -117,6 +117,16 @@ export function recordDangerousCall(opts: {
   decision: string;
 }): Promise<{ ok: boolean }>;
 /**
+ * Retain a fire-and-forget state write until it settles. Called by the
+ * permission gate's markDangerousCall boundary; not a command-path await.
+ */
+export function trackDangerousCallWrite(write: Promise<unknown>): void;
+/**
+ * Wait for every tracked fire-and-forget dangerous-call write, including
+ * writes added while draining. Intended for deterministic test cleanup.
+ */
+export function drainDangerousCallWrites(): Promise<void>;
+/**
  * Lock-free snapshot read of all live records (atomic rename-based writes
  * guarantee a consistent read). Malformed / missing file → []. Never
  * throws.

@@ -17,10 +17,11 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SingleResult } from "../subagent/api.js";
+import type { SingleResult } from "../_shared/delegation/api.js";
 
-vi.mock("../subagent/api.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../subagent/api.js")>();
+vi.mock("../_shared/delegation/api.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../_shared/delegation/api.js")>();
   return {
     ...actual,
     runAgent: vi.fn(async () => ({
@@ -45,7 +46,7 @@ import {
   READ_ONLY_TOOLS,
   runAgent,
   type RunAgentOptions,
-} from "../subagent/api.js";
+} from "../_shared/delegation/api.js";
 import {
   ADVISOR_AGENT_NAME,
   ADVISOR_TOOLS,

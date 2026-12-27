@@ -53,6 +53,16 @@ describe("away-state (shared /away stance)", () => {
     expect(getAwayMode("b")).toBeNull();
   });
 
+  it("shares mode and advisor probe with an independently evaluated copy", async () => {
+    setAwayMode("fresh-copy-session", "disable");
+    setAdvisorConfiguredProbe(() => true);
+    const freshCopy = await import(
+      /* @vite-ignore */ `./away-state.mjs?fresh-copy=${process.pid}-${Date.now()}`
+    );
+    expect(freshCopy.getAwayMode("fresh-copy-session")).toBe("disable");
+    expect(freshCopy.advisorIsConfigured()).toBe(true);
+  });
+
   it("advisor probe: absent=false, true passes, broken probe=false", () => {
     expect(advisorIsConfigured()).toBe(false);
     setAdvisorConfiguredProbe(() => true);
@@ -84,9 +94,9 @@ describe("away-state (shared /away stance)", () => {
     });
 
     it("plan submit: disable sends the plan as text, pass self-approves", () => {
-      expect(awayPlanSubmitNote({ mode: "disable", advisorHint: false })).toContain(
-        "plain text",
-      );
+      expect(
+        awayPlanSubmitNote({ mode: "disable", advisorHint: false }),
+      ).toContain("plain text");
       const pass = awayPlanSubmitNote({ mode: "pass", advisorHint: true });
       expect(pass).toContain("self-approved");
       expect(pass).toContain("ask_advisor");

@@ -28,6 +28,7 @@ import {
   _getBashAllowLegacyFallbackForTests,
   _resetBashAllowMigrationStateForTests,
   _whenBashAllowMigrationSettledForTests,
+  drainDangerousCallWrites,
   migrateBashAllowToSecurityPrefixes,
   getExternalWorkspaceAccess,
   isNonTsDiagnosticCommand,
@@ -46,13 +47,14 @@ import {
   parseSandboxPolicy,
   resolveSandboxPolicies,
   resolveWorkspacePath,
+  safePrefixBoundaryNote,
   sanitizeBashAllowEntries,
   scanBashSegments,
   splitGlobalFlag,
   type SandboxPolicies,
 } from "./index.ts";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 describe("isSafeBash", () => {
   it("allows whitelisted read-only commands", () => {
@@ -126,7 +128,7 @@ describe("isSafeBash", () => {
     // a multi-line ARGUMENT inside one diagnostic is still fine
     expect(isSafeBash('npm test -- "x\ny"')).toBe(true);
   });
-  it("blocks `env`-wrapped commands (env removed from safe prefixes; printenv stays)", () => {
+  it("blocks `env`-wrapped commands and ask-gates `printenv`", () => {
     const prev = process.env.LITTLE_CODER_BASH_ALLOW;
     delete process.env.LITTLE_CODER_BASH_ALLOW;
     try {
@@ -139,10 +141,15 @@ describe("isSafeBash", () => {
         false,
       );
       expect(isSafeBash("env npx something", prefixes)).toBe(false);
-      // `printenv` (read-only, wraps nothing) stays auto-approved.
-      expect(isSafeBash("printenv", prefixes)).toBe(true);
+      // `printenv` can disclose provider API keys from the child
+      // environment, so it is no longer auto-approved.
+      expect(isSafeBash("printenv", prefixes)).toBe(false);
+      expect(isSafeBash("printenv HOME", prefixes)).toBe(false);
+      expect(
+        evaluateBashGated("printenv", prefixes, DEFAULT_SANDBOX_POLICIES).kind,
+      ).toBe("ask");
       expect(prefixes).not.toContain("env");
-      expect(prefixes).toContain("printenv");
+      expect(prefixes).not.toContain("printenv");
     } finally {
       process.env.LITTLE_CODER_BASH_ALLOW = prev;
     }
@@ -1450,7 +1457,8 @@ describe("resolveSandboxPolicies (settings + env + trust)", () => {
     delete process.env.LITTLE_CODER_SANDBOX_DANGEROUS;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await drainDangerousCallWrites();
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     if (prevPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
@@ -1464,15 +1472,9 @@ describe("resolveSandboxPolicies (settings + env + trust)", () => {
     if (prevEnvDangerous === undefined)
       delete process.env.LITTLE_CODER_SANDBOX_DANGEROUS;
     else process.env.LITTLE_CODER_SANDBOX_DANGEROUS = prevEnvDangerous;
-    // maxRetries: fire-and-forget dangerous-call store writes (the gate
-    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
-    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
-    rmSync(agentDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 30,
-    });
+    // The drain above settles fire-and-forget dangerous-call writes before
+    // the agent directory disappears.
+    rmSync(agentDir, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
@@ -1635,6 +1637,21 @@ describe("isNoopCd", () => {
     }
   });
 
+  it("resolves a symlink before a raw cd .. component", () => {
+    const base = mkdtempSync(join(tmpdir(), "pg-cd-dotdot-"));
+    const root = join(base, "root");
+    const outside = join(base, "outside");
+    mkdirSync(root);
+    mkdirSync(outside);
+    symlinkSync(outside, join(root, "link"));
+    try {
+      expect(isNoopCd("cd link/../outside", root)).toBe(false);
+      expect(isNoopCd("cd link/../root", root)).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it("returns false for non-cd commands", () => {
     expect(isNoopCd("ls -la", cwd)).toBe(false);
     expect(isNoopCd("scd foo", cwd)).toBe(false);
@@ -1704,15 +1721,127 @@ describe("workspace path helpers", () => {
       const dirLink = join(ws, "dlink");
       symlinkSync(outside, dirLink);
       expect(isWithinWorkspace(ws, join(dirLink, "secret.txt"))).toBe(false);
-      // Missing target (realpath fails) → lexical fallback: new-file writes
-      // inside the workspace keep working.
+      // A not-yet-existing leaf below the outside directory symlink must
+      // still be rejected; canonicalize the existing ancestor, not just the
+      // lexical spelling of the missing leaf.
+      expect(isWithinWorkspace(ws, join(dirLink, "new", "leaf.txt"))).toBe(
+        false,
+      );
+      // A relative symlink behind another symlinked directory must use the
+      // canonical parent. Lexically, ../nested-target would look inside ws;
+      // through alias it actually points to outside/nested-target.
+      const nestedParent = join(outside, "nested-parent");
+      mkdirSync(nestedParent);
+      const alias = join(ws, "alias");
+      symlinkSync(nestedParent, alias);
+      const nestedLink = join(alias, "link");
+      symlinkSync("../nested-target", nestedLink);
+      expect(isWithinWorkspace(ws, join(nestedLink, "new.txt"))).toBe(false);
+      // Normal new files inside the workspace keep working, including when
+      // the workspace itself is reached through a symlink.
       expect(isWithinWorkspace(ws, join(ws, "new", "file.txt"))).toBe(true);
+      const wsLink = join(tmpdir(), `pg-ws-link-${process.pid}-${Date.now()}`);
+      symlinkSync(ws, wsLink);
+      expect(isWithinWorkspace(wsLink, join(wsLink, "new", "file.txt"))).toBe(
+        true,
+      );
+      rmSync(wsLink, { force: true });
+      // A dangling outside symlink cannot be bypassed by a missing leaf.
+      const dangling = join(ws, "dangling");
+      symlinkSync(join(outside, "not-created"), dangling);
+      expect(isWithinWorkspace(ws, join(dangling, "leaf.txt"))).toBe(false);
       expect(isWithinWorkspace(ws, join(ws, "..", "other", "new.txt"))).toBe(
         false,
       );
     } finally {
       rmSync(ws, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves raw link/.. before workspace and external-access checks", () => {
+    const wsBase = mkdtempSync(join(tmpdir(), "pg-dotdot-ws-"));
+    const homeBase = mkdtempSync(join(homedir(), "pg-dotdot-home-"));
+    const ws = join(wsBase, "root");
+    const outside = join(wsBase, "outside");
+    const externalWs = join(wsBase, "external-root");
+    const externalOutside = join(homeBase, "outside");
+    mkdirSync(ws);
+    mkdirSync(outside);
+    mkdirSync(externalWs);
+    mkdirSync(externalOutside);
+    symlinkSync(outside, join(ws, "link"));
+    symlinkSync(externalOutside, join(externalWs, "link"));
+    const previousSkills = process.env.LITTLE_CODER_USER_SKILLS_DIR;
+    delete process.env.LITTLE_CODER_USER_SKILLS_DIR;
+    try {
+      // Keep .. in the raw string: path.join would erase the symlink before
+      // the canonicalizer gets a chance to resolve it. The final leaf is
+      // deliberately absent, just like a new file write target.
+      const raw = `${ws}/link/../outside/new.txt`;
+      expect(resolveWorkspacePath(raw, ws)).toBe(join(outside, "new.txt"));
+      expect(isWithinWorkspace(ws, raw)).toBe(false);
+      expect(isWithinWorkspace(ws, join(ws, "new", "leaf.txt"))).toBe(true);
+      // Use a home-directory target so the default /tmp exception does not
+      // hide the external-access result. After link -> homeBase/outside,
+      // link/../outside names that same outside directory.
+      const externalRaw = `${externalWs}/link/../outside/new.txt`;
+      expect(
+        getExternalWorkspaceAccess("read", { path: externalRaw }, externalWs),
+      ).toEqual({ summary: join(externalOutside, "new.txt") });
+      // Write/delete normalize relative paths before the workspace check;
+      // they must retain the same raw link/.. semantics as read/edit.
+      for (const toolName of ["write", "delete"] as const) {
+        expect(
+          getExternalWorkspaceAccess(
+            toolName,
+            { path: "link/../outside/new.txt" },
+            externalWs,
+          ),
+        ).toEqual({ summary: join(externalOutside, "new.txt") });
+      }
+    } finally {
+      if (previousSkills === undefined)
+        delete process.env.LITTLE_CODER_USER_SKILLS_DIR;
+      else process.env.LITTLE_CODER_USER_SKILLS_DIR = previousSkills;
+      rmSync(wsBase, { recursive: true, force: true });
+      rmSync(homeBase, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves raw link/.. through home and PWD path expansion", () => {
+    const homeBase = mkdtempSync(join(homedir(), "pg-expand-dotdot-"));
+    const root = join(homeBase, "root");
+    const outside = join(homeBase, "outside");
+    mkdirSync(root);
+    mkdirSync(outside);
+    symlinkSync(outside, join(root, "link"));
+    try {
+      const homeRelative = `${basename(homeBase)}/root/link/../outside/new.txt`;
+      expect(safePrefixBoundaryNote(`cat ~/${homeRelative}`, root)).toContain(
+        "outside the workspace",
+      );
+      expect(
+        safePrefixBoundaryNote("cat $PWD/link/../outside/new.txt", root),
+      ).toContain("outside the workspace");
+      expect(safePrefixBoundaryNote("cat new/leaf.txt", root)).toBeNull();
+    } finally {
+      rmSync(homeBase, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when a raw symlink chain cannot be canonicalized", () => {
+    const ws = mkdtempSync(join(tmpdir(), "pg-symlink-loop-"));
+    symlinkSync("loop", join(ws, "loop"));
+    const raw = `${ws}/loop/../outside/new.txt`;
+    try {
+      expect(isWithinWorkspace(ws, raw)).toBe(false);
+      expect(
+        getExternalWorkspaceAccess("read", { path: raw }, ws),
+      ).not.toBeNull();
+      expect(isNoopCd("cd loop/../outside", ws)).toBe(false);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
     }
   });
 
@@ -1752,6 +1881,14 @@ describe("getExternalWorkspaceAccess", () => {
     ).toEqual({
       summary: "/etc/hosts",
     });
+  });
+
+  it("expands home paths for write and delete without losing raw components", () => {
+    for (const toolName of ["write", "delete"] as const) {
+      expect(
+        getExternalWorkspaceAccess(toolName, { path: "~/new.txt" }, cwd),
+      ).toEqual({ summary: join(homedir(), "new.txt") });
+    }
   });
 
   it("flags external grep and findRead base paths and traversal patterns", () => {
@@ -1894,7 +2031,8 @@ describe("bash allowlist from settings files (little_coder.security.prefixes)", 
     clearBashAllowCache();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await drainDangerousCallWrites();
     clearBashAllowCache();
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
@@ -1902,15 +2040,9 @@ describe("bash allowlist from settings files (little_coder.security.prefixes)", 
     else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
     if (prevEnv === undefined) delete process.env.LITTLE_CODER_BASH_ALLOW;
     else process.env.LITTLE_CODER_BASH_ALLOW = prevEnv;
-    // maxRetries: fire-and-forget dangerous-call store writes (the gate
-    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
-    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
-    rmSync(agentDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 30,
-    });
+    // The drain above settles fire-and-forget dangerous-call writes before
+    // the agent directory disappears.
+    rmSync(agentDir, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
@@ -2222,7 +2354,8 @@ describe("bash allowlist cache: per-repo LRU + trust recheck", () => {
     clearBashAllowCache();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await drainDangerousCallWrites();
     clearBashAllowCache();
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
@@ -2230,15 +2363,9 @@ describe("bash allowlist cache: per-repo LRU + trust recheck", () => {
     else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
     if (prevEnv === undefined) delete process.env.LITTLE_CODER_BASH_ALLOW;
     else process.env.LITTLE_CODER_BASH_ALLOW = prevEnv;
-    // maxRetries: fire-and-forget dangerous-call store writes (the gate
-    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
-    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
-    rmSync(agentDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 30,
-    });
+    // The drain above settles fire-and-forget dangerous-call writes before
+    // the agent directory disappears.
+    rmSync(agentDir, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
     rmSync(otherCwd, { recursive: true, force: true });
@@ -2418,21 +2545,16 @@ describe("mtime-gated trust recheck (freshness keys, not full re-reads)", () => 
     clearBashAllowCache();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await drainDangerousCallWrites();
     clearBashAllowCache();
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     if (prevPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
     else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
-    // maxRetries: fire-and-forget dangerous-call store writes (the gate
-    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
-    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
-    rmSync(agentDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 30,
-    });
+    // The drain above settles fire-and-forget dangerous-call writes before
+    // the agent directory disappears.
+    rmSync(agentDir, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
@@ -2565,7 +2687,8 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
     clearBashAllowCache();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await drainDangerousCallWrites();
     clearBashAllowCache();
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
@@ -2573,15 +2696,9 @@ describe("per-repo bash allowlist (/allow, /deny)", () => {
     else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
     if (prevEnv === undefined) delete process.env.LITTLE_CODER_BASH_ALLOW;
     else process.env.LITTLE_CODER_BASH_ALLOW = prevEnv;
-    // maxRetries: fire-and-forget dangerous-call store writes (the gate
-    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
-    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
-    rmSync(agentDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 30,
-    });
+    // The drain above settles fire-and-forget dangerous-call writes before
+    // the agent directory disappears.
+    rmSync(agentDir, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
@@ -3106,6 +3223,48 @@ describe("awk program inspection (the overlay that makes `awk ` safe)", () => {
     expect(safe(`awk '{ print $1 > 0 }' f`)).toBe(false);
   });
 
+  it("checks operators after awk literals and respects print parentheses and comments", () => {
+    // The operator immediately following a quoted string or regex is code,
+    // not part of the literal. Both pipe and redirection forms must be seen.
+    for (const command of [
+      `awk '{print "x"|"cmd"}' f`,
+      `awk '{print "x">"/tmp/out"}' f`,
+      `awk '{print /x/ | "cmd"}' f`,
+      `awk '{print /x/ > "/tmp/out"}' f`,
+      `awk '{print /x/|"cmd"}' f`,
+      `awk '{print /x/>"/tmp/out"}' f`,
+      `awk '{printf "x"|"cmd"}' f`,
+      `awk '{printf "x">"/tmp/out"}' f`,
+      `awk '{printf /x/|"cmd"}' f`,
+      `awk '{printf /x/>"/tmp/out"}' f`,
+    ]) {
+      expect(safe(command), command).toBe(false);
+    }
+
+    // A print expression's parentheses contain comparisons; once the
+    // parentheses close, a top-level > is again file redirection.
+    expect(safe(`awk '{print ($1) > "/tmp/out"}' f`)).toBe(false);
+    expect(safe(`awk '{print (/x/) > "/tmp/out"}' f`)).toBe(false);
+    expect(safe(`awk '{print ("a" > ".env")}'`)).toBe(true);
+    expect(safe(`awk '{print (/x/ > ".env")}'`)).toBe(true);
+    expect(safe(`awk '{print /a|b/}' f`)).toBe(true);
+    // Whitespace must not turn a division slash into a regex delimiter.
+    expect(safe(`awk '{print 10 / 2 > "/tmp/out"}' f`)).toBe(false);
+    expect(safe(`awk '{print 10 / 2}' f`)).toBe(true);
+
+    // Newlines survive normalization. Comments hide only their own line;
+    // unsafe code on a later line must still be inspected.
+    for (const command of [
+      `awk 'BEGIN { # comment | "cmd"\n system("ls") }'`,
+      `awk 'BEGIN {\n# first comment\n# second comment\nprint "x" > "/tmp/out"\n}'`,
+    ]) {
+      expect(safe(command), command).toBe(false);
+    }
+    expect(safe(`awk 'BEGIN { # system("echo > .env")\n print "ok" }'`)).toBe(
+      true,
+    );
+  });
+
   it("names file-write redirection in the block reason", () => {
     const prev = process.env.LITTLE_CODER_BASH_ALLOW;
     delete process.env.LITTLE_CODER_BASH_ALLOW;
@@ -3281,6 +3440,92 @@ describe("evaluateBashGated: per-segment prefix-policy matrix", () => {
     expect(r.kind).toBe("ask");
     expect(r.segment).toBe("foo");
   });
+
+  it("recalls an exact session approval for the full raw chain and redirect", () => {
+    const exactApproval = (command: string) => (segment: string) =>
+      segment === command
+        ? {
+            policy: "allow" as const,
+            prefix: command,
+            source: "session" as const,
+            exact: true,
+          }
+        : null;
+
+    for (const command of ["sleep 0 && sleep 0", "sleep 0 2>&1"]) {
+      const decision = evaluateBashGated(
+        command,
+        undefined,
+        CLASSIC_GATE_POLICIES,
+        undefined,
+        exactApproval(command),
+      );
+      expect(decision).toMatchObject({
+        kind: "allow",
+        dangerousAutoAllow: true,
+      });
+    }
+
+    // The raw lookup also happens before find's escaped-semicolon rewrite.
+    const findCommand = String.raw`find . -exec sleep 0 {} \;`;
+    const findDecision = evaluateBashGated(
+      findCommand,
+      undefined,
+      CLASSIC_GATE_POLICIES,
+      undefined,
+      exactApproval(findCommand),
+    );
+    expect(findDecision).toMatchObject({
+      kind: "allow",
+      dangerousAutoAllow: true,
+    });
+
+    // An exact approval of an already-safe command stays silent in the
+    // dangerous-call ledger; only dangerous-scope recalls set the marker.
+    const safe = evaluateBashGated(
+      "ls -la",
+      undefined,
+      CLASSIC_GATE_POLICIES,
+      undefined,
+      exactApproval("ls -la"),
+    );
+    expect(safe).toEqual({ kind: "allow", reason: "" });
+
+    // The exact escape hatch still does not override a python scope deny.
+    const pythonCommand = "python3 script.py";
+    const pythonDenied = evaluateBashGated(
+      pythonCommand,
+      undefined,
+      { ...CLASSIC_GATE_POLICIES, python: "deny" },
+      undefined,
+      exactApproval(pythonCommand),
+    );
+    expect(pythonDenied.kind).toBe("block");
+    expect(pythonDenied.scope).toBe("python");
+
+    // The approval is for the complete raw command, not a prefix of a
+    // different chain or an additional argument.
+    const other = evaluateBashGated(
+      "sleep 0 && sleep 1",
+      undefined,
+      CLASSIC_GATE_POLICIES,
+      undefined,
+      exactApproval("sleep 0 && sleep 0"),
+    );
+    expect(other.kind).toBe("block");
+
+    // A forbidden shell operator still goes through the ordinary structural
+    // deny/ask decision instead of being silently allowed by the raw recall.
+    const forbiddenCommand = "sleep 0 & sleep 0";
+    const forbidden = evaluateBashGated(
+      forbiddenCommand,
+      undefined,
+      CLASSIC_GATE_POLICIES,
+      undefined,
+      exactApproval(forbiddenCommand),
+    );
+    expect(forbidden.kind).toBe("block");
+  });
 });
 
 describe("bash_allow → security.prefixes one-time startup migration", () => {
@@ -3307,21 +3552,16 @@ describe("bash_allow → security.prefixes one-time startup migration", () => {
     // inside a LATER test. Awaiting the retained kick promise is exact —
     // the old wall-clock grace period under load was the flake source.
     await _whenBashAllowMigrationSettledForTests();
+    await drainDangerousCallWrites();
     clearBashAllowCache();
     _resetBashAllowMigrationStateForTests();
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     if (prevPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
     else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
-    // maxRetries: fire-and-forget dangerous-call store writes (the gate
-    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
-    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
-    rmSync(agentDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 30,
-    });
+    // The drain above settles fire-and-forget dangerous-call writes before
+    // the agent directory disappears.
+    rmSync(agentDir, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });

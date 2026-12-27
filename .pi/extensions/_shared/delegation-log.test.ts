@@ -31,6 +31,10 @@ import {
   readNotifiedRunIds,
   readPhaseOutput,
   readRunState,
+  readRunStateAt,
+  readRunStateByRunId,
+  runDir,
+  runOwnerTimestamp,
   resumableRunsInBranch,
   completedRunsInBranch,
   resumableWorkflowRunsInBranch,
@@ -44,6 +48,7 @@ import {
   NOTIFIED_MAX_RUN_IDS,
   writePhaseOutput,
   writeRunState,
+  writeRunStateAt,
   claimMarkerRun,
   findMarkerRunById,
   markOwnMarkersInterrupted,
@@ -1685,7 +1690,10 @@ describe("marker-based resume (markerResumableRuns / findMarkerRunById / claimMa
     } as RunState;
     fs.writeFileSync(
       path.join(runDir, "state.json"),
-      JSON.stringify({ ...state, ...(over.pid === undefined ? {} : { pid: over.pid }) }),
+      JSON.stringify({
+        ...state,
+        ...(over.pid === undefined ? {} : { pid: over.pid }),
+      }),
     );
     return runDir;
   }
@@ -1700,18 +1708,14 @@ describe("marker-based resume (markerResumableRuns / findMarkerRunById / claimMa
       startedAt: new Date(now - 1000).toISOString(),
       updatedAt: new Date(now - 1000).toISOString(),
     } as unknown as RunState;
-    expect(
-      markerIsResumable({ ...base, status: "failed" }, now),
-    ).toBe(true);
+    expect(markerIsResumable({ ...base, status: "failed" }, now)).toBe(true);
     expect(
       markerIsResumable({ ...base, status: "running", pid: DEAD_PID }, now),
     ).toBe(true);
     expect(
       markerIsResumable({ ...base, status: "running", pid: process.pid }, now),
     ).toBe(false); // a LIVE owner (maybe this very process)
-    expect(
-      markerIsResumable({ ...base, status: "running" }, now),
-    ).toBe(false); // no pid → not provably dead
+    expect(markerIsResumable({ ...base, status: "running" }, now)).toBe(false); // no pid → not provably dead
     expect(markerIsResumable({ ...base, status: "ok" }, now)).toBe(false);
     expect(
       markerIsResumable(
@@ -1762,8 +1766,12 @@ describe("marker-based resume (markerResumableRuns / findMarkerRunById / claimMa
 
   it("findMarkerRunById scans across sessions; the newest startedAt copy wins", () => {
     const root = path.join(tmp, "root");
-    writeFullMarker(root, "s1", "r-x", { startedAt: "2025-01-01T00:00:00.000Z" });
-    writeFullMarker(root, "s2", "r-x", { startedAt: "2025-06-01T00:00:00.000Z" });
+    writeFullMarker(root, "s1", "r-x", {
+      startedAt: "2025-01-01T00:00:00.000Z",
+    });
+    writeFullMarker(root, "s2", "r-x", {
+      startedAt: "2025-06-01T00:00:00.000Z",
+    });
     writeFullMarker(root, "s1", "r-other", {});
     const hit = findMarkerRunById("r-x", root);
     expect(hit).toBeDefined();
@@ -1796,12 +1804,13 @@ describe("marker-based resume (markerResumableRuns / findMarkerRunById / claimMa
     expect(claimMarkerRun(m, target)).toBe(true);
     const claimedDir = path.join(target, "r-claim");
     expect(
-      JSON.parse(
-        fs.readFileSync(path.join(claimedDir, "state.json"), "utf-8"),
-      ),
+      JSON.parse(fs.readFileSync(path.join(claimedDir, "state.json"), "utf-8")),
     ).toMatchObject({ runId: "r-claim", commandArgs: "memory leaks" });
     expect(
-      fs.readFileSync(path.join(claimedDir, "phases", "REVIEW-EXPLORE.txt"), "utf-8"),
+      fs.readFileSync(
+        path.join(claimedDir, "phases", "REVIEW-EXPLORE.txt"),
+        "utf-8",
+      ),
     ).toBe("EXPLORE-OUT");
     // Transcripts are NOT copied (resume never reads them).
     expect(
@@ -1862,5 +1871,260 @@ describe("marker-based resume (markerResumableRuns / findMarkerRunById / claimMa
     // Idempotent: no running markers left of ours.
     expect(markOwnMarkersInterrupted(dir)).toBe(0);
     expect(markOwnMarkersInterrupted(undefined)).toBe(0);
+  });
+});
+
+describe("delegation recovery ownership and claim transactions", () => {
+  const DEAD_PID = 999999;
+
+  function putMarker(
+    root: string,
+    sessionId: string,
+    dirName: string,
+    runId: string,
+    overrides: Partial<RunState> = {},
+  ): string {
+    const stamp = new Date().toISOString();
+    const sessionDir = path.join(root, sessionId);
+    const runDirectory = path.join(sessionDir, dirName);
+    writeRunStateAt(
+      sessionDir,
+      dirName,
+      {
+        runId,
+        command: "deep-plan",
+        prompt: "p",
+        cwd: root,
+        status: "running",
+        startedAt: stamp,
+        updatedAt: stamp,
+        pid: DEAD_PID,
+        ...overrides,
+      },
+      false,
+    );
+    return runDirectory;
+  }
+
+  function markerAt(
+    root: string,
+    sessionId: string,
+    dirName: string,
+    runId: string,
+  ): MarkerRun {
+    const sessionDir = path.join(root, sessionId);
+    const state = readRunStateAt(sessionDir, dirName);
+    if (!state) throw new Error("missing test marker");
+    return { runId, sessionId, sessionDir, dirName, state };
+  }
+
+  it("uses resumedAt for owner liveness and leaves live owners out of the age backstop", () => {
+    const root = path.join(tmp, "root");
+    const now = Date.now();
+    const resumedAt = new Date(now).toISOString();
+    const liveDir = putMarker(root, "live", "r-live", "r-live", {
+      startedAt: new Date(now - 10 * 24 * 60 * 60 * 1000).toISOString(),
+      resumedAt,
+      pid: process.pid,
+    });
+    expect(
+      runOwnerTimestamp(readRunStateAt(path.join(root, "live"), "r-live")),
+    ).toBe(resumedAt);
+    expect(
+      markerIsResumable(readRunStateAt(path.dirname(liveDir), "r-live")!, now),
+    ).toBe(false);
+    expect(scanDelegations(root, now).map((run) => run.runId)).not.toContain(
+      "r-live",
+    );
+
+    // A pre-pid legacy marker has no live-owner proof and may use age.
+    putMarker(root, "legacy", "r-legacy", "r-legacy", {
+      pid: undefined,
+      startedAt: new Date(now - 25 * 60 * 60 * 1000).toISOString(),
+    });
+    expect(scanDelegations(root, now).map((run) => run.runId)).toContain(
+      "r-legacy",
+    );
+  });
+
+  it("treats a recycled pid as stale when its owner timestamp predates this process", () => {
+    const root = path.join(tmp, "root");
+    const now = Date.now();
+    putMarker(root, "recycled", "r-recycled", "r-recycled", {
+      startedAt: new Date(now).toISOString(),
+      resumedAt: new Date(now - 60 * 60 * 1000).toISOString(),
+      pid: process.pid,
+    });
+    const marker = readRunStateAt(path.join(root, "recycled"), "r-recycled")!;
+    expect(markerIsResumable(marker, now)).toBe(true);
+    expect(scanDelegations(root, now).map((run) => run.runId)).toContain(
+      "r-recycled",
+    );
+  });
+
+  it("retires the source and discovers only the claimed target", () => {
+    const root = path.join(tmp, "root");
+    const sourceDir = putMarker(root, "source", "source-dir", "r-claim", {
+      status: "failed",
+    });
+    fs.mkdirSync(path.join(sourceDir, "phases"), { recursive: true });
+    fs.writeFileSync(path.join(sourceDir, "phases", "RESEARCH.txt"), "body");
+    const m = markerAt(root, "source", "source-dir", "r-claim");
+    const target = path.join(root, "target");
+
+    expect(claimMarkerRun(m, target)).toBe(true);
+    const retired = readRunStateAt(path.join(root, "source"), "source-dir");
+    expect(retired).toMatchObject({
+      status: "failed",
+      retiredAt: expect.any(String),
+      claimedBy: target,
+    });
+    const claimed = readRunState(target, "r-claim");
+    expect(claimed?.claimedFrom).toMatchObject({
+      sessionDir: m.sessionDir,
+      dirName: "source-dir",
+    });
+    const found = markerResumableRuns(root, root).filter(
+      (run) => run.runId === "r-claim",
+    );
+    expect(found).toHaveLength(1);
+    expect(found[0]?.sessionDir).toBe(target);
+    expect(claimMarkerRun(m, target)).toBe(false);
+  });
+
+  it("rolls back a partial target when a phase cannot be copied", () => {
+    const root = path.join(tmp, "root");
+    const sourceDir = putMarker(root, "source", "r-phase", "r-phase");
+    fs.mkdirSync(path.join(sourceDir, "phases", "bad.txt"), {
+      recursive: true,
+    });
+    const target = path.join(root, "target");
+    expect(
+      claimMarkerRun(markerAt(root, "source", "r-phase", "r-phase"), target),
+    ).toBe(false);
+    expect(fs.existsSync(path.join(target, "r-phase"))).toBe(false);
+    expect(
+      fs.readdirSync(target).filter((name) => name.startsWith(".lc-claim-")),
+    ).toEqual([]);
+  });
+
+  it("rolls back the target and honestly retains the source when retirement fails", () => {
+    const root = path.join(tmp, "root");
+    const sourceDir = putMarker(root, "source", "r-retire", "r-retire");
+    const target = path.join(root, "target");
+    fs.chmodSync(sourceDir, 0o555);
+    try {
+      expect(
+        claimMarkerRun(
+          markerAt(root, "source", "r-retire", "r-retire"),
+          target,
+        ),
+      ).toBe(false);
+    } finally {
+      fs.chmodSync(sourceDir, 0o755);
+    }
+    const retained = readRunStateAt(path.join(root, "source"), "r-retire");
+    expect(retained?.status).toBe("running");
+    expect(retained?.claimedBy).toBeUndefined();
+    expect(retained?.retiredAt).toBeUndefined();
+    expect(fs.existsSync(path.join(target, "r-retire"))).toBe(false);
+    expect(
+      fs.readdirSync(target).filter((name) => name.startsWith(".lc-claim-")),
+    ).toEqual([]);
+  });
+
+  it("deduplicates equal-timestamp copies deterministically", () => {
+    const root = path.join(tmp, "root");
+    const stamp = "2025-01-01T00:00:00.000Z";
+    for (const sessionId of ["s1", "s2"]) {
+      putMarker(root, sessionId, "r-dup", "r-dup", {
+        status: "failed",
+        startedAt: stamp,
+        updatedAt: stamp,
+      });
+    }
+    const found = markerResumableRuns(root, root).filter(
+      (run) => run.runId === "r-dup",
+    );
+    expect(found).toHaveLength(1);
+    expect(found[0]?.sessionId).toBe("s2");
+    expect(findMarkerRunById("r-dup", root)?.sessionId).toBe("s2");
+  });
+
+  it("contains dots-only and crafted ids and rewrites the exact scanned directory", () => {
+    const root = path.join(tmp, "root");
+    for (const id of [".", "..", "../escape", "nested/escape", "/tmp/escape"]) {
+      expect(runDir(root, id, { exact: true })).toBeUndefined();
+    }
+    const contained = runDir(root, "../escape");
+    expect(contained).toBe(path.join(root, ".._escape"));
+    expect(path.dirname(contained!)).toBe(root);
+    expect(runDir(root, "")).toBeUndefined();
+
+    const sessionDir = path.join(root, "session");
+    putMarker(root, "session", "crafted.dir", "../../escaped", {
+      pid: DEAD_PID,
+    });
+    expect(markOwnMarkersInterrupted(sessionDir, DEAD_PID)).toBe(1);
+    expect(readRunStateAt(sessionDir, "crafted.dir")?.status).toBe("failed");
+    expect(readRunStateByRunId(sessionDir, "../../escaped")?.status).toBe(
+      "failed",
+    );
+    expect(fs.existsSync(path.join(sessionDir, ".._.._escaped"))).toBe(false);
+  });
+
+  it("keeps crafted-id phase sidecars together and refuses ambiguous duplicates", () => {
+    const root = path.join(tmp, "root");
+    const sessionDir = path.join(root, "session");
+    const runId = "../../escaped";
+    putMarker(root, "session", "crafted.dir", runId, {
+      status: "failed",
+      completedPhases: { RESEARCH: "t1" },
+    });
+    writePhaseOutput(sessionDir, runId, "RESEARCH", "research body");
+    expect(readPhaseOutput(sessionDir, runId, "RESEARCH")).toBe(
+      "research body",
+    );
+    expect(readCompletedPhaseOutputs(sessionDir, runId).get("RESEARCH")).toBe(
+      "research body",
+    );
+    expect(fs.existsSync(path.join(sessionDir, ".._.._escaped"))).toBe(false);
+
+    const exact = readRunStateAt(sessionDir, "crafted.dir");
+    expect(exact).toBeDefined();
+    writeRunState(sessionDir, runId, { ...exact!, status: "ok" });
+    expect(readRunStateAt(sessionDir, "crafted.dir")?.status).toBe("ok");
+
+    putMarker(root, "session", "other.dir", runId, { status: "failed" });
+    expect(readRunStateByRunId(sessionDir, runId)).toBeUndefined();
+    expect(readPhaseOutput(sessionDir, runId, "RESEARCH")).toBeUndefined();
+  });
+
+  it("uses raw run ids for orphan exclusion and notification dedupe", () => {
+    const root = path.join(tmp, "root");
+    const now = Date.now();
+    const runDirectory = putMarker(root, "s", "r-dir", "r-raw", {
+      startedAt: new Date(now - 60 * 60 * 1000).toISOString(),
+    });
+    expect(
+      scanDelegations(root, now, new Set(["r-dir"])).map((run) => run.runId),
+    ).toContain("r-raw");
+    expect(
+      markerResumableRuns(root, root, now, new Set(["r-dir"])).map(
+        (run) => run.runId,
+      ),
+    ).toContain("r-raw");
+
+    const old = new Date(
+      now - ORPHAN_RUNNING_MAX_AGE_MS - ORPHAN_SCAN_MTIME_SLACK_MS - 1000,
+    );
+    const statePath = path.join(runDirectory, "state.json");
+    fs.utimesSync(statePath, old, old);
+    fs.utimesSync(runDirectory, old, old);
+    markRunIdsNotified(root, ["r-raw"]);
+    expect(scanDelegations(root, now).map((run) => run.runId)).not.toContain(
+      "r-raw",
+    );
+    expect(readNotifiedRunIds(root)).toContain("r-raw");
   });
 });

@@ -3,8 +3,8 @@ import {
   getResultSummaryText,
   processPiEvent,
   processPiJsonLine,
-} from "./runner-events.js";
-import { emptyUsage, type SingleResult } from "./types.ts";
+} from "../_shared/delegation/runner-events.js";
+import { emptyUsage, type SingleResult } from "../_shared/delegation/types.ts";
 
 function runningResult(): SingleResult {
   return {

@@ -205,6 +205,8 @@ describe("session_start interruption detection", () => {
       phase?: string;
       /** null omits the field entirely (corrupt-marker test). */
       cwd?: string | null;
+      pid?: number;
+      resumedAt?: string;
     } = {},
   ): void {
     const {
@@ -214,6 +216,8 @@ describe("session_start interruption detection", () => {
       command = "deep-plan",
       phase = "RESEARCH",
       cwd = PROJ_A,
+      pid,
+      resumedAt,
     } = opts;
     const runDir = join(tmp, ".little-coder", "delegations", sessionId, runId);
     fs.mkdirSync(runDir, { recursive: true });
@@ -228,6 +232,8 @@ describe("session_start interruption detection", () => {
         startedAt,
         updatedAt: startedAt,
         phase,
+        ...(pid !== undefined ? { pid } : {}),
+        ...(resumedAt ? { resumedAt } : {}),
       }),
     );
   }
@@ -264,6 +270,34 @@ describe("session_start interruption detection", () => {
     expect(message).toContain("cannot be resumed");
     expect(message).toContain("Restart from scratch: /deep-plan <prompt>");
     expect(level).toBe("warning");
+  });
+
+  it("does not notify a claimed and retired source from the in-branch ledger", async () => {
+    writeRunStateMarker("s1", "r1", {
+      status: "failed",
+      startedAt: new Date().toISOString(),
+    });
+    const markerPath = join(
+      tmp,
+      ".little-coder",
+      "delegations",
+      "s1",
+      "r1",
+      "state.json",
+    );
+    const marker = JSON.parse(fs.readFileSync(markerPath, "utf-8"));
+    marker.claimedBy = "/tmp/claimed-target";
+    marker.retiredAt = new Date().toISOString();
+    fs.writeFileSync(markerPath, JSON.stringify(marker));
+
+    const pi = makePi();
+    const notify = vi.fn();
+    fireSessionStart(
+      pi,
+      sessionCtx(notify, { getHeader: () => ({ id: "s1" }) }),
+    );
+    await nextTick();
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it("MULTI-RUN: a shadowed earlier crash notifies; the later completed run does not", async () => {
@@ -374,6 +408,31 @@ describe("session_start interruption detection", () => {
     );
     expect(notify).not.toHaveBeenCalled();
     // The deferred orphan pass must not mark the live run's id either.
+    await nextTick();
+    const notifiedPath = join(
+      tmp,
+      ".little-coder",
+      "delegations",
+      "notified.json",
+    );
+    expect(fs.existsSync(notifiedPath)).toBe(false);
+  });
+
+  it("RESUMED-IN-PROCESS: a recycled pid plus a recent resumedAt defers the startup interruption", async () => {
+    writeRunStateMarker("s1", "r1", {
+      status: "running",
+      startedAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString(),
+      resumedAt: new Date().toISOString(),
+      pid: process.pid,
+    });
+    const pi = makePi();
+    const notify = vi.fn();
+    fireSessionStart(
+      pi,
+      sessionCtx(notify, { getHeader: () => ({ id: "s1" }) }),
+      { reason: "resume" },
+    );
+    expect(notify).not.toHaveBeenCalled();
     await nextTick();
     const notifiedPath = join(
       tmp,

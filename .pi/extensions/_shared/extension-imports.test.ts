@@ -74,19 +74,6 @@ const ALLOWED_EDGES: string[] = [
   // header, the single sanctioned cross-extension import from branding (the
   // npm pi-powerline-footer dependency was pruned in favor of the fork).
   "branding/index.ts|../powerline-footer-unified/welcome.ts",
-  // subagent/api.ts — the documented service barrel of the subagent
-  // extension (register/lookup for the subagent tool surface).
-  "mode-commands/pipeline.ts|../subagent/api.js",
-  "workflow-runner/runner.ts|../subagent/api.js",
-  "workflow-runner/workflow-editor-render.ts|../subagent/api.js",
-  "workflow-runner/workflow-editor-rows.ts|../subagent/api.js",
-  "workflow-runner/workflow-editor.ts|../subagent/api.js",
-  "webui/index.ts|../subagent/api.ts",
-  "ralph-loop/run.ts|../subagent/api.js",
-  // advisor/consult.ts — the one-shot advisor consultation runs through the
-  // subagent runner (one-shot -p child pi + --model override + --tools
-  // allowlist + slot/retry machinery) instead of hand-rolled provider calls.
-  "advisor/consult.ts|../subagent/api.js",
 ];
 
 /**
@@ -98,7 +85,6 @@ const ALLOWED_EDGES: string[] = [
 const KNOWN_UPWARD_EDGES: string[] = [
   "mode-prompts.ts|../plan-mode/planning-prompt.js",
   "skill-catalog.ts|../skill-inject/frontmatter.ts",
-  "pipeline-progress.ts|../subagent/api.js",
 ];
 
 describe("extension import boundary (edge policy)", () => {

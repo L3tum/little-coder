@@ -1,15 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { writeSecuritySessionOverrides } from "../_shared/security-session.mjs";
 
 describe("security extension", () => {
   let extension: (pi: any) => void;
@@ -1094,9 +1097,107 @@ describe("security extension", () => {
         ["tee -a", () => "echo secret | tee -a .env"],
         ["cp src dst", () => "cp src .env"],
         ["mv src dst", () => "mv src .env"],
+        ["cp .git/config destination", () => "cp evil.cfg .git/config"],
+        ["cp nested .git destination", () => "cp evil.cfg .git/objects/ab/cd"],
+        [
+          "cp nested repository .git destination",
+          (cwd) => `cp evil.cfg ${join(cwd, "nested", ".git", "config")}`,
+        ],
+        ["cp quoted .git destination", () => 'cp evil.cfg ".git/config"'],
+        [
+          "cp quoted semicolon source and protected destination",
+          () => 'cp "src;file" .git/config',
+        ],
+        [
+          "cp concatenated quoted repository prefix",
+          () => 'cp src "repo"/.git/config',
+        ],
+        ["cp quoted space .git destination", () => 'cp src ".git/my config"'],
+        ["cp escaped space .git destination", () => "cp src .git/my\\ config"],
+        [
+          "cp quoted fragment with space and protected suffix",
+          () => 'cp src repo" with space"/.git/config',
+        ],
+        [
+          "redirect quoted space .git destination",
+          () => 'echo x > ".git/my config"',
+        ],
+        [
+          "redirect escaped space .git destination",
+          () => "echo x > .git/my\\ config",
+        ],
+        [
+          "redirect quoted .git path containing another marker",
+          () => 'echo x > ".git/my .env"',
+        ],
+        [
+          "redirect quoted .git path containing an operator",
+          () => 'echo x > ".git/a>b"',
+        ],
+        ["cp destination before stderr redirect", () => "cp src .env 2>&1"],
+        [
+          "cp .git destination before stderr redirect",
+          () => "cp evil.cfg .git/config 2>&1",
+        ],
+        ["cp -t .git destination", () => "cp -t .git/config evil.cfg"],
+        [
+          "cp --target-directory .git destination",
+          () => "cp --target-directory .git/config evil.cfg",
+        ],
+        [
+          "cp --target-directory=.git destination",
+          () => "cp --target-directory=.git/config evil.cfg",
+        ],
+        ["cp -t.git/config evil.cfg", () => "cp -t.git/config evil.cfg"],
+        ["cp -t.git evil.cfg", () => "cp -t.git evil.cfg"],
+        [
+          "cp destination before separate suffix",
+          () => "cp src .git/config --suffix .bak",
+        ],
+        ["mv .git/config destination", () => "mv evil.cfg .git/config"],
+        ["redirect to .git/config", () => "echo x > .git/config"],
+        ["nested sh -c redirect", () => "sh -c 'echo x > .git/config'"],
+        [
+          "nested sh -c quoted semicolon cp",
+          () => "sh -c 'cp \"src;file\" .git/config'",
+        ],
+        [
+          "nested double-quoted sh -c redirect",
+          () => 'sh -c "echo x > \\".git/config\\""',
+        ],
+        ["quoted $PWD .git destination", () => 'echo x > "$PWD/.git/config"'],
+        [
+          "quoted absolute .git destination",
+          () => 'cp evil.cfg "/tmp/repo/.git/config"',
+        ],
+        ["quoted $HOME .env destination", () => 'echo x > "$HOME/.env"'],
+        ["tee .git/config", () => "echo x | tee .git/config"],
+        ["tee later protected operand", () => "tee later .git/config"],
+        ["tee -a later protected operand", () => "tee -a later .git/config"],
+        [
+          "tee output-error value then protected operand",
+          () => "tee --output-error warn .git/config",
+        ],
+        [
+          "tee bare output-error does not skip protected operand",
+          () => "tee --output-error .git/config safe.cfg",
+        ],
+        ["tee option terminator protected operand", () => "tee -- .git/config"],
+        ["tee multiple protected operands", () => "tee later .git/config .env"],
+        [
+          "tee protected operand before stderr redirect",
+          () => "tee later .git/config 2>&1",
+        ],
+        [
+          "nested tee later protected operand",
+          () => "sh -c 'tee later .git/config'",
+        ],
+        ["cat > .git/config", () => "cat notes.txt > .git/config"],
         ["cat > file (with source)", () => "cat notes.txt > .env"],
         ["cat > file (bare)", () => "cat > .env"],
         ["~ expansion", () => "echo secret > ~/.env"],
+        ["pem key destination", () => "echo secret > foo.pem"],
+        ["key destination", () => "echo secret > foo.key"],
         [
           "protected write with NO policy key for the target",
           () => "echo secret > .env.bak",
@@ -1127,12 +1228,683 @@ describe("security extension", () => {
         });
       }
 
+      it("uses the active cwd for sequential protected-write policy lookup", async () => {
+        const elsewhere = join(projectCwd, "elsewhere");
+        mkdirSync(elsewhere);
+        writeGlobalSecurityPaths({
+          [join(projectCwd, ".env")]: "deny",
+          [join(elsewhere, ".env")]: "allow",
+        });
+        install();
+        const allowedCtx = makeCtx();
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: { command: "cd elsewhere; echo x > .env" },
+            },
+            allowedCtx,
+          ),
+        ).toBeUndefined();
+        expect(lastNotify(allowedCtx)).toContain(join(elsewhere, ".env"));
+
+        writeGlobalSecurityPaths({
+          [join(projectCwd, ".env")]: "allow",
+          [join(elsewhere, ".env")]: "deny",
+        });
+        const deniedCtx = makeCtx();
+        const result = await fire(
+          {
+            toolName: "bash",
+            input: { command: "cd elsewhere; echo x > .env" },
+          },
+          deniedCtx,
+        );
+        expect(result).toMatchObject({ block: true });
+        expect(result.reason).toContain("security path policy 'deny'");
+      });
+
+      it("resolves ln -s links created earlier in the same command", async () => {
+        mkdirSync(join(projectCwd, "safe"));
+        install();
+        for (const command of [
+          "ln -s .git alias; echo x > alias/config",
+          "ln -s .git alias | cat; echo x > alias/config",
+          "ln -s .git alias & echo x > alias/config",
+          "(ln -s .git alias); echo x > alias/config",
+          "sh -c 'ln -s .git alias; echo x > alias/config'",
+        ]) {
+          const blocked = await fire(
+            { toolName: "bash", input: { command } },
+            makeCtx(),
+          );
+          expect(blocked, command).toMatchObject({ block: true });
+        }
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: { command: "ln -s safe alias; echo x > alias/config" },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+      });
+
+      it("resolves awk output expressions and respects assignment order", async () => {
+        install();
+        for (const command of [
+          "awk -v f=.env 'BEGIN { print \"x\" > f }'",
+          "awk -v f=.env 'BEGIN { print \"x\" > (f) }'",
+          'awk -v d=./ \'BEGIN { print "x" > d ".env" }\'',
+          'awk -v f=.env \'BEGIN { print "x" > f; f="safe" }\'',
+        ]) {
+          const result = await fire(
+            { toolName: "bash", input: { command } },
+            makeCtx(),
+          );
+          expect(result, command).toMatchObject({ block: true });
+          expect(result.reason, command).toBe(
+            "Bash command writes to protected path",
+          );
+        }
+        for (const command of [
+          'awk -v f=.env \'BEGIN { f="safe"; print "x" > f }\'',
+          'awk -v d=./ \'BEGIN { print "x" > d "safe.txt" }\'',
+          "awk '{ print \"a > b\" }'",
+          "awk '{ print \"print x > y\" }'",
+          'awk \'{ print "x" > "safe.txt" }\'',
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toBeUndefined();
+        }
+      });
+
+      it("resolves virtual links in cd and command substitutions", async () => {
+        mkdirSync(join(projectCwd, ".git"));
+        mkdirSync(join(projectCwd, "safe"));
+        install();
+        for (const command of [
+          "ln -s .git alias; cd alias; echo x > config",
+          'ln -s .git alias; echo "$(echo x > alias/config)"',
+          "ln -s .git alias; echo `echo x > alias/config`",
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toMatchObject({ block: true });
+        }
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: {
+                command: 'ln -s safe alias; echo "$(echo x > alias/config)"',
+              },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+      });
+
+      it("scans substitutions at their sequential command position", async () => {
+        const elsewhere = join(projectCwd, "elsewhere");
+        mkdirSync(elsewhere);
+        writeGlobalSecurityPaths({
+          [join(projectCwd, ".env")]: "allow",
+          [join(elsewhere, ".env")]: "deny",
+        });
+        install();
+        for (const command of [
+          'cd elsewhere; echo "$(echo x > .env)"',
+          "cd elsewhere; echo `echo x > .env`",
+        ]) {
+          const result = await fire(
+            { toolName: "bash", input: { command } },
+            makeCtx(),
+          );
+          expect(result, command).toMatchObject({ block: true });
+          expect(result.reason, command).toContain(
+            "security path policy 'deny'",
+          );
+        }
+        writeGlobalSecurityPaths({
+          [join(projectCwd, ".env")]: "deny",
+          [join(elsewhere, ".env")]: "allow",
+        });
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: { command: 'cd elsewhere; echo "$(echo x > .env)"' },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+      });
+
+      it("keeps brace-group cd scoped only for subshell elements", async () => {
+        const scoped = join(projectCwd, "scoped");
+        mkdirSync(scoped);
+        writeGlobalSecurityPaths({ [join(scoped, ".env")]: "allow" });
+        install();
+        for (const command of [
+          "{ cd scoped; } | cat; echo x > .env",
+          "{ cd scoped; } & echo x > .env",
+          "cat | { cd scoped; }; echo x > .env",
+        ]) {
+          const result = await fire(
+            { toolName: "bash", input: { command } },
+            makeCtx(),
+          );
+          expect(result, command).toMatchObject({ block: true });
+        }
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: { command: "{ cd scoped; }; echo x > .env" },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+      });
+
+      it("honors ln -n when replacing a symlink to a directory", async () => {
+        mkdirSync(join(projectCwd, ".git"));
+        mkdirSync(join(projectCwd, "safe"));
+        symlinkSync("safe", join(projectCwd, "alias"), "dir");
+        install();
+        const result = await fire(
+          {
+            toolName: "bash",
+            input: { command: "ln -sfn .git alias; echo x > alias/config" },
+          },
+          makeCtx(),
+        );
+        expect(result).toMatchObject({ block: true });
+      });
+
+      it("does not leak cd across pipeline, background, or subshell scopes", async () => {
+        const scoped = join(projectCwd, "scoped");
+        mkdirSync(scoped);
+        writeGlobalSecurityPaths({ [join(scoped, "notes.txt")]: "allow" });
+        install();
+        for (const command of [
+          "cd scoped | cat; echo x > notes.txt",
+          "cd scoped & echo x > notes.txt",
+          "(cd scoped); echo x > notes.txt",
+        ]) {
+          const ctx = makeCtx();
+          expect(
+            await fire({ toolName: "bash", input: { command } }, ctx),
+            command,
+          ).toBeUndefined();
+        }
+      });
+
+      it("does not change active cwd for an invalid multi-operand cd", async () => {
+        const first = join(projectCwd, "first");
+        const second = join(projectCwd, "second");
+        mkdirSync(first);
+        mkdirSync(second);
+        writeGlobalSecurityPaths({ [join(second, "notes.txt")]: "allow" });
+        install();
+        const ctx = makeCtx();
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: { command: "cd first second; echo x > notes.txt" },
+            },
+            ctx,
+          ),
+        ).toBeUndefined();
+      });
+
+      it("propagates cd from eval and source in the current shell", async () => {
+        const scoped = join(projectCwd, "scoped");
+        mkdirSync(scoped);
+        writeFileSync(join(projectCwd, "script.sh"), "cd scoped\n");
+        writeGlobalSecurityPaths({
+          [join(projectCwd, ".env")]: "allow",
+          [join(scoped, ".env")]: "deny",
+        });
+        install();
+        for (const command of [
+          "eval 'cd scoped'; echo x > .env",
+          "source script.sh; echo x > .env",
+          ". script.sh; echo x > .env",
+        ]) {
+          const result = await fire(
+            { toolName: "bash", input: { command } },
+            makeCtx(),
+          );
+          expect(result, command).toMatchObject({ block: true });
+          expect(result.reason, command).toContain(
+            "security path policy 'deny'",
+          );
+        }
+        writeGlobalSecurityPaths({
+          [join(projectCwd, ".env")]: "deny",
+          [join(scoped, ".env")]: "allow",
+        });
+        for (const command of [
+          "eval 'cd scoped'; echo x > .env",
+          "source script.sh; echo x > .env",
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toBeUndefined();
+        }
+      });
+
+      it("restores cwd for skipped branches and nested brace groups", async () => {
+        const scoped = join(projectCwd, "scoped");
+        mkdirSync(scoped);
+        writeGlobalSecurityPaths({
+          [join(projectCwd, "notes.txt")]: "deny",
+          [join(scoped, "notes.txt")]: "allow",
+        });
+        install();
+        for (const command of [
+          "false && cd scoped; echo x > notes.txt",
+          "true || cd scoped; echo x > notes.txt",
+          "if false; then cd scoped; fi; echo x > notes.txt",
+          "while false; do cd scoped; done; echo x > notes.txt",
+        ]) {
+          const result = await fire(
+            { toolName: "bash", input: { command } },
+            makeCtx(),
+          );
+          expect(result, command).toMatchObject({ block: true });
+          expect(result.reason, command).toContain(
+            join(projectCwd, "notes.txt"),
+          );
+        }
+        for (const command of [
+          "true && cd scoped; echo x > notes.txt",
+          "false || cd scoped; echo x > notes.txt",
+          "if true; then cd scoped; fi; echo x > notes.txt",
+          "while true; do cd scoped; break; done; echo x > notes.txt",
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toBeUndefined();
+        }
+        writeGlobalSecurityPaths({
+          [join(projectCwd, "notes.txt")]: "allow",
+          [join(scoped, "notes.txt")]: "deny",
+        });
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: {
+                command: "{ { cd scoped; }; echo x > notes.txt; } | cat",
+              },
+            },
+            makeCtx(),
+          ),
+        ).toMatchObject({ block: true });
+      });
+
+      it("updates virtual links for ln replacement, rm, and mv", async () => {
+        mkdirSync(join(projectCwd, ".git"));
+        mkdirSync(join(projectCwd, "safe"));
+        symlinkSync("safe", join(projectCwd, "alias"), "dir");
+        symlinkSync(".git", join(projectCwd, "other"), "dir");
+        install();
+        for (const command of [
+          "rm alias; mv other alias; echo x > alias/config",
+          "rm alias; mv -T other alias; echo x > alias/config",
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toMatchObject({ block: true });
+        }
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: {
+                command:
+                  "rm alias; ln -sfn safe other; mv other alias; echo x > alias/config",
+              },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: {
+                command:
+                  "ln -sfn .git alias; ln -sfn safe alias; echo x > alias/config",
+              },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: {
+                command:
+                  "ln -sfn safe alias; ln -sfn .git alias; echo x > alias/config",
+              },
+            },
+            makeCtx(),
+          ),
+        ).toMatchObject({ block: true });
+      });
+
+      it("ignores commented and END-only awk assignments and comparisons", async () => {
+        install();
+        for (const command of [
+          'awk -v f=.env \'BEGIN { # f="safe"\n print "x" > f }\'',
+          'awk -v f=.env \'END { f="safe" } BEGIN { print "x" > f }\'',
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toMatchObject({ block: true });
+        }
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: { command: 'awk \'BEGIN { print ("a" > ".env") }\'' },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+      });
+
+      it("ignores awk system() calls in comments", async () => {
+        install();
+        for (const command of [
+          `awk '# system("echo > .env")'`,
+          `awk 'BEGIN { # system("echo > .env")\n print "ok" }'`,
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toBeUndefined();
+        }
+        // The comment is inert, but a real write on the following line is
+        // still protected and must not be hidden by the comment fix.
+        const command = `awk 'BEGIN { # system("echo > .env")\n print "x" > ".env" }'`;
+        expect(
+          await fire({ toolName: "bash", input: { command } }, makeCtx()),
+        ).toMatchObject({ block: true });
+        const nested = `awk 'BEGIN { # system("echo > .env")\n system("echo > .env") }'`;
+        expect(
+          await fire(
+            { toolName: "bash", input: { command: nested } },
+            makeCtx(),
+          ),
+        ).toMatchObject({ block: true });
+      });
+
+      it("stops sourced scripts at return and isolates case substitutions", async () => {
+        const scoped = join(projectCwd, "scoped");
+        mkdirSync(scoped);
+        writeFileSync(join(projectCwd, "return.sh"), "return\ncd scoped\n");
+        writeGlobalSecurityPaths({
+          [join(projectCwd, "notes.txt")]: "deny",
+          [join(scoped, "notes.txt")]: "allow",
+        });
+        install();
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: { command: "source return.sh; echo x > notes.txt" },
+            },
+            makeCtx(),
+          ),
+        ).toMatchObject({ block: true });
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: {
+                command:
+                  "cd scoped\necho $(case x in x) cd ..;; esac)\necho x > notes.txt",
+              },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+      });
+
+      it("honors skipped compounds, function definitions, and case prefixes", async () => {
+        mkdirSync(join(projectCwd, ".git"));
+        mkdirSync(join(projectCwd, "safe"));
+        install();
+        for (const command of [
+          "ln -s .git alias; false && ln -sfn safe alias; echo x > alias/config",
+          "ln -s .git/config notes.txt; false && if false; then :; else cd /tmp; fi; echo x > notes.txt",
+          "ln -s .git/config notes.txt; true || while true; do cd /tmp; done; echo x > notes.txt",
+          "ln -s .git alias; f() { ln -sfn safe alias; }; echo x > alias/config",
+          'echo "$(time case x in x) echo x > .env;; esac)"',
+          'echo "$( ! case x in x) echo x > .env;; esac)"',
+          'echo "$(time -- case x in x) echo x > .env;; esac)"',
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toMatchObject({ block: true });
+        }
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: { command: "false && echo x > .env" },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+        for (const command of [
+          "if false; then echo x > .env; fi",
+          "if true; then echo x > safe.txt; else echo x > .env; fi",
+          "ln -s .git alias; if true; then ln -sfn safe alias; else ln -sfn .git alias; fi; echo x > alias/config",
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toBeUndefined();
+        }
+        for (const command of [
+          "if false; then echo x > safe.txt; else echo x > .env; fi",
+          "ln -s .git alias; if false; then ln -sfn safe alias; fi; echo x > alias/config",
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toMatchObject({ block: true });
+        }
+      });
+
+      it("models virtual ln rm and mv edge cases", async () => {
+        for (const directory of [
+          ".git",
+          "safe",
+          "src",
+          "src/dir",
+          "dest/nested",
+        ])
+          mkdirSync(join(projectCwd, directory), { recursive: true });
+        install();
+        for (const command of [
+          "ln -s .git alias; ln -s safe alias; echo x > alias/config",
+          "ln -s .git alias; rm alias/; ln -s safe alias; echo x > alias/config",
+          "ln -s .git alias; ln -sT safe alias; echo x > alias/config",
+          "ln -s .git alias; ln -sn safe alias; echo x > alias/config",
+          "ln -s ../safe src/link; ln -s ../.git dest/safe; mv -T src/link dest/nested/link; echo x > dest/nested/link/config",
+          "ln -s .git alias; ln -s safe other; mv other alias; echo x > alias/config",
+          "ln -s ../.git src/safe; ln -s ../.git dest/safe; ln -s ../safe src/dir/link; mv -T src/dir dest/dir; echo x > dest/dir/link/config",
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toMatchObject({ block: true });
+        }
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: {
+                command:
+                  "ln -s .git alias; ln -sTf safe alias; echo x > alias/config",
+              },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+      });
+
+      it("handles awk regexes, nested END blocks, and sourced returns", async () => {
+        install();
+        for (const command of [
+          'awk -v f=.env \'END { if (1) { x=1 }; f="safe" } BEGIN { print "x" > f }\'',
+          'awk -v f=.env \'BEGIN {\n# c\n# c\n# c\n# c\n# c\n# c\n# c\n# c\nprint "x" > f; f="s"\n}\'',
+          'awk \'BEGIN { print ("x" ~ /[(]/) > ".env" }\'',
+          'awk \'BEGIN { if (match("#", /#/)) { print "x" > ".env" } }\'',
+          'TARGET=.env awk \'BEGIN { f=ENVIRON["TARGET"]; print "x" > f }\'',
+        ]) {
+          expect(
+            await fire({ toolName: "bash", input: { command } }, makeCtx()),
+            command,
+          ).toMatchObject({ block: true });
+        }
+        writeFileSync(
+          join(projectCwd, "conditional-return.sh"),
+          "if false; then return; fi\necho x > .env\n",
+        );
+        writeFileSync(
+          join(projectCwd, "function-return.sh"),
+          "f() { return; }\necho x > .env\n",
+        );
+        writeFileSync(
+          join(projectCwd, "deferred-return.sh"),
+          'return\necho "$(echo x > .env)"\n',
+        );
+        for (const script of ["conditional-return.sh", "function-return.sh"]) {
+          expect(
+            await fire(
+              {
+                toolName: "bash",
+                input: { command: `source ${script}` },
+              },
+              makeCtx(),
+            ),
+            script,
+          ).toMatchObject({ block: true });
+        }
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: { command: "source deferred-return.sh" },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+      });
+
+      it("uses the scanner OLDPWD for ~- after cd", async () => {
+        const elsewhere = join(projectCwd, "elsewhere");
+        const wrongOld = join(projectCwd, "wrong-old");
+        mkdirSync(elsewhere);
+        mkdirSync(wrongOld);
+        const previousOldPwd = process.env.OLDPWD;
+        process.env.OLDPWD = wrongOld;
+        try {
+          writeGlobalSecurityPaths({ [join(wrongOld, "notes.txt")]: "allow" });
+          install();
+          const ctx = makeCtx();
+          expect(
+            await fire(
+              {
+                toolName: "bash",
+                input: { command: "cd elsewhere; cd ~-; echo x > notes.txt" },
+              },
+              ctx,
+            ),
+          ).toBeUndefined();
+          delete process.env.OLDPWD;
+          expect(
+            await fire(
+              {
+                toolName: "bash",
+                input: { command: "cd -; echo x > safe.txt" },
+              },
+              ctx,
+            ),
+          ).toBeUndefined();
+        } finally {
+          if (previousOldPwd === undefined) delete process.env.OLDPWD;
+          else process.env.OLDPWD = previousOldPwd;
+        }
+      });
+
+      it("checks every tee operand when an earlier operand is allowed", async () => {
+        writeGlobalSecurityPaths({
+          [join(projectCwd, ".env")]: "allow",
+        });
+        install();
+        const ctx = makeCtx();
+        const result = await fire(
+          {
+            toolName: "bash",
+            input: { command: "tee .env .git/config" },
+          },
+          ctx,
+        );
+        expect(result).toMatchObject({ block: true });
+        expect(ctx.ui.notify).toHaveBeenCalledWith(
+          `Allowed bash write to ${join(projectCwd, ".env")} (security policy 'allow')`,
+          "info",
+        );
+      });
+
       it("targets that merely resemble protected patterns are not blocked (String.raw escape regression)", async () => {
         install();
         for (const cmd of [
           "echo x > environment.txt",
           "echo x > /tmp/envcheck",
+          "echo x > .gitignore",
+          "cp evil.cfg foo.git/config",
           "printf 'a > envx' > /tmp/pH.txt",
+          'echo "a > .git/config"',
+          'echo "foo.env > .git/config"',
+          'echo "foo.env > .env"',
+          'echo "foo .env > .git/config"',
+          'echo "a\\n> .git/config"',
+          "printf 'a > .git/config' > /tmp/pH.txt",
+          "sh -c 'echo \"a > .git/config\"'",
+          "echo sh -c 'echo x > .git/config'",
+          "echo tee .git/config",
+          "tee later safe.cfg",
+          "tee --output-error safe.cfg other.cfg",
+          'tee "foo .git/config"',
+          'echo x > "foo .git/config"',
+          'cp src "foo .git/config"',
+          "echo x > foo.env",
+          "echo x > foo\\ .env",
+          "echo x > foo\\ .git/config",
+          "echo x > foo.pem.bak",
+          "cp src foo.env",
+          "tee foo.env",
         ]) {
           const ctx = makeCtx();
           expect(
@@ -1140,6 +1912,173 @@ describe("security extension", () => {
             cmd,
           ).toBeUndefined();
         }
+      });
+
+      it("cp/mv sources are reads, not write targets", async () => {
+        install();
+        for (const cmd of [
+          "cp .git/config safe.cfg",
+          "cp .git/config safe.cfg 2>&1",
+          'cp "$PWD/.git/config" safe.cfg',
+          "cp .git/config --target-directory=.",
+          "cp src .git/config --target-directory=safe.cfg",
+          "mv .git/config safe.cfg",
+          "cp .git/config .gitignore",
+          "echo .git/config | tee safe.cfg",
+        ]) {
+          const ctx = makeCtx();
+          expect(
+            await fire({ toolName: "bash", input: { command: cmd } }, ctx),
+            cmd,
+          ).toBeUndefined();
+        }
+      });
+
+      it("scanner covers reviewer redirect and command-position forms", async () => {
+        install();
+        const blocked = [
+          "echo x >| .git/config",
+          "echo x >& .git/config",
+          "echo x 1>& .git/config",
+          "echo x 1>&.git/config",
+          "if true; then tee later .git/config; fi",
+          "(tee later .git/config)",
+          "{ tee later .git/config; }",
+          "! tee later .git/config",
+          "time tee later .git/config",
+          '"cp" src .git/config',
+          "'tee' later .git/config",
+          '"mv" src .git/config',
+          "if true; then cp src .git/config; fi",
+          "while true; do tee later .git/config; done",
+          "for x in a b; do mv src .git/config; done",
+          "case x in a) tee later .git/config;; esac",
+          "foo() { cp src .git/config; }",
+          "sudo -u root cp src .git/config",
+          "command -p 'tee' later .git/config",
+          "env -i cp src .git/config",
+          "time -p tee later .git/config",
+          "sh -c 'cp src '\"dest\"' .git/config'",
+          "sh -c 'echo x > '\"'.git/config\"'",
+          "sh -c '\"cp\" src .git/config'",
+          "echo $(sh -c 'cp src .git/config')",
+          "echo $(echo $(cp src .git/config))",
+          'FOO="bar" cp src .git/config',
+          "FOO=bar \\\n cp src .git/config",
+          "cat <<EOF\n$(cp src .git/config)\nEOF",
+          "cat <<EOF\n`cp src .git/config`\nEOF",
+          "cat <<EOF\ncp src .git/config\nEOF\ntee later .git/config",
+          "echo $((1 + $(cp src .git/config)))",
+          "echo $((1 + `cp src .git/config`))",
+          "env -S 'cp src .git/config'",
+          "env --split-string='cp src .git/config'",
+          "env -S 'tee later .git/config'",
+          "sh -c \"echo x > '.git/config'\"",
+          "sh -c 'echo x > \".git/config\"'",
+          "sh -c 'c''p src .git/config'",
+          "sh -c 't''ee later .git/config'",
+          "sh -c 'c'p' src .git/config'",
+          "sh -c 'echo x > .git/'config",
+          "sh -c 'echo x > '\".git/config\"",
+        ];
+        for (const command of blocked) {
+          const ctx = makeCtx();
+          expect(
+            await fire({ toolName: "bash", input: { command } }, ctx),
+            command,
+          ).toMatchObject({ block: true });
+        }
+      });
+
+      it("scanner recurses through command substitutions and nested shell scripts", async () => {
+        install();
+        const blocked = [
+          "echo $(cp src .git/config)",
+          "echo `cp src .git/config`",
+          'echo "$(tee later .git/config)"',
+          "eval 'cp src .git/config'",
+          "sh -c 'cp src .git/config'",
+          "sh -c 'echo x > '.git/config'",
+          "sh -c 'tee later '.git/config'",
+          "sh -c 'echo $(cp src .git/config)'",
+        ];
+        for (const command of blocked) {
+          const ctx = makeCtx();
+          expect(
+            await fire({ toolName: "bash", input: { command } }, ctx),
+            command,
+          ).toMatchObject({ block: true });
+        }
+      });
+
+      it("scanner does not treat prose or fd merges as protected writes", async () => {
+        install();
+        const benign = [
+          "echo cp src .git/config",
+          "echo mv src .git/config",
+          'echo "cp src .git/config"',
+          "echo 'tee later .git/config'",
+          "echo $(printf 'cp src .git/config')",
+          "echo `printf 'cp src .git/config'`",
+          "sh -c 'echo cp src .git/config'",
+          "echo x 2>&1 .git/config",
+          "echo x 2>&1 > safe.cfg",
+          "echo x 1>&2",
+          "echo x >&1",
+          "echo 'if cp src .git/config'",
+          'echo "time tee later .git/config"',
+          "sh -c 'echo \"a > .git/config\"'",
+          "echo $(printf 'tee later .git/config')",
+          "echo `printf 'mv src .git/config'`",
+          "echo x 2>&1 tee later .git/config",
+          "printf '%s' 'cp src .git/config'",
+          "'FOO=bar' cp src .git/config",
+          "echo foo\\\nbar",
+          "cat <<'EOF'\ncp src .git/config\necho x > .git/config\n$(cp src .git/config)\nEOF",
+          "cat <<EOF\ncp src .git/config\necho x > .git/config\nEOF",
+          "cat <<-EOF\n\tcp src .git/config\n\tEOF",
+          "echo $((cp src .git/config))",
+          "echo $((1 + $(printf 'cp src .git/config')))",
+          "env -S 'echo cp src .git/config'",
+          "env --split-string='echo x > \"a > .git/config\"'",
+          "sh -c 'echo \"a > .git/config\"'",
+          'sh -c \'printf "%s" "cp src .git/config"\'',
+          "sh -c 'echo x 2>&1'",
+          "sh -c 'echo x > safe.cfg'",
+          "sh -c 'echo '\\''$(cp src .git/config)'\\'''",
+        ];
+        for (const command of benign) {
+          const ctx = makeCtx();
+          expect(
+            await fire({ toolName: "bash", input: { command } }, ctx),
+            command,
+          ).toBeUndefined();
+        }
+      });
+
+      it("git config core.pager keeps its gate protection without becoming an H1 write", async () => {
+        install();
+        const { evaluateBashGated, isSafeBash } =
+          await import("../permission-gate/index.js");
+        expect(isSafeBash("git config core.pager")).toBe(false);
+        expect(
+          evaluateBashGated(
+            "git config core.pager",
+            undefined,
+            undefined,
+            projectCwd,
+          ),
+        ).toMatchObject({ kind: "ask" });
+        const ctx = makeCtx();
+        expect(
+          await fire(
+            {
+              toolName: "bash",
+              input: { command: "git config core.pager" },
+            },
+            ctx,
+          ),
+        ).toBeUndefined();
       });
 
       it(".env.example reports its .env base: an allow on <cwd>/.env lifts it", async () => {
@@ -1513,6 +2452,21 @@ describe("security extension", () => {
         expect(status).toContain("deny (built-in)");
       });
 
+      it("renders exact approvals as allow while retaining the ordinary deny policy", async () => {
+        install();
+        writeSecuritySessionOverrides("session-1", {
+          prefixes: { "sleep 0": "deny" },
+          exactPrefixes: { "sleep 0": true },
+        });
+        const statusCtx = makeCtx();
+        await secCommands.get("security")!.handler("", statusCtx);
+        const status = lastNotify(statusCtx);
+        expect(status).toContain('"sleep 0" = deny [session]');
+        expect(status).toContain(
+          '"sleep 0" = allow [session, exact; ordinary=deny]',
+        );
+      });
+
       it("surfaces a pending legacy bash_allow key instead of silently omitting its entries", async () => {
         install();
         // A failed migration write leaves the legacy key WITHOUT a
@@ -1527,6 +2481,368 @@ describe("security extension", () => {
         expect(lastNotify(ctx)).toContain(
           "legacy bash_allow key in your global settings (migration write failed — its entries are still served)",
         );
+      });
+    });
+
+    describe("symlink write-target canonicalization", () => {
+      function makeAlias() {
+        const outside = mkdtempSync(join(tmpdir(), "sec-outside-"));
+        const gitDir = join(outside, ".git");
+        mkdirSync(gitDir, { recursive: true });
+        symlinkSync(gitDir, join(projectCwd, "link"));
+        return { outside, gitDir };
+      }
+
+      it("protects shell writes through aliases and applies canonical path policies", async () => {
+        const { outside, gitDir } = makeAlias();
+        try {
+          install();
+          for (const command of [
+            "echo x > link/config",
+            "cp src link/config",
+            "cp .env link/..",
+            "tee link/config",
+            'echo x > "$PWD/link/config"',
+            "echo x > $(printf link)/config",
+          ]) {
+            const ctx = makeCtx({ hasUI: false });
+            expect(
+              await fire({ toolName: "bash", input: { command } }, ctx),
+              command,
+            ).toMatchObject({ block: true });
+          }
+
+          writeGlobalSecurityPaths({
+            [join(gitDir, "config")]: "allow",
+          });
+          const allowedCtx = makeCtx();
+          expect(
+            await fire(
+              {
+                toolName: "bash",
+                input: { command: "echo x > link/config" },
+              },
+              allowedCtx,
+            ),
+          ).toBeUndefined();
+          expect(lastNotify(allowedCtx)).toContain(join(gitDir, "config"));
+
+          // link/../config resolves to outside/config, not to the lexical
+          // projectCwd/config.  Its explicit deny must survive the scanner's
+          // initial protected-path filter.
+          writeGlobalSecurityPaths({
+            [join(outside, "config")]: "deny",
+          });
+          for (const toolName of ["bash", "dangerous_tool"] as const) {
+            const ctx = makeCtx({ hasUI: false });
+            expect(
+              await fire(
+                {
+                  toolName,
+                  input: { command: "echo x > link/../config" },
+                },
+                ctx,
+              ),
+            ).toMatchObject({ block: true });
+          }
+          expect(
+            await fire(
+              {
+                toolName: "bash",
+                input: { command: "cp config link/.." },
+              },
+              makeCtx({ hasUI: false }),
+            ),
+          ).toMatchObject({ block: true });
+        } finally {
+          rmSync(outside, { recursive: true, force: true });
+        }
+      });
+
+      it("blocks exact canonical node_modules and .ssh directory aliases", async () => {
+        const outside = mkdtempSync(join(tmpdir(), "sec-outside-"));
+        const nodeModules = join(outside, "node_modules");
+        const ssh = join(outside, ".ssh");
+        mkdirSync(nodeModules);
+        mkdirSync(ssh);
+        symlinkSync(nodeModules, join(projectCwd, "nm"));
+        symlinkSync(ssh, join(projectCwd, "ssh"));
+        try {
+          install();
+          for (const [toolName, alias] of [
+            ["write", "nm"],
+            ["edit", "ssh"],
+            ["delete", "nm"],
+          ] as const) {
+            expect(
+              await fire(
+                { toolName, input: { path: alias } },
+                makeCtx({ hasUI: false }),
+              ),
+              `${toolName} ${alias}`,
+            ).toMatchObject({ block: true });
+          }
+          for (const alias of ["nm", "ssh"]) {
+            expect(
+              await fire(
+                {
+                  toolName: "bash",
+                  input: { command: `echo x > ${alias}` },
+                },
+                makeCtx({ hasUI: false }),
+              ),
+              alias,
+            ).toMatchObject({ block: true });
+          }
+        } finally {
+          rmSync(outside, { recursive: true, force: true });
+        }
+      });
+
+      it("fails closed for glob, option, escape, and dynamic shell forms", async () => {
+        const { outside } = makeAlias();
+        const source = join(projectCwd, "src");
+        writeFileSync(source, "x");
+        try {
+          install();
+          for (const command of [
+            "cp src */config",
+            "cp src {safe,link}",
+            "cp * link/..",
+            "cp -at .git src",
+            "cp -rt .git src",
+            "cp -at.git src",
+            "cp --target-d .git src",
+            "cp --t link src",
+            "cp --t=link src",
+            "cp src link/config --suf .bak",
+            "cp src .git/config --su .bak",
+            "cp src .git/config --sparse always",
+            "mv --exchange .git/config safe.cfg",
+            "cp --parents ../.git/config .",
+            "OPTS='-t link'; cp ${OPTS} src",
+            "OPTS='-t .git'; cp ${OPTS}/ src",
+            "DIR='arget-directory=.git'; cp --t${DIR} src",
+            "cp src {safe{x},link}",
+            "cp src $'\\x2egit/config'",
+            "cp src $'\\056git/config'",
+            "cp src $'link\\u002fconfig'",
+            "cp src $'link\\U0000002fconfig'",
+            "cp src ~+/link/config",
+            "${CMD:-cp} src link/config",
+            "$(printf cp) src link/config",
+            "SCRIPT='cp src link/config'; sh -c \"$SCRIPT\"",
+            "sh -c \"$(printf 'cp src link/config')\"",
+            'eval "$SCRIPT"',
+            'env -S "$SCRIPT"',
+            "echo ${X:-$(cp src link/config)}",
+            "ARGS='FOO cp src link/config'; env -u ${ARGS}",
+            "bash -o noclobber -c 'cp src link/config'",
+            "bash -c '-s' 'cp src .git/config'",
+            "bash -c '--' 'cp src .git/config'",
+            "bash -c '-O' 'extglob' 'cp src .git/config'",
+            "OPT=-c; sh ${OPT} 'cp src link/config'",
+            "echo `printf '%s' \\`cp src link/config\\`",
+            "echo $(case x in x) cp src link/config;; esac)",
+            "echo $(case x in x) cp src .git/config;& esac)",
+            String.raw`echo $(printf '%s' $'a\')b'; cp src .git/config)`,
+            "cp src @(missing|link)",
+            "bash -O extglob -c 'echo @($(cp src .git/config))'",
+            "bash -O extglob -c 'echo @(`cp src .git/config`)'",
+            "env env cp src .git/config",
+            "command env cp src .git/config",
+            "nohup env cp src .git/config",
+            "timeout 5 env cp src .git/config",
+            "builtin eval 'cp src link/config'",
+            "sh <(printf 'cp src link/config')",
+            "sh <(echo 'cp src link/config')",
+            "sh <(echo -n 'cp src .git/config')",
+            "sh <(printf '%s\\n' 'echo ok' 'cp src .git/config')",
+            "sh <(echo 'cp src .git/config' | cat)",
+            "sh <(printf 'echo ok\\ncp src .git/config')",
+            "sh <<'EOF'\ncp src link/config\nEOF",
+            "bash <<EOF\ncp src link/config\nEOF",
+            "cat <<$EOF\n$(cp src link/config)\n$EOF\ncp src link/config",
+            "cat <<'~'\ntext\n~\necho x > link/config",
+            "cat <<$'\\u0045OF'\ntext\nEOF\necho x > link/config",
+            "cat <<$'EOF\\u000d'\nbody\nEOF\r\necho x > .git/config",
+          ]) {
+            expect(
+              await fire(
+                { toolName: "bash", input: { command } },
+                makeCtx({ hasUI: false }),
+              ),
+              command,
+            ).toMatchObject({ block: true });
+          }
+        } finally {
+          rmSync(source, { force: true });
+          rmSync(outside, { recursive: true, force: true });
+        }
+      });
+
+      it("checks tilde directory destinations but preserves quoted tildes", async () => {
+        const { outside, gitDir } = makeAlias();
+        const home = mkdtempSync(join(tmpdir(), "sec-home-"));
+        const safe = join(outside, "safe");
+        const literalHome = join(projectCwd, "~");
+        const literalPlus = join(projectCwd, "~+");
+        const assignmentHome = join(projectCwd, `FOO=${home}`);
+        const source = join(projectCwd, "src");
+        mkdirSync(safe);
+        mkdirSync(literalHome);
+        mkdirSync(literalPlus);
+        mkdirSync(assignmentHome, { recursive: true });
+        writeFileSync(source, "x");
+        symlinkSync(safe, join(home, "link"));
+        symlinkSync(gitDir, join(literalHome, "link"));
+        symlinkSync(gitDir, join(literalPlus, "link"));
+        symlinkSync(gitDir, join(assignmentHome, "link"));
+        const previousHome = process.env.HOME;
+        process.env.HOME = home;
+        try {
+          install();
+          for (const command of [
+            "cp .env ~/link",
+            "cp .env ~/link/..",
+            "cp src '~/link/config'",
+            "cp src ''~/link/config",
+            "echo x > ~+''/link/config",
+            "echo x > ~\\+/link/config",
+            "echo x > ~''/link/config",
+            "echo x > FOO=~/link/config",
+          ]) {
+            expect(
+              await fire(
+                { toolName: "bash", input: { command } },
+                makeCtx({ hasUI: false }),
+              ),
+              command,
+            ).toMatchObject({ block: true });
+          }
+        } finally {
+          if (previousHome === undefined) delete process.env.HOME;
+          else process.env.HOME = previousHome;
+          rmSync(home, { recursive: true, force: true });
+          rmSync(literalHome, { recursive: true, force: true });
+          rmSync(literalPlus, { recursive: true, force: true });
+          rmSync(join(projectCwd, "FOO="), { recursive: true, force: true });
+          rmSync(source, { force: true });
+          rmSync(outside, { recursive: true, force: true });
+        }
+      });
+
+      it("honors cd and env -C when canonicalizing shell aliases", async () => {
+        const target = join(projectCwd, "target-cwd");
+        const targetGit = join(target, ".git");
+        const targetAlias = join(target, "alias");
+        const originalAlias = join(projectCwd, "alias");
+        mkdirSync(targetGit, { recursive: true });
+        mkdirSync(originalAlias, { recursive: true });
+        symlinkSync(targetGit, targetAlias);
+        writeFileSync(join(target, "src"), "x");
+        try {
+          install();
+          for (const command of [
+            `cd "${target}"; echo x > alias/config`,
+            `env -C "${target}" cp src alias/config`,
+            `env --chdir="${target}" cp src alias/config`,
+            `env -C"${target}" cp src alias/config`,
+            `DIR="${target}"; env -C\${DIR} cp src alias/config`,
+            `DIR="${target}"; cd "\${DIR}"; echo x > alias/config`,
+          ]) {
+            expect(
+              await fire(
+                { toolName: "bash", input: { command } },
+                makeCtx({ hasUI: false }),
+              ),
+              command,
+            ).toMatchObject({ block: true });
+          }
+        } finally {
+          rmSync(target, { recursive: true, force: true });
+          rmSync(originalAlias, { recursive: true, force: true });
+        }
+      });
+
+      it("fails closed when a symlink loop prevents canonicalization", async () => {
+        const { outside, gitDir } = makeAlias();
+        symlinkSync("loop", join(gitDir, "loop"));
+        try {
+          install();
+          for (const toolName of ["write", "edit", "delete"] as const) {
+            expect(
+              await fire(
+                {
+                  toolName,
+                  input: { path: "link/loop/../config" },
+                },
+                makeCtx({ hasUI: false }),
+              ),
+              toolName,
+            ).toMatchObject({ block: true });
+          }
+          for (const toolName of ["bash", "dangerous_tool"] as const) {
+            expect(
+              await fire(
+                {
+                  toolName,
+                  input: { command: "echo x > link/loop/../config" },
+                },
+                makeCtx({ hasUI: false }),
+              ),
+              toolName,
+            ).toMatchObject({ block: true });
+          }
+        } finally {
+          rmSync(join(projectCwd, "link"), { force: true });
+          rmSync(join(gitDir, "loop"), { force: true });
+          rmSync(outside, { recursive: true, force: true });
+        }
+      });
+
+      it("canonicalizes write, edit and delete targets before all checks", async () => {
+        const { outside, gitDir } = makeAlias();
+        try {
+          install();
+          for (const toolName of ["write", "edit", "delete"] as const) {
+            const ctx = makeCtx({ hasUI: false });
+            expect(
+              await fire({ toolName, input: { path: "link/config" } }, ctx),
+              toolName,
+            ).toMatchObject({ block: true });
+          }
+
+          writeGlobalSecurityPaths({
+            [join(outside, "config")]: "deny",
+          });
+          for (const toolName of ["write", "edit", "delete"] as const) {
+            const result = await fire(
+              { toolName, input: { path: "link/../config" } },
+              makeCtx({ hasUI: false }),
+            );
+            expect(result, toolName).toMatchObject({ block: true });
+            expect(result?.reason, toolName).toContain(
+              "security path policy 'deny'",
+            );
+          }
+
+          writeGlobalSecurityPaths({
+            [join(gitDir, "config")]: "allow",
+          });
+          for (const toolName of ["write", "edit", "delete"] as const) {
+            const ctx = makeCtx();
+            expect(
+              await fire({ toolName, input: { path: "link/config" } }, ctx),
+              toolName,
+            ).toBeUndefined();
+            expect(lastNotify(ctx), toolName).toContain(
+              "(security policy 'allow')",
+            );
+          }
+        } finally {
+          rmSync(outside, { recursive: true, force: true });
+        }
       });
     });
 

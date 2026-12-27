@@ -31,6 +31,7 @@ import type { ChatJumpController } from "./chat-jump.ts";
 import type { StashController } from "./stash.ts";
 import type { WelcomeSetup } from "./welcome-setup.ts";
 import type { PowerlineCtx, PowerlineState } from "./state.ts";
+import { runFooterStatusRepaintRestore } from "./footer-repaint.ts";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Custom editor setup (BashModeEditor factory + input/render wrappers)
@@ -297,6 +298,10 @@ export function createEditorSetup(
         state.footerDataRef = footerData;
         state.tuiRef = tui;
         deps.footerRepaint.install(footerData);
+        // Keep this footer's own restoration callback. A stale footer can be
+        // disposed after a newer footer has installed its replacement.
+        const restoreFooterStatusRepaintHook =
+          state.restoreFooterStatusRepaintHook;
         const unsub = footerData.onBranchChange(() =>
           deps.requestStatusRender(),
         );
@@ -304,8 +309,16 @@ export function createEditorSetup(
         return {
           dispose() {
             unsub();
-            state.restoreFooterStatusRepaintHook?.();
-            state.restoreFooterStatusRepaintHook = null;
+            const restored = runFooterStatusRepaintRestore(
+              restoreFooterStatusRepaintHook,
+            );
+            if (
+              restored &&
+              state.restoreFooterStatusRepaintHook ===
+                restoreFooterStatusRepaintHook
+            ) {
+              state.restoreFooterStatusRepaintHook = null;
+            }
           },
           invalidate() {
             deps.requestStatusRender();

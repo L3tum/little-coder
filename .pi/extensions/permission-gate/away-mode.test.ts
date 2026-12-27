@@ -50,10 +50,10 @@ describe("permission-gate /away conversions", () => {
   const prevSandboxEnv: Record<string, string | undefined> = {};
   for (const k of SANDBOX_ENV_KEYS) prevSandboxEnv[k] = process.env[k];
 
-  // THE module instance the gate sees: vi.resetModules() (beforeEach)
-  // gives the re-imported extension a FRESH copy of every dependency,
-  // so the static import above would talk to a different away-state Map
-  // than the gate reads. Re-import after the reset and use these.
+  // vi.resetModules() (beforeEach) gives the re-imported extension a FRESH
+  // copy of every dependency. away-state deliberately keeps its mutable
+  // state on globalThis, so the static import above and the re-imported gate
+  // copy share one store; re-import after the reset to exercise that path.
   let resetAwayState: typeof resetAwayStateStatic = resetAwayStateStatic;
   let setAwayMode: typeof setAwayModeStatic = setAwayModeStatic;
 
@@ -126,7 +126,8 @@ describe("permission-gate /away conversions", () => {
     };
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await mod?.drainDangerousCallWrites?.();
     resetAwayState();
     mod?.clearBashAllowCache?.();
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -141,12 +142,9 @@ describe("permission-gate /away conversions", () => {
     for (const k of SANDBOX_ENV_KEYS)
       if (prevSandboxEnv[k] === undefined) delete process.env[k];
       else process.env[k] = prevSandboxEnv[k];
-    rmSync(agentDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 30,
-    });
+    // The drain above settles fire-and-forget dangerous-call writes before
+    // the agent directory disappears.
+    rmSync(agentDir, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
@@ -196,8 +194,7 @@ describe("permission-gate /away conversions", () => {
         block: true,
         reason: expect.stringContaining("/away"),
       });
-      if (mode === "disable")
-        expect(res.reason).toContain("/away disable");
+      if (mode === "disable") expect(res.reason).toContain("/away disable");
       await expectMarked(
         "away-gate-session",
         (r) => r.lastDecision === "denied",
@@ -290,7 +287,53 @@ describe("permission-gate /away conversions", () => {
     );
   });
 
-  it("a pre-departure \"For this Session\" approval still runs while away", async () => {
+  it("away pass enforces python/typescript scope policies for every segment", async () => {
+    extension(pi);
+    setSandbox({ dangerous: "allow", python: "ask", typescript: "deny" });
+    setAwayMode("away-gate-session", "pass");
+    for (const command of [
+      "python3 -c 'print(1)'",
+      "tsc --version",
+      "echo ok && python3 -c 'print(1)'",
+    ]) {
+      const ctx = makeCtx();
+      const res = await fireDangerousTool(command, ctx);
+      expect(ctx.ui.select, command).not.toHaveBeenCalled();
+      expect(res, command).toMatchObject({ isError: true });
+      expect(res.content[0].text, command).toContain("/away");
+    }
+  });
+
+  it("away pass still executes python/typescript when their scopes allow", async () => {
+    extension(pi);
+    setSandbox({ dangerous: "allow", python: "allow", typescript: "allow" });
+    setAwayMode("away-gate-session", "pass");
+    for (const command of ["python3 -c 'print(1)'", "tsc --version"]) {
+      const ctx = makeCtx();
+      const res = await fireDangerousTool(command, ctx);
+      expect(ctx.ui.select, command).not.toHaveBeenCalled();
+      expect(res, command).not.toMatchObject({ isError: true });
+    }
+  });
+
+  it("away pass does not recall a python approval after its scope becomes ask", async () => {
+    extension(pi);
+    setSandbox({ dangerous: "allow", python: "ask" });
+    const ctx = makeCtx();
+    const command = "python3 -c 'print(1)'";
+    ctx.ui.select = vi.fn().mockResolvedValue("For this Session");
+    const first = await fireDangerousTool(command, ctx);
+    expect(first).not.toMatchObject({ isError: true });
+
+    setAwayMode("away-gate-session", "pass");
+    ctx.ui.select = vi.fn().mockResolvedValue(null);
+    const recalled = await fireDangerousTool(command, ctx);
+    expect(ctx.ui.select).not.toHaveBeenCalled();
+    expect(recalled).toMatchObject({ isError: true });
+    expect(recalled.content[0].text).toContain("/away");
+  });
+
+  it('a pre-departure "For this Session" approval still runs while away', async () => {
     extension(pi); // dangerous = ask (default)
     const ctx = makeCtx();
     // Before leaving: approve once "For this Session".

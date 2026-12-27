@@ -192,12 +192,12 @@ export function clearLittleCoderScopeCache() {
 export function mergeNamespaces(project, global, pkg) {
   const scopes = [project, global, pkg].filter((s) => s !== null);
   /** @type {Record<string, unknown>} */
-  const merged = {};
+  const merged = Object.create(null);
   const keys = new Set();
   for (const scope of scopes) for (const k of Object.keys(scope)) keys.add(k);
   for (const key of keys) {
     for (const scope of scopes) {
-      if (key in scope) {
+      if (Object.prototype.hasOwnProperty.call(scope, key)) {
         merged[key] = scope[key];
         break;
       }

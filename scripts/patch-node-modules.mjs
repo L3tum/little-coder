@@ -12,21 +12,28 @@
  *     compile-pi-bolt farm keep resolving the vendored package.
  *     Update tooling: node scripts/vendor-plannotator.mjs --check / --to.
  *
- *  2. The remaining patch series still applies exact-text replacements to
- *     third-party packages under node_modules — idempotent, and reported
- *     (never fatal to postinstall) when upstream text has changed:
+ *  2. The remaining patch series applies exact-text replacements to
+ *     third-party packages under node_modules. Every shipped patch is
+ *     required: a missing target or oldText is a loud postinstall failure,
+ *     never a silent no-op. Already-applied patches remain idempotent no-ops.
  *       - pi-vcc compaction guards / resume resilience
  *       - pi-ai error classification
  *       - pi-inspect labels
  *       - vscode-jsonrpc unhandled-rejection fix
- *       - pi bundle (version-hashed chunk, resolved by resolvePiBundleChunk):
- *         prompt preflight queueing/cancel + session-store payload pruning
+ *
+ *  3. The pi runtime chunk is vendored at vendor/pi-coding-agent (see
+ *     vendor/pi-coding-agent/VENDORING.md). Its 20 former exact-text patches
+ *     are baked into that reviewable, formatted chunk. Postinstall copies the
+ *     vendored chunk only for the known pristine, previously patched minified,
+ *     or previous formatted vendored input; a new pi chunk layout/content fails
+ *     loudly instead of being re-targeted.
  *
  * On every `npm install` (postinstall) all patches re-verify against the
- * installed upstream text; a changed package is skipped + warned, never
- * patched blindly.
+ * installed upstream text. Optional custom patches may still skip an absent
+ * target; shipped patches cannot.
  */
 
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -40,7 +47,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // File-stub patches: replace entire file contents (no oldText matching needed).
@@ -51,6 +58,18 @@ import { fileURLToPath } from "node:url";
 // stubbed sources; see vendor/plannotator/VENDORING.md.)
 const FILE_STUBS = [];
 
+const PI_VENDOR_CHUNK_NAME = "chunk-JVUZSMYM.js";
+const PI_VENDOR_PATCH_NAME = "pi bundle: vendored runtime chunk";
+const PI_VENDOR_UPSTREAM_SHA256 =
+  "3d8b2dec97ff9fe4cabef1c69899b00cb8257c625fb0f66c52f4d9914a6b4232";
+const PI_VENDOR_LEGACY_PATCHED_SHA256 =
+  "e777e572049ba770e7c14107c09121e4e92ab2ba7ed1eb61d6cf894bf589abc2";
+// The formatted vendor copy was itself a valid postinstall input before this
+// M1 edit. Accept that hash so an existing installation can advance to the
+// updated vendor chunk instead of being mistaken for an unknown local edit.
+const PI_VENDOR_PREVIOUS_FORMATTED_SHA256 =
+  "5372be6dafc8a613d7f5a8c258ceccefb00cad1c6145664bb3fceb81395e5bc8";
+
 /**
  * Resolve the pi-coding-agent BUNDLE chunk that contains the runtime
  * (AgentSession + InteractiveMode). The `pi` bin is `dist/bundle/cli.js`,
@@ -60,9 +79,9 @@ const FILE_STUBS = [];
  * dead code for the interactive mode.
  *
  * Returns the chunk path, or null when the package layout or the chunk shape
- * has changed (the caller skips those patches with a warning). The anchor is
- * a stable, characteristic code span of AgentSession (not a comment — the
- * bundled build strips comments).
+ * has changed. The anchor is the stable AgentSession error message, rather
+ * than formatting-sensitive minified code, so it survives both upstream
+ * minification and the Prettier-formatted vendored copy.
  */
 export function resolvePiBundleChunk(root) {
   const chunksDir = join(
@@ -75,11 +94,10 @@ export function resolvePiBundleChunk(root) {
     "chunks",
   );
   if (!existsSync(chunksDir)) return null;
-  // NOTE: the anchor must survive ALL of this patcher's chunk patches (the
-  // resolver re-runs on every postinstall, including already-patched trees —
-  // it must keep finding the chunk, or re-runs would skip every chunk patch).
+  // This message is shared by the pristine and vendored chunks. Keep it
+  // formatting-independent: the vendored copy is deliberately not minified.
   const ANCHOR =
-    'new Error("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.")';
+    "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.";
   let found = null;
   for (const name of readdirSync(chunksDir)) {
     if (!name.endsWith(".js")) continue;
@@ -87,7 +105,7 @@ export function resolvePiBundleChunk(root) {
     try {
       if (readFileSync(file, "utf8").includes(ANCHOR)) {
         // Ambiguous (chunk split across files) → treat as "not found" so
-        // patches are skipped + reported instead of patching the wrong file.
+        // synchronization fails loudly instead of patching the wrong file.
         if (found) return null;
         found = file;
       }
@@ -98,18 +116,106 @@ export function resolvePiBundleChunk(root) {
   return found;
 }
 
-// Memo per root: the chunk is the same file for every chunk patch.
-const piBundleChunkCache = new Map(); // root → string | null
+function sha256Text(text) {
+  return createHash("sha256").update(text).digest("hex");
+}
 
 /**
- * Patch-entry `resolvePath(root)` → absolute file path, or null to skip.
- * Used for the bundle-chunk patches (hashed chunk filename).
+ * Copy the authoritative vendored pi runtime chunk into node_modules.
+ *
+ * The old exact-text chunk patches are gone. This synchronizer accepts the
+ * pristine npm chunk, the exact minified result of the former patch series, or
+ * the previous formatted vendored chunk, so an npm reinstall can be healed
+ * without overwriting an unknown local edit. The filename must also match: a
+ * pi bump that changes the hashed
+ * chunk name is an explicit vendor-update requirement, not a silent retarget.
+ *
+ * @param {string} [root]
+ * @param {{vendorDir?: string, vendorFile?: string, upstreamSha256?: string, legacyPatchedSha256?: string, previousFormattedSha256?: string}} [options]
+ * @returns {{name: string, state: "applied"|"no-op"|"skipped-target"|"failed", file?: string, error?: string}}
  */
-function resolvePiBundleChunkFor(root) {
-  if (!piBundleChunkCache.has(root)) {
-    piBundleChunkCache.set(root, resolvePiBundleChunk(root));
+export function syncPiBundleChunk(root = process.cwd(), options = {}) {
+  const packageDir = join(
+    root,
+    "node_modules",
+    "@earendil-works",
+    "pi-coding-agent",
+  );
+  if (!existsSync(packageDir)) {
+    return { name: PI_VENDOR_PATCH_NAME, state: "skipped-target" };
   }
-  return piBundleChunkCache.get(root);
+
+  const vendorDir =
+    options.vendorDir ?? join(root, "vendor", "pi-coding-agent");
+  const vendorFile =
+    options.vendorFile ??
+    join(vendorDir, "dist", "bundle", "chunks", PI_VENDOR_CHUNK_NAME);
+  const fail = (message) => ({
+    name: PI_VENDOR_PATCH_NAME,
+    state: "failed",
+    error: message,
+  });
+
+  const target = resolvePiBundleChunk(root);
+  if (!target) {
+    return fail(
+      `${PI_VENDOR_PATCH_NAME}: pi-coding-agent is installed, but its AgentSession bundle chunk could not be resolved; update the vendored chunk for this pi layout`,
+    );
+  }
+  if (basename(target) !== basename(vendorFile)) {
+    return fail(
+      `${PI_VENDOR_PATCH_NAME}: pi chunk filename changed from ${basename(vendorFile)} to ${basename(target)}; update vendor/pi-coding-agent instead of silently re-targeting`,
+    );
+  }
+  if (!existsSync(vendorFile)) {
+    return fail(
+      `${PI_VENDOR_PATCH_NAME}: vendored chunk is missing at ${vendorFile}`,
+    );
+  }
+
+  let current;
+  let vendored;
+  try {
+    current = readFileSync(target, "utf8");
+    vendored = readFileSync(vendorFile, "utf8");
+  } catch (e) {
+    return fail(
+      `${PI_VENDOR_PATCH_NAME}: could not read chunk: ${e.message ?? e}`,
+    );
+  }
+  if (current === vendored) {
+    return { name: PI_VENDOR_PATCH_NAME, state: "no-op", file: target };
+  }
+
+  const currentHash = sha256Text(current);
+  const upstreamHash = options.upstreamSha256 ?? PI_VENDOR_UPSTREAM_SHA256;
+  const legacyHash =
+    options.legacyPatchedSha256 ?? PI_VENDOR_LEGACY_PATCHED_SHA256;
+  const previousFormattedHash =
+    options.previousFormattedSha256 ?? PI_VENDOR_PREVIOUS_FORMATTED_SHA256;
+  if (
+    currentHash !== upstreamHash &&
+    currentHash !== legacyHash &&
+    currentHash !== previousFormattedHash
+  ) {
+    return fail(
+      `${PI_VENDOR_PATCH_NAME}: installed chunk is neither the known pristine nor previously patched content, nor the previous formatted vendored chunk (sha256 ${currentHash}); refusing to overwrite it. Update vendor/pi-coding-agent for this pi version`,
+    );
+  }
+
+  try {
+    if (lstatSync(target).isSymbolicLink()) {
+      return fail(
+        `${PI_VENDOR_PATCH_NAME}: refusing to overwrite a symlinked chunk (${target})`,
+      );
+    }
+    writeFileSync(target, vendored);
+  } catch (e) {
+    return fail(
+      `${PI_VENDOR_PATCH_NAME}: could not write chunk: ${e.message ?? e}`,
+    );
+  }
+  return { name: PI_VENDOR_PATCH_NAME, state: "applied", file: target };
 }
 
 export const PATCHES = [
@@ -806,298 +912,7 @@ import { writeFileSync } from "fs";`,
                 }
             });`,
   },
-  // ---------------------------------------------------------------------
-  // pi-coding-agent BUNDLE chunk patches (the TUI/RPC runtime — the `pi` bin
-  // runs dist/bundle/cli.js → a version-hashed chunk; dist/core/*.js and
-  // dist/modes/interactive/*.js are NOT the runtime). Makes a prompt held in
-  // preflight (e.g. queued for a little-coder global concurrency slot) VISIBLE
-  // and CANCELABLE in the TUI: Esc cancels it (text back to the editor), a
-  // second submission queues visibly via steer, the working indicator shows
-  // the wait live, session.abort()/ctx.abort() abort it, and ctx.signal is
-  // the pending-prompt controller's signal (so the slot wait — and the
-  // mid-run user-wait re-acquire wait — are abortable).
-  // ---------------------------------------------------------------------
-  {
-    name: "pi bundle: AgentSession._pendingPrompt field",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `_bashAbortControllers=new Set;_pendingBashMessages=[];`,
-    newText: `_bashAbortControllers=new Set;_pendingBashMessages=[];/* little-coder: a submitted prompt still in preflight (not yet handed to the agent loop) — { controller, text } or void 0 */_pendingPrompt=void 0;`,
-  },
-  {
-    name: "pi bundle: prompt() declares the call-local pendingPrompt (stable controller ref across the cancel window)",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `preflightResult=options?.preflightResult,messages;try{`,
-    newText: `preflightResult=options?.preflightResult,messages,pendingPrompt;try{`,
-  },
-  {
-    name: "pi bundle: prompt() queues behind a pending preflight + installs the cancelable marker",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `,this.isStreaming){if(!options?.streamingBehavior)throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");options.streamingBehavior==="followUp"?await this._queueFollowUp(expandedText,currentImages):await this._queueSteer(expandedText,currentImages),preflightResult?.(!0);return}`,
-    newText: `,this.isStreaming||this._pendingPrompt!==void 0){/* little-coder: a prompt held in preflight (e.g. queued for a global concurrency slot) makes this a visible steering queue, never a second invisible racing preflight (the loser's agent.prompt() would throw and its message be lost/duplicated); pending defaults to steer */let behavior=options?.streamingBehavior??(this.isStreaming?void 0:"steer");if(!behavior)throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");behavior==="followUp"?await this._queueFollowUp(expandedText,currentImages):await this._queueSteer(expandedText,currentImages),preflightResult?.(!0);return}/* little-coder: pending-prompt marker — the preflight below (model validation, pre-send compaction check, before_agent_start handlers where the global concurrency slot wait happens) is now cancelable via cancelPendingPrompt()/session.abort(); cleared at handoff or on any early return/throw. The controller is ALSO captured in the call-local pendingPrompt (declared at the top of prompt()) — cancelPendingPrompt() clears the field (getters must go quiet) but the handoff still needs the controller to honor a cancel that landed while extension handlers were running */pendingPrompt=this._pendingPrompt={controller:new AbortController,text:expandedText};`,
-  },
-  {
-    name: "pi bundle: prompt() clears the marker on throw / honors a preflight cancel at handoff",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `catch(error){throw preflightResult?.(!1),error}messages&&(preflightResult?.(!0),await this._runAgentPrompt(messages))}`,
-    newText: `catch(error){throw this._pendingPrompt=void 0,preflightResult?.(!1),error}if(!messages){this._pendingPrompt=void 0;return}/* little-coder: handoff — clear the marker; a preflight cancel that landed while extension handlers were still running must not start the run (the prompt was never persisted). The controller comes from the call-local pendingPrompt (the field may already be cleared by cancelPendingPrompt) */let preflightController=pendingPrompt?.controller;this._pendingPrompt=void 0;if(preflightController?.signal.aborted){preflightResult?.(!1);return}preflightResult?.(!0);await this._runAgentPrompt(messages)}`,
-  },
-  {
-    name: "pi bundle: pendingMessageCount includes the pending prompt + isPromptPending/cancelPendingPrompt",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `get pendingMessageCount(){return this._steeringMessages.length+this._followUpMessages.length}getSteeringMessages()`,
-    newText: `get pendingMessageCount(){return this._steeringMessages.length+this._followUpMessages.length+(this._pendingPrompt!==void 0?1:0)}/* little-coder: a submitted prompt held in preflight (e.g. queued for a global concurrency slot) counts as a pending message — the host accepted it but has not delivered it yet */get isPromptPending(){return this._pendingPrompt!==void 0}/* little-coder: cancel a prompt still in preflight; the run never starts and the prompt is not persisted; returns the prompt text (so the TUI can restore it to the editor) or void 0 when nothing is pending */cancelPendingPrompt(){let pending=this._pendingPrompt;if(!pending)return void 0;this._pendingPrompt=void 0,pending.controller.abort();return pending.text}getSteeringMessages()`,
-  },
-  {
-    name: "pi bundle: session.abort() cancels a pending preflight",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `async abort(){this.abortRetry(),this.abortCompaction(),this.abortBranchSummary(),this.agent.abort(),await this.waitForIdle()}`,
-    newText: `async abort(){this.cancelPendingPrompt(),this.abortRetry(),this.abortCompaction(),this.abortBranchSummary(),this.agent.abort(),await this.waitForIdle()}`,
-  },
-  {
-    name: "pi bundle: dispose() cancels a pending preflight",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `dispose(){try{this.abortRetry(),this.abortCompaction(),this.abortBranchSummary(),this.abortBash()`,
-    newText: `dispose(){try{this.cancelPendingPrompt(),this.abortRetry(),this.abortCompaction(),this.abortBranchSummary(),this.abortBash()`,
-  },
-  {
-    name: "pi bundle: extension ctx.getSignal falls back to the pending-prompt signal",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `getSignal:()=>this.agent.signal,abort:()=>{`,
-    newText: `/* little-coder: while a prompt is held in preflight there is no active run (agent.signal is void 0) — expose the pending-prompt controller's signal instead, so an extension await (the global concurrency slot wait, the mid-run user-wait re-acquire wait) is abortable: ctx.abort() / TUI Esc / session.abort() all resolve it */getSignal:()=>this.agent.signal??this._pendingPrompt?.controller.signal,abort:()=>{`,
-  },
-  {
-    name: "pi bundle TUI: Esc cancels a pending preflight (restores its text)",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `this.defaultEditor.onEscape=()=>{if(this.session.isStreaming)this.restoreQueuedMessagesToEditor({abort:!0});else if(this.session.isBashRunning)`,
-    newText: `this.defaultEditor.onEscape=()=>{if(this.session.isStreaming)this.restoreQueuedMessagesToEditor({abort:!0});else if(this.session.isPromptPending)this.cancelPendingPromptUi();/* little-coder: a preflight-held prompt (e.g. queued for a global concurrency slot) — cancel it; its text (plus anything queued behind it) goes back to the editor */else if(this.session.isBashRunning)`,
-  },
-  {
-    name: "pi bundle TUI: extension abortHandler cancels a pending preflight",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `mode:"tui",abortHandler:()=>{this.restoreQueuedMessagesToEditor({abort:!0})},commandContextActions:{`,
-    newText: `mode:"tui",abortHandler:()=>{/* little-coder: a preflight-held prompt has no active run to abort — cancel it (text + queued messages restored to the editor) instead */if(this.cancelPendingPromptUi())return;this.restoreQueuedMessagesToEditor({abort:!0})},commandContextActions:{`,
-  },
-  {
-    name: "pi bundle TUI: shortcut-ctx abort cancels a pending preflight",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `signal:this.session.agent.signal,abort:()=>{this.restoreQueuedMessagesToEditor({abort:!0})},hasPendingMessages:`,
-    newText: `signal:this.session.agent.signal,abort:()=>{this.cancelPendingPromptUi()||this.restoreQueuedMessagesToEditor({abort:!0})},hasPendingMessages:`,
-  },
-  {
-    name: "pi bundle TUI: submit while a preflight is pending queues via steer (visible)",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `if(this.session.isStreaming){this.editor.addToHistory?.(text),this.editor.setText(""),await this.session.prompt(text,{streamingBehavior:"steer"})`,
-    newText: `if(this.session.isStreaming||this.session.isPromptPending){/* little-coder: a preflight-held prompt (e.g. queued for a global concurrency slot) queues visibly via steer instead of starting a second invisible preflight */this.editor.addToHistory?.(text),this.editor.setText(""),await this.session.prompt(text,{streamingBehavior:"steer"})`,
-  },
-  {
-    name: "pi bundle TUI: setWorkingMessage shows the working indicator live while a preflight is pending",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `setWorkingMessage:message=>{this.workingMessage=message,this.activeStatusIndicator?.kind==="working"&&this.activeStatusIndicator.setMessage(message??this.defaultWorkingMessage)}`,
-    newText: `setWorkingMessage:message=>{this.workingMessage=message,this.activeStatusIndicator?.kind==="working"&&this.activeStatusIndicator.setMessage(message??this.defaultWorkingMessage),/* little-coder: a preflight queue wait (global concurrency cap) happens before any turn starts, when the working indicator is not up yet — show it live so a held prompt is visible (and Esc-cancelable) instead of the TUI looking idle */message&&this.session.isPromptPending&&(this.activeStatusIndicator?.kind!=="working"&&this.showWorkingStatusIndicator(),this.ui.requestRender())}`,
-  },
-  {
-    name: "pi bundle TUI: cancelPendingPromptUi() — restore the cancelled prompt's text + queued messages to the editor",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `restoreQueuedMessagesToEditor(options){let{steering,followUp}=this.clearAllQueues()`,
-    newText: `/* little-coder: cancel a prompt held in preflight (e.g. queued for a global concurrency slot): its text — plus any steering/follow-up messages queued behind it — is restored to the editor; returns whether a pending prompt was cancelled. restoreQueuedMessagesToEditor early-returns (editor untouched) when nothing was queued, so restore the text directly in that case. */cancelPendingPromptUi(){let text=this.session.cancelPendingPrompt();if(text===void 0)return!1;let restored=this.restoreQueuedMessagesToEditor({currentText:text});if(restored===0&&text)this.editor.setText(text);return this.clearStatusIndicator(),this.showStatus("Cancelled queued message"),this.ui.requestRender(),!0}restoreQueuedMessagesToEditor(options){let{steering,followUp}=this.clearAllQueues()`,
-  },
-  {
-    name: "pi bundle: SessionManager session-store pruning counter field",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `fileEntries=[];byId=new Map;`,
-    newText: `fileEntries=[];byId=new Map;_lcPruned=0;/* little-coder: number of entries whose payloads were pruned by _lcPruneBeforeCompaction (0 = full store, no rehydrate needed) */`,
-  },
-  {
-    name: "pi bundle: SessionManager store-pruning helpers (_lcPruneBeforeCompaction / _lcRehydrate, incl. synthetic-keep-id fallback)",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `_appendEntry(entry){this.fileEntries.push(entry),this.byId.set(entry.id,entry),this.leafId=entry.id,this._persist(entry)}`,
-    newText: `_appendEntry(entry){this.fileEntries.push(entry),this.byId.set(entry.id,entry),this.leafId=entry.id,this._persist(entry)}/* little-coder: session-store payload pruning. The compaction entry already excludes everything before firstKeptEntryId from the model context, so the content payloads (message/custom_message) of older entries are dead weight in the append-only in-memory store; empty them so a long-lived process stops growing with session length. Only the content arrays are emptied — every other field (usage, stopReason, api, provider, model, timestamp, ...) is kept because TUI rendering and cache-miss detection read them from every entry. The session file on disk is never modified. Any operation that can re-enter a pruned region (branch/resetLeaf/branchWithSummary/createBranchedSession) rehydrates the full file first via setSessionFile (re-read + re-index). In-memory sessions (persist=false) are never pruned — they have no file to rehydrate from. */_lcRehydrate(){if(this._lcPruned>0&&this.persist&&this.sessionFile){try{this.setSessionFile(this.sessionFile)}catch{}this._lcPruned=0}}_lcPruneBeforeCompaction(keepFromId){if(!this.persist||!this.sessionFile)return;let stopId=keepFromId;if(!stopId){let leaf=this.leafId?this.byId.get(this.leafId):void 0;if(!leaf||leaf.type!=="compaction")return;stopId=leaf.id}let stop=-1;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===stopId){stop=i;break}if(stop<0){/* little-coder: synthetic keep id (no-minimum-size compaction keeps nothing) — prune everything before the compaction entry just appended */let leaf=this.leafId?this.byId.get(this.leafId):void 0;if(!leaf||leaf.type!=="compaction")return;for(let i=0;i<this.fileEntries.length;i++)if(this.fileEntries[i].id===leaf.id){stop=i;break}}if(stop<=0)return;for(let i=stop-1;i>=0;i--){let e=this.fileEntries[i];if(e.type==="message"&&e.message){if(e.message.content){e.message.content=[];this._lcPruned++}}else if(e.type==="custom_message"&&e.content){e.content=[];this._lcPruned++}}}`,
-  },
-  {
-    name: "pi bundle: SessionManager.appendCompaction prunes pre-compaction message payloads",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `appendCompaction(summary,firstKeptEntryId,tokensBefore,details,fromHook,usage){let entry={type:"compaction",id:generateId(this.byId),parentId:this.leafId,timestamp:new Date().toISOString(),summary,firstKeptEntryId,tokensBefore,details,usage,fromHook};return this._appendEntry(entry),entry.id}`,
-    newText: `appendCompaction(summary,firstKeptEntryId,tokensBefore,details,fromHook,usage){let entry={type:"compaction",id:generateId(this.byId),parentId:this.leafId,timestamp:new Date().toISOString(),summary,firstKeptEntryId,tokensBefore,details,usage,fromHook};/* little-coder: the compaction entry is now on the tree and its pre-keep-window entries are context-dead — free their payloads */return this._appendEntry(entry),this._lcPruneBeforeCompaction(firstKeptEntryId),entry.id}`,
-  },
-  {
-    name: "pi bundle: SessionManager branch/resetLeaf/branchWithSummary rehydrate before moving the leaf",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `branch(branchFromId){if(!this.byId.has(branchFromId))throw new Error(\`Entry \${branchFromId} not found\`);this.leafId=branchFromId}resetLeaf(){this.leafId=null}branchWithSummary(branchFromId,summary,details,fromHook,usage){if(branchFromId!==null&&!this.byId.has(branchFromId))throw new Error(\`Entry \${branchFromId} not found\`);let fromId=this.leafId??"root";this.leafId=branchFromId;let entry={type:"branch_summary",id:generateId(this.byId),parentId:branchFromId,timestamp:new Date().toISOString(),fromId,summary,details,usage,fromHook};return this._appendEntry(entry),entry.id}`,
-    newText: `branch(branchFromId){if(!this.byId.has(branchFromId))throw new Error(\`Entry \${branchFromId} not found\`);/* little-coder: the target may sit in a pruned region — restore the full store from disk before moving the leaf */this._lcRehydrate();this.leafId=branchFromId}resetLeaf(){this._lcRehydrate();this.leafId=null}branchWithSummary(branchFromId,summary,details,fromHook,usage){if(branchFromId!==null&&!this.byId.has(branchFromId))throw new Error(\`Entry \${branchFromId} not found\`);this._lcRehydrate();let fromId=this.leafId??"root";this.leafId=branchFromId;let entry={type:"branch_summary",id:generateId(this.byId),parentId:branchFromId,timestamp:new Date().toISOString(),fromId,summary,details,usage,fromHook};return this._appendEntry(entry),entry.id}`,
-  },
-  {
-    name: "pi bundle: SessionManager.createBranchedSession rehydrates before path extraction",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `createBranchedSession(leafId){let previousSessionFile=this.sessionFile,path13=this.getBranch(leafId);`,
-    newText: `createBranchedSession(leafId){/* little-coder: the extracted branch must contain full (unpruned) entries — restore the store from disk first */this._lcRehydrate();let previousSessionFile=this.sessionFile,path13=this.getBranch(leafId);`,
-  },
-  {
-    name: "pi bundle: prepareCompaction allows compacting a window smaller than the keep budget (no minimum-size gate)",
-    resolvePath: resolvePiBundleChunkFor,
-    path: [
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "bundle",
-      "chunks",
-    ],
-    oldText: `if(messagesToSummarize.length===0&&turnPrefixMessages.length===0)return;`,
-    newText: `if(messagesToSummarize.length===0&&turnPrefixMessages.length===0){/* little-coder: no minimum-size gate — when the whole post-boundary window is under the keep budget, summarize everything after the boundary and keep nothing (a firstKeptEntryId that matches no entry means "keep nothing"; context rebuilds as just the new summary, and the next compaction's boundaryStart falls back to the entry after the previous compaction, per upstream design). Fixes manual /compact on small sessions and the auto-compaction stall on small-context models where window-reserve < keepRecentTokens. */firstKeptEntryId=generateId(new Map),historyEnd=boundaryEnd;for(let i=boundaryStart;i<boundaryEnd;i++){let msg=getMessageFromEntryForCompaction(pathEntries[i]);msg&&messagesToSummarize.push(msg)}if(messagesToSummarize.length===0)return}`,
-  },
-];
+].map((patch) => ({ ...patch, required: true }));
 
 export function isPatchApplied(current, patch) {
   if (current.includes(patch.newText)) return true;
@@ -1122,7 +937,7 @@ export function applyTextPatch(current, patch) {
  * not crash postinstall silently — instead every failure is reported.
  *
  * @param {string} [root]
- * @param {Array<{name: string, path: string[], oldText: string, newText: string, alreadyAppliedText?: string[], resolvePath?: (root: string) => string | null}>} [patches]
+ * @param {Array<{name: string, path: string[], oldText: string, newText: string, alreadyAppliedText?: string[], resolvePath?: (root: string) => string | null, required?: boolean}>} [patches]
  * @param {Array<{name: string, path: string[], content: string}>} [fileStubs]
  * @returns {{ ok: boolean, failed: { name: string, error: Error }[], entries: { name: string, state: string, error?: string }[], summary: Record<string, number> }}
  *   `ok` is true when every patch/stub applied (or was a no-op); `failed`
@@ -1139,6 +954,44 @@ export function applyPostinstallPatches(
 ) {
   const failed = [];
   const entries = [];
+  const failPatch = (name, error) => {
+    const err = error instanceof Error ? error : new Error(String(error));
+    failed.push({ name, error: err });
+    entries.push({ name, state: "failed", error: err.message });
+  };
+
+  // The pi runtime is vendored, not maintained as a second exact-text patch
+  // series. Only the default shipped patch run performs this synchronization;
+  // hermetic tests and callers supplying their own patch list stay isolated.
+  if (patches === PATCHES) {
+    let vendor;
+    try {
+      vendor = syncPiBundleChunk(root);
+    } catch (e) {
+      vendor = {
+        name: PI_VENDOR_PATCH_NAME,
+        state: "failed",
+        error: String(e.message ?? e),
+      };
+    }
+    if (vendor.state === "failed") {
+      const error = new Error(vendor.error ?? "unknown vendor sync failure");
+      console.warn(`[postinstall] ${error.message}`);
+      failPatch(vendor.name, error);
+    } else {
+      entries.push({
+        name: vendor.name,
+        state: vendor.state,
+        ...(vendor.file ? { file: vendor.file } : {}),
+      });
+      console.log(`[postinstall] applied: ${vendor.name}`);
+      if (vendor.state === "skipped-target") {
+        console.warn(
+          "[postinstall] pi bundle vendor sync skipped: pi-coding-agent is not installed",
+        );
+      }
+    }
+  }
 
   // Apply full file stubs (e.g. tsc type stubs for generated files)
   for (const stub of fileStubs) {
@@ -1171,21 +1024,41 @@ export function applyPostinstallPatches(
 
   // Apply text patches
   for (const patch of patches) {
-    const file = patch.resolvePath
-      ? patch.resolvePath(root)
-      : join(root, ...patch.path);
+    let file;
+    try {
+      file = patch.resolvePath
+        ? patch.resolvePath(root)
+        : join(root, ...patch.path);
+    } catch (e) {
+      failPatch(patch.name, e);
+      continue;
+    }
     if (!file) {
-      // Dynamic target (e.g. the version-hashed pi bundle chunk) could not be
-      // resolved — the package layout changed upstream. Skip + report instead
-      // of patching a wrong file.
-      console.warn(
-        `[postinstall] patch skipped: target not found — upstream may have changed (patch: ${patch.name})`,
-      );
-      entries.push({ name: patch.name, state: "skipped-target" });
+      if (patch.required) {
+        const error = new Error(
+          `${patch.name}: required target could not be resolved`,
+        );
+        console.warn(`[postinstall] patch failed: ${error.message}`);
+        failPatch(patch.name, error);
+      } else {
+        // Optional custom dynamic targets retain the historical skip behavior.
+        console.warn(
+          `[postinstall] patch skipped: target not found — upstream may have changed (patch: ${patch.name})`,
+        );
+        entries.push({ name: patch.name, state: "skipped-target" });
+      }
       continue;
     }
     if (!existsSync(file)) {
-      entries.push({ name: patch.name, state: "target-missing" });
+      if (patch.required) {
+        const error = new Error(
+          `${patch.name}: required target file not found: ${file}`,
+        );
+        console.warn(`[postinstall] patch failed: ${error.message}`);
+        failPatch(patch.name, error);
+      } else {
+        entries.push({ name: patch.name, state: "target-missing" });
+      }
       continue;
     }
     const current = readFileSync(file, "utf8");
@@ -1198,7 +1071,7 @@ export function applyPostinstallPatches(
         // collected, not thrown) — surface that explicitly instead of
         // letting it ride silently inside the FATAL block.
         console.warn(
-          `[postinstall] patch skipped: pattern not found in ${patch.path.join("/")} — upstream may have changed; verify behavior (patch: ${patch.name})`,
+          `[postinstall] patch skipped: pattern not found in ${patch.path?.join("/") ?? file} — upstream may have changed; verify behavior (patch: ${patch.name})`,
         );
       }
       console.warn(`postinstall patch failed: ${e.message}`);

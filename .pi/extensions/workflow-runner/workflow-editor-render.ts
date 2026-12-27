@@ -27,7 +27,7 @@ import {
   type SelectListTheme,
 } from "@earendil-works/pi-tui";
 import { type Theme } from "@earendil-works/pi-coding-agent";
-import type { AgentConfig } from "../subagent/api.js";
+import type { AgentConfig } from "../_shared/delegation/api.js";
 import {
   ifPredicateOp,
   switchCaseOp,

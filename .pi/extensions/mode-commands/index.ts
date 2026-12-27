@@ -4,12 +4,15 @@ import { join, resolve } from "node:path";
 import { sessionDelegationDir } from "../_shared/delegation-log.js";
 import {
   claimMarkerRun,
+  claimedTargetIsComplete,
   findMarkerRunById,
   markOwnMarkersInterrupted,
   markerIsResumable,
+  markerIsRetired,
   markerResumableRuns,
   readCompletedPhaseOutputs,
-  readRunState,
+  readRunStateAt,
+  readRunStateByRunId,
   resumableRunsInBranch,
 } from "../_shared/delegation-log.js";
 import {
@@ -32,6 +35,8 @@ import {
   runReadmePipeline,
   runThemedReviewPipeline,
   sessionHasMessages,
+  pipelineSessionKey,
+  pipelineSessionMatches,
   stopActivePipelines,
   type DeslopScope,
   type PipelineCtx,
@@ -63,11 +68,67 @@ function pipelineCtx(
     getSessionName?: () => string | undefined;
   } | null,
 ): PipelineCtx {
+  let header: unknown;
+  try {
+    header = sessionManager?.getHeader?.();
+  } catch {
+    header = undefined;
+  }
+  const sessionId =
+    header && typeof header === "object"
+      ? (header as { id?: unknown }).id
+      : undefined;
+  let currentSessionName: string | undefined;
+  try {
+    currentSessionName = sessionManager?.getSessionName?.();
+  } catch {
+    currentSessionName = undefined;
+  }
   return {
     ...ctx,
-    delegationDir: ledgerDelegationDir(sessionManager),
-    currentSessionName: sessionManager?.getSessionName?.(),
+    sessionId:
+      typeof sessionId === "string" && sessionId ? sessionId : ctx.sessionId,
+    delegationDir: ledgerDelegationDir(sessionManager) ?? ctx.delegationDir,
+    currentSessionName,
   };
+}
+
+/** Validate command-specific resume admission before a marker is claimed. */
+function pipelineResumeAdmissionError(
+  command: string,
+  commandArgs: string,
+): string | undefined {
+  if (command === "deep-plan" && !commandArgs) {
+    return "This run predates resume support: its original prompt is not recorded in the ledger. Restart it with /deep-plan <prompt> instead.";
+  }
+  if (command === "review-focused" && !commandArgs) {
+    return "This run predates resume support: its original focus is not recorded in the ledger. Restart it with /review <focus> instead.";
+  }
+  if (
+    ![
+      "deep-plan",
+      "deslop",
+      "review-focused",
+      "review",
+      "review-quick",
+      "review-project",
+      "readme",
+    ].includes(command)
+  ) {
+    return `Cannot resume: unknown pipeline command “${command}”.`;
+  }
+  return undefined;
+}
+
+function refuseResumeWhilePipelinePending(ctx: PipelineCtx): boolean {
+  if (!hasPipelineRunPending()) return false;
+  ctx.ui?.notify?.(
+    `A pipeline is already running in this session${
+      lastPipelineLaunchLabel ? ` (${lastPipelineLaunchLabel})` : ""
+    } — use /pipeline-stop first.`,
+    "warning",
+  );
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -91,7 +152,7 @@ function pipelineCtx(
 /** Label + in-flight bookkeeping for detached pipeline drivers. */
 let pipelineRunsPending = 0;
 let lastPipelineLaunchLabel = "";
-const pipelineRunPromises = new Set<Promise<void>>();
+const pipelineRunPromises = new Map<Promise<void>, string>();
 
 /** True while a detached pipeline driver is in flight in this process. */
 export function hasPipelineRunPending(): boolean {
@@ -103,10 +164,21 @@ export function hasPipelineRunPending(): boolean {
  * handlers return IMMEDIATELY now (see above), so tests (and any caller
  * that needs "the run is finished") await this instead of the handler.
  */
-export async function waitForPipelineRuns(): Promise<void> {
-  while (pipelineRunPromises.size > 0) {
-    await Promise.allSettled([...pipelineRunPromises]);
+export async function waitForPipelineRuns(sessionKey?: string): Promise<void> {
+  const pending = () =>
+    [...pipelineRunPromises].filter(
+      ([, key]) =>
+        sessionKey === undefined || pipelineSessionMatches(key, sessionKey),
+    );
+  while (pending().length > 0) {
+    await Promise.allSettled(pending().map(([promise]) => promise));
   }
+}
+
+function hasPipelineRunForSession(sessionKey: string): boolean {
+  return [...pipelineRunPromises.values()].some((key) =>
+    pipelineSessionMatches(key, sessionKey),
+  );
 }
 
 /**
@@ -125,25 +197,42 @@ function launchPipeline(
   start: () => Promise<void>,
 ): void {
   if (pipelineRunsPending > 0) {
-    ctx.ui?.notify?.(
-      `A pipeline is already running in this session${
-        lastPipelineLaunchLabel ? ` (${lastPipelineLaunchLabel})` : ""
-      } — use /pipeline-stop first.`,
-      "warning",
-    );
+    try {
+      ctx.ui?.notify?.(
+        `A pipeline is already running in this session${
+          lastPipelineLaunchLabel ? ` (${lastPipelineLaunchLabel})` : ""
+        } — use /pipeline-stop first.`,
+        "warning",
+      );
+    } catch {
+      /* a UI failure must not reject the command handler */
+    }
     return;
+  }
+  let sessionKey = "global";
+  try {
+    sessionKey = pipelineSessionKey(ctx);
+  } catch {
+    // The process-local fallback in shutdown can still settle this run.
   }
   pipelineRunsPending++;
   lastPipelineLaunchLabel = label;
   let run: Promise<void>;
   try {
-    run = start();
+    // Normalize thenables as well as native promises; a malformed start
+    // result must still settle the pending count instead of leaking it.
+    run = Promise.resolve(start());
   } catch (err) {
     pipelineRunsPending--;
-    ctx.ui?.notify?.(
-      `Pipeline ${label} failed to start: ${err instanceof Error ? err.message : String(err)}`,
-      "error",
-    );
+    if (lastPipelineLaunchLabel === label) lastPipelineLaunchLabel = "";
+    try {
+      ctx.ui?.notify?.(
+        `Pipeline ${label} failed to start: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
+    } catch {
+      /* notify must never throw from a backstop */
+    }
     return;
   }
   const settle: Promise<void> = run
@@ -162,7 +251,7 @@ function launchPipeline(
       if (lastPipelineLaunchLabel === label) lastPipelineLaunchLabel = "";
       pipelineRunPromises.delete(settle);
     });
-  pipelineRunPromises.add(settle);
+  pipelineRunPromises.set(settle, sessionKey);
 }
 
 function latestPlan(cwd: string): { path: string; text: string } | undefined {
@@ -840,27 +929,22 @@ export default function (pi: ExtensionAPI) {
       // runDeepPlanPipeline (./pipeline.js) — same programmatic, never-
       // rejecting contract as the themed review pipeline.
       launchPipeline(ctx, "/deep-plan", () =>
-        runDeepPlanPipeline(
-          pi,
-          pipelineCtx(ctx, ctx.sessionManager),
-          prompt,
-          {
-            modePrompt: STATIC_DEEP_PLAN_PROMPT,
-            handoffRule: DEEP_PLAN_HANDOFF_RULE,
-            switchMode: (prompt, armDeepPlan, switchOpts) =>
-              switchMode(pi, ctx, "deep-plan", prompt, armDeepPlan, {
-                assumeFresh: switchOpts?.assumeFresh,
-                ensureDelivered: (p, c, text) =>
-                  ensureDelivered(
-                    p,
-                    c,
-                    text,
-                    "deep-plan mode message",
-                    DELIVERY_RECOVERY.mode,
-                  ),
-              }),
-          },
-        ),
+        runDeepPlanPipeline(pi, pipelineCtx(ctx, ctx.sessionManager), prompt, {
+          modePrompt: STATIC_DEEP_PLAN_PROMPT,
+          handoffRule: DEEP_PLAN_HANDOFF_RULE,
+          switchMode: (prompt, armDeepPlan, switchOpts) =>
+            switchMode(pi, ctx, "deep-plan", prompt, armDeepPlan, {
+              assumeFresh: switchOpts?.assumeFresh,
+              ensureDelivered: (p, c, text) =>
+                ensureDelivered(
+                  p,
+                  c,
+                  text,
+                  "deep-plan mode message",
+                  DELIVERY_RECOVERY.mode,
+                ),
+            }),
+        }),
       );
     },
   });
@@ -891,27 +975,22 @@ export default function (pi: ExtensionAPI) {
         // handshake, the plan-file write, and the mode switch + follow-up
         // handoff message all live in runDeslopPipeline (./pipeline.js).
         launchPipeline(ctx, `/${name}`, () =>
-          runDeslopPipeline(
-            pi,
-            pipelineCtx(ctx, ctx.sessionManager),
-            scope,
-            {
-              modePrompt: STATIC_DESLOP_PROMPT,
-              handoffRule: DESLOP_HANDOFF_RULE,
-              switchMode: (prompt, armDeslop, switchOpts) =>
-                switchMode(pi, ctx, "deslop", prompt, armDeslop, {
-                  assumeFresh: switchOpts?.assumeFresh,
-                  ensureDelivered: (p, c, text) =>
-                    ensureDelivered(
-                      p,
-                      c,
-                      text,
-                      "deslop mode message",
-                      DELIVERY_RECOVERY.mode,
-                    ),
-                }),
-            },
-          ),
+          runDeslopPipeline(pi, pipelineCtx(ctx, ctx.sessionManager), scope, {
+            modePrompt: STATIC_DESLOP_PROMPT,
+            handoffRule: DESLOP_HANDOFF_RULE,
+            switchMode: (prompt, armDeslop, switchOpts) =>
+              switchMode(pi, ctx, "deslop", prompt, armDeslop, {
+                assumeFresh: switchOpts?.assumeFresh,
+                ensureDelivered: (p, c, text) =>
+                  ensureDelivered(
+                    p,
+                    c,
+                    text,
+                    "deslop mode message",
+                    DELIVERY_RECOVERY.mode,
+                  ),
+              }),
+          }),
         );
       },
     });
@@ -940,12 +1019,13 @@ export default function (pi: ExtensionAPI) {
         );
         return;
       }
-      const active = listActivePipelines();
+      const sessionKey = pipelineSessionKey(ctx);
+      const active = listActivePipelines(sessionKey);
       if (active.length === 0) {
         ctx.ui?.notify?.("No pipeline is running in this session.", "info");
         return;
       }
-      const stopped = stopActivePipelines();
+      const stopped = stopActivePipelines(undefined, sessionKey);
       if (stopped.length === 0) {
         // Everything active was already aborting (watchdog/host cancel).
         ctx.ui?.notify?.(
@@ -986,7 +1066,15 @@ export default function (pi: ExtensionAPI) {
           ctx.sessionManager as
             { getBranch?: () => unknown[] } | null | undefined
         )?.getBranch?.() ?? [];
-      const runs = resumableRunsInBranch(branch);
+      const runs = resumableRunsInBranch(branch).filter((run) => {
+        if (!dir) return true;
+        try {
+          const marker = readRunStateByRunId(dir, run.runId);
+          return !marker || !markerIsRetired(marker);
+        } catch {
+          return true;
+        }
+      });
       // Marker fallback: runs of THIS project that survive only on disk. A
       // run whose session died before the first assistant message has NO
       // session file (pi writes it lazily), so its ledger is gone while the
@@ -1033,6 +1121,11 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      // Admission is checked before any marker claim. A refused resume must
+      // not move a marker into this session and then discover that another
+      // detached pipeline is still running.
+      if (refuseResumeWhilePipelinePending(ctx)) return;
+
       // Rebuild the resume state: the ORIGINAL run identity + the completed
       // phases' preserved outputs (phase label -> text). Pre-resume runs
       // lack commandArgs in the ledger — deep-plan / focused review cannot
@@ -1044,7 +1137,7 @@ export default function (pi: ExtensionAPI) {
       if (run) {
         command = run.command;
         if (dir) {
-          const marker = readRunState(dir, run.runId);
+          const marker = readRunStateByRunId(dir, run.runId);
           state = {
             runId: run.runId,
             label: run.label ?? marker?.prompt ?? run.command,
@@ -1101,6 +1194,14 @@ export default function (pi: ExtensionAPI) {
           );
           return;
         }
+        const admissionError = pipelineResumeAdmissionError(
+          m.state.command,
+          m.state.commandArgs ?? "",
+        );
+        if (admissionError) {
+          ctx.ui?.notify?.(admissionError, "warning");
+          return;
+        }
         if (!dir) {
           ctx.ui?.notify?.(
             "No sidecar dir for this session (in-memory) — the resume cannot claim the marker's outputs; it re-runs every phase.",
@@ -1112,28 +1213,52 @@ export default function (pi: ExtensionAPI) {
             commandArgs: m.state.commandArgs ?? "",
             saved: new Map(),
           };
-        } else if (claimMarkerRun(m, dir) || readRunState(dir, m.runId)) {
-          // Claimed (or already claimed by an earlier resume attempt): the
-          // run now lives in THIS session's sidecar dir — resume normally.
-          const marker = readRunState(dir, m.runId) ?? m.state;
+        } else {
+          const claimed = claimMarkerRun(m, dir);
+          let marker = claimed ? readRunStateByRunId(dir, m.runId) : undefined;
+          if (!claimed) {
+            // A prior successful claim may be retried, but only when its
+            // target and the retired source describe the SAME claim. Never
+            // accept an arbitrary stale/partial target through `claim || read`.
+            const candidate = readRunStateByRunId(dir, m.runId);
+            const source = readRunStateAt(m.sessionDir, m.dirName);
+            if (
+              candidate &&
+              source &&
+              markerIsRetired(source) &&
+              candidate.runId === m.runId &&
+              claimedTargetIsComplete(m, dir, candidate)
+            ) {
+              marker = candidate;
+            }
+          }
+          if (!marker) {
+            ctx.ui?.notify?.(
+              `Could not claim run ${arg} for this session (the marker dir is unwritable or the target is incomplete?) — resume it from the session that ran it, or start fresh.`,
+              "warning",
+            );
+            return;
+          }
           state = {
             runId: m.runId,
             label: marker.prompt || m.state.command,
             commandArgs: marker.commandArgs ?? "",
             saved: readCompletedPhaseOutputs(dir, m.runId),
           };
-        } else {
-          ctx.ui?.notify?.(
-            `Could not claim run ${arg} for this session (the marker dir is unwritable?) — resume it from the session that ran it, or start fresh.`,
-            "warning",
-          );
-          return;
         }
         command = m.state.command;
         ctx.ui?.notify?.(
           `Claimed run ${arg} from session ${m.sessionId} into this session — its completed phases are now resumable here.`,
           "info",
         );
+      }
+      const admissionError = pipelineResumeAdmissionError(
+        command,
+        state.commandArgs,
+      );
+      if (admissionError) {
+        ctx.ui?.notify?.(admissionError, "warning");
+        return;
       }
       if (state.saved.size > 0) {
         ctx.ui?.notify?.(
@@ -1308,19 +1433,64 @@ export default function (pi: ExtensionAPI) {
   // marker fallback accepts "failed" markers too.
   pi.on("session_shutdown", async (_event, sctx) => {
     if (isSubagentProcess()) return;
+    const shutdownCtx = sctx as PipelineCtx;
+    let sessionKey = "global";
     try {
-      stopActivePipelines();
+      sessionKey = pipelineSessionKey(shutdownCtx);
+    } catch {
+      // A malformed/stale context still gets the process-local fallback
+      // below; shutdown must never reject before aborting its children.
+    }
+    // A session_shutdown ctx can outlive its session manager (notably on
+    // /new, /switchSession and /reload). In that case there is no reliable
+    // session key to scope the in-memory registry, even though the detached
+    // launches still have their original keys. Fall back to all work in this
+    // process rather than leaving a hung driver and a running marker behind.
+    let headerUsable = false;
+    try {
+      const header = shutdownCtx?.sessionManager?.getHeader?.();
+      headerUsable = Boolean(
+        header &&
+        typeof header === "object" &&
+        typeof (header as { id?: unknown }).id === "string" &&
+        (header as { id?: unknown }).id,
+      );
+    } catch {
+      headerUsable = false;
+    }
+    const hasMatchingPipeline =
+      hasPipelineRunForSession(sessionKey) ||
+      listActivePipelines(sessionKey).length > 0;
+    const processPipelineWork =
+      hasPipelineRunPending() || listActivePipelines().length > 0;
+    const fallbackToProcess =
+      processPipelineWork &&
+      (sessionKey === "global" || (!headerUsable && !hasMatchingPipeline));
+    try {
+      stopActivePipelines(
+        undefined,
+        fallbackToProcess ? undefined : sessionKey,
+      );
     } catch {
       /* best effort — the runtime is going away anyway */
     }
     try {
       markOwnMarkersInterrupted(
         ledgerDelegationDir(
-          sctx.sessionManager as { getHeader?: () => unknown } | null,
-        ),
+          shutdownCtx?.sessionManager as
+            { getHeader?: () => unknown } | null | undefined,
+        ) ?? shutdownCtx?.delegationDir,
       );
     } catch {
       /* best effort */
+    }
+    // Let the affected detached drivers unwind and persist their terminal
+    // markers. With a stale ctx the affected set is the whole process; with a
+    // valid session, other sessions' drivers are deliberately not awaited.
+    try {
+      await waitForPipelineRuns(fallbackToProcess ? undefined : sessionKey);
+    } catch {
+      /* best effort during shutdown */
     }
   });
 

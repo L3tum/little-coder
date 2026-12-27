@@ -157,7 +157,7 @@ describe("read/writeCache", () => {
     const fs = readFileSync(path, "utf-8");
     expect(fs).toContain("garbage");
     // Now write actual garbage
-    require("node:fs").writeFileSync(path, "{not-json");
+    writeFileSync(path, "{not-json");
     expect(readCache()).toBeNull();
   });
 

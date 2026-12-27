@@ -23,9 +23,9 @@ import {
   discoverAgents,
   discoverAgentsWithStarter,
   __resetAgentDiscoveryCache,
-} from "./agents.ts";
-import { trustProjectAgents } from "./trust.ts";
-import { emptyUsage, type SingleResult } from "./types.ts";
+} from "../_shared/delegation/agents.ts";
+import { trustProjectAgents } from "../_shared/delegation/trust.ts";
+import { emptyUsage, type SingleResult } from "../_shared/delegation/types.ts";
 import subagentExtension from "./index.ts";
 import {
   settingsPath,
@@ -34,7 +34,7 @@ import {
   getQueueMaxWaitMs,
   MAX_QUEUE_MAX_WAIT_MS,
   type PiSettings,
-} from "./settings.ts";
+} from "../_shared/delegation/settings.ts";
 import { BYTES_PER_SLOT } from "../_shared/concurrency.mjs";
 import { createMockPi } from "../_shared/test-mock.ts";
 
@@ -75,8 +75,9 @@ const mockRunAgentState: {
   behavior?: (opts: any) => Promise<SingleResult>;
   calls: any[];
 } = { calls: [] };
-vi.mock("./runner.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./runner.js")>();
+vi.mock("../_shared/delegation/runner.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../_shared/delegation/runner.js")>();
   return {
     ...actual,
     runAgent: (opts: any) => {
@@ -97,8 +98,9 @@ vi.mock("./runner.js", async (importOriginal) => {
 const settingsReaderSeam: { staleDoc: PiSettings | undefined } = {
   staleDoc: undefined,
 };
-vi.mock("./settings.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./settings.ts")>();
+vi.mock("../_shared/delegation/settings.ts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../_shared/delegation/settings.ts")>();
   return {
     ...actual,
     readSettings: () => settingsReaderSeam.staleDoc ?? actual.readSettings(),

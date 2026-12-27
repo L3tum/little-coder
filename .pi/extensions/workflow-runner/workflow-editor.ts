@@ -78,7 +78,7 @@ import {
   readSettings,
   redactProjectAgents,
   type AgentConfig,
-} from "../subagent/api.js";
+} from "../_shared/delegation/api.js";
 import { getActiveRun } from "./runner.js";
 import {
   isWorkflowVisible,

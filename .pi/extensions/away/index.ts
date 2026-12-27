@@ -79,15 +79,15 @@ export default function (pi: ExtensionAPI) {
       "/away off — interactive again.",
     handler: async (args: string, ctx: ExtensionContext) => {
       const sessionId = sessionIdOf(ctx);
-      const notify = (
-        text: string,
-        level: "info" | "warning" = "info",
-      ) => {
+      const notify = (text: string, level: "info" | "warning" = "info") => {
         if (ctx?.hasUI) ctx.ui.notify(text, level);
         else console.log(text);
       };
       if (sessionId === null) {
-        notify("/away: no session id available — cannot record away mode", "warning");
+        notify(
+          "/away: no session id available — cannot record away mode",
+          "warning",
+        );
         return;
       }
       const arg = String(args ?? "")

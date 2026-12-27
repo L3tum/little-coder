@@ -38,12 +38,12 @@ import {
   discoverAgentsWithStarter,
   findAgentByName,
   redactProjectAgents,
-} from "./agents.js";
+} from "../_shared/delegation/agents.js";
 import {
   areProjectAgentsTrusted,
   getTrustedProjectAgentDirs,
   trustProjectAgents,
-} from "./trust.js";
+} from "../_shared/delegation/trust.js";
 import {
   resolveDelegationDepthConfig,
   parseNonNegativeInt,
@@ -51,7 +51,7 @@ import {
   parseAgentStack,
   getMaxDepthFlagFromArgv,
   getPreventCyclesFlagFromArgv,
-} from "./depth.js";
+} from "../_shared/delegation/depth.js";
 import {
   applySubagentOverrides,
   readSettings,
@@ -77,14 +77,18 @@ import {
   LEVELS,
   type SettingsWriteResult,
   type SubagentLevel,
-} from "./settings.js";
+} from "../_shared/delegation/settings.js";
 import {
   effectiveMaxConcurrency,
   MAX_QUEUE_WAIT_MS,
 } from "../_shared/concurrency.mjs";
 import { createTrailingThrottle } from "../_shared/throttle.mjs";
-import { type RenderTheme, renderCall, renderResult } from "./render.js";
-import { getResultSummaryText } from "./runner-events.js";
+import {
+  type RenderTheme,
+  renderCall,
+  renderResult,
+} from "../_shared/delegation/render.js";
+import { getResultSummaryText } from "../_shared/delegation/runner-events.js";
 import {
   mapConcurrent,
   runAgent,
@@ -93,7 +97,7 @@ import {
   MAX_SUBAGENT_PARALLEL_TASKS,
   DEFAULT_SUBAGENT_CONCURRENCY,
   type OnUpdateCallback,
-} from "./runner.js";
+} from "../_shared/delegation/runner.js";
 import {
   type DelegationMode,
   type SingleResult,
@@ -104,11 +108,11 @@ import {
   getFinalOutput,
   isResultError,
   isResultSuccess,
-} from "./types.js";
+} from "../_shared/delegation/types.js";
 
 // Re-exports: pre-existing consumers (index.test.ts, cross-extension
 // imports) take the trust helpers from this entry module — the
-// implementation lives in ./trust.js.
+// implementation lives in ../_shared/delegation/trust.js.
 export { areProjectAgentsTrusted, getTrustedProjectAgentDirs };
 
 // ---------------------------------------------------------------------------

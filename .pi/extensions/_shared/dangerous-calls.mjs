@@ -52,6 +52,56 @@ import {
   pidStartedAfterAsync,
 } from "./concurrency.mjs";
 
+// Fire-and-forget state writes are shared through a global symbol so a drain
+// sees writes from every copy of this module (including copies created by
+// vitest's vi.resetModules()). The set is emptied as each write settles.
+const pendingDangerousCallWritesKey = Symbol.for(
+  "little-coder.dangerous-call-writes.pending",
+);
+
+/** @type {Set<Promise<unknown>>} */
+const pendingDangerousCallWrites =
+  Reflect.get(globalThis, pendingDangerousCallWritesKey) ?? new Set();
+Reflect.set(
+  globalThis,
+  pendingDangerousCallWritesKey,
+  pendingDangerousCallWrites,
+);
+
+/**
+ * Retain one fire-and-forget dangerous-call write until it settles. The
+ * permission gate calls this at its markDangerousCall boundary; the command
+ * path still does not await the write.
+ * @param {Promise<unknown>} write
+ */
+export function trackDangerousCallWrite(write) {
+  // Normalize thenables (and tolerate a mock returning undefined) while
+  // preserving the identity of native promises.
+  const tracked = Promise.resolve(write);
+  pendingDangerousCallWrites.add(tracked);
+  // Handle both outcomes: recordDangerousCall currently resolves with
+  // {ok:false} on failure, but a mocked/alternate writer may reject. The
+  // rejection handler also prevents an unhandled rejection from cleanup.
+  void tracked.then(
+    () => pendingDangerousCallWrites.delete(tracked),
+    () => pendingDangerousCallWrites.delete(tracked),
+  );
+}
+
+/**
+ * Drain all fire-and-forget dangerous-call writes tracked so far. Writes
+ * added while draining are included as well. This is a test-cleanup seam;
+ * production command paths remain fire-and-forget and never await it.
+ * @returns {Promise<void>}
+ */
+export async function drainDangerousCallWrites() {
+  while (pendingDangerousCallWrites.size > 0) {
+    // recordDangerousCall never rejects in production. allSettled keeps the
+    // cleanup helper safe for an alternate/rejected writer as well.
+    await Promise.allSettled([...pendingDangerousCallWrites]);
+  }
+}
+
 /** State file name (sibling of settings.json in the agent dir). */
 export const DANGEROUS_CALLS_STATE_FILE = "little-coder-dangerous-calls.json";
 
@@ -79,6 +129,19 @@ export const DANGEROUS_COMMAND_MAX_CHARS = 240;
 /** Marker that replaces every secret-looking VALUE the redactor finds. */
 export const DANGEROUS_SECRET_REDACTION = "[redacted]";
 
+// Nested shell scanning is recursive and each level may allocate slices and
+// replacement strings. Keep both dimensions bounded: deeply nested input must
+// not turn into exponential work or a multi-gigabyte display string.
+const MAX_NESTED_RECURSION_DEPTH = 32;
+const MAX_REDACTION_WORK_CHARS = 2_000_000;
+const createRedactionBudget = () => ({
+  remaining: MAX_REDACTION_WORK_CHARS,
+});
+const nestedRedactionOverflow = () => ({
+  text: DANGEROUS_SECRET_REDACTION,
+  restore: (value) => value,
+});
+
 /**
  * Keyword alternation for a SECRET-ISH KEY (case-insensitive everywhere).
  * Deliberately narrow: a bare word like `key` or `auth` would redact half of
@@ -100,8 +163,25 @@ const SECRET_KEY = `[^\\s"':;,&()=]*${SECRET_KEYWORD}[^\\s"':;,&()=]*`;
 const SECRET_FLAG = `-{1,2}[^\\s"':;,&()=]*${SECRET_KEYWORD}[^\\s"':;,&()=]*`;
 /** The Authorization/Bearer HEADER spelling (the space-separated form). */
 const SECRET_HEADER = `[A-Za-z0-9_.]*(?:authorization|bearer)[A-Za-z0-9_.-]*`;
-/** One bare (unquoted) value token. */
-const UNQUOTED_VALUE = "[^\\s\"']+";
+/** One bare (unquoted) shell word character, excluding operators. */
+const UNQUOTED_VALUE_CHAR = "[^\\s\"\\\\';|&<>()\\x60]";
+const UNQUOTED_VALUE = `${UNQUOTED_VALUE_CHAR}+`;
+const URL_USERNAME_CHAR = "[^/\\s:@\"';|&<>()\\x60]";
+const URL_PASSWORD_CHAR = "[^/\\s@\"';|&<>()\\x60]";
+const DOUBLE_QUOTED_WORD = `(?:"(?:\\\\[\\s\\S]|[^"\\\\])*(?:\\\\)?(?:"|$))`;
+const SINGLE_QUOTED_WORD = `(?:'(?:\\\\[\\s\\S]|[^'\\\\])*(?:\\\\)?(?:'|$))`;
+
+/**
+ * A dashed secret option followed by ONE shell word. The word may contain
+ * concatenated quotes and escaped whitespace; an unterminated quote extends
+ * to the end of the command, so a truncated display can never expose a raw
+ * fragment. Header spellings keep the older passes below because their
+ * values may contain several words.
+ */
+const SECRET_FLAG_VALUE = new RegExp(
+  `(^|[^A-Za-z0-9_-])((?:${SECRET_FLAG})(?:[ \\t]*=[ \\t]*|[ \\t]+))((?:${DOUBLE_QUOTED_WORD}|${SINGLE_QUOTED_WORD}|\\\\[\\s\\S]|${UNQUOTED_VALUE_CHAR})+)`,
+  "gi",
+);
 
 /**
  * The redaction passes, IN ORDER (each one a single documented regex, all
@@ -117,9 +197,12 @@ const UNQUOTED_VALUE = "[^\\s\"']+";
  *  C1. `key=value` / `key: value` (the generic assignment, incl. the query
  *     form `?access_token=…` and the env form `API_KEY=…`).
  *  C2. the SPACE-separated form, restricted to the unambiguous spellings —
- *     a dashed CLI flag (`--token abc`) or an Authorization/Bearer header —
- *     so that ordinary prose with the word "credentials" in it ("git commit
- *     -m \"update credentials docs\"") is NOT rewritten.
+ *     a dashed CLI flag (`--token abc` or `--token "abc def"`) or an
+ *     Authorization/Bearer header — so that ordinary prose with the word
+ *     "credentials" in it ("git commit -m \"update credentials docs\"") is
+ *     NOT rewritten.
+ *  C3. curl `-u user:password` (and URL userinfo) passwords; these are
+ *     handled by the narrowly scoped passes below.
  *  D. generic long-token heuristic: a standalone 32+ char run of
  *     [A-Za-z0-9_-] (an opaque key/jwt) keeps its first 4 chars and becomes
  *     `abcd…[redacted]`, so an operator can still tell WHICH credential was
@@ -130,35 +213,229 @@ const UNQUOTED_VALUE = "[^\\s\"']+";
  * contain `token:` / `secret:` rewrites its tail (`echo token: hello`), and
  * an ordinary 32+ char path segment / branch name is abbreviated by D.
  */
+// Quote events let the redactor answer many callback lookups without
+// rescanning the whole command for every regex match. Each event describes
+// the quote state immediately after that character; closing events have a
+// null quote. Opening events are updated with their matching close offset.
+let quoteContextSource = null;
+let quoteContextEvents = [];
+
+const buildQuoteEvents = (text) => {
+  const events = [];
+  let quote = null;
+  let open = null;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+        if (open) open.closeIndex = i;
+        open = null;
+        events.push({ index: i, quote: null, closeIndex: -1 });
+      }
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      if (quote === '"') {
+        const next = text[i + 1];
+        escaped =
+          next === "$" ||
+          next === "`" ||
+          next === '"' ||
+          next === "\\" ||
+          next === "\n";
+      } else {
+        escaped = true;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+        if (open) open.closeIndex = i;
+        open = null;
+        events.push({ index: i, quote: null, closeIndex: -1 });
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      open = { index: i, quote: ch, closeIndex: -1 };
+      events.push(open);
+    }
+  }
+  return events;
+};
+
+const COMMAND_START =
+  /(?:^|&&|\|\||[;|\n])\s*(?:(?:sudo|command)\s+|env\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)*([A-Za-z0-9_./-]+)/g;
+
+// Command separators inside an earlier quoted argument are prose, not shell
+// boundaries. Blank those spans before finding the command that owns the
+// quote currently being inspected.
+const maskQuotedText = (text) => {
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      out += " ";
+      if (quote === '"' && ch === "\\" && i + 1 < text.length) {
+        const next = text[i + 1];
+        if (
+          next === "$" ||
+          next === "`" ||
+          next === '"' ||
+          next === "\\" ||
+          next === "\n"
+        ) {
+          out += " ";
+          i++;
+        }
+      } else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += " ";
+    } else if (ch === "\\") {
+      out += " ";
+      if (i + 1 < text.length) {
+        out += " ";
+        i++;
+      }
+    } else out += ch;
+  }
+  return out;
+};
+
+/** Whether the quote opens an echo/printf argument or a git commit message. */
+const isProseCommandPrefix = (before) => {
+  const masked = maskQuotedText(before);
+  let command = null;
+  let tail = "";
+  for (const match of masked.matchAll(COMMAND_START)) {
+    command = match[1].split("/").pop();
+    tail = masked.slice(match.index + match[0].length);
+  }
+  if (command === "echo" || command === "printf") return true;
+  if (command !== "git") return false;
+  const words = tail.trim().split(/\s+/).filter(Boolean);
+  if (!words.includes("commit")) return false;
+  const current = tail.trimEnd().split(/\s+/).pop() ?? "";
+  return (
+    current === "-m" || current === "--message" || current === "--message="
+  );
+};
+
+/** Shell quote context at an offset, including the enclosing close quote. */
+const shellQuoteContextAt = (text, index) => {
+  if (quoteContextSource !== text) {
+    quoteContextSource = text;
+    quoteContextEvents = buildQuoteEvents(text);
+  }
+  const events = quoteContextEvents;
+  let lo = 0;
+  let hi = events.length;
+  // The current character is not part of the prefix, so only events before
+  // `index` contribute to its context.
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (events[mid].index < index) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo === 0) return null;
+  const event = events[lo - 1];
+  if (!event.quote) return null;
+  const before =
+    text.length > 4096
+      ? nestedPrefixBefore(text, event.index)
+      : text.slice(0, event.index);
+  if (event.prose === undefined) event.prose = isProseCommandPrefix(before);
+  return {
+    quote: event.quote,
+    quoteStart: event.index,
+    nested: isNestedShellPrefix(before),
+    prose: event.prose,
+    closeIndex: event.closeIndex,
+  };
+};
+
+/**
+ * True when `index` is inside a quoted prose argument, rather than in the
+ * option position of a command. Nested `sh -c`/`eval` strings are the
+ * exception: their contents are commands and must still be redacted.
+ */
+const isQuotedProseAt = (text, index) => {
+  const context = shellQuoteContextAt(text, index);
+  return context !== null && !context.nested;
+};
+
+const isExplicitProseAt = (text, index) =>
+  shellQuoteContextAt(text, index)?.prose === true;
+
 const SECRET_PATTERNS = [
   {
     re: new RegExp(
       `(["'])([^"']*?${SECRET_KEY}\\s*["']?\\s*[=:]\\s*["']?\\s*)[^"']*\\1`,
       "gi",
     ),
-    rep: (_m, quote, head) =>
-      `${quote}${head}${DANGEROUS_SECRET_REDACTION}${quote}`,
+    rep: (match, quote, head, offset, source) => {
+      // In a nested sh -c/eval string the outer quote belongs to the shell
+      // command, not to the credential. Masking through its close would
+      // discard the rest of the nested command (including its URL).
+      const context = shellQuoteContextAt(source, offset + 1);
+      if (context?.nested || context?.prose) return match;
+      return `${quote}${head}${DANGEROUS_SECRET_REDACTION}${quote}`;
+    },
   },
   {
     re: new RegExp(
       `(^|[^A-Za-z0-9_-])(${SECRET_KEY}\\s*(?:[=:])\\s*)(["'])(?:"[^"]*"|'[^']*'|[^"']*)\\3`,
       "gi",
     ),
-    rep: (_m, lead, head) => `${lead}${head}${DANGEROUS_SECRET_REDACTION}`,
+    rep: (match, lead, head, _value, offset, source) =>
+      isExplicitProseAt(source, offset + lead.length)
+        ? match
+        : `${lead}${head}${DANGEROUS_SECRET_REDACTION}`,
   },
   {
     re: new RegExp(
       `(^|[^A-Za-z0-9_-])(${SECRET_KEY}[ \\t]*(?:[=:])[ \\t]*)(${UNQUOTED_VALUE})`,
       "gi",
     ),
-    rep: (_m, lead, head) => `${lead}${head}${DANGEROUS_SECRET_REDACTION}`,
+    rep: (match, lead, head, _value, offset, source) =>
+      isQuotedProseAt(source, offset + lead.length)
+        ? match
+        : `${lead}${head}${DANGEROUS_SECRET_REDACTION}`,
+  },
+  {
+    // A dashed option/header with a QUOTED, space-separated value:
+    // --token "abc def" (the quotes are shell syntax, not part of the
+    // credential). Keep the option name and remove the whole value.
+    re: new RegExp(
+      `(^|[^A-Za-z0-9_-])(${SECRET_HEADER}[ \\t]+)(["'])(?:\\\\[\\s\\S]|(?!\\3)[^\\\\])*\\3`,
+      "gi",
+    ),
+    rep: (match, lead, head, _quote, offset, source) =>
+      isQuotedProseAt(source, offset + lead.length)
+        ? match
+        : `${lead}${head}${DANGEROUS_SECRET_REDACTION}`,
   },
   {
     re: new RegExp(
       `(^|[^A-Za-z0-9_-])((?:${SECRET_FLAG}|${SECRET_HEADER})[ \\t]+)(${UNQUOTED_VALUE})`,
       "gi",
     ),
-    rep: (_m, lead, head) => `${lead}${head}${DANGEROUS_SECRET_REDACTION}`,
+    rep: (match, lead, head, _value, offset, source) =>
+      isQuotedProseAt(source, offset + lead.length)
+        ? match
+        : `${lead}${head}${DANGEROUS_SECRET_REDACTION}`,
   },
   {
     re: /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}(?![A-Za-z0-9_-])/g,
@@ -166,11 +443,558 @@ const SECRET_PATTERNS = [
   },
 ];
 
+// curl's -u/--user option is user:password, not a SECRET_KEY assignment.
+// Restrict this pass to actual curl command segments so an unrelated -u
+// option elsewhere in a chained command keeps its narrow, old behavior.
+const CURL_SEGMENT =
+  /(^|&&|\|\||[;|&\n]|['"]|\b(?:then|do|else|elif|if|while|until)\s+|!\s+)([ \t]*(?:(?:sudo|command)[ \t]+|env[ \t]+(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|\n]+[ \t]+)*)*(?:eval[ \t]+)?)((?:[^\s;&|\n]*\/)?curl\b(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[^;&|\n]|&(?=[>\d-]))*)/gi;
+const CURL_USER_VALUE = new RegExp(
+  `(^|[\\s;])((?:-u[ \\t]*=?|--user(?:[ \\t]+|=)))((?:${DOUBLE_QUOTED_WORD}|${SINGLE_QUOTED_WORD}|\\\\[\\s\\S]|${UNQUOTED_VALUE_CHAR})+)`,
+  "gi",
+);
+
+// An attached curl-style header (-HAuthorization:Bearer) is one shell
+// word, so the generic space-separated header pass cannot see it. Consume
+// the header word and any following non-URL, non-option value words; the
+// latter covers the common unquoted `Bearer secret` spelling while leaving
+// the request URL and subsequent options intact.
+const ATTACHED_HEADER_VALUE = new RegExp(
+  `(^|[\\s;])((?:-H(?=[A-Za-z0-9_.-])|-H[ \\t]*=[ \\t]*|--header[ \\t]*=[ \\t]*))((?:${DOUBLE_QUOTED_WORD}|${SINGLE_QUOTED_WORD}|\\\\[\\s\\S]|${UNQUOTED_VALUE_CHAR})+(?:[ \\t]+(?!(?:--?[A-Za-z]|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/))${UNQUOTED_VALUE_CHAR}+)*)`,
+  "gi",
+);
+
+const redactAttachedHeaderValue = (lead, flag, rawValue) => {
+  const decoded = decodeShellWord(rawValue);
+  const colon = decoded.value.indexOf(":");
+  if (colon < 0) return null;
+  return `${lead}${flag}${decoded.value.slice(0, colon)}:${DANGEROUS_SECRET_REDACTION}`;
+};
+
+// A nested shell string also needs the multi-word header grammar. The
+// ordinary quoted-header pass deliberately treats the outer quote as prose;
+// this pass is active only when that quote belongs to sh -c/eval.
+const NESTED_HEADER_VALUE = new RegExp(
+  `(^|[\\s;])((?:-H|--header)[ \\t]+)((?:${DOUBLE_QUOTED_WORD}|${SINGLE_QUOTED_WORD}|\\\\[\\s\\S]|${UNQUOTED_VALUE_CHAR})+(?:[ \\t]+(?!(?:--?[A-Za-z]|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/))${UNQUOTED_VALUE_CHAR}+)*)`,
+  "gi",
+);
+
+// URL userinfo is scheme://username:password@host. Keep the scheme and
+// username as useful context, but never persist the password.
+const URL_USERINFO = new RegExp(
+  `\\b([A-Za-z][A-Za-z0-9+.-]*:\\/\\/)((?:${DOUBLE_QUOTED_WORD}|${SINGLE_QUOTED_WORD}|\\\\[\\s\\S]|${URL_USERNAME_CHAR})+):((?:${DOUBLE_QUOTED_WORD}|${SINGLE_QUOTED_WORD}|\\\\[\\s\\S]|${URL_PASSWORD_CHAR})+)(@|$)`,
+  "g",
+);
+// A URL can be one double- or single-quoted shell word. In that form the
+// opening quote precedes the scheme, so the ordinary userinfo expression
+// cannot see the space in a password as part of the same word. Keep the
+// opening quote and consume through the userinfo delimiter; the host and
+// closing quote remain untouched. The password backreference stops only at
+// the matching outer quote, so spaces, operators, and the other quote are
+// literal password characters rather than premature match boundaries.
+const QUOTED_URL_USERINFO = new RegExp(
+  `(["'])(\\b[A-Za-z][A-Za-z0-9+.-]*:\\/\\/)((?:${DOUBLE_QUOTED_WORD}|${SINGLE_QUOTED_WORD}|\\\\[\\s\\S]|${URL_USERNAME_CHAR})+):((?:\\\\[\\s\\S]|(?!\\1)[^@])+?)(@|$)`,
+  "g",
+);
+
+const decodeDoubleQuotedFragment = (raw) => {
+  let value = "";
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\\" && i + 1 < raw.length) {
+      const next = raw[i + 1];
+      if (next === "$" || next === "`" || next === '"' || next === "\\") {
+        value += next;
+        i++;
+        continue;
+      }
+      if (next === "\n") {
+        i++;
+        continue;
+      }
+    }
+    value += raw[i];
+  }
+  return value;
+};
+
+const encodeSubstitutionInner = (value, quote) => {
+  if (quote !== '"') return value;
+  // Canonicalize before escaping. This is the inverse of the decoder above,
+  // so applying it to an already escaped fragment does not add another layer
+  // of backslashes on every fixed-point pass.
+  return decodeDoubleQuotedFragment(value)
+    .replaceAll("\\", "\\\\")
+    .replaceAll('"', '\\"');
+};
+
+/** Decode the escapes accepted by bash's ANSI-C $'...' quoting. */
+const decodeAnsiCEscape = (raw, slash) => {
+  const next = raw[slash + 1];
+  if (next === undefined) return { value: "\\", end: slash + 1 };
+  const simple = {
+    a: "\x07",
+    b: "\b",
+    e: "\x1b",
+    E: "\x1b",
+    f: "\f",
+    n: "\n",
+    r: "\r",
+    t: "\t",
+    v: "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+  };
+  if (Object.hasOwn(simple, next)) {
+    return { value: simple[next], end: slash + 2 };
+  }
+  if (next === "x" || next === "u" || next === "U") {
+    const max = next === "x" ? 2 : next === "u" ? 4 : 8;
+    const min = next === "x" ? 1 : max;
+    let end = slash + 2;
+    while (
+      end < raw.length &&
+      end < slash + 2 + max &&
+      /[0-9A-Fa-f]/.test(raw[end])
+    )
+      end++;
+    if (end - (slash + 2) >= min) {
+      const codePoint = Number.parseInt(raw.slice(slash + 2, end), 16);
+      if (codePoint <= 0x10ffff) {
+        return { value: String.fromCodePoint(codePoint), end };
+      }
+    }
+  }
+  if (next >= "0" && next <= "7") {
+    let end = slash + 1;
+    while (end < raw.length && end < slash + 4 && /[0-7]/.test(raw[end])) end++;
+    return {
+      value: String.fromCharCode(Number.parseInt(raw.slice(slash + 1, end), 8)),
+      end,
+    };
+  }
+  // Bash preserves the backslash for an unknown ANSI-C escape.
+  return { value: `\\${next}`, end: slash + 2 };
+};
+
+/** Decode one shell word, including concatenated and ANSI-C quote fragments. */
+const decodeShellWord = (raw) => {
+  let value = "";
+  let quote = null;
+  let sawQuote = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote === null && ch === "$" && raw[i + 1] === "'") {
+      sawQuote = true;
+      i += 2;
+      while (i < raw.length) {
+        if (raw[i] === "'") break;
+        if (raw[i] === "\\") {
+          const decoded = decodeAnsiCEscape(raw, i);
+          value += decoded.value;
+          i = decoded.end;
+          continue;
+        }
+        value += raw[i];
+        i++;
+      }
+      if (i < raw.length) i++; // closing quote
+      i--; // the outer loop advances past the closing quote
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else value += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < raw.length) {
+        const next = raw[i + 1];
+        if (next === "$" || next === "`" || next === '"' || next === "\\") {
+          value += next;
+          i++;
+          continue;
+        }
+        if (next === "\n") {
+          i++;
+          continue;
+        }
+      }
+      value += ch;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 < raw.length) {
+        const next = raw[i + 1];
+        if (next !== "\n") value += next;
+        i++;
+      } else value += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      sawQuote = true;
+    } else value += ch;
+  }
+  return { value, sawQuote };
+};
+
+const quoteCurlUsername = (username, raw, sawQuote) => {
+  const first = raw[0];
+  const last = raw[raw.length - 1];
+  let quote = first === "'" || first === '"' ? first : sawQuote ? '"' : "";
+  if (quote === "'" && first !== last) quote = '"';
+  if (quote === "'" && username.includes("'")) quote = '"';
+  if (!quote && /[\s"'\\]/.test(username)) quote = '"';
+  if (!quote) return `${username}:${DANGEROUS_SECRET_REDACTION}`;
+  // Backslashes are literal inside single quotes. Escaping them there on
+  // every pass would make the fixed-point redactor grow exponentially.
+  const escaped =
+    quote === "'"
+      ? username
+      : username.replaceAll("\\", "\\\\").replaceAll(quote, `\\${quote}`);
+  return `${quote}${escaped}:${DANGEROUS_SECRET_REDACTION}${quote}`;
+};
+
+const encodeDoubleQuotedShell = (value) =>
+  value
+    .replaceAll("\\", "\\\\")
+    .replaceAll('"', '\\"')
+    .replaceAll("$", "\\$")
+    .replaceAll("`", "\\`");
+
+const encodeSingleQuotedShell = (value) => value.replaceAll("'", "'\\''");
+
+const isSingleQuotedShellWord = (raw) => {
+  let i = 0;
+  let sawQuote = false;
+  while (i < raw.length) {
+    if (raw[i] !== "'") return false;
+    sawQuote = true;
+    i++;
+    while (i < raw.length && raw[i] !== "'") i++;
+    if (i >= raw.length) return false;
+    i++;
+    if (i < raw.length) {
+      if (raw[i] === "\\" && raw[i + 1] === "'") i += 2;
+      else if (raw[i] !== "'") return false;
+    }
+  }
+  return sawQuote;
+};
+
+const nestedPrefixBefore = (text, index) => {
+  const start = Math.max(0, index - 1024);
+  // The sentinel prevents a suffix that begins in the middle of a prose
+  // argument from being mistaken for the start of a command.
+  return start === 0 ? text.slice(0, index) : `x${text.slice(start, index)}`;
+};
+
+const NESTED_WORD = `(?:"(?:\\\\[\\s\\S]|[^"\\\\])*"|'(?:\\\\[\\s\\S]|[^'\\\\])*'|\\\\[\\s\\S]|\\S+)`;
+const NESTED_SHELL_PREFIX = new RegExp(
+  `(?:^|&&|\\|\\||[;|\\n])\\s*(?:(?:sudo|command)\\s+|env\\s+(?:[A-Za-z_][A-Za-z0-9_]*=\\S+\\s+)*)*(?:(?:\\S*/)?(?:sh|bash|zsh|ksh)(?:\\s+--)?(?:\\s+-[^\\s]*)*\\s+-[^\\s]*c[^\\s]*(?:\\s+--)?|eval)(?:\\s+${NESTED_WORD})*\\s*$`,
+  "i",
+);
+const isNestedShellPrefix = (before) => NESTED_SHELL_PREFIX.test(before);
+
+const shellWordEnd = (text, start) => {
+  let quote = null;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      if (quote === '"') {
+        const next = text[i + 1];
+        escaped =
+          next === "$" ||
+          next === "`" ||
+          next === '"' ||
+          next === "\\" ||
+          next === "\n";
+      } else {
+        escaped = true;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch) || ">;<&|".includes(ch)) return i;
+  }
+  return text.length;
+};
+
+const commandSubstitutionEnd = (text, open) => {
+  let depth = 1;
+  let quote = null;
+  let escaped = false;
+  for (let i = open + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")" && --depth === 0) return i;
+  }
+  return -1;
+};
+
+const backtickSubstitutionEnd = (text, start) => {
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (text[i] === "`") return i;
+  }
+  return -1;
+};
+
+/** Redact command strings passed to sh -c/eval before scanning the outer text. */
+const redactNestedShellCommands = (text, depth, budget) => {
+  if (depth >= MAX_NESTED_RECURSION_DEPTH)
+    return { text, restore: (value) => value };
+  const replacements = [];
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    const substitution = ch === "`" || (ch === "$" && text[i + 1] === "(");
+    if (substitution) {
+      const context = shellQuoteContextAt(text, i);
+      const close =
+        ch === "`"
+          ? backtickSubstitutionEnd(text, i)
+          : commandSubstitutionEnd(text, i + 1);
+      if (close >= 0) {
+        // Single quotes make both forms literal. Skip the complete span so
+        // nested literal substitutions are not rescanned exponentially.
+        if (context?.quote === "'") {
+          i = close + 1;
+          continue;
+        }
+        const innerStart = ch === "`" ? i + 1 : i + 2;
+        const rawInner = text.slice(innerStart, close);
+        if (budget.remaining < rawInner.length * 4)
+          return nestedRedactionOverflow();
+        const inner =
+          context?.quote === '"'
+            ? decodeDoubleQuotedFragment(rawInner)
+            : rawInner;
+        const redacted = redactDangerousCommandInner(inner, depth + 1, budget);
+        const raw = text.slice(i, close + 1);
+        const encoded =
+          redacted === inner
+            ? raw
+            : ch === "`"
+              ? `\`${encodeSubstitutionInner(redacted, context?.quote)}\``
+              : `$(${encodeSubstitutionInner(redacted, context?.quote)})`;
+        // Protect even an unchanged substitution while outer passes run.
+        // A secret-valued substitution then disappears with its placeholder;
+        // otherwise restore the exact executable command afterwards.
+        const token = `\u0002${replacements.length}\u0003`;
+        replacements.push({ token, value: encoded });
+        out += text.slice(cursor, i) + token;
+        cursor = close + 1;
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch !== "'" && ch !== '"') {
+      i++;
+      continue;
+    }
+    // Quotes inside an enclosing quoted argument are prose, not a new
+    // nested command boundary. The nested scanner jumps over a recognized
+    // command word as a whole, so this does not skip its inner quotes.
+    if (shellQuoteContextAt(text, i)) {
+      i++;
+      continue;
+    }
+    if (!isNestedShellPrefix(nestedPrefixBefore(text, i))) {
+      i++;
+      continue;
+    }
+    const wordEnd = shellWordEnd(text, i);
+    const raw = text.slice(i, wordEnd);
+    const decoded = decodeShellWord(raw).value;
+    if (budget.remaining < decoded.length * 4) return nestedRedactionOverflow();
+    const redacted = redactDangerousCommandInner(decoded, depth + 1, budget);
+    const simpleSingle = isSingleQuotedShellWord(raw);
+    const encoded = simpleSingle
+      ? `'${encodeSingleQuotedShell(redacted)}'`
+      : `"${encodeDoubleQuotedShell(redacted)}"`;
+    const token = `\u0002${replacements.length}\u0003`;
+    replacements.push({
+      token,
+      value: redacted === decoded ? raw : encoded,
+    });
+    out += text.slice(cursor, i) + token;
+    cursor = wordEnd;
+    i = wordEnd;
+  }
+  const restore = (value) => {
+    for (const { token, value: replacement } of replacements) {
+      if (value.includes(token)) {
+        const occurrences = value.split(token).length - 1;
+        if (
+          value.length + occurrences * replacement.length >
+          MAX_REDACTION_WORK_CHARS
+        )
+          return DANGEROUS_SECRET_REDACTION;
+      }
+      value = value.replaceAll(token, replacement);
+    }
+    return value.length <= MAX_REDACTION_WORK_CHARS
+      ? value
+      : DANGEROUS_SECRET_REDACTION;
+  };
+  if (out.length + text.length - cursor > MAX_REDACTION_WORK_CHARS)
+    return nestedRedactionOverflow();
+  return { text: out + text.slice(cursor), restore };
+};
+
+// Shell quote removal also applies to option names, including concatenated
+// fragments such as --to''ken. Decode each shell word before the value passes
+// so those spellings cannot be mistaken for prose. Dynamic substitutions are
+// left for the command-substitution scanner to handle as a complete value.
+const OPTION_NAME = /^-{1,2}[A-Za-z0-9_][A-Za-z0-9_.:=@/+=-]*$/;
+const SECRET_ASSIGNMENT_NAME = new RegExp(`^(?:${SECRET_KEY})$`, "i");
+const SECRET_OPTION_NAME = new RegExp(`^(?:${SECRET_FLAG})$`, "i");
+const unquotedEquals = (raw) => {
+  let quote = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "=") return i;
+  }
+  return -1;
+};
+const normalizeQuotedOptionWords = (text) => {
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+  while (i < text.length) {
+    if (/\s/.test(text[i]) || text[i] === ";") {
+      i++;
+      continue;
+    }
+    const end = shellWordEnd(text, i);
+    if (end <= i) {
+      i++;
+      continue;
+    }
+    const raw = text.slice(i, end);
+    const decoded = decodeShellWord(raw).value;
+    const equals = decoded.indexOf("=");
+    const name = equals < 0 ? decoded : decoded.slice(0, equals);
+    const rawEquals = unquotedEquals(raw);
+    const rawName = rawEquals < 0 ? raw : raw.slice(0, rawEquals);
+    const wholeQuoted =
+      raw.length > 1 &&
+      (raw[0] === "'" || raw[0] === '"') &&
+      raw[raw.length - 1] === raw[0];
+    const quotedName = /["']/.test(rawName);
+    const attachedCurlValue = rawEquals < 0 && /^-u["']/.test(raw);
+    const secretOption =
+      OPTION_NAME.test(name) && SECRET_OPTION_NAME.test(name);
+    const secretAssignment = equals >= 0 && SECRET_ASSIGNMENT_NAME.test(name);
+    if (
+      (OPTION_NAME.test(name) || secretAssignment) &&
+      !raw.includes("$(") &&
+      !raw.includes("`") &&
+      !attachedCurlValue &&
+      (wholeQuoted || quotedName || secretOption || secretAssignment) &&
+      !isExplicitProseAt(text, i)
+    ) {
+      const value = equals < 0 ? "" : decoded.slice(equals + 1);
+      const replacement =
+        rawEquals >= 0
+          ? `${name}=${raw.slice(rawEquals + 1)}`
+          : /\s/.test(value)
+            ? `${name}="${encodeDoubleQuotedShell(value)}"`
+            : decoded;
+      if (replacement !== raw) {
+        out += text.slice(cursor, i) + replacement;
+        cursor = end;
+      }
+    }
+    i = end;
+  }
+  return out + text.slice(cursor);
+};
+
+const redactCurlUserValue = (match, lead, flag, rawValue) => {
+  if (typeof rawValue !== "string") return match;
+  const decoded = decodeShellWord(rawValue);
+  const colon = decoded.value.indexOf(":");
+  if (colon < 0) return match;
+  const username = decoded.value.slice(0, colon);
+  return `${lead}${flag}${quoteCurlUsername(
+    username,
+    rawValue,
+    decoded.sawQuote,
+  )}`;
+};
+
 /**
  * Redact secret-looking values out of a command about to be PERSISTED (and
  * streamed to the fleet web UI). Total by construction: non-strings and the
- * empty string come back as "", anything else runs through every pass and
- * can never throw (pure regex replaces on a string).
+ * empty string come back as "", anything else runs through every pass;
+ * malformed quoting is handled conservatively.
  *
  * The key NAME is always kept — the badge's job is to tell the operator
  * WHICH command was dangerous, only its credential is stripped.
@@ -179,9 +1003,155 @@ const SECRET_PATTERNS = [
  */
 export function redactDangerousCommand(text) {
   if (typeof text !== "string" || text === "") return "";
-  let out = text;
+  try {
+    const budget = createRedactionBudget();
+    let out = redactDangerousCommandInner(text, 0, budget);
+    // A few malformed shell strings can expose another quoted fragment after
+    // the first replacement. Iterate to a fixed point so callers can safely
+    // redact an already-redacted command without changing it again.
+    for (let pass = 0; pass < 8; pass++) {
+      const next = redactDangerousCommandInner(out, 0, budget);
+      if (next === out) return out;
+      out = next;
+    }
+    return out;
+  } finally {
+    quoteContextSource = null;
+    quoteContextEvents = [];
+  }
+}
+
+function redactDangerousCommandInner(
+  text,
+  depth,
+  budget = createRedactionBudget(),
+) {
+  if (typeof text !== "string" || text === "") return "";
+  if (depth > 0) {
+    const charge = text.length * 4;
+    if (budget.remaining < charge) return DANGEROUS_SECRET_REDACTION;
+    budget.remaining -= charge;
+  }
+  const normalized = normalizeQuotedOptionWords(text);
+  const nested = redactNestedShellCommands(normalized, depth, budget);
+  let out = nested.text;
+  // These forms are not covered by the generic key/value passes above.
+  // Run them first so a long password cannot be partially transformed by
+  // the generic token heuristic before its enclosing userinfo is masked.
+  out = out.replace(
+    QUOTED_URL_USERINFO,
+    (
+      match,
+      quote,
+      scheme,
+      rawUsername,
+      _rawPassword,
+      delimiter,
+      offset,
+      source,
+    ) => {
+      if (isExplicitProseAt(source, offset + quote.length)) return match;
+      const decoded = decodeShellWord(rawUsername);
+      const username = quoteCurlUsername(
+        decoded.value,
+        rawUsername,
+        decoded.sawQuote,
+      );
+      return `${quote}${scheme}${username}${delimiter === "@" ? "@" : ""}`;
+    },
+  );
+  out = out.replace(
+    URL_USERINFO,
+    (match, scheme, rawUsername, _rawPassword, delimiter, offset, source) => {
+      if (isExplicitProseAt(source, offset + scheme.length)) return match;
+      const decoded = decodeShellWord(rawUsername);
+      const username = quoteCurlUsername(
+        decoded.value,
+        rawUsername,
+        decoded.sawQuote,
+      );
+      return `${scheme}${username}${delimiter === "@" ? "@" : ""}`;
+    },
+  );
+  out = out.replace(
+    ATTACHED_HEADER_VALUE,
+    (match, lead, flag, rawValue, offset, source) => {
+      if (isQuotedProseAt(source, offset + lead.length)) return match;
+      const context = shellQuoteContextAt(source, offset + lead.length);
+      const valueStart = offset + lead.length + flag.length;
+      const matchEnd = offset + match.length;
+      let value = rawValue;
+      let suffix = "";
+      if (
+        context &&
+        context.closeIndex >= valueStart &&
+        context.closeIndex < matchEnd
+      ) {
+        value = rawValue.slice(0, context.closeIndex - valueStart);
+        suffix = source.slice(context.closeIndex, matchEnd);
+      }
+      const redacted = redactAttachedHeaderValue(lead, flag, value);
+      return redacted === null ? match : redacted + suffix;
+    },
+  );
+  out = out.replace(
+    NESTED_HEADER_VALUE,
+    (match, lead, flag, rawValue, offset, source) => {
+      const context = shellQuoteContextAt(source, offset + lead.length);
+      if (!context?.nested) return match;
+      const valueStart = offset + lead.length + flag.length;
+      const matchEnd = offset + match.length;
+      let value = rawValue;
+      let suffix = "";
+      if (context.closeIndex >= valueStart && context.closeIndex < matchEnd) {
+        value = rawValue.slice(0, context.closeIndex - valueStart);
+        suffix = source.slice(context.closeIndex, matchEnd);
+      }
+      const decoded = decodeShellWord(value);
+      const colon = decoded.value.indexOf(":");
+      if (colon < 0) return match;
+      const quote = value[0] === '"' || value[0] === "'" ? value[0] : "";
+      return `${lead}${flag}${quote}${decoded.value.slice(0, colon)}: ${DANGEROUS_SECRET_REDACTION}${quote}${suffix}`;
+    },
+  );
+  // Handle dashed options as shell words before the older, deliberately
+  // narrow assignment/header passes. This covers attached quotes, escaped
+  // spaces, concatenated quote fragments, and unterminated quoted values.
+  out = out.replace(
+    SECRET_FLAG_VALUE,
+    (match, lead, head, _value, offset, source) => {
+      const context = shellQuoteContextAt(source, offset + lead.length);
+      if (context && !context.nested) return match;
+      // A nested sh -c string can make the word regex consume the outer
+      // quote as another (unterminated) fragment. Put that enclosing close
+      // quote (and anything after it) back; it is not part of the credential.
+      const valueStart = offset + lead.length + head.length;
+      const matchEnd = offset + match.length;
+      const suffix =
+        context &&
+        context.closeIndex >= valueStart &&
+        context.closeIndex < matchEnd
+          ? source.slice(context.closeIndex, matchEnd)
+          : "";
+      return `${lead}${head}${DANGEROUS_SECRET_REDACTION}${suffix}`;
+    },
+  );
+  if (/\bcurl\b/i.test(out)) {
+    out = out.replace(
+      CURL_SEGMENT,
+      (match, lead, prefix, segment, offset, source) => {
+        // A separator inside a quoted prose string is not a command boundary.
+        // Nested sh -c/eval strings remain commands and are still scanned.
+        if (isQuotedProseAt(source, offset + lead.length + prefix.length))
+          return match;
+        return (
+          lead + prefix + segment.replace(CURL_USER_VALUE, redactCurlUserValue)
+        );
+      },
+    );
+  }
   for (const { re, rep } of SECRET_PATTERNS) out = out.replace(re, rep);
-  return out;
+  return nested.restore(out);
 }
 
 /** Per-record ring of remembered calls (the web UI detail list). */
@@ -385,13 +1355,15 @@ export async function recordDangerousCall({ sessionId, command, decision }) {
     // REDACT BEFORE STORING (the belt): the store is read by the footer AND
     // by the 1 Hz fleet snapshot, so a raw `curl -H "Authorization: bearer
     // sk-…"` would land in $PI_CODING_AGENT_DIR state and stream to the web
-    // UI verbatim. Cap first (bounds the regex work; the payload is capped
-    // anyway), redact, then re-apply the cap — a short secret like
-    // `--token=ab` GROWS into `--token=[redacted]`.
+    // UI verbatim. REDACT THE WHOLE COMMAND BEFORE CAPPING: if the cap
+    // cuts through a quoted value or URL userinfo, cap-first would persist
+    // a raw secret fragment with no closing quote/@ left for a regex to
+    // recognize. A second pass after the cap handles a truncation boundary;
+    // the final slice still bounds the stored display payload even when
+    // redaction expands a short value into `[redacted]`.
+    const rawCommand = typeof command === "string" ? command : "";
     const cmd = redactDangerousCommand(
-      typeof command === "string"
-        ? command.slice(0, DANGEROUS_COMMAND_MAX_CHARS)
-        : "",
+      redactDangerousCommand(rawCommand).slice(0, DANGEROUS_COMMAND_MAX_CHARS),
     ).slice(0, DANGEROUS_COMMAND_MAX_CHARS);
     const dec = typeof decision === "string" ? decision.slice(0, 40) : "";
     const res = await updateSettingsFile(

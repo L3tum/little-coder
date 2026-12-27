@@ -1032,7 +1032,7 @@ export function startWebUiServer(opts = {}) {
     return name;
   }
   /**
-   * Run an owner-scoped op; `fn` returns a plain result object or throws.
+   * Run a guarded op; `fn` returns a plain result object or throws.
    * "owner only" → 403; other errors → 400. Never lets a rejection escape
    * the async request handler.
    * @param {import("node:http").ServerResponse} res
@@ -1563,6 +1563,602 @@ export function startWebUiServer(opts = {}) {
   }
 
   /**
+   * Build the single /api/ops registry. Every operation is declared
+   * here with an explicit authorization scope; the dispatcher below
+   * is the only place that applies those scopes.
+   */
+  function buildOpRegistry() {
+    const registry = new Map();
+    const scopes = new Set(["public", "owner", "manager"]);
+    const add = (op, scope, handle, opts = {}) => {
+      if (!scopes.has(scope))
+        throw new Error(`op ${op}: missing or invalid authorization scope`);
+      if (typeof handle !== "function")
+        throw new Error(`op ${op}: handler must be a function`);
+      if (registry.has(op)) throw new Error(`duplicate op: ${op}`);
+      if (opts.direct && scope !== "public")
+        throw new Error(`op ${op}: direct responses require public scope`);
+      registry.set(op, {
+        scope,
+        handle,
+        direct: opts.direct === true,
+        guard: opts.guard,
+        errorMaxLen: opts.errorMaxLen,
+      });
+    };
+
+    // RPC child operations share the same manager gate and error
+    // envelope as the hand-written operations. Spawn/resume retain
+    // their larger stderr-tail error cap.
+    for (const [op, childOp] of Object.entries(CHILD_OPS)) {
+      add(
+        op,
+        "manager",
+        async (body, snap) => await childOp(body, rpcMgr, snap),
+        {
+          errorMaxLen:
+            op === "child_spawn" || op === "child_resume" ? 2000 : undefined,
+        },
+      );
+    }
+
+    const handle_untail = async (body, snap, res) => {
+      const pid = body.pid;
+      if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+        sendJson(res, 400, {
+          ok: false,
+          error: "pid must be a positive integer",
+        });
+        return;
+      }
+      if (body.op === "untail") {
+        tailers.untail(pid);
+        sendJson(res, 200, { ok: true, tailed: tailers.tailedPids() });
+        return;
+      }
+      // tail: the member must be live; reply with bounded history
+      // (last 200 entries) when its session file already exists.
+      const member = snap.members.find((m) => m.pid === pid);
+      if (!member) {
+        // Late re-attach after child close: a closed member's entry
+        // lingers in the RAW state file until dead-pid reaping, and its
+        // transcript is frozen — answer with a one-shot bounded file
+        // replay (last ≤512 KB window, last 200 entries) instead of a
+        // 400, so the pane shows the final transcript. NO live tailer
+        // is started (the file will not grow; sync() would stop it
+        // anyway). A pid with no raw entry at all stays a 400.
+        const deadFile = deadMemberSessionFile(pid);
+        if (deadFile) {
+          let history = [];
+          try {
+            const st = statSync(deadFile);
+            const entries = tailWindowEntries(
+              deadFile,
+              st.size,
+              TAIL_REPLAY_BYTES,
+            );
+            history = (entries ?? []).slice(-TAIL_HISTORY_LIMIT);
+          } catch {
+            // file vanished in the meantime → empty history
+          }
+          sendJson(res, 200, {
+            ok: true,
+            history,
+            ready: true,
+            historyLimit: TAIL_HISTORY_LIMIT,
+            tailed: tailers.tailedPids(),
+          });
+          return;
+        }
+        sendJson(res, 400, {
+          ok: false,
+          error: "pid is not a live fleet member",
+        });
+        return;
+      }
+      const { history, ready } = tailers.tail(
+        pid,
+        member.sessionFile,
+        member.token,
+      );
+      sendJson(res, 200, {
+        ok: true,
+        history,
+        ready,
+        historyLimit: TAIL_HISTORY_LIMIT,
+        tailed: tailers.tailedPids(),
+      });
+      return;
+    };
+
+    add("tail", "public", handle_untail, { direct: true });
+    add("untail", "public", handle_untail, { direct: true });
+    // ── P3: abort / compact an ATTACHED TUI member (via its ops queue —
+    //    index.ts pops these and applies them on that member's own retained
+    //    ctx). The owner has first-class owner_control stop/compact instead. ──
+    const handle_compact = async (body, snap, res) => {
+      const pid = body.pid;
+      if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+        sendJson(res, 400, {
+          ok: false,
+          error: "pid must be a positive integer",
+        });
+        return;
+      }
+      const member = snap.members.find((m) => m.pid === pid);
+      if (!member) {
+        sendJson(res, 400, {
+          ok: false,
+          error: "pid is not a live fleet member",
+        });
+        return;
+      }
+      // Non-TUI members never consume the ops queue — child_* ops only
+      // (web-rpc) / no ops path (print subagents).
+      if (member.mode !== "tui") {
+        sendJson(res, 400, {
+          ok: false,
+          error:
+            "only attached TUI members can be driven via the web-UI ops queue (web-rpc children use the child_* ops; subagents have no ops path)",
+        });
+        return;
+      }
+      // Same snapshot-sourced instance-token validation as send (see
+      // there): delivery-time check under the lock, not browser trust.
+      const queued = await enqueueOp(
+        pid,
+        { op: body.op },
+        {
+          token: member.token,
+        },
+      );
+      if (!queued.ok) {
+        sendJson(res, 400, {
+          ok: false,
+          error: sanitizeErrorMessage(queued.error ?? "enqueue failed"),
+        });
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+      return;
+    };
+
+    add("abort", "public", handle_compact, { direct: true });
+    add("compact", "public", handle_compact, { direct: true });
+    const handle_send = async (body, snap, res) => {
+      const pid = body.pid;
+      const text = body.text;
+      if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+        sendJson(res, 400, {
+          ok: false,
+          error: "pid must be a positive integer",
+        });
+        return;
+      }
+      if (typeof text !== "string" || text.length === 0) {
+        sendJson(res, 400, {
+          ok: false,
+          error: "text must be a non-empty string",
+        });
+        return;
+      }
+      // Rule 6, defense-in-depth: a slash command is never silently
+      // delivered to an attached TUI member (the client pre-refuses too).
+      if (text.trimStart().startsWith("/")) {
+        sendJson(res, 400, {
+          ok: false,
+          error:
+            "slash commands can't be sent to a TUI member — run it in that terminal",
+        });
+        return;
+      }
+      // The owner's own session is prompted in its terminal (the UI hides
+      // the composer for the owner; owner controls are the owner_* ops) —
+      // never queue a send against the owner's own pid. Checked BEFORE
+      // the live-member lookup: the owner is not necessarily in the
+      // members list, and the owner refusal must not masquerade as a
+      // "not a live fleet member" error.
+      if (pid === process.pid) {
+        sendJson(res, 400, {
+          ok: false,
+          error:
+            "the owner's own session is prompted in its terminal — use the owner controls",
+        });
+        return;
+      }
+      const member = snap.members.find((m) => m.pid === pid);
+      if (!member) {
+        sendJson(res, 400, {
+          ok: false,
+          error: "pid is not a live fleet member",
+        });
+        return;
+      }
+      // Non-TUI members never consume the ops queue (web-rpc: unbounded
+      // state-file growth — drive them via the child_* ops; print/
+      // subagent: no ops path at all).
+      if (member.mode !== "tui") {
+        sendJson(res, 400, {
+          ok: false,
+          error:
+            "only attached TUI members can be driven via the web-UI ops queue (web-rpc children use the child_* ops; subagents have no ops path)",
+        });
+        return;
+      }
+      const deliverAs =
+        body.deliverAs === "steer" || body.deliverAs === "followUp"
+          ? body.deliverAs
+          : undefined;
+      // The token comes FROM THIS SNAPSHOT (the server's own state read —
+      // the browser sends only the pid) and is re-validated under the
+      // shared lock at delivery time: a recycled pid that re-registered
+      // with a new token between the snapshot and the locked write is
+      // refused ("member token mismatch"), not misdelivered.
+      const queued = await enqueueOp(
+        pid,
+        {
+          op: "send",
+          text,
+          ...(deliverAs ? { deliverAs } : {}),
+        },
+        { token: member.token },
+      );
+      if (!queued.ok) {
+        sendJson(res, 400, {
+          ok: false,
+          error: sanitizeErrorMessage(queued.error ?? "enqueue failed"),
+        });
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+      return;
+    };
+
+    add("send", "public", handle_send, { direct: true });
+    // ── B3: SSE stream ticket — mint a short-lived ONE-SHOT ticket the
+    //    browser exchanges for a single /events connection (EventSource
+    //    cannot set headers; a credential must not sit in a URL).
+    //    No owner/mgr gate: any authenticated API client may mint — the
+    //    server only runs in the owner process anyway. The browser
+    //    re-mints on every (re)connect, so the ticket is consumed.
+    //    S1: sweep expired tickets here (not only in the gates — with
+    //    no password set the gate never reaches the sweep) and cap the
+    //    pending count; each live SSE connection holds at most one
+    //    pending ticket, so a 429 only fires on a mint-loop DoS. ──
+    const handle_stream_ticket = async (_body, _snap, res) => {
+      sweepStreamTickets();
+      if (streamTickets.size >= streamTicketsMax) {
+        sendJson(res, 429, {
+          ok: false,
+          error: "too many pending stream tickets",
+        });
+        return;
+      }
+      const ticket = randomBytes(32).toString("hex");
+      streamTickets.set(ticket, Date.now() + streamTicketTtlMs);
+      // `passwordSet` is the TRUST-MODEL fact the dashboard banner needs
+      // (replacing the old "did I ever type a password" guess — the
+      // client no longer stores anything to guess from). Leaking it here
+      // is nothing new: reaching this op already proves whether the
+      // password gate is open (any caller could learn it by probing for
+      // a 401). Paths readable only post-auth / post-open-gate.
+      sendJson(res, 200, {
+        ok: true,
+        ticket,
+        ttlMs: streamTicketTtlMs,
+        passwordSet: Boolean(readPasswordHash()),
+      });
+      return;
+    };
+
+    add("stream_ticket", "public", handle_stream_ticket, { direct: true });
+    // ── P3: owner controls (model / thinking / tools / rename / compact / stop) ──
+    const handle_owner_control = async (body) => {
+      const name = body.name;
+      switch (name) {
+        case "stop":
+          return ownerControls.stop();
+        case "compact":
+          return ownerControls.compact();
+        case "set_model":
+          return await ownerControls.setModel(body.provider, body.modelId);
+        case "set_thinking":
+          return ownerControls.setThinking(body.level);
+        case "set_tools":
+          return ownerControls.setTools(body.tools);
+        case "rename":
+          // `sessionName`, NOT `name`: `name` is the discriminator this
+          // op already consumed (the client used to send it twice and
+          // the second value won, so rename always fell through to
+          // "unknown control"). Args get their own field, exactly like
+          // set_model's provider/modelId and set_thinking's level.
+          return ownerControls.rename(body.sessionName);
+        case "quit":
+          return ownerControls.quit();
+        default:
+          throw new Error(`unknown control: ${name}`);
+      }
+    };
+
+    add("owner_control", "owner", handle_owner_control, {
+      guard: requireControls,
+    });
+    const handle_owner_models = async () => {
+      return await ownerControls.listModels();
+    };
+
+    add("owner_models", "owner", handle_owner_models, {
+      guard: requireControls,
+    });
+    const handle_owner_thinking = async () => {
+      return ownerControls.getThinking();
+    };
+
+    add("owner_thinking", "owner", handle_owner_thinking, {
+      guard: requireControls,
+    });
+    const handle_owner_tools = async () => {
+      return ownerControls.getTools();
+    };
+
+    add("owner_tools", "owner", handle_owner_tools, { guard: requireControls });
+    const handle_owner_usage = async () => {
+      return {
+        usage: ownerControls.usage(),
+        isIdle: ownerControls.isIdle(),
+      };
+    };
+
+    add("owner_usage", "owner", handle_owner_usage, { guard: requireControls });
+    const handle_owner_commands = async () => {
+      return { commands: ownerControls.commands() };
+    };
+
+    add("owner_commands", "owner", handle_owner_commands, {
+      guard: requireControls,
+    });
+    // ── P3: spawn whitelist + session resume picker ──
+    const handle_dirs = async () => {
+      return { dirs: rpcMgr.listAllowedDirs() };
+    };
+
+    add("dirs", "manager", handle_dirs);
+    const handle_add_dir = async (body) => {
+      if (!addAllowedDir) throw new Error("dir management unavailable");
+      if (typeof body.dir !== "string" || !body.dir.trim())
+        throw usageError("dir");
+      // Over-broad allow roots: with NO dashboard password the loopback
+      // API is open, so allowlisting `/` or `/home` would extend spawn
+      // access to OTHER users' home dirs — refuse those two roots
+      // unless a password is set (an explicit, authenticated owner
+      // choice authorizes the broad scope). A specific user dir
+      // (/home/<user>, ~) is unaffected: it is the owner's own space.
+      if (readPasswordHash() === null) {
+        const d = expandHome(body.dir.trim()).replace(/\/+$/, "") || "/";
+        if (d === "/" || d === "/home") {
+          throw new Error(
+            "refusing to allowlist / or /home without a dashboard password — that would subsume other users' home dirs; set one with /web-ui-password first (a specific dir like /home/<user> is fine without one)",
+          );
+        }
+      }
+      const r = await addAllowedDir(body.dir);
+      if (!r.ok) throw new Error(r.error);
+      return { ok: true };
+    };
+
+    add("add_dir", "manager", handle_add_dir);
+    const handle_remove_dir = async (body) => {
+      if (!removeAllowedDir) throw new Error("dir management unavailable");
+      if (typeof body.dir !== "string" || !body.dir.trim())
+        throw usageError("dir");
+      const r = await removeAllowedDir(body.dir);
+      if (!r.ok) throw new Error(r.error);
+      return { ok: true };
+    };
+
+    add("remove_dir", "manager", handle_remove_dir);
+    const handle_sessions = async (body) => {
+      // B5 (L1): refuse a session-file listing for a cwd outside the
+      // spawn allowlist — the browser must not be a session indexer
+      // for arbitrary local directories. listSessions receives the
+      // already-expanded cwd (its internal expandHome is a no-op on
+      // an absolute path). Awaited: the wired manager lists sessions
+      // via fs/promises, so the capped I/O never blocks the owner
+      // event loop.
+      const cwd = expandHome(body.cwd);
+      if (!isAllowedDir(cwd, rpcMgr.listAllowedDirs())) {
+        throw new Error("directory is not on the web-UI spawn allowlist");
+      }
+      return { sessions: await rpcMgr.listSessions(cwd) };
+    };
+
+    add("sessions", "manager", handle_sessions);
+    // ── Workflows (user-defined agent pipelines — docs/workflows.md) ──
+    // All owner-gated. The dir-touching ops (list/get/save/delete/
+    // agents/run) route cwd through requireWorkflowCwd (allowlist-
+    // verified); validate/templates are pure (no disk); status resolves
+    // the newest run-state marker for a web-UI child via the injected
+    // callback.
+    const handle_workflow_list = async (body, snap) => {
+      const cwd = requireWorkflowCwd(snap, body.cwd);
+      return { workflows: listWorkflows(cwd) };
+    };
+
+    add("workflow.list", "manager", handle_workflow_list);
+    const handle_workflow_get = async (body, snap) => {
+      const cwd = requireWorkflowCwd(snap, body.cwd);
+      const name = requireWorkflowName(body);
+      const workflow = loadWorkflow(cwd, name);
+      // Storage scope (the editor shows "loaded from global — Save
+      // creates a project override"): project file wins, else global.
+      let scope = null;
+      if (workflow !== null) {
+        scope = workflowScope(cwd, name);
+      }
+      return { workflow, scope };
+    };
+
+    add("workflow.get", "manager", handle_workflow_get);
+    const handle_workflow_validate = async (body) => {
+      // Pure: no cwd, no allowlist. A validation failure is a 400 with
+      // the error list (the editor surfaces it live and on Save).
+      const v = validateWorkflow(body.doc, {
+        maxFanOut:
+          typeof body.maxFanOut === "number"
+            ? body.maxFanOut
+            : DEFAULT_MAX_FAN_OUT,
+      });
+      if (!v.ok) throw new Error(asFailure(v).errors.join("; "));
+      return { ok: true, workflow: v.workflow };
+    };
+
+    add("workflow.validate", "owner", handle_workflow_validate);
+    const handle_workflow_save = async (body, snap) => {
+      const cwd = requireWorkflowCwd(snap, body.cwd);
+      // Validate FIRST (the shared validator is the single source of
+      // truth with the runner): an invalid doc never touches disk.
+      const v = validateWorkflow(body.doc, {
+        maxFanOut:
+          typeof body.maxFanOut === "number"
+            ? body.maxFanOut
+            : DEFAULT_MAX_FAN_OUT,
+      });
+      if (!v.ok) throw new Error(asFailure(v).errors.join("; "));
+      const name = requireWorkflowName(body);
+      // The file is always written under the validated name; the doc's
+      // own `name` field is normalized to it so path and doc agree.
+      const saved = saveWorkflow(cwd, { ...body.doc, name });
+      if (!saved.ok) throw new Error(asFailure(saved).error);
+      return { ok: true, path: saved.path };
+    };
+
+    add("workflow.save", "manager", handle_workflow_save);
+    const handle_workflow_delete = async (body, snap) => {
+      const cwd = requireWorkflowCwd(snap, body.cwd);
+      const name = requireWorkflowName(body);
+      const del = deleteWorkflow(cwd, name);
+      if (!del.ok) throw new Error(asFailure(del).error);
+      return { ok: true };
+    };
+
+    add("workflow.delete", "manager", handle_workflow_delete);
+    const handle_workflow_agents = async (body, snap) => {
+      const cwd = requireWorkflowCwd(snap, body.cwd);
+      if (!workflowAgents)
+        throw new Error("workflow agent catalog unavailable");
+      const agents = await workflowAgents(cwd);
+      return { agents: Array.isArray(agents) ? agents : [] };
+    };
+
+    add("workflow.agents", "manager", handle_workflow_agents);
+    const handle_workflow_templates = async () => {
+      // Pure: the bundled starter templates + code-snippet palette (the
+      // editor needs them without duplicating the shared core into the
+      // browser).
+      return {
+        templates: starterTemplates(),
+        snippets: codeSnippetPalette(),
+      };
+    };
+
+    add("workflow.templates", "owner", handle_workflow_templates);
+    const handle_workflow_run = async (body, snap) => {
+      const cwd = requireWorkflowCwd(snap, body.cwd);
+      const name = requireWorkflowName(body);
+      if (loadWorkflow(cwd, name) === null)
+        throw new Error(`workflow "${name}" not found`);
+      // Args: a plain string → string object (or absent). JSON is
+      // embedded in the run prompt verbatim — no whitespace in
+      // JSON.stringify output, so the prompt's single-token JSON parse
+      // in the /workflow command stays unambiguous.
+      let argsJson = "";
+      if (body.args !== undefined) {
+        if (
+          !body.args ||
+          typeof body.args !== "object" ||
+          Array.isArray(body.args)
+        )
+          throw new Error('args must be a JSON object, e.g. {"q":"..."}');
+        const flat = {};
+        for (const [k, val] of Object.entries(body.args)) {
+          if (typeof val !== "string")
+            throw new Error(`arg ${k}: value must be a string`);
+          flat[k] = val;
+        }
+        argsJson = ` ${JSON.stringify(flat)}`;
+      }
+      // Spawn a web-UI child whose INITIAL PROMPT runs the workflow
+      // (proven end-to-end by scripts/workflows-e2e.mjs). The child
+      // pane shows the transcript; the run-status strip reads the
+      // marker via workflow.status.
+      const child = await rpcMgr.spawnChild({
+        cwd,
+        initialPrompt: `/workflow ${name}${argsJson}`,
+      });
+      return {
+        ok: true,
+        childId: child.id,
+        pid: child.pid,
+        sessionFile: child.sessionFile ?? null,
+      };
+    };
+
+    add("workflow.run", "manager", handle_workflow_run);
+    const handle_workflow_status = async (body) => {
+      if (!workflowRunStatus) throw new Error("workflow status unavailable");
+      const childId = Number(body.child);
+      if (!Number.isInteger(childId) || childId <= 0)
+        throw new Error("child: a valid child id is required");
+      const run = await workflowRunStatus(childId);
+      return { run: run ?? null };
+    };
+
+    add("workflow.status", "owner", handle_workflow_status);
+    // ── P3: web-UI child lifecycle ──
+    const handle_children = async () => {
+      // SECURITY: the rolling stderrTail is arbitrary CHILD output —
+      // run it through the SAME sanitizeErrorMessage as the error
+      // paths before it is surfaced (path-like tokens → <path>).
+      // The sanitizer's whitespace collapse turns the tail's newlines
+      // into single spaces — INTENTIONAL (the browser renders the
+      // tail as one line; pinned by the children-op test). It is
+      // already length-capped at the manager (STDERR_TAIL_MAX), so
+      // sanitize with the tail's own length as the cap: mask, don't
+      // truncate.
+      const children = rpcMgr.listChildren().map((c) =>
+        typeof c.stderrTail === "string" && c.stderrTail.length > 0
+          ? {
+              ...c,
+              stderrTail: sanitizeErrorMessage(
+                c.stderrTail,
+                c.stderrTail.length,
+              ),
+            }
+          : c,
+      );
+      return {
+        children,
+        allowedDirs: rpcMgr.listAllowedDirs(),
+      };
+    };
+
+    add("children", "manager", handle_children);
+    return registry;
+  }
+
+  const opRegistry = buildOpRegistry();
+
+  /** Apply the registry scope before every guarded operation. */
+  function authorizeOp(scope, snap) {
+    if (scope === "public") return;
+    if (scope !== "owner" && scope !== "manager") {
+      throw new Error(`invalid op scope: ${scope}`);
+    }
+    requireOwner(snap);
+    if (scope === "manager") requireMgr();
+  }
+
+  /**
    * Parse + dispatch a fully-read /api/ops body. Extracted so the "end"
    * handler can wrap it in one try/catch (an unhandled rejection here would
    * crash the owner process). `res` is a ServerResponse.
@@ -1581,584 +2177,28 @@ export function startWebUiServer(opts = {}) {
       sendJson(res, 400, { ok: false, error: "op must be a string" });
       return;
     }
-    // B4: ONE snapshot per ops request, shared by every handler below
-    // (each used to call buildFleetSnapshot() — 2 sync state reads + 2
-    // parses + N kill(0) + a concurrency-file read per call). getFleetSnapshot
-    // (P6) reuses the last build when it is < SNAPSHOT_FRESH_MS old, so a burst
-    // of requests reads the state file once. The initial SSE fleet.update
-    // frame stays FRESH (it builds directly, not from the cache).
+    // B4: ONE snapshot per ops request, shared by every registry handler.
     const snap = await getFleetSnapshot();
-    const childOp = CHILD_OPS[body.op];
-    if (childOp) {
-      // child_spawn / child_resume failures embed the child's stderr tail
-      // (the ONLY post-mortem for a launcher that dies at startup — see
-      // rpc-children.ts). The generic 300-char sanitize cap would cut that
-      // tail to ~200 usable chars (the "web-UI child failed to start: …
-      // stderr: …" prefix eats the rest), so the browser's spawn-failure
-      // dialog gets a path-specific larger cap; every other op keeps the
-      // default 300.
-      const errorMaxLen =
-        body.op === "child_spawn" || body.op === "child_resume"
-          ? 2000
-          : undefined;
-      return safeOp(
-        res,
-        async () => {
-          requireOwner(snap);
-          requireMgr();
-          return await childOp(body, rpcMgr, snap);
-        },
-        errorMaxLen,
-      );
+    const entry = opRegistry.get(body.op);
+    if (!entry) {
+      sendJson(res, 400, {
+        ok: false,
+        error: `unsupported op: ${body.op}`,
+      });
+      return;
     }
-    switch (body.op) {
-      case "tail":
-      case "untail": {
-        const pid = body.pid;
-        if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
-          sendJson(res, 400, {
-            ok: false,
-            error: "pid must be a positive integer",
-          });
-          return;
-        }
-        if (body.op === "untail") {
-          tailers.untail(pid);
-          sendJson(res, 200, { ok: true, tailed: tailers.tailedPids() });
-          return;
-        }
-        // tail: the member must be live; reply with bounded history
-        // (last 200 entries) when its session file already exists.
-        const member = snap.members.find((m) => m.pid === pid);
-        if (!member) {
-          // Late re-attach after child close: a closed member's entry
-          // lingers in the RAW state file until dead-pid reaping, and its
-          // transcript is frozen — answer with a one-shot bounded file
-          // replay (last ≤512 KB window, last 200 entries) instead of a
-          // 400, so the pane shows the final transcript. NO live tailer
-          // is started (the file will not grow; sync() would stop it
-          // anyway). A pid with no raw entry at all stays a 400.
-          const deadFile = deadMemberSessionFile(pid);
-          if (deadFile) {
-            let history = [];
-            try {
-              const st = statSync(deadFile);
-              const entries = tailWindowEntries(
-                deadFile,
-                st.size,
-                TAIL_REPLAY_BYTES,
-              );
-              history = (entries ?? []).slice(-TAIL_HISTORY_LIMIT);
-            } catch {
-              // file vanished in the meantime → empty history
-            }
-            sendJson(res, 200, {
-              ok: true,
-              history,
-              ready: true,
-              historyLimit: TAIL_HISTORY_LIMIT,
-              tailed: tailers.tailedPids(),
-            });
-            return;
-          }
-          sendJson(res, 400, {
-            ok: false,
-            error: "pid is not a live fleet member",
-          });
-          return;
-        }
-        const { history, ready } = tailers.tail(
-          pid,
-          member.sessionFile,
-          member.token,
-        );
-        sendJson(res, 200, {
-          ok: true,
-          history,
-          ready,
-          historyLimit: TAIL_HISTORY_LIMIT,
-          tailed: tailers.tailedPids(),
-        });
-        return;
-      }
-      case "send": {
-        const pid = body.pid;
-        const text = body.text;
-        if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
-          sendJson(res, 400, {
-            ok: false,
-            error: "pid must be a positive integer",
-          });
-          return;
-        }
-        if (typeof text !== "string" || text.length === 0) {
-          sendJson(res, 400, {
-            ok: false,
-            error: "text must be a non-empty string",
-          });
-          return;
-        }
-        // Rule 6, defense-in-depth: a slash command is never silently
-        // delivered to an attached TUI member (the client pre-refuses too).
-        if (text.trimStart().startsWith("/")) {
-          sendJson(res, 400, {
-            ok: false,
-            error:
-              "slash commands can't be sent to a TUI member — run it in that terminal",
-          });
-          return;
-        }
-        // The owner's own session is prompted in its terminal (the UI hides
-        // the composer for the owner; owner controls are the owner_* ops) —
-        // never queue a send against the owner's own pid. Checked BEFORE
-        // the live-member lookup: the owner is not necessarily in the
-        // members list, and the owner refusal must not masquerade as a
-        // "not a live fleet member" error.
-        if (pid === process.pid) {
-          sendJson(res, 400, {
-            ok: false,
-            error:
-              "the owner's own session is prompted in its terminal — use the owner controls",
-          });
-          return;
-        }
-        const member = snap.members.find((m) => m.pid === pid);
-        if (!member) {
-          sendJson(res, 400, {
-            ok: false,
-            error: "pid is not a live fleet member",
-          });
-          return;
-        }
-        // Non-TUI members never consume the ops queue (web-rpc: unbounded
-        // state-file growth — drive them via the child_* ops; print/
-        // subagent: no ops path at all).
-        if (member.mode !== "tui") {
-          sendJson(res, 400, {
-            ok: false,
-            error:
-              "only attached TUI members can be driven via the web-UI ops queue (web-rpc children use the child_* ops; subagents have no ops path)",
-          });
-          return;
-        }
-        const deliverAs =
-          body.deliverAs === "steer" || body.deliverAs === "followUp"
-            ? body.deliverAs
-            : undefined;
-        // The token comes FROM THIS SNAPSHOT (the server's own state read —
-        // the browser sends only the pid) and is re-validated under the
-        // shared lock at delivery time: a recycled pid that re-registered
-        // with a new token between the snapshot and the locked write is
-        // refused ("member token mismatch"), not misdelivered.
-        const queued = await enqueueOp(
-          pid,
-          {
-            op: "send",
-            text,
-            ...(deliverAs ? { deliverAs } : {}),
-          },
-          { token: member.token },
-        );
-        if (!queued.ok) {
-          sendJson(res, 400, {
-            ok: false,
-            error: sanitizeErrorMessage(queued.error ?? "enqueue failed"),
-          });
-          return;
-        }
-        sendJson(res, 200, { ok: true });
-        return;
-      }
-      // ── P3: abort / compact an ATTACHED TUI member (via its ops queue —
-      //    index.ts pops these and applies them on that member's own retained
-      //    ctx). The owner has first-class owner_control stop/compact instead. ──
-      case "abort":
-      case "compact": {
-        const pid = body.pid;
-        if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
-          sendJson(res, 400, {
-            ok: false,
-            error: "pid must be a positive integer",
-          });
-          return;
-        }
-        const member = snap.members.find((m) => m.pid === pid);
-        if (!member) {
-          sendJson(res, 400, {
-            ok: false,
-            error: "pid is not a live fleet member",
-          });
-          return;
-        }
-        // Non-TUI members never consume the ops queue — child_* ops only
-        // (web-rpc) / no ops path (print subagents).
-        if (member.mode !== "tui") {
-          sendJson(res, 400, {
-            ok: false,
-            error:
-              "only attached TUI members can be driven via the web-UI ops queue (web-rpc children use the child_* ops; subagents have no ops path)",
-          });
-          return;
-        }
-        // Same snapshot-sourced instance-token validation as send (see
-        // there): delivery-time check under the lock, not browser trust.
-        const queued = await enqueueOp(
-          pid,
-          { op: body.op },
-          {
-            token: member.token,
-          },
-        );
-        if (!queued.ok) {
-          sendJson(res, 400, {
-            ok: false,
-            error: sanitizeErrorMessage(queued.error ?? "enqueue failed"),
-          });
-          return;
-        }
-        sendJson(res, 200, { ok: true });
-        return;
-      }
-      // ── B3: SSE stream ticket — mint a short-lived ONE-SHOT ticket the
-      //    browser exchanges for a single /events connection (EventSource
-      //    cannot set headers; a credential must not sit in a URL).
-      //    No owner/mgr gate: any authenticated API client may mint — the
-      //    server only runs in the owner process anyway. The browser
-      //    re-mints on every (re)connect, so the ticket is consumed.
-      //    S1: sweep expired tickets here (not only in the gates — with
-      //    no password set the gate never reaches the sweep) and cap the
-      //    pending count; each live SSE connection holds at most one
-      //    pending ticket, so a 429 only fires on a mint-loop DoS. ──
-      case "stream_ticket": {
-        sweepStreamTickets();
-        if (streamTickets.size >= streamTicketsMax) {
-          sendJson(res, 429, {
-            ok: false,
-            error: "too many pending stream tickets",
-          });
-          return;
-        }
-        const ticket = randomBytes(32).toString("hex");
-        streamTickets.set(ticket, Date.now() + streamTicketTtlMs);
-        // `passwordSet` is the TRUST-MODEL fact the dashboard banner needs
-        // (replacing the old "did I ever type a password" guess — the
-        // client no longer stores anything to guess from). Leaking it here
-        // is nothing new: reaching this op already proves whether the
-        // password gate is open (any caller could learn it by probing for
-        // a 401). Paths readable only post-auth / post-open-gate.
-        sendJson(res, 200, {
-          ok: true,
-          ticket,
-          ttlMs: streamTicketTtlMs,
-          passwordSet: Boolean(readPasswordHash()),
-        });
-        return;
-      }
-
-      // ── P3: owner controls (model / thinking / tools / rename / compact / stop) ──
-      case "owner_control":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          requireControls();
-          const name = body.name;
-          switch (name) {
-            case "stop":
-              return ownerControls.stop();
-            case "compact":
-              return ownerControls.compact();
-            case "set_model":
-              return await ownerControls.setModel(body.provider, body.modelId);
-            case "set_thinking":
-              return ownerControls.setThinking(body.level);
-            case "set_tools":
-              return ownerControls.setTools(body.tools);
-            case "rename":
-              // `sessionName`, NOT `name`: `name` is the discriminator this
-              // switch already consumed (the client used to send it twice and
-              // the second value won, so rename always fell through to
-              // "unknown control"). Args get their own field, exactly like
-              // set_model's provider/modelId and set_thinking's level.
-              return ownerControls.rename(body.sessionName);
-            case "quit":
-              return ownerControls.quit();
-            default:
-              throw new Error(`unknown control: ${name}`);
-          }
-        });
-      case "owner_models":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          requireControls();
-          return await ownerControls.listModels();
-        });
-      case "owner_thinking":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          requireControls();
-          return ownerControls.getThinking();
-        });
-      case "owner_tools":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          requireControls();
-          return ownerControls.getTools();
-        });
-      case "owner_usage":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          requireControls();
-          return {
-            usage: ownerControls.usage(),
-            isIdle: ownerControls.isIdle(),
-          };
-        });
-      case "owner_commands":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          requireControls();
-          return { commands: ownerControls.commands() };
-        });
-
-      // ── P3: spawn whitelist + session resume picker ──
-      case "dirs":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          requireMgr();
-          return { dirs: rpcMgr.listAllowedDirs() };
-        });
-      case "add_dir":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          requireMgr();
-          if (!addAllowedDir) throw new Error("dir management unavailable");
-          if (typeof body.dir !== "string" || !body.dir.trim())
-            throw usageError("dir");
-          // Over-broad allow roots: with NO dashboard password the loopback
-          // API is open, so allowlisting `/` or `/home` would extend spawn
-          // access to OTHER users' home dirs — refuse those two roots
-          // unless a password is set (an explicit, authenticated owner
-          // choice authorizes the broad scope). A specific user dir
-          // (/home/<user>, ~) is unaffected: it is the owner's own space.
-          if (readPasswordHash() === null) {
-            const d = expandHome(body.dir.trim()).replace(/\/+$/, "") || "/";
-            if (d === "/" || d === "/home") {
-              throw new Error(
-                "refusing to allowlist / or /home without a dashboard password — that would subsume other users' home dirs; set one with /web-ui-password first (a specific dir like /home/<user> is fine without one)",
-              );
-            }
-          }
-          const r = await addAllowedDir(body.dir);
-          if (!r.ok) throw new Error(r.error);
-          return { ok: true };
-        });
-      case "remove_dir":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          requireMgr();
-          if (!removeAllowedDir) throw new Error("dir management unavailable");
-          if (typeof body.dir !== "string" || !body.dir.trim())
-            throw usageError("dir");
-          const r = await removeAllowedDir(body.dir);
-          if (!r.ok) throw new Error(r.error);
-          return { ok: true };
-        });
-      case "sessions":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          requireMgr();
-          // B5 (L1): refuse a session-file listing for a cwd outside the
-          // spawn allowlist — the browser must not be a session indexer
-          // for arbitrary local directories. listSessions receives the
-          // already-expanded cwd (its internal expandHome is a no-op on
-          // an absolute path). Awaited: the wired manager lists sessions
-          // via fs/promises, so the capped I/O never blocks the owner
-          // event loop.
-          const cwd = expandHome(body.cwd);
-          if (!isAllowedDir(cwd, rpcMgr.listAllowedDirs())) {
-            throw new Error("directory is not on the web-UI spawn allowlist");
-          }
-          return { sessions: await rpcMgr.listSessions(cwd) };
-        });
-
-      // ── Workflows (user-defined agent pipelines — docs/workflows.md) ──
-      // All owner-gated. The dir-touching ops (list/get/save/delete/
-      // agents/run) route cwd through requireWorkflowCwd (allowlist-
-      // verified); validate/templates are pure (no disk); status resolves
-      // the newest run-state marker for a web-UI child via the injected
-      // callback.
-      case "workflow.list":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          const cwd = requireWorkflowCwd(snap, body.cwd);
-          return { workflows: listWorkflows(cwd) };
-        });
-      case "workflow.get":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          const cwd = requireWorkflowCwd(snap, body.cwd);
-          const name = requireWorkflowName(body);
-          const workflow = loadWorkflow(cwd, name);
-          // Storage scope (the editor shows "loaded from global — Save
-          // creates a project override"): project file wins, else global.
-          let scope = null;
-          if (workflow !== null) {
-            scope = workflowScope(cwd, name);
-          }
-          return { workflow, scope };
-        });
-      case "workflow.validate":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          // Pure: no cwd, no allowlist. A validation failure is a 400 with
-          // the error list (the editor surfaces it live and on Save).
-          const v = validateWorkflow(body.doc, {
-            maxFanOut:
-              typeof body.maxFanOut === "number"
-                ? body.maxFanOut
-                : DEFAULT_MAX_FAN_OUT,
-          });
-          if (!v.ok) throw new Error(asFailure(v).errors.join("; "));
-          return { ok: true, workflow: v.workflow };
-        });
-      case "workflow.save":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          const cwd = requireWorkflowCwd(snap, body.cwd);
-          // Validate FIRST (the shared validator is the single source of
-          // truth with the runner): an invalid doc never touches disk.
-          const v = validateWorkflow(body.doc, {
-            maxFanOut:
-              typeof body.maxFanOut === "number"
-                ? body.maxFanOut
-                : DEFAULT_MAX_FAN_OUT,
-          });
-          if (!v.ok) throw new Error(asFailure(v).errors.join("; "));
-          const name = requireWorkflowName(body);
-          // The file is always written under the validated name; the doc's
-          // own `name` field is normalized to it so path and doc agree.
-          const saved = saveWorkflow(cwd, { ...body.doc, name });
-          if (!saved.ok) throw new Error(asFailure(saved).error);
-          return { ok: true, path: saved.path };
-        });
-      case "workflow.delete":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          const cwd = requireWorkflowCwd(snap, body.cwd);
-          const name = requireWorkflowName(body);
-          const del = deleteWorkflow(cwd, name);
-          if (!del.ok) throw new Error(asFailure(del).error);
-          return { ok: true };
-        });
-      case "workflow.agents":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          const cwd = requireWorkflowCwd(snap, body.cwd);
-          if (!workflowAgents)
-            throw new Error("workflow agent catalog unavailable");
-          const agents = await workflowAgents(cwd);
-          return { agents: Array.isArray(agents) ? agents : [] };
-        });
-      case "workflow.templates":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          // Pure: the bundled starter templates + code-snippet palette (the
-          // editor needs them without duplicating the shared core into the
-          // browser).
-          return {
-            templates: starterTemplates(),
-            snippets: codeSnippetPalette(),
-          };
-        });
-      case "workflow.run":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          const cwd = requireWorkflowCwd(snap, body.cwd);
-          const name = requireWorkflowName(body);
-          if (loadWorkflow(cwd, name) === null)
-            throw new Error(`workflow "${name}" not found`);
-          // Args: a plain string → string object (or absent). JSON is
-          // embedded in the run prompt verbatim — no whitespace in
-          // JSON.stringify output, so the prompt's single-token JSON parse
-          // in the /workflow command stays unambiguous.
-          let argsJson = "";
-          if (body.args !== undefined) {
-            if (
-              !body.args ||
-              typeof body.args !== "object" ||
-              Array.isArray(body.args)
-            )
-              throw new Error('args must be a JSON object, e.g. {"q":"..."}');
-            const flat = {};
-            for (const [k, val] of Object.entries(body.args)) {
-              if (typeof val !== "string")
-                throw new Error(`arg ${k}: value must be a string`);
-              flat[k] = val;
-            }
-            argsJson = ` ${JSON.stringify(flat)}`;
-          }
-          // Spawn a web-UI child whose INITIAL PROMPT runs the workflow
-          // (proven end-to-end by scripts/workflows-e2e.mjs). The child
-          // pane shows the transcript; the run-status strip reads the
-          // marker via workflow.status.
-          const child = await rpcMgr.spawnChild({
-            cwd,
-            initialPrompt: `/workflow ${name}${argsJson}`,
-          });
-          return {
-            ok: true,
-            childId: child.id,
-            pid: child.pid,
-            sessionFile: child.sessionFile ?? null,
-          };
-        });
-      case "workflow.status":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          if (!workflowRunStatus)
-            throw new Error("workflow status unavailable");
-          const childId = Number(body.child);
-          if (!Number.isInteger(childId) || childId <= 0)
-            throw new Error("child: a valid child id is required");
-          const run = await workflowRunStatus(childId);
-          return { run: run ?? null };
-        });
-
-      // ── P3: web-UI child lifecycle ──
-      case "children":
-        return safeOp(res, async () => {
-          requireOwner(snap);
-          requireMgr();
-          // SECURITY: the rolling stderrTail is arbitrary CHILD output —
-          // run it through the SAME sanitizeErrorMessage as the error
-          // paths before it is surfaced (path-like tokens → <path>).
-          // The sanitizer's whitespace collapse turns the tail's newlines
-          // into single spaces — INTENTIONAL (the browser renders the
-          // tail as one line; pinned by the children-op test). It is
-          // already length-capped at the manager (STDERR_TAIL_MAX), so
-          // sanitize with the tail's own length as the cap: mask, don't
-          // truncate.
-          const children = rpcMgr.listChildren().map((c) =>
-            typeof c.stderrTail === "string" && c.stderrTail.length > 0
-              ? {
-                  ...c,
-                  stderrTail: sanitizeErrorMessage(
-                    c.stderrTail,
-                    c.stderrTail.length,
-                  ),
-                }
-              : c,
-          );
-          return {
-            children,
-            allowedDirs: rpcMgr.listAllowedDirs(),
-          };
-        });
-      default:
-        sendJson(res, 400, {
-          ok: false,
-          error: `unsupported op: ${body.op}`,
-        });
+    const run = async () => {
+      authorizeOp(entry.scope, snap);
+      if (entry.guard) entry.guard();
+      return await entry.handle(body, snap, res);
+    };
+    if (entry.direct) {
+      // Public handlers own their response, including validation 400s and
+      // the stream-ticket 429. Do not wrap those responses in safeOp's 200
+      // result envelope.
+      return await run();
     }
+    return safeOp(res, run, entry.errorMaxLen);
   }
 
   const server = createHttpServer(async (req, res) => {

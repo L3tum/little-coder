@@ -36,7 +36,7 @@ import { readFileSync } from "node:fs";
 import {
   newestWorkflowRunMarker,
   readPhaseOutput,
-  readRunState,
+  readRunStateByRunId,
   resumableWorkflowRunsInBranch,
   sessionDelegationDir,
 } from "../_shared/delegation-log.js";
@@ -913,7 +913,7 @@ const extension = (pi: ExtensionAPI): void => {
         return;
       }
 
-      const marker = readRunState(dir, run.runId);
+      const marker = readRunStateByRunId(dir, run.runId);
       const name = run.name || marker?.commandArgs || marker?.prompt;
       if (!name) {
         ctx.ui?.notify?.(

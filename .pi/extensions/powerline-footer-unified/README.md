@@ -121,6 +121,10 @@ You can promote any extension status key into its own dedicated powerline item. 
 
 If you still prefer the old style, `"powerline": "default"` continues to work.
 
+### Status repaint compatibility
+
+Pi's footer callback exposes a `ReadonlyFooterDataProvider`. The concrete Pi runtime also exposes internal `setExtensionStatus()` and `clearExtensionStatuses()` mutators, so the repaint hook monkey-patches those methods when they are present and writable. A read-only provider without mutators, an accessor-based mutator, or a frozen/non-writable provider is left unchanged and skips this optimization. This is a runtime compatibility assumption rather than a stable public mutation API: another extension can replace a patched method, and cleanup preserves that replacement instead of overwriting it. Reinstalling or disposing the footer restores the original methods when they have not been replaced. If a provider becomes frozen after patching, cleanup retains its callback for retry when the non-configurable wrapper cannot be removed.
+
 ## Bash mode
 
 Toggle bash mode with either:

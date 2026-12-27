@@ -2,7 +2,7 @@
  * Ralph loop — unit tests.
  *
  * Mocks:
- *  - ../subagent/runner.js — runAgent NEVER spawns a real `pi --mode json`
+ *  - ../_shared/delegation/runner.js — runAgent NEVER spawns a real `pi --mode json`
  *    child (same pattern as mode-commands/index.test.ts). Ralph spawns three
  *    child kinds: RESEARCH/EXECUTION workers (--fresh mode),
  *    RALPH-EVALUATOR (the judge) and RALPH-SUMMARIZER (final report on
@@ -70,8 +70,9 @@ const execState = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("../subagent/runner.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../subagent/runner.js")>();
+vi.mock("../_shared/delegation/runner.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../_shared/delegation/runner.js")>();
   const zeroUsage = {
     input: 0,
     output: 0,

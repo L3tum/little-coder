@@ -27,6 +27,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { drainDangerousCallWrites } from "../_shared/dangerous-calls.mjs";
 
 // Every extension that registers a `tool_call` handler (grep: pi.on("tool_call")).
 const TOOL_CALL_GUARDS = [
@@ -81,7 +82,8 @@ describe("tool_call guard precedence (host load order + first-block-wins)", () =
     for (const k of SANDBOX_ENV_KEYS) delete process.env[k];
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await drainDangerousCallWrites();
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     if (prevPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
@@ -91,15 +93,9 @@ describe("tool_call guard precedence (host load order + first-block-wins)", () =
     for (const k of SANDBOX_ENV_KEYS)
       if (prevSandboxEnv[k] === undefined) delete process.env[k];
       else process.env[k] = prevSandboxEnv[k];
-    // maxRetries: fire-and-forget dangerous-call store writes (the gate
-    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
-    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
-    rmSync(agentDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 30,
-    });
+    // The drain above settles fire-and-forget dangerous-call writes before
+    // the agent directory disappears.
+    rmSync(agentDir, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
@@ -234,7 +230,8 @@ describe("recursive delete always confirms, even with dangerous=allow", () => {
     process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT = "allow";
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await drainDangerousCallWrites();
     process.env.PI_CODING_AGENT_DIR = prev.agent;
     process.env.LITTLE_CODER_PKG_ROOT = prev.pkg;
     for (const [k, v] of [
@@ -245,15 +242,9 @@ describe("recursive delete always confirms, even with dangerous=allow", () => {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    // maxRetries: fire-and-forget dangerous-call store writes (the gate
-    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
-    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
-    rmSync(agentDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 30,
-    });
+    // The drain above settles fire-and-forget dangerous-call writes before
+    // the agent directory disappears.
+    rmSync(agentDir, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });
@@ -363,7 +354,8 @@ describe("dangerous=allow + provably /tmp: the destructive backstop stands down"
     process.env.LITTLE_CODER_SANDBOX_PYTHON = "allow";
     process.env.LITTLE_CODER_SANDBOX_TYPESCRIPT = "allow";
   });
-  afterEach(() => {
+  afterEach(async () => {
+    await drainDangerousCallWrites();
     process.env.PI_CODING_AGENT_DIR = prev.agent;
     process.env.LITTLE_CODER_PKG_ROOT = prev.pkg;
     for (const [k, v] of [
@@ -374,15 +366,9 @@ describe("dangerous=allow + provably /tmp: the destructive backstop stands down"
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    // maxRetries: fire-and-forget dangerous-call store writes (the gate
-    // flags dangerous scopes in $PI_CODING_AGENT_DIR) can land mid-cleanup;
-    // Node retries the transient ENOTEMPTY/EBUSY instead of failing the test.
-    rmSync(agentDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 30,
-    });
+    // The drain above settles fire-and-forget dangerous-call writes before
+    // the agent directory disappears.
+    rmSync(agentDir, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
     rmSync(projectCwd, { recursive: true, force: true });
   });

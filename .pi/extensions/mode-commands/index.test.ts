@@ -3,7 +3,7 @@ import * as os from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { __resetSettingsCache } from "../subagent/settings.js";
+import { __resetSettingsCache } from "../_shared/delegation/settings.js";
 import {
   createPipelineController,
   createRunLedger,
@@ -159,8 +159,9 @@ function snapshotFirstRunState(): Record<string, unknown> | undefined {
   return undefined;
 }
 
-vi.mock("../subagent/runner.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../subagent/runner.js")>();
+vi.mock("../_shared/delegation/runner.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../_shared/delegation/runner.js")>();
   const zeroUsage = {
     input: 0,
     output: 0,
@@ -1067,7 +1068,7 @@ describe("deep-plan plannotator handshake", () => {
     try {
       const { handlers } = await makePi({ respondPlannotator: false });
       const { ctx } = makeCtx();
-      const pending = handlers["deep-plan"]("some feature", ctx);
+      const _pending = handlers["deep-plan"]("some feature", ctx);
       // With the plannotator module mocked, the import resolves as a
       // microtask, so the fallback timer registers almost immediately. Drive
       // the (fake) clock until it exists, then past PLANNOTATOR_TIMEOUT_MS.
@@ -1643,9 +1644,11 @@ describe("deslop programmatic pipeline", () => {
   it("fail-fast: unknown built-in agent (REVIEW-SLOP renamed) -> startup error, no phase runs", async () => {
     // Simulate a renamed built-in by mocking the catalog (partial mock via
     // importOriginal: everything else stays real) to drop REVIEW-SLOP.
-    vi.doMock("../subagent/agents.js", async (importOriginal) => {
+    vi.doMock("../_shared/delegation/agents.js", async (importOriginal) => {
       const actual =
-        await importOriginal<typeof import("../subagent/agents.js")>();
+        await importOriginal<
+          typeof import("../_shared/delegation/agents.js")
+        >();
       return {
         ...actual,
         builtInLittleCoderAgents: () =>
@@ -1670,7 +1673,7 @@ describe("deslop programmatic pipeline", () => {
         ),
       ).toBe(true);
     } finally {
-      vi.doUnmock("../subagent/agents.js");
+      vi.doUnmock("../_shared/delegation/agents.js");
     }
   });
 
@@ -1744,9 +1747,11 @@ describe("deslop programmatic pipeline", () => {
   it("fail-fast: renamed agents -> startup error BEFORE plannotator enter (nothing to exit)", async () => {
     // The built-in catalog gate runs before the plannotator enter, so a
     // renamed built-in never enters the planning phase — no exit is issued.
-    vi.doMock("../subagent/agents.js", async (importOriginal) => {
+    vi.doMock("../_shared/delegation/agents.js", async (importOriginal) => {
       const actual =
-        await importOriginal<typeof import("../subagent/agents.js")>();
+        await importOriginal<
+          typeof import("../_shared/delegation/agents.js")
+        >();
       return {
         ...actual,
         builtInLittleCoderAgents: () =>
@@ -1768,7 +1773,7 @@ describe("deslop programmatic pipeline", () => {
         ),
       ).toBe(true);
     } finally {
-      vi.doUnmock("../subagent/agents.js");
+      vi.doUnmock("../_shared/delegation/agents.js");
     }
   });
 
@@ -2103,9 +2108,11 @@ describe("readme programmatic pipeline", () => {
   it("fail-fast: unknown built-in agent (README-WRITER renamed) -> startup error, no phase runs", async () => {
     // Simulate a renamed built-in by mocking the catalog (partial mock via
     // importOriginal: everything else stays real) to drop README-WRITER.
-    vi.doMock("../subagent/agents.js", async (importOriginal) => {
+    vi.doMock("../_shared/delegation/agents.js", async (importOriginal) => {
       const actual =
-        await importOriginal<typeof import("../subagent/agents.js")>();
+        await importOriginal<
+          typeof import("../_shared/delegation/agents.js")
+        >();
       return {
         ...actual,
         builtInLittleCoderAgents: () =>
@@ -2130,7 +2137,7 @@ describe("readme programmatic pipeline", () => {
         ),
       ).toBe(true);
     } finally {
-      vi.doUnmock("../subagent/agents.js");
+      vi.doUnmock("../_shared/delegation/agents.js");
     }
   });
 
@@ -2651,7 +2658,7 @@ describe("deslop plannotator plan-mode lifecycle", () => {
         respondPlannotator: false,
       });
       const { ctx } = makeCtx();
-      const pending = handlers["deslop"](undefined, ctx);
+      const _pending = handlers["deslop"](undefined, ctx);
       for (let i = 0; i < 50 && vi.getTimerCount() === 0; i++) {
         await vi.advanceTimersByTimeAsync(1);
       }
@@ -2973,7 +2980,7 @@ describe("/review-quick programmatic pipeline", () => {
     await expect(
       handlers["review-quick"](undefined, ctx),
     ).resolves.toBeUndefined();
-      await waitForPipelineRuns();
+    await waitForPipelineRuns();
     expect(thrown).toBe(true);
     const timing = busEvents
       .filter((e) => e.channel === "little-coder:delegation-timing")
@@ -3004,7 +3011,7 @@ describe("/review-quick programmatic pipeline", () => {
     await expect(
       handlers["review-quick"](undefined, ctx),
     ).resolves.toBeUndefined();
-      await waitForPipelineRuns();
+    await waitForPipelineRuns();
     expect(userMessages).toHaveLength(0);
     expect(notifications.some((n) => n.level === "error")).toBe(true);
     expect(await beforeAgentStart["before_agent_start"]()).toBeUndefined();
@@ -3462,7 +3469,7 @@ describe("pipeline abort", () => {
     try {
       const { handlers, userMessages } = await makePi();
       const { ctx, notifications } = makeCtx(); // no ctx.signal on purpose
-      const pending = handlers["deep-plan"]("some feature", ctx);
+      const _pending = handlers["deep-plan"]("some feature", ctx);
       // The 1000 ms watchdog fires, aborts the pipeline signal, and the
       // hanging mock resolves with an aborted result.
       await vi.advanceTimersByTimeAsync(2000);
@@ -3505,7 +3512,7 @@ describe("pipeline abort", () => {
     runnerState.hangFor.add("RESEARCH");
     const { handlers, userMessages } = await makePi();
     const { ctx, notifications } = makeCtx({ signal: ac.signal });
-    const pending = handlers["deep-plan"]("some feature", ctx);
+    const _pending = handlers["deep-plan"]("some feature", ctx);
     // Wait until the hanging RESEARCH phase is in flight, then abort.
     for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
       await new Promise((r) => setTimeout(r, 10));
@@ -3534,7 +3541,7 @@ describe("/pipeline-stop", () => {
     // loaded (same fresh module record as "./index.ts" pulled in).
     const pipeline = await import("./pipeline.js");
     const { ctx, notifications } = makeCtx();
-    const pending = handlers["deep-plan"]("some feature", ctx);
+    const _pending = handlers["deep-plan"]("some feature", ctx);
     for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
       await new Promise((r) => setTimeout(r, 10));
     }
@@ -3651,7 +3658,7 @@ describe("deep-plan plannotator plan-mode lifecycle", () => {
         respondPlannotator: false,
       });
       const { ctx } = makeCtx();
-      const pending = handlers["deep-plan"]("some feature", ctx);
+      const _pending = handlers["deep-plan"]("some feature", ctx);
       for (let i = 0; i < 50 && vi.getTimerCount() === 0; i++) {
         await vi.advanceTimersByTimeAsync(1);
       }
@@ -3688,7 +3695,7 @@ describe("pipeline fan-out bounding", () => {
     await handlers["review"](undefined, ctx);
     await waitForPipelineRuns();
     const { DEFAULT_SUBAGENT_CONCURRENCY } =
-      await import("../subagent/runner.js");
+      await import("../_shared/delegation/runner.js");
     expect(runnerState.lastConcurrency).toBe(DEFAULT_SUBAGENT_CONCURRENCY);
     expect(runnerState.lastConcurrency).toBeLessThanOrEqual(7); // bounded
   });
@@ -3808,9 +3815,11 @@ describe("deep-plan failure paths", () => {
   it("fail-fast: unknown built-in agent (renamed) -> startup error, no phase runs", async () => {
     // Simulate a renamed built-in by mocking the catalog (partial mock via
     // importOriginal: everything else stays real) to drop COMPOSE.
-    vi.doMock("../subagent/agents.js", async (importOriginal) => {
+    vi.doMock("../_shared/delegation/agents.js", async (importOriginal) => {
       const actual =
-        await importOriginal<typeof import("../subagent/agents.js")>();
+        await importOriginal<
+          typeof import("../_shared/delegation/agents.js")
+        >();
       return {
         ...actual,
         builtInLittleCoderAgents: () =>
@@ -3833,14 +3842,16 @@ describe("deep-plan failure paths", () => {
         ),
       ).toBe(true);
     } finally {
-      vi.doUnmock("../subagent/agents.js");
+      vi.doUnmock("../_shared/delegation/agents.js");
     }
   });
 
   it("review fail-fast: renamed explore agent -> startup error, no runs", async () => {
-    vi.doMock("../subagent/agents.js", async (importOriginal) => {
+    vi.doMock("../_shared/delegation/agents.js", async (importOriginal) => {
       const actual =
-        await importOriginal<typeof import("../subagent/agents.js")>();
+        await importOriginal<
+          typeof import("../_shared/delegation/agents.js")
+        >();
       return {
         ...actual,
         builtInLittleCoderAgents: () =>
@@ -3865,14 +3876,16 @@ describe("deep-plan failure paths", () => {
         ),
       ).toBe(true);
     } finally {
-      vi.doUnmock("../subagent/agents.js");
+      vi.doUnmock("../_shared/delegation/agents.js");
     }
   });
 
   it("review fail-fast: renamed themed reviewer -> startup error, no runs", async () => {
-    vi.doMock("../subagent/agents.js", async (importOriginal) => {
+    vi.doMock("../_shared/delegation/agents.js", async (importOriginal) => {
       const actual =
-        await importOriginal<typeof import("../subagent/agents.js")>();
+        await importOriginal<
+          typeof import("../_shared/delegation/agents.js")
+        >();
       return {
         ...actual,
         builtInLittleCoderAgents: () =>
@@ -3897,7 +3910,7 @@ describe("deep-plan failure paths", () => {
         ),
       ).toBe(true);
     } finally {
-      vi.doUnmock("../subagent/agents.js");
+      vi.doUnmock("../_shared/delegation/agents.js");
     }
   });
 
@@ -6358,14 +6371,12 @@ describe("/pipeline-resume marker fallback (fresh session after a crash)", () =>
     runId: string;
     cwd: string;
     command?: string;
+    commandArgs?: string;
     pid?: number | undefined;
     status?: "running" | "failed" | "ok";
     phases?: Record<string, string>;
   }): string {
-    const runDir = join(
-      delegationsRootOf(opts.oldSession),
-      opts.runId,
-    );
+    const runDir = join(delegationsRootOf(opts.oldSession), opts.runId);
     fs.mkdirSync(join(runDir, "phases"), { recursive: true });
     const now = new Date().toISOString();
     const completedPhases: Record<string, string> = {};
@@ -6377,14 +6388,15 @@ describe("/pipeline-resume marker fallback (fresh session after a crash)", () =>
       JSON.stringify({
         runId: opts.runId,
         command: opts.command ?? "review-project",
+        ...(opts.commandArgs !== undefined
+          ? { commandArgs: opts.commandArgs }
+          : {}),
         prompt: "Project-wide themed code review",
         cwd: opts.cwd,
         status: opts.status ?? "running",
         startedAt: now,
         updatedAt: now,
-        ...(Object.keys(completedPhases).length
-          ? { completedPhases }
-          : {}),
+        ...(Object.keys(completedPhases).length ? { completedPhases } : {}),
         ...(opts.pid === undefined ? {} : { pid: opts.pid }),
       }),
     );
@@ -6419,7 +6431,10 @@ describe("/pipeline-resume marker fallback (fresh session after a crash)", () =>
     // Claim: the marker + phase outputs now live in THIS session's dir…
     const claimedDir = join(delegationsRootOf("marker-new-sess"), RUN);
     expect(
-      fs.readFileSync(join(claimedDir, "phases", "REVIEW-PROJECT-PERFORMANCE.txt"), "utf-8"),
+      fs.readFileSync(
+        join(claimedDir, "phases", "REVIEW-PROJECT-PERFORMANCE.txt"),
+        "utf-8",
+      ),
     ).toBeTruthy();
     // …and the old session's marker was RETIRED (no more orphan notifications).
     const retired = JSON.parse(
@@ -6429,25 +6444,175 @@ describe("/pipeline-resume marker fallback (fresh session after a crash)", () =>
     expect(retired.error).toContain("resumed");
   });
 
+  it("refuses resume admission before claiming while a detached pipeline is pending", async () => {
+    const ACTIVE = "resume-pending-active";
+    const RESUME = "resume-pending-new";
+    const SOURCE = "resume-pending-source";
+    const RUN = "1798000000000-pending";
+    runnerState.hangFor.add("REVIEW-EXPLORE");
+    const { ctx, cwd, notifications } = makeCtx({ sessionId: RESUME });
+    writeCrashedMarker({
+      oldSession: SOURCE,
+      runId: RUN,
+      cwd,
+      pid: DEAD_PID,
+      phases: { "REVIEW-EXPLORE": "EXPLORE-OUT" },
+    });
+    const { handlers } = await makePi();
+    await handlers.review("memory leaks", makeCtx({ sessionId: ACTIVE }).ctx);
+    for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runnerState.calls.length).toBeGreaterThan(0);
+    try {
+      await handlers["pipeline-resume"](RUN, ctx);
+      expect(notifications.map((n) => n.text).join()).toContain(
+        "already running",
+      );
+      const source = JSON.parse(
+        fs.readFileSync(
+          join(delegationsRootOf(SOURCE), RUN, "state.json"),
+          "utf-8",
+        ),
+      );
+      expect(source.claimedBy).toBeUndefined();
+      expect(source.retiredAt).toBeUndefined();
+      expect(fs.existsSync(join(delegationsRootOf(RESUME), RUN))).toBe(false);
+    } finally {
+      await handlers["pipeline-stop"](
+        undefined,
+        makeCtx({ sessionId: ACTIVE }).ctx,
+      );
+      await waitForPipelineRuns();
+    }
+  });
+
   it("with no arguments, the picker also lists marker runs for this project", async () => {
     const OLD = "marker-list-sess";
     const RUN = "1798000000000-list01";
-    const { ctx, cwd, notifications } = makeCtx({ sessionId: "marker-list-new" });
+    const { ctx, cwd, notifications } = makeCtx({
+      sessionId: "marker-list-new",
+    });
     writeCrashedMarker({ oldSession: OLD, runId: RUN, cwd, pid: DEAD_PID });
     const { handlers } = await makePi();
     await handlers["pipeline-resume"](undefined, ctx);
     expect(
+      notifications.some((n) => n.level === "info" && n.text.includes(RUN)),
+    ).toBe(true);
+  });
+
+  it("omits a retired source from ledger-backed resume discovery", async () => {
+    const NEW = "marker-retired-ledger";
+    const RUN = "1798000000000-retired1";
+    const { ctx, cwd, notifications } = makeCtx({ sessionId: NEW });
+    writeCrashedMarker({
+      oldSession: NEW,
+      runId: RUN,
+      cwd,
+      pid: DEAD_PID,
+      status: "failed",
+      command: "review-project",
+      commandArgs: "focus",
+    });
+    const markerPath = join(delegationsRootOf(NEW), RUN, "state.json");
+    const marker = JSON.parse(fs.readFileSync(markerPath, "utf-8"));
+    marker.claimedBy = "/tmp/other-target";
+    marker.retiredAt = new Date().toISOString();
+    fs.writeFileSync(markerPath, JSON.stringify(marker));
+    const { CUSTOM_TYPE_RUN_STATE } =
+      await import("../_shared/delegation-log.js");
+    ctx.sessionManager.getBranch = () => [
+      {
+        type: "custom",
+        customType: CUSTOM_TYPE_RUN_STATE,
+        data: {
+          runId: RUN,
+          command: "review-project",
+          phase: "start",
+          status: "running",
+        },
+      },
+      {
+        type: "custom",
+        customType: CUSTOM_TYPE_RUN_STATE,
+        data: {
+          runId: RUN,
+          command: "review-project",
+          phase: "REVIEW-EXPLORE",
+          status: "ok",
+        },
+      },
+    ];
+    const { handlers } = await makePi();
+    await handlers["pipeline-resume"](undefined, ctx);
+    expect(notifications.some((n) => n.text.includes(RUN))).toBe(false);
+  });
+
+  it("validates missing command args before claiming a marker", async () => {
+    const OLD = "marker-args-old";
+    const RUN = "1798000000000-args1";
+    const { ctx, cwd, notifications } = makeCtx({
+      sessionId: "marker-args-new",
+    });
+    writeCrashedMarker({
+      oldSession: OLD,
+      runId: RUN,
+      cwd,
+      pid: DEAD_PID,
+      status: "failed",
+      command: "deep-plan",
+    });
+    const { handlers } = await makePi();
+    await handlers["pipeline-resume"](RUN, ctx);
+    expect(
       notifications.some(
-        (n) => n.level === "info" && n.text.includes(RUN),
+        (n) => n.level === "warning" && n.text.includes("original prompt"),
       ),
     ).toBe(true);
+    expect(fs.existsSync(join(delegationsRootOf("marker-args-new"), RUN))).toBe(
+      false,
+    );
+    const source = JSON.parse(
+      fs.readFileSync(join(delegationsRootOf(OLD), RUN, "state.json"), "utf-8"),
+    );
+    expect(source.claimedBy).toBeUndefined();
+  });
+
+  it("does not read a partial pre-existing target after a failed claim", async () => {
+    const OLD = "marker-partial-old";
+    const RUN = "1798000000000-partial1";
+    const NEW = "marker-partial-new";
+    const { ctx, cwd, notifications } = makeCtx({ sessionId: NEW });
+    writeCrashedMarker({
+      oldSession: OLD,
+      runId: RUN,
+      cwd,
+      pid: DEAD_PID,
+      command: "review-project",
+      commandArgs: "focus",
+    });
+    const partialDir = join(delegationsRootOf(NEW), RUN);
+    fs.mkdirSync(partialDir, { recursive: true });
+    fs.writeFileSync(join(partialDir, "state.json"), "{not-json");
+    const { handlers } = await makePi();
+    await handlers["pipeline-resume"](RUN, ctx);
+    expect(
+      notifications.some(
+        (n) => n.level === "warning" && n.text.includes("Could not claim"),
+      ),
+    ).toBe(true);
+    expect(runnerState.calls).toEqual([]);
   });
 
   it("refuses a marker from a DIFFERENT project (cwd is the resume precondition)", async () => {
     const OLD = "marker-other-sess";
     const RUN = "1798000000000-other1";
     const { ctx, notifications } = makeCtx({ sessionId: "marker-other-new" });
-    writeCrashedMarker({ oldSession: OLD, runId: RUN, cwd: "/some/other/project" });
+    writeCrashedMarker({
+      oldSession: OLD,
+      runId: RUN,
+      cwd: "/some/other/project",
+    });
     const { handlers } = await makePi();
     await handlers["pipeline-resume"](RUN, ctx);
     expect(
@@ -6462,12 +6627,17 @@ describe("/pipeline-resume marker fallback (fresh session after a crash)", () =>
   it("refuses a marker whose owner pid is still alive (that run is live)", async () => {
     const OLD = "marker-alive-sess";
     const RUN = "1798000000000-alive1";
-    const { ctx, cwd, notifications } = makeCtx({ sessionId: "marker-alive-new" });
+    const { ctx, cwd, notifications } = makeCtx({
+      sessionId: "marker-alive-new",
+    });
     writeCrashedMarker({ oldSession: OLD, runId: RUN, cwd, pid: process.pid });
     const { handlers } = await makePi();
     await handlers["pipeline-resume"](RUN, ctx);
     expect(
-      notifications.some((n) => n.level === "warning" && n.text.includes("still recorded as running")),
+      notifications.some(
+        (n) =>
+          n.level === "warning" && n.text.includes("still recorded as running"),
+      ),
     ).toBe(true);
   });
 
@@ -6496,7 +6666,9 @@ describe("/pipeline-resume marker fallback (fresh session after a crash)", () =>
     const { ctx: stopCtx } = makeCtx({ sessionId: "guard-sess" });
     await handlers["pipeline-stop"](undefined, stopCtx);
     await waitForPipelineRuns();
-    expect(notifications.map((n) => n.text).join()).not.toContain("already running");
+    expect(notifications.map((n) => n.text).join()).not.toContain(
+      "already running",
+    );
     runnerState.hangFor.delete("REVIEW-EXPLORE");
     await handlers["review-quick"](undefined, makeCtx().ctx);
     await waitForPipelineRuns();
@@ -6523,6 +6695,36 @@ describe("/pipeline-resume marker fallback (fresh session after a crash)", () =>
     const st = readSoleRunState("shutdown-sess-1");
     expect(st.status).toBe("failed");
     // And the process registry is empty again.
+    const pipeline = await import("./pipeline.js");
+    expect(pipeline.listActivePipelines()).toEqual([]);
+  });
+
+  it("session_shutdown falls back to pending runs when its ctx is stale", async () => {
+    runnerState.hangFor.add("RESEARCH");
+    const { handlers, beforeAgentStart } = await makePi();
+    const sessionId = "shutdown-stale-sess";
+    const { ctx } = makeCtx({ sessionId });
+    await handlers["deep-plan"]("some feature", ctx);
+    for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
+
+    const staleCtx = {
+      ...ctx,
+      sessionManager: {
+        getHeader: () => {
+          throw new Error("stale session context");
+        },
+      },
+    };
+    await beforeAgentStart["session_shutdown"](
+      { type: "session_shutdown", reason: "reload" },
+      staleCtx,
+    );
+    await waitForPipelineRuns();
+
+    expect(readSoleRunState(sessionId).status).toBe("failed");
     const pipeline = await import("./pipeline.js");
     expect(pipeline.listActivePipelines()).toEqual([]);
   });

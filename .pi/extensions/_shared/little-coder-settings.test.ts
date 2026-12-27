@@ -452,6 +452,32 @@ describe("updateGlobalSettings", () => {
 });
 
 describe("mergeNamespaces", () => {
+  it("treats __proto__ as an own key and returns a null-prototype dictionary", () => {
+    const project = JSON.parse('{"__proto__":{"winner":"project"}}');
+    const global = JSON.parse(
+      '{"__proto__":{"winner":"global"},"globalOnly":true}',
+    );
+    const merged = mergeNamespaces(project, global, null);
+    expect(Object.getPrototypeOf(merged)).toBeNull();
+    expect(Object.prototype.hasOwnProperty.call(merged, "__proto__")).toBe(
+      true,
+    );
+    expect(merged.__proto__).toEqual({ winner: "project" });
+    expect(merged.globalOnly).toBe(true);
+
+    // An inherited Object.prototype.__proto__ must not prevent the global
+    // scope's own JSON key from winning when the project scope lacks it.
+    const fallback = mergeNamespaces(
+      {},
+      JSON.parse('{"__proto__":{"winner":"global"}}'),
+      null,
+    );
+    expect(Object.prototype.hasOwnProperty.call(fallback, "__proto__")).toBe(
+      true,
+    );
+    expect(fallback.__proto__).toEqual({ winner: "global" });
+  });
+
   it("handles all-null scopes", () => {
     expect(mergeNamespaces(null, null, null)).toEqual({});
   });

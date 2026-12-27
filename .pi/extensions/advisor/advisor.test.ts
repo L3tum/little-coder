@@ -28,7 +28,7 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 // The advisor's allowlist is DERIVED from this list (consult.ts) — imported
 // here so the equality is pinned, which is the whole point of exporting it.
-import { READ_ONLY_TOOLS } from "../subagent/api.js";
+import { READ_ONLY_TOOLS } from "../_shared/delegation/api.js";
 import advisorExtension, {
   ADVISOR_UNSET_MESSAGE,
   isAdvisorUnsetValue,
@@ -51,8 +51,8 @@ import {
   getAdvisorModel,
   setAdvisorModel,
 } from "./settings.ts";
-import { emptyUsage } from "../subagent/types.ts";
-import type { SingleResult } from "../subagent/api.ts";
+import { emptyUsage } from "../_shared/delegation/types.ts";
+import type { SingleResult } from "../_shared/delegation/api.ts";
 
 // ---------------------------------------------------------------------------
 // Harness: capture registerCommand/registerTool into maps

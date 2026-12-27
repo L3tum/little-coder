@@ -3,8 +3,8 @@ import {
   applySubagentOverrides,
   subagentModel,
   subagentThinking,
-} from "./settings.ts";
-import type { AgentConfig } from "./agents.ts";
+} from "../_shared/delegation/settings.ts";
+import type { AgentConfig } from "../_shared/delegation/agents.ts";
 
 // Case-insensitive settings-key matching: keys written by /subagent-*
 // commands are canonical agent names (or "all"), but keys written before

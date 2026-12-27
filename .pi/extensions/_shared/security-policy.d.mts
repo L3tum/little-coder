@@ -34,6 +34,8 @@ export interface PrefixPolicyResult {
   /** The matching prefix (null for the session blanket / no match). */
   prefix: string | null;
   source: "session" | "project" | "repo" | "global" | "env" | null;
+  /** True for a dangerous_tool session approval requiring exact equality. */
+  exact?: boolean;
 }
 
 /**
@@ -60,6 +62,12 @@ export interface SecurityPrefixSources {
   repo: PrefixScopeMap | null;
   global: PrefixScopeMap | null;
   env: string[];
+  /**
+   * Commands approved by dangerous_tool's "For this Session" option.
+   * Keys are leading-whitespace-normalized; each exact command is an
+   * allow overlay even when its ordinary session entry/blanket is ask/deny.
+   */
+  exactPrefixes?: ReadonlySet<string>;
 }
 
 /**
@@ -135,8 +143,16 @@ export function serializePrefixDoc(doc: {
 }): unknown;
 
 /**
- * Normalize a policy PATH KEY: expand a leading `~`/`~/…` to the home dir,
- * then resolve (absolute + normalized) against `cwd`. The single keying
+ * Canonicalize a raw path against `cwd`, resolving symlinks component by
+ * component before applying `..`. Missing final destinations are retained.
+ * Leading `~`, `~/`, `~+`, `~-`, and `~username` are expanded without
+ * losing raw `..` components.
+ */
+export function canonicalizePath(cwd: string, rawPath: string): string;
+
+/**
+ * Normalize a policy PATH KEY: expand leading `~`, `~/`, `~+`, `~-`, or
+ * `~username`, then resolve (absolute + normalized) against `cwd`. The single keying
  * rule shared by settings entries, session checks, and write-target
  * extraction.
  * @returns the normalized absolute path, or null for non-string/empty
@@ -174,11 +190,14 @@ export function loadSecurityViews(
 
 /**
  * Walk the prefix policy scopes for one command segment against ALREADY
- * LOADED sources: session per-entry (longest match within the session
- * set) → session blanket → trusted project → global-file repo-key →
- * global-file "global" → env (allow only). Within a scope the longest
- * matching prefix wins. `sources.session` accepts both the loaded view
- * shape and a legacy blanket string.
+ * LOADED sources. An exactPrefixes match is an allow overlay for the
+ * complete command (leading whitespace ignored), regardless of the ordinary
+ * session entry/blanket. Otherwise the walk is session per-entry (longest
+ * match within the session set) → session blanket → trusted project →
+ * global-file repo-key → global-file "global" → env (allow only). Marked
+ * allow entries do not widen to siblings; marked ask/deny entries retain
+ * their ordinary prefix behavior. `sources.session` accepts both the loaded
+ * view shape and a legacy blanket string.
  */
 export function effectivePrefixPolicyForSources(
   segment: string,

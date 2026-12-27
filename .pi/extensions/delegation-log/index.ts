@@ -55,10 +55,14 @@ import {
   CUSTOM_TYPE_RUN_STATE,
   interruptedRunsInBranch,
   markRunIdsNotified,
+  markerHasLiveOwner,
+  markerIsRetired,
   orphanedRunningRuns,
+  runOwnerTimeMs,
   pipelineRecoveryMessage,
   readNotifiedRunIds,
-  readRunState,
+  readRunStateByRunId,
+  resolveRunDirectoryByRunId,
   sessionDelegationDir,
   type RunStateEntryData,
 } from "../_shared/delegation-log.js";
@@ -173,16 +177,27 @@ export default function delegationLogExtension(pi: ExtensionAPI): void {
           // break the notification for the other runs.
           let marker;
           try {
-            marker = readRunState(dir, run.runId);
+            marker = readRunStateByRunId(dir, run.runId);
           } catch {
             marker = undefined;
           }
-          const markerStartedMs = marker ? Date.parse(marker.startedAt) : NaN;
+          // A resumed run keeps its original startedAt but receives a new
+          // owner timestamp and pid. Use that owner timestamp here too: a
+          // newer process must not mistake its own recycled pid for a stale
+          // pre-resume marker. Legacy markers without pid retain the
+          // timestamp-only heuristic.
+          if (marker && markerIsRetired(marker)) {
+            excludedRunIds.add(run.runId);
+            continue;
+          }
+          const markerOwnerMs = marker ? runOwnerTimeMs(marker, NaN) : NaN;
           const mayBeLiveInProcess =
             !!marker &&
             marker.status === "running" &&
-            Number.isFinite(markerStartedMs) &&
-            markerStartedMs >= MODULE_LOADED_AT;
+            Number.isFinite(markerOwnerMs) &&
+            markerOwnerMs >= MODULE_LOADED_AT &&
+            (typeof marker.pid !== "number" ||
+              markerHasLiveOwner(marker, markerOwnerMs));
           if (!mayBeLiveInProcess) {
             excludedRunIds.add(run.runId);
             // The full recovery message: what happened + where the done
@@ -195,7 +210,7 @@ export default function delegationLogExtension(pi: ExtensionAPI): void {
                   label: run.label,
                   runId: run.runId,
                   lastPhase: run.lastPhase,
-                  runDir: dir ? `${dir}/${run.runId}` : undefined,
+                  runDir: resolveRunDirectoryByRunId(dir, run.runId),
                   kind: "interrupted",
                   commandArgs: run.commandArgs,
                 }),

@@ -131,6 +131,14 @@ export function pidAlive(pid: unknown): boolean;
 export function parseEtimeSeconds(s: string): number | null;
 
 /**
+ * Sleep up to `ms`; resolves `false` if `signal` aborts first.
+ */
+export function sleepAbortable(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<boolean>;
+
+/**
  * Whether the process currently holding `pid` demonstrably started AFTER
  * `sinceMs` (i.e. the pid has been recycled and its holder is not the
  * original process that recorded something at/after `sinceMs`). Best

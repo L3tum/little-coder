@@ -3,16 +3,16 @@
 Everything CI runs for a push/PR, in the order the gates fail fastest. One
 command per gate, runnable from a clean checkout of the branch:
 
-| Gate                         | Local command                                                           | CI step (`test.yml`)                     |
-| ---------------------------- | ----------------------------------------------------------------------- | ---------------------------------------- |
-| Lint (JS/TS)                 | `npm run lint`                                                          | Lint                                     |
-| Lint (Python)                | `ruff check .`                                                          | Install ruff + Lint Python               |
-| Format                       | `npm run format:check` (fix: `npm run format`)                          | Prettier (format check)                  |
-| Types (TS)                   | `npm run typecheck`                                                     | Run typecheck                            |
-| Types (JSDoc-checked `.mjs`) | `npm run typecheck:checkjs`                                             | Run checkJs typecheck                    |
-| Tests                        | `npm test`                                                              | Run Vitest suite                         |
-| Coverage ratchet             | `npx vitest run .pi/extensions/ --coverage`                             | Run coverage (.pi/extensions only)       |
-| Python tests                 | `npm run test:py`, `python -m pytest benchmarks/test_gaia_scorer.py -q` | Run Python tests / Run GAIA scorer tests |
+| Gate                         | Local command                                  | CI step (`test.yml`)               |
+| ---------------------------- | ---------------------------------------------- | ---------------------------------- |
+| Lint (JS/TS)                 | `npm run lint`                                 | Lint                               |
+| Lint (Python)                | `npm run lint:python`                          | Install ruff + Lint Python         |
+| Format                       | `npm run format:check` (fix: `npm run format`) | Prettier (format check)            |
+| Types (TS)                   | `npm run typecheck`                            | Run typecheck                      |
+| Types (JSDoc-checked `.mjs`) | `npm run typecheck:checkjs`                    | Run checkJs typecheck              |
+| Tests                        | `npm test`                                     | Run Vitest suite                   |
+| Coverage ratchet             | `npm run test:coverage`                        | Run coverage (.pi/extensions only) |
+| Python tests                 | `npm run test:py`                              | Run Python tests                   |
 
 `npm run test:all` chains test + both typechecks + the web-UI E2E. The E2E and
 concurrency scripts (`npm run webui:e2e`, `webui:failover`, `webui:browser`,
@@ -56,11 +56,10 @@ next to it in `eslint.config.mjs`: `no-useless-assignment` (the defensive
 `no-empty`'s empty-`catch` case (best-effort cleanup). Do not re-enable either
 without removing the idiom it flags.
 
-`npm run lint:python` is currently `npx ruff@latest check .`, which cannot work:
-npm's `ruff` package is an unrelated 2017 library with no executable. Until
-`package.json` is fixed, run the pinned ruff directly — `pip install
-ruff==0.16.1 && ruff check .` — matching `required-version` in `ruff.toml`, which
-makes a version mismatch fail loudly instead of letting findings drift.
+`npm run lint:python` invokes Ruff through Python (`python3 -m ruff check .`).
+CI installs the pinned `ruff==0.16.1` package, and `required-version` in
+`ruff.toml` makes a version mismatch fail loudly instead of letting findings
+drift.
 
 ## Tests
 

@@ -58,8 +58,9 @@ vi.mock("./workflow-gates.js", async (importOriginal) => {
   const orig = await importOriginal<typeof import("./workflow-gates.js")>();
   return { ...orig, runWorkflowByName: runWorkflowByNameMock };
 });
-vi.mock("../subagent/api.js", async (importOriginal) => {
-  const orig = await importOriginal<typeof import("../subagent/api.js")>();
+vi.mock("../_shared/delegation/api.js", async (importOriginal) => {
+  const orig =
+    await importOriginal<typeof import("../_shared/delegation/api.js")>();
   realCatalog.discoverAgentCatalog = orig.discoverAgentCatalog;
   return { ...orig, discoverAgentCatalog: discoverAgentCatalogMock };
 });

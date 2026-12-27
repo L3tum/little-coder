@@ -16,7 +16,7 @@
  * the current doc at call time.
  */
 
-import type { AgentConfig } from "../subagent/api.js";
+import type { AgentConfig } from "../_shared/delegation/api.js";
 import {
   ACTION_KINDS,
   IF_OPS,

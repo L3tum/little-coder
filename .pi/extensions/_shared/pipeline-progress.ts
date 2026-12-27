@@ -29,7 +29,7 @@ import {
   getLastDisplayItem,
   getFinalOutput,
   type SingleResult,
-} from "../subagent/api.js";
+} from "./delegation/api.js";
 
 // ---------------------------------------------------------------------------
 // Types

@@ -15,6 +15,7 @@ import {
   sleepAbortable,
   spawnTranscriptStartAttempt,
   SUBAGENT_MAX_ATTEMPTS,
+  SUBAGENT_STDERR_MAX_CHARS,
   SUBAGENT_RETRY_BASE_BACKOFF_MS,
   SUBAGENT_RETRY_JITTER,
   TASK_INLINE_MAX_BYTES,
@@ -22,8 +23,12 @@ import {
   withTransientRetry,
   writeTaskToTempFile,
   computeRetryBackoffMs,
-} from "./runner.js";
-import { emptyUsage, isResultError, type SingleResult } from "./types.js";
+} from "../_shared/delegation/runner.js";
+import {
+  emptyUsage,
+  isResultError,
+  type SingleResult,
+} from "../_shared/delegation/types.js";
 import { defaultOldSpaceMb } from "../_shared/process-policy.mjs";
 
 // The node:fs namespace is non-redefinable, so vi.spyOn on writeFileSync
@@ -54,6 +59,8 @@ vi.mock("../_shared/concurrency.mjs", async (importOriginal) => {
   const real =
     await importOriginal<typeof import("../_shared/concurrency.mjs")>();
   return {
+    // runner.ts re-exports the canonical helper from this module.
+    sleepAbortable: real.sleepAbortable,
     acquireSlot: vi.fn(),
     releaseSlot: vi.fn(),
     borrowSlot: vi.fn(),
@@ -71,8 +78,9 @@ vi.mock("../_shared/concurrency.mjs", async (importOriginal) => {
 // directly. The closure indirection keeps the hoisted mock factory out of
 // the const's TDZ (the factory runs before the const is initialized).
 const maxQueuedSubagentsMock = vi.fn((): number => 64);
-vi.mock("./settings.js", async (importOriginal) => {
-  const real = await importOriginal<typeof import("./settings.js")>();
+vi.mock("../_shared/delegation/settings.js", async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import("../_shared/delegation/settings.js")>();
   return {
     ...real,
     getMaxQueuedSubagents: () => maxQueuedSubagentsMock(),
@@ -1408,6 +1416,94 @@ describe("runAgent streaming update coalescing", () => {
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toBe("part one — part two — part three\n");
+  });
+
+  it("bounds stderr to the tail and discards older chunks", async () => {
+    // Overflow is exercised across several chunks, including a chunk larger
+    // than the whole window. Surrogate pairs also verify code-unit-exact tail
+    // trimming. The expected value is the exact suffix of the original stream,
+    // not merely a length check.
+    const oldChunk = `old-diagnostic-${"🙂".repeat(SUBAGENT_STDERR_MAX_CHARS)}`;
+    const recentOne = "recent-one\n".repeat(8);
+    const recentTwo = "recent-two\n".repeat(8);
+    const fullStream = oldChunk + recentOne + recentTwo;
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        child.stderr.emit("data", Buffer.from(oldChunk));
+        child.stderr.emit("data", Buffer.from(recentOne));
+        child.stderr.emit("data", Buffer.from(recentTwo));
+        child.emit("close", 1, null);
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toBe(fullStream.slice(-SUBAGENT_STDERR_MAX_CHARS));
+    expect(result.stderr).not.toContain("old-diagnostic");
+    expect(result.stderr).toContain("recent-one");
+    expect(result.stderr.endsWith(recentTwo)).toBe(true);
+    expect(result.stderr.length).toBeLessThanOrEqual(SUBAGENT_STDERR_MAX_CHARS);
+  });
+
+  it("wraps the stderr ring without losing the newest diagnostics", async () => {
+    // Many small chunks force whole-chunk eviction and head wraparound, not
+    // just the partial-chunk path used by the oversized-chunk regression above.
+    const chunks = Array.from(
+      { length: 160 },
+      (_, i) => `chunk-${String(i).padStart(3, "0")}-${"z".repeat(1024)}`,
+    );
+    const recent = "latest-diagnostic\n";
+    const fullStream = chunks.join("") + recent;
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        for (const chunk of chunks) {
+          child.stderr.emit("data", Buffer.from(chunk));
+        }
+        child.stderr.emit("data", Buffer.from(recent));
+        child.emit("close", 1, null);
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toBe(fullStream.slice(-SUBAGENT_STDERR_MAX_CHARS));
+    expect(result.stderr).not.toContain("chunk-000-");
+    expect(result.stderr.endsWith(recent)).toBe(true);
+  });
+
+  it("retains recent diagnostics and the close signal after stderr overflow", async () => {
+    const oldChunk = `old-diagnostic-${"x".repeat(SUBAGENT_STDERR_MAX_CHARS)}`;
+    const recent = "recent-diagnostic\n";
+    const signalLine = "Process killed by signal SIGTERM.";
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        child.stderr.emit("data", Buffer.from(oldChunk));
+        child.stderr.emit("data", Buffer.from(recent));
+        child.emit("close", null, "SIGTERM");
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.exitCode).toBe(143);
+    expect(result.stderr).toBe(
+      (oldChunk + recent + `\n${signalLine}`).slice(-SUBAGENT_STDERR_MAX_CHARS),
+    );
+    expect(result.stderr).toContain(recent);
+    expect(result.stderr.endsWith(signalLine)).toBe(true);
+    expect(result.stderr).not.toContain("old-diagnostic");
+    expect(result.stderr.length).toBeLessThanOrEqual(SUBAGENT_STDERR_MAX_CHARS);
   });
 
   it("appends the signal line with a newline separator when stderr already has content", async () => {

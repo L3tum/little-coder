@@ -3,7 +3,7 @@ import {
   builtInLittleCoderAgents,
   findAgentByName,
   validateBuiltInAgents,
-} from "./agents.js";
+} from "../_shared/delegation/agents.js";
 
 describe("built-in agents", () => {
   it("all built-in agents have required fields", () => {

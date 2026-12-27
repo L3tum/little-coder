@@ -86,7 +86,7 @@ import {
   projectAgentsDirFor,
   readSettings,
   redactProjectAgents,
-} from "../subagent/api.ts";
+} from "../_shared/delegation/api.ts";
 
 const WWW_DIR = join(dirname(fileURLToPath(import.meta.url)), "www");
 

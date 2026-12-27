@@ -61,8 +61,9 @@ const execState = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("../subagent/runner.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../subagent/runner.js")>();
+vi.mock("../_shared/delegation/runner.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../_shared/delegation/runner.js")>();
   const zeroUsage = {
     input: 0,
     output: 0,

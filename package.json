@@ -47,9 +47,9 @@
     "postinstall": "node scripts/patch-node-modules.mjs",
     "pi": "pi",
     "test": "vitest run",
-    "test:coverage": "vitest run --coverage",
+    "test:coverage": "vitest run .pi/extensions/ --coverage",
     "test:all": "npm test && npm run typecheck && npm run typecheck:checkjs && npm run webui:e2e",
-    "test:py": "python3 -m pytest benchmarks/test_rpc_client.py -q",
+    "test:py": "python3 -m pytest benchmarks -q",
     "test:concurrency-race": "node scripts/concurrency-race-e2e.mjs",
     "test:concurrency-preflight-cancel": "node scripts/concurrency-preflight-cancel-e2e.mjs",
     "test:concurrency-queued-crash": "node scripts/concurrency-queued-crash-e2e.mjs",
@@ -60,7 +60,7 @@
     "typecheck": "tsc --noEmit",
     "typecheck:checkjs": "tsc -p tsconfig.checkjs.json",
     "lint": "eslint . --max-warnings=0",
-    "lint:python": "npx ruff@latest check .",
+    "lint:python": "python3 -m ruff check .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "webui:e2e": "node scripts/webui-child-e2e.mjs",
@@ -79,7 +79,7 @@
     "chokidar": "^5.0.0",
     "diff": "^8.0.4",
     "open": "^11.0.0",
-    "parse5": "^7.3.0",
+    "parse5": "^8.1.1",
     "pi-ask-user": "^0.15.0",
     "pi-better-openai": "^0.1.22",
     "pi-inspect": "^0.5.0",
@@ -102,6 +102,7 @@
     "@tobilu/qmd": "^2.5.2"
   },
   "overrides": {
+    "parse5": "^8.1.1",
     "@earendil-works/pi-coding-agent": {
       "undici": "8.14.1",
       "cross-spawn": "7.1.2",
