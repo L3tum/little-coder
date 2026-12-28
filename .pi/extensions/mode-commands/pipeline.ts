@@ -985,7 +985,12 @@ export function isPhaseRespawnEligible(opts: {
   allowMutating: boolean;
 }): boolean {
   if (opts.signal.aborted || opts.timedOut) return false;
-  if (opts.raw.loopAbortReason || opts.raw.toolTimeoutAbortReason) return false;
+  if (
+    opts.raw.loopAbortReason ||
+    opts.raw.toolTimeoutAbortReason ||
+    opts.raw.turnCapAbortReason
+  )
+    return false;
   if (!isRespawnableChildDeath(opts.raw)) return false;
   if (!opts.allowMutating && phaseCanMutate(opts.agent)) return false;
   return true;

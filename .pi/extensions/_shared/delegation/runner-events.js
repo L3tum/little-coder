@@ -149,6 +149,15 @@ export function processPiEvent(event, result) {
       }
       return false;
 
+    case "turn_cap_abort":
+      // Emitted by turn-cap immediately before ctx.abort(). Keep the reason
+      // on the result so runSingleAttempt can force the canonical abort
+      // outcome even if an earlier assistant message looked complete.
+      if (typeof event.reason === "string" && event.reason.trim()) {
+        result.turnCapAbortReason = event.reason.trim();
+      }
+      return false;
+
     default:
       return false;
   }

@@ -6337,6 +6337,12 @@ describe("pipeline phase re-spawn (the transient second layer)", () => {
         raw: { ...transient, toolTimeoutAbortReason: "tool call hung" },
       }),
     ).toBe(false);
+    expect(
+      isPhaseRespawnEligible({
+        ...base,
+        raw: { ...transient, turnCapAbortReason: "turn limit reached" },
+      }),
+    ).toBe(false);
     // Non-respawnable failure.
     expect(
       isPhaseRespawnEligible({

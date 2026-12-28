@@ -23,6 +23,7 @@ import {
   withTransientRetry,
   writeTaskToTempFile,
   computeRetryBackoffMs,
+  DEFAULT_SUBAGENT_MAX_TURNS,
 } from "../_shared/delegation/runner.js";
 import {
   emptyUsage,
@@ -485,6 +486,37 @@ describe("runAgent global concurrency gate", () => {
     expect(startedSubprocesses).toHaveLength(1);
     expect(releaseSlotMock).toHaveBeenCalledTimes(1);
     expect(releaseSlotMock).toHaveBeenCalledWith("gate-slot");
+  });
+
+  it("injects a finite default turn cap and preserves an explicit override", async () => {
+    const previous = process.env.LITTLE_CODER_MAX_TURNS;
+    try {
+      delete process.env.LITTLE_CODER_MAX_TURNS;
+      await runAgent({
+        ...baseOpts,
+        agents: [testAgent],
+        agentName: "GATE-AGENT",
+        task: "short task",
+      });
+      expect(startedSubprocesses[0].env?.LITTLE_CODER_MAX_TURNS).toBe(
+        String(DEFAULT_SUBAGENT_MAX_TURNS),
+      );
+
+      process.env.LITTLE_CODER_MAX_TURNS = "0";
+      await runAgent({
+        ...baseOpts,
+        agents: [testAgent],
+        agentName: "GATE-AGENT",
+        task: "short task",
+      });
+      expect(startedSubprocesses[1].env?.LITTLE_CODER_MAX_TURNS).toBe("0");
+    } finally {
+      if (previous === undefined) {
+        delete process.env.LITTLE_CODER_MAX_TURNS;
+      } else {
+        process.env.LITTLE_CODER_MAX_TURNS = previous;
+      }
+    }
   });
 
   it("resolves agent names case-insensitively (ToUpper match)", async () => {
@@ -2656,6 +2688,52 @@ describe("runAgent tool-timeout abort line (tool_timeout_abort)", () => {
     expect(result.exitCode).toBe(130);
     expect(result.stopReason).toBe("aborted");
     expect(result.errorMessage).toBe(`Subagent was aborted: ${TIMEOUT_REASON}`);
+    expect(isResultError(result)).toBe(true);
+  });
+  it("turn_cap_abort is authoritative over earlier assistant text", async () => {
+    const reason = "the model hit the turn limit (500) — stopping the run.";
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        const staleText = {
+          role: "assistant",
+          content: [{ type: "text", text: "I think the work is finished." }],
+        };
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({ type: "message_end", message: staleText }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({
+              type: "agent_end",
+              messages: [staleText],
+            }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({ type: "turn_cap_abort", reason }) + "\n",
+          ),
+        );
+        child.emit("close", 0, null);
+      });
+    };
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "TIMEOUT-AGENT",
+      task: "short task",
+    });
+
+    expect(result.exitCode).toBe(130);
+    expect(result.stopReason).toBe("aborted");
+    expect(result.turnCapAbortReason).toBe(reason);
+    expect(result.errorMessage).toBe(`Subagent was aborted: ${reason}`);
     expect(isResultError(result)).toBe(true);
   });
 });

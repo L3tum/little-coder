@@ -12,6 +12,11 @@
 //   - text:     fuzzy, checked when both sides have text (catches the
 //               degenerate "narrate, narrate, never act" loop)
 //
+// A second, deliberately conservative detector is also provided for the
+// small-model failure where the *reasoning* keeps changing but the exact
+// tool call does not. `detectToolCallLoop` looks only at non-empty exact
+// call signatures; it never treats two text-only steps as a loop.
+//
 // State lives in the CONSUMER (loop-guard owns the rolling window + its
 // resets, matching the quality-monitor / length-stop-loop convention) —
 // _shared stays stateless so per-extension jiti instances can't diverge.
@@ -172,6 +177,35 @@ export function detectLoop(recent: StepSignature[]): 1 | 2 | null {
   return null;
 }
 
+/**
+ * Detect a rhythm made only of identical, non-empty tool-call signatures.
+ *
+ * The full `detectLoop` comparator intentionally requires similar thinking
+ * as well as identical calls. Some small models instead paraphrase their
+ * thinking on every pass while repeatedly issuing the same call, producing
+ * no progress for hundreds of turns. This fallback catches that shape
+ * without weakening `signaturesMatch`: different arguments still never
+ * match, and steps with no tool calls are ignored.
+ *
+ * The same p=1 / p=2 rules and rolling-window contract as `detectLoop`
+ * apply. The caller should use this only as a fallback after `detectLoop`
+ * has had a chance to classify the step.
+ */
+export function detectToolCallLoop(recent: StepSignature[]): 1 | 2 | null {
+  const callsMatch = (a: StepSignature, b: StepSignature): boolean =>
+    a.calls !== "" && a.calls === b.calls;
+  const n = recent.length;
+  if (n >= 2 && callsMatch(recent[n - 2], recent[n - 1])) return 1;
+  if (
+    n >= 4 &&
+    callsMatch(recent[n - 4], recent[n - 2]) &&
+    callsMatch(recent[n - 3], recent[n - 1])
+  ) {
+    return 2;
+  }
+  return null;
+}
+
 /** Escalation tiers for confirmed loop hits. */
 type LoopTier = "steer" | "abort";
 
@@ -191,7 +225,7 @@ export function loopTierFor(confirmations: number): LoopTier {
 export function buildLoopCorrectionMessage(period: 1 | 2): string {
   const what =
     period === 1
-      ? "you have repeated the exact same step twice in a row (same thinking, same tool call with the same arguments)"
+      ? "you have repeated the exact same step twice in a row (same tool call with the same arguments; thinking may be paraphrased)"
       : "you are cycling between the same two steps (A, B, A, B) with no progress";
   return (
     `STOP: ${what}. ` +

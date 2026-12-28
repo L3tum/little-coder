@@ -6,20 +6,28 @@ describe("turn-cap extension", () => {
   let handlers: Record<string, ((...args: unknown[]) => unknown)[]> = {};
   let mockPi: ReturnType<typeof createMockPi>["pi"];
   let envBackup: string | undefined;
+  let subagentBackup: string | undefined;
 
   beforeEach(() => {
     const mock = createMockPi();
     handlers = mock.handlers;
     mockPi = mock.pi;
     envBackup = process.env.LITTLE_CODER_MAX_TURNS;
+    subagentBackup = process.env.LITTLE_CODER_SUBAGENT;
     delete process.env.LITTLE_CODER_MAX_TURNS;
+    delete process.env.LITTLE_CODER_SUBAGENT;
   });
 
   afterEach(() => {
-    if (envBackup) {
+    if (envBackup !== undefined) {
       process.env.LITTLE_CODER_MAX_TURNS = envBackup;
     } else {
       delete process.env.LITTLE_CODER_MAX_TURNS;
+    }
+    if (subagentBackup !== undefined) {
+      process.env.LITTLE_CODER_SUBAGENT = subagentBackup;
+    } else {
+      delete process.env.LITTLE_CODER_SUBAGENT;
     }
   });
 
@@ -72,6 +80,28 @@ describe("turn-cap extension", () => {
     await handlers.before_agent_start[0]({});
     await handlers.turn_start[0]({}, ctx); // should NOT abort (new run)
     expect(ctx._abortFn).not.toHaveBeenCalled();
+  });
+
+  it("writes a turn_cap_abort reason before aborting a subagent", async () => {
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    process.env.LITTLE_CODER_MAX_TURNS = "1";
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    turnCap(mockPi);
+    await handlers.before_agent_start[0]({});
+    const ctx = mockCtx();
+
+    await handlers.turn_start[0]({}, ctx);
+    await handlers.turn_start[0]({}, ctx);
+
+    expect(ctx._abortFn).toHaveBeenCalledTimes(1);
+    const output = writeSpy.mock.calls.map((call) => String(call[0])).join("");
+    const line = output.trim().split("\n").pop() ?? "";
+    const event = JSON.parse(line);
+    expect(event.type).toBe("turn_cap_abort");
+    expect(event.reason).toContain("turn limit (1)");
+    writeSpy.mockRestore();
   });
 
   it("reads maxTurns from systemPromptOptions when provided", async () => {

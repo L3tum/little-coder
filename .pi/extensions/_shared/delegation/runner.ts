@@ -105,6 +105,14 @@ const SUBAGENT_STDERR_TAIL_MAX_BYTES = SUBAGENT_STDERR_MAX_CHARS * 2;
 // slot is a FULL pi process (~300-500 MB RSS).
 export const MAX_SUBAGENT_PARALLEL_TASKS = 8;
 export const DEFAULT_SUBAGENT_CONCURRENCY = 4;
+// Runaway subagents previously had no turn ceiling unless the caller set
+// LITTLE_CODER_MAX_TURNS. Keep a finite backstop for every child (including
+// nested children): loop-guard normally catches repeated work much earlier,
+// while this bounds a child that keeps making different but unproductive
+// calls. The value is injected into the child environment below so both
+// turn-cap and finalize-warn resolve the same ceiling. An explicit
+// LITTLE_CODER_MAX_TURNS (including 0) always wins.
+export const DEFAULT_SUBAGENT_MAX_TURNS = 500;
 // Transient-remote-error retry budget: a child whose final LLM call hit a
 // transient provider/transport failure (rate limit, 5xx, dropped connection,
 // stream cut short, bare 400 with a lost error body) is respawned up to
@@ -1240,6 +1248,13 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
           [SUBAGENT_PREVENT_CYCLES_ENV]: preventCycles ? "1" : "0",
           [PI_OFFLINE_ENV]: "1",
           LITTLE_CODER_SUBAGENT: "1",
+          // A child without an explicit cap must not be able to run forever.
+          // Preserve caller/process overrides verbatim (0 disables the cap),
+          // and supply the backstop only when neither one is present.
+          LITTLE_CODER_MAX_TURNS:
+            env?.LITTLE_CODER_MAX_TURNS ??
+            process.env.LITTLE_CODER_MAX_TURNS ??
+            String(DEFAULT_SUBAGENT_MAX_TURNS),
           // Lendable slot for the chain: the child's first subagent can
           // borrow or hand off this loan (one slot per waiting pair).
           // Undefined when this run holds nothing (degraded) — an undefined
@@ -1436,6 +1451,12 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
     // re-delegating the same hung call.
     if (attemptResult.toolTimeoutAbortReason) {
       applyAbortOutcome(normalized, attemptResult.toolTimeoutAbortReason);
+    }
+    // A turn-cap abort is authoritative too: the child exhausted its
+    // backstop rather than semantically completing, even if an earlier turn
+    // emitted final-looking text. Surface the cap reason to the parent.
+    if (attemptResult.turnCapAbortReason) {
+      applyAbortOutcome(normalized, attemptResult.turnCapAbortReason);
     }
     // Caller-owned sidecar: carry the attempt's ACTUAL path back (the runner
     // never deletes it — the `finally` below only cleans the *TmpDir locals).

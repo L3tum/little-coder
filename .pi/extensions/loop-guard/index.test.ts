@@ -163,6 +163,33 @@ describe("loop-guard extension behavior", () => {
     );
   });
 
+  it("falls back to an exact call rhythm when thinking is completely reworded", async () => {
+    extension(pi);
+    const turnEnd = handlers.get("turn_end")[0];
+    const repeatedCall = (thinking: string) =>
+      stepEvent({
+        thinking,
+        calls: [{ name: "read", args: { path: "a" } }],
+      });
+
+    await fire(
+      turnEnd,
+      repeatedCall(
+        "Let me inspect the first file before editing anything else",
+      ),
+    );
+    const ctx = await fire(
+      turnEnd,
+      repeatedCall(
+        "A completely different explanation with no useful similarity whatsoever",
+      ),
+    );
+
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(sendUserMessage.mock.calls[0][0]).toContain("STOP:");
+    expect(ctx.abort).not.toHaveBeenCalled();
+  });
+
   it("tier 2: still looping after the nudge aborts — and does not re-fire", async () => {
     process.env.LITTLE_CODER_SUBAGENT = "1";
     const order: string[] = [];

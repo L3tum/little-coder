@@ -5,6 +5,7 @@ import {
   buildLoopCorrectionMessage,
   buildStepSignature,
   detectLoop,
+  detectToolCallLoop,
   fuzzySimilar,
   loopTierFor,
   normalizeThinking,
@@ -318,6 +319,48 @@ describe("detectLoop", () => {
     const C = sig({ calls: "c", thinking: "third step thinking" });
     const D = sig({ calls: "d", thinking: "fourth step thinking" });
     expect(detectLoop([A1, B1, C, D])).toBeNull();
+  });
+});
+
+describe("detectToolCallLoop", () => {
+  const repeatedCallWithDifferentThinking = (thinking: string) =>
+    buildStepSignature([think(thinking), call("read", { path: "a" })]);
+
+  it("fires when only the thinking changed but the exact call repeats", () => {
+    const first = repeatedCallWithDifferentThinking(
+      "Let me inspect the first file before editing anything else",
+    );
+    const second = repeatedCallWithDifferentThinking(
+      "A completely different explanation with no useful similarity whatsoever",
+    );
+    expect(detectLoop([first, second])).toBeNull();
+    expect(detectToolCallLoop([first, second])).toBe(1);
+  });
+
+  it("detects an A-B-A-B call rhythm despite paraphrased thinking", () => {
+    const a1 = repeatedCallWithDifferentThinking("first reasoning pass");
+    const a2 = repeatedCallWithDifferentThinking("second reasoning pass");
+    const b1 = buildStepSignature([
+      think("write reasoning one"),
+      call("write", { path: "b" }),
+    ]);
+    const b2 = buildStepSignature([
+      think("write reasoning two"),
+      call("write", { path: "b" }),
+    ]);
+    expect(detectToolCallLoop([a1, b1, a2, b2])).toBe(2);
+  });
+
+  it("does not turn text-only steps into a tool-call loop", () => {
+    const first = buildStepSignature([text("same narration")]);
+    const second = buildStepSignature([text("same narration")]);
+    expect(detectToolCallLoop([first, second])).toBeNull();
+  });
+
+  it("does not match different arguments", () => {
+    const first = buildStepSignature([call("read", { path: "a" })]);
+    const second = buildStepSignature([call("read", { path: "b" })]);
+    expect(detectToolCallLoop([first, second])).toBeNull();
   });
 });
 

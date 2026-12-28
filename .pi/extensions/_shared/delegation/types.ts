@@ -59,6 +59,13 @@ export interface SingleResult {
    */
   toolTimeoutAbortReason?: string;
   /**
+   * Set by the child's `turn_cap_abort` stdout line when the turn-cap
+   * extension exhausts its run ceiling. Like the loop and tool-timeout
+   * reasons, this is authoritative: a child that narrated on an earlier
+   * turn must still be reported as an aborted, non-complete run.
+   */
+  turnCapAbortReason?: string;
+  /**
    * When the caller supplied a `transcriptPath` sidecar (spawn mode), the
    * ACTUAL path the LAST spawn attempt was given: a transient-retry respawn
    * uses `<base>-r<N>.jsonl` (attempt N ≥ 2) so a retried child never

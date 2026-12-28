@@ -301,6 +301,25 @@ describe("tool_timeout_abort", () => {
   });
 });
 
+describe("turn_cap_abort", () => {
+  it("stores a trimmed reason for the runner's authoritative abort path", () => {
+    const result = runningResult();
+    const changed = processPiEvent(
+      { type: "turn_cap_abort", reason: "  turn limit (500) reached  " },
+      result,
+    );
+    expect(changed).toBe(false);
+    expect(result.turnCapAbortReason).toBe("turn limit (500) reached");
+  });
+
+  it("ignores blank and non-string reasons", () => {
+    const result = runningResult();
+    processPiEvent({ type: "turn_cap_abort", reason: "   " }, result);
+    processPiEvent({ type: "turn_cap_abort", reason: 42 }, result);
+    expect(result.turnCapAbortReason).toBeUndefined();
+  });
+});
+
 describe("assistant model metadata (real model beats the configured seed)", () => {
   it("replaces the runner's configured-model seed with the child's reported model", () => {
     // The runner seeds result.model with the configured/spawned model so

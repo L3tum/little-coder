@@ -5,10 +5,13 @@ import { getLittleCoderOptions } from "../_shared/little-coder-options.ts";
 // Port of agent.py's max_turns early-break. Counts turn_start events per
 // agent_start span; when the count exceeds LITTLE_CODER_MAX_TURNS (or the
 // per-benchmark override injected via systemPromptOptions), calls ctx.abort()
-// to halt the loop. Resets on agent_start.
+// to halt the loop. Resets on agent_start. The runner injects a finite
+// default for subagent children; the parent receives a turn_cap_abort JSON
+// line when a child hits that ceiling so the reason is not lost.
 
 let turnsThisRun = 0;
 let capForRun = 0;
+let abortedForRun = false;
 
 function envCap(): number {
   const raw = process.env.LITTLE_CODER_MAX_TURNS;
@@ -20,6 +23,7 @@ function envCap(): number {
 export default function (pi: ExtensionAPI) {
   pi.on("before_agent_start", async (event) => {
     turnsThisRun = 0;
+    abortedForRun = false;
     const opts = getLittleCoderOptions(
       (event as unknown as { systemPromptOptions?: Record<string, unknown> })
         .systemPromptOptions,
@@ -29,13 +33,24 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("turn_start", async (_event, ctx) => {
-    if (capForRun <= 0) return;
+    if (capForRun <= 0 || abortedForRun) return;
     turnsThisRun++;
     if (turnsThisRun > capForRun) {
-      harnessIntervention(
-        ctx,
-        `the model hit the turn limit (${capForRun}) — stopping the run.`,
-      );
+      abortedForRun = true;
+      const reason = `the model hit the turn limit (${capForRun}) — stopping the run.`;
+      if (process.env.LITTLE_CODER_SUBAGENT === "1") {
+        // ExtensionContext.abort has no reason argument. Use the same JSONL
+        // side channel as loop-guard/tool-timeout, written before aborting,
+        // so the parent can report and classify the turn-cap stop accurately.
+        try {
+          process.stdout.write(
+            `${JSON.stringify({ type: "turn_cap_abort", reason })}\n`,
+          );
+        } catch {
+          // Best-effort only: ctx.abort() below is the actual backstop.
+        }
+      }
+      harnessIntervention(ctx, reason);
       ctx.abort();
     }
   });

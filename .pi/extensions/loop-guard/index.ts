@@ -4,6 +4,7 @@ import {
   buildLoopCorrectionMessage,
   buildStepSignature,
   detectLoop,
+  detectToolCallLoop,
   loopTierFor,
   type StepSignature,
 } from "../_shared/loop-signature.ts";
@@ -27,8 +28,10 @@ import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 // _shared/loop-signature.ts: thinking is fuzzy (char-bigram Jaccard ≥
 // 0.85 — survives small-model paraphrasing), the tool-call part is EXACT
 // (name + stable-stringified arguments — similar thinking alone can never
-// fire). A hit requires ≥2 full repetitions (p=1: same step ×2; p=2:
-// A-B-A-B).
+// fire). If the full comparator does not fire because the model keeps
+// paraphrasing its thinking, an exact non-empty tool-call-only fallback
+// catches the same runaway rhythm. A hit requires ≥2 full repetitions
+// (p=1: same step ×2; p=2: A-B-A-B).
 //
 // Escalation (confirmations are consumer-owned state, reset whenever the
 // detector's window is):
@@ -146,7 +149,11 @@ export default function (pi: ExtensionAPI) {
     recent.push(buildStepSignature(content));
     if (recent.length > MAX_RECENT) recent.shift();
 
-    const period = detectLoop(recent);
+    // Prefer the full step comparator. The call-only fallback is important
+    // for small models that keep changing (or paraphrasing) their reasoning
+    // while repeatedly issuing the identical call; without it those runs can
+    // continue until the turn cap.
+    const period = detectLoop(recent) ?? detectToolCallLoop(recent);
     if (period === null) {
       // No rhythm yet — a clean turn also breaks any pending
       // confirmation streak (tier 1 fired, the model changed approach).
