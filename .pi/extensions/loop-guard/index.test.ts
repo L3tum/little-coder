@@ -190,6 +190,81 @@ describe("loop-guard extension behavior", () => {
     expect(ctx.abort).not.toHaveBeenCalled();
   });
 
+  it("detects repeated same-offset reads in a child and preserves them across compaction", async () => {
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    extension(pi);
+    const turnEnd = handlers.get("turn_end")[0];
+    const readAt = (limit: number) =>
+      stepEvent({
+        thinking: `inspect the same chunk with limit ${limit}`,
+        calls: [{ name: "read", args: { path: "a", offset: 1, limit } }],
+      });
+
+    for (const limit of [100, 130, 160]) {
+      await fire(turnEnd, readAt(limit));
+    }
+    expect(sendUserMessage).not.toHaveBeenCalled();
+
+    // Child compaction must not erase the three-read evidence window.
+    await handlers.get("session_compact")[0]({ type: "session_compact" });
+    const ctx = await fire(turnEnd, readAt(190));
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(sendUserMessage.mock.calls[0][0]).toContain(
+      "same file at the same offset",
+    );
+    expect(ctx.abort).not.toHaveBeenCalled();
+
+    // Other calls may separate two reads; they must not discard the pending
+    // confirmation while the read evidence is still inside its window.
+    const cleanCtx = await fire(
+      turnEnd,
+      stepEvent({
+        thinking: "inspect a different file instead",
+        calls: [{ name: "grep", args: { pattern: "unique-next-step" } }],
+      }),
+    );
+    expect(cleanCtx.abort).not.toHaveBeenCalled();
+
+    const writeSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    const ctx2 = await fire(turnEnd, readAt(220));
+    expect(ctx2.abort).toHaveBeenCalledTimes(1);
+    writeSpy.mockRestore();
+  });
+
+  it("parent compaction clears repeated-read evidence", async () => {
+    extension(pi);
+    const turnEnd = handlers.get("turn_end")[0];
+    const readAt = (limit: number) =>
+      stepEvent({
+        thinking: `inspect the same chunk with limit ${limit}`,
+        calls: [{ name: "read", args: { path: "a", offset: 1, limit } }],
+      });
+    for (const limit of [100, 130, 160]) {
+      await fire(turnEnd, readAt(limit));
+    }
+    await handlers.get("session_compact")[0]({ type: "session_compact" });
+    await fire(turnEnd, readAt(190));
+    expect(sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it("does not fire for ordinary forward read pagination", async () => {
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    extension(pi);
+    const turnEnd = handlers.get("turn_end")[0];
+    for (const offset of [1, 101, 201, 301]) {
+      await fire(
+        turnEnd,
+        stepEvent({
+          thinking: `read the next chunk at ${offset}`,
+          calls: [{ name: "read", args: { path: "a", offset, limit: 100 } }],
+        }),
+      );
+    }
+    expect(sendUserMessage).not.toHaveBeenCalled();
+  });
+
   it("tier 2: still looping after the nudge aborts — and does not re-fire", async () => {
     process.env.LITTLE_CODER_SUBAGENT = "1";
     const order: string[] = [];

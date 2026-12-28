@@ -2,10 +2,14 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   buildLoopAbortReason,
   buildLoopCorrectionMessage,
+  buildReadPaginationStep,
   buildStepSignature,
   detectLoop,
+  detectReadPaginationLoop,
   detectToolCallLoop,
   loopTierFor,
+  LOOP_READ_WINDOW,
+  type ReadPaginationStep,
   type StepSignature,
 } from "../_shared/loop-signature.ts";
 import { harnessIntervention } from "../_shared/intervention.ts";
@@ -24,17 +28,21 @@ import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 // One assistant message is exactly one step, and pi's turn_end event
 // delivers the full step (message.content = thinking + text + tool calls),
 // so each completed turn_end feeds one signature into the rolling window
-// (last 4, consumer-owned). The pure detection lives in
+// (last 4, consumer-owned) and a compact read-identity history (last 256).
+// The pure detection lives in
 // _shared/loop-signature.ts: thinking is fuzzy (char-bigram Jaccard ≥
 // 0.85 — survives small-model paraphrasing), the tool-call part is EXACT
 // (name + stable-stringified arguments — similar thinking alone can never
 // fire). If the full comparator does not fire because the model keeps
 // paraphrasing its thinking, an exact non-empty tool-call-only fallback
-// catches the same runaway rhythm. A hit requires ≥2 full repetitions
-// (p=1: same step ×2; p=2: A-B-A-B).
+// catches the same runaway rhythm. A rhythm hit requires ≥2 full repetitions
+// (p=1: same step ×2; p=2: A-B-A-B). A separate repeated-read fallback catches
+// the common pagination failure: four reads of the same path and offset in a
+// 256-turn window, even when only `limit` changes. Forward pagination (a new
+// offset each time) does not match, and a file edit starts a fresh read segment.
 //
-// Escalation (confirmations are consumer-owned state, reset whenever the
-// detector's window is):
+// Escalation (confirmations are consumer-owned state; a clean rhythm turn
+// clears them, while a pending read confirmation expires with its window):
 //   1st confirmation → tier 1: steer a correction (polled by the agent
 //      loop before the next response — lands mid-run)
 //   2nd confirmation → tier 2: stop the run (ctx.abort). In subagent
@@ -59,7 +67,12 @@ const MAX_RECENT = 4;
 // per-extension jiti instances cannot diverge on shared mutable logic).
 // Pi loads a fresh extension instance per session, so this is session-scoped.
 let recent: StepSignature[] = [];
+// The repeated-read detector needs a longer history, but stores only compact
+// read identities rather than retaining every full signature/argument payload.
+let paginationRecent: ReadPaginationStep[] = [];
 let confirmations = 0;
+let lastDetection: "rhythm" | "pagination" | null = null;
+let paginationCleanTurns = 0;
 let loopAborted = false;
 // De-spam flag for the fail-open console.error: once per session.
 let failOpenNotified = false;
@@ -101,18 +114,28 @@ function isLoopDetectionEnabled(cwd?: string): boolean {
 export default function (pi: ExtensionAPI) {
   const reset = () => {
     recent = [];
+    paginationRecent = [];
     confirmations = 0;
+    lastDetection = null;
+    paginationCleanTurns = 0;
     loopAborted = false;
   };
 
-  // session_start / session_compact: the quality-monitor reset points (a
-  // compaction rebuilds context — the pre-compaction window is irrelevant).
-  // before_agent_start: the turn-cap reset point — a fresh agent run starts,
+  // session_start: the quality-monitor reset point for a new session.
+  // session_compact has explicit parent/child behavior below. The
+  // before_agent_start turn-cap reset point means a fresh agent run starts,
   // so ralph-loop main-session rounds can't cross-contaminate (ralph
   // refuses to arm inside subagent children, so in children this fires
   // once per run).
   pi.on("session_start", reset);
-  pi.on("session_compact", reset);
+  pi.on("session_compact", () => {
+    // Compaction is frequent in long-running review children. Preserve the
+    // loop evidence across it there; otherwise a 200-compaction run can
+    // repeatedly erase the very pattern the guard is meant to stop. Parent
+    // sessions retain the original reset-on-compaction behavior.
+    if (process.env.LITTLE_CODER_SUBAGENT === "1") return;
+    reset();
+  });
   pi.on("before_agent_start", reset);
 
   pi.on("turn_end", async (event, ctx) => {
@@ -134,34 +157,60 @@ export default function (pi: ExtensionAPI) {
       stopReason === "error"
     ) {
       recent = [];
+      paginationRecent = [];
       confirmations = 0;
+      lastDetection = null;
+      paginationCleanTurns = 0;
       return;
     }
 
     // Per-turn off-switch (settings are re-read fresh on every call).
     if (!isLoopDetectionEnabled(ctx?.sessionManager?.getCwd?.())) {
       recent = [];
+      paginationRecent = [];
       confirmations = 0;
+      lastDetection = null;
+      paginationCleanTurns = 0;
       return;
     }
 
     const content = Array.isArray(message.content) ? message.content : [];
-    recent.push(buildStepSignature(content));
+    const signature = buildStepSignature(content);
+    recent.push(signature);
     if (recent.length > MAX_RECENT) recent.shift();
+    paginationRecent.push(buildReadPaginationStep(signature));
+    if (paginationRecent.length > LOOP_READ_WINDOW) {
+      paginationRecent.shift();
+    }
 
     // Prefer the full step comparator. The call-only fallback is important
     // for small models that keep changing (or paraphrasing) their reasoning
     // while repeatedly issuing the identical call; without it those runs can
-    // continue until the turn cap.
+    // continue until the turn cap. The pagination fallback covers the other
+    // common small-model loop: rereading the same offset with a new limit.
     const period = detectLoop(recent) ?? detectToolCallLoop(recent);
-    if (period === null) {
-      // No rhythm yet — a clean turn also breaks any pending
-      // confirmation streak (tier 1 fired, the model changed approach).
+    const paginationLoop =
+      period === null && detectReadPaginationLoop(paginationRecent);
+    if (period === null && !paginationLoop) {
+      // A rhythm is broken immediately by a clean turn. For a repeated-read
+      // loop, other calls often separate two reads, so retain the pending
+      // confirmation only while its rolling evidence window is still active.
+      if (lastDetection === "pagination") {
+        paginationCleanTurns += 1;
+        if (paginationCleanTurns < LOOP_READ_WINDOW) return;
+      }
       confirmations = 0;
+      lastDetection = null;
+      paginationCleanTurns = 0;
       return;
     }
     if (loopAborted) return;
 
+    const detectionKind = period === null ? "pagination" : "rhythm";
+    if (lastDetection !== detectionKind) confirmations = 0;
+    lastDetection = detectionKind;
+    paginationCleanTurns = 0;
+    const reportedPeriod = period ?? 1;
     confirmations += 1;
     if (loopTierFor(confirmations) === "steer") {
       harnessIntervention(
@@ -172,9 +221,10 @@ export default function (pi: ExtensionAPI) {
         // "steer" is polled by the agent loop before the next response, so
         // the nudge lands mid-run (issue #16's "followUp" parked it until
         // the next user input — too late).
-        pi.sendUserMessage(buildLoopCorrectionMessage(period), {
-          deliverAs: "steer",
-        });
+        pi.sendUserMessage(
+          buildLoopCorrectionMessage(reportedPeriod, paginationLoop),
+          { deliverAs: "steer" },
+        );
       } catch (err) {
         // Documented limitation (inherited from quality-monitor /
         // token-limit-guard): pi's ExtensionAPI sendUserMessage throws
@@ -205,16 +255,26 @@ export default function (pi: ExtensionAPI) {
         process.stdout.write(
           `${JSON.stringify({
             type: "loop_guard_abort",
-            reason: buildLoopAbortReason(period, confirmations),
+            reason: buildLoopAbortReason(
+              reportedPeriod,
+              confirmations,
+              paginationLoop,
+            ),
           })}\n`,
         );
       } catch {
         /* best-effort — the abort below still lands */
       }
     }
+    const loopDescription = paginationLoop
+      ? "repeating the same read at the same offset"
+      : "repeating the same step";
+    const rhythmDescription = paginationLoop
+      ? "repeated-read rhythm"
+      : `period-${reportedPeriod} rhythm`;
     harnessIntervention(
       ctx,
-      `the model is still repeating the same step after the correction (period-${period} rhythm, ${confirmations} confirmations) — stopping the run.`,
+      `the model is still ${loopDescription} after the correction (${rhythmDescription}, ${confirmations} confirmations) — stopping the run.`,
     );
     ctx.abort();
   });

@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
   LOOP_FUZZY_THRESHOLD,
+  LOOP_READ_REPETITIONS,
+  LOOP_READ_WINDOW,
   buildLoopAbortReason,
   buildLoopCorrectionMessage,
+  buildReadPaginationStep,
   buildStepSignature,
   detectLoop,
+  detectReadPaginationLoop,
   detectToolCallLoop,
+  type ReadPaginationStep,
   fuzzySimilar,
   loopTierFor,
   normalizeThinking,
@@ -364,6 +369,84 @@ describe("detectToolCallLoop", () => {
   });
 });
 
+describe("detectReadPaginationLoop", () => {
+  const readStep = (path = "a", offset = 1, limit = 100): ReadPaginationStep =>
+    buildReadPaginationStep(
+      buildStepSignature([call("read", { path, offset, limit })]),
+    );
+  const editStep = (path = "a"): ReadPaginationStep =>
+    buildReadPaginationStep(buildStepSignature([call("edit", { path })]));
+  const emptyStep = (): ReadPaginationStep => ({ reads: [], edited: false });
+
+  it("fires when the same path and offset are read four times with changing limits", () => {
+    const steps = [100, 130, 160, 190].map((limit) => readStep("a", 1, limit));
+    expect(LOOP_READ_REPETITIONS).toBe(4);
+    expect(detectReadPaginationLoop(steps)).toBe(true);
+  });
+
+  it("does not mistake forward pagination for a loop", () => {
+    const steps = [1, 101, 201, 301].map((offset) =>
+      readStep("a", offset, 100),
+    );
+    expect(detectReadPaginationLoop(steps)).toBe(false);
+  });
+
+  it("does not match different paths", () => {
+    const steps = ["a", "b", "c", "d"].map((path) => readStep(path));
+    expect(detectReadPaginationLoop(steps)).toBe(false);
+  });
+
+  it("starts a fresh active segment after a file edit", () => {
+    const steps = [
+      readStep("a", 1, 100),
+      readStep("a", 1, 120),
+      editStep("a"),
+      readStep("a", 1, 140),
+      readStep("a", 1, 160),
+    ];
+    expect(detectReadPaginationLoop(steps)).toBe(false);
+    steps.push(readStep("a", 1, 180), readStep("a", 1, 200));
+    expect(detectReadPaginationLoop(steps)).toBe(true);
+  });
+
+  it("expires occurrences outside the bounded window", () => {
+    const steps: ReadPaginationStep[] = [readStep("a")];
+    for (let i = 1; i < LOOP_READ_WINDOW; i++) steps.push(emptyStep());
+    steps.push(
+      readStep("a", 1, 120),
+      readStep("a", 1, 140),
+      readStep("a", 1, 160),
+    );
+    expect(detectReadPaginationLoop(steps)).toBe(false);
+    steps.push(readStep("a", 1, 180));
+    expect(detectReadPaginationLoop(steps)).toBe(true);
+  });
+
+  it("does not keep firing when the current step makes no read", () => {
+    const steps = [
+      readStep("a"),
+      readStep("a", 1, 120),
+      readStep("a", 1, 140),
+      readStep("a", 1, 160),
+      emptyStep(),
+    ];
+    expect(detectReadPaginationLoop(steps)).toBe(false);
+  });
+
+  it("ignores malformed serialized call identities", () => {
+    const malformed = buildReadPaginationStep({
+      thinking: "",
+      redacted: false,
+      calls: "not-a-call",
+      text: "",
+    });
+    expect(malformed).toEqual({ reads: [], edited: false });
+    expect(
+      detectReadPaginationLoop([malformed, malformed, malformed, malformed]),
+    ).toBe(false);
+  });
+});
+
 describe("loopTierFor", () => {
   it("1 confirmation → steer", () => {
     expect(loopTierFor(1)).toBe("steer");
@@ -395,5 +478,13 @@ describe("messages", () => {
     expect(reason).toContain("period-2");
     expect(reason).toContain("2 times in a row");
     expect(reason).toContain("correction nudge");
+  });
+  it("pagination correction and abort reasons describe repeated reads", () => {
+    expect(buildLoopCorrectionMessage(1, true)).toContain(
+      "same file at the same offset",
+    );
+    expect(buildLoopAbortReason(1, 2, true)).toContain(
+      "repeated reads of the same file at the same offset",
+    );
   });
 });

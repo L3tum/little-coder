@@ -17,6 +17,11 @@
 // tool call does not. `detectToolCallLoop` looks only at non-empty exact
 // call signatures; it never treats two text-only steps as a loop.
 //
+// A third, read-only fallback handles changing `limit` values: it tracks
+// read(path, offset) identities in a separate bounded history, ignoring the
+// limit and resetting at file edits. This catches repeated same-chunk reads
+// without confusing normal forward pagination with a loop.
+//
 // State lives in the CONSUMER (loop-guard owns the rolling window + its
 // resets, matching the quality-monitor / length-stop-loop convention) —
 // _shared stays stateless so per-extension jiti instances can't diverge.
@@ -50,6 +55,134 @@ export interface StepSignature {
   calls: string;
   /** Normalized text of the step's text parts; "" when the step has none. */
   text: string;
+}
+
+/**
+ * Number of assistant turns retained by the repeated-read detector. This is
+ * deliberately separate from the four-step rhythm window: long-running
+ * review agents often make several different calls between two reads of the
+ * same chunk.
+ */
+export const LOOP_READ_WINDOW = 256;
+
+/** Repeated reads required before the pagination loop is confirmed. */
+export const LOOP_READ_REPETITIONS = 4;
+
+/**
+ * A memory-bounded, read-only view of one assistant step for the
+ * repeated-read detector. Full StepSignatures retain thinking and arbitrary
+ * tool arguments; this view retains only stable read identities and whether
+ * the step edited a file.
+ */
+export interface ReadPaginationStep {
+  /** Stable identities for read(path, offset); limit is intentionally omitted. */
+  reads: string[];
+  /** True when the step contains a file-writing/editing tool call. */
+  edited: boolean;
+}
+
+interface ParsedToolCall {
+  name: string;
+  args: Record<string, unknown>;
+}
+
+/**
+ * Decode the NUL-separated call representation in StepSignature.calls.
+ * Malformed or hand-built signatures are ignored rather than throwing: loop
+ * detection must never break the agent's turn pipeline.
+ */
+function parseToolCalls(calls: string): ParsedToolCall[] {
+  if (!calls) return [];
+  const parts = calls.split("\u0000");
+  if (parts.length % 2 !== 0) return [];
+  const out: ParsedToolCall[] = [];
+  try {
+    for (let i = 0; i < parts.length; i += 2) {
+      const name: unknown = JSON.parse(parts[i]);
+      const args: unknown = JSON.parse(parts[i + 1]);
+      if (
+        typeof name !== "string" ||
+        !args ||
+        typeof args !== "object" ||
+        Array.isArray(args)
+      ) {
+        return [];
+      }
+      out.push({ name, args: args as Record<string, unknown> });
+    }
+  } catch {
+    return [];
+  }
+  return out;
+}
+
+/**
+ * Project a full step signature into the lightweight repeated-read view.
+ * Read identity includes path and offset, but not limit. Thus a model that
+ * advances through a file (offset 1, 101, 201, …) is not mistaken for a
+ * loop, while repeatedly asking for the same chunk with a different limit
+ * is visible to the detector.
+ */
+export function buildReadPaginationStep(
+  signature: StepSignature,
+): ReadPaginationStep {
+  const reads: string[] = [];
+  let edited = false;
+  for (const call of parseToolCalls(signature.calls)) {
+    const name = call.name.toLowerCase();
+    if (["edit", "write", "delete", "apply_patch"].includes(name)) {
+      edited = true;
+    }
+    if (name !== "read") continue;
+    const path =
+      typeof call.args.path === "string"
+        ? call.args.path
+        : typeof call.args.file_path === "string"
+          ? call.args.file_path
+          : typeof call.args.filePath === "string"
+            ? call.args.filePath
+            : null;
+    if (!path) continue;
+    const offset =
+      typeof call.args.offset === "number" && Number.isFinite(call.args.offset)
+        ? call.args.offset
+        : 1;
+    reads.push(stableStringify([path, offset]));
+  }
+  return { reads, edited };
+}
+
+/**
+ * Detect repeated reads of the same file at the same offset in a rolling
+ * window. The current step must contain one of the repeated read identities;
+ * old occurrences alone cannot keep firing after the model changes approach.
+ * A write/edit/delete starts a fresh active segment, so normal inspect-after-
+ * edit retries do not inherit pre-edit repetitions.
+ */
+export function detectReadPaginationLoop(
+  recent: ReadPaginationStep[],
+): boolean {
+  const window = recent.slice(-LOOP_READ_WINDOW);
+  if (window.length < LOOP_READ_REPETITIONS) return false;
+
+  let activeStart = 0;
+  for (let i = 0; i < window.length; i++) {
+    if (window[i].edited) activeStart = i + 1;
+  }
+
+  const current = window[window.length - 1];
+  if (current.reads.length === 0) return false;
+  const currentReads = new Set(current.reads);
+  const counts = new Map<string, number>();
+  for (let i = activeStart; i < window.length; i++) {
+    for (const key of window[i].reads) {
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+  }
+  for (const key of currentReads) {
+    if ((counts.get(key) ?? 0) >= LOOP_READ_REPETITIONS) return true;
+  }
+  return false;
 }
 
 /**
@@ -222,9 +355,13 @@ export function loopTierFor(confirmations: number): LoopTier {
  * sendUserMessage({ deliverAs: "steer" }). Tells it exactly what is
  * repeating and that repeating the step will not produce new information.
  */
-export function buildLoopCorrectionMessage(period: 1 | 2): string {
-  const what =
-    period === 1
+export function buildLoopCorrectionMessage(
+  period: 1 | 2,
+  paginationLoop = false,
+): string {
+  const what = paginationLoop
+    ? `you have read the same file at the same offset ${LOOP_READ_REPETITIONS} times in the recent window (the read limit may change between attempts) without making progress`
+    : period === 1
       ? "you have repeated the exact same step twice in a row (same tool call with the same arguments; thinking may be paraphrased)"
       : "you are cycling between the same two steps (A, B, A, B) with no progress";
   return (
@@ -245,7 +382,16 @@ export function buildLoopCorrectionMessage(period: 1 | 2): string {
 export function buildLoopAbortReason(
   period: 1 | 2,
   confirmations: number,
+  paginationLoop = false,
 ): string {
+  if (paginationLoop) {
+    return (
+      `loop detected: repeated reads of the same file at the same offset ` +
+      `${confirmations} times despite a correction nudge — aborted to stop ` +
+      "burning turns. Re-delegate with a different approach (advance the " +
+      "read offset or use a different tool), not the same read."
+    );
+  }
   return (
     `loop detected: repeated the same step ${confirmations} times in a row ` +
     `(period-${period} think→tool-call rhythm) despite a correction nudge — ` +
