@@ -82,6 +82,10 @@ import {
   effectiveMaxConcurrency,
   MAX_QUEUE_WAIT_MS,
 } from "../_shared/concurrency.mjs";
+import {
+  awayDangerousNote,
+  getAwayModeForContext,
+} from "../_shared/away-state.mjs";
 import { createTrailingThrottle } from "../_shared/throttle.mjs";
 import {
   type RenderTheme,
@@ -1040,11 +1044,19 @@ Use --spawn from a parent session, or re-run with the subagent tool (preventCycl
       const projectAgents = discovery.agents.filter(
         (agent) => agent.source === "project",
       );
-      projectAgentsTrustedForPrompt = await confirmProjectAgentsIfNeeded(
-        projectAgents,
-        discoveredProjectAgentsDir,
-        ctx,
-      );
+      const awayMode = getAwayModeForContext(ctx);
+      if (awayMode !== null) {
+        // Project-agent trust is a security grant, not an autonomy
+        // decision: while away, never open the trust confirm and never
+        // auto-trust repository-controlled code.
+        ctx.ui?.notify?.(awayDangerousNote({ mode: awayMode }), "warning");
+      } else {
+        projectAgentsTrustedForPrompt = await confirmProjectAgentsIfNeeded(
+          projectAgents,
+          discoveredProjectAgentsDir,
+          ctx,
+        );
+      }
     }
     discoveredAgents = applySubagentOverrides(discovery.agents);
 
@@ -1221,6 +1233,15 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
         if (requestedProjectAgents.length > 0 && !projectAgentsTrusted) {
           const names = requestedProjectAgents.map((a) => a.name).join(", ");
           const dir = discovery.projectAgentsDir ?? "(unknown)";
+          const awayMode = getAwayModeForContext(ctx);
+          if (awayMode !== null) {
+            const note = awayDangerousNote({ mode: awayMode });
+            return {
+              content: [{ type: "text", text: note }],
+              details: makeDetails(hasTasks ? "parallel" : "single")([]),
+              isError: true,
+            };
+          }
           if (params.confirmProjectAgents === false) {
             return {
               content: [

@@ -96,6 +96,10 @@ import {
   emitDelegationWait,
 } from "../_shared/delegation-timing.ts";
 import { runCodeNode, type CodeNodeCtx } from "./code-sandbox.js";
+import {
+  awayDangerousNote,
+  getAwayModeForContext,
+} from "../_shared/away-state.mjs";
 
 // ---------------------------------------------------------------------------
 // Document / node / edge types (the validated workflow's typed view)
@@ -1180,6 +1184,12 @@ export async function executeWorkflow(
       return { ok: false, status: "failed", runId, error: message };
     }
     if (!areProjectAgentsTrusted(readSettings(), projectAgentsDir)) {
+      const awayMode = getAwayModeForContext(ctx);
+      if (awayMode !== null) {
+        const message = awayDangerousNote({ mode: awayMode });
+        notify(message, "error");
+        return { ok: false, status: "failed", runId, error: message };
+      }
       const approved =
         typeof ctx.ui?.confirm === "function"
           ? await ctx.ui.confirm(

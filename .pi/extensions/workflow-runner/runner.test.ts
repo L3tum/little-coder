@@ -27,6 +27,7 @@ import {
 } from "./runner.js";
 import { readPhaseOutput, readRunState } from "../_shared/delegation-log.js";
 import { until } from "../_shared/until.ts";
+import { resetAwayState, setAwayMode } from "../_shared/away-state.mjs";
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -369,6 +370,7 @@ beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "wf-runner-"));
 });
 afterEach(() => {
+  resetAwayState();
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -1374,6 +1376,42 @@ describe("executeWorkflow — project-agent trust gate", () => {
     expect(saved.little_coder?.trusted_project_agent_dirs).toContain(
       agentDirOf(proj),
     );
+  });
+
+  it("away mode suppresses the project-agent trust prompt and fails closed", async () => {
+    const proj = projectAgent("proj-agent-away", "away");
+    const { pi } = makePi();
+    let calls = 0;
+    let confirms = 0;
+    const runAgentFn = async (): Promise<SingleResult> => {
+      calls += 1;
+      return fakeResult("done");
+    };
+    const ctx = makeCtx({
+      confirm: async () => {
+        confirms += 1;
+        return true;
+      },
+    }) as any;
+    ctx.sessionManager = { getSessionId: () => "workflow-away-session" };
+    setAwayMode("workflow-away-session", "pass");
+    const res = await executeWorkflow({
+      pi,
+      ctx,
+      name: agentDoc(proj.name).name,
+      doc: agentDoc(proj.name),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [proj],
+      runAgentFn,
+      runKey: "t-trust-away",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("/away");
+    expect(confirms).toBe(0);
+    expect(calls).toBe(0);
   });
 
   it("untrusted + declined → failed, no node executed, settings unchanged", async () => {

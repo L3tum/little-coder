@@ -17,6 +17,10 @@ import { playCue, readAudioCluesSettings } from "../_shared/audio-cues.ts";
 // in-flight call as "blocked on a human" for the duration of the prompt,
 // so limits stop counting against it.
 import { beginHumanWait, endHumanWait } from "../_shared/human-wait.mjs";
+// /away is shared with the permission gate: no security confirm may open
+// while the user is away. The gate handles the ordinary bash decision; this
+// layer handles its independent destructive/protected-path confirmations.
+import { awayDangerousNote, getAwayMode } from "../_shared/away-state.mjs";
 // Shared security-policy resolution (little_coder.security.*): the
 // per-prefix policies (the unified home of the old bash_allow allowlist)
 // and the per-path policies consulted by the shell-write (H1) block and
@@ -4151,13 +4155,22 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  /** Turn a declined confirm into the right reason while /away is active. */
+  const deniedReason = (ctx: ExtensionContext, interactiveReason: string) => {
+    const awayMode = getAwayMode(sessionIdOf(ctx));
+    return awayMode === null
+      ? interactiveReason
+      : awayDangerousNote({ mode: awayMode });
+  };
+
   /**
    * The single human checkpoint used by EVERY confirm in this extension:
    * the attention cue first (TUI only, never throws), then the confirm
    * wrapped in a beginHumanWait/endHumanWait bracket (try/finally) so the
    * in-flight tool call counts as "blocked on a human" for exactly the
    * duration of the prompt. Fail-closed: a thrown or cancelled confirm
-   * resolves to false (the caller then blocks).
+   * resolves to false (the caller then blocks). While /away is active the
+   * confirm never opens; the caller blocks with the away note instead.
    */
   async function askHuman(
     ctx: ExtensionContext,
@@ -4165,6 +4178,7 @@ export default function (pi: ExtensionAPI) {
     title: string,
     message: string,
   ): Promise<boolean> {
+    if (getAwayMode(sessionIdOf(ctx)) !== null) return false;
     playAttentionCue(cwdOf(ctx), ctx);
     const waitId = toolCallId ?? `security-${Date.now()}`;
     beginHumanWait(waitId);
@@ -4508,7 +4522,10 @@ export default function (pi: ExtensionAPI) {
         if (!ok)
           return {
             block: true,
-            reason: `security prefix policy 'ask' (source: ${prefix.source}) denied by user`,
+            reason: deniedReason(
+              ctx,
+              `security prefix policy 'ask' (source: ${prefix.source}) denied by user`,
+            ),
           };
       } else if (!gateApproved && prefix.policy === null) {
         // A `find … -exec CMD …` clause runs CMD on every matched file, so
@@ -4560,14 +4577,36 @@ export default function (pi: ExtensionAPI) {
         // scope owner has opted in and the blast radius is /tmp. Every other
         // destructive command, and every /tmp delete under ask/deny, still
         // confirms exactly as before.
+        const dangerousPolicy = sandboxPolicyFor(
+          cwd,
+          sessionId,
+          "dangerous",
+        ).policy;
+        const awayMode = getAwayMode(sessionId);
+        // In pass mode the gate's policy-only decision is the execution
+        // decision: dangerous=allow means no second destructive confirm.
+        // In disable mode an ordinary bash auto-allow still flows, but
+        // accept-all skips that gate, so disable must reject instead of
+        // accidentally turning the security net into an auto-approval.
+        const awayPolicyAllow =
+          awayMode !== null &&
+          dangerousPolicy === "allow" &&
+          (awayMode === "pass" ||
+            process.env.LITTLE_CODER_PERMISSION_MODE !== "accept-all");
         const relaxTmpDelete =
-          sandboxPolicyFor(cwd, sessionId, "dangerous").policy === "allow" &&
-          isPureTmpDeletion(command);
+          dangerousPolicy === "allow" && isPureTmpDeletion(command);
         for (const { pattern, desc } of dangerousCommands) {
           if (pattern.test(command)) {
             // A find only confirms when it truly runs something destructive.
             if (desc.startsWith("find") && !findIsDestructive(command))
               continue;
+            if (awayMode !== null) {
+              if (awayPolicyAllow) break;
+              return {
+                block: true,
+                reason: awayDangerousNote({ mode: awayMode }),
+              };
+            }
             // A provably /tmp delete is exactly the recursive `rm -rf` /
             // `find -delete` this relaxation covers; no other destructive
             // pattern (sudo, mkfs, git clean, …) may be skipped on its basis.
@@ -4587,7 +4626,11 @@ export default function (pi: ExtensionAPI) {
               `Dangerous command: ${desc}`,
               command,
             );
-            if (!ok) return { block: true, reason: `Blocked ${desc} by user` };
+            if (!ok)
+              return {
+                block: true,
+                reason: deniedReason(ctx, `Blocked ${desc} by user`),
+              };
             break;
           }
         }
@@ -4633,7 +4676,10 @@ export default function (pi: ExtensionAPI) {
           if (!ok)
             return {
               block: true,
-              reason: `user blocked ${toolName} write to ${target} (security policy 'ask')`,
+              reason: deniedReason(
+                ctx,
+                `user blocked ${toolName} write to ${target} (security policy 'ask')`,
+              ),
             };
         }
         continue;
@@ -4759,7 +4805,10 @@ export default function (pi: ExtensionAPI) {
         if (!ok)
           return {
             block: true,
-            reason: `User blocked ${verb} to ${filePath} (security policy 'ask')`,
+            reason: deniedReason(
+              ctx,
+              `User blocked ${verb} to ${filePath} (security policy 'ask')`,
+            ),
           };
         return undefined;
       }
@@ -4783,7 +4832,10 @@ export default function (pi: ExtensionAPI) {
             `Are you sure you want to ${verb === "delete" ? "delete" : "modify"} ${filePath}?`,
           );
           if (!ok)
-            return { block: true, reason: `User blocked ${verb} to ${desc}` };
+            return {
+              block: true,
+              reason: deniedReason(ctx, `User blocked ${verb} to ${desc}`),
+            };
           break;
         }
       }

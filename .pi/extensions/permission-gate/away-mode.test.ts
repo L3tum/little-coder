@@ -34,6 +34,7 @@ describe("permission-gate /away conversions", () => {
   let extension: (pi: any) => void;
   let pi: any;
   let handlers: Map<string, any[]>;
+  let commands: Map<string, any>;
   let tools: Record<string, any>;
   let agentDir: string;
   let pkgRoot: string;
@@ -113,12 +114,15 @@ describe("permission-gate /away conversions", () => {
     mod.clearBashAllowCache();
 
     handlers = new Map();
+    commands = new Map();
     tools = {};
     pi = {
       on: vi.fn((event: string, handler: any) => {
         handlers.set(event, [...(handlers.get(event) ?? []), handler]);
       }),
-      registerCommand: vi.fn(),
+      registerCommand: vi.fn((name: string, definition: any) => {
+        commands.set(name, definition);
+      }),
       registerTool: vi.fn((tool: any) => {
         tools[tool.name] = tool;
       }),
@@ -162,6 +166,11 @@ describe("permission-gate /away conversions", () => {
     return toolCall({ toolName: "bash", input: { command } }, ctx);
   }
 
+  async function fireExternalRead(path: string, ctx: any) {
+    const toolCall = handlers.get("tool_call")![0];
+    return toolCall({ toolName: "read", input: { path } }, ctx);
+  }
+
   async function fireDangerousTool(command: string, ctx: any) {
     return tools.dangerous_tool.execute(
       `tc-${Math.random().toString(36).slice(2)}`,
@@ -202,6 +211,26 @@ describe("permission-gate /away conversions", () => {
       );
     });
   }
+
+  it("away modes suppress the external-workspace ask without opening a confirm", async () => {
+    extension(pi);
+    const workspaceCommand = commands.get("workspace-permissions")!.handler;
+    const ctx = makeCtx();
+    await workspaceCommand("ask", ctx);
+    // /tmp itself is an allowed read root; the parent root is outside both
+    // the workspace and the default /tmp exemption.
+    const outside = join(tmpdir(), "..", `pgaway-away-external-${Date.now()}`);
+
+    for (const mode of ["pass", "disable"] as AwayMode[]) {
+      setAwayMode("away-gate-session", mode);
+      const result = await fireExternalRead(outside, ctx);
+      expect(result).toMatchObject({
+        block: true,
+        reason: expect.stringContaining("/away"),
+      });
+    }
+    expect(ctx.ui.confirm).not.toHaveBeenCalled();
+  });
 
   it("away pass + `dangerous: allow`: bash keeps its ordinary auto-allow", async () => {
     extension(pi);

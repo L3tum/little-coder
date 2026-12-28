@@ -1,27 +1,30 @@
-// Per-session "the user is away" mode for the interactive tools.
+// Per-session "the user is away" mode for autonomous human prompts.
 //
 // /away (see ../away/index.ts) records that the human has stepped away from
-// the machine, after which NO interactive prompt can ever be answered. The
+// the machine, after which NO autonomous prompt can ever be answered. The
 // mode is stored HERE — a tiny in-process, in-memory map — because every
 // consumer runs in the same pi process as the command that set it: the away
-// extension's `tool_call` gate (ask_user, plannotator_submit_plan) and the
-// permission gate's two prompt paths (the bash-gate "ask" confirm and
-// dangerous_tool's "Dangerous Command, Execute?" select). Unlike
+// extension's `tool_call` gate (ask_user, plannotator_submit_plan), the
+// permission gate's bash/dangerous-tool paths, security's independent
+// destructive/protected-path confirmations, external-workspace access, and
+// subagent/workflow project-agent trust confirmations. Unlike
 // dangerous-calls.mjs there is nothing for the fleet web UI to read — an
 // away flag is a per-process stance, deliberately not persisted, and a
 // restart (or a fresh session) starts interactive again.
 //
 // Two modes (spec):
-//   "disable" — every interactive tool (ask_user, plannotator_submit_plan,
-//               the dangerous prompt channel) is REJECTED with a short note
-//               that the user is away. Even the `dangerous: allow` sandbox
-//               policy does not loosen this; only the bash gate's ordinary
-//               pre-approved paths keep running.
+//   "disable" — autonomous tools and dangerous prompt channels are REJECTED
+//               with a short note that the user is away. Even the
+//               `dangerous: allow` sandbox policy does not loosen the
+//               dangerous-tool path; only ordinary pre-approved bash keeps
+//               running.
 //   "pass"    — the default. Dangerous execution is decided POLICY-ONLY:
 //               dangerous-scope commands run when the sandbox policy is
 //               `allow` (the same auto-allow the policy already grants) and
 //               are REJECTED whenever it is `ask`/`deny` (the prompt simply
-//               never opens). ask_user and plannotator_submit_plan are
+//               never opens). Independent security, workspace and trust
+//               confirmations are suppressed as well; hard protected paths
+//               remain blocked. ask_user and plannotator_submit_plan are
 //               rejected with a note telling the agent to decide by itself
 //               with the autonomy it has — and to prefer ask_advisor when an
 //               advisor model is configured.
@@ -92,6 +95,23 @@ export function setAwayMode(sessionId, mode) {
 export function getAwayMode(sessionId) {
   if (typeof sessionId !== "string" || sessionId === "") return null;
   return modesBySession().get(sessionId) ?? null;
+}
+
+/**
+ * Context-friendly away lookup for extensions whose tool handler does not
+ * otherwise need a session id. A missing/throwing sessionManager means
+ * interactive (the existing fail-open behavior for unknown session state).
+ */
+export function getAwayModeForContext(ctx) {
+  try {
+    const manager = ctx?.sessionManager;
+    const getSessionId = manager?.getSessionId;
+    const sessionId =
+      typeof getSessionId === "function" ? getSessionId.call(manager) : null;
+    return getAwayMode(typeof sessionId === "string" ? sessionId : null);
+  } catch {
+    return null;
+  }
 }
 
 /** Forget a session's mode (session shutdown hook / test isolation). */

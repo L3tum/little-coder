@@ -6,6 +6,7 @@ import {
   awayPlanSubmitNote,
   clearAwayMode,
   getAwayMode,
+  getAwayModeForContext,
   isAwayMode,
   resetAwayState,
   setAdvisorConfiguredProbe,
@@ -51,6 +52,25 @@ describe("away-state (shared /away stance)", () => {
     expect(getAwayMode("b")).toBe("disable");
     resetAwayState();
     expect(getAwayMode("b")).toBeNull();
+  });
+
+  it("reads the mode from a tool context and fails open without a session id", () => {
+    setAwayMode("context-session", "pass");
+    expect(
+      getAwayModeForContext({
+        sessionManager: { getSessionId: () => "context-session" },
+      }),
+    ).toBe("pass");
+    expect(getAwayModeForContext({})).toBeNull();
+    expect(
+      getAwayModeForContext({
+        sessionManager: {
+          getSessionId: () => {
+            throw new Error("no session");
+          },
+        },
+      }),
+    ).toBeNull();
   });
 
   it("shares mode and advisor probe with an independently evaluated copy", async () => {

@@ -17,25 +17,29 @@ import {
 // away — /away [disable|pass]: the user is stepping away from the machine,
 // so NOTHING may block on a human answer until they return.
 //
-// The interactive surface of a pi session is three tools:
+// The interactive surfaces include:
 //
 //   ask_user                — the agent asks the user something;
 //   plannotator_submit_plan — the plan waits for the user's approval;
 //   dangerous_tool (+ the bash gate's "ask" prompt) — "Dangerous Command,
-//                             Execute?" before a dangerous-scope command.
+//                             Execute?" before a dangerous-scope command;
+//   security's own destructive/protected-path confirmations;
+//   external-workspace access and project-agent trust confirmations.
 //
-// /away [mode] records a per-session stance for exactly those three. The
-// mode is shared through _shared/away-state.mjs; this extension gates the
-// first two tools on `tool_call`, while the permission-gate extension
-// converts its own two prompt paths (it owns the sandbox policy lookups
-// the decision needs — see its away handling). /away with no argument
-// means the DEFAULT mode, "pass":
+// /away [mode] records a per-session stance for those autonomous prompts.
+// The mode is shared through _shared/away-state.mjs; this extension gates
+// the first two tools on `tool_call`, while the permission-gate extension
+// converts its own prompt paths (it owns the sandbox policy lookups the
+// decision needs — see its away handling). /away with no argument means
+// the DEFAULT mode, "pass":
 //
 //   pass    — dangerous execution is decided by policy only: a command
 //             runs when the sandbox policy is `dangerous: allow` (the
 //             ordinary pre-approval path never prompts anyway) and is
-//             rejected whenever it is `ask`/`deny` — the prompt simply
-//             never opens. ask_user and plannotator_submit_plan are
+//             rejected whenever it is `ask`/`deny` — prompts simply never
+//             open. Independent security, workspace and trust confirmations
+//             are suppressed too; hard protected paths still block.
+//             ask_user and plannotator_submit_plan are
 //             rejected with a note telling the agent to use its autonomy
 //             and decide by itself; when an advisor model is configured
 //             the note also points at ask_advisor (it needs no human).
@@ -70,8 +74,9 @@ function sessionIdOf(ctx: unknown): string | null {
 export default function (pi: ExtensionAPI) {
   pi.registerCommand("away", {
     description:
-      "Step away: gate the interactive tools (ask_user, plannotator_submit_plan, " +
-      "'Dangerous Command, Execute?') so nothing blocks on a human. " +
+      "Step away: gate autonomous prompts (ask_user, plannotator_submit_plan, " +
+      "dangerous commands, security confirmations, workspace access and agent trust) " +
+      "so nothing blocks on a human. " +
       "/away — pass mode (default): dangerous commands run iff the sandbox policy " +
       "is `dangerous: allow` (else rejected, no prompt); ask_user and plan approval " +
       "answer with a note to decide by yourself (and ask_advisor, when configured). " +

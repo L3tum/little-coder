@@ -13,6 +13,9 @@ const AWAY_ENTRY = fileURLToPath(new URL("./index.ts", import.meta.url));
 const PERMISSION_GATE_ENTRY = fileURLToPath(
   new URL("../permission-gate/index.ts", import.meta.url),
 );
+const SECURITY_ENTRY = fileURLToPath(
+  new URL("../security/index.ts", import.meta.url),
+);
 const SESSION = "away-loader-fidelity-session";
 
 async function expectDecision(command: string) {
@@ -74,7 +77,7 @@ describe("/away through the real pi loader", () => {
     for (const key of envKeys.slice(2)) delete process.env[key];
 
     const loaded = await discoverAndLoadExtensions(
-      [AWAY_ENTRY, PERMISSION_GATE_ENTRY],
+      [AWAY_ENTRY, PERMISSION_GATE_ENTRY, SECURITY_ENTRY],
       cwd,
       agentDir,
     );
@@ -85,8 +88,12 @@ describe("/away through the real pi loader", () => {
     const gateExtension = loaded.extensions.find((extension) =>
       extension.path.split(/[\\/]/).includes("permission-gate"),
     );
+    const securityExtension = loaded.extensions.find((extension) =>
+      extension.path.split(/[\\/]/).includes("security"),
+    );
     expect(awayExtension).toBeDefined();
     expect(gateExtension).toBeDefined();
+    expect(securityExtension).toBeDefined();
 
     const select = vi.fn().mockResolvedValue("Yes");
     const ctx: any = {
@@ -144,5 +151,65 @@ describe("/away through the real pi loader", () => {
 
     await awayCommand("off", ctx);
     expect(freshState.getAwayMode(SESSION)).toBeNull();
+
+    // The bash gate and security are separate tool_call handlers. In pass
+    // mode with dangerous=allow, the gate auto-approves; security must not
+    // open its independent recursive-delete confirm on the same call.
+    await awayCommand("pass", ctx);
+    process.env.LITTLE_CODER_SANDBOX_DANGEROUS = "allow";
+    const toolCallExtensions = [
+      awayExtension!,
+      gateExtension!,
+      securityExtension!,
+    ];
+    const fireToolCallInLoadOrder = async (event: any) => {
+      for (const extension of toolCallExtensions) {
+        for (const handler of extension.handlers.get("tool_call") ?? []) {
+          const result = await handler(event, ctx);
+          // pi stops at the first blocking handler; later extensions must
+          // not add a second prompt after that decision.
+          if (result?.block) return result;
+        }
+      }
+      return undefined;
+    };
+    const allowedEvent = {
+      toolName: "bash",
+      input: { command: "rm -rf ./sweep" },
+      toolCallId: "loader-away-allow",
+    };
+    expect(await fireToolCallInLoadOrder(allowedEvent)).toBeUndefined();
+    expect(ctx.ui.confirm).not.toHaveBeenCalled();
+
+    // accept-all skips the gate entirely. Away mode still has to suppress
+    // security's prompt when the policy wants a confirmation.
+    process.env.LITTLE_CODER_PERMISSION_MODE = "accept-all";
+    delete process.env.LITTLE_CODER_SANDBOX_DANGEROUS;
+    const askedEvent = {
+      toolName: "bash",
+      input: { command: "rm -rf ./sweep" },
+      toolCallId: "loader-away-ask",
+    };
+    const asked = await fireToolCallInLoadOrder(askedEvent);
+    expect(asked).toMatchObject({ block: true });
+    expect(asked.reason).toContain("/away");
+
+    // The generic security checkpoint (soft protected paths) is also away-
+    // aware. Hard protected paths remain unconditional blocks.
+    const softWrite = await fireToolCallInLoadOrder({
+      toolName: "write",
+      input: { path: "package-lock.json", content: "{}" },
+      toolCallId: "loader-away-soft-write",
+    });
+    expect(softWrite).toMatchObject({ block: true });
+    expect(softWrite.reason).toContain("/away");
+    const hardWrite = await fireToolCallInLoadOrder({
+      toolName: "write",
+      input: { path: ".env", content: "SECRET=1" },
+      toolCallId: "loader-away-hard-write",
+    });
+    expect(hardWrite).toMatchObject({ block: true });
+    expect(hardWrite.reason).toContain("Protected path");
+    expect(ctx.ui.confirm).not.toHaveBeenCalled();
   });
 });

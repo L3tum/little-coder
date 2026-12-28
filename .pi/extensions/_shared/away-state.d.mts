@@ -1,6 +1,6 @@
 // Type declarations for away-state.mjs (per-session "the user is away"
-// mode consumed by the away extension's tool gate and the permission
-// gate's prompt paths).
+// mode consumed by the away, permission-gate, security, subagent and
+// workflow prompt paths).
 // Sibling `.d.mts` next to the `.mjs`: under the repo's
 // `moduleResolution: "bundler"`, a `../_shared/away-state.mjs` import from
 // TS resolves to this declaration (TS maps `.mjs` → `.d.mts`).
@@ -26,6 +26,9 @@ export function setAwayMode(
 export function getAwayMode(
   sessionId: string | null | undefined,
 ): AwayMode | null;
+
+/** Away lookup for a pi tool/command context (missing session = interactive). */
+export function getAwayModeForContext(ctx: unknown): AwayMode | null;
 
 /** Forget one session's mode (session shutdown / tests). */
 export function clearAwayMode(sessionId: string | null | undefined): void;

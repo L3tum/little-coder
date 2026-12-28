@@ -37,6 +37,7 @@ import {
 } from "../_shared/delegation/settings.ts";
 import { BYTES_PER_SLOT } from "../_shared/concurrency.mjs";
 import { createMockPi } from "../_shared/test-mock.ts";
+import { resetAwayState, setAwayMode } from "../_shared/away-state.mjs";
 
 // Counting node:fs seam for the discovery freshness-cache tests: the
 // node:fs namespace is not spy-able in-place, so the two reads discovery
@@ -388,6 +389,7 @@ describe("subagent tool trust gate (confirmProjectAgents cannot bypass)", () => 
     mockRunAgentState.calls.length = 0;
     mockRunAgentState.behavior = undefined;
     settingsReaderSeam.staleDoc = undefined;
+    resetAwayState();
   });
 
   it("blocks an untrusted project agent with confirmProjectAgents: false — the param no longer self-authorizes", async () => {
@@ -443,6 +445,35 @@ describe("subagent tool trust gate (confirmProjectAgents cannot bypass)", () => 
         projectAgentsDir(),
       ),
     ).toBe(true);
+  });
+
+  it("away mode suppresses the trust confirm and fails closed", async () => {
+    const tool = registerTool();
+    const sessionId = "subagent-away-session";
+    setAwayMode(sessionId, "pass");
+    const ctx: any = {
+      cwd: tmp,
+      hasUI: true,
+      ui: { confirm: vi.fn(async () => true) },
+      sessionManager: { getSessionId: () => sessionId },
+    };
+    const out = await tool.execute(
+      "call-away",
+      { agent: "repo-agent", task: "t" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(ctx.ui.confirm).not.toHaveBeenCalled();
+    expect(out.isError).toBe(true);
+    expect(text(out)).toContain("/away");
+    expect(mockRunAgentState.calls).toHaveLength(0);
+    expect(
+      areProjectAgentsTrusted(
+        __subagentTest.readSettings(),
+        projectAgentsDir(),
+      ),
+    ).toBe(false);
   });
 
   it("a REJECTED interactive grant (confirm: false) blocks without a spawn and persists NO grant", async () => {

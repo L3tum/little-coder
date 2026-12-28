@@ -771,6 +771,16 @@ export default function (pi: ExtensionAPI) {
     if (config.externalFilePolicy === "deny") {
       return { block: true, reason: reasonBase };
     }
+    // This confirmation belongs to the permission gate, but it is outside
+    // its bash decision path. /away must suppress it too: pass/disable do
+    // not turn an external-file 'ask' policy into an allow.
+    const awayMode = getAwayMode(sessionIdOf(ctx));
+    if (awayMode !== null) {
+      return {
+        block: true,
+        reason: awayDangerousNote({ mode: awayMode }),
+      };
+    }
     if (!ctx.hasUI) {
       return {
         block: true,
