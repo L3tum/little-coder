@@ -4570,13 +4570,11 @@ export default function (pi: ExtensionAPI) {
           }
           return false;
         };
-        // Carve-out: the `dangerous` SCOPE is the user's explicit "let
-        // dangerous commands run" switch. When it is `allow` AND the command is
-        // a provably `/tmp`-scoped delete (an rm/find whose every path is under
-        // /tmp — see _shared/tmp-delete), the always-confirm stands down: the
-        // scope owner has opted in and the blast radius is /tmp. Every other
-        // destructive command, and every /tmp delete under ask/deny, still
-        // confirms exactly as before.
+        // Carve-out: a provably `/tmp`-scoped delete (an rm/find whose every
+        // path is under /tmp — see _shared/tmp-delete) never needs the
+        // destructive always-confirm when the dangerous scope is `ask` or
+        // `allow`. The permission gate performs the same auto-allow. `deny`
+        // remains strict, as does every destructive command outside /tmp.
         const dangerousPolicy = sandboxPolicyFor(
           cwd,
           sessionId,
@@ -4594,14 +4592,19 @@ export default function (pi: ExtensionAPI) {
           (awayMode === "pass" ||
             process.env.LITTLE_CODER_PERMISSION_MODE !== "accept-all");
         const relaxTmpDelete =
-          dangerousPolicy === "allow" && isPureTmpDeletion(command);
+          (dangerousPolicy === "ask" || dangerousPolicy === "allow") &&
+          isPureTmpDeletion(command);
         for (const { pattern, desc } of dangerousCommands) {
           if (pattern.test(command)) {
             // A find only confirms when it truly runs something destructive.
             if (desc.startsWith("find") && !findIsDestructive(command))
               continue;
             if (awayMode !== null) {
-              if (awayPolicyAllow) break;
+              // Away/pass may execute policy-approved work without a
+              // prompt. A pure /tmp delete is also pre-approved by the gate
+              // under ask; away/disable must still reject it.
+              if (awayPolicyAllow || (awayMode === "pass" && relaxTmpDelete))
+                break;
               return {
                 block: true,
                 reason: awayDangerousNote({ mode: awayMode }),

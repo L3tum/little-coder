@@ -982,6 +982,9 @@ describe("permission-gate factory (extension registration + handlers)", () => {
         const res = await fireToolCall(toolCall, "rm -rf /", ctx);
         expect(res).toMatchObject({ block: true });
         expect(res.reason).toContain("manual permission mode");
+        const tmpRes = await fireToolCall(toolCall, "rm -rf /tmp/*", ctx);
+        expect(tmpRes).toMatchObject({ block: true });
+        expect(tmpRes.reason).toContain("manual permission mode");
         expect(ctx.ui.confirm).not.toHaveBeenCalled();
       } finally {
         delete process.env.LITTLE_CODER_PERMISSION_MODE;
@@ -2133,7 +2136,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       ctx.mode = "tui";
       ctx.ui.confirm = vi.fn().mockResolvedValue(true);
       const { gate, sec } = await driveBothOrdered(
-        "rm -rf /tmp/data",
+        "rm -rf ./data",
         ctx,
         "tc-dp-1",
       );
@@ -2143,7 +2146,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
       expect(ctx.ui.confirm).toHaveBeenCalledWith(
         "Dangerous Command, Execute?",
-        "$ rm -rf /tmp/data",
+        "$ rm -rf ./data",
       );
       // the marker was consumed, not left for a later call to eat
       expect(
@@ -2156,7 +2159,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       ctx.mode = "tui";
       ctx.ui.confirm = vi.fn().mockResolvedValue(false);
       const { gate, sec } = await driveBothOrdered(
-        "rm -rf /tmp/data",
+        "rm -rf ./data",
         ctx,
         "tc-dp-2",
       );
@@ -2174,8 +2177,22 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       expect(ctx.ui.confirm).toHaveBeenNthCalledWith(
         1,
         "Dangerous Command, Execute?",
-        "$ rm -rf /tmp/data",
+        "$ rm -rf ./data",
       );
+    });
+
+    it("provably /tmp delete is auto-approved under default ask", async () => {
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn();
+      const { gate, sec } = await driveBothOrdered(
+        "rm -rf /tmp/data",
+        ctx,
+        "tc-tmp-auto",
+      );
+      expect(gate).toBeUndefined();
+      expect(sec).toBeUndefined();
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
     });
 
     it("allowlisted variant: builtin-allowlisted command → zero confirms while H1 still blocks", async () => {
@@ -2252,6 +2269,22 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       expect(res).toMatchObject({ block: true });
       expect(res.reason).toContain("user denied execution");
       expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
+    });
+
+    it("an explicit ask prefix still prompts for a provably /tmp delete", async () => {
+      writeGlobalSecurityPrefixes({ global: { "rm -rf ": "ask" } });
+      extension(pi);
+      const ctx = makeCtx();
+      ctx.mode = "tui";
+      ctx.ui.confirm = vi.fn().mockResolvedValue(false);
+      const toolCall = handlers.get("tool_call")![0];
+      const res = await fireToolCall(toolCall, "rm -rf /tmp/data", ctx);
+      expect(res).toMatchObject({ block: true });
+      expect(res.reason).toContain("user denied execution");
+      expect(ctx.ui.confirm).toHaveBeenCalledWith(
+        "Dangerous Command, Execute?",
+        "$ rm -rf /tmp/data",
+      );
     });
 
     it("session blanket overrides from the store beat global entries (prefixes=deny blocks a globally-allowlisted command)", async () => {

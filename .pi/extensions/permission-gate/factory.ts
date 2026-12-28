@@ -675,6 +675,15 @@ export default function (pi: ExtensionAPI) {
             decisionLabel: "approved" | "auto-allowed" | "denied",
           ) => markDangerousCall(sessionId, cmd, decisionLabel);
           if (decision.kind === "allow") {
+            // The /tmp exception auto-approves ordinary bash calls, but it
+            // must not become a pre-approval in manual permission mode.
+            if (mode === "manual" && decision.tmpDeleteAutoAllow) {
+              markDangerous("denied");
+              return {
+                block: true,
+                reason: "manual permission mode: bash command not pre-approved",
+              };
+            }
             if (decision.dangerousAutoAllow) markDangerous("auto-allowed");
           } else if (mode === "manual") {
             // manual = no auto-execution and no auto-prompt: anything not

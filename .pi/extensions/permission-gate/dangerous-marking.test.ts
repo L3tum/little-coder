@@ -196,7 +196,7 @@ describe("permission-gate dangerous-call flagging", () => {
     const ctx = makeCtx({ hasUI: false });
     const toolCall = handlers.get("tool_call")![0];
 
-    const res = await fireToolCall(toolCall, "rm -rf /tmp/x", ctx);
+    const res = await fireToolCall(toolCall, "rm -rf /", ctx);
     expect(res).toMatchObject({ block: true });
     const rec = await expectMarked(
       "session-1",

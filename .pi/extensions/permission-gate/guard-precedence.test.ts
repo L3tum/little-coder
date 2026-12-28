@@ -316,12 +316,11 @@ describe("recursive delete always confirms, even with dangerous=allow", () => {
   });
 });
 
-// The carve-out for THIS relaxation: `dangerous=allow` is the user's explicit
-// "let dangerous commands run" switch, so a recursive delete / `find -delete`
-// whose blast radius is provably `/tmp` runs WITHOUT the always-confirm. Every
-// non-/tmp delete (and a /tmp delete under ask) is kept confirming as a parity
-// anchor, so a broadening bug would flip one of these.
-describe("dangerous=allow + provably /tmp: the destructive backstop stands down", () => {
+// A recursive delete / `find -delete` whose blast radius is provably `/tmp`
+// runs WITHOUT the always-confirm under both `dangerous=ask` and
+// `dangerous=allow`. `deny` stays strict, and every non-/tmp delete remains a
+// parity anchor so a broadening bug would flip one of these.
+describe("provably /tmp: the destructive backstop stands down for ask/allow", () => {
   let agentDir: string;
   let pkgRoot: string;
   let projectCwd: string;
@@ -413,10 +412,12 @@ describe("dangerous=allow + provably /tmp: the destructive backstop stands down"
     String.raw`find /tmp/build -exec rm -rf {} \;`,
     "find /tmp/build -exec rm -rf {} +",
   ]) {
-    it(`auto-runs a provably /tmp delete (both guards silent): ${cmd}`, async () => {
-      const { gateAlone, secAlone } = await both(cmd);
-      expect(gateAlone, cmd).toBeUndefined(); // dangerous allowed → silent
-      expect(secAlone, cmd).toBeUndefined(); // /tmp carve-out → no confirm
+    it(`auto-runs a provably /tmp delete under ask and allow: ${cmd}`, async () => {
+      for (const dangerous of ["ask", "allow"] as const) {
+        const { gateAlone, secAlone } = await both(cmd, dangerous);
+        expect(gateAlone, `${dangerous}: ${cmd}`).toBeUndefined();
+        expect(secAlone, `${dangerous}: ${cmd}`).toBeUndefined();
+      }
     });
   }
 
@@ -436,31 +437,31 @@ describe("dangerous=allow + provably /tmp: the destructive backstop stands down"
     });
   }
 
-  it("is scoped to dangerous=allow: under ask a /tmp delete still confirms", async () => {
-    const { gateAlone } = await both("rm -rf /tmp/*", "ask");
-    // Under ask the gate wants to prompt; with no UI that surfaces as a
-    // block — proving the /tmp carve-out never auto-runs outside `allow`.
-    expect(gateAlone?.block).toBe(true);
+  it("under ask a provably /tmp delete auto-runs without a UI", async () => {
+    const { gateAlone, secAlone } = await both("rm -rf /tmp/*", "ask");
+    expect(gateAlone).toBeUndefined();
+    expect(secAlone).toBeUndefined();
   });
 
   // Full scope × guard matrix for one provably-/tmp delete and one that isn't.
   const TMP = "rm -rf /tmp/*";
   const OUT = "rm -rf ./sweep";
 
-  it("the carve-out is allow-only: security-alone stands down only under allow", async () => {
+  it("deny stays strict while security-alone stands down for ask/allow", async () => {
     // Gate blocks a deny-scope rm before security runs, so drive security
-    // alone — if the carve-out leaked past `allow`, security would go silent.
+    // alone to verify that deny cannot be weakened by the carve-out.
     expect((await both(TMP, "deny")).secAlone?.block).toBe(true);
-    expect((await both(TMP, "ask")).secAlone?.block).toBe(true);
-    expect((await both(TMP, "allow")).secAlone).toBeUndefined(); // only allow
+    expect((await both(TMP, "ask")).secAlone).toBeUndefined();
+    expect((await both(TMP, "allow")).secAlone).toBeUndefined();
   });
 
-  it("under ask / deny both guards block a /tmp delete (never disagree open)", async () => {
-    for (const scope of ["ask", "deny"] as const) {
-      const { gateAlone, secAlone } = await both(TMP, scope);
-      expect(gateAlone?.block, `${scope} gate`).toBe(true);
-      expect(secAlone?.block, `${scope} security`).toBe(true);
-    }
+  it("under deny both guards block; under ask both auto-run", async () => {
+    const denied = await both(TMP, "deny");
+    expect(denied.gateAlone?.block).toBe(true);
+    expect(denied.secAlone?.block).toBe(true);
+    const asked = await both(TMP, "ask");
+    expect(asked.gateAlone).toBeUndefined();
+    expect(asked.secAlone).toBeUndefined();
   });
 
   it("under allow the two guards DISAGREE by design on a non-/tmp delete", async () => {

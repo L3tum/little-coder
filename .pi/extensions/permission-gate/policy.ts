@@ -19,6 +19,7 @@ import {
   EXEC_TERMINATORS,
   FIND_EXEC_SENTINEL,
 } from "../_shared/find-exec.ts";
+import { isPureTmpDeletion } from "../_shared/tmp-delete.ts";
 import {
   effectivePrefixPolicyForSources,
   type PrefixPolicyResult,
@@ -851,6 +852,10 @@ export interface BashGateDecision {
    *  "auto-allowed"; absent on every other allow (allowlisted / scope
    *  allow), so existing decision shapes are unchanged. */
   dangerousAutoAllow?: boolean;
+  /** Set when the allow came solely from the provably-/tmp recursive-delete
+   *  exception while the dangerous scope is `ask`. Manual mode still blocks
+   *  this exception; it is not a policy-level pre-approval. */
+  tmpDeleteAutoAllow?: boolean;
 }
 
 type SegmentClass = "safe" | SandboxScope;
@@ -1594,6 +1599,7 @@ function evaluateBashGatedRaw(
   // scope (dangerous: allow) — carried onto the final allow decision for
   // the dangerous-call flagging (see recordDangerousCall call sites).
   let dangerousAutoAllow = false;
+  let tmpDeleteAutoAllow = false;
   for (const segment of scan.segments) {
     // Per-segment PREFIX policy (little_coder.security.prefixes + the
     // session blanket), resolved ONCE per decision batch by the caller.
@@ -1634,6 +1640,22 @@ function evaluateBashGatedRaw(
         continue;
       }
     }
+    // A recursive delete whose operands are all provably below /tmp is safe
+    // to pre-approve even when the dangerous scope's interactive policy is
+    // `ask`. Keep `deny` and an explicit prefix `ask` authoritative. The
+    // sentinel is the gate's internal representation of find's `\\;`.
+    const pureTmpDelete =
+      cls === "dangerous" &&
+      (policies.dangerous === "ask" || policies.dangerous === "allow") &&
+      pp?.policy !== "ask" &&
+      isPureTmpDeletion(segment.replaceAll(FIND_EXEC_SENTINEL, "\\;"));
+    if (pureTmpDelete) {
+      dangerousAutoAllow = true;
+      // Manual mode still requires an explicit policy allow; remember that
+      // this allow came from the /tmp exception rather than dangerous=allow.
+      if (policies.dangerous === "ask") tmpDeleteAutoAllow = true;
+      continue;
+    }
     if (cls === "safe") {
       if (pp?.policy === "ask" && !firstAsk)
         firstAsk = prefixAskDecision(segment, pp);
@@ -1661,7 +1683,12 @@ function evaluateBashGatedRaw(
   }
   if (firstAsk) return firstAsk;
   return dangerousAutoAllow
-    ? { kind: "allow", reason: "", dangerousAutoAllow: true }
+    ? {
+        kind: "allow",
+        reason: "",
+        dangerousAutoAllow: true,
+        ...(tmpDeleteAutoAllow ? { tmpDeleteAutoAllow: true } : {}),
+      }
     : { kind: "allow", reason: "" };
 }
 

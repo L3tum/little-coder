@@ -95,7 +95,7 @@ describe("security extension", () => {
       confirmMock.mockResolvedValue(false);
       const handler = handlers.get("tool_call")![0];
       const result = await handler(
-        { toolName: "bash", input: { command: "rm -rf /tmp/data" } },
+        { toolName: "bash", input: { command: "rm -rf ./data" } },
         ctx,
       );
       expect(result.block).toBe(true);
@@ -106,11 +106,27 @@ describe("security extension", () => {
       const noUiCtx = { hasUI: false, cwd: projectCwd };
       const handler = handlers.get("tool_call")![0];
       const result = await handler(
-        { toolName: "bash", input: { command: "rm -rf /tmp/data" } },
+        { toolName: "bash", input: { command: "rm -rf ./data" } },
         noUiCtx,
       );
       expect(result.block).toBe(true);
       expect(result.reason).toContain("no UI");
+    });
+
+    it("auto-approves provably /tmp recursive deletes under the default ask policy", async () => {
+      const handler = handlers.get("tool_call")![0];
+      for (const command of [
+        "rm -rf /tmp/data",
+        "find /tmp/sub -delete",
+        String.raw`find /tmp/build -exec rm -rf {} \;`,
+      ]) {
+        const result = await handler(
+          { toolName: "bash", input: { command } },
+          ctx,
+        );
+        expect(result, command).toBeUndefined();
+      }
+      expect(ctx.ui.confirm).not.toHaveBeenCalled();
     });
 
     it("blocks find . -delete and prompts user when UI is available", async () => {
@@ -139,7 +155,7 @@ describe("security extension", () => {
       confirmMock.mockResolvedValue(false);
       const handler = handlers.get("tool_call")![0];
       const result = await handler(
-        { toolName: "bash", input: { command: "rm -R /tmp/data" } },
+        { toolName: "bash", input: { command: "rm -R ./data" } },
         ctx,
       );
       expect(result.block).toBe(true);
