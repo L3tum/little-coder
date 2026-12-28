@@ -35,6 +35,8 @@ export interface SingleResult {
   stopReason?: string;
   errorMessage?: string;
   sawAgentEnd?: boolean;
+  /** Set when the child's prompt has fully settled (after agent_end). */
+  sawAgentSettled?: boolean;
   /**
    * Set by the child's `loop_guard_abort` stdout line (loop-guard
    * extension, tier-2 confirmation): the authoritative reason the child

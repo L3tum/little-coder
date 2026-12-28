@@ -995,6 +995,62 @@ describe("borrowSlot / unborrowSlot", () => {
     await releaseSlot(a.slotId);
   });
 
+  it("hands off only the expected parent's loan", async () => {
+    const a = await acquireSlot();
+    expect(a.slotId).toBeTruthy();
+    expect(await borrowSlot(a.slotId!, 4242)).toEqual({
+      ok: true,
+      borrowed: true,
+    });
+
+    // The child takes over its parent's loan atomically, without consuming
+    // another pool slot.
+    expect(await borrowSlot(a.slotId!, 5353, 4242)).toEqual({
+      ok: true,
+      borrowed: true,
+    });
+    let doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.slots).toHaveLength(1);
+    expect(doc.slots[0].borrowedBy).toBe(5353);
+
+    // A same-pid handoff is not a re-entrant borrow.
+    expect(await borrowSlot(a.slotId!, 5353, 5353)).toEqual({
+      ok: true,
+      borrowed: false,
+    });
+
+    // A stale parent pid must not steal a loan now held by somebody else.
+    expect(await borrowSlot(a.slotId!, 6464, 4242)).toEqual({
+      ok: true,
+      borrowed: false,
+    });
+    doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.slots[0].borrowedBy).toBe(5353);
+
+    await unborrowSlot(a.slotId!, 5353);
+    await releaseSlot(a.slotId);
+  });
+
+  it("owner cleanup clears a dead deeper handoff borrower", async () => {
+    const a = await acquireSlot();
+    const deadPid = await getDeadPid();
+    expect(await borrowSlot(a.slotId!, process.pid)).toEqual({
+      ok: true,
+      borrowed: true,
+    });
+    expect(await borrowSlot(a.slotId!, deadPid, process.pid)).toEqual({
+      ok: true,
+      borrowed: true,
+    });
+
+    // The owner is finalizing after its child tree closed. It must not leave
+    // the loan stranded on a descendant that exited without running finally.
+    await unborrowSlot(a.slotId!, process.pid);
+    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
+    expect(doc.slots[0].borrowedBy).toBeUndefined();
+    await releaseSlot(a.slotId);
+  });
+
   it("returns {borrowed:false} for an unknown slot id", async () => {
     expect(await borrowSlot("does-not-exist", 1)).toEqual({
       ok: true,

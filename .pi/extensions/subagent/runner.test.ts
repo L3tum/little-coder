@@ -71,6 +71,7 @@ vi.mock("../_shared/concurrency.mjs", async (importOriginal) => {
     // Use the REAL constant so a rename cannot leave the mock self-
     // consistently green while production chain-borrow silently breaks.
     SUBAGENT_SLOT_ENV: real.SUBAGENT_SLOT_ENV,
+    SUBAGENT_SLOT_PARENT_ENV: real.SUBAGENT_SLOT_PARENT_ENV,
   };
 });
 
@@ -149,6 +150,7 @@ import {
   getProcessSlotId,
   isSlotLendable,
   SUBAGENT_SLOT_ENV,
+  SUBAGENT_SLOT_PARENT_ENV,
 } from "../_shared/concurrency.mjs";
 const acquireSlotMock = vi.mocked(acquireSlot);
 const releaseSlotMock = vi.mocked(releaseSlot);
@@ -460,6 +462,7 @@ describe("runAgent global concurrency gate", () => {
     maxQueuedSubagentsMock.mockReset();
     maxQueuedSubagentsMock.mockReturnValue(64);
     delete process.env[SUBAGENT_SLOT_ENV];
+    delete process.env[SUBAGENT_SLOT_PARENT_ENV];
     // Clear the subagent markers so isSubagent is false unless a test sets
     // them (a top-level process must not borrow a foreign chain slot).
     delete process.env.LITTLE_CODER_SUBAGENT;
@@ -714,6 +717,40 @@ describe("runAgent global concurrency gate", () => {
     expect(acquireSlotMock).not.toHaveBeenCalled();
     expect(borrowSlotMock).toHaveBeenCalledWith("chain-slot", process.pid);
     expect(startedSubprocesses[0].env?.[SUBAGENT_SLOT_ENV]).toBe("chain-slot");
+    expect(unborrowSlotMock).toHaveBeenCalledWith("chain-slot", process.pid);
+    expect(releaseSlotMock).not.toHaveBeenCalled();
+  });
+
+  it("hands off an inherited parent loan even when the slot is not lendable", async () => {
+    process.env.LITTLE_CODER_SUBAGENT = "1";
+    process.env[SUBAGENT_SLOT_ENV] = "chain-slot";
+    process.env[SUBAGENT_SLOT_PARENT_ENV] = "12345";
+    getProcessSlotIdMock.mockReturnValue(null);
+    // The inherited slot is already on loan to its parent. The runner must
+    // still attempt the atomic handoff rather than skipping straight to the
+    // global acquire queue.
+    isSlotLendableMock.mockReturnValue(false);
+    borrowSlotMock.mockResolvedValue({ ok: true, borrowed: true });
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "GATE-AGENT",
+      task: "short task",
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(borrowSlotMock).toHaveBeenCalledWith(
+      "chain-slot",
+      process.pid,
+      12345,
+    );
+    expect(isSlotLendableMock).not.toHaveBeenCalled();
+    expect(acquireSlotMock).not.toHaveBeenCalled();
+    expect(startedSubprocesses[0].env?.[SUBAGENT_SLOT_ENV]).toBe("chain-slot");
+    expect(startedSubprocesses[0].env?.[SUBAGENT_SLOT_PARENT_ENV]).toBe(
+      String(process.pid),
+    );
     expect(unborrowSlotMock).toHaveBeenCalledWith("chain-slot", process.pid);
     expect(releaseSlotMock).not.toHaveBeenCalled();
   });
@@ -1370,6 +1407,48 @@ describe("runAgent streaming update coalescing", () => {
     // the result is returned.
     await new Promise((r) => setTimeout(r, 350));
     expect(updates).toHaveLength(1);
+  });
+
+  it("finishes on agent_settled without waiting for the agent_end grace period", async () => {
+    vi.useFakeTimers();
+    let pending: ReturnType<typeof runAgent> | undefined;
+    let child: any;
+    try {
+      spawnMockState.behavior = (c) => {
+        child = c;
+        queueMicrotask(() => {
+          child.stdout.emit("data", Buffer.from(`${line(1)}\n`));
+          child.stdout.emit(
+            "data",
+            Buffer.from(`${JSON.stringify({ type: "agent_end" })}\n`),
+          );
+          child.stdout.emit(
+            "data",
+            Buffer.from(`${JSON.stringify({ type: "agent_settled" })}\n`),
+          );
+          // Deliberately never emit close: agent_settled must be enough.
+        });
+      };
+
+      pending = runAgent({
+        ...baseOpts,
+        agents: [testAgent],
+        agentName: "COALESCE-AGENT",
+        task: "short task",
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // The old path would still be waiting for its 2 s agent_end timer.
+      expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+      const result = await pending;
+      expect(result.exitCode).toBe(0);
+    } finally {
+      // Also clean up the old implementation when this regression assertion
+      // fails: its grace timer is what resolves the pending run.
+      await vi.advanceTimersByTimeAsync(2_000);
+      if (pending) await pending;
+      vi.useRealTimers();
+    }
   });
 
   it("clears the throttle on failure: no trailing update leaks after a failed child", async () => {
@@ -2627,6 +2706,7 @@ describe("runAgent per-process heap cap (LITTLE_CODER_MAX_OLD_SPACE_MB)", () => 
     isSlotLendableMock.mockReset();
     isSlotLendableMock.mockReturnValue(true);
     delete process.env[SUBAGENT_SLOT_ENV];
+    delete process.env[SUBAGENT_SLOT_PARENT_ENV];
     delete process.env.LITTLE_CODER_SUBAGENT;
     delete process.env.PI_SUBAGENT_DEPTH;
     startedSubprocesses.length = 0;

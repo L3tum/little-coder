@@ -41,6 +41,8 @@ export const MAX_QUEUE_WAIT_MS: number;
  * still held).
  */
 export const SUBAGENT_SLOT_ENV: string;
+/** Pid of the parent currently holding the inherited slot loan. */
+export const SUBAGENT_SLOT_PARENT_ENV: string;
 /**
  * Default "user-wait" tool names: tool calls that block until a HUMAN
  * responds (an interactive question, or a plan review in the browser). While
@@ -197,14 +199,17 @@ export function getProcessSlotId(): string | null;
  * Lend `slotId` to a subagent run the caller will wait on: under the shared
  * lock, set `borrowedBy` = borrowerPid on the entry IF it exists and is not
  * already borrowed (atomic first-writer-wins for the parallel fan-out: the
- * first subagent borrows, siblings fall back to acquireSlot). The slot
- * stays in the pool and is still reaped by the OWNER's liveness. Never
- * rejects — any failure (missing/unknown/released slot, malformed state,
- * lock exhaustion) → `{ ok: true, borrowed: false }`.
+ * first subagent borrows, siblings fall back to acquireSlot). If
+ * `previousBorrowerPid` is supplied and matches the current loan holder,
+ * atomically hand the loan off to borrowerPid instead. The slot stays in
+ * the pool and is still reaped by the OWNER's liveness. Never rejects — any
+ * failure (missing/unknown/released slot, malformed state, lock exhaustion)
+ * → `{ ok: true, borrowed: false }`.
  */
 export function borrowSlot(
   slotId: string,
   borrowerPid: number,
+  previousBorrowerPid?: number,
 ): Promise<{ ok: true; borrowed: boolean }>;
 
 /**
@@ -221,8 +226,10 @@ export function isSlotLendable(slotId: string): boolean;
  * Return a borrowed slot to its owner: clear `borrowedBy`, but ONLY when it
  * still names borrowerPid (the guard exists so one borrower never clears a
  * DIFFERENT pid's live loan — e.g. a same-process sibling that won the race,
- * or a stale call — preserving the under-count fail-safe). No-op when the
- * entry is gone. Never throws.
+ * or a stale call — preserving the under-count fail-safe). The slot owner
+ * may also clear a dead deeper handoff borrower during final cleanup; a
+ * live deeper loan is left untouched. No-op when the entry is gone. Never
+ * throws.
  */
 export function unborrowSlot(
   slotId: string,

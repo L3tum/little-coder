@@ -14,6 +14,7 @@ import {
   getProcessSlotId,
   isSlotLendable,
   SUBAGENT_SLOT_ENV,
+  SUBAGENT_SLOT_PARENT_ENV,
   sleepAbortable,
 } from "../concurrency.mjs";
 import { createTrailingThrottle } from "../throttle.mjs";
@@ -65,6 +66,9 @@ import {
 
 const isWindows = process.platform === "win32";
 const SIGKILL_TIMEOUT_MS = 5000;
+// Fallback for older/stream-truncated children that never emit
+// agent_settled. Current pi emits agent_settled after the prompt settles,
+// which lets the normal path finish immediately.
 const AGENT_END_GRACE_MS = 2000;
 const SUBAGENT_DEPTH_ENV = "PI_SUBAGENT_DEPTH";
 const SUBAGENT_MAX_DEPTH_ENV = "PI_SUBAGENT_MAX_DEPTH";
@@ -961,8 +965,8 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
   // Slot BORROWING first: if THIS process holds a slot the subagent can
   // inherit (our session slot, or a slot we inherited from our own parent
   // via SUBAGENT_SLOT_ENV — the first subagent of a waiting level borrows
-  // the parent's slot, one slot per waiting pair; deeper levels acquire
-  // their own), lend it: borrowSlot is the atomic first-writer-wins gate under
+  // or hands off the parent's loan, one slot per waiting pair), lend it:
+  // borrowSlot is the atomic first-writer-wins gate under
   // the shared lock, so of N parallel tasks the first one borrows and the
   // rest fall through to their own acquireSlot. The slot owner pid stays
   // the OWNER process (reaped by owner liveness); the child's own
@@ -1001,12 +1005,25 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
   let slotId: string | null = null;
   let borrowedSlot: string | null = null;
   const isSubagent = isSubagentProcess();
-  const lendableSlotId =
-    getProcessSlotId() ??
-    (isSubagent ? process.env[SUBAGENT_SLOT_ENV] : null) ??
-    null;
-  if (lendableSlotId && isSlotLendable(lendableSlotId)) {
-    const borrow = await borrowSlot(lendableSlotId, process.pid);
+  const processSlotId = getProcessSlotId();
+  const inheritedSlotId = isSubagent ? process.env[SUBAGENT_SLOT_ENV] : null;
+  const lendableSlotId = processSlotId ?? inheritedSlotId ?? null;
+  // A nested child inherits the loan its parent is holding while it waits.
+  // Transfer that loan to the child instead of queuing for a second slot;
+  // without this handoff a cap-full pool can wait until the queue deadline
+  // even though the parent cannot finish until this child does.
+  const inheritedSlotParentPid = isSubagent
+    ? Number(process.env[SUBAGENT_SLOT_PARENT_ENV])
+    : NaN;
+  const canHandoffSlot =
+    inheritedSlotId !== null &&
+    lendableSlotId === inheritedSlotId &&
+    Number.isSafeInteger(inheritedSlotParentPid) &&
+    inheritedSlotParentPid > 0;
+  if (lendableSlotId && (canHandoffSlot || isSlotLendable(lendableSlotId))) {
+    const borrow = canHandoffSlot
+      ? await borrowSlot(lendableSlotId, process.pid, inheritedSlotParentPid)
+      : await borrowSlot(lendableSlotId, process.pid);
     if (borrow.borrowed) {
       slotId = lendableSlotId;
       borrowedSlot = lendableSlotId;
@@ -1224,10 +1241,13 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
           [PI_OFFLINE_ENV]: "1",
           LITTLE_CODER_SUBAGENT: "1",
           // Lendable slot for the chain: the child's first subagent can
-          // borrow this slot (one slot per waiting pair; deeper levels
-          // acquire their own). Undefined when this run holds nothing
-          // (degraded) — an undefined value removes the var from the child env.
+          // borrow or hand off this loan (one slot per waiting pair).
+          // Undefined when this run holds nothing (degraded) — an undefined
+          // value removes the var from the child env.
           [SUBAGENT_SLOT_ENV]: slotId ?? undefined,
+          // The child needs to know which pid currently holds the loan so
+          // it can hand that loan off to itself on its next delegation.
+          [SUBAGENT_SLOT_PARENT_ENV]: slotId ? String(process.pid) : undefined,
         },
       }).child;
 
@@ -1281,26 +1301,59 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
         resolve(code);
       };
 
+      const finishFromAgentSettled = () => {
+        if (didClose || settled) return;
+        // agent_settled is emitted after the prompt's finally path, so all
+        // agent events have already been written. The print-mode process can
+        // still be kept alive by an extension handle; terminate it now rather
+        // than adding the full agent_end grace delay to every subagent.
+        clearSemanticCompletionTimer();
+        proc.stdout!.removeListener("data", onStdoutData);
+        proc.stderr!.removeListener("data", onStderrData);
+        finish(0);
+        terminateChild();
+      };
+
       const flushLine = (line: string) => {
         if (processPiJsonLine(line, attemptResult)) updateThrottle.update();
+        if (attemptResult.sawAgentSettled) {
+          finishFromAgentSettled();
+          return;
+        }
         maybeFinishFromAgentEnd();
       };
 
       const flushBufferedLines = (text: string) => {
         for (const line of text.split(/\r?\n/)) {
+          if (settled) break;
           if (line.trim()) flushLine(line);
         }
       };
 
       const maybeFinishFromAgentEnd = () => {
-        if (!attemptResult.sawAgentEnd || didClose || settled) return;
+        if (
+          !attemptResult.sawAgentEnd ||
+          attemptResult.sawAgentSettled ||
+          didClose ||
+          settled
+        )
+          return;
         clearSemanticCompletionTimer();
         semanticCompletionTimer = setTimeout(() => {
-          if (didClose || settled || !attemptResult.sawAgentEnd) return;
+          if (
+            didClose ||
+            settled ||
+            attemptResult.sawAgentSettled ||
+            !attemptResult.sawAgentEnd
+          )
+            return;
           if (buffer.trim()) {
             flushBufferedLines(buffer);
             buffer = "";
           }
+          // Flushing the tail can itself reveal agent_settled; that path has
+          // already finished and terminated the child.
+          if (settled) return;
           proc.stdout!.removeListener("data", onStdoutData);
           proc.stderr!.removeListener("data", onStderrData);
           finish(0);
@@ -1313,7 +1366,10 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
         buffer += chunk.toString();
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() || "";
-        for (const line of lines) flushLine(line);
+        for (const line of lines) {
+          if (settled) break;
+          flushLine(line);
+        }
       };
 
       const onStderrData = (chunk: Buffer) => {

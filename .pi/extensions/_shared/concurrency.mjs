@@ -21,13 +21,15 @@
 //     wins the loan (subsequent siblings each acquire their own slot), the
 //     slot entry gains `borrowedBy` (the lending process's pid), and the
 //     slot stays in the pool for the whole run. The slot id is passed to
-//     the child via LITTLE_CODER_SLOT_ENV so the FIRST subagent of each
-//     waiting level borrows the parent's slot (one slot per waiting pair);
-//     a deeper level that inherits a slot still lent to its parent borrows
-//     it only after that parent unborrows — otherwise it acquires its own
-//     slot. The child holds no slot of its own, so its own before_agent_start
-//     still skips (no double count). On completion the lender clears
-//     `borrowedBy` (unborrowSlot, guarded on borrower pid); if the owning process dies the reaper drops
+//     the child via LITTLE_CODER_SLOT_ID so the FIRST subagent of each
+//     waiting level borrows the parent's slot (one slot per waiting pair).
+//     A nested child also receives the current loan holder's pid; it can
+//     atomically HAND OFF that loan to itself instead of queuing for a
+//     second slot while its parent waits. If the handoff cannot be verified,
+//     it falls back to acquiring its own slot. The child holds no slot of
+//     its own, so its own before_agent_start still skips (no double count).
+//     On completion the current borrower clears `borrowedBy` (unborrowSlot,
+//     guarded on borrower pid); if the owning process dies the reaper drops
 //     the whole entry and orphaned children run uncounted (under-count —
 //     the safe direction, same as today's parent-crash case).
 //   - DEGRADED RUNS ARE MARKED: when an acquire degrades to run-anyway
@@ -103,13 +105,19 @@ const DEFAULT_SLOT_WAIT_MS = 500;
 /**
  * Env var carrying the LENDABLE slot id to a subagent child: set to the
  * slot the parent holds (its session slot or its own acquired slot) so the
- * child's own runAgent can borrow it for the next delegation level (so the
- * first subagent of a waiting level borrows the parent's slot — one slot
- * per waiting pair; deeper levels acquire their own while the parent's loan
- * is still held). Undefined when the parent holds nothing (degraded run —
- * the child falls back to acquireSlot).
+ * child's own runAgent can borrow or hand off the parent's loan for the next
+ * delegation level (one slot per waiting pair). Undefined when the parent
+ * holds nothing (degraded run — the child falls back to acquireSlot).
  */
 export const SUBAGENT_SLOT_ENV = "LITTLE_CODER_SLOT_ID";
+/**
+ * Env var carrying the pid of the process that currently lends
+ * `SUBAGENT_SLOT_ENV` to its child. The child uses it to HAND OFF an
+ * existing loan instead of falling into the global queue when the pool is
+ * saturated: the parent is blocked waiting for the child, so the child can
+ * take over the loan atomically.
+ */
+export const SUBAGENT_SLOT_PARENT_ENV = "LITTLE_CODER_SLOT_PARENT_PID";
 /**
  * Default re-notify throttle (ms) for onWait while the pool stays full at the
  * same count — avoids spamming the notice on every 500 ms poll.
@@ -714,10 +722,16 @@ export function getProcessSlotId() {
 /**
  * Lend `slotId` to a subagent run: under the shared lock, set
  * `borrowedBy` = borrowerPid on the entry IF the entry still exists and is
- * not already borrowed. This is the atomic first-writer-wins race the
+ * not already borrowed. When `previousBorrowerPid` is supplied and differs
+ * from borrowerPid, an existing loan held by exactly that pid is HANDED OFF
+ * to borrowerPid instead. The
+ * handoff is required for nested delegation: the parent is blocked waiting
+ * for its child, so the child can reuse the parent's loan without waiting
+ * for a second pool slot. This is the atomic first-writer-wins race the
  * parallel fan-out relies on: of N concurrent runAgents lending the same
  * session slot, exactly one borrows; the rest see `borrowedBy` already set
- * and fall back to acquireSlot (their own slot).
+ * (and not matching the expected previous borrower) and fall back to
+ * acquireSlot (their own slot).
  *
  * The WIN is detected by a flag the under-lock mutate sets when THIS call
  * actually wrote the loan (the lock serializes callers, so at most one can
@@ -742,10 +756,12 @@ export function getProcessSlotId() {
  * untouched, when nothing was reaped).
  *
  * @param {string} slotId
- * @param {number} borrowerPid the lending process's pid (guarded on by unborrowSlot)
+ * @param {number} borrowerPid the new borrower pid (guarded on by unborrowSlot)
+ * @param {number} [previousBorrowerPid] expected current loan holder; when
+ *   it matches, transfer the loan to borrowerPid atomically
  * @returns {Promise<{ok: true, borrowed: boolean}>}
  */
-export async function borrowSlot(slotId, borrowerPid) {
+export async function borrowSlot(slotId, borrowerPid, previousBorrowerPid) {
   if (typeof slotId !== "string" || !slotId) {
     return { ok: true, borrowed: false };
   }
@@ -766,7 +782,11 @@ export async function borrowSlot(slotId, borrowerPid) {
         const originalSlots = Array.isArray(doc.slots) ? doc.slots : [];
         const slots = reapDeadSlots(originalSlots);
         const slot = slots.find((s) => s && s.slotId === slotId);
-        if (slot && !slot.borrowedBy) {
+        const canHandoff =
+          previousBorrowerPid !== undefined &&
+          previousBorrowerPid !== borrowerPid &&
+          slot?.borrowedBy === previousBorrowerPid;
+        if (slot && (!slot.borrowedBy || canHandoff)) {
           slot.borrowedBy = borrowerPid;
           doc.slots = slots;
           wonLoan = true;
@@ -820,9 +840,11 @@ export function isSlotLendable(slotId) {
  * `borrowedBy` on the entry, but ONLY when it still names borrowerPid
  * (the guard exists so one borrower never clears a DIFFERENT pid's live
  * loan — e.g. a same-process sibling that won the race, or a stale call —
- * preserving the under-count fail-safe). No-op when the entry is gone
- * (owner released it — e.g. an aborted session — in which case the child
- * simply ran against an already-freed slot). Never throws.
+ * preserving the under-count fail-safe). The slot owner may also clear a
+ * dead deeper handoff borrower during final cleanup; a live deeper loan is
+ * left untouched. No-op when the entry is gone (owner released it — e.g. an
+ * aborted session — in which case the child simply ran against an
+ * already-freed slot). Never throws.
  * @param {string} slotId
  * @param {number} borrowerPid
  * @returns {Promise<void>}
@@ -835,7 +857,11 @@ export async function unborrowSlot(slotId, borrowerPid) {
       (doc) => {
         const slots = Array.isArray(doc.slots) ? doc.slots : [];
         const slot = slots.find((s) => s && s.slotId === slotId);
-        if (!slot || slot.borrowedBy !== borrowerPid) return false;
+        if (!slot) return false;
+        const isCurrentBorrower = slot.borrowedBy === borrowerPid;
+        const ownerCleanedUpDeadHandoff =
+          borrowerPid === slot.pid && !pidAlive(slot.borrowedBy);
+        if (!isCurrentBorrower && !ownerCleanedUpDeadHandoff) return false;
         delete slot.borrowedBy;
         doc.slots = slots;
         return;

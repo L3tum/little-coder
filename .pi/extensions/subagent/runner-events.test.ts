@@ -41,6 +41,16 @@ describe("subagent runner events", () => {
     expect(result.messages).toHaveLength(1);
   });
 
+  it("marks agent_settled as the early completion signal", () => {
+    const result = runningResult();
+
+    expect(processPiEvent({ type: "agent_settled" }, result)).toBe(false);
+    expect(result.sawAgentSettled).toBe(true);
+    // Keep the existing semantic-completion normalization intact even if a
+    // stream delivers the settled event without a separate agent_end line.
+    expect(result.sawAgentEnd).toBe(true);
+  });
+
   it("treats agent_end as a terminal child-run event", () => {
     const result = runningResult() as SingleResult & { sawAgentEnd?: boolean };
 

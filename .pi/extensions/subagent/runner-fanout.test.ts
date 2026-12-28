@@ -27,10 +27,12 @@ import { until } from "../_shared/until.ts";
 import {
   acquireSlot,
   releaseSlot,
+  borrowSlot,
   setProcessSlotId,
   isSlotLendable,
   concurrencyStatePath,
   SUBAGENT_SLOT_ENV,
+  SUBAGENT_SLOT_PARENT_ENV,
 } from "../_shared/concurrency.mjs";
 
 // Deterministic RAM-aware cap: the real os.freemem() would make the
@@ -154,6 +156,7 @@ beforeEach(() => {
   delete process.env.LITTLE_CODER_SUBAGENT;
   delete process.env.PI_SUBAGENT_DEPTH;
   delete process.env[SUBAGENT_SLOT_ENV];
+  delete process.env[SUBAGENT_SLOT_PARENT_ENV];
   setProcessSlotId(null);
   startedSubprocesses.length = 0;
   spawnMockState.behavior = undefined;
@@ -164,6 +167,7 @@ afterEach(() => {
   delete process.env.LITTLE_CODER_SUBAGENT;
   delete process.env.PI_SUBAGENT_DEPTH;
   delete process.env[SUBAGENT_SLOT_ENV];
+  delete process.env[SUBAGENT_SLOT_PARENT_ENV];
   if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
   while (tmpRoots.length > 0) {
@@ -281,16 +285,30 @@ describe("parallel fan-out against the REAL slot pool", () => {
     await releaseSlot(sessionSlot);
   }, 30000);
 
-  it("a subagent process borrows the inherited chain slot (env) against the REAL pool; deeper levels cannot re-lend while on loan", async () => {
-    // The "parent" (a separate process in production; here just the test)
-    // holds the slot that was handed down via LITTLE_CODER_SLOT_ID.
+  it("a nested subagent hands off the inherited loan instead of queuing for a second slot", async () => {
+    // Fill a two-slot pool: the parent session and one unrelated session.
+    // The nested child must reuse the parent's loan rather than queue behind
+    // the full pool (the parent cannot release its slot until this child ends).
+    writeFileSync(
+      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+      JSON.stringify({
+        little_coder: {
+          max_concurrency: 2,
+          concurrency_queue_max_wait_ms: 100,
+        },
+      }),
+    );
     const owner = await acquireSlot();
     const chainSlot = owner.slotId!;
+    const other = await acquireSlot();
+    const parentPid = process.pid + 1;
+    await borrowSlot(chainSlot, parentPid);
     // This process plays the CHILD subagent process: no process slot of its
-    // own, subagent marker set, chain slot in the env.
+    // own, subagent marker set, chain slot and its parent's pid in the env.
     setProcessSlotId(null);
     process.env.LITTLE_CODER_SUBAGENT = "1";
     process.env[SUBAGENT_SLOT_ENV] = chainSlot;
+    process.env[SUBAGENT_SLOT_PARENT_ENV] = String(parentPid);
 
     spawnMockState.behavior = () => {
       /* hold open */
@@ -300,15 +318,24 @@ describe("parallel fan-out against the REAL slot pool", () => {
       "the nested child to spawn",
       () => startedSubprocesses.length === 1,
     );
-    // No second slot was drawn for the waiting pair.
+    // No second slot was drawn for the waiting pair; the unrelated session
+    // still occupies the other pool entry.
     const slots = readState().slots;
-    expect(slots).toHaveLength(1);
-    expect(slots[0].slotId).toBe(chainSlot);
-    expect(slots[0].borrowedBy).toBe(process.pid);
-    // The loan is live: a deeper level's pre-check must not see it lendable.
+    expect(slots).toHaveLength(2);
+    expect(slots.find((s) => s.slotId === chainSlot)?.borrowedBy).toBe(
+      process.pid,
+    );
+    // The loan has moved to the child and remains live while it waits for
+    // its own child; the grandchild inherits both the slot and parent pid.
     expect(isSlotLendable(chainSlot)).toBe(false);
-    // The grandchild inherits the same chain slot id.
     expect(startedSubprocesses[0].env![SUBAGENT_SLOT_ENV]).toBe(chainSlot);
+    expect(startedSubprocesses[0].env![SUBAGENT_SLOT_PARENT_ENV]).toBe(
+      String(process.pid),
+    );
+
+    // Free the unrelated entry; the chain slot remains the only entry.
+    await releaseSlot(other.slotId!);
+    expect(readState().slots.map((s) => s.slotId)).toEqual([chainSlot]);
 
     startedSubprocesses[0].child.emit("close", 0, null);
     await run;

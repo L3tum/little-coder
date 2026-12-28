@@ -117,6 +117,16 @@ export function processPiEvent(event, result) {
       result.sawAgentEnd = true;
       return addAssistantMessages(result, event.messages);
 
+    case "agent_settled":
+      // Pi emits this after the prompt's finally path, i.e. after all agent
+      // events have been written. It is the early completion signal that
+      // avoids waiting for a stuck print-mode process to exit naturally.
+      result.sawAgentSettled = true;
+      // A settled prompt has necessarily passed the agent-end phase. Keep
+      // the existing semantic-completion marker in sync for normalization.
+      result.sawAgentEnd = true;
+      return false;
+
     case "loop_guard_abort":
       // Emitted by the child's loop-guard extension (tier-2 confirmation)
       // BEFORE the child self-aborts: the authoritative reason this run is
