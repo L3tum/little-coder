@@ -248,15 +248,23 @@ export default function (pi: ExtensionAPI) {
   const STALE_SWEEP_INTERVAL_MS = 60_000;
   let sweeping = false;
 
+  function contextIsIdle(ctx: ExtensionContext | undefined): boolean {
+    if (!ctx || typeof ctx.isIdle !== "function") return true;
+    try {
+      return ctx.isIdle();
+    } catch {
+      // A replaced session can invalidate its context. Fail safe: retain
+      // the slot rather than interrupting work we cannot prove is done.
+      return false;
+    }
+  }
+
   /**
    * Free any slot held for longer than the bound and drain failed releases.
-   * While a run streams, prompt() QUEUES a new message instead of starting
-   * a new run (isStreaming → followUp), so a fresh before_agent_start can
-   * only start while the previous run is done — a still-held slot this old
-   * therefore belongs to a run whose agent_settled never fired (the
-   * documented "skipped settle" case), not to a live run. The bound
-   * (DEFAULT_MAX_WAIT_MS = 10 min) is far above any overlapping pair's
-   * millisecond-scale acquire gap, so the overlap race is never touched.
+   * The bound is a missed-settle backstop, NOT a run timeout: a live run
+   * keeps its slot until agent_settled. PID liveness alone cannot distinguish
+   * those cases because the owner is this long-lived TUI process; Pi's
+   * ctx.isIdle() can. Dead owners are still reaped by the shared slot manager.
    *
    * The scan covers EVERY marker, not just the stack bottom: the old
    * bottom-anchored `while` stopped at the first null marker (a degraded
@@ -271,10 +279,15 @@ export default function (pi: ExtensionAPI) {
     sweeping = true;
     try {
       const ui = ctx ?? lastCtx;
+      const runActive = !contextIsIdle(ui);
       const now = Date.now();
       for (let i = 0; i < heldSlots.length; i++) {
         const held = heldSlots[i];
-        if (held.slotId !== null && now - held.at > DEFAULT_MAX_WAIT_MS) {
+        if (
+          !runActive &&
+          held.slotId !== null &&
+          now - held.at > DEFAULT_MAX_WAIT_MS
+        ) {
           heldSlots.splice(i, 1);
           i--;
           // Outbox: the stale run already started (its user message is
@@ -574,7 +587,9 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    // Defensive self-heal + failed-release drain (see staleSweep).
+    // Defensive self-heal + failed-release drain (see staleSweep). Pi emits
+    // this during preflight, before marking the NEW run active, so the
+    // current ctx still describes whether an older run is live.
     lastCtx = ctx;
     await staleSweep(ctx);
     if (isSubagentProcess()) return;
@@ -976,7 +991,10 @@ export default function (pi: ExtensionAPI) {
     await reacquireAfterUserWait(marker, ctx);
   });
 
-  pi.on("agent_settled", async () => {
+  pi.on("agent_settled", async (_event, ctx) => {
+    // Pi has cleared its active-run flag before this event. Retain the
+    // current context for the timer's idle check and trailing stale sweep.
+    if (ctx) lastCtx = ctx;
     // LIFO: pops this run's own marker (see the heldSlots note above).
     const held = heldSlots.pop();
     if (held) {
@@ -1007,7 +1025,7 @@ export default function (pi: ExtensionAPI) {
     // Every settle is a cheap chance to free a skipped-settle slot and to
     // retry any parked failed release (idle processes: the unref'd sweep
     // timer covers them).
-    await staleSweep();
+    await staleSweep(ctx);
   });
 
   // ── crash recovery: prompts lost while queued ───────────────────────────

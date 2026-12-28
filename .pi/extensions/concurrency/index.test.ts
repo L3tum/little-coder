@@ -484,6 +484,35 @@ describe("concurrency extension: session slot gate", () => {
     }
   });
 
+  it("does not reap a slot held > 10 min while its run is still active", async () => {
+    vi.useFakeTimers();
+    try {
+      const { before } = setup();
+      let idle = true;
+      const isIdle = vi.fn(() => idle);
+      const ctx = makeCtx({ isIdle });
+      acquireMock.mockResolvedValueOnce({ ok: true, slotId: "slot-live" });
+      // before_agent_start is preflight; the agent loop starts afterwards.
+      await before({}, ctx);
+      idle = false;
+      await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+      // A later sweep must not release the still-running run's slot either.
+      await before({}, ctx);
+      expect(releaseMock).not.toHaveBeenCalled();
+      expect(ctx.ui.notify).not.toHaveBeenCalledWith(
+        expect.stringContaining("freed a slot whose run never settled"),
+        "info",
+      );
+
+      // Once Pi is idle, the missed-settle backstop still recovers it.
+      idle = true;
+      await before({}, makeCtx());
+      expect(releaseMock).toHaveBeenCalledWith("slot-live");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("self-heal shift clears the stale marker's outbox entry (the stale run already started)", async () => {
     vi.useFakeTimers();
     try {
