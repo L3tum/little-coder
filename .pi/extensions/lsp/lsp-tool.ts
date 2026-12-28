@@ -33,7 +33,10 @@ import {
   type TextContent,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { SignatureHelp } from "vscode-languageserver-protocol";
+import type {
+  DocumentSymbol,
+  SignatureHelp,
+} from "vscode-languageserver-protocol";
 import { Text } from "@earendil-works/pi-tui";
 import {
   getOrCreateManager,
@@ -46,6 +49,34 @@ import {
 } from "./lsp-core.js";
 
 const PREVIEW_LINES = 10;
+export const MAX_SYMBOL_LINES = 100;
+
+/**
+ * Keep large symbol trees out of the model-facing result and session
+ * transcript. The text preview is bounded separately from `details`, since
+ * pi persists details even though it does not include them in the prompt.
+ */
+export function formatSymbolLines(lines: string[], query?: string): string {
+  const visible = lines.slice(0, MAX_SYMBOL_LINES);
+  let text = visible.length
+    ? visible.join("\n")
+    : query
+      ? `No symbols matching "${query}".`
+      : "No symbols found.";
+  const omitted = lines.length - visible.length;
+  if (omitted > 0)
+    text += `\n... (${omitted} more symbols; use query to narrow the result)`;
+  return text;
+}
+
+export function compactSymbolDetails(
+  symbols: DocumentSymbol[],
+): DocumentSymbol[] {
+  return symbols.slice(0, MAX_SYMBOL_LINES).map((symbol) => ({
+    ...symbol,
+    children: [],
+  }));
+}
 
 const DIAGNOSTICS_WAIT_MS_DEFAULT = 3000;
 
@@ -484,16 +515,12 @@ Use bash to find files: find src -name "*.ts" -type f`,
               signal,
             );
             const lines = collectSymbols(symbols, 0, [], query);
-            const payload = lines.length
-              ? lines.join("\n")
-              : query
-                ? `No symbols matching "${query}".`
-                : "No symbols found.";
+            const payload = formatSymbolLines(lines, query);
             return {
               content: [
                 { type: "text", text: `action: symbols\n${qLine}${payload}` },
               ],
-              details: symbols,
+              details: compactSymbolDetails(symbols),
             };
           }
           case "diagnostics": {

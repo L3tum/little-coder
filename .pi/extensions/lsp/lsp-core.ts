@@ -109,6 +109,9 @@ if (!g.__lcLspRejectionGuard) {
 
 // Config
 const INIT_TIMEOUT_MS = 30000;
+// Query requests must not be able to stall a tool call forever when a
+// language server is busy or has died without closing its pipes.
+const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_OPEN_FILES = 30;
 const IDLE_TIMEOUT_MS = 60_000;
 const CLEANUP_INTERVAL_MS = 30_000;
@@ -153,6 +156,11 @@ interface LSPServerConfig {
 interface OpenFile {
   version: number;
   lastAccess: number;
+}
+
+interface SymbolCacheEntry {
+  value?: DocumentSymbol[];
+  pending?: Promise<DocumentSymbol[]>;
 }
 
 /**
@@ -800,6 +808,7 @@ export function forgetClosedFile(
 export class LSPManager {
   private clients = new Map<string, LSPClient>();
   private spawning = new Map<string, Promise<LSPClient | undefined>>();
+  private symbolCache = new WeakMap<LSPClient, Map<string, SymbolCacheEntry>>();
   private broken = new Set<string>();
   private cwd: string;
   private cleanupTimer: NodeJS.Timeout | null = null;
@@ -824,6 +833,7 @@ export class LSPManager {
   }
 
   private closeFile(client: LSPClient, absPath: string) {
+    this.clearSymbolCache(client, absPath);
     if (!client.openFiles.has(absPath)) return;
     forgetClosedFile(client, absPath);
     if (client.closed) return;
@@ -848,6 +858,78 @@ export class LSPManager {
 
   private key(id: string, root: string) {
     return `${id}:${root}`;
+  }
+
+  private clearSymbolCache(client: LSPClient, absPath: string) {
+    this.symbolCache.get(client)?.delete(absPath);
+  }
+
+  private request<T>(
+    client: LSPClient,
+    method: string | { readonly method: string },
+    params: unknown,
+    name: string,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+  ): Promise<T> {
+    // The protocol exports several request-descriptor shapes. They all share
+    // `method`, while MessageConnection exposes overloaded sendRequest
+    // signatures; this structural view covers both without losing the
+    // explicit result type supplied by each caller.
+    const sendRequest = client.connection.sendRequest as unknown as (
+      method: string | { readonly method: string },
+      params: unknown,
+    ) => Promise<T>;
+    return timeout(
+      sendRequest(method, params),
+      Math.max(0, Math.min(timeoutMs, REQUEST_TIMEOUT_MS)),
+      name,
+    );
+  }
+
+  private symbolsForClient(
+    client: LSPClient,
+    absPath: string,
+    uri: string,
+  ): Promise<DocumentSymbol[]> {
+    let cache = this.symbolCache.get(client);
+    if (!cache) {
+      cache = new Map();
+      this.symbolCache.set(client, cache);
+    }
+
+    const existing = cache.get(absPath);
+    if (existing?.value !== undefined) return Promise.resolve(existing.value);
+    if (existing?.pending) return existing.pending;
+
+    const entry: SymbolCacheEntry = {};
+    cache.set(absPath, entry);
+    const pending = this.request<
+      DocumentSymbol[] | SymbolInformation[] | null | undefined
+    >(
+      client,
+      DocumentSymbolRequest.type,
+      {
+        textDocument: { uri },
+      },
+      "document symbols",
+    )
+      .then((result) => {
+        const symbols = this.normalizeSymbols(result);
+        // A content change or didClose may have invalidated this entry while
+        // the server request was in flight. Never let that older response
+        // repopulate the cache.
+        if (cache.get(absPath) === entry) {
+          entry.value = symbols;
+          entry.pending = undefined;
+        }
+        return symbols;
+      })
+      .catch((error) => {
+        if (cache.get(absPath) === entry) cache.delete(absPath);
+        throw error;
+      });
+    entry.pending = pending;
+    return pending;
   }
 
   private async initClient(
@@ -1201,6 +1283,7 @@ export class LSPManager {
             });
             continue;
           }
+          this.clearSymbolCache(client, absPath);
           const v = state.version + 1;
           client.openFiles.set(absPath, { version: v, lastAccess: now });
           void client.connection
@@ -1210,6 +1293,7 @@ export class LSPManager {
             })
             .catch(() => {});
         } else {
+          this.clearSymbolCache(client, absPath);
           // For some servers (e.g. kotlin-language-server), diagnostics only start flowing after a didChange.
           // We open at version 0, then immediately send a full-content didChange at version 1.
           client.openFiles.set(absPath, { version: 1, lastAccess: now });
@@ -1336,6 +1420,7 @@ export class LSPManager {
     client: LSPClient,
     absPath: string,
     uri: string,
+    timeoutMs: number,
   ): Promise<{ diagnostics: Diagnostic[]; responded: boolean }> {
     if (client.closed) return { diagnostics: [], responded: false };
 
@@ -1347,11 +1432,14 @@ export class LSPManager {
 
     // Prefer new Pull Diagnostics if supported by the server
     try {
-      const res = (await client.connection.sendRequest(
+      const res = (await this.request<DiagnosticReportLike | null | undefined>(
+        client,
         DocumentDiagnosticRequest.method,
         {
           textDocument: { uri },
         },
+        "document diagnostics",
+        timeoutMs,
       )) as DiagnosticReportLike | null | undefined;
 
       if (res?.kind === DocumentDiagnosticReportKind.Full) {
@@ -1376,11 +1464,20 @@ export class LSPManager {
 
     // Fallback: some servers only support WorkspaceDiagnosticRequest
     try {
-      const res = (await client.connection.sendRequest(
+      const res = (await this.request<
+        | {
+            items?: WorkspaceDiagnosticReportItemLike[];
+          }
+        | null
+        | undefined
+      >(
+        client,
         WorkspaceDiagnosticRequest.method,
         {
           previousResultIds: [],
         },
+        "workspace diagnostics",
+        timeoutMs,
       )) as { items?: WorkspaceDiagnosticReportItemLike[] } | null | undefined;
 
       const items: WorkspaceDiagnosticReportItemLike[] = res?.items || [];
@@ -1491,7 +1588,7 @@ export class LSPManager {
     // If we didn't get pushed diagnostics (common for some servers), try pull diagnostics.
     if (!responded || diags.length === 0) {
       const pulled = await Promise.all(
-        clients.map((c) => this.pullDiagnostics(c, absPath, uri)),
+        clients.map((c) => this.pullDiagnostics(c, absPath, uri, timeoutMs)),
       );
       for (let i = 0; i < clients.length; i++) {
         const r = pulled[i];
@@ -1614,7 +1711,7 @@ export class LSPManager {
 
       if (!responded || diags.length === 0) {
         const pulled = await Promise.all(
-          clients.map((c) => this.pullDiagnostics(c, absPath, uri)),
+          clients.map((c) => this.pullDiagnostics(c, absPath, uri, timeoutMs)),
         );
         for (let i = 0; i < clients.length; i++) {
           const r = pulled[i];
@@ -1671,10 +1768,15 @@ export class LSPManager {
         if (c.closed) return [];
         try {
           return this.normalizeLocs(
-            await c.connection.sendRequest(DefinitionRequest.type, {
-              textDocument: { uri: l.uri },
-              position: pos,
-            }),
+            await this.request<Location | Location[] | LocationLink[] | null>(
+              c,
+              DefinitionRequest.type,
+              {
+                textDocument: { uri: l.uri },
+                position: pos,
+              },
+              "definition",
+            ),
           );
         } catch {
           return [];
@@ -1706,11 +1808,16 @@ export class LSPManager {
         if (c.closed) return [];
         try {
           return this.normalizeLocs(
-            await c.connection.sendRequest(ReferencesRequest.type, {
-              textDocument: { uri: l.uri },
-              position: pos,
-              context: { includeDeclaration: true },
-            }),
+            await this.request<Location[] | null>(
+              c,
+              ReferencesRequest.type,
+              {
+                textDocument: { uri: l.uri },
+                position: pos,
+                context: { includeDeclaration: true },
+              },
+              "references",
+            ),
           );
         } catch {
           return [];
@@ -1736,10 +1843,15 @@ export class LSPManager {
     for (const c of l.clients) {
       if (c.closed) continue;
       try {
-        const r = await c.connection.sendRequest(HoverRequest.type, {
-          textDocument: { uri: l.uri },
-          position: pos,
-        });
+        const r = await this.request<Hover | null>(
+          c,
+          HoverRequest.type,
+          {
+            textDocument: { uri: l.uri },
+            position: pos,
+          },
+          "hover",
+        );
         if (r) return r;
       } catch {}
     }
@@ -1766,10 +1878,15 @@ export class LSPManager {
     for (const c of l.clients) {
       if (c.closed) continue;
       try {
-        const r = await c.connection.sendRequest(SignatureHelpRequest.type, {
-          textDocument: { uri: l.uri },
-          position: pos,
-        });
+        const r = await this.request<SignatureHelp | null>(
+          c,
+          SignatureHelpRequest.type,
+          {
+            textDocument: { uri: l.uri },
+            position: pos,
+          },
+          "signature help",
+        );
         if (r) return r;
       } catch {}
     }
@@ -1792,11 +1909,7 @@ export class LSPManager {
       l.clients.map(async (c) => {
         if (c.closed) return [];
         try {
-          return this.normalizeSymbols(
-            await c.connection.sendRequest(DocumentSymbolRequest.type, {
-              textDocument: { uri: l.uri },
-            }),
-          );
+          return await this.symbolsForClient(c, l.absPath, l.uri);
         } catch {
           return [];
         }
@@ -1826,11 +1939,16 @@ export class LSPManager {
     for (const c of l.clients) {
       if (c.closed) continue;
       try {
-        const r = await c.connection.sendRequest(RenameRequest.type, {
-          textDocument: { uri: l.uri },
-          position: pos,
-          newName,
-        });
+        const r = await this.request<WorkspaceEdit | null>(
+          c,
+          RenameRequest.type,
+          {
+            textDocument: { uri: l.uri },
+            position: pos,
+            newName,
+          },
+          "rename",
+        );
         if (r) return r;
       } catch {}
     }
@@ -1873,18 +1991,23 @@ export class LSPManager {
       l.clients.map(async (c) => {
         if (c.closed) return [];
         try {
-          const r = await c.connection.sendRequest(CodeActionRequest.type, {
-            textDocument: { uri: l.uri },
-            range,
-            context: {
-              diagnostics,
-              only: [
-                CodeActionKind.QuickFix,
-                CodeActionKind.Refactor,
-                CodeActionKind.Source,
-              ],
+          const r = await this.request<(CodeAction | Command)[] | null>(
+            c,
+            CodeActionRequest.type,
+            {
+              textDocument: { uri: l.uri },
+              range,
+              context: {
+                diagnostics,
+                only: [
+                  CodeActionKind.QuickFix,
+                  CodeActionKind.Refactor,
+                  CodeActionKind.Source,
+                ],
+              },
             },
-          });
+            "code actions",
+          );
           return r || [];
         } catch {
           return [];
