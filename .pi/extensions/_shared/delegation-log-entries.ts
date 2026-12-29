@@ -65,6 +65,8 @@ export interface RunStateEntryData {
    */
   status: "running" | "ok" | "failed" | "rejected";
   transcriptPath?: string;
+  /** All attempts/items when a workflow node fanned out or re-spawned. */
+  transcriptPaths?: string[];
   error?: string;
   /**
    * Spawns this phase took, recorded only when it needed more than one

@@ -34,6 +34,8 @@
 //                        when text starts with `/`, defense-in-depth for
 //                        rule 6; refused for web-rpc members, which are
 //                        driven via the child_* ops)
+//                        { op: "delegation.transcript", path } (owner-only;
+//                        bounded sidecar replay, path guarded by the owner)
 //
 // Owner-level tail state is deliberately minimal: the `tailed` pid set is
 // global to the server (single-user loopback). On owner failover the new
@@ -773,7 +775,7 @@ export function createAuthThrottle(opts = {}) {
  * whenever the record is set/clear, so a /web-ui-password set/clear moves the
  * bind within one tick WITHOUT a restart (handle.host tracks the LIVE bind).
  *
- * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>, opts?: {token?: string}) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => unknown, getAllowedOrigins?: () => unknown, authFailLimit?: number, authFailWindowMs?: number, kdf?: (password: string, saltHex: string, iter: number) => import("node:buffer").Buffer | Promise<import("node:buffer").Buffer>, streamTicketTtlMs?: number, streamTicketsMax?: number, sessionTtlMs?: number, sessionsMax?: number, ownerControls?: import("./owner-controls.ts").OwnerControls | null, rpcMgr?: import("./rpc-children.ts").RpcChildManager | null, addAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, removeAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, workflowAgents?: (cwd: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>, workflowRunStatus?: (childId: number) => Record<string, unknown> | {run: Record<string, unknown> | null, probe: "ok" | "transient" | "closed", sessionId?: string | null} | null | Promise<Record<string, unknown> | {run: Record<string, unknown> | null, probe: "ok" | "transient" | "closed", sessionId?: string | null} | null>, workflowSessionChanged?: (childId: number, options?: {preserveMarker?: boolean}) => void | Promise<void>, workflowList?: (cwd: string) => Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>} | Promise<Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>}>, workflowGateRefusal?: (cwd: string, name: string, scope: string, action?: string) => string | null | Promise<string | null>, workflowSettings?: (cwd: string) => {maxFanOut?: number} | Promise<{maxFanOut?: number}>, workflowVisible?: (cwd: string) => Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>} | Promise<Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>}>, workflowGate?: (cwd: string, name: string, scope: string, action?: string) => string | null | Promise<string | null>, resolveWorkflowSettings?: (cwd: string) => {maxFanOut?: number} | Promise<{maxFanOut?: number}>, workflowMaxFanOut?: (cwd: string) => number | Promise<number>}} [opts]
+ * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>, opts?: {token?: string}) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => unknown, getAllowedOrigins?: () => unknown, authFailLimit?: number, authFailWindowMs?: number, kdf?: (password: string, saltHex: string, iter: number) => import("node:buffer").Buffer | Promise<import("node:buffer").Buffer>, streamTicketTtlMs?: number, streamTicketsMax?: number, sessionTtlMs?: number, sessionsMax?: number, ownerControls?: import("./owner-controls.ts").OwnerControls | null, rpcMgr?: import("./rpc-children.ts").RpcChildManager | null, addAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, removeAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, workflowAgents?: (cwd: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>, workflowRunStatus?: (childId: number) => Record<string, unknown> | {run: Record<string, unknown> | null, probe: "ok" | "transient" | "closed", sessionId?: string | null} | null | Promise<Record<string, unknown> | {run: Record<string, unknown> | null, probe: "ok" | "transient" | "closed", sessionId?: string | null} | null>, readDelegationTranscript?: (path: unknown) => {history: Array<Record<string, unknown>>, historyLimit: number, truncated: boolean} | null | Promise<{history: Array<Record<string, unknown>>, historyLimit: number, truncated: boolean} | null>, workflowSessionChanged?: (childId: number, options?: {preserveMarker?: boolean}) => void | Promise<void>, workflowList?: (cwd: string) => Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>} | Promise<Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>}>, workflowGateRefusal?: (cwd: string, name: string, scope: string, action?: string) => string | null | Promise<string | null>, workflowSettings?: (cwd: string) => {maxFanOut?: number} | Promise<{maxFanOut?: number}>, workflowVisible?: (cwd: string) => Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>} | Promise<Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>}>, workflowGate?: (cwd: string, name: string, scope: string, action?: string) => string | null | Promise<string | null>, resolveWorkflowSettings?: (cwd: string) => {maxFanOut?: number} | Promise<{maxFanOut?: number}>, workflowMaxFanOut?: (cwd: string) => number | Promise<number>}} [opts]
  * @returns {Promise<{port: number, host: string, close: () => void}>}
  */
 export function startWebUiServer(opts = {}) {
@@ -821,6 +823,10 @@ export function startWebUiServer(opts = {}) {
   const workflowRunStatus =
     typeof opts.workflowRunStatus === "function"
       ? opts.workflowRunStatus
+      : null;
+  const readDelegationTranscript =
+    typeof opts.readDelegationTranscript === "function"
+      ? opts.readDelegationTranscript
       : null;
   const workflowSessionChanged =
     typeof opts.workflowSessionChanged === "function"
@@ -2642,6 +2648,20 @@ export function startWebUiServer(opts = {}) {
     };
 
     add("workflow.status", "owner", handle_workflow_status);
+
+    // A delegation/workflow ledger entry points at a persisted subagent
+    // sidecar. The owner injects the path validator + bounded reader so the
+    // browser can open that transcript without receiving an arbitrary-file
+    // read API (and without reading a multi-GB session whole).
+    const handle_delegation_transcript = async (body) => {
+      if (!readDelegationTranscript)
+        throw new Error("delegation transcript reader unavailable");
+      const transcript = await readDelegationTranscript(body.path);
+      if (!transcript) throw new Error("delegation transcript not found");
+      return transcript;
+    };
+    add("delegation.transcript", "owner", handle_delegation_transcript);
+
     // ── P3: web-UI child lifecycle ──
     const handle_children = async () => {
       // SECURITY: the rolling stderrTail is arbitrary CHILD output —

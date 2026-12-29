@@ -65,11 +65,12 @@ import {
   removeMember,
 } from "../_shared/webui-state.mjs";
 import { pidAlive } from "../_shared/concurrency.mjs";
+import { tailWindowEntries } from "../_shared/entry-stream.mjs";
 import { subagentParentPid } from "../_shared/webui-parent-pid.mjs";
 import { isSubagentProcess } from "../_shared/subagent-process.ts";
 import { randomUUID } from "node:crypto";
-import { readFileSync, statSync, type Stats } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, realpathSync, statSync, type Stats } from "node:fs";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startWebUiServer, type WebUiServerHandle } from "./server.mjs";
 import { createOwnerControls, type OwnerControls } from "./owner-controls.ts";
@@ -112,6 +113,7 @@ function loadWorkflowGates(): Promise<WorkflowGatesModule> {
 }
 import {
   delegationDir,
+  delegationsRoot,
   newestWorkflowRunMarkerMeta,
 } from "../_shared/delegation-log.js";
 import {
@@ -888,6 +890,59 @@ export async function resolveWorkflowRunState(
   return (await resolveWorkflowRunStatus(mgr, childId)).run;
 }
 
+/**
+ * Bounded, read-only access to a delegated subagent transcript sidecar.
+ *
+ * The browser already receives these paths in delegation/workflow ledger
+ * entries and workflow node markers. Do not turn that into an arbitrary
+ * file-read API: resolve both the root and the candidate through symlinks,
+ * require a .jsonl file below the delegation root, and read only the same
+ * bounded tail window used by the fleet's dead-member replay.
+ */
+export const DELEGATION_TRANSCRIPT_HISTORY_LIMIT = 200;
+export const DELEGATION_TRANSCRIPT_REPLAY_BYTES = 512 * 1024;
+
+export function readDelegationTranscript(path: unknown): {
+  history: Array<Record<string, unknown>>;
+  historyLimit: number;
+  truncated: boolean;
+} | null {
+  if (typeof path !== "string" || !path.endsWith(".jsonl")) return null;
+  try {
+    const root = realpathSync(delegationsRoot());
+    const candidate = realpathSync(path);
+    const rel = relative(root, candidate);
+    if (
+      !rel ||
+      rel === ".." ||
+      rel.startsWith(`..${sep}`) ||
+      isAbsolute(rel) ||
+      !candidate.endsWith(".jsonl")
+    ) {
+      return null;
+    }
+    const st = statSync(candidate);
+    if (!st.isFile()) return null;
+    const entries = tailWindowEntries(
+      candidate,
+      st.size,
+      DELEGATION_TRANSCRIPT_REPLAY_BYTES,
+    );
+    if (!entries) return null;
+    return {
+      history: entries.slice(-DELEGATION_TRANSCRIPT_HISTORY_LIMIT),
+      historyLimit: DELEGATION_TRANSCRIPT_HISTORY_LIMIT,
+      truncated:
+        st.size > DELEGATION_TRANSCRIPT_REPLAY_BYTES ||
+        entries.length > DELEGATION_TRANSCRIPT_HISTORY_LIMIT,
+    };
+  } catch {
+    // Missing sidecars are normal while a child is starting, and unreadable
+    // paths must never take down the dashboard's transcript pane.
+    return null;
+  }
+}
+
 const STARTED_AT = Date.now();
 /**
  * Per-process instance token (per PROCESS, not per session): rides my
@@ -1484,6 +1539,7 @@ async function startServer(): Promise<WebUiServerHandle> {
     // helper then just returns null.
     workflowRunStatus: (childId: number) =>
       resolveWorkflowRunStatus(fleet.activeRpcMgr, childId),
+    readDelegationTranscript,
     workflowSessionChanged: (
       childId: number,
       options: { preserveMarker?: boolean } = {},

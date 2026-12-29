@@ -70,6 +70,22 @@ const wfRunArgs = document.getElementById("wfRunArgs");
 const wfRunArgsHint = document.getElementById("wfRunArgsHint");
 const wfRunError = document.getElementById("wfRunError");
 const workflowRunStrip = document.getElementById("workflowRunStrip");
+const delegationTranscriptOverlay = document.getElementById(
+  "delegationTranscriptOverlay",
+);
+const delegationTranscriptTitle = document.getElementById(
+  "delegationTranscriptTitle",
+);
+const delegationTranscriptNotice = document.getElementById(
+  "delegationTranscriptNotice",
+);
+const delegationTranscriptEntries = document.getElementById(
+  "delegationTranscriptEntries",
+);
+
+document
+  .getElementById("delegationTranscriptClose")
+  .addEventListener("click", () => closeDelegationTranscript());
 
 document.getElementById("closeDetail").addEventListener("click", (e) => {
   e.preventDefault();
@@ -205,6 +221,13 @@ const state = {
   wfListRequestSeq: 0,
   wfListInFlight: null,
   wfListInFlightCwd: null,
+  // Delegated pipeline/workflow transcript overlay. It is independent of
+  // openPane so the workflow child keeps polling underneath it.
+  delegationTranscriptTimer: null,
+  delegationTranscriptSeq: 0,
+  delegationTranscriptPaths: [],
+  delegationTranscriptTitleText: "",
+  delegationTranscriptNode: null,
   // page-level one-shots
   authPromptOpen: false,
   toastTimer: null,
@@ -2185,6 +2208,194 @@ setInterval(() => {
   void refreshChildren();
 }, 2500);
 
+// ── delegated pipeline/workflow transcripts ───────────────────────────────
+/** A compact, safe-text rendering of one JSONL session entry. The sidecar is
+ *  bounded server-side; keeping the browser renderer independent also lets a
+ *  transcript overlay coexist with the normal member/child overlay. */
+function delegationTranscriptEntryText(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  if (entry.type === "message" && entry.message) {
+    const msg = entry.message;
+    const role = msg.role || "message";
+    const parts = [`${role}:`];
+    const text = contentText(msg.content);
+    if (text) parts.push(text);
+    const think = thinkingText(msg.content);
+    if (think) parts.push(`thinking:\n${think}`);
+    for (const tool of toolCallLines(msg.content)) parts.push(tool);
+    return parts.join("\n");
+  }
+  if (entry.type === "custom") {
+    const data = entry.data;
+    const phase =
+      data && typeof data === "object" && typeof data.phase === "string"
+        ? ` ${data.phase}`
+        : "";
+    return `[${entry.customType || "custom"}]${phase}`;
+  }
+  if (entry.type === "compaction") return "— context compacted —";
+  if (entry.type === "model_change")
+    return `model: ${entry.model || entry.modelId || "changed"}`;
+  if (entry.type === "thinking_level_change")
+    return `thinking: ${entry.thinkingLevel ?? "changed"}`;
+  return JSON.stringify(entry);
+}
+
+function delegationTranscriptPaths(value) {
+  const values = Array.isArray(value) ? value : value ? [value] : [];
+  return [
+    ...new Set(
+      values.filter((path) => typeof path === "string" && path.length > 0),
+    ),
+  ];
+}
+
+function closeDelegationTranscript() {
+  state.delegationTranscriptSeq += 1;
+  if (state.delegationTranscriptTimer) {
+    clearInterval(state.delegationTranscriptTimer);
+    state.delegationTranscriptTimer = null;
+  }
+  state.delegationTranscriptPaths = [];
+  state.delegationTranscriptNode = null;
+  delegationTranscriptOverlay.classList.add("hidden");
+  delegationTranscriptEntries.innerHTML = "";
+  delegationTranscriptNotice.classList.add("hidden");
+}
+
+/** Open (or replace) the independent delegated-transcript overlay. */
+function openDelegationTranscript(paths, title, node = null) {
+  const clean = delegationTranscriptPaths(paths);
+  state.delegationTranscriptSeq += 1;
+  if (state.delegationTranscriptTimer) {
+    clearInterval(state.delegationTranscriptTimer);
+    state.delegationTranscriptTimer = null;
+  }
+  state.delegationTranscriptPaths = clean;
+  state.delegationTranscriptNode = node;
+  state.delegationTranscriptTitleText = title || "subagent transcript";
+  delegationTranscriptTitle.textContent = state.delegationTranscriptTitleText;
+  delegationTranscriptEntries.innerHTML = "";
+  delegationTranscriptNotice.classList.remove("hidden");
+  delegationTranscriptNotice.textContent = clean.length
+    ? "loading transcript…"
+    : "no transcript sidecar was recorded for this subagent";
+  delegationTranscriptOverlay.classList.remove("hidden");
+  if (!clean.length) return;
+  void pollDelegationTranscript();
+  state.delegationTranscriptTimer = setInterval(() => {
+    void pollDelegationTranscript();
+  }, 1000);
+}
+
+/** Keep an already-open node transcript in sync with retry/map paths as the
+ *  workflow marker is polled. Ledger-entry overlays pass no node and stay
+ *  frozen to the paths in that durable entry. */
+function updateDelegationTranscriptNode(childId, nodeId, paths) {
+  const target = state.delegationTranscriptNode;
+  if (!target || target.childId !== childId || target.nodeId !== nodeId) return;
+  const clean = delegationTranscriptPaths(paths);
+  if (JSON.stringify(clean) === JSON.stringify(state.delegationTranscriptPaths))
+    return;
+  state.delegationTranscriptPaths = clean;
+  state.delegationTranscriptSeq += 1;
+  if (!delegationTranscriptOverlay.classList.contains("hidden")) {
+    delegationTranscriptNotice.classList.remove("hidden");
+    if (!clean.length) {
+      delegationTranscriptEntries.innerHTML = "";
+      delegationTranscriptNotice.textContent =
+        "no transcript sidecar was recorded for this subagent";
+    } else {
+      delegationTranscriptNotice.textContent = "loading transcript…";
+      void pollDelegationTranscript();
+    }
+  }
+}
+
+async function pollDelegationTranscript() {
+  const seq = state.delegationTranscriptSeq;
+  const paths = [...state.delegationTranscriptPaths];
+  if (!seq || !paths.length) return;
+  const responses = await Promise.all(
+    paths.map((path) =>
+      postOp({ op: "delegation.transcript", path }).catch((error) => ({
+        ok: false,
+        error: String(error?.message || error),
+      })),
+    ),
+  );
+  if (
+    seq !== state.delegationTranscriptSeq ||
+    delegationTranscriptOverlay.classList.contains("hidden")
+  )
+    return;
+  const groups = [];
+  let anyTruncated = false;
+  let anyError = false;
+  responses.forEach((res, index) => {
+    const group = document.createElement("section");
+    group.className = "delegation-transcript-group";
+    const heading = document.createElement("h3");
+    heading.textContent =
+      paths.length === 1
+        ? "subagent transcript"
+        : `subagent transcript ${index + 1}/${paths.length}`;
+    const pre = document.createElement("pre");
+    if (!res.ok) {
+      anyError = true;
+      pre.textContent = res.error || "transcript unavailable";
+    } else {
+      const history = Array.isArray(res.history) ? res.history : [];
+      anyTruncated ||= res.truncated === true;
+      if (!history.length) {
+        pre.textContent = "transcript has not been written yet";
+      } else {
+        pre.textContent =
+          history
+            .map(delegationTranscriptEntryText)
+            .filter(Boolean)
+            .join("\n\n") || "…";
+      }
+    }
+    group.append(heading, pre);
+    groups.push(group);
+  });
+  delegationTranscriptEntries.innerHTML = "";
+  for (const group of groups) delegationTranscriptEntries.appendChild(group);
+  delegationTranscriptNotice.classList.remove("hidden");
+  delegationTranscriptNotice.textContent = anyError
+    ? "some transcript sidecars are unavailable; retrying…"
+    : anyTruncated
+      ? "showing the bounded tail of a large transcript"
+      : "live transcript — updates while the subagent runs";
+}
+
+/** Render the durable pipeline/workflow ledger pointer as a clickable row. */
+function renderDelegationLedgerEntry(el, entry) {
+  const data = entry.data;
+  if (!data || typeof data !== "object") return;
+  const paths = delegationTranscriptPaths(
+    data.transcriptPaths ?? data.transcriptPath,
+  );
+  if (!paths.length) return;
+  el.className = "entry system delegation-entry";
+  const label = document.createElement("span");
+  const command = typeof data.command === "string" ? data.command : "pipeline";
+  const phase = typeof data.phase === "string" ? data.phase : "subagent";
+  const status = typeof data.status === "string" ? data.status : "finished";
+  label.textContent = `⚙ ${command}: ${phase} ${status}`;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "transcript-link";
+  button.textContent =
+    paths.length > 1 ? `transcripts (${paths.length})` : "transcript";
+  button.title = "open this subagent's transcript";
+  button.addEventListener("click", () =>
+    openDelegationTranscript(paths, `${command} · ${phase} transcript`),
+  );
+  el.append(label, button);
+}
+
 // ── entry rendering ────────────────────────────────────────────────────────
 function contentText(content) {
   if (typeof content === "string") return content;
@@ -2248,6 +2459,12 @@ function appendEntry(entry, opts = {}) {
     el.textContent = "— context compacted —";
   } else if (entry.type === "custom_message" && entry.message) {
     renderMessage(el, entry.message);
+  } else if (
+    entry.type === "custom" &&
+    (entry.customType === "pipeline:run-state" ||
+      entry.customType === "workflow:run-state")
+  ) {
+    renderDelegationLedgerEntry(el, entry);
   }
   let appended = false;
   if (el.hasChildNodes() || el.textContent) {
@@ -2610,10 +2827,15 @@ void refreshChildren();
 updateTrustBanner();
 
 // ── global keys ──────────────────────────────────────────────────────────
-// Esc closes the topmost layer: spawn dialog → slash panel → focus overlay
-// (which itself steps back to the parent screen on nested subagent focus).
+// Esc closes the topmost layer: delegated transcript → spawn dialog →
+// slash panel → focus overlay (which itself steps back to the parent screen
+// on nested subagent focus).
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
+  if (!delegationTranscriptOverlay.classList.contains("hidden")) {
+    closeDelegationTranscript();
+    return;
+  }
   if (!wfRunDialog.classList.contains("hidden")) {
     closeWfRunDialog();
     return;
@@ -3618,6 +3840,15 @@ async function pollWfStatus(childId, pollId = state.wfPollId) {
         requestSeq !== state.wfPollRequestSeq
       )
         return;
+      const transcriptTarget = state.delegationTranscriptNode;
+      if (transcriptTarget?.childId === childId) {
+        const targetNode = nodes[transcriptTarget.nodeId];
+        updateDelegationTranscriptNode(
+          childId,
+          transcriptTarget.nodeId,
+          targetNode?.transcriptPaths ?? targetNode?.transcriptPath,
+        );
+      }
       const nodeIds =
         doc && doc.nodes && typeof doc.nodes === "object"
           ? Object.keys(doc.nodes)
@@ -3627,8 +3858,21 @@ async function pollWfStatus(childId, pollId = state.wfPollId) {
           const ns = nodes[id] || {};
           const status = ns.status || "pending";
           const icon = WF_STATUS_ICON[status] || "•";
-          const title = ns.error ? esc(ns.error) : "";
-          return `<div class="wf-node-row" title="${title}"><span class="wf-node-icon ${esc(status)}">${icon}</span><span class="wf-node-id">${esc(id)}</span></div>`;
+          const paths = delegationTranscriptPaths(
+            ns.transcriptPaths ?? ns.transcriptPath,
+          );
+          const title = ns.error
+            ? esc(ns.error)
+            : paths.length
+              ? "open subagent transcript"
+              : "";
+          const rowClass = paths.length
+            ? "wf-node-row wf-node-subagent"
+            : "wf-node-row";
+          const transcriptHint = paths.length
+            ? `<span class="wf-node-transcript">transcript${paths.length > 1 ? ` (${paths.length})` : ""}</span>`
+            : "";
+          return `<div class="${rowClass}" role="${paths.length ? "button" : "presentation"}" tabindex="${paths.length ? "0" : "-1"}" data-node="${esc(id)}" data-paths="${esc(JSON.stringify(paths))}" title="${title}"><span class="wf-node-icon ${esc(status)}">${icon}</span><span class="wf-node-id">${esc(id)}</span>${transcriptHint}</div>`;
         })
         .join("");
       const terminal = ["ok", "failed", "rejected"].includes(run.status);
@@ -3638,6 +3882,32 @@ async function pollWfStatus(childId, pollId = state.wfPollId) {
         `<div class="wf-nodes">${rows}</div>` +
         (run.error ? `<div class="wf-strip-err">${esc(run.error)}</div>` : "") +
         "</div>";
+      for (const row of workflowRunStrip.querySelectorAll(
+        ".wf-node-subagent",
+      )) {
+        const openTranscript = () => {
+          let paths = [];
+          try {
+            paths = delegationTranscriptPaths(
+              JSON.parse(row.dataset.paths || "[]"),
+            );
+          } catch {
+            paths = [];
+          }
+          openDelegationTranscript(
+            paths,
+            `${info ? info.name : "workflow"} · ${row.dataset.node} transcript`,
+            { childId, nodeId: row.dataset.node },
+          );
+        };
+        row.addEventListener("click", openTranscript);
+        row.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            openTranscript();
+          }
+        });
+      }
       if (terminal && res.probe !== "transient" && !markerRejected) {
         // A terminal marker (or a confirmed closed child) is the only
         // normal reason to retire the timer. A transient getSessionId
@@ -3728,4 +3998,7 @@ window.__wf = {
   openWfRunDialog,
   closeWfRunDialog,
   doWfRun,
+  appendEntry,
+  openDelegationTranscript,
+  closeDelegationTranscript,
 };

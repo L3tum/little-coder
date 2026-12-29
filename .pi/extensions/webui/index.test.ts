@@ -22,7 +22,7 @@ import {
   renameSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 
 // The server is mocked so no test ever binds a real port (15151 or any).
@@ -119,6 +119,9 @@ import extensionFactory, {
   MY_MEMBER_TOKEN,
   resolveWorkflowRunState,
   resolveWorkflowRunStatus,
+  readDelegationTranscript,
+  DELEGATION_TRANSCRIPT_HISTORY_LIMIT,
+  DELEGATION_TRANSCRIPT_REPLAY_BYTES,
   invalidateWorkflowSession,
   __resetFleetForTests,
 } from "./index";
@@ -1963,6 +1966,113 @@ describe("resolveWorkflowRunState (workflow.status callback)", () => {
     writeFileSync(join(badDir, "state.json"), "{not-json");
     const run = await resolveWorkflowRunState(fixtureMgr("sess-3"), 1);
     expect(run?.runId).toBe("good");
+  });
+});
+
+describe("readDelegationTranscript", () => {
+  const prevDelegationsDir = process.env.LITTLE_CODER_DELEGATIONS_DIR;
+  let delegationsDir: string;
+
+  beforeEach(() => {
+    delegationsDir = mkTmp("transcript");
+    process.env.LITTLE_CODER_DELEGATIONS_DIR = delegationsDir;
+  });
+  afterEach(() => {
+    if (prevDelegationsDir === undefined)
+      delete process.env.LITTLE_CODER_DELEGATIONS_DIR;
+    else process.env.LITTLE_CODER_DELEGATIONS_DIR = prevDelegationsDir;
+  });
+
+  function transcript(path: string, entries: object[]) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(
+      path,
+      entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+    );
+    return path;
+  }
+
+  it("returns a bounded JSONL tail for a sidecar below the delegation root", () => {
+    const path = transcript(
+      join(delegationsDir, "session", "run", "child.jsonl"),
+      [
+        { id: "1", type: "message", message: { role: "user" } },
+        { id: "2", type: "message", message: { role: "assistant" } },
+      ],
+    );
+    const result = readDelegationTranscript(path);
+    expect(result?.history.map((entry) => entry.id)).toEqual(["1", "2"]);
+    expect(result?.historyLimit).toBe(DELEGATION_TRANSCRIPT_HISTORY_LIMIT);
+    expect(result?.truncated).toBe(false);
+  });
+
+  it("rejects paths outside the delegation root and missing sidecars", () => {
+    const outside = join(tmpdir(), "outside-delegation-transcript.jsonl");
+    writeFileSync(outside, "{}\n");
+    try {
+      expect(readDelegationTranscript(outside)).toBeNull();
+      expect(
+        readDelegationTranscript(
+          join(delegationsDir, "session", "missing.jsonl"),
+        ),
+      ).toBeNull();
+      expect(readDelegationTranscript("not-a-path.jsonl")).toBeNull();
+    } finally {
+      rmSync(outside, { force: true });
+    }
+  });
+
+  it("rejects a symlink that escapes the delegation root", () => {
+    const outside = mkTmp("outside-symlink");
+    const secret = join(outside, "secret.jsonl");
+    writeFileSync(secret, "{}\n");
+    const link = join(delegationsDir, "session", "run", "escape.jsonl");
+    mkdirSync(dirname(link), { recursive: true });
+    symlinkSync(secret, link);
+    expect(readDelegationTranscript(link)).toBeNull();
+  });
+
+  it("caps history and reports a tail-window truncation", () => {
+    const path = join(delegationsDir, "session", "run", "large.jsonl");
+    mkdirSync(dirname(path), { recursive: true });
+    const entries = Array.from(
+      { length: DELEGATION_TRANSCRIPT_HISTORY_LIMIT + 20 },
+      (_, i) =>
+        JSON.stringify({
+          id: String(i),
+          type: "message",
+          padding: "x".repeat(4096),
+        }),
+    );
+    writeFileSync(path, entries.join("\n") + "\n");
+    // Force the tail window to be smaller than the file without reading it
+    // whole in the implementation under test.
+    const result = readDelegationTranscript(path);
+    expect(result?.history.length).toBeGreaterThan(0);
+    expect(result?.history.length).toBeLessThanOrEqual(
+      DELEGATION_TRANSCRIPT_HISTORY_LIMIT,
+    );
+    expect(result?.truncated).toBe(true);
+    expect(result?.history.at(-1)?.id).toBe(
+      String(DELEGATION_TRANSCRIPT_HISTORY_LIMIT + 19),
+    );
+    expect(DELEGATION_TRANSCRIPT_REPLAY_BYTES).toBeGreaterThan(0);
+  });
+
+  it("caps a small file at 200 entries and marks earlier entries omitted", () => {
+    const path = join(delegationsDir, "session", "run", "many.jsonl");
+    mkdirSync(dirname(path), { recursive: true });
+    const entries = Array.from(
+      { length: DELEGATION_TRANSCRIPT_HISTORY_LIMIT + 5 },
+      (_, i) => JSON.stringify({ id: String(i), type: "message" }),
+    );
+    writeFileSync(path, entries.join("\n") + "\n");
+    const result = readDelegationTranscript(path);
+    expect(result?.history).toHaveLength(DELEGATION_TRANSCRIPT_HISTORY_LIMIT);
+    expect(result?.history.at(-1)?.id).toBe(
+      String(DELEGATION_TRANSCRIPT_HISTORY_LIMIT + 4),
+    );
+    expect(result?.truncated).toBe(true);
   });
 });
 

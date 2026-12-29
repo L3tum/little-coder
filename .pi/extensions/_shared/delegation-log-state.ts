@@ -26,6 +26,14 @@ export interface WorkflowNodeRunState {
   status: "running" | "ok" | "skipped" | "failed" | "rejected";
   at?: string;
   error?: string;
+  /**
+   * Persisted child-transcript sidecars for this node. A map-fanned node has
+   * one path per item; transient retries may leave more than one path for a
+   * single item. The web UI turns these into clickable transcript links.
+   */
+  transcriptPaths?: string[];
+  /** Latest sidecar, retained as a convenience for older dashboard readers. */
+  transcriptPath?: string;
 }
 
 export interface RunState {

@@ -3222,3 +3222,47 @@ describe("resolveWorkflowFilePath", () => {
     }
   });
 });
+
+describe("executeWorkflow — subagent transcript sidecars", () => {
+  it("assigns a distinct sidecar to every map execution and persists the pointers", async () => {
+    const { pi, entries } = makePi();
+    const paths: Array<string | undefined> = [];
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "map-limit",
+      doc: mapLimitDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn: async (opts: RunAgentOptions): Promise<SingleResult> => {
+        paths.push(opts.transcriptPath);
+        return fakeResult("mapped output");
+      },
+      runKey: "t-subagent-transcript-paths",
+    });
+    expect(res.ok).toBe(true);
+    expect(paths.length).toBeGreaterThan(1);
+    expect(new Set(paths).size).toBe(paths.length);
+    expect(
+      paths.every(
+        (path) => typeof path === "string" && path.endsWith(".jsonl"),
+      ),
+    ).toBe(true);
+
+    const marker = readRunState(join(tmp, "delegations"), res.runId);
+    const markerPaths = marker?.nodes?.worker?.transcriptPaths ?? [];
+    expect(markerPaths).toHaveLength(paths.length);
+    expect(new Set(markerPaths)).toEqual(new Set(paths));
+    expect(marker?.nodes?.worker?.transcriptPath).toBe(markerPaths.at(-1));
+
+    const nodeEntry = entries.find(
+      (entry) => entry.data?.phase === "worker" && entry.data?.status === "ok",
+    );
+    expect(nodeEntry?.data?.transcriptPaths).toEqual(
+      expect.arrayContaining(paths),
+    );
+  });
+});

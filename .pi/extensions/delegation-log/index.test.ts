@@ -1,6 +1,6 @@
 /**
- * Tests for the delegation-log extension: the compact pipeline run-state
- * entry renderer (delegation entries are deliberately UNRENDERED — the
+ * Tests for the delegation-log extension: the compact pipeline/workflow
+ * run-state entry renderer (delegation entries are deliberately UNRENDERED — the
  * subagent tool's own result rendering already reports each run) and the
  * session_start interruption detection (in-branch ledger scan + orphan
  * state.json scan for the fresh-session crash window).
@@ -12,6 +12,7 @@ import { join } from "node:path";
 import {
   CUSTOM_TYPE_DELEGATION,
   CUSTOM_TYPE_RUN_STATE,
+  CUSTOM_TYPE_WORKFLOW_RUN_STATE,
   ORPHAN_RUNNING_MAX_AGE_MS,
   type RunStateEntryData,
 } from "../_shared/delegation-log.js";
@@ -48,13 +49,17 @@ function fireSessionStart(pi: any, ctx: any, event?: unknown): void {
 const nextTick = (): Promise<void> => new Promise((r) => setImmediate(r));
 
 // ---------------------------------------------------------------------------
-// Renderer — pipeline:run-state only (delegation entries stay invisible)
+// Renderer — pipeline/workflow run-state (delegation entries stay invisible)
 // ---------------------------------------------------------------------------
 describe("entry renderers", () => {
-  it("registers a renderer for pipeline:run-state only — delegation entries are deliberately unrendered", () => {
+  it("registers pipeline/workflow run-state renderers — delegation entries stay unrendered", () => {
     const pi = makePi();
     expect(pi.registerEntryRenderer).toHaveBeenCalledWith(
       CUSTOM_TYPE_RUN_STATE,
+      expect.any(Function),
+    );
+    expect(pi.registerEntryRenderer).toHaveBeenCalledWith(
+      CUSTOM_TYPE_WORKFLOW_RUN_STATE,
       expect.any(Function),
     );
     // The subagent tool's own renderCall/renderResult already reports each
@@ -79,6 +84,64 @@ describe("entry renderers", () => {
     const line = render({ data }).render(200).join(" ");
     for (const part of ["deep-plan", "end", "ok", "/plans/spec.md"]) {
       expect(line).toContain(part);
+    }
+  });
+
+  it("run-state renderer: clicking a phase expands its bounded transcript", () => {
+    const tmp = fs.mkdtempSync(join(os.tmpdir(), "lc-pipeline-transcript-"));
+    const previousDelegationsDir = process.env.LITTLE_CODER_DELEGATIONS_DIR;
+    process.env.LITTLE_CODER_DELEGATIONS_DIR = tmp;
+    try {
+      const path = join(tmp, "child.jsonl");
+      fs.writeFileSync(
+        path,
+        JSON.stringify({
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "pipeline child output" }],
+          },
+        }) + "\n",
+      );
+      const pi = makePi();
+      const render = rendererFor(pi, CUSTOM_TYPE_RUN_STATE);
+      const component = render(
+        {
+          data: {
+            runId: "r1",
+            command: "review",
+            phase: "research",
+            status: "ok",
+            transcriptPath: path,
+          },
+        },
+        { expanded: false },
+      );
+      expect(component.render(200).join(" ")).not.toContain(
+        "pipeline child output",
+      );
+      const dispatched = component.handleMouse({
+        type: "click",
+        button: "left",
+        x: 0,
+        y: 0,
+        screenX: 0,
+        screenY: 0,
+        width: 200,
+        height: 1,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      });
+      expect(dispatched?.handled).toBe(true);
+      expect(component.render(200).join(" ")).toContain(
+        "pipeline child output",
+      );
+    } finally {
+      if (previousDelegationsDir === undefined)
+        delete process.env.LITTLE_CODER_DELEGATIONS_DIR;
+      else process.env.LITTLE_CODER_DELEGATIONS_DIR = previousDelegationsDir;
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 

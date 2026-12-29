@@ -38,7 +38,10 @@ import {
   CUSTOM_TYPE_WORKFLOW_RUN_STATE,
   ensureDelegationDir,
   makeRunId,
+  phaseFilePart,
+  readRunState,
   resolveRunDirectoryByRunId,
+  safeFilePart,
   writePhaseOutput,
   writeRunState,
   type RunState,
@@ -510,6 +513,10 @@ interface Exec {
   cwd: string;
   name: string;
   runId: string;
+  /** Session delegation root used for per-execution transcript sidecars. */
+  delegationDir?: string;
+  /** Append newly-observed transcript paths to the live node marker. */
+  recordTranscriptPaths?: (nodeId: string, paths: string[]) => void;
   settings: WorkflowRunSettings;
   args: Record<string, string>;
   depth: DelegationDepthConfig;
@@ -558,6 +565,9 @@ interface NodeExecResult {
   ok: boolean;
   value?: NodeValue;
   error?: string;
+  /** Child transcript sidecars produced by this invocation (if any). */
+  transcriptPath?: string;
+  transcriptPaths?: string[];
   /** Gate was declined (or had no UI): the run ends "rejected". */
   rejected?: boolean;
   /** Switch node: the label of the case that matched (the taken branch). */
@@ -607,6 +617,19 @@ async function execSubagent(
     };
   }
 
+  // Give every execution its own sidecar. Ordinary nodes use the same
+  // run/phase naming as the built-in pipeline ledger; map fan-out adds the
+  // execution counter so one node can spawn many children. runAgent's retry
+  // logic adds -rN suffixes without resuming a dead attempt.
+  const execution = exec.subagentExecutions;
+  const transcriptPath = exec.delegationDir
+    ? join(
+        exec.delegationDir,
+        `${safeFilePart(exec.runId)}-${phaseFilePart(nodeId)}${map ? `-${execution}` : ""}.jsonl`,
+      )
+    : undefined;
+  if (transcriptPath) exec.recordTranscriptPaths?.(nodeId, [transcriptPath]);
+
   const controller = childController(exec.rootController);
   let result;
   try {
@@ -616,6 +639,7 @@ async function execSubagent(
       agentName: agent.name,
       task: rendered.text,
       delegationMode: "spawn",
+      ...(transcriptPath ? { transcriptPath } : {}),
       parentDepth: exec.depth.currentDepth,
       parentAgentStack: exec.depth.ancestorAgentStack,
       maxDepth: exec.depth.maxDepth,
@@ -642,10 +666,30 @@ async function execSubagent(
       agent.model,
     );
     const outcome = toPhaseOutcome(fr);
-    return { ok: outcome.ok, value: outcome.text, error: outcome.error };
+    return {
+      ok: outcome.ok,
+      value: outcome.text,
+      error: outcome.error,
+      ...(transcriptPath
+        ? { transcriptPath, transcriptPaths: [transcriptPath] }
+        : {}),
+    };
   }
   const outcome = toPhaseOutcome(result);
-  return { ok: outcome.ok, value: outcome.text, error: outcome.error };
+  const actualTranscriptPath = result.transcriptPath ?? transcriptPath;
+  if (actualTranscriptPath)
+    exec.recordTranscriptPaths?.(nodeId, [actualTranscriptPath]);
+  return {
+    ok: outcome.ok,
+    value: outcome.text,
+    error: outcome.error,
+    ...(actualTranscriptPath
+      ? {
+          transcriptPath: actualTranscriptPath,
+          transcriptPaths: [actualTranscriptPath],
+        }
+      : {}),
+  };
 }
 
 function execCode(
@@ -1215,6 +1259,7 @@ async function executeMappedNode(
 
   const count = items.length;
   const concurrency = getMaxPipelineConcurrency();
+  const transcriptPaths: string[] = [];
   try {
     const outputs = await mapConcurrent(items, concurrency, async (item, i) => {
       if (exec.rootController.signal.aborted)
@@ -1224,14 +1269,24 @@ async function executeMappedNode(
         index: i,
         count,
       });
+      if (r.transcriptPaths) transcriptPaths.push(...r.transcriptPaths);
+      else if (r.transcriptPath) transcriptPaths.push(r.transcriptPath);
       if (!r.ok) throw new Error(`${nodeId}[${i}]: ${r.error}`);
       return renderValue(r.value ?? "");
     });
     if (exec.rootController.signal.aborted)
       throw new Error("aborted (workflow stopped)");
-    return { ok: true, value: outputs };
+    return {
+      ok: true,
+      value: outputs,
+      ...(transcriptPaths.length ? { transcriptPaths } : {}),
+    };
   } catch (err) {
-    return { ok: false, error: errMessage(err) };
+    return {
+      ok: false,
+      error: errMessage(err),
+      ...(transcriptPaths.length ? { transcriptPaths } : {}),
+    };
   }
 }
 
@@ -1521,22 +1576,93 @@ export async function executeWorkflow(
     /**
      * Record one node's progress transition in the run-state marker (the
      * web dashboard polls state.json ~1/s and renders the node rows from
-     * `nodes`). One call per node transition, never per map item, so the
-     * marker writes stay bounded (≤ 3 per node).
+     * `nodes`). Status transitions stay one per node; transcript-path
+     * observations are additive/idempotent so live links appear without
+     * another status transition.
      */
     const nodeStates = Object.create(null) as Record<
       string,
       WorkflowNodeRunState
     >;
+    // A resume reuses completed nodes without spawning them again. Carry
+    // their old sidecar pointers into the new run marker so those rows remain
+    // clickable instead of becoming permanent “transcript unavailable” rows.
+    const resumedNodeTranscripts = new Map<string, string[]>();
+    if (dir && opts.resume?.fromRunId) {
+      try {
+        const previous = readRunState(dir, opts.resume.fromRunId);
+        for (const [id, node] of Object.entries(previous?.nodes ?? {})) {
+          const nodeData = node as WorkflowNodeRunState & {
+            transcriptPath?: string;
+          };
+          const paths =
+            nodeData.transcriptPaths ??
+            (nodeData.transcriptPath ? [nodeData.transcriptPath] : undefined);
+          if (Array.isArray(paths))
+            resumedNodeTranscripts.set(
+              id,
+              paths.filter(
+                (path): path is string => typeof path === "string" && !!path,
+              ),
+            );
+        }
+      } catch {
+        // Resume output reuse remains authoritative even if an old marker is
+        // malformed; transcript links are an additive convenience.
+      }
+    }
+    const mergedTranscriptPaths = (
+      id: string,
+      paths: string[] | undefined,
+    ): string[] | undefined => {
+      const previous =
+        nodeStates[id]?.transcriptPaths ??
+        (nodeStates[id]?.transcriptPath ? [nodeStates[id].transcriptPath] : []);
+      const merged = [...previous];
+      for (const path of paths ?? []) {
+        if (typeof path === "string" && path && !merged.includes(path))
+          merged.push(path);
+      }
+      return merged.length ? merged : undefined;
+    };
     const bumpNode = (
       id: string,
       status: WorkflowNodeRunState["status"],
       error?: string,
+      transcriptPaths?: string[],
     ): void => {
-      setOwnDictionaryEntry(nodeStates, id, {
+      const previous = nodeStates[id];
+      const next: WorkflowNodeRunState = {
+        ...previous,
         status,
         at: new Date().toISOString(),
         ...(error ? { error: error.slice(0, 300) } : {}),
+      };
+      if (!error) delete next.error;
+      const paths = mergedTranscriptPaths(id, transcriptPaths);
+      if (paths) {
+        next.transcriptPaths = paths;
+        next.transcriptPath = paths.at(-1);
+      } else {
+        delete next.transcriptPaths;
+        delete next.transcriptPath;
+      }
+      setOwnDictionaryEntry(nodeStates, id, next);
+      writeMarker({ nodes: { ...nodeStates } });
+    };
+    // execSubagent calls this as soon as it chooses a sidecar, before the
+    // child has produced its first entry. The dashboard can therefore open
+    // a live transcript while the node is still running; later result paths
+    // (including transient retry suffixes) are merged rather than replacing
+    // earlier attempts.
+    const recordTranscriptPaths = (id: string, paths: string[]): void => {
+      const previous = nodeStates[id];
+      const merged = mergedTranscriptPaths(id, paths);
+      if (!merged) return;
+      setOwnDictionaryEntry(nodeStates, id, {
+        ...(previous ?? { status: "running" as const }),
+        transcriptPaths: merged,
+        transcriptPath: merged.at(-1),
       });
       writeMarker({ nodes: { ...nodeStates } });
     };
@@ -1547,6 +1673,8 @@ export async function executeWorkflow(
       cwd,
       name,
       runId,
+      delegationDir: dir,
+      recordTranscriptPaths,
       settings,
       args: resolvedArgs.args,
       depth,
@@ -1621,7 +1749,8 @@ export async function executeWorkflow(
           completedCount += 1;
           progress.start(nodeId);
           progress.finish(nodeId, true);
-          bumpNode(nodeId, "ok");
+          const resumedPaths = resumedNodeTranscripts.get(nodeId);
+          bumpNode(nodeId, "ok", undefined, resumedPaths);
           // Persist the seeded output (JSON: string or string[]) so a
           // second-level resume can reuse it the same way.
           writePhaseOutput(dir, runId, nodeId, JSON.stringify(seed));
@@ -1630,6 +1759,12 @@ export async function executeWorkflow(
             command: "workflow",
             phase: nodeId,
             status: "ok",
+            ...(resumedPaths?.length
+              ? {
+                  transcriptPath: resumedPaths.at(-1),
+                  transcriptPaths: resumedPaths,
+                }
+              : {}),
             cwd,
             at: new Date().toISOString(),
           });
@@ -1671,13 +1806,19 @@ export async function executeWorkflow(
         status = "failed";
         fatalError = "aborted (workflow stopped)";
         progress.finish(nodeId, false, fatalError);
-        bumpNode(nodeId, "failed", fatalError);
+        bumpNode(nodeId, "failed", fatalError, result?.transcriptPaths);
         append({
           runId,
           command: "workflow",
           phase: nodeId,
           status: "failed",
           error: fatalError,
+          ...(result?.transcriptPaths?.length
+            ? {
+                transcriptPath: result.transcriptPaths.at(-1),
+                transcriptPaths: result.transcriptPaths,
+              }
+            : {}),
           cwd,
           at: new Date().toISOString(),
         });
@@ -1688,13 +1829,19 @@ export async function executeWorkflow(
         status = "failed";
         fatalError = result.error;
         progress.finish(nodeId, false, result.error);
-        bumpNode(nodeId, "failed", result.error);
+        bumpNode(nodeId, "failed", result.error, result.transcriptPaths);
         append({
           runId,
           command: "workflow",
           phase: nodeId,
           status: "failed",
           error: result.error,
+          ...(result.transcriptPaths?.length
+            ? {
+                transcriptPath: result.transcriptPaths.at(-1),
+                transcriptPaths: result.transcriptPaths,
+              }
+            : {}),
           cwd,
           at: new Date().toISOString(),
         });
@@ -1708,12 +1855,18 @@ export async function executeWorkflow(
         chosenBranch.set(nodeId, result.branch ?? "");
       }
       progress.finish(nodeId, true);
-      bumpNode(nodeId, "ok");
+      bumpNode(nodeId, "ok", undefined, result.transcriptPaths);
       append({
         runId,
         command: "workflow",
         phase: nodeId,
         status: "ok",
+        ...(result.transcriptPaths?.length
+          ? {
+              transcriptPath: result.transcriptPaths.at(-1),
+              transcriptPaths: result.transcriptPaths,
+            }
+          : {}),
         cwd,
         at: new Date().toISOString(),
       });

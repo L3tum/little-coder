@@ -171,6 +171,19 @@ export interface WebUiServerOpts {
     | WebUiWorkflowRunStatusDetail
     | null
     | Promise<Record<string, unknown> | WebUiWorkflowRunStatusDetail | null>;
+  /** Read one delegated JSONL sidecar through the owner's path guard. */
+  readDelegationTranscript?: (path: unknown) =>
+    | {
+        history: Array<Record<string, unknown>>;
+        historyLimit: number;
+        truncated: boolean;
+      }
+    | null
+    | Promise<{
+        history: Array<Record<string, unknown>>;
+        historyLimit: number;
+        truncated: boolean;
+      } | null>;
   /** Invalidate cached session/marker identity after a session operation. */
   workflowSessionChanged?: (
     childId: number,

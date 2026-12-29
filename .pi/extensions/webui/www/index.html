@@ -136,6 +136,27 @@
         </div>
       </section>
     </div>
+
+    <!-- Delegated pipeline/workflow subagent transcripts. This is a second,
+         independent overlay so opening one never tears down the child pane's
+         workflow-status poll or the normal subagent focus stack. -->
+    <div id="delegationTranscriptOverlay" class="hidden">
+      <section id="delegationTranscriptPane" aria-label="subagent transcript">
+        <div id="delegationTranscriptHeader">
+          <button
+            id="delegationTranscriptClose"
+            type="button"
+            title="back (Esc)"
+          >
+            ←
+          </button>
+          <span id="delegationTranscriptTitle"></span>
+        </div>
+        <div id="delegationTranscriptNotice" class="notice hidden"></div>
+        <div id="delegationTranscriptEntries"></div>
+      </section>
+    </div>
+
     <div id="spawnDialog" class="dialog-backdrop hidden">
       <div class="dialog">
         <h2>New session</h2>

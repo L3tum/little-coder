@@ -2847,4 +2847,134 @@ describe("workflow run-status strip + workflow.list throttle", () => {
     await flush();
     expect(wfListPolls()).toBe(3);
   });
+
+  it("makes a workflow subagent node row open its transcript overlay", async () => {
+    const path = "/delegations/session/run/worker-1.jsonl";
+    const base = wfRoute({
+      runId: "r1",
+      command: "workflow",
+      commandArgs: "my-wf",
+      cwd: DIR,
+      status: "running",
+      nodes: { a: { status: "running", transcriptPaths: [path] } },
+    });
+    await boot({
+      route: (c) =>
+        opOf(c) === "delegation.transcript"
+          ? {
+              status: 200,
+              json: {
+                ok: true,
+                history: [
+                  {
+                    type: "message",
+                    message: {
+                      role: "assistant",
+                      content: [{ type: "text", text: "node child output" }],
+                    },
+                  },
+                ],
+                historyLimit: 200,
+                truncated: false,
+              },
+            }
+          : base(c),
+    });
+    document
+      .querySelector('tr[data-child="7"]')!
+      .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await flush();
+    await flush();
+    const row = document.querySelector<HTMLElement>(".wf-node-subagent")!;
+    expect(row).not.toBeNull();
+    expect(row.textContent).toContain("transcript");
+    row.click();
+    await flush();
+    expect(
+      document
+        .getElementById("delegationTranscriptOverlay")!
+        .classList.contains("hidden"),
+    ).toBe(false);
+    expect(
+      document.getElementById("delegationTranscriptEntries")!.textContent,
+    ).toContain("node child output");
+    expect(
+      fetchCalls.some(
+        (c) =>
+          opOf(c) === "delegation.transcript" &&
+          (c.body as Record<string, unknown>).path === path,
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("delegated pipeline transcript links", () => {
+  it("renders a fan-out ledger entry and opens every persisted child transcript", async () => {
+    const first = "/delegations/session/run/child-1.jsonl";
+    const second = "/delegations/session/run/child-2.jsonl";
+    await boot({
+      route: (c) => {
+        if (opOf(c) === "delegation.transcript") {
+          const path = (c.body as Record<string, unknown>).path;
+          return {
+            status: 200,
+            json: {
+              ok: true,
+              history: [
+                {
+                  type: "message",
+                  message: {
+                    role: "assistant",
+                    content: [{ type: "text", text: `transcript for ${path}` }],
+                  },
+                },
+              ],
+              historyLimit: 200,
+              truncated: false,
+            },
+          };
+        }
+        return defaultRoute(c);
+      },
+    });
+    const app = (window as any).__wf;
+    app.appendEntry({
+      id: "pipeline-node-1",
+      type: "custom",
+      customType: "workflow:run-state",
+      data: {
+        command: "workflow",
+        phase: "worker",
+        status: "ok",
+        transcriptPaths: [first, second],
+      },
+    });
+    const link = document.querySelector<HTMLButtonElement>(
+      ".delegation-entry .transcript-link",
+    )!;
+    expect(link.textContent).toContain("transcripts (2)");
+    link.click();
+    await flush();
+
+    const overlay = document.getElementById("delegationTranscriptOverlay")!;
+    expect(overlay.classList.contains("hidden")).toBe(false);
+    expect(
+      document.querySelectorAll(".delegation-transcript-group"),
+    ).toHaveLength(2);
+    expect(
+      document.getElementById("delegationTranscriptEntries")!.textContent,
+    ).toContain(`transcript for ${first}`);
+    expect(
+      document.getElementById("delegationTranscriptEntries")!.textContent,
+    ).toContain(`transcript for ${second}`);
+    expect(
+      fetchCalls.filter((c) => opOf(c) === "delegation.transcript"),
+    ).toHaveLength(2);
+
+    // The transcript is a second overlay; Escape closes only that layer.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(overlay.classList.contains("hidden")).toBe(true);
+  });
 });

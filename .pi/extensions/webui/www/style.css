@@ -1000,6 +1000,74 @@ button.mini {
   color: var(--err, #f44336);
   word-break: break-word;
 }
+.wf-node-subagent {
+  cursor: pointer;
+  border-radius: 4px;
+}
+.wf-node-subagent:hover,
+.wf-node-subagent:focus {
+  background: #1d2a36;
+  outline: none;
+}
+.wf-node-transcript {
+  margin-left: auto;
+  color: var(--accent);
+  font-size: 11px;
+}
+.delegation-entry .transcript-link {
+  margin-left: 8px;
+  padding: 0 5px;
+  font: inherit;
+  font-size: 11px;
+}
+
+/* A delegated transcript is a second overlay: the workflow child remains
+ * open underneath it, so its status poll and composer state are untouched. */
+#delegationTranscriptOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: rgba(16, 20, 24, 0.98);
+  padding: 14px 20px;
+  overflow-y: auto;
+}
+#delegationTranscriptPane {
+  border: 1px solid #1d242c;
+  border-radius: 8px;
+  padding: 10px 12px;
+  min-height: calc(100vh - 28px);
+}
+#delegationTranscriptHeader {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 8px;
+}
+#delegationTranscriptTitle {
+  font-weight: bold;
+  word-break: break-all;
+}
+#delegationTranscriptEntries {
+  margin-top: 8px;
+}
+.delegation-transcript-group {
+  margin-bottom: 14px;
+}
+.delegation-transcript-group h3 {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 0 0 4px;
+}
+.delegation-transcript-group pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #0c0f12;
+  border: 1px solid #1d242c;
+  border-radius: 4px;
+  padding: 8px;
+  margin: 0;
+  font-size: 12px;
+}
 
 /* ── Workflow editor page (workflow.html + workflow.js) ───────────────── */
 #wfEditor {

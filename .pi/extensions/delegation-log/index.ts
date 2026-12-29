@@ -6,8 +6,12 @@
  *
  * 1. RENDERER — `pipeline:run-state` entries render as one compact line
  *    (paths, not text — the full phase outputs live in the sidecar files
- *    the entries reference), because a pipeline's phase progress is
- *    otherwise only ever transient notifications. `subagent:delegation`
+ *    the entries reference); completed `workflow:run-state` subagent pointers
+ *    get the same treatment without adding workflow progress noise. Clicking
+ *    a line with a `transcriptPath`/`transcriptPaths` expands a bounded
+ *    child-transcript preview inline; normal Ctrl+O expansion does the same. This keeps
+ *    pipeline phase progress compact while making each subagent inspectable.
+ *    `subagent:delegation`
  *    entries are deliberately NOT rendered: the subagent tool's own
  *    call/result rendering already reports every run (agent, mode,
  *    ok/failed, output, usage), so a second line per run would be
@@ -48,11 +52,17 @@
  *    there is pure waste.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
-import { dirname, resolve } from "node:path";
+import type {
+  EntryRenderer,
+  ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
+import { Container, MouseRegion, Text } from "@earendil-works/pi-tui";
+import { realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import {
   CUSTOM_TYPE_RUN_STATE,
+  CUSTOM_TYPE_WORKFLOW_RUN_STATE,
+  delegationsRoot,
   interruptedRunsInBranch,
   markRunIdsNotified,
   markerHasLiveOwner,
@@ -66,6 +76,7 @@ import {
   sessionDelegationDir,
   type RunStateEntryData,
 } from "../_shared/delegation-log.js";
+import { tailWindowEntries } from "../_shared/entry-stream.mjs";
 import { stripAnsi } from "../_shared/terminal.js";
 import { isSubagentProcess } from "../_shared/subagent-process.ts";
 
@@ -77,9 +88,114 @@ import { isSubagentProcess } from "../_shared/subagent-process.ts";
  * live run's runId is never poisoned into notified.json. */
 const MODULE_LOADED_AT = Date.now();
 
+const TRANSCRIPT_PREVIEW_BYTES = 512 * 1024;
+const TRANSCRIPT_PREVIEW_ENTRIES = 80;
+const TRANSCRIPT_PREVIEW_TEXT_BYTES = 64 * 1024;
+
+/** Compact, terminal-safe rendering for a persisted child JSONL entry. */
+function transcriptEntryText(entry: Record<string, unknown>): string {
+  if (entry.type === "message") {
+    const msg =
+      entry.message && typeof entry.message === "object"
+        ? (entry.message as Record<string, unknown>)
+        : {};
+    const role = typeof msg.role === "string" ? msg.role : "message";
+    const content = msg.content;
+    const blocks = Array.isArray(content) ? content : [];
+    const text =
+      typeof content === "string"
+        ? content
+        : blocks
+            .map((block) => {
+              if (!block || typeof block !== "object") return "";
+              const b = block as Record<string, unknown>;
+              return b.type === "text" && typeof b.text === "string"
+                ? b.text
+                : "";
+            })
+            .filter(Boolean)
+            .join("\n");
+    const thinking = blocks
+      .map((block) => {
+        if (!block || typeof block !== "object") return "";
+        const b = block as Record<string, unknown>;
+        return b.type === "thinking" && typeof b.thinking === "string"
+          ? b.thinking
+          : "";
+      })
+      .filter(Boolean)
+      .join("\n");
+    const tools = blocks
+      .map((block) => {
+        if (!block || typeof block !== "object") return "";
+        const b = block as Record<string, unknown>;
+        if (b.type !== "toolCall") return "";
+        let args = "";
+        try {
+          args = JSON.stringify(b.arguments ?? {});
+        } catch {
+          args = "{}";
+        }
+        return `⚙ ${typeof b.name === "string" ? b.name : "tool"} ${args}`;
+      })
+      .filter(Boolean);
+    return [
+      `${role}:`,
+      text,
+      thinking ? `thinking:\n${thinking}` : "",
+      ...tools,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (entry.type === "custom")
+    return `[${String(entry.customType ?? "custom")}]`;
+  if (entry.type === "compaction") return "— context compacted —";
+  try {
+    return JSON.stringify(entry);
+  } catch {
+    return `[${String(entry.type ?? "entry")}]`;
+  }
+}
+
+/** Read only a bounded tail; a multi-GB child session is never slurped. */
+function transcriptPreview(path: string): string {
+  try {
+    const root = realpathSync(delegationsRoot());
+    const candidate = realpathSync(path);
+    const rel = relative(root, candidate);
+    if (
+      !rel ||
+      rel === ".." ||
+      rel.startsWith(`..${sep}`) ||
+      isAbsolute(rel) ||
+      !candidate.endsWith(".jsonl")
+    )
+      return `transcript unavailable: ${path}`;
+    const st = statSync(candidate);
+    const entries =
+      tailWindowEntries(candidate, st.size, TRANSCRIPT_PREVIEW_BYTES) ?? [];
+    const selected = entries.slice(-TRANSCRIPT_PREVIEW_ENTRIES);
+    let text = selected.map(transcriptEntryText).filter(Boolean).join("\n\n");
+    if (!text) text = "transcript has not been written yet";
+    if (text.length > TRANSCRIPT_PREVIEW_TEXT_BYTES)
+      text = `${text.slice(0, TRANSCRIPT_PREVIEW_TEXT_BYTES)}\n…`;
+    if (
+      st.size > TRANSCRIPT_PREVIEW_BYTES ||
+      entries.length > TRANSCRIPT_PREVIEW_ENTRIES ||
+      text.length >= TRANSCRIPT_PREVIEW_TEXT_BYTES
+    ) {
+      text += "\n… showing a bounded tail of the transcript …";
+    }
+    return text;
+  } catch {
+    return `transcript unavailable: ${path}`;
+  }
+}
+
 export default function delegationLogExtension(pi: ExtensionAPI): void {
   // -----------------------------------------------------------------------
-  // Renderer (one compact line — no large embedded text)
+  // Renderer (one compact line; transcript text is loaded only on expansion)
   //
   // NOTE: there is deliberately NO renderer for `subagent:delegation`
   // entries. The subagent tool's renderCall/renderResult already reports
@@ -91,17 +207,61 @@ export default function delegationLogExtension(pi: ExtensionAPI): void {
   // JSONL.
   // -----------------------------------------------------------------------
 
-  pi.registerEntryRenderer(CUSTOM_TYPE_RUN_STATE, (entry) => {
-    const d = entry.data as RunStateEntryData | undefined;
+  const renderRunState: EntryRenderer<RunStateEntryData> = (entry, options) => {
+    const d = entry.data;
     if (!d || typeof d !== "object") return undefined;
     const error = d.error ? ` (${stripAnsi(d.error)})` : "";
     const spec = d.specPath ? ` [spec: ${stripAnsi(d.specPath)}]` : "";
-    return new Text(
-      `⚙ ${stripAnsi(d.command)}: ${stripAnsi(d.phase)} ${stripAnsi(d.status)}${error}${spec}`,
-      0,
-      0,
-    );
-  });
+    const summaryText = `⚙ ${stripAnsi(d.command)}: ${stripAnsi(d.phase)} ${stripAnsi(d.status)}${error}${spec}`;
+    const summary = new Text(summaryText, 0, 0);
+    const paths = [
+      ...new Set(
+        (
+          d.transcriptPaths ?? (d.transcriptPath ? [d.transcriptPath] : [])
+        ).filter((path): path is string => typeof path === "string" && !!path),
+      ),
+    ];
+    // Keep the old compact Text component for entries without a sidecar.
+    // A clicked phase gets an inline transcript preview, just like the
+    // normal subagent output expansion, without embedding it in the ledger.
+    if (!paths.length) return summary;
+    summary.setText(`${summaryText} [click: transcript]`);
+    let expanded = options?.expanded === true;
+    const previewText = (): string =>
+      paths
+        .map((path, index) =>
+          paths.length > 1
+            ? `--- transcript ${index + 1}/${paths.length} ---\n${transcriptPreview(path)}`
+            : transcriptPreview(path),
+        )
+        .join("\n\n");
+    const preview = new Text(expanded ? previewText() : "", 0, 0);
+    const box = new Container();
+    const row = new MouseRegion(summary, (event) => {
+      if (event.type === "click" && event.button === "left") {
+        expanded = !expanded;
+        preview.setText(expanded ? previewText() : "");
+        box.invalidate();
+        return { handled: true, render: true };
+      }
+      return undefined;
+    });
+    box.addChild(row);
+    box.addChild(preview);
+    return box;
+  };
+  pi.registerEntryRenderer(CUSTOM_TYPE_RUN_STATE, renderRunState);
+  pi.registerEntryRenderer<RunStateEntryData>(
+    CUSTOM_TYPE_WORKFLOW_RUN_STATE,
+    (entry, options, theme) => {
+      const d = entry.data as RunStateEntryData | undefined;
+      // Workflow progress already has its own node strip. Keep the session
+      // ledger quiet for code/gate/running transitions; only the completed
+      // subagent pointer needs a clickable transcript row.
+      if (!d?.transcriptPath && !d?.transcriptPaths?.length) return undefined;
+      return renderRunState(entry, options, theme);
+    },
+  );
 
   // -----------------------------------------------------------------------
   // Interruption detection (session_start)

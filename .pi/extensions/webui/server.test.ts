@@ -4662,6 +4662,40 @@ describe("workflow ops", () => {
     }
   });
 
+  it("serves a delegated transcript through the injected bounded reader", async () => {
+    writeState(ownerState(process.pid));
+    const paths: unknown[] = [];
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      readDelegationTranscript: async (path: unknown) => {
+        paths.push(path);
+        return {
+          history: [{ id: "child-entry", type: "message" }],
+          historyLimit: 200,
+          truncated: false,
+        };
+      },
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const path = "/delegations/session/run/child.jsonl";
+      const result = await postOps(base, {
+        op: "delegation.transcript",
+        path,
+      });
+      expect(result.status).toBe(200);
+      expect(result.body.history).toEqual([
+        { id: "child-entry", type: "message" },
+      ]);
+      expect(result.body.historyLimit).toBe(200);
+      expect(paths).toEqual([path]);
+    } finally {
+      handle.close();
+    }
+  });
+
   it("coalesces workflow.status probes and preserves transient vs closed state", async () => {
     writeState(ownerState(process.pid));
     const cwd = mkTmp("wf-status-probe");

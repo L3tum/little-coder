@@ -471,6 +471,10 @@ is refused fail-closed.
   **workflow run strip**: one row per node (`running` / `ok` / `failed` /
   `rejected`), refreshed from the run-state marker about once per second
   (`workflow.status` resolves the child's newest marker via its session id).
+  Subagent node rows are clickable: they open the persisted child transcript
+  in a second overlay (including every item of a map-fanned node), while the
+  workflow child keeps polling underneath. Pipeline/workflow ledger entries
+  with a sidecar have the same transcript link.
 - **Gates** are surfaced through the normal `ui.select` path — in a web-UI
   child that is the `extension_ui_request` → `child_ext_pending` →
   `child_ext_response` chain (Approve / Reject). If no one answers, the
@@ -526,6 +530,12 @@ when set):
                          with its rendered output.
 <runId>/phases/<node>.txt — per completed node: its output (JSON-encoded
                          string or string[]). The /workflow-resume seed source.
+<runId>-<node>[-<execution>].jsonl — one persisted child session per
+                         subagent execution (the execution suffix distinguishes
+                         map items; transient retries get distinct paths). The
+                         run marker and workflow ledger entries point at these
+                         files; the dashboard and TUI use bounded tail reads
+                         when a transcript is opened.
 ```
 
 Plus `workflow:run-state` entries appended to the session ledger
