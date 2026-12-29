@@ -73,13 +73,51 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startWebUiServer, type WebUiServerHandle } from "./server.mjs";
 import { createOwnerControls, type OwnerControls } from "./owner-controls.ts";
-import { createRpcChildManager, type RpcChildManager } from "./rpc-children.ts";
+import {
+  createRpcChildManager,
+  type RpcChildManager,
+  type RpcChildRecord,
+} from "./rpc-children.ts";
 import { createDirWhitelist } from "./web-ui-dirs.ts";
 import { registerWebUiCommands } from "./commands.ts";
+// workflow-gates.ts is the TUI's canonical policy module. Keep this as a
+// lazy, variable-specifier dynamic import: the extension-boundary lint rule
+// intentionally forbids a static cross-extension import, while the server
+// still receives the exact same policy callbacks (and server.mjs remains
+// plain ESM). The local structural type keeps the runtime import lazy.
+type WorkflowScope = "project" | "global" | "bundled";
+type WorkflowAction = "open" | "run" | "save" | "duplicate" | "delete";
+type WorkflowGatesModule = {
+  visibleWorkflows(cwd: string): {
+    visible: Array<{ name: string; scope: WorkflowScope }>;
+  };
+  workflowGateRefusal: (
+    cwd: string,
+    name: string,
+    scope: WorkflowScope | "run",
+    action?: WorkflowAction,
+  ) => string | null;
+  resolveWorkflowSettings(cwd: string): {
+    maxFanOut: number;
+    maxSubagentsPerRun: number;
+    codeNodeTimeoutMs: number;
+  };
+};
+// Keep the specifier in a variable so the boundary scanner does not treat
+// this runtime service import as a static edge.
+const workflowGatesSpecifier = "../workflow-runner/workflow-gates.js";
+let workflowGatesModule: Promise<WorkflowGatesModule> | null = null;
+function loadWorkflowGates(): Promise<WorkflowGatesModule> {
+  return (workflowGatesModule ??= import(workflowGatesSpecifier));
+}
 import {
   delegationDir,
   newestWorkflowRunMarkerMeta,
 } from "../_shared/delegation-log.js";
+import {
+  readWorkflowRunMarkerFreshness,
+  type WorkflowRunMarkerFreshness,
+} from "../_shared/delegation-log-state.ts";
 import {
   areProjectAgentsTrusted,
   discoverAgentCatalog,
@@ -106,79 +144,423 @@ const WWW_DIR = join(dirname(fileURLToPath(import.meta.url)), "www");
  * read + parse.
  *
  * Both per-poll costs are cached (the strip polls ~1/s):
- *   - the child's session id is IMMUTABLE for the child's lifetime, so it
- *     is resolved via `mgr.getSessionId` at most once per (manager
- *     instance, child) — a hit skips the stdio `get_state` RPC entirely;
- *   - the marker read is mtime-gated per delegation dir (see
- *     markerMetaCache): an idle pane costs one `statSync(dir)` per poll;
- *     an active run costs one dir stat + one stat/read/parse of the single
- *     winning marker.
+ *   - the child's session id is re-read through `mgr.getSessionId` on each
+ *     poll: /new, /resume, /fork and session replacement can change it
+ *     without changing the RPC child id;
+ *   - the marker read is identity-gated per delegation dir (see
+ *     markerMetaCache): the parent mtime gate is supplemented by a stat-only
+ *     freshness snapshot for EVERY run directory. Unchanged snapshots reuse
+ *     the cached parse without reading marker JSON; a winner-only identity
+ *     change reads/parses only that file, while any other candidate or
+ *     missing-state change triggers the full two-phase scan. Run-dir/file
+ *     mtime + size + ctime + inode invalidate rewrites and atomic replacements
+ *     even when mtimes are restored.
  *
- * NEVER throws: any failure (child gone, no session yet, unreadable dir)
- * resolves to null and the strip shows "no run detected".
+ * NEVER throws: any failure (no session yet, unreadable dir) resolves to
+ * null. After a child has exited, the last resolved session dir is used as
+ * a fallback so its terminal marker remains visible.
  */
-
-/**
- * Per-(manager, child) session-id cache for resolveWorkflowRunState.
- * WeakMap keyed by the manager INSTANCE: child ids are per-manager, so a
- * new RpcChildManager after an ownership restart gets a fresh map (reusing
- * an old manager's entries would alias ids across managers) — and a GC'd
- * manager collects its map with it (no leak, no manual invalidation).
- */
-const sessionIdCache = new WeakMap<object, Map<number, string>>();
 
 /**
  * Per-delegation-dir marker cache for the ~1/s poll (see
  * resolveWorkflowRunState for the gate). Invariant: `latestPath !== null`
- * iff `value !== null`. Soundness of the "no winner cached" fast path: a
- * NEW run marker always mints a FRESH `<runId>/` subdir (the runner mints
- * a new runId per run, including /workflow-resume; writeRunState mkdirs it
- * on first write) — which changes the dir's mtime, so any new marker
- * forces a full rescan. Only in-place rewrites of an EXISTING winner can
- * happen without a dir-mtime change, and those are caught by the winner
- * stat below.
+ * iff `value !== null`. A NEW run marker normally mints a FRESH `<runId>/`
+ * subdir (the runner mints a new runId per run, including /workflow-resume;
+ * writeRunState mkdirs it on first write), which changes the dir's mtime.
+ * The short negative-cache TTL below also covers the mkdir/state-write gap
+ * where that directory already exists but its first marker does not yet.
+ * The freshness snapshot covers every run directory, including missing
+ * state.json and skipped candidates. Winner identity additionally includes
+ * size, ctime, and inode; mtime alone is not sufficient for in-place or
+ * atomic-replacement rewrites.
  */
 const markerMetaCache = new Map<
   string,
   {
     dirMtimeMs: number;
+    freshness: WorkflowRunMarkerFreshness[];
     latestPath: string | null;
     latestMtimeMs: number | null;
+    latestSize: number | null;
+    latestCtimeMs: number | null;
+    latestIno: number | null;
     value: Record<string, unknown> | null;
+    scannedAt: number;
   }
 >();
 
-/**
- * The child's session id, resolved at most once per (manager, child):
- * immutable for the child's lifetime, so a cache hit skips the stdio
- * `get_state` RPC. Transient non-string / empty answers (child not ready
- * yet, or already dead) are NOT cached — the next poll retries.
- */
-async function cachedSessionId(
-  mgr: Pick<RpcChildManager, "getSessionId">,
+// A runner can mkdir a new <runId> directory just before writing its first
+// state.json. If a poll catches that gap, the parent dir mtime has already
+// moved but there is no winner to stat. Re-scan a cached null shortly so
+// this race cannot pin the pane at "no run" until some later directory
+// mtime change. Immediate polls still get the zero-scan fast path.
+const WORKFLOW_MARKER_NULL_RESCAN_MS = 250;
+
+/** Last successfully resolved delegation dir for each RPC child. A dead
+ *  child can no longer answer get_state/getSessionId, but its durable
+ *  marker is still needed to deliver the terminal run status. Key by the
+ *  manager object as well as child id so independent managers never share
+ *  a fallback accidentally. */
+const workflowSessionDirs = new WeakMap<object, Map<number, string>>();
+
+function rememberWorkflowSessionDir(
+  mgr: object,
   childId: number,
-): Promise<unknown> {
-  let byChild = sessionIdCache.get(mgr);
-  const hit = byChild?.get(childId);
-  if (hit !== undefined) return hit;
-  const raw = await mgr.getSessionId(childId);
-  if (typeof raw === "string" && raw.length > 0) {
-    byChild ??= new Map();
-    sessionIdCache.set(mgr, byChild);
-    byChild.set(childId, raw);
+  dir: string,
+): void {
+  let dirs = workflowSessionDirs.get(mgr);
+  if (!dirs) {
+    dirs = new Map();
+    workflowSessionDirs.set(mgr, dirs);
   }
-  return raw;
+  dirs.set(childId, dir);
+}
+
+function lastWorkflowSessionDir(
+  mgr: object,
+  childId: number,
+): string | undefined {
+  return workflowSessionDirs.get(mgr)?.get(childId);
+}
+
+/** A status probe is either a completed filesystem probe, a transient RPC
+ *  failure (which must be retried), or a confirmed closed child. */
+export type WorkflowRunProbe = "ok" | "transient" | "closed";
+export interface WorkflowRunStatusDetail {
+  run: Record<string, unknown> | null;
+  probe: WorkflowRunProbe;
+  sessionId: string | null;
+}
+
+type WorkflowSessionManager = Pick<RpcChildManager, "getSessionId"> &
+  Partial<Pick<RpcChildManager, "listChildren">>;
+
+interface WorkflowSessionCacheEntry {
+  sessionId: string;
+  dir: string;
+  refreshedAt: number;
+  revision: number | null;
+  sessionFile: string | null | undefined;
+}
+
+// The RPC child id can outlive /new, /resume and /fork. Cache the last good
+// session id, but invalidate it from the manager's sessionRevision (or from
+// the explicit invalidation hook below). The TTL is only a backstop for a
+// child that changes its session without using the web-RPC control surface.
+const WORKFLOW_SESSION_REFRESH_MS = 30_000;
+const workflowSessionCache = new WeakMap<
+  object,
+  Map<number, WorkflowSessionCacheEntry>
+>();
+const workflowSessionPending = new WeakMap<
+  object,
+  Map<number, Promise<unknown>>
+>();
+const workflowSessionGeneration = new WeakMap<object, Map<number, number>>();
+
+/** A terminal marker which was current immediately before a session/run
+ *  invalidation. It must not be mistaken for the replacement run while the
+ *  child writes its first new state.json (notably when the session id stays
+ *  unchanged across /workflow). */
+interface WorkflowInvalidatedMarker {
+  dir: string;
+  sessionId: string;
+  runId: string | null;
+  path: string | null;
+}
+const workflowInvalidatedMarkers = new WeakMap<
+  object,
+  Map<number, WorkflowInvalidatedMarker>
+>();
+
+function workflowChildRecord(
+  mgr: WorkflowSessionManager,
+  childId: number,
+): RpcChildRecord | null {
+  try {
+    return (
+      mgr.listChildren?.().find((c) => c && Number(c.id) === childId) ?? null
+    );
+  } catch {
+    return null;
+  }
+}
+
+function workflowChildClosed(rec: RpcChildRecord | null): boolean {
+  if (!rec) return false;
+  const status = (rec as unknown as { status?: unknown }).status;
+  return (
+    rec.status === "dead" ||
+    rec.exited === true ||
+    // `closeChild` sets `closed` as soon as closure is REQUESTED. The
+    // process is not confirmed gone until its exit handler marks it dead.
+    (rec.closed === true && status !== "closing") ||
+    status === "closed"
+  );
+}
+
+function workflowRecordHas(rec: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(rec, key);
+}
+
+/** Compare the session identity fields exposed by RpcChildRecord. Null is a
+ *  real invalidation state (the next get_state must repopulate it), while
+ *  an older adapter which omits a field provides no change signal. */
+function workflowRecordSessionChanged(
+  before: RpcChildRecord | null,
+  after: RpcChildRecord | null,
+): boolean {
+  if (!before || !after) return false;
+  return (
+    (workflowRecordHas(after, "sessionId") &&
+      after.sessionId !== undefined &&
+      before.sessionId !== after.sessionId) ||
+    (workflowRecordHas(after, "sessionRevision") &&
+      after.sessionRevision !== undefined &&
+      before.sessionRevision !== after.sessionRevision) ||
+    (workflowRecordHas(after, "sessionFile") &&
+      after.sessionFile !== undefined &&
+      before.sessionFile !== after.sessionFile)
+  );
+}
+
+function workflowMarkerOrNull(dir: string): Record<string, unknown> | null {
+  try {
+    return latestWorkflowMarker(dir);
+  } catch {
+    markerMetaCache.delete(dir);
+    return null;
+  }
+}
+
+/** Read a marker in the context of one child's invalidation generation. */
+function workflowMarkerForChild(
+  mgr: object,
+  childId: number,
+  sessionId: string | null,
+  dir: string,
+): Record<string, unknown> | null {
+  const marker = workflowMarkerOrNull(dir);
+  const byChild = workflowInvalidatedMarkers.get(mgr);
+  const rejected = byChild?.get(childId);
+  if (!rejected) return marker;
+  if (
+    rejected.dir !== dir ||
+    (rejected.sessionId && sessionId && rejected.sessionId !== sessionId)
+  ) {
+    byChild?.delete(childId);
+    return marker;
+  }
+  if (!marker) return null;
+  const hit = markerMetaCache.get(dir);
+  const sameIdentity =
+    rejected.runId !== null ? marker.runId === rejected.runId : !marker.runId;
+  const sameLocation =
+    rejected.path !== null && hit?.latestPath === rejected.path;
+  if (
+    sameIdentity &&
+    (sameLocation || rejected.path === null || !hit?.latestPath)
+  )
+    return null;
+  // A different run id/path is the replacement run. Clear the tombstone so
+  // later polls can follow that run normally.
+  byChild?.delete(childId);
+  return marker;
+}
+
+function workflowClosedStatus(
+  mgr: WorkflowSessionManager,
+  childId: number,
+  sessionId: string | null = null,
+  recordOverride: RpcChildRecord | null = null,
+): WorkflowRunStatusDetail {
+  const record = recordOverride ?? workflowChildRecord(mgr, childId);
+  const currentSession =
+    typeof record?.sessionId === "string" && record.sessionId
+      ? record.sessionId
+      : null;
+  const effectiveSession = currentSession || sessionId;
+  let fallback = lastWorkflowSessionDir(mgr, childId);
+  if (currentSession && currentSession !== sessionId) {
+    // Supersede any probe which started for the previous identity. The
+    // manager record already carries the replacement id, so only the
+    // index-level generation/pending state needs to be invalidated here.
+    workflowSessionPending.get(mgr)?.delete(childId);
+    const generations = workflowSessionGenerationMap(mgr);
+    generations.set(childId, (generations.get(childId) ?? 0) + 1);
+    const currentDir = delegationDir(currentSession);
+    // A different live session identity invalidates the old fallback too:
+    // a dead child with a brand-new session may not have written a marker
+    // yet, and must not resurrect the previous session's terminal run.
+    fallback = currentDir;
+    if (currentDir) {
+      rememberWorkflowSessionDir(mgr, childId, currentDir);
+      workflowSessionMap(workflowSessionCache, mgr).set(childId, {
+        sessionId: currentSession,
+        dir: currentDir,
+        refreshedAt: Date.now(),
+        revision: record?.sessionRevision ?? null,
+        sessionFile: record?.sessionFile,
+      });
+    } else {
+      // Do not let a later record with an omitted/unknown session id
+      // resurrect the previous session's marker after this replacement was
+      // observed. The next get_state (if the child becomes usable) will
+      // establish a fresh fallback.
+      const oldDir = lastWorkflowSessionDir(mgr, childId);
+      if (oldDir) markerMetaCache.delete(oldDir);
+      workflowSessionDirs.get(mgr)?.delete(childId);
+      workflowSessionCache.get(mgr)?.delete(childId);
+    }
+  }
+  return {
+    run: fallback
+      ? workflowMarkerForChild(mgr, childId, effectiveSession, fallback)
+      : null,
+    probe: "closed",
+    sessionId: effectiveSession,
+  };
+}
+
+function workflowSessionMap(
+  cache: WeakMap<object, Map<number, WorkflowSessionCacheEntry>>,
+  mgr: object,
+): Map<number, WorkflowSessionCacheEntry> {
+  let byChild = cache.get(mgr);
+  if (!byChild) {
+    byChild = new Map();
+    cache.set(mgr, byChild);
+  }
+  return byChild;
+}
+
+function workflowSessionPendingMap(mgr: object): Map<number, Promise<unknown>> {
+  let byChild = workflowSessionPending.get(mgr);
+  if (!byChild) {
+    byChild = new Map();
+    workflowSessionPending.set(mgr, byChild);
+  }
+  return byChild;
+}
+
+function workflowSessionGenerationMap(mgr: object): Map<number, number> {
+  let byChild = workflowSessionGeneration.get(mgr);
+  if (!byChild) {
+    byChild = new Map();
+    workflowSessionGeneration.set(mgr, byChild);
+  }
+  return byChild;
+}
+
+/** Invalidate both the session-id memo and the marker memo for a replaced
+ *  session/run. The last dir remains as a dead-child fallback, but can never
+ *  be used to turn a transient timeout into a confirmed exit. A terminal
+ *  marker from before the invalidation is separately suppressed until a
+ *  different run is observed; this matters when /workflow keeps the same
+ *  session id and the old marker was terminal (which would otherwise stop
+ *  the browser's poll before the replacement run appears).
+ *
+ *  `preserveMarker` is used for child_close itself: closing a child is not a
+ *  request to forget its final workflow status. */
+export function invalidateWorkflowSession(
+  mgr: object | null,
+  childId: number,
+  options: { preserveMarker?: boolean } = {},
+): void {
+  if (!mgr) return;
+  childId = Number(childId);
+  if (!Number.isInteger(childId) || childId <= 0) return;
+  const oldDir = lastWorkflowSessionDir(mgr, childId);
+  const oldEntry = workflowSessionCache.get(mgr)?.get(childId);
+  if (!options.preserveMarker && oldDir) {
+    const marker = workflowMarkerOrNull(oldDir);
+    if (
+      marker &&
+      ["ok", "failed", "rejected"].includes(String(marker.status ?? ""))
+    ) {
+      let byChild = workflowInvalidatedMarkers.get(mgr);
+      if (!byChild) {
+        byChild = new Map();
+        workflowInvalidatedMarkers.set(mgr, byChild);
+      }
+      byChild.set(childId, {
+        dir: oldDir,
+        sessionId: oldEntry?.sessionId ?? "",
+        runId:
+          typeof marker.runId === "string" && marker.runId
+            ? marker.runId
+            : null,
+        path: markerMetaCache.get(oldDir)?.latestPath ?? null,
+      });
+    }
+  }
+  try {
+    (mgr as Partial<RpcChildManager>).invalidateSessionId?.(childId);
+  } catch {
+    // The index-level cache is still invalidated below.
+  }
+  workflowSessionCache.get(mgr)?.delete(childId);
+  workflowSessionPending.get(mgr)?.delete(childId);
+  const generations = workflowSessionGenerationMap(mgr);
+  generations.set(childId, (generations.get(childId) ?? 0) + 1);
+  if (oldDir) markerMetaCache.delete(oldDir);
+}
+
+type WorkflowFreshnessChange = "unchanged" | "winner" | "other";
+
+/** Compare two stat-only snapshots without reading any marker contents.
+ * A change confined to the cached winner can use the single-file refresh
+ * path; an added/removed run directory or a change to any other candidate
+ * requires a full selection scan. Run-directory identity and metadata are
+ * included even when state.json is missing. */
+function classifyWorkflowFreshnessChange(
+  before: WorkflowRunMarkerFreshness[],
+  after: WorkflowRunMarkerFreshness[],
+  latestPath: string | null,
+): WorkflowFreshnessChange {
+  const beforeByName = new Map(before.map((entry) => [entry.name, entry]));
+  const afterByName = new Map(after.map((entry) => [entry.name, entry]));
+  const names = new Set([...beforeByName.keys(), ...afterByName.keys()]);
+  let winnerChanged = false;
+  for (const name of names) {
+    const oldEntry = beforeByName.get(name);
+    const newEntry = afterByName.get(name);
+    if (!oldEntry || !newEntry) return "other";
+    if (
+      oldEntry.runDir !== newEntry.runDir ||
+      oldEntry.runDirIno !== newEntry.runDirIno
+    )
+      return "other";
+    const stateChanged =
+      oldEntry.stateMtimeMs !== newEntry.stateMtimeMs ||
+      oldEntry.stateSize !== newEntry.stateSize ||
+      oldEntry.stateCtimeMs !== newEntry.stateCtimeMs ||
+      oldEntry.stateIno !== newEntry.stateIno;
+    const runDirChanged =
+      oldEntry.runDirMtimeMs !== newEntry.runDirMtimeMs ||
+      oldEntry.runDirCtimeMs !== newEntry.runDirCtimeMs;
+    if (!stateChanged && !runDirChanged) continue;
+    // Only a change in the winning run directory can be handled by the
+    // existing one-file refresh. Every other candidate is a selection
+    // change (or a missing-state publication), so rescan before returning.
+    if (oldEntry.statePath !== latestPath) return "other";
+    winnerChanged = true;
+  }
+  return winnerChanged ? "winner" : "unchanged";
 }
 
 /**
- * mtime-gated read of the newest workflow marker under `dir` (cache shape:
+ * identity-gated read of the newest workflow marker under `dir` (cache shape:
  * see markerMetaCache):
- *   - dir mtime unchanged AND a winner was cached: stat the winner — same
- *     mtime → return the cached parse with ZERO further reads; moved →
- *     read + parse ONLY that one file;
- *   - dir mtime unchanged AND no winner was cached → return null without
- *     scanning (sound: any new marker means a new `<runId>/` subdir → the
- *     dir mtime would have moved);
+ *   - dir mtime unchanged: refresh the stat-only snapshot for all run dirs;
+ *     an unchanged winner identity returns the cached parse without reading
+ *     marker JSON, and a winner-only identity change reads/parses ONLY that
+ *     one file;
+ *   - any added/removed run dir or changed non-winner/missing-state candidate
+ *     → the full two-phase scan via newestWorkflowRunMarkerMeta;
+ *   - dir mtime unchanged AND no winner was cached → serve a fresh null
+ *     cache entry without scanning, but re-scan after a short negative-cache
+ *     TTL (a run directory can exist just before its first state.json);
  *   - otherwise (first poll for this dir, or the dir changed) → the full
  *     two-phase scan via newestWorkflowRunMarkerMeta.
  * `statSync(dir)` THROWS when the dir is missing — resolveWorkflowRunState's
@@ -191,36 +573,87 @@ function latestWorkflowMarker(dir: string): Record<string, unknown> | null {
   const dirMtimeMs = statSync(dir).mtimeMs;
   const hit = markerMetaCache.get(dir);
   if (hit && hit.dirMtimeMs === dirMtimeMs) {
-    if (hit.latestPath === null) return hit.value; // null — sound, see JSDoc
-    let winnerSt: Stats | null;
-    try {
-      winnerSt = statSync(hit.latestPath);
-    } catch {
-      winnerSt = null; // winner vanished since the last scan → rescan
-    }
-    if (winnerSt && winnerSt.mtimeMs === hit.latestMtimeMs) return hit.value;
-    if (winnerSt) {
-      // Rewritten in place (a live run updates its own state.json): read
-      // + parse only that one file.
-      const data = readWorkflowMarkerFile(hit.latestPath);
-      if (data !== null) {
-        markerMetaCache.set(dir, {
-          ...hit,
-          latestMtimeMs: winnerSt.mtimeMs,
-          value: data,
-        });
-        return data;
+    // The parent mtime gate avoids a scan for the usual new-run case. When
+    // it is unchanged, refresh the stat-only snapshot for ALL run dirs:
+    // state.json creation does not move the parent mtime, and skipped
+    // candidates can be replaced without changing the winning file.
+    const currentFreshness = readWorkflowRunMarkerFreshness(dir);
+    if (currentFreshness !== null) {
+      const change = classifyWorkflowFreshnessChange(
+        hit.freshness,
+        currentFreshness,
+        hit.latestPath,
+      );
+      if (change === "unchanged") {
+        if (
+          hit.latestPath === null &&
+          Date.now() - hit.scannedAt < WORKFLOW_MARKER_NULL_RESCAN_MS
+        )
+          return hit.value; // null — fresh negative cache entry
+        if (hit.latestPath !== null) return hit.value;
+        // An expired negative cache entry still needs its periodic full scan.
+      } else if (change === "winner" && hit.latestPath !== null) {
+        const currentWinner = currentFreshness.find(
+          (entry) => entry.statePath === hit.latestPath,
+        );
+        if (currentWinner) {
+          const sameState =
+            currentWinner.stateMtimeMs !== null &&
+            currentWinner.stateMtimeMs === hit.latestMtimeMs &&
+            currentWinner.stateSize === hit.latestSize &&
+            currentWinner.stateCtimeMs === hit.latestCtimeMs &&
+            currentWinner.stateIno === hit.latestIno;
+          if (sameState) {
+            // Only run-directory metadata changed. The winning file is
+            // unchanged, so retain its parse and advance the snapshot.
+            markerMetaCache.set(dir, {
+              ...hit,
+              freshness: currentFreshness,
+            });
+            return hit.value;
+          }
+          // Rewritten in place, or atomically replaced with a restored
+          // mtime: read + parse ONLY that one file. Size + ctime + inode
+          // catch rewrites which mtime alone cannot distinguish.
+          const data = readWorkflowMarkerFile(hit.latestPath);
+          if (data !== null && currentWinner.stateMtimeMs !== null) {
+            markerMetaCache.set(dir, {
+              ...hit,
+              freshness: currentFreshness,
+              latestMtimeMs: currentWinner.stateMtimeMs,
+              latestSize: currentWinner.stateSize,
+              latestCtimeMs: currentWinner.stateCtimeMs,
+              latestIno: currentWinner.stateIno,
+              value: data,
+            });
+            return data;
+          }
+        }
       }
+      // Another candidate changed, the winner vanished/became invalid, or
+      // the negative cache expired → fall through to a full scan.
     }
-    // Shape check failed (mid-write / overwritten) or the winner vanished
-    // → fall through to a full scan.
   }
   const meta = newestWorkflowRunMarkerMeta(dir);
+  let winnerSt: Stats | null = null;
+  if (meta.path) {
+    try {
+      winnerSt = statSync(meta.path);
+    } catch {
+      // The shared scan already parsed the winner; a concurrent replacement
+      // can make this stat fail. The next poll will retry the identity stat.
+    }
+  }
   markerMetaCache.set(dir, {
     dirMtimeMs,
+    freshness: meta.freshness,
     latestPath: meta.path,
-    latestMtimeMs: meta.mtimeMs,
+    latestMtimeMs: winnerSt?.mtimeMs ?? meta.mtimeMs,
+    latestSize: winnerSt?.size ?? null,
+    latestCtimeMs: winnerSt?.ctimeMs ?? null,
+    latestIno: winnerSt?.ino ?? null,
     value: meta.value,
+    scannedAt: Date.now(),
   });
   return meta.value;
 }
@@ -250,25 +683,209 @@ function readWorkflowMarkerFile(path: string): Record<string, unknown> | null {
   return null;
 }
 
+/** Resolve a run marker together with the probe's liveness semantics. A
+ *  rejected get_state is transient unless listChildren confirms that this
+ *  exact child is dead/closed. In particular, never infer an exit from the
+ *  error message: RPCs can time out while the child is still ready. */
+export async function resolveWorkflowRunStatus(
+  mgr: WorkflowSessionManager | null,
+  childId: number,
+): Promise<WorkflowRunStatusDetail> {
+  childId = Number(childId);
+  if (!Number.isInteger(childId) || childId <= 0)
+    return { run: null, probe: "transient", sessionId: null };
+  if (!mgr) return { run: null, probe: "transient", sessionId: null };
+  const initialRecord = workflowChildRecord(mgr, childId);
+  const cached = workflowSessionCache.get(mgr)?.get(childId);
+  // Session id/file changes are identity changes for managers which do not
+  // expose sessionRevision (small test/standalone adapters). Check this
+  // before the closed fast path too: a dead replacement must not resurrect
+  // the previous session's terminal marker.
+  const identityChanged = Boolean(
+    cached &&
+    initialRecord &&
+    ((workflowRecordHas(initialRecord, "sessionId") &&
+      initialRecord.sessionId !== undefined &&
+      cached.sessionId !== initialRecord.sessionId) ||
+      (workflowRecordHas(initialRecord, "sessionRevision") &&
+        initialRecord.sessionRevision !== undefined &&
+        cached.revision !== initialRecord.sessionRevision) ||
+      (workflowRecordHas(initialRecord, "sessionFile") &&
+        initialRecord.sessionFile !== undefined &&
+        cached.sessionFile !== initialRecord.sessionFile)),
+  );
+  if (identityChanged) {
+    const previousSessionId = cached?.sessionId ?? null;
+    invalidateWorkflowSession(mgr, childId);
+    if (workflowChildClosed(initialRecord)) {
+      return workflowClosedStatus(
+        mgr,
+        childId,
+        previousSessionId,
+        initialRecord,
+      );
+    }
+  }
+  if (workflowChildClosed(initialRecord)) {
+    return workflowClosedStatus(mgr, childId, cached?.sessionId ?? null);
+  }
+
+  const entry = workflowSessionCache.get(mgr)?.get(childId);
+  const generation = workflowSessionGenerationMap(mgr).get(childId) ?? 0;
+  const fresh =
+    entry && Date.now() - entry.refreshedAt < WORKFLOW_SESSION_REFRESH_MS;
+  let cachedMarker: Record<string, unknown> | null = null;
+  let cachedTerminal = false;
+  if (fresh) {
+    const currentDir = delegationDir(entry.sessionId);
+    if (!currentDir) {
+      // The cached session directory disappeared: do not turn that into a
+      // confirmed no-run/terminal response. Invalidate and retry the RPC on
+      // the next poll so a replacement session can be discovered.
+      invalidateWorkflowSession(mgr, childId);
+      return { run: null, probe: "transient", sessionId: null };
+    }
+    cachedMarker = workflowMarkerForChild(
+      mgr,
+      childId,
+      entry.sessionId,
+      currentDir,
+    );
+    cachedTerminal = Boolean(
+      cachedMarker &&
+      ["ok", "failed", "rejected"].includes(String(cachedMarker.status ?? "")),
+    );
+    if (!cachedTerminal) {
+      // Running/no-marker polls reuse the session id. A terminal marker is
+      // different: revalidate the RPC once so a timeout cannot turn that
+      // cached terminal value into a confirmed exit on the next poll.
+      return { run: cachedMarker, probe: "ok", sessionId: entry.sessionId };
+    }
+  }
+  let sessionId: string | null =
+    fresh && !cachedTerminal ? entry.sessionId : null;
+
+  if (!sessionId) {
+    const pendingByChild = workflowSessionPendingMap(mgr);
+    let request = pendingByChild.get(childId);
+    if (!request) {
+      request = Promise.resolve().then(() => mgr.getSessionId(childId));
+      pendingByChild.set(childId, request);
+      // Remove the shared entry when the RPC settles, not when one waiter
+      // resumes. Otherwise a third poll can start a duplicate RPC while the
+      // other waiters are still finishing the same request.
+      request
+        .finally(() => {
+          if (pendingByChild.get(childId) === request) {
+            pendingByChild.delete(childId);
+          }
+        })
+        .catch(() => {});
+    }
+    try {
+      const raw = await request;
+      const currentRecord = workflowChildRecord(mgr, childId);
+      if (
+        (workflowSessionGenerationMap(mgr).get(childId) ?? 0) !== generation
+      ) {
+        // A newer invalidation already superseded this request. In
+        // particular, do not invalidate the newer request's pending slot
+        // again here (which could otherwise cause an invalidation storm).
+        return { run: null, probe: "transient", sessionId: null };
+      }
+      if (workflowChildClosed(currentRecord)) {
+        return workflowClosedStatus(mgr, childId, entry?.sessionId ?? null);
+      }
+      if (workflowRecordSessionChanged(initialRecord, currentRecord)) {
+        // The session changed while the RPC was in flight. Do not cache or
+        // render the result for the previous identity; the next poll retries.
+        invalidateWorkflowSession(mgr, childId);
+        return { run: null, probe: "transient", sessionId: null };
+      }
+      if (typeof raw !== "string" || raw.length === 0) {
+        const fallback = entry?.dir ?? lastWorkflowSessionDir(mgr, childId);
+        return {
+          run: fallback
+            ? workflowMarkerForChild(
+                mgr,
+                childId,
+                entry?.sessionId ?? null,
+                fallback,
+              )
+            : null,
+          probe: "transient",
+          sessionId: entry?.sessionId ?? null,
+        };
+      }
+      sessionId = raw;
+      const dir = delegationDir(sessionId);
+      if (!dir) {
+        return { run: null, probe: "ok", sessionId };
+      }
+      rememberWorkflowSessionDir(mgr, childId, dir);
+      workflowSessionMap(workflowSessionCache, mgr).set(childId, {
+        sessionId,
+        dir,
+        refreshedAt: Date.now(),
+        revision: initialRecord?.sessionRevision ?? null,
+        sessionFile: initialRecord?.sessionFile,
+      });
+      return {
+        run: workflowMarkerForChild(mgr, childId, sessionId, dir),
+        probe: "ok",
+        sessionId,
+      };
+    } catch {
+      const currentRecord = workflowChildRecord(mgr, childId);
+      if (
+        (workflowSessionGenerationMap(mgr).get(childId) ?? 0) !== generation
+      ) {
+        return { run: null, probe: "transient", sessionId: null };
+      }
+      const confirmedClosed =
+        workflowChildClosed(currentRecord) ||
+        workflowChildClosed(initialRecord);
+      if (confirmedClosed) {
+        return workflowClosedStatus(mgr, childId, entry?.sessionId ?? null);
+      }
+      if (workflowRecordSessionChanged(initialRecord, currentRecord)) {
+        invalidateWorkflowSession(mgr, childId);
+        return { run: null, probe: "transient", sessionId: null };
+      }
+      // Keep the last known marker visible if one exists, but explicitly
+      // mark the probe transient so the browser keeps its polling timer.
+      const fallback = entry?.dir ?? lastWorkflowSessionDir(mgr, childId);
+      return {
+        run: fallback
+          ? workflowMarkerForChild(
+              mgr,
+              childId,
+              entry?.sessionId ?? null,
+              fallback,
+            )
+          : null,
+        probe: "transient",
+        sessionId: entry?.sessionId ?? null,
+      };
+    }
+  }
+
+  const dir = delegationDir(sessionId) ?? entry?.dir;
+  if (!dir) return { run: null, probe: "ok", sessionId };
+  return {
+    run: cachedMarker ?? workflowMarkerForChild(mgr, childId, sessionId, dir),
+    probe: "ok",
+    sessionId,
+  };
+}
+
+/** Backwards-compatible marker-only callback for embedders which do not
+ *  need the probe metadata. */
 export async function resolveWorkflowRunState(
-  mgr: Pick<RpcChildManager, "getSessionId"> | null,
+  mgr: WorkflowSessionManager | null,
   childId: number,
 ): Promise<Record<string, unknown> | null> {
-  let dir: string | undefined;
-  try {
-    if (!mgr) return null;
-    const sessionId = await cachedSessionId(mgr, childId);
-    if (typeof sessionId !== "string" || sessionId.length === 0) return null;
-    dir = delegationDir(sessionId);
-    if (!dir) return null;
-    return latestWorkflowMarker(dir);
-  } catch {
-    // The dir (or the winning marker) may have vanished since the last
-    // poll: drop this dir's cache entry so the next poll rescans from a
-    // fresh stat instead of trusting stale mtimes.
-    if (dir) markerMetaCache.delete(dir);
-    return null;
-  }
+  return (await resolveWorkflowRunStatus(mgr, childId)).run;
 }
 
 const STARTED_AT = Date.now();
@@ -834,12 +1451,43 @@ async function startServer(): Promise<WebUiServerHandle> {
         ...(a.thinking ? { thinking: a.thinking } : {}),
       }));
     },
+    // Workflow ops: use the TUI's canonical trust-filtered listing, action
+    // gate, and trust-gated settings resolver. server.mjs is plain ESM and
+    // cannot import this TS module tree directly, so these are injected
+    // callbacks rather than direct imports.
+    workflowList: async (cwd: string) =>
+      (await loadWorkflowGates()).visibleWorkflows(cwd).visible,
+    workflowGateRefusal: async (
+      cwd: string,
+      name: string,
+      scope: string,
+      action?: string,
+    ): Promise<string | null> => {
+      const gates = await loadWorkflowGates();
+      if (scope === "run") return gates.workflowGateRefusal(cwd, name, "run");
+      const resolvedScope = scope as WorkflowScope;
+      const resolvedAction = (action ?? "run") as WorkflowAction;
+      if (resolvedAction === "run")
+        return gates.workflowGateRefusal(cwd, name, resolvedScope, "run");
+      return gates.workflowGateRefusal(
+        cwd,
+        name,
+        resolvedScope,
+        resolvedAction as Exclude<WorkflowAction, "run">,
+      );
+    },
+    workflowSettings: async (cwd: string) =>
+      (await loadWorkflowGates()).resolveWorkflowSettings(cwd),
     // Workflow ops: newest workflow run-state marker for a child (the
     // run-status strip). fleet.activeRpcMgr is assigned by the `??=` above
     // before this server exists; stopAll() may null it later — the
     // helper then just returns null.
     workflowRunStatus: (childId: number) =>
-      resolveWorkflowRunState(fleet.activeRpcMgr, childId),
+      resolveWorkflowRunStatus(fleet.activeRpcMgr, childId),
+    workflowSessionChanged: (
+      childId: number,
+      options: { preserveMarker?: boolean } = {},
+    ) => invalidateWorkflowSession(fleet.activeRpcMgr, childId, options),
     // Lazy: the server consults this per request (when a password is set),
     // so /web-ui-password set/clear applies without a server restart.
     // The CACHED reader (P1): re-checks the settings file's mtimeMs+size

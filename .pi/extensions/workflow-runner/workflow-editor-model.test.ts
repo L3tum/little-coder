@@ -238,6 +238,62 @@ describe("workflow-editor-model: renameNode (web rename semantics)", () => {
     expect(d.nodes.g.prompt).toBe("ok {{bee}}");
   });
 
+  it("parity: rewrites every template field, exact split/join inputs, and whitespace refs", () => {
+    const start = doc({
+      old: { type: "code", code: "{{old}} {{ args.old }}" },
+      sub: {
+        type: "subagent",
+        agent: "X",
+        task: "{{old}} / {{ old }} / {{old2}} / {{args.old}}",
+      },
+      split: { type: "split", input: "old", delimiter: "-" },
+      join: { type: "join", input: "old", delimiter: "\\n" },
+      sw: {
+        type: "switch",
+        input: "{{ old }} + {{old}} + {{args.old}}",
+        cases: [{ label: "default", default: true }],
+      },
+      iff: { type: "if", input: "{{ old }}" },
+      gate: { type: "gate", prompt: "approve {{ old }}" },
+      notify: {
+        type: "action",
+        action: "notify",
+        message: "{{old}} / {{ args.old }}",
+      },
+      write: {
+        type: "action",
+        action: "write_file",
+        path: "{{old}}",
+        content: "{{ old }} / {{args.old}}",
+      },
+      plan: {
+        type: "action",
+        action: "plan_phase",
+        op: "enter",
+        message: "{{old}}",
+        content: "{{old}}",
+      },
+    });
+    const r = renameNode(start, "old", "new");
+    expect(r.changed).toBe(true);
+    const nodes = r.doc.nodes;
+    expect(nodes.split.input).toBe("new");
+    expect(nodes.join.input).toBe("new");
+    expect(nodes.sub.task).toBe(
+      "{{new}} / {{ new }} / {{old2}} / {{args.old}}",
+    );
+    expect(nodes.sw.input).toBe("{{ new }} + {{new}} + {{args.old}}");
+    expect(nodes.iff.input).toBe("{{ new }}");
+    expect(nodes.gate.prompt).toBe("approve {{ new }}");
+    expect(nodes.notify.message).toBe("{{new}} / {{ args.old }}");
+    expect(nodes.write.content).toBe("{{ new }} / {{args.old}}");
+    // Literal paths, inactive action variants, and code bodies are not templates.
+    expect(nodes.write.path).toBe("{{old}}");
+    expect(nodes.plan.message).toBe("{{old}}");
+    expect(nodes.plan.content).toBe("{{old}}");
+    expect(nodes.new.code).toBe("{{old}} {{ args.old }}");
+  });
+
   it("never rewrites code bodies ({{oldId}} stays verbatim)", () => {
     const code = "(ctx) => `{{a}} and {{ab}}`";
     const start = doc({
@@ -272,6 +328,35 @@ describe("workflow-editor-model: renameNode (web rename semantics)", () => {
     const start = doc({ a: { type: "code", code: "" } });
     expect(renameNode(start, "a", "   ").changed).toBe(false);
     expect(renameNode(start, "a", "a").changed).toBe(false);
+  });
+
+  it("preserves __proto__ node ids through renames and reference rewrites", () => {
+    const start = JSON.parse(`{
+      "nodes": {
+        "old": { "type": "subagent", "task": "run {{old}}" },
+        "other": { "type": "code", "code": "" }
+      },
+      "edges": [{ "from": "old", "to": "other" }]
+    }`) as WorkflowDoc;
+
+    const toSpecial = renameNode(start, "old", "__proto__");
+    expect(toSpecial.changed).toBe(true);
+    expect(Object.keys(toSpecial.doc.nodes ?? {})).toHaveLength(2);
+    expect(
+      Object.prototype.hasOwnProperty.call(toSpecial.doc.nodes, "__proto__"),
+    ).toBe(true);
+    expect(toSpecial.doc.nodes?.__proto__.task).toBe("run {{__proto__}}");
+    expect(toSpecial.doc.edges?.[0].from).toBe("__proto__");
+
+    const fromSpecial = renameNode(toSpecial.doc, "__proto__", "fresh");
+    expect(fromSpecial.changed).toBe(true);
+    expect(fromSpecial.doc.nodes?.fresh.task).toBe("run {{fresh}}");
+    expect(fromSpecial.doc.edges?.[0].from).toBe("fresh");
+    expect(
+      Object.prototype.hasOwnProperty.call(fromSpecial.doc.nodes, "__proto__"),
+    ).toBe(false);
+
+    expect(renameNode(doc(), "__proto__", "fresh").changed).toBe(false);
   });
 });
 
@@ -535,6 +620,59 @@ describe("workflow-editor-model: args + bindings", () => {
     expect(renameArg(start, "old", "  ").changed).toBe(false);
   });
 
+  it("parity: renameArg rewrites args refs in every template field with whitespace forms", () => {
+    const start = doc(
+      {
+        old: { type: "code", code: "{{args.old}}" },
+        sub: {
+          type: "subagent",
+          agent: "X",
+          task: "{{args.old}} / {{ args.old }} / {{args.other}} / {{old}}",
+        },
+        split: { type: "split", input: "old", delimiter: "-" },
+        sw: {
+          type: "switch",
+          input: "{{ args.old }} / {{args.old}}",
+          cases: [{ label: "default", default: true }],
+        },
+        iff: { type: "if", input: "{{args.old}}" },
+        gate: { type: "gate", prompt: "{{ args.old }}" },
+        notify: {
+          type: "action",
+          action: "notify",
+          message: "{{args.old}} / {{ args.old }}",
+        },
+        write: {
+          type: "action",
+          action: "write_file",
+          path: "{{args.old}}",
+          content: "{{ args.old }} / {{args.old}}",
+        },
+      },
+      [],
+      {
+        old: { type: "string", required: true },
+        other: { type: "string", required: false },
+      },
+    );
+    const r = renameArg(start, "old", "fresh");
+    expect(r.changed).toBe(true);
+    expect(r.doc.args.old).toBeUndefined();
+    expect(r.doc.args.fresh).toBeTruthy();
+    const nodes = r.doc.nodes;
+    expect(nodes.sub.task).toBe(
+      "{{args.fresh}} / {{ args.fresh }} / {{args.other}} / {{old}}",
+    );
+    expect(nodes.split.input).toBe("old");
+    expect(nodes.sw.input).toBe("{{ args.fresh }} / {{args.fresh}}");
+    expect(nodes.iff.input).toBe("{{args.fresh}}");
+    expect(nodes.gate.prompt).toBe("{{ args.fresh }}");
+    expect(nodes.notify.message).toBe("{{args.fresh}} / {{ args.fresh }}");
+    expect(nodes.write.content).toBe("{{ args.fresh }} / {{args.fresh}}");
+    expect(nodes.write.path).toBe("{{args.old}}");
+    expect(nodes.old.code).toBe("{{args.old}}");
+  });
+
   it("renameArg with an absent source key fails (no bare arg created)", () => {
     const start = doc({}, [], {
       old: { type: "string", required: true, default: "d" },
@@ -544,6 +682,27 @@ describe("workflow-editor-model: args + bindings", () => {
     expect(r.error).toMatch(/no such arg/);
     expect(r.doc).toEqual(start); // doc unchanged
     expect(r.doc.args.fresh).toBeUndefined(); // no new key created
+  });
+
+  it("renameArg supports __proto__ keys without prototype loss", () => {
+    const start = JSON.parse(`{
+      "args": { "old": { "type": "string", "default": "d" } },
+      "nodes": { "gate": { "type": "gate", "prompt": "{{args.old}}" } }
+    }`) as WorkflowDoc;
+
+    const toSpecial = renameArg(start, "old", "__proto__");
+    expect(toSpecial.changed).toBe(true);
+    expect(Object.keys(toSpecial.doc.args ?? {})).toEqual(["__proto__"]);
+    expect(toSpecial.doc.args?.__proto__.default).toBe("d");
+    expect(toSpecial.doc.nodes?.gate.prompt).toBe("{{args.__proto__}}");
+
+    const fromSpecial = renameArg(toSpecial.doc, "__proto__", "fresh");
+    expect(fromSpecial.changed).toBe(true);
+    expect(Object.keys(fromSpecial.doc.args ?? {})).toEqual(["fresh"]);
+    expect(fromSpecial.doc.args?.fresh.default).toBe("d");
+    expect(fromSpecial.doc.nodes?.gate.prompt).toBe("{{args.fresh}}");
+
+    expect(renameArg(doc(), "__proto__", "fresh").changed).toBe(false);
   });
 
   it("setArgField: blank default/description clear; required is a boolean", () => {

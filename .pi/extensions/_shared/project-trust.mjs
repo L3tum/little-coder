@@ -34,9 +34,10 @@
 // Shipped as plain `.mjs` (types in the sibling `.d.mts`) so the plain-.mjs
 // launcher can import it natively, exactly like settings-write.mjs.
 
-import { readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import { getAgentDir } from "./little-coder-settings.mjs";
+import { canonicalizePath, isPathWithin } from "./atomic-write.mjs";
 
 /**
  * Canonical key for "the current repo": the real, absolute launch
@@ -47,7 +48,10 @@ import { getAgentDir } from "./little-coder-settings.mjs";
  */
 export function canonicalRepoKey(cwd) {
   try {
-    return realpathSync(cwd);
+    const canonical = canonicalizePath(cwd);
+    // Keep the historical string fallback for an unreadable/looping path. The
+    // trust resolver separately marks that case invalid and fails closed.
+    return canonical.invalid ? resolve(cwd) : canonical.path;
   } catch {
     return resolve(cwd);
   }
@@ -77,15 +81,34 @@ export function canonicalRepoKey(cwd) {
 // (P2) Module-level memo for the parsed + validated trust map. readTrustDecision
 // otherwise re-reads, re-parses, and re-validates the ENTIRE map (O(N) in trust
 // entries) on every call — which is on the per-token-limit-turn path. Invalidate
-// by file path + mtimeMs + size (the same freshness inputs the rest of the repo
-// uses). Accepted limitation: a content-only rewrite with an identical mtimeMs
-// AND size (e.g. 1 s-granularity filesystems) is undetectable — the same trade
-// every other freshness key in this repo makes.
-let trustMapMemo = { path: null, mtimeMs: null, size: null, map: null };
+// by file path + realpath + mtimeMs + ctimeMs + size + inode, so replacing
+// trust.json through a symlink cannot reuse a stale map. ctime also catches
+// in-place rewrites when mtime is restored. Accepted limitation: a content-only
+// rewrite with identical mtimeMs, ctimeMs, size, and inode is undetectable on
+// coarse-timestamp filesystems.
+let trustMapMemo = {
+  path: null,
+  realPath: null,
+  mtimeMs: null,
+  ctimeMs: null,
+  size: null,
+  dev: null,
+  ino: null,
+  map: null,
+};
 
 /** Drop the trust-map memo (test isolation; the _ForTests seam pattern). */
 export function _clearTrustCacheForTests() {
-  trustMapMemo = { path: null, mtimeMs: null, size: null, map: null };
+  trustMapMemo = {
+    path: null,
+    realPath: null,
+    mtimeMs: null,
+    ctimeMs: null,
+    size: null,
+    dev: null,
+    ino: null,
+    map: null,
+  };
 }
 
 /** Read + parse + validate the trust map. null on any failure: missing file,
@@ -113,42 +136,178 @@ function readAndValidateTrustMap(file) {
   return parsed;
 }
 
-export function readTrustDecision(agentDir, cwd) {
+/**
+ * Workflow and agent content lives below these repository-controlled marker
+ * directories. The marker lets trust resolution enforce a repository boundary
+ * even when the content path itself is a symlink (or is below one).
+ */
+function markerRepositoryRoot(path) {
+  const absolute = resolve(path);
+  let best = null;
+  for (const marker of [".little-coder", ".pi"]) {
+    const withTail = `${sep}${marker}${sep}`;
+    const exact = `${sep}${marker}`;
+    let index = absolute.lastIndexOf(withTail);
+    if (index < 0 && absolute.endsWith(exact)) {
+      index = absolute.length - exact.length;
+    }
+    if (index < 0) continue;
+    const root = dirname(absolute.slice(0, index + exact.length));
+    if (best === null || root.length > best.length) best = root;
+  }
+  return best;
+}
+
+function contentRepositoryRoot(path) {
+  const absolute = resolve(path);
+  const markerRoot = markerRepositoryRoot(absolute);
+  if (markerRoot !== null) return markerRoot;
+
+  // Also cover file content outside the conventional marker directories. For
+  // a file (including a symlink to one), use the nearest lexical parent before
+  // any symlink as the repository boundary. Thus a link to a file inside the
+  // repo can be canonicalized, while a link escaping that repo cannot inherit
+  // trust from a broader parent such as /tmp.
+  let targetIsFile = /\.(?:json|md)$/.test(absolute);
+  try {
+    const st = lstatSync(absolute);
+    targetIsFile =
+      st.isFile() || (st.isSymbolicLink() && statSync(absolute).isFile());
+  } catch {
+    // Missing .json/.md content is still a file-shaped trust target; other
+    // missing paths retain the historical cwd behavior.
+  }
+  if (!targetIsFile) return null;
+
+  let parent = dirname(absolute);
+  for (;;) {
+    try {
+      const st = lstatSync(parent);
+      if (st.isSymbolicLink()) return dirname(parent);
+      if (st.isDirectory()) return parent;
+    } catch {
+      // Keep walking to the nearest existing lexical ancestor.
+    }
+    const next = dirname(parent);
+    if (next === parent) return parent;
+    parent = next;
+  }
+}
+
+/** Canonical trust key plus a fail-closed repository-boundary check. */
+function trustContext(cwd) {
+  let absolute;
+  try {
+    absolute = resolve(cwd);
+  } catch {
+    return { valid: false, key: "" };
+  }
+  const canonical = canonicalizePath(absolute);
+  if (canonical.invalid || canonical.dangling) {
+    return { valid: false, key: canonical.path };
+  }
+  // If the lexical path is outside the repo but points at repository content,
+  // use the canonical target's marker too. The reverse direction (an in-repo
+  // link pointing outside) is rejected by the lexical marker above.
+  const repo =
+    markerRepositoryRoot(absolute) ??
+    markerRepositoryRoot(canonical.path) ??
+    contentRepositoryRoot(absolute);
+  if (repo !== null) {
+    const canonicalRepo = canonicalizePath(repo);
+    if (
+      canonicalRepo.invalid ||
+      canonicalRepo.dangling ||
+      !isPathWithin(canonicalRepo.path, canonical.path)
+    ) {
+      return { valid: false, key: canonical.path };
+    }
+  }
+  return { valid: true, key: canonical.path };
+}
+
+function readTrustDecisionDetailed(agentDir, cwd) {
   const file = join(agentDir, "trust.json");
   let mtimeMs;
+  let ctimeMs;
   let size;
+  let realPath = null;
+  let dev = null;
+  let ino = null;
   try {
     const st = statSync(file);
     mtimeMs = st.mtimeMs;
+    ctimeMs = st.ctimeMs;
     size = st.size;
+    realPath = realpathSync(file);
+    dev = st.dev;
+    ino = st.ino;
   } catch {
     mtimeMs = null; // file absent (or unreadable)
+    ctimeMs = null;
     size = null;
   }
-  // Memo hit (same file, same mtime + size) → reuse the validated map without
+  // Memo hit (same file, same mtime + ctime + size) → reuse the validated map without
   // re-reading/re-parsing/re-validating. Miss → re-read and refresh the memo.
   if (
     trustMapMemo.path === file &&
+    trustMapMemo.realPath === realPath &&
     trustMapMemo.mtimeMs === mtimeMs &&
-    trustMapMemo.size === size
+    trustMapMemo.ctimeMs === ctimeMs &&
+    trustMapMemo.size === size &&
+    trustMapMemo.dev === dev &&
+    trustMapMemo.ino === ino
   ) {
     return trustDecisionFromMap(trustMapMemo.map, cwd);
   }
   const map = readAndValidateTrustMap(file);
-  trustMapMemo = { path: file, mtimeMs, size, map };
+  trustMapMemo = {
+    path: file,
+    realPath,
+    mtimeMs,
+    ctimeMs,
+    size,
+    dev,
+    ino,
+    map,
+  };
   return trustDecisionFromMap(map, cwd);
 }
 
-/** Nearest-ancestor boolean walk over a validated map (null map → null). */
+/**
+ * Read the public nearest-ancestor decision. Invalid/out-of-repository content
+ * returns null here; the matrix uses the detailed result below so it cannot
+ * accidentally fall through to defaultProjectTrust = "always".
+ */
+export function readTrustDecision(agentDir, cwd) {
+  return readTrustDecisionDetailed(agentDir, cwd).decision;
+}
+
+/**
+ * Nearest-ancestor boolean walk over a validated map. The `valid` flag is
+ * separate from `decision`: null means no stored decision, while valid=false
+ * means the canonical content target escaped the repository or was unsafe.
+ */
 function trustDecisionFromMap(map, cwd) {
-  if (!map) return null;
-  let currentDir = canonicalRepoKey(cwd);
+  if (typeof cwd !== "string" && !map) {
+    // Preserve the historical no-store behavior for an omitted cwd: there is
+    // no decision to canonicalize, so the caller's default still applies.
+    return { decision: null, valid: true };
+  }
+  const context = trustContext(cwd);
+  if (!context.valid) return { decision: null, valid: false };
+  if (!map) return { decision: null, valid: true };
+  let currentDir = context.key;
   for (;;) {
-    const value = map[currentDir];
-    if (value === true || value === false) return value;
+    if (Object.prototype.hasOwnProperty.call(map, currentDir)) {
+      const value = map[currentDir];
+      if (value === true || value === false) {
+        return { decision: value, valid: true };
+      }
+    }
     // `null` (and absent) entries: keep walking upward.
     const parentDir = dirname(currentDir);
-    if (parentDir === currentDir) return null;
+    if (parentDir === currentDir) return { decision: null, valid: true };
     currentDir = parentDir;
   }
 }
@@ -172,9 +331,10 @@ function trustDecisionFromMap(map, cwd) {
  */
 export function isProjectTrustedFailClosed(cwd, defaultProjectTrust) {
   try {
-    const stored = readTrustDecision(getAgentDir(), cwd);
-    if (stored === true) return true;
-    if (stored === false) return false;
+    const result = readTrustDecisionDetailed(getAgentDir(), cwd);
+    if (!result.valid) return false;
+    if (result.decision === true) return true;
+    if (result.decision === false) return false;
     return defaultProjectTrust === "always";
   } catch {
     return false;

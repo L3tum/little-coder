@@ -41,17 +41,30 @@ not a race.
 
 ## Where workflows live
 
-| Scope   | Path                                            | Notes                                                     |
-| ------- | ----------------------------------------------- | --------------------------------------------------------- |
-| project | `<project>/.little-coder/workflows/<name>.json` | loaded when running in that project                       |
-| global  | `~/.little-coder/workflows/<name>.json`         | fallback when no project workflow of the same name exists |
+| Scope   | Path                                                    | Notes                                                          |
+| ------- | ------------------------------------------------------- | -------------------------------------------------------------- |
+| project | `<project>/.little-coder/workflows/<name>.json`         | loaded when running in that project                            |
+| global  | `~/.little-coder/workflows/<name>.json`                 | user fallback when no project workflow of the same name exists |
+| bundled | `.pi/workflows/<name>.json` in the little-coder package | shipped with the installation; read-only                       |
 
-Resolution is **first-hit-wins, project → global**. Workflow names are
-sanitized to `[a-z0-9][a-z0-9-_]{0,63}` — the editor and server enforce it,
-so a name that is not already valid simply does not resolve. A malformed
-project file (invalid JSON / not an object) does not shadow — a valid
-global of the same name loads instead; a malformed project file with no
-valid global simply does not resolve.
+Resolution is **first-hit-wins, project → global → bundled**. The bundled
+fallback is `.pi/workflows/` beside the installed package; set
+`LITTLE_CODER_BUNDLED_WORKFLOWS_DIR` to use another bundled directory. Both
+launchers set that variable from their package root. Set
+`LITTLE_CODER_WORKFLOWS_DIR` to replace the whole lookup with one directory;
+in override mode bundled workflows are intentionally not consulted.
+
+Workflow names are sanitized to `[a-z0-9][a-z0-9-_]{0,63}` — the editor and
+server enforce it, so a name that is not already valid simply does not
+resolve. A malformed file (invalid JSON / not an object) does not shadow a
+valid lower-priority file of the same name: resolution falls through project,
+then global, then bundled. If no copy loads, the workflow does not resolve.
+
+Bundled files are package data. Saving a global or bundled workflow creates a
+**project override** instead of modifying the source; deleting a bundled
+workflow is refused/not-found. The bundled `deep-plan` workflow is included in
+the npm package, so it is available without copying JSON into your user
+directory.
 
 ## The document format
 
@@ -283,15 +296,16 @@ A workflow can be registered as (a) a **slash command** and/or (b) an
 
 - **Persistence** — the binding lives in the workflow def itself (the
   `command` / `tool` / `toolDescription` fields), written in the scope the
-  workflow was found in (project or global, in place). `/workflows` shows
-  each workflow's bindings.
+  workflow was found in (project or global, in place). A bundled binding is
+  saved as a project override, leaving the package file untouched. `/workflows`
+  shows each workflow's bindings.
 - **Live registration** — registering takes effect immediately in the
   current session (the command / tool is usable right away). At every
   extension load, persisted bindings are re-registered, so they survive
   restarts without any re-registration step.
 - **First hit wins** — when several workflows declare the same binding
-  name, the one resolved first (project scope before global, then
-  list order) keeps it; later duplicates are skipped with a notice. A
+  name, the one resolved first (project scope before global before bundled,
+  then list order) keeps it; later duplicates are skipped with a notice. A
   name already taken by ANY other source (built-in command, prompt
   command, skill, another extension's tool) is refused at register time
   and skipped at load time — a binding never shadows an existing
@@ -339,10 +353,11 @@ The workflow editor is a snapshot-based surface:
 
 `/workflow-edit [name]` opens the full-screen TUI editor (no name → pick
 from the workflow list or start a new one from `empty` / the starter
-templates). It is the master-detail equivalent of the web editor — the web
-dashboard remains the spatial-graph surface; the TUI covers the same
-mutations in place (list of nodes/edges/args on the left, an inspector for
-the selection on the right, live validation + key help at the bottom).
+templates). It offers the same master-detail list/inspector editing as before,
+plus a **graph view** for the DAG. The web dashboard provides the draggable,
+pannable, zoomable spatial canvas; the TUI graph is a compact terminal canvas
+with deterministic layout. Both surfaces retain the inspector and the same
+node/edge/argument mutations, live validation, and key help.
 
 Keymap (shown in the help line): `q`/`escape` quit (confirm when
 unsaved), `↑`/`↓` move the list selection, `tab`/`shift-tab` cycle
@@ -353,8 +368,10 @@ selection (node/edge, or the focused case/arg row), `a` append an arg
 (workflow row selected) or a case (switch node selected), `u`/`i` move
 the focused switch case up/down, `c` change the focused case's operator,
 `d` duplicate-as a new name, `s` save, `r` run, `ctrl+z` undo,
-`ctrl+shift+z`/`ctrl+y` redo. Free-text fields (task, code, prompt,
-switch input) are real editable fields — type into them directly.
+`ctrl+shift+z`/`ctrl+y` redo. Press `g` to toggle graph/list view; in graph
+view `←`/`→` also move the selection. Free-text fields (task, code, prompt,
+switch input) are real editable fields — type into them directly. Graph
+positions are view-only and are never written into workflow JSON.
 
 Editor-specific notes:
 
@@ -369,7 +386,9 @@ Editor-specific notes:
 - **Save is always project scope** — exactly like the web editor. Opening a
   GLOBAL workflow and saving it writes a project-scope override
   (`<project>/.little-coder/workflows/<name>.json`); the header flags this
-  ("global — save creates a project override").
+  ("global — save creates a project override"). The same rule applies to a
+  BUNDLED workflow: the package file remains read-only and the override is
+  written under the project.
 - **Bindings take effect at the next session load.** Saving with changed
   `command`/`tool`/`toolDescription` fields notifies that the binding
   change applies on the next load (use `/register-workflow-command` /
@@ -414,7 +433,7 @@ Editor-specific notes:
   applies to the next run.
 - **Trust** — in an untrusted project, project-scope workflows are hidden
   from the picker and refused at open/save (fail-closed, same gate as
-  `/workflow`); global workflows remain openable. A brand-new empty
+  `/workflow`); global and bundled workflows remain openable. A brand-new empty
   workflow opens RED ("at least one node") until you add a first node —
   same as the web editor.
 
@@ -488,8 +507,9 @@ is refused fail-closed.
   `.pi/settings.json` entries: an untrusted project's project-scope
   workflows are hidden from `/workflows` and `/workflow` refuses to run
   them (with a notice). Global-scope workflows
-  (`~/.little-coder/workflows/`) are a user file and are always available;
-  trusting the project (`/trust`) enables its project-scope workflows.
+  (`~/.little-coder/workflows/`) and package-bundled workflows are always
+  available; trusting the project (`/trust`) enables its project-scope
+  workflows.
 
 ### On-disk run sidecars
 
@@ -509,7 +529,9 @@ when set):
 ```
 
 Plus `workflow:run-state` entries appended to the session ledger
-(start + end, with status/error).
+(start + end, with status/error). Validation, delegation, agent, argument,
+trust, and cycle failures are also recorded before any node executes, so the
+web dashboard can show those failed runs.
 
 ## Settings
 
@@ -598,9 +620,10 @@ is trusted, so keep patterns simple).
 **Writes stay in the allowlist.** The dashboard's `workflow.save` /
 `workflow.delete` write only under an already-allowed directory's
 `.little-coder/workflows/`, with the sanitized name; the save validates
-first (an invalid document never touches disk). Running a workflow from the
-dashboard spawns a normal web-UI child — the existing spawn dir allowlist
-and owner gate apply unchanged.
+first (an invalid document never touches disk). Bundled source files are
+never written or deleted; saving one creates a project override. Running a
+workflow from the dashboard spawns a normal web-UI child — the existing spawn
+dir allowlist and owner gate apply unchanged.
 
 **Global-scope deletion is intentionally not trust-gated.** An untrusted
 project CAN delete a user-GLOBAL workflow from the TUI editor — only
@@ -608,7 +631,8 @@ project-scope deletions are fail-closed. This is deliberate and NOT gated
 by project trust: the deletion requires two explicit keystrokes (select the
 workflow, then confirm the deletion prompt), it is confirmed interactively,
 and it only ever removes the user's own global-scope file
-(`~/.little-coder/workflows/`) — never a file of the current project.
+(`~/.little-coder/workflows/`) — never a file of the current project or a
+read-only bundled file.
 
 ## Testing
 

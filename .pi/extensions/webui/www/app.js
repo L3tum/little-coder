@@ -99,6 +99,8 @@ const state = {
   // render signature of the last built #children rows (no-op poll skip —
   // see renderChildren; a rebuild also re-applies expanded stderr <details>)
   childrenSig: "",
+  childrenPollSeq: 0,
+  childrenPollLatest: null,
   // focus overlay pane: null | {kind:"member", pid, member}
   //               | {kind:"child", id, child}
   openPane: null,
@@ -160,15 +162,32 @@ const state = {
   resumeSeq: 0,
   resumeTimer: null,
   // Workflows (see the "Workflows" section at the bottom of this file):
-  // wfRuns — childId → {name, cwd} for children THIS TAB launched via the
-  // Run dialog (in-memory per tab: a reload loses the strip association —
-  // the child pane keeps its transcript; the marker is still on disk).
+  // wfRuns — childId → {name, cwd}. Populated by this tab's Run dialog and
+  // recovered from durable marker commandArgs/cwd for existing children
+  // after a reload or when opening another tab's child.
   // wfTimer — the 1 s workflow.status poll for the open child pane.
   // wfDocs — `${cwd}|${name}` → workflow doc (node ids/types for the
   // run-status strip rows; cached so the 1 s poll doesn't re-fetch).
   wfRuns: new Map(),
+  // Marker identities rejected after a child/session identity change. The
+  // value is a runId/sessionId key; a genuinely new marker clears it.
+  wfMarkerReject: new Map(),
   wfTimer: null,
+  wfOptionalProbe: false,
   wfDocs: new Map(),
+  wfDocPending: new Map(),
+  wfDocEpoch: 0,
+  wfDocVersions: new Map(),
+  wfPollId: 0,
+  wfPollChild: null,
+  wfPollInFlight: new Map(),
+  wfPollRequestSeq: 0,
+  wfPollStopped: true,
+  wfPollMs: 1000,
+  wfRunPending: false,
+  wfRunOpenError: false,
+  wfRunDialogSeq: 0,
+  wfRunRequestSeq: 0,
   wfListSig: "",
   wfDirSig: "",
   wfCustomTimer: null,
@@ -183,6 +202,9 @@ const state = {
   // children tick may auto-list only when this is ≥10 s old; manual
   // triggers bypass the gate).
   wfListAt: 0,
+  wfListRequestSeq: 0,
+  wfListInFlight: null,
+  wfListInFlightCwd: null,
   // page-level one-shots
   authPromptOpen: false,
   toastTimer: null,
@@ -776,14 +798,17 @@ function isMemberOpen(pid) {
   );
 }
 function isChildOpen(id) {
-  return (
+  return Boolean(
     state.openPane &&
     state.openPane.kind === "child" &&
-    (id === undefined || state.openPane.id === id)
+    (id === undefined || Number(state.openPane.id) === Number(id)),
   );
 }
 
 function renderChildren(children) {
+  if (!Array.isArray(children)) children = [];
+  children = children.filter((c) => c && typeof c === "object");
+  reconcileWfChildren(children);
   state.lastChildren = children || [];
   // No-op frame skip (same treatment the wall cards got): the 2.5 s
   // children poll re-renders this table on every tick, and a rebuild would
@@ -837,7 +862,7 @@ function renderChildren(children) {
         : "";
     // Workflow-launch badge: this tab spawned the child via a workflow run
     // (state.wfRuns) — its pane carries the live run-status strip.
-    const wfBadge = state.wfRuns.has(c.id)
+    const wfBadge = state.wfRuns.has(Number(c.id))
       ? ` <span class="badge wf">wf</span>`
       : "";
     const session = c.sessionFile
@@ -862,7 +887,7 @@ function renderChildren(children) {
   state.childrenSig = sig;
   if (
     isChildOpen() &&
-    !state.lastChildren.some((c) => c.id === state.openPane.id)
+    !state.lastChildren.some((c) => Number(c.id) === Number(state.openPane.id))
   ) {
     closeDetail();
   }
@@ -890,14 +915,18 @@ function childrenSig(children) {
       )
       .join("\u0000") +
     "|" +
-    (isChildOpen() ? String(state.openPane.id) : "")
+    (isChildOpen() ? String(state.openPane.id) : "") +
+    "|wf:" +
+    [...state.wfRuns.keys()].sort((a, b) => a - b).join(",")
   );
 }
 
 childrenBody.addEventListener("click", (e) => {
   const tr = e.target.closest("tr[data-child]");
   if (!tr) return;
-  const c = state.lastChildren.find((x) => x.id === Number(tr.dataset.child));
+  const c = state.lastChildren.find(
+    (x) => Number(x.id) === Number(tr.dataset.child),
+  );
   // Dead-child spawn guard: a dead child's runtime is gone — a pane could
   // only show a frozen transcript, and its diagnostics (exit code +
   // stderr tail) live in the table row itself. Refuse to open the pane.
@@ -1399,10 +1428,10 @@ function openChild(c) {
     "Web-UI child (RPC) — full control below.",
     "",
   );
-  // Workflow run-status strip: visible only for children THIS TAB launched
-  // via a workflow Run (the 1 s workflow.status poll renders one row per
-  // node from the run-state marker's `nodes` map).
-  if (state.wfRuns.has(c.id)) startWfStrip(c.id);
+  // Probe every child pane. Children launched by this tab already have an
+  // association; for an existing/reloaded child the marker's commandArgs +
+  // cwd provide the fallback association below.
+  startWfStrip(c.id, !state.wfRuns.has(c.id));
   renderChildControls(c);
   composer.classList.remove("hidden");
   composerMode.classList.remove("hidden");
@@ -1425,10 +1454,7 @@ function stopChildTimers() {
     clearInterval(state.childExtTimer);
     state.childExtTimer = null;
   }
-  if (state.wfTimer) {
-    clearInterval(state.wfTimer);
-    state.wfTimer = null;
-  }
+  stopWfStrip();
 }
 
 async function pollChildEntries(id) {
@@ -1600,15 +1626,18 @@ function childAction(id, name) {
         state.childSince = null;
         state.childIdlePolls = 0;
         state.childSinceGuard = false;
+        noteChildSessionAction(id);
         toast("new session");
       }
     });
     return;
   }
   if (name === "clone")
-    return postOp({ op: "child_clone", id }).then(
-      (r) => r.ok || toast(r.error),
-    );
+    return postOp({ op: "child_clone", id }).then((r) => {
+      if (r.ok) noteChildSessionAction(id);
+      else toast(r.error);
+      return true;
+    });
   if (name === "export") {
     const out = prompt("Export to HTML at path (optional):", "");
     postOp({ op: "child_export_html", id, outputPath: out || undefined }).then(
@@ -1869,6 +1898,7 @@ function submitComposer() {
   if (!state.openPane) return;
   const text = composerInput.value;
   if (!text.trim()) return;
+  const childId = state.openPane.kind === "child" ? state.openPane.id : null;
   composerError.textContent = "";
   sendBtn.disabled = true;
   let p;
@@ -1893,8 +1923,10 @@ function submitComposer() {
     p = postOp({ op, id: state.openPane.id, message: text });
   }
   p.then((res) => {
-    if (res.ok) composerInput.value = "";
-    else composerError.textContent = res.error || "send failed";
+    if (res.ok) {
+      composerInput.value = "";
+      if (childId !== null) noteChildWorkflowPrompt(childId, text);
+    } else composerError.textContent = res.error || "send failed";
   })
     .catch((err) => {
       composerError.textContent = String(err);
@@ -2076,7 +2108,7 @@ async function doSpawn() {
   closeSpawnDialog();
   const id = res.id;
   await refreshChildren();
-  const c = state.lastChildren.find((x) => x.id === id) || {
+  const c = state.lastChildren.find((x) => Number(x.id) === Number(id)) || {
     id,
     pid: res.pid,
     cwd,
@@ -2085,7 +2117,7 @@ async function doSpawn() {
   };
   setTimeout(() => {
     refreshChildren().then(() => {
-      const fresh = state.lastChildren.find((x) => x.id === id);
+      const fresh = state.lastChildren.find((x) => Number(x.id) === Number(id));
       // Dead-child spawn guard (same rule as the row-click path): the
       // child can die inside this ~400 ms refresh window. A pane for it
       // would only show a frozen transcript; its diagnostics (exit code +
@@ -2107,9 +2139,12 @@ async function doSpawn() {
 
 // ── children poll ──────────────────────────────────────────────────────────
 function refreshChildren() {
-  return postOp({ op: "children" })
+  const requestSeq = ++state.childrenPollSeq;
+  const promise = postOp({ op: "children" })
     .then((res) => {
-      if (res.ok) renderChildren(res.children);
+      if (requestSeq !== state.childrenPollSeq) return state.childrenPollLatest;
+      if (res.ok)
+        renderChildren(Array.isArray(res.children) ? res.children : []);
       if (res.ok && Array.isArray(res.allowedDirs)) {
         state.allowedDirs = res.allowedDirs;
         // Workflows topbar: keep the dir picker options in sync with the
@@ -2129,6 +2164,8 @@ function refreshChildren() {
       }
     })
     .catch(() => {});
+  state.childrenPollLatest = promise;
+  return promise;
 }
 
 // P5: adaptive dashboard polling. The children re-fetch is the FALLBACK
@@ -2618,6 +2655,49 @@ function wfEditorUrl(dir, name) {
   return `/workflow.html?${p.toString()}`;
 }
 
+function wfDocKey(cwd, name) {
+  return JSON.stringify([cwd, name]);
+}
+
+/** Invalidate both resolved docs and their in-flight fetches. The epoch
+ *  captured by wfDocFor prevents an old request from writing into the new
+ *  generation after a save, trust change, or session replacement. */
+function invalidateWfDocs() {
+  state.wfDocEpoch += 1;
+  state.wfDocs.clear();
+  state.wfDocPending.clear();
+}
+
+function observeWfDocVersion(
+  version,
+  cwd,
+  name = null,
+  sourcePendingKey = null,
+) {
+  if (version === undefined || !cwd) return;
+  const key = wfDocKey(cwd, name);
+  if (version === null) {
+    const hadCachedState =
+      state.wfDocVersions.has(key) ||
+      state.wfDocs.size > 0 ||
+      state.wfDocPending.size > 0;
+    state.wfDocVersions.delete(key);
+    if (hadCachedState) invalidateWfDocs();
+    return;
+  }
+  const previous = state.wfDocVersions.get(key);
+  if (previous === version) return;
+  state.wfDocVersions.set(key, version);
+  // A version observed outside this request also supersedes any older
+  // in-flight get. Exclude the request which is currently publishing its
+  // own first version, otherwise that request would invalidate itself.
+  const otherPending = [...state.wfDocPending.keys()].some(
+    (pendingKey) => pendingKey !== sourcePendingKey,
+  );
+  if (previous !== undefined || state.wfDocs.size > 0 || otherPending)
+    invalidateWfDocs();
+}
+
 /** Render the workflow rows (no-op on an unchanged signature — the 2.5 s
  *  children poll re-lists every tick). */
 function renderWfList(workflows, cwd) {
@@ -2653,15 +2733,39 @@ function loadWorkflows() {
   state.wfListAt = Date.now();
   const cwd = wfDirValue();
   if (!cwd) {
+    state.wfListRequestSeq += 1;
     state.wfListSig = "";
     wfListBody.innerHTML =
       '<tr><td colspan="3" class="muted">select a directory to list workflows</td></tr>';
-    return;
+    return Promise.resolve();
   }
-  postOp({ op: "workflow.list", cwd }).then((res) => {
-    if (res.ok) renderWfList(res.workflows || [], cwd);
-    // a 400 (dir off the allowlist) is surfaced once on manual refresh:
-  });
+  if (state.wfListInFlight && state.wfListInFlightCwd === cwd)
+    return state.wfListInFlight;
+  const requestSeq = ++state.wfListRequestSeq;
+  const promise = postOp({ op: "workflow.list", cwd })
+    .then((res) => {
+      if (requestSeq !== state.wfListRequestSeq) return;
+      if (res.ok) {
+        if (res.workflowVersion === undefined) invalidateWfDocs();
+        else observeWfDocVersion(res.workflowVersion, cwd);
+        // Do not let a slow response for the previously selected directory
+        // overwrite the rows for the directory currently in the picker.
+        if (wfDirValue() === cwd) renderWfList(res.workflows || [], cwd);
+      } else {
+        invalidateWfDocs();
+      }
+      // a 400 (dir off the allowlist) is surfaced once on manual refresh:
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (state.wfListInFlight === promise) {
+        state.wfListInFlight = null;
+        state.wfListInFlightCwd = null;
+      }
+    });
+  state.wfListInFlight = promise;
+  state.wfListInFlightCwd = cwd;
+  return promise;
 }
 
 /** Keep the dir <select> options in sync with state.allowedDirs.
@@ -2687,7 +2791,17 @@ function syncWfDirs() {
 // Run confirmation dialog ─────────────────────────────────────────────────
 let wfRunCtx = null;
 
+function updateWfRunDialogButtons() {
+  const ok = document.getElementById("wfRunOkBtn");
+  if (ok) ok.disabled = Boolean(state.wfRunPending || state.wfRunOpenError);
+}
+
 function openWfRunDialog(cwd, name) {
+  const dialogSeq = ++state.wfRunDialogSeq;
+  // Opening another dialog invalidates only the dialog's get completion.
+  // A workflow.run already in flight remains pending across close/reopen,
+  // so a retry cannot spawn a duplicate child while the first is unresolved.
+  state.wfRunOpenError = false;
   wfRunCtx = { cwd, name };
   wfRunName.value = name;
   wfRunDir.value = cwd;
@@ -2695,15 +2809,31 @@ function openWfRunDialog(cwd, name) {
   wfRunArgs.placeholder = "{}";
   if (wfRunArgsHint) wfRunArgsHint.textContent = "";
   wfRunError.textContent = "";
+  updateWfRunDialogButtons();
   wfRunDialog.classList.remove("hidden");
   wfRunArgs.focus();
-  // Surface the declared args (name — description, required/default flags)
-  // as a label line + a JSON skeleton placeholder, so the operator can
-  // fill in the args without opening the def. Best-effort: a failed read
-  // just leaves the empty-args defaults in place.
   postOp({ op: "workflow.get", cwd, name })
     .then((res) => {
-      if (!res || !res.ok || !res.workflow) return;
+      if (
+        dialogSeq !== state.wfRunDialogSeq ||
+        !wfRunCtx ||
+        wfRunCtx.cwd !== cwd ||
+        wfRunCtx.name !== name
+      )
+        return;
+      if (res.ok) {
+        state.wfRunOpenError = false;
+        if (res.workflowVersion === undefined) invalidateWfDocs();
+        else observeWfDocVersion(res.workflowVersion, cwd, name);
+      } else {
+        state.wfRunOpenError = true;
+        invalidateWfDocs();
+        updateWfRunDialogButtons();
+        if (res.error) wfRunError.textContent = res.error;
+        return;
+      }
+      updateWfRunDialogButtons();
+      if (!res.workflow) return;
       const args = res.workflow.args || {};
       const names = Object.keys(args);
       if (names.length === 0) return;
@@ -2731,16 +2861,21 @@ function openWfRunDialog(cwd, name) {
 }
 
 function closeWfRunDialog() {
+  state.wfRunDialogSeq += 1;
+  state.wfRunOpenError = false;
   wfRunDialog.classList.add("hidden");
   wfRunCtx = null;
+  updateWfRunDialogButtons();
 }
 
 /** Validate the args textarea (JSON object of strings) and dispatch
  *  workflow.run. On success: remember the child as a workflow child
  *  (strip association) and open its pane. */
 function doWfRun() {
-  if (!wfRunCtx) return;
+  if (!wfRunCtx || state.wfRunPending || state.wfRunOpenError) return;
   const { cwd, name } = wfRunCtx;
+  const dialogSeq = state.wfRunDialogSeq;
+  const requestSeq = ++state.wfRunRequestSeq;
   const raw = wfRunArgs.value.trim();
   let args;
   if (raw) {
@@ -2748,7 +2883,7 @@ function doWfRun() {
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
         throw new Error("must be a JSON object");
-      args = {};
+      args = Object.create(null);
       for (const [k, v] of Object.entries(parsed)) {
         if (typeof v !== "string")
           throw new Error(`"${k}" must be a string value`);
@@ -2759,23 +2894,65 @@ function doWfRun() {
       return;
     }
   }
+  state.wfRunPending = true;
+  updateWfRunDialogButtons();
   wfRunError.textContent = "";
-  postOp({ op: "workflow.run", cwd, name, args }).then((res) => {
-    if (!res.ok) {
-      wfRunError.textContent = res.error || "run failed";
-      return;
-    }
-    const childId = res.childId;
-    closeWfRunDialog();
-    state.wfRuns.set(childId, { name, cwd });
-    toast(`workflow ${name} → child ${childId}`);
-    // The children table gets the new row on the next poll (≤2.5 s) —
-    // re-fetch immediately so the pane can open right away.
-    refreshChildren().then(() => {
-      const c = state.lastChildren.find((x) => x.id === childId);
-      if (c) openChild(c);
+  postOp({ op: "workflow.run", cwd, name, args })
+    .then((res) => {
+      if (requestSeq !== state.wfRunRequestSeq) return;
+      const currentDialog =
+        dialogSeq === state.wfRunDialogSeq &&
+        wfRunCtx &&
+        wfRunCtx.cwd === cwd &&
+        wfRunCtx.name === name;
+      state.wfRunPending = false;
+      updateWfRunDialogButtons();
+      if (!res.ok) {
+        if (currentDialog) wfRunError.textContent = res.error || "run failed";
+        return;
+      }
+      if (res.workflowVersion === undefined) invalidateWfDocs();
+      else observeWfDocVersion(res.workflowVersion, cwd, name);
+      const childId = Number(res.childId);
+      if (!Number.isInteger(childId) || childId <= 0) {
+        const message = "run failed: invalid child id";
+        if (currentDialog) wfRunError.textContent = message;
+        else toast(message);
+        return;
+      }
+      state.wfMarkerReject.delete(childId);
+      state.wfRuns.set(childId, {
+        name,
+        cwd,
+        runId: null,
+        sessionId: null,
+        childPid: res.pid ?? null,
+        childCreatedAt: null,
+        sessionFile: res.sessionFile ?? null,
+        launched: true,
+      });
+      toast(`workflow ${name} → child ${childId}`);
+      if (currentDialog) closeWfRunDialog();
+      refreshChildren().then(() => {
+        if (!currentDialog) return;
+        const c = state.lastChildren.find((x) => Number(x.id) === childId);
+        if (c) openChild(c);
+      });
+    })
+    .catch((err) => {
+      if (requestSeq !== state.wfRunRequestSeq) return;
+      state.wfRunPending = false;
+      updateWfRunDialogButtons();
+      const message = String(err?.message || err || "run failed");
+      if (
+        dialogSeq === state.wfRunDialogSeq &&
+        wfRunCtx &&
+        wfRunCtx.cwd === cwd &&
+        wfRunCtx.name === name
+      )
+        wfRunError.textContent = message;
+      else toast(message);
     });
-  });
 }
 
 // Run-status strip (child pane) ───────────────────────────────────────────
@@ -2787,102 +2964,705 @@ const WF_STATUS_ICON = {
   rejected: "⏸",
 };
 
-/** Cached workflow doc (node ids/types) for the strip's row labels. */
+/** Cached workflow doc (node ids/types) for the strip's row labels.
+ *  Successful docs are memoized per cwd/name; nulls are deliberately not
+ *  cached so a trust change or a newly-created file can be retried. */
 async function wfDocFor(cwd, name) {
-  const key = cwd + "|" + name;
-  let doc = state.wfDocs.get(key);
-  if (!doc) {
+  const key = wfDocKey(cwd, name);
+  const cached = state.wfDocs.get(key);
+  if (cached) return cached;
+  const epoch = state.wfDocEpoch;
+  const pendingKey = JSON.stringify([epoch, key]);
+  const existing = state.wfDocPending.get(pendingKey);
+  if (existing) return existing;
+  const request = (async () => {
     const res = await postOp({ op: "workflow.get", cwd, name });
-    doc = res.ok ? res.workflow : null;
-    state.wfDocs.set(key, doc);
+    if (epoch !== state.wfDocEpoch) return null;
+    if (!res.ok || !res.workflow) {
+      // A trust refusal or a malformed/missing document is authoritative:
+      // do not leave an older generation's document available to the strip.
+      invalidateWfDocs();
+      return null;
+    }
+    if (res.workflowVersion === null) {
+      invalidateWfDocs();
+      return null;
+    }
+    if (res.workflowVersion !== undefined) {
+      observeWfDocVersion(res.workflowVersion, cwd, name, pendingKey);
+    }
+    // A save/trust/version update may have invalidated the cache while this
+    // request was in flight; never write the older response into the new
+    // generation.
+    if (epoch !== state.wfDocEpoch) return null;
+    state.wfDocs.set(key, res.workflow);
+    // Older owners do not expose a filesystem revision. Keep the legacy
+    // memoization behavior for those responses; authoritative run/save/list
+    // responses without a version invalidate it explicitly.
+    state.wfDocVersions.set(key, res.workflowVersion || "unknown");
+    return res.workflow;
+  })();
+  state.wfDocPending.set(pendingKey, request);
+  try {
+    return await request;
+  } finally {
+    if (state.wfDocPending.get(pendingKey) === request) {
+      state.wfDocPending.delete(pendingKey);
+    }
   }
-  return doc;
 }
 
-function startWfStrip(childId) {
-  if (state.wfTimer) {
-    clearInterval(state.wfTimer);
+function wfChildFor(childId) {
+  childId = Number(childId);
+  return (
+    state.lastChildren.find((c) => Number(c.id) === childId) ||
+    (state.openPane?.kind === "child" && Number(state.openPane.id) === childId
+      ? state.openPane.child
+      : null)
+  );
+}
+
+function wfMarkerName(run) {
+  if (run?.command && !["workflow", "workflow-resume"].includes(run.command))
+    return null;
+  let raw =
+    typeof run?.commandArgs === "string"
+      ? run.commandArgs.trim()
+      : typeof run?.prompt === "string"
+        ? run.prompt.trim()
+        : "";
+  const workflowCommand = raw.match(/^\/workflow(?:-resume)?(?:\s|$)/);
+  if (workflowCommand) raw = raw.slice(workflowCommand[0].length).trim();
+  else if (raw.startsWith("/")) return null;
+  if (!raw || raw.startsWith("{")) return null;
+  const name = raw.split(/\s+/, 1)[0];
+  return name && !name.startsWith("{") ? name : null;
+}
+
+function wfNullish(value) {
+  return value === null || value === undefined;
+}
+
+function wfRejectAssociation(childId, known, rejectEmpty = true) {
+  if (!known || (!rejectEmpty && !known.runId && !known.sessionId)) {
+    state.wfMarkerReject.delete(childId);
+    return;
+  }
+  state.wfMarkerReject.set(
+    childId,
+    `${known.runId ?? ""}\0${known.sessionId ?? ""}`,
+  );
+}
+
+/** True only for a positive replacement signal, not for metadata which was
+ *  previously unknown and has now arrived. */
+function wfChildReplacement(known, child, run = null) {
+  if (!known || !child) return false;
+  if (
+    !wfNullish(known.childPid) &&
+    !wfNullish(child.pid) &&
+    known.childPid !== child.pid
+  )
+    return true;
+  if (
+    !wfNullish(known.childCreatedAt) &&
+    !wfNullish(child.createdAt) &&
+    known.childCreatedAt !== child.createdAt
+  )
+    return true;
+  if (
+    !wfNullish(known.sessionRevision) &&
+    Object.prototype.hasOwnProperty.call(child, "sessionRevision") &&
+    known.sessionRevision !== child.sessionRevision
+  )
+    return true;
+  if (
+    known.sessionFile &&
+    Object.prototype.hasOwnProperty.call(child, "sessionFile") &&
+    child.status !== "starting" &&
+    known.sessionFile !== child.sessionFile
+  )
+    return true;
+  if (run?.sessionId === null && known.sessionId) return true;
+  if (run?.sessionId && known.sessionId && known.sessionId !== run.sessionId)
+    return true;
+  if (
+    known.sessionId &&
+    Object.prototype.hasOwnProperty.call(child, "sessionId") &&
+    known.sessionId !== child.sessionId &&
+    (!wfNullish(child.sessionId) || child.status !== "starting")
+  )
+    return true;
+  return false;
+}
+
+function wfIdentityChanged(known, child, run = null) {
+  if (!known || !child) return false;
+  if (wfChildReplacement(known, child, run)) return true;
+  if (
+    run?.sessionId &&
+    known.sessionId !== run.sessionId &&
+    (known.sessionId || known.runId || !known.launched)
+  )
+    return true;
+  return false;
+}
+
+/** Recover and, importantly, reconcile the workflow association from the
+ *  durable marker. A child id can be reused by a new manager/process, and a
+ *  /new or /workflow command can replace the run without replacing the RPC
+ *  id. Never return the old name/cwd merely because the id still exists. */
+function wfInfoFromMarker(childId, run) {
+  childId = Number(childId);
+  if (!Number.isInteger(childId) || childId <= 0 || !run) return null;
+  if (run.command && !["workflow", "workflow-resume"].includes(run.command)) {
+    wfRejectAssociation(childId, state.wfRuns.get(childId), false);
+    state.wfRuns.delete(childId);
+    invalidateWfDocs();
+    return null;
+  }
+  const rawCommand =
+    typeof run.commandArgs === "string"
+      ? run.commandArgs
+      : typeof run.prompt === "string"
+        ? run.prompt
+        : "";
+  if ((run.command || /^\s*\//.test(rawCommand)) && !wfMarkerName(run)) {
+    wfRejectAssociation(childId, state.wfRuns.get(childId), false);
+    state.wfRuns.delete(childId);
+    invalidateWfDocs();
+    return null;
+  }
+  const markerKey = `${run.runId ?? ""}\0${run.sessionId ?? ""}`;
+  const rejectedMarker = state.wfMarkerReject.get(childId);
+  if (rejectedMarker !== undefined) {
+    const separator = rejectedMarker.indexOf("\0");
+    const rejectedRunId = rejectedMarker.slice(0, separator);
+    const rejectedSessionId = rejectedMarker.slice(separator + 1);
+    const runId = String(run.runId ?? "");
+    const sessionId = String(run.sessionId ?? "");
+    if (
+      rejectedMarker === markerKey ||
+      (!runId && !sessionId) ||
+      (runId === rejectedRunId && !sessionId) ||
+      (!runId && sessionId === rejectedSessionId)
+    )
+      return null;
+    // A different run or session identity supersedes the rejected marker.
+    state.wfMarkerReject.delete(childId);
+  }
+  const child = wfChildFor(childId);
+  let known = state.wfRuns.get(childId);
+  const previousKnown = known;
+  const identityChanged = wfIdentityChanged(known, child, run);
+  const freshLaunchWithoutMarkerId = Boolean(
+    previousKnown?.launched &&
+    !previousKnown.runId &&
+    !run.runId &&
+    (!run.sessionId || run.sessionId === previousKnown.sessionId) &&
+    !wfChildReplacement(previousKnown, child, run),
+  );
+  if (identityChanged && !freshLaunchWithoutMarkerId) {
+    state.wfRuns.delete(childId);
+    invalidateWfDocs();
+    // Do not immediately re-attach a marker which still names the old run
+    // (or has no identity of its own) to the replacement child. A later
+    // probe can recover a genuinely new marker once it is visible.
+    const sameRun = Boolean(
+      previousKnown?.runId &&
+      run.runId &&
+      previousKnown.runId === run.runId &&
+      (!run.sessionId ||
+        !previousKnown.sessionId ||
+        previousKnown.sessionId === run.sessionId),
+    );
+    const sameSession = Boolean(
+      !run.runId &&
+      previousKnown?.sessionId &&
+      run.sessionId &&
+      previousKnown.sessionId === run.sessionId,
+    );
+    const noMarkerIdentity = !run.runId && !run.sessionId;
+    known = null;
+    if (sameRun || sameSession || noMarkerIdentity) {
+      state.wfMarkerReject.set(childId, markerKey);
+      return null;
+    }
+  }
+  const markerName = wfMarkerName(run);
+  const markerCwd =
+    typeof run.cwd === "string" && run.cwd
+      ? run.cwd
+      : typeof child?.cwd === "string" && child.cwd
+        ? child.cwd
+        : known?.cwd || "";
+  const runChanged = Boolean(
+    known &&
+    ((run.runId === null && known.runId) ||
+      (known.runId && run.runId && known.runId !== run.runId)),
+  );
+  const docIdentityChanged = Boolean(
+    known &&
+    ((markerName && known.name !== markerName) ||
+      (markerCwd && known.cwd !== markerCwd)),
+  );
+  if (
+    runChanged ||
+    (identityChanged && !freshLaunchWithoutMarkerId) ||
+    docIdentityChanged
+  )
+    invalidateWfDocs();
+  if ((runChanged || !known) && (!markerName || !markerCwd)) {
+    if (known) state.wfRuns.delete(childId);
+    return null;
+  }
+  const info = known
+    ? { ...known }
+    : {
+        name: markerName,
+        cwd: markerCwd,
+        runId: null,
+        sessionId: null,
+        childPid: child?.pid ?? null,
+        childCreatedAt: child?.createdAt ?? null,
+        sessionFile: child?.sessionFile ?? null,
+        sessionRevision: child?.sessionRevision ?? null,
+      };
+  info.name = markerName || info.name;
+  info.cwd = markerCwd || info.cwd;
+  info.runId = run.runId === null ? null : run.runId || info.runId || null;
+  info.sessionId =
+    run.sessionId === null
+      ? (child?.sessionId ?? null)
+      : run.sessionId || child?.sessionId || info.sessionId || null;
+  info.childPid = child?.pid ?? info.childPid ?? null;
+  info.childCreatedAt = child?.createdAt ?? info.childCreatedAt ?? null;
+  info.sessionFile = child?.sessionFile ?? info.sessionFile ?? null;
+  info.sessionRevision = child?.sessionRevision ?? info.sessionRevision ?? null;
+  info.launched = Boolean(
+    known?.launched &&
+    !run.runId &&
+    (!run.sessionId || run.sessionId === known.sessionId),
+  );
+  if (!info.name || !info.cwd) return null;
+  state.wfRuns.set(childId, info);
+  return info;
+}
+
+/** Reconcile all associations against the latest children snapshot before
+ *  badges/rendering. Dead records are retained, so disappearance (rather
+ *  than a dead status) is what removes an association here. */
+function reconcileWfChildren(children) {
+  const seen = new Set();
+  let changed = false;
+  let associationsChanged = false;
+  for (const child of children || []) {
+    if (!child || typeof child !== "object") continue;
+    const childId = Number(child.id);
+    if (!Number.isInteger(childId) || childId <= 0) continue;
+    seen.add(childId);
+    const known = state.wfRuns.get(childId);
+    if (!known) continue;
+    if (wfIdentityChanged(known, child)) {
+      wfRejectAssociation(childId, known);
+      state.wfRuns.delete(childId);
+      if (!known.launched) state.wfOptionalProbe = true;
+      changed = true;
+      associationsChanged = true;
+      continue;
+    }
+    const identity = {
+      childPid: child.pid ?? known.childPid ?? null,
+      childCreatedAt: child.createdAt ?? known.childCreatedAt ?? null,
+      sessionFile: Object.prototype.hasOwnProperty.call(child, "sessionFile")
+        ? (child.sessionFile ?? null)
+        : (known.sessionFile ?? null),
+      sessionRevision: Object.prototype.hasOwnProperty.call(
+        child,
+        "sessionRevision",
+      )
+        ? (child.sessionRevision ?? null)
+        : (known.sessionRevision ?? null),
+      sessionId: Object.prototype.hasOwnProperty.call(child, "sessionId")
+        ? (child.sessionId ?? null)
+        : (known.sessionId ?? null),
+    };
+    for (const [key, value] of Object.entries(identity)) {
+      if (known[key] !== value) {
+        known[key] = value;
+        changed = true;
+      }
+    }
+  }
+  for (const childId of [...state.wfRuns.keys()]) {
+    if (!seen.has(childId)) {
+      const known = state.wfRuns.get(childId);
+      wfRejectAssociation(childId, known);
+      state.wfRuns.delete(childId);
+      if (known && !known.launched) state.wfOptionalProbe = true;
+      changed = true;
+      associationsChanged = true;
+    }
+  }
+  if (changed) invalidateWfDocs();
+  if (associationsChanged) state.wfPollRequestSeq += 1;
+}
+
+function wfPollCurrent(childId, pollId) {
+  return (
+    state.wfPollId === pollId &&
+    state.wfPollChild === childId &&
+    !state.wfPollStopped &&
+    isChildOpen(childId)
+  );
+}
+
+function scheduleWfPoll(childId, pollId, ms = state.wfPollMs) {
+  if (!wfPollCurrent(childId, pollId)) return;
+  if (state.wfTimer !== null) clearTimeout(state.wfTimer);
+  state.wfTimer = setTimeout(() => {
     state.wfTimer = null;
-  }
-  // Fresh pane: no backoff inherited from a previous pane's poll cycle.
-  state.wfNoRunStreak = 0;
-  state.wfSlowPolling = false;
-  workflowRunStrip.classList.remove("hidden");
-  workflowRunStrip.innerHTML =
-    '<div class="wf-strip"><div class="wf-strip-h muted">⏳ starting…</div></div>';
-  void pollWfStatus(childId);
-  state.wfTimer = setInterval(() => {
-    if (isChildOpen(childId)) void pollWfStatus(childId);
-  }, 1000);
-}
-
-/** Swap the strip's interval to a new period (the no-run backoff, 1 s ↔
- *  5 s). No-op once the terminal-state clearInterval retired the timer —
- *  the final render must not be polled away. */
-function setWfPollMs(childId, ms) {
-  if (!state.wfTimer) return;
-  clearInterval(state.wfTimer);
-  state.wfTimer = setInterval(() => {
-    if (isChildOpen(childId)) void pollWfStatus(childId);
+    if (wfPollCurrent(childId, pollId)) void pollWfStatus(childId, pollId);
   }, ms);
 }
 
-async function pollWfStatus(childId) {
-  if (!isChildOpen(childId)) return;
-  const res = await postOp({ op: "workflow.status", child: childId });
-  if (!isChildOpen(childId)) return;
-  if (!res.ok) return; // transient (child busy) — retry next tick
-  const run = res.run;
-  if (!run) {
-    workflowRunStrip.innerHTML =
-      '<div class="wf-strip"><div class="wf-strip-h muted">no workflow run detected for this child yet</div></div>';
-    // No-run backoff: after 3 consecutive no-run polls the 1 s cadence is
-    // pointless (the marker appears only when the run first writes
-    // state.json) → drop to 5 s. A transient !res.ok neither counts nor
-    // resets — only real no-run polls build the streak.
-    state.wfNoRunStreak += 1;
-    if (state.wfNoRunStreak >= 3 && !state.wfSlowPolling) {
-      state.wfSlowPolling = true;
-      setWfPollMs(childId, 5000);
-    }
+function stopWfStrip() {
+  state.wfPollId += 1;
+  state.wfPollStopped = true;
+  state.wfPollChild = null;
+  if (state.wfTimer !== null) clearTimeout(state.wfTimer);
+  state.wfTimer = null;
+  state.wfPollInFlight.clear();
+}
+
+function noteChildSessionAction(childId) {
+  childId = Number(childId);
+  if (!Number.isInteger(childId) || !isChildOpen(childId)) return;
+  wfRejectAssociation(childId, state.wfRuns.get(childId), false);
+  state.wfRuns.delete(childId);
+  invalidateWfDocs();
+  startWfStrip(childId, true);
+}
+
+function noteChildWorkflowPrompt(childId, text) {
+  childId = Number(childId);
+  if (
+    !Number.isInteger(childId) ||
+    !isChildOpen(childId) ||
+    typeof text !== "string"
+  )
     return;
+  const command = text.trimStart().split(/\s+/, 1)[0];
+  if (command === "/workflow" || command === "/workflow-resume") {
+    wfRejectAssociation(childId, state.wfRuns.get(childId), false);
+    // A new workflow command replaces the previous run association. Keep
+    // polling as an explicitly requested run (optionalProbe=false), but do
+    // not render the old name/cwd while the new marker is being written.
+    state.wfRuns.delete(childId);
+    invalidateWfDocs();
+    state.wfOptionalProbe = false;
+    startWfStrip(childId, false);
+  } else if (["/new", "/resume", "/fork", "/clone"].includes(command)) {
+    wfRejectAssociation(childId, state.wfRuns.get(childId), false);
+    state.wfRuns.delete(childId);
+    invalidateWfDocs();
+    startWfStrip(childId, true);
   }
-  // A run is live: reset the backoff streak, and drop back to 1 s if we
-  // were on the 5 s backoff cadence (new node statuses matter again).
+}
+
+function startWfStrip(childId, optionalProbe = false) {
+  childId = Number(childId);
+  if (!Number.isInteger(childId) || childId <= 0) return;
+  const known = state.wfRuns.get(childId);
+  if (
+    optionalProbe &&
+    known &&
+    !known.launched &&
+    !state.lastChildren.some((c) => Number(c.id) === childId)
+  ) {
+    // A recovered association whose child disappeared is an ordinary
+    // optional probe, not a newly launched run. Drop it before choosing
+    // the polling policy; fresh launches retain their grace window.
+    state.wfRuns.delete(childId);
+    invalidateWfDocs();
+  }
+  if (state.wfTimer !== null) clearTimeout(state.wfTimer);
+  state.wfTimer = null;
+  const pollId = ++state.wfPollId;
+  state.wfPollChild = childId;
+  state.wfPollStopped = false;
+  state.wfPollMs = 1000;
+  state.wfPollInFlight.delete(childId);
   state.wfNoRunStreak = 0;
-  if (state.wfSlowPolling) {
-    state.wfSlowPolling = false;
-    setWfPollMs(childId, 1000);
-  }
-  const info = state.wfRuns.get(childId);
-  const nodes = run.nodes && typeof run.nodes === "object" ? run.nodes : {};
-  const doc = info ? await wfDocFor(info.cwd, info.name) : null;
-  if (!isChildOpen(childId)) return;
-  const nodeIds =
-    doc && doc.nodes && typeof doc.nodes === "object"
-      ? Object.keys(doc.nodes)
-      : Object.keys(nodes);
-  const rows = nodeIds
-    .map((id) => {
-      const ns = nodes[id] || {};
-      const status = ns.status || "pending";
-      const icon = WF_STATUS_ICON[status] || "•";
-      const title = ns.error ? esc(ns.error) : "";
-      return `<div class="wf-node-row" title="${title}"><span class="wf-node-icon ${esc(status)}">${icon}</span><span class="wf-node-id">${esc(id)}</span></div>`;
-    })
-    .join("");
-  const terminal = ["ok", "failed", "rejected"].includes(run.status);
+  state.wfSlowPolling = false;
+  state.wfOptionalProbe = optionalProbe && !state.wfRuns.has(childId);
+  if (state.wfOptionalProbe) workflowRunStrip.classList.add("hidden");
+  else workflowRunStrip.classList.remove("hidden");
   workflowRunStrip.innerHTML =
-    '<div class="wf-strip">' +
-    `<div class="wf-strip-h"><b>${esc(info ? info.name : "workflow")}</b><span class="muted"> · run ${esc(run.runId || "?")}</span> · <span class="wf-strip-status ${esc(run.status)}">${esc(run.status)}</span></div>` +
-    `<div class="wf-nodes">${rows}</div>` +
-    (run.error ? `<div class="wf-strip-err">${esc(run.error)}</div>` : "") +
-    "</div>";
-  if (terminal && state.wfTimer) {
-    // Keep the final render; stop the 1 s polling.
-    clearInterval(state.wfTimer);
-    state.wfTimer = null;
+    '<div class="wf-strip"><div class="wf-strip-h muted">⏳ starting…</div></div>';
+  void pollWfStatus(childId, pollId);
+}
+
+/** Change the next poll's cadence. While a request is in flight the
+ *  completion path schedules using this latest value, so there is no
+ *  overlapping timer and no duplicate status request. */
+function setWfPollMs(childId, ms) {
+  if (!wfPollCurrent(childId, state.wfPollId)) return;
+  state.wfPollMs = ms;
+  if (!state.wfPollInFlight.has(childId)) {
+    scheduleWfPoll(childId, state.wfPollId, ms);
   }
+}
+
+/** Record a no-run/transient poll and apply the optional-probe bound. */
+function noteWfNoRun(childId, transient = false) {
+  const optional = state.wfOptionalProbe && !state.wfRuns.has(childId);
+  state.wfNoRunStreak += 1;
+  if (optional) {
+    workflowRunStrip.classList.add("hidden");
+  } else {
+    workflowRunStrip.classList.remove("hidden");
+    workflowRunStrip.innerHTML = transient
+      ? '<div class="wf-strip"><div class="wf-strip-h muted">workflow status temporarily unavailable; retrying…</div></div>'
+      : '<div class="wf-strip"><div class="wf-strip-h muted">no workflow run detected for this child yet</div></div>';
+  }
+  if (state.wfNoRunStreak < 3) return false;
+  if (optional) {
+    // Ordinary children get a bounded probe, not an endless getSessionId
+    // IPC stream. Reopen the pane or send /workflow to start a fresh probe.
+    stopWfStrip();
+    workflowRunStrip.classList.add("hidden");
+    return true;
+  }
+  if (!state.wfSlowPolling) {
+    state.wfSlowPolling = true;
+    state.wfPollMs = 5000;
+  }
+  return false;
+}
+
+async function pollWfStatus(childId, pollId = state.wfPollId) {
+  childId = Number(childId);
+  if (!Number.isInteger(childId) || childId <= 0) return;
+  if (!wfPollCurrent(childId, pollId)) return;
+  const existing = state.wfPollInFlight.get(childId);
+  if (existing) return existing;
+  const requestSeq = ++state.wfPollRequestSeq;
+  const promise = (async () => {
+    try {
+      const res = await postOp({ op: "workflow.status", child: childId });
+      if (
+        !wfPollCurrent(childId, pollId) ||
+        requestSeq !== state.wfPollRequestSeq
+      )
+        return;
+      if (!res.ok) {
+        // Even an error envelope can carry an authoritative child record;
+        // honor confirmed closure, but never infer it from the error text.
+        if (
+          res.probe === "closed" ||
+          res.closed === true ||
+          res.exited === true ||
+          res.childStatus === "dead" ||
+          res.childStatus === "closed"
+        ) {
+          const hadRun = state.wfRuns.delete(childId);
+          if (hadRun) invalidateWfDocs();
+          if (hadRun) {
+            workflowRunStrip.classList.remove("hidden");
+            workflowRunStrip.innerHTML =
+              '<div class="wf-strip"><div class="wf-strip-h muted">child exited — no workflow marker</div></div>';
+          } else workflowRunStrip.classList.add("hidden");
+          stopWfStrip();
+        }
+        return; // transient HTTP/RPC failure: retry below
+      }
+
+      let childIdentityChanged = false;
+      if (
+        res.childStatus ||
+        !wfNullish(res.childPid) ||
+        !wfNullish(res.childCreatedAt) ||
+        res.childSessionFile !== undefined ||
+        res.childSessionRevision !== undefined ||
+        res.sessionId !== undefined
+      ) {
+        const previous = wfChildFor(childId);
+        const child = {
+          ...(previous || { id: childId }),
+          pid: res.childPid ?? previous?.pid,
+          createdAt: res.childCreatedAt ?? previous?.createdAt,
+          sessionFile:
+            res.childSessionFile !== undefined
+              ? res.childSessionFile
+              : (previous?.sessionFile ?? null),
+          sessionId:
+            res.sessionId !== undefined
+              ? res.sessionId
+              : (previous?.sessionId ?? null),
+          sessionRevision:
+            res.childSessionRevision !== undefined
+              ? res.childSessionRevision
+              : (previous?.sessionRevision ?? null),
+          status: res.childStatus ?? previous?.status,
+        };
+        if (
+          state.openPane?.kind === "child" &&
+          Number(state.openPane.id) === childId
+        ) {
+          state.openPane.child = child;
+        }
+        const index = state.lastChildren.findIndex(
+          (c) => Number(c.id) === childId,
+        );
+        if (index >= 0) state.lastChildren[index] = child;
+        const known = state.wfRuns.get(childId);
+        childIdentityChanged = Boolean(
+          known && wfIdentityChanged(known, child),
+        );
+        if (childIdentityChanged) invalidateWfDocs();
+      }
+      if (!res.run) {
+        const known = state.wfRuns.get(childId);
+        const sessionChanged =
+          known &&
+          res.sessionId &&
+          known.sessionId !== res.sessionId &&
+          (known.sessionId || known.runId || !known.launched);
+        const revisionChanged =
+          known &&
+          !wfNullish(res.childSessionRevision) &&
+          !wfNullish(known.sessionRevision) &&
+          known.sessionRevision !== res.childSessionRevision;
+        if (sessionChanged || revisionChanged || childIdentityChanged) {
+          state.wfRuns.delete(childId);
+          invalidateWfDocs();
+        }
+      }
+      observeWfDocVersion(
+        res.workflowVersion,
+        res.run?.cwd || wfChildFor(childId)?.cwd,
+        wfMarkerName(res.run),
+      );
+      const closed =
+        res.probe === "closed" ||
+        res.closed === true ||
+        res.exited === true ||
+        res.childStatus === "dead" ||
+        res.childStatus === "closed";
+      const run = res.run
+        ? {
+            ...res.run,
+            sessionId:
+              res.sessionId !== undefined ? res.sessionId : res.run.sessionId,
+          }
+        : null;
+      if (!run) {
+        if (closed) {
+          const hadRun = state.wfRuns.delete(childId);
+          if (hadRun) invalidateWfDocs();
+          if (hadRun) {
+            workflowRunStrip.classList.remove("hidden");
+            workflowRunStrip.innerHTML =
+              '<div class="wf-strip"><div class="wf-strip-h muted">child exited — no workflow marker</div></div>';
+          } else {
+            workflowRunStrip.classList.add("hidden");
+          }
+          stopWfStrip();
+          return;
+        }
+        if (res.probe === "transient") {
+          noteWfNoRun(childId, true);
+          return;
+        }
+        noteWfNoRun(childId);
+        return;
+      }
+
+      const info = wfInfoFromMarker(childId, run);
+      const markerRejected = state.wfMarkerReject.has(childId);
+      const nonWorkflowCommand =
+        run.command && !["workflow", "workflow-resume"].includes(run.command);
+      const invalidOptionalMarker =
+        !info && state.wfOptionalProbe && !markerRejected;
+      if (nonWorkflowCommand) {
+        // A pipeline/session command is not a workflow run. This is an
+        // authoritative marker, even if an earlier recovered association
+        // made the probe look explicit.
+        stopWfStrip();
+        workflowRunStrip.classList.add("hidden");
+        return;
+      }
+      if (invalidOptionalMarker) {
+        if (state.wfOptionalProbe && !state.wfRuns.has(childId)) {
+          stopWfStrip();
+          workflowRunStrip.classList.add("hidden");
+          return;
+        }
+        noteWfNoRun(childId);
+        return;
+      }
+      if (markerRejected) {
+        noteWfNoRun(childId);
+        return;
+      }
+      state.wfNoRunStreak = 0;
+      state.wfSlowPolling = false;
+      state.wfPollMs = 1000;
+      state.wfOptionalProbe = false;
+      workflowRunStrip.classList.remove("hidden");
+      const nodes = run.nodes && typeof run.nodes === "object" ? run.nodes : {};
+      const doc = info ? await wfDocFor(info.cwd, info.name) : null;
+      if (
+        !wfPollCurrent(childId, pollId) ||
+        requestSeq !== state.wfPollRequestSeq
+      )
+        return;
+      const nodeIds =
+        doc && doc.nodes && typeof doc.nodes === "object"
+          ? Object.keys(doc.nodes)
+          : Object.keys(nodes);
+      const rows = nodeIds
+        .map((id) => {
+          const ns = nodes[id] || {};
+          const status = ns.status || "pending";
+          const icon = WF_STATUS_ICON[status] || "•";
+          const title = ns.error ? esc(ns.error) : "";
+          return `<div class="wf-node-row" title="${title}"><span class="wf-node-icon ${esc(status)}">${icon}</span><span class="wf-node-id">${esc(id)}</span></div>`;
+        })
+        .join("");
+      const terminal = ["ok", "failed", "rejected"].includes(run.status);
+      workflowRunStrip.innerHTML =
+        '<div class="wf-strip">' +
+        `<div class="wf-strip-h"><b>${esc(info ? info.name : "workflow")}</b><span class="muted"> · run ${esc(run.runId || "?")}</span> · <span class="wf-strip-status ${esc(run.status)}">${esc(run.status)}</span></div>` +
+        `<div class="wf-nodes">${rows}</div>` +
+        (run.error ? `<div class="wf-strip-err">${esc(run.error)}</div>` : "") +
+        "</div>";
+      if (terminal && res.probe !== "transient" && !markerRejected) {
+        // A terminal marker (or a confirmed closed child) is the only
+        // normal reason to retire the timer. A transient getSessionId
+        // failure may return a cached terminal marker; keep polling so a
+        // replacement session/run can still be observed.
+        stopWfStrip();
+      }
+    } catch {
+      // postOp normally resolves an error envelope; this also covers a
+      // malformed response without retiring the poll.
+    } finally {
+      if (wfPollCurrent(childId, pollId)) {
+        scheduleWfPoll(childId, pollId, state.wfPollMs);
+      }
+    }
+  })();
+  state.wfPollInFlight.set(childId, promise);
+  promise
+    .finally(() => {
+      if (state.wfPollInFlight.get(childId) === promise) {
+        state.wfPollInFlight.delete(childId);
+      }
+    })
+    .catch(() => {});
+  return promise;
 }
 
 // Topbar wiring ───────────────────────────────────────────────────────────
@@ -2934,3 +3714,18 @@ void loadWorkflows();
 // are inert — nothing else reads them).
 window.computeTailSet = computeTailSet;
 window.sig = sig;
+window.__wf = {
+  state,
+  wfInfoFromMarker,
+  wfDocFor,
+  invalidateWfDocs,
+  observeWfDocVersion,
+  reconcileWfChildren,
+  startWfStrip,
+  stopWfStrip,
+  pollWfStatus,
+  setWfPollMs,
+  openWfRunDialog,
+  closeWfRunDialog,
+  doWfRun,
+};

@@ -218,6 +218,32 @@ describe("writeRunState / readRunState", () => {
     expect(readRunState(tmp, "run-1")).toEqual({ ...state, pid: process.pid });
   });
 
+  it("refuses a symlinked run directory without writing outside the session", () => {
+    const session = path.join(tmp, "session");
+    const outside = path.join(tmp, "outside-run");
+    fs.mkdirSync(session, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    const run = path.join(session, "run-1");
+    fs.symlinkSync(outside, run, "dir");
+
+    writeRunState(session, "run-1", state);
+    expect(fs.existsSync(path.join(outside, "state.json"))).toBe(false);
+    expect(fs.lstatSync(run).isSymbolicLink()).toBe(true);
+  });
+
+  it("refuses a symlinked session directory without writing through it", () => {
+    const outside = path.join(tmp, "outside-session");
+    const session = path.join(tmp, "session-link");
+    fs.mkdirSync(outside, { recursive: true });
+    fs.symlinkSync(outside, session, "dir");
+
+    writeRunState(session, "run-1", state);
+    expect(fs.existsSync(path.join(outside, "run-1", "state.json"))).toBe(
+      false,
+    );
+    expect(fs.lstatSync(session).isSymbolicLink()).toBe(true);
+  });
+
   it("rewrites the same marker in place (terminal update)", () => {
     writeRunState(tmp, "run-1", state);
     writeRunState(tmp, "run-1", { ...state, status: "ok", finishedAt: "x" });
@@ -386,6 +412,42 @@ describe("newestWorkflowRunMarker", () => {
     setMtime(pWf, T);
     expect(() => newestWorkflowRunMarker(dir)).not.toThrow();
     expect(newestWorkflowRunMarker(dir)?.runId).toBe("w1");
+  });
+
+  it("retains a missing run dir until its first valid marker is published", () => {
+    const dir = path.join(tmp, "first-publication");
+    fs.mkdirSync(path.join(dir, "r2"), { recursive: true });
+
+    const before = newestWorkflowRunMarkerMeta(dir);
+    expect(before.value).toBeNull();
+    expect(before.freshness).toHaveLength(1);
+    expect(before.freshness[0].stateMtimeMs).toBeNull();
+
+    const p = write(dir, "r2", "workflow");
+    setMtime(p, T);
+    const after = newestWorkflowRunMarkerMeta(dir);
+    expect(after.value?.runId).toBe("r2");
+    expect(after.freshness[0].stateMtimeMs).toBe(T);
+  });
+
+  it("retains freshness for malformed and non-workflow candidates", () => {
+    const dir = path.join(tmp, "skipped-freshness");
+    const pWf = write(dir, "w1", "workflow");
+    setMtime(pWf, T);
+    const badDir = path.join(dir, "w-bad");
+    fs.mkdirSync(badDir, { recursive: true });
+    const pBad = path.join(badDir, "state.json");
+    fs.writeFileSync(pBad, "{nope");
+    setMtime(pBad, T + 1_000);
+    const pPipe = write(dir, "p1", "deep-plan");
+    setMtime(pPipe, T + 2_000);
+
+    const meta = newestWorkflowRunMarkerMeta(dir);
+    expect(meta.value?.runId).toBe("w1");
+    const byName = new Map(meta.freshness.map((entry) => [entry.name, entry]));
+    expect([...byName.keys()].sort()).toEqual(["p1", "w-bad", "w1"]);
+    expect(byName.get("w-bad")?.stateMtimeMs).not.toBeNull();
+    expect(byName.get("p1")?.stateMtimeMs).not.toBeNull();
   });
 });
 
@@ -985,6 +1047,20 @@ describe("phaseOutputPath / writePhaseOutput / readPhaseOutput", () => {
     writePhaseOutput(dir, "r1", "COMPOSE (DRAFT)", "draft body");
     expect(fs.existsSync(p!)).toBe(true);
     expect(readPhaseOutput(dir, "r1", "COMPOSE (DRAFT)")).toBe("draft body");
+  });
+
+  it("refuses a symlinked phases directory without writing outside the run", () => {
+    const dir = path.join(tmp, "delegations", "s1");
+    const run = path.join(dir, "r1");
+    const outside = path.join(tmp, "outside-phases");
+    fs.mkdirSync(run, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    const phases = path.join(run, "phases");
+    fs.symlinkSync(outside, phases, "dir");
+
+    writePhaseOutput(dir, "r1", "RESEARCH", "must stay in-tree");
+    expect(fs.existsSync(path.join(outside, "RESEARCH.txt"))).toBe(false);
+    expect(fs.lstatSync(phases).isSymbolicLink()).toBe(true);
   });
 
   it("is a no-op (undefined path, no write) for a missing dir or runId", () => {

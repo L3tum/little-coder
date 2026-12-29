@@ -419,6 +419,15 @@ recordPhase("settings");
 // --import preload (Node-only). The bolt binary is spawned directly with the
 // same piArgs the Node launcher would pass after its Node-only prefix.
 const childEnv = { ...process.env };
+// Expose the package-shipped workflows to bolt while preserving an explicit
+// caller-supplied bundled-workflows directory.
+if (process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR === undefined) {
+  childEnv.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = join(
+    pkgRoot,
+    ".pi",
+    "workflows",
+  );
+}
 // The Node launcher exports the resolved cap for its Node descendants; the
 // bolt tree never reads it (no V8), so we deliberately do NOT export it —
 // see docs/pi-bolt-experimental.md Known gap 8.

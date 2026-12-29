@@ -28,6 +28,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { type Theme } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "../_shared/delegation/api.js";
+import type { WorkflowScope } from "./workflow-gates.js";
 import {
   ifPredicateOp,
   switchCaseOp,
@@ -331,7 +332,7 @@ export interface RenderState {
   palette: Palette;
   phase: Phase;
   name: string;
-  scope: "project" | "global";
+  scope: WorkflowScope;
   fresh: boolean;
   /** Live computations, called only by the phase that needs them. */
   unsaved(): boolean;
@@ -339,6 +340,10 @@ export interface RenderState {
   trusted(): boolean;
   pickItems(): PickItem[];
   list(): ListEntry[];
+  /** Optional graph view.  The component supplies a lazy pane renderer so
+   *  list mode never pays for graph layout. */
+  graphMode?: boolean;
+  graph?: (w: number, h: number) => string[];
   pickIdx: number;
   /** new-name phase input (null outside that phase). */
   newNamePrompt: { render: (w: number) => string[] } | null;
@@ -409,7 +414,7 @@ export function renderPick(
   if (!trusted) {
     lines.push(
       p.muted(
-        " project not trusted — project workflows hidden (global only); trust via /trust",
+        " project not trusted — project workflows hidden (global + bundled); trust via /trust",
       ),
     );
   }
@@ -460,8 +465,12 @@ export function renderEdit(
   header +=
     s.scope === "global"
       ? p.muted("  [global — save creates a project override]")
-      : "  [project]";
+      : s.scope === "bundled"
+        ? p.muted("  [bundled]  (read-only; save creates a project override)")
+        : "  [project]";
   if (s.fresh) header += p.muted("  (new)");
+  if (s.graphMode) header += p.muted("  [graph]");
+  header += p.muted("  · g graph/list");
   if (s.unsaved()) header += p.warning("  ●");
   if (runId)
     header += p.muted("  [run in flight — save applies to the next run]");
@@ -470,7 +479,10 @@ export function renderEdit(
   const paneH = Math.max(4, height - 3);
   const leftW = Math.max(24, Math.floor(width * 0.55));
   const rightW = Math.max(20, width - leftW - 1);
-  const left = renderListPane(leftW, paneH, s);
+  const left =
+    s.graphMode && s.graph
+      ? renderGraphPane(leftW, paneH, s)
+      : renderListPane(leftW, paneH, s);
   const right =
     s.confirmTitle !== null
       ? renderConfirmPane(rightW, paneH, s)
@@ -478,13 +490,29 @@ export function renderEdit(
         ? renderMenuPane(rightW, paneH, s)
         : renderInspectorPane(rightW, paneH, s);
   for (let i = 0; i < paneH; i++) {
-    const l = (left[i] ?? "").padEnd(leftW);
+    const leftLine = left[i] ?? "";
+    const l =
+      leftLine + " ".repeat(Math.max(0, leftW - visibleWidth(leftLine)));
     const r = right[i] ?? "";
     lines.push(truncateToWidth(l + p.border("│") + " " + r, width));
   }
   lines.push(renderValidationLine(width, s, p));
   lines.push(renderHelpLine(width, "edit", p));
   return padTo(lines, height);
+}
+
+/** Render the optional graph pane, clipping every returned line to the
+ *  pane width.  The callback owns the pure graph layout/render helpers. */
+export function renderGraphPane(
+  w: number,
+  h: number,
+  s: RenderState,
+): string[] {
+  if (!s.graph) return renderListPane(w, h, s);
+  const lines = s.graph(w, h) ?? [];
+  return Array.from({ length: Math.max(0, h) }, (_, i) =>
+    truncateToWidth(lines[i] ?? "", w),
+  );
 }
 
 export function renderListPane(w: number, h: number, s: RenderState): string[] {

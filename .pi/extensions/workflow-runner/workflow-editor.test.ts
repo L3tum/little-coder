@@ -133,7 +133,7 @@ function makeEditor(
     phase?: "pick" | "edit";
     doc?: WorkflowDoc;
     name?: string;
-    scope?: "project" | "global";
+    scope?: "project" | "global" | "bundled";
   },
 ): WorkflowEditorComponent {
   const c = new WorkflowEditorComponent({
@@ -157,10 +157,19 @@ const savedEnv: Record<string, string | undefined> = {};
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "wf-editor-test-"));
   tmpAgent = mkdtempSync(join(tmpdir(), "wf-editor-agent-"));
-  for (const k of ["PI_CODING_AGENT_DIR", "LITTLE_CODER_PKG_ROOT"]) {
+  for (const k of [
+    "PI_CODING_AGENT_DIR",
+    "LITTLE_CODER_PKG_ROOT",
+    "LITTLE_CODER_BUNDLED_WORKFLOWS_DIR",
+  ]) {
     savedEnv[k] = process.env[k];
   }
   process.env.PI_CODING_AGENT_DIR = tmpAgent;
+  // The package now ships bundled workflows. Keep the historical editor
+  // fixtures hermetic unless a test explicitly creates a bundled fixture.
+  const emptyBundled = join(tmpAgent, "empty-bundled-workflows");
+  mkdirSync(emptyBundled, { recursive: true });
+  process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = emptyBundled;
   _clearTrustCacheForTests();
   runWorkflowByNameMock.mockReset();
   runWorkflowByNameMock.mockResolvedValue(undefined);
@@ -186,6 +195,16 @@ function trustTmpProject(): void {
     join(tmpAgent, "trust.json"),
     JSON.stringify({ [canonicalRepoKey(tmp)]: true }),
   );
+}
+
+/** Install a package-bundled workflow fixture for one test. The file-wide
+ *  afterEach restores the environment and removes tmp. */
+function writeBundledWorkflow(name: string, doc: WorkflowDoc): string {
+  const dir = join(tmp, "bundled-workflows");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${name}.json`), JSON.stringify(doc));
+  process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = dir;
+  return dir;
 }
 
 /** Save `doc` into the (trusted) tmp project and open it in the editor —
@@ -2179,6 +2198,106 @@ describe("run pre-flight (agent trust)", () => {
   });
 });
 
+describe("bundled workflow scope", () => {
+  it("lists, opens, labels, and runs a bundled workflow in an untrusted project", async () => {
+    writeBundledWorkflow("bwf", validDoc("bwf"));
+    const fakes = makeFakes(tmp);
+    const c = makeEditor(fakes, { phase: "pick" });
+    expect(c.render(120).join("\n")).toContain("bwf  [bundled]");
+    c.handleInput("\r");
+    expect((c as any).phase).toBe("edit");
+    expect((c as any).scope).toBe("bundled");
+    expect((c as any).statusText).toContain("opened bundled workflow");
+    const rendered = c.render(120).join("\n");
+    expect(rendered).toContain("[bundled]");
+    expect(rendered).toContain("read-only");
+    c.handleInput("r");
+    await vi.waitFor(() =>
+      expect(runWorkflowByNameMock).toHaveBeenCalledTimes(1),
+    );
+    expect(runWorkflowByNameMock.mock.calls[0][1]).toBe("bwf");
+  });
+
+  it("saves bundled edits and duplicates as project overrides", () => {
+    trustTmpProject();
+    const doc = validDoc("bwf");
+    const bundledDir = writeBundledWorkflow("bwf", doc);
+    const fakes = makeFakes(tmp);
+    const c = makeEditor(fakes, {
+      phase: "edit",
+      name: "bwf",
+      doc,
+      scope: "bundled",
+    });
+    c.handleInput("d");
+    for (const ch of "bwf-copy") c.handleInput(ch);
+    c.handleInput("\r");
+    const projectDir = join(tmp, ".little-coder", "workflows");
+    expect(existsSync(join(projectDir, "bwf-copy.json"))).toBe(true);
+    c.handleInput("s");
+    expect(existsSync(join(projectDir, "bwf.json"))).toBe(true);
+    expect(existsSync(join(bundledDir, "bwf.json"))).toBe(true);
+    expect((c as any).scope).toBe("project");
+    expect((c as any).statusText).toMatch(/saved →/);
+  });
+
+  it("refuses bundled save and duplicate in an untrusted project", () => {
+    const doc = validDoc("bwf");
+    writeBundledWorkflow("bwf", doc);
+    const fakes = makeFakes(tmp);
+    const c = makeEditor(fakes, {
+      phase: "edit",
+      name: "bwf",
+      doc,
+      scope: "bundled",
+    });
+    c.handleInput("s");
+    expect((c as any).statusText).toContain("not trusted");
+    c.handleInput("d");
+    for (const ch of "bwf-copy") c.handleInput(ch);
+    c.handleInput("\r");
+    expect((c as any).statusText).toContain("not trusted");
+    expect(
+      existsSync(join(tmp, ".little-coder", "workflows", "bwf.json")),
+    ).toBe(false);
+    expect(
+      existsSync(join(tmp, ".little-coder", "workflows", "bwf-copy.json")),
+    ).toBe(false);
+  });
+
+  it("refuses bundled delete cleanly without deleting package data", () => {
+    const doc = validDoc("bwf");
+    const bundledDir = writeBundledWorkflow("bwf", doc);
+    const fakes = makeFakes(tmp);
+    const c = makeEditor(fakes, {
+      phase: "edit",
+      name: "bwf",
+      doc,
+      scope: "bundled",
+    });
+    c.handleInput("x");
+    expect((c as any).confirm).toBeTruthy();
+    c.handleInput("y");
+    expect((c as any).statusText).toBe("delete: not found");
+    expect((c as any).confirm).toBeNull();
+    expect(existsSync(join(bundledDir, "bwf.json"))).toBe(true);
+  });
+
+  it("names bundled collisions without offering the project trust remedy", () => {
+    writeBundledWorkflow("bwf", validDoc("bwf"));
+    const fakes = makeFakes(tmp);
+    const c = makeEditor(fakes, { phase: "pick" });
+    c.handleInput("\x1b[B"); // bundled workflow, then New workflow…
+    c.handleInput("\r");
+    for (const ch of "bwf") c.handleInput(ch);
+    c.handleInput("\r");
+    expect((c as any).phase).toBe("new-name");
+    expect((c as any).statusText).toContain("bundled workflow");
+    expect((c as any).statusText).toContain("read-only");
+    expect((c as any).statusText).not.toContain("/trust");
+  });
+});
+
 describe("showWorkflowEditor", () => {
   it("refuses a missing workflow with a notify (no custom surface)", async () => {
     const fakes = makeFakes(tmp);
@@ -2279,5 +2398,178 @@ describe("showWorkflowEditor", () => {
     expect(note).toBeTruthy();
     expect(note).toMatch(/\/trust/);
     expect(note).toMatch(/open project workflows/);
+  });
+});
+
+describe("WorkflowEditorComponent graph view", () => {
+  it("defaults to list mode and g toggles without changing the document JSON", () => {
+    const fakes = makeFakes(tmp);
+    const doc = validDoc();
+    doc.nodes.b = { type: "code", code: "(ctx) => 'b'" };
+    doc.edges = [{ from: "a", to: "b", label: "next" }];
+    const c = makeEditor(fakes, { phase: "edit", name: "wf", doc });
+    const before = JSON.stringify((c as any).doc);
+
+    expect((c as any).graphMode).toBe(false);
+    expect(c.render(100).join("\n")).not.toContain("graph · g list");
+    c.handleInput("g");
+    expect((c as any).graphMode).toBe(true);
+    const graph = c.render(100).join("\n");
+    expect(graph).toContain("[graph]");
+    expect(graph).toContain("graph · g list");
+    expect(graph).toContain("┌");
+    expect(graph).toContain("subagent");
+    expect(graph).toContain("→");
+    expect(graph).toContain("next");
+    expect(JSON.stringify((c as any).doc)).toBe(before);
+
+    // Kitty CSI-u printable input uses the same toggle predicate.
+    c.handleInput("\x1b[103u");
+    expect((c as any).graphMode).toBe(false);
+    expect(c.render(100).join("\n")).not.toContain("graph · g list");
+    expect(JSON.stringify((c as any).doc)).toBe(before);
+  });
+
+  it("keeps graph selection, inspector focus, and editing actions wired to listIdx", () => {
+    const fakes = makeFakes(tmp);
+    const doc = validDoc();
+    doc.nodes.b = { type: "code", code: "(ctx) => 'b'" };
+    const c = makeEditor(fakes, { phase: "edit", name: "wf", doc });
+    c.handleInput("g");
+    selectDown(c, 1); // workflow, a, b
+
+    let graph = c.render(100).join("\n");
+    expect(graph).toContain(">a");
+    expect(graph).toContain("> node a [subagent]");
+    expect(c.render(100).map(rightPane).join("\n")).toContain("task");
+
+    // Tab still enters the selected node's inspector.  A printable g in a
+    // text field is editing, not a view toggle.
+    c.handleInput("\t");
+    expect((c as any).focusRow).toBe("n.a.agent");
+    c.handleInput("\t");
+    expect((c as any).field).toBeTruthy();
+    c.handleInput("g");
+    expect((c as any).graphMode).toBe(true);
+    expect((c as any).doc.nodes.a.task).toContain("g");
+    c.handleInput("\x1b");
+
+    // Wire and delete still operate on the same selected entries in graph
+    // mode.  The new edge is selected by the unchanged list order.
+    c.handleInput("w");
+    c.handleInput("\r");
+    expect((c as any).doc.edges).toEqual([{ from: "a", to: "b" }]);
+    selectDown(c, 2);
+    expect((c as any).listEntries()[(c as any).listIdx]).toMatchObject({
+      kind: "edge",
+      idx: 0,
+    });
+    graph = c.render(100).join("\n");
+    expect(graph).toContain("> a → b");
+    c.handleInput("x");
+    expect((c as any).doc.edges).toEqual([]);
+    expect(() => c.render(100)).not.toThrow();
+  });
+
+  it("supports graph-mode undo/redo and narrow terminal clipping", () => {
+    const fakes = makeFakes(tmp, [], { rows: 16 });
+    const c = makeEditor(fakes, { phase: "edit", name: "wf", doc: validDoc() });
+    c.handleInput("g");
+    c.handleInput("n");
+    c.handleInput("\r");
+    expect(Object.keys((c as any).doc.nodes)).toContain("subagent");
+    c.handleInput("\x1a");
+    expect(Object.keys((c as any).doc.nodes)).not.toContain("subagent");
+    c.handleInput("\x19");
+    expect(Object.keys((c as any).doc.nodes)).toContain("subagent");
+    for (const width of [40, 24, 10, 2, 1]) {
+      const lines = c.render(width);
+      expect(lines.length).toBeLessThanOrEqual(24);
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+      }
+    }
+    for (const rows of [1, 2, 5, 14]) {
+      (fakes.tui.terminal as any).rows = rows;
+      const lines = c.render(40);
+      expect(lines.length).toBeLessThanOrEqual(rows);
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(40);
+      }
+    }
+  });
+
+  it("keeps arg and switch-case editing available in graph mode", () => {
+    const fakes = makeFakes(tmp);
+    const doc = validDoc();
+    doc.nodes.sw = {
+      type: "switch",
+      input: "{{a}}",
+      cases: [{ label: "one", equals: "1" }],
+    };
+    const c = makeEditor(fakes, { phase: "edit", name: "wf", doc });
+    c.handleInput("g");
+
+    // Workflow selection remains index 0, so a still appends an arg.
+    c.handleInput("a");
+    expect(Object.keys((c as any).doc.args)).toContain("arg");
+
+    // workflow, a, sw: select the switch and append a case in graph mode.
+    selectDown(c, 2);
+    c.handleInput("a");
+    expect((c as any).doc.nodes.sw.cases).toHaveLength(2);
+    expect(() => c.render(100)).not.toThrow();
+  });
+
+  it("selects and renders a __proto__ node without losing its dictionary entry", () => {
+    const doc = JSON.parse(`{
+      "name": "wf",
+      "version": 1,
+      "args": {},
+      "nodes": {
+        "__proto__": { "type": "code", "code": "(ctx) => 'special'" }
+      },
+      "edges": []
+    }`) as WorkflowDoc;
+    const fakes = makeFakes(tmp);
+    const c = makeEditor(fakes, { phase: "edit", name: "wf", doc });
+    c.handleInput("g");
+    selectDown(c, 1);
+
+    const graph = c.render(100).join("\n");
+    expect(graph).toContain("__proto__");
+    expect(graph).toContain("> node __proto__ [code]");
+  });
+
+  it("bounds graph and surface allocation at extreme terminal dimensions", () => {
+    const extreme = Number.MAX_SAFE_INTEGER;
+    const fakes = makeFakes(tmp, [], { rows: extreme });
+    const c = makeEditor(fakes, {
+      phase: "edit",
+      name: "wf",
+      doc: validDoc(),
+    });
+    c.handleInput("g");
+
+    const lines = c.render(extreme);
+    expect(lines).toHaveLength(256);
+    for (const line of lines)
+      expect(visibleWidth(line)).toBeLessThanOrEqual(512);
+  });
+
+  it("saves and runs from graph mode without persisting view state", async () => {
+    const fakes = makeFakes(tmp);
+    const c = openSaved(fakes, "wf", validDoc());
+    c.handleInput("g");
+    c.handleInput("s");
+    const saved = loadWorkflow(tmp, "wf");
+    expect(saved).toBeTruthy();
+    expect(JSON.stringify(saved)).not.toContain("positions");
+    expect(JSON.stringify(saved)).not.toContain("graphMode");
+    expect((c as any).graphMode).toBe(true);
+
+    c.handleInput("r");
+    expect(runWorkflowByNameMock).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect((c as any).running).toBe(false));
   });
 });

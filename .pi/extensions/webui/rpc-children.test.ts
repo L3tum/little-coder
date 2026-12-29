@@ -86,6 +86,14 @@ process.stdin.on("data", (d) => {
         out({ id: cmd.id, type: "response", command: "get_entries", success: true,
           data: { entries: [] } });
         break;
+      case "new_session":
+        if (process.env.FAKE_FAIL_NEW_SESSION) {
+          out({ id: cmd.id, type: "response", command: "new_session", success: false,
+            error: "injected new_session failure" });
+        } else {
+          out({ id: cmd.id, type: "response", command: "new_session", success: true, data: {} });
+        }
+        break;
       case "prompt":
         out({ id: cmd.id, type: "response", command: "prompt", success: true });
         break;
@@ -214,6 +222,93 @@ describe("rpc child manager", () => {
       await mgr.closeChild(id);
       await untilDead(mgr, id);
     } finally {
+      mgr.close();
+    }
+  });
+
+  it("deduplicates session-id RPCs, invalidates on session commands, and exposes closure", async () => {
+    const log = join(allowedRoot, "session-rpc.jsonl");
+    process.env.FAKE_STDIN_LOG = log;
+    const mgr = makeManager();
+    try {
+      const child = await mgr.spawnChild({ cwd: allowedRoot });
+      const getStateCalls = () =>
+        readFileSync(log, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+          .filter((line) => line.type === "get_state").length;
+      expect(getStateCalls()).toBe(1); // spawn handshake
+
+      mgr.invalidateSessionId(child.id);
+      const [a, b] = await Promise.all([
+        mgr.getSessionId(child.id),
+        mgr.getSessionId(child.id),
+      ]);
+      expect(a).toBe("sess-1");
+      expect(b).toBe("sess-1");
+      expect(getStateCalls()).toBe(2);
+      expect(await mgr.getSessionId(child.id)).toBe("sess-1");
+      expect(getStateCalls()).toBe(2); // cached, no repeated IPC
+
+      await mgr.prompt(child.id, "/new");
+      expect(await mgr.getSessionId(child.id)).toBe("sess-1");
+      expect(getStateCalls()).toBe(3); // /new invalidated the cache
+      expect(
+        mgr.listChildren().find((c) => c.id === child.id)?.sessionRevision,
+      ).toBeGreaterThan(0);
+
+      // switch/new-session validate their explicit path BEFORE invalidation
+      // clears the current session-file field.
+      const sessionDir = sessionDirForCwd(allowedRoot);
+      mkdirSync(sessionDir, { recursive: true });
+      const target = join(sessionDir, "other.jsonl");
+      writeFileSync(target, "");
+      await mgr.switchSession(child.id, target);
+      expect(await mgr.getSessionId(child.id)).toBe("sess-1");
+      await mgr.newSession(child.id, target);
+      expect(await mgr.getSessionId(child.id)).toBe("sess-1");
+      expect(getStateCalls()).toBe(5);
+
+      await mgr.closeChild(child.id);
+      expect(mgr.listChildren().find((c) => c.id === child.id)?.closed).toBe(
+        true,
+      );
+      await untilDead(mgr, child.id);
+    } finally {
+      delete process.env.FAKE_STDIN_LOG;
+      mgr.close();
+    }
+  });
+
+  it("keeps the cached session id when newSession fails", async () => {
+    const log = join(allowedRoot, "session-failure.jsonl");
+    process.env.FAKE_STDIN_LOG = log;
+    process.env.FAKE_FAIL_NEW_SESSION = "1";
+    const mgr = makeManager();
+    try {
+      const child = await mgr.spawnChild({ cwd: allowedRoot });
+      expect(await mgr.getSessionId(child.id)).toBe("sess-1");
+      await expect(mgr.newSession(child.id)).rejects.toThrow(
+        "injected new_session failure",
+      );
+      expect(await mgr.getSessionId(child.id)).toBe("sess-1");
+      const getStateCalls = readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+        .filter((line) => line.type === "get_state").length;
+      expect(getStateCalls).toBe(1);
+      expect(
+        mgr.listChildren().find((c) => c.id === child.id)?.sessionRevision,
+      ).toBe(0);
+      await mgr.closeChild(child.id);
+      await untilDead(mgr, child.id);
+    } finally {
+      delete process.env.FAKE_STDIN_LOG;
+      delete process.env.FAKE_FAIL_NEW_SESSION;
       mgr.close();
     }
   });

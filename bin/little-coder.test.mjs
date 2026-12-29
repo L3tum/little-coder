@@ -425,6 +425,70 @@ describe("launcher integration", () => {
     expect(result.status).toBe(0);
   });
 
+  it("exports the bundled workflows dir without overwriting an explicit value", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-node-bundled-env-"));
+    try {
+      const stubPath = join(tmp, "stub-pi.mjs");
+      writeFileSync(
+        stubPath,
+        'console.log(process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR ?? "<unset>");',
+      );
+      const agentDir = join(tmp, "agent");
+      const env = {
+        ...process.env,
+        LITTLE_CODER_NO_UPDATE_CHECK: "1",
+        LITTLE_CODER_DEV: "1",
+        LITTLE_CODER_PI_ENTRY: stubPath,
+        PI_CODING_AGENT_DIR: agentDir,
+      };
+      delete env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
+      const launcher = join(repoRoot, "bin", "little-coder.mjs");
+      const first = spawnSync(process.execPath, [launcher], {
+        cwd: repoRoot,
+        env,
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      expect(first.error).toBeUndefined();
+      expect(first.status).toBe(0);
+      expect(first.stdout.trim()).toBe(join(repoRoot, ".pi", "workflows"));
+
+      const custom = join(tmp, "custom-workflows");
+      const second = spawnSync(process.execPath, [launcher], {
+        cwd: repoRoot,
+        env: { ...env, LITTLE_CODER_BUNDLED_WORKFLOWS_DIR: custom },
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      expect(second.error).toBeUndefined();
+      expect(second.status).toBe(0);
+      expect(second.stdout.trim()).toBe(custom);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("includes the bundled workflow JSON in the npm package", () => {
+    const pkg = readJson(join(repoRoot, "package.json"));
+    expect(pkg.files).toContain(".pi/workflows/");
+    const result = spawnSync(
+      "npm",
+      ["pack", "--dry-run", "--json", "--ignore-scripts"],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 30_000,
+        maxBuffer: 10 * 1024 * 1024,
+      },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    const [pack] = JSON.parse(result.stdout);
+    expect(
+      pack.files.some((file) => file.path === ".pi/workflows/deep-plan.json"),
+    ).toBe(true);
+  });
+
   it("sets quietStartup=true in settings.json", () => {
     const tmp = mkdtempSync(join(tmpdir(), "lc-settings-"));
     try {

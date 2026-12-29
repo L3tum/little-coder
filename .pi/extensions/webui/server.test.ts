@@ -2,9 +2,13 @@ import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { createHash, pbkdf2Sync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
   appendFileSync,
 } from "node:fs";
@@ -31,6 +35,10 @@ import {
 } from "./server.mjs";
 import { webUiStatePath } from "../_shared/webui-state.mjs";
 import {
+  _clearTrustCacheForTests,
+  canonicalRepoKey,
+} from "../_shared/project-trust.mjs";
+import {
   REDACTED_PROJECT_AGENT_DESCRIPTION,
   areProjectAgentsTrusted,
   discoverAgentCatalog,
@@ -51,6 +59,14 @@ function mkTmp(name: string): string {
 
 function writeState(doc: Record<string, unknown>): void {
   writeFileSync(webUiStatePath(), JSON.stringify(doc));
+}
+
+function trustProject(cwd: string): void {
+  writeFileSync(
+    join(process.env.PI_CODING_AGENT_DIR!, "trust.json"),
+    JSON.stringify({ [canonicalRepoKey(cwd)]: true }),
+  );
+  _clearTrustCacheForTests();
 }
 
 /**
@@ -374,7 +390,7 @@ describe("startWebUiServer", () => {
       const res1 = await fetch(`${base}/`);
       expect(res1.status).toBe(200);
       const etag = res1.headers.get("etag");
-      expect(etag).toMatch(/^".*-\d+"$/); // "<mtimeMs>-<size>"
+      expect(etag).toMatch(/^".*-\d+"$/); // "<mtimeMs>-<size>-<ctimeMs>-<ino>"
       expect(res1.headers.get("cache-control")).toBe("no-cache");
       expect(await res1.text()).toBe("<html>v1</html>");
 
@@ -395,6 +411,44 @@ describe("startWebUiServer", () => {
       expect(etag3).not.toBe(etag);
       expect(res3.headers.get("cache-control")).toBe("no-cache");
       expect(await res3.text()).toBe("<html>v2-longer-content</html>");
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("P4: returns fresh content after a same-size rewrite with restored mtime", async () => {
+    const dir = mkTmp("etag-same-mtime");
+    const file = join(dir, "index.html");
+    const original = "<html>v1</html>";
+    const rewritten = "<html>v2</html>";
+    writeFileSync(file, original);
+    const timestamp = new Date("2024-01-02T03:04:05.000Z");
+    utimesSync(file, timestamp, timestamp);
+    const originalStat = statSync(file);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      staticDir: dir,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const first = await fetch(`${base}/`);
+      expect(first.status).toBe(200);
+      const etag = first.headers.get("etag");
+      expect(await first.text()).toBe(original);
+
+      writeFileSync(file, rewritten);
+      utimesSync(file, timestamp, timestamp);
+      const currentStat = statSync(file);
+      expect(currentStat.size).toBe(originalStat.size);
+      expect(currentStat.mtimeMs).toBe(originalStat.mtimeMs);
+
+      const second = await fetch(`${base}/`, {
+        headers: { "If-None-Match": etag },
+      });
+      expect(second.status).toBe(200);
+      expect(second.headers.get("etag")).not.toBe(etag);
+      expect(await second.text()).toBe(rewritten);
     } finally {
       handle.close();
     }
@@ -4087,6 +4141,7 @@ describe("workflow ops", () => {
   it("workflow.list/get/save/delete round-trip in a real tmp dir", async () => {
     writeState(ownerState(process.pid));
     const cwd = mkTmp("wf-storage");
+    trustProject(cwd);
     const mgr = wfFakeMgr([cwd]);
     const handle = await startWebUiServer({
       port: 0,
@@ -4098,7 +4153,11 @@ describe("workflow ops", () => {
     try {
       const empty = await postOps(base, { op: "workflow.list", cwd });
       expect(empty.status).toBe(200);
-      expect(empty.body.workflows).toEqual([]);
+      expect(
+        empty.body.workflows.filter(
+          (w: { scope: string }) => w.scope !== "bundled",
+        ),
+      ).toEqual([]);
 
       const doc = {
         name: "rt-wf",
@@ -4118,9 +4177,9 @@ describe("workflow ops", () => {
       );
 
       const listed = await postOps(base, { op: "workflow.list", cwd });
-      expect(listed.body.workflows).toEqual([
-        { name: "rt-wf", scope: "project" },
-      ]);
+      expect(listed.body.workflows).toEqual(
+        expect.arrayContaining([{ name: "rt-wf", scope: "project" }]),
+      );
 
       const got = await postOps(base, {
         op: "workflow.get",
@@ -4147,7 +4206,83 @@ describe("workflow ops", () => {
       });
       expect(del.status).toBe(200);
       const listed2 = await postOps(base, { op: "workflow.list", cwd });
-      expect(listed2.body.workflows).toEqual([]);
+      expect(listed2.body.workflows).not.toContainEqual({
+        name: "rt-wf",
+        scope: "project",
+      });
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("workflow.validate/save resolve maxFanOut from cwd settings; pure validate stays pure", async () => {
+    writeState(ownerState(process.pid));
+    const cwd = mkTmp("wf-settings");
+    trustProject(cwd);
+    const mgr = wfFakeMgr([cwd]);
+    const settingsCalls: string[] = [];
+    let maxFanOut = 1;
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+      workflowSettings: async (dir: string) => {
+        settingsCalls.push(dir);
+        return { maxFanOut };
+      },
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const doc = {
+        name: "settings-wf",
+        version: 1,
+        nodes: {
+          src: { type: "code", code: "(ctx) => 1" },
+          a: { type: "split", input: "src", delimiter: "-" },
+          b: { type: "code", code: "(ctx) => 1" },
+        },
+        edges: [
+          { from: "src", to: "a" },
+          { from: "a", to: "b", kind: "map", limit: 2 },
+        ],
+      };
+      const pure = await postOps(base, {
+        op: "workflow.validate",
+        doc,
+      });
+      expect(pure.status).toBe(200);
+      expect(settingsCalls).toEqual([]);
+
+      const scoped = await postOps(base, {
+        op: "workflow.validate",
+        cwd,
+        doc,
+      });
+      expect(scoped.status).toBe(400);
+      expect(scoped.body.error).toMatch(/maxFanOut/);
+      expect(settingsCalls).toEqual([cwd]);
+
+      const saved = await postOps(base, {
+        op: "workflow.save",
+        cwd,
+        name: "settings-wf",
+        doc,
+      });
+      expect(saved.status).toBe(400);
+      expect(
+        existsSync(join(cwd, ".little-coder", "workflows", "settings-wf.json")),
+      ).toBe(false);
+
+      maxFanOut = 3;
+      const savedOk = await postOps(base, {
+        op: "workflow.save",
+        cwd,
+        name: "settings-wf",
+        doc,
+      });
+      expect(savedOk.status).toBe(200);
+      expect(settingsCalls).toEqual([cwd, cwd, cwd]);
     } finally {
       handle.close();
     }
@@ -4315,9 +4450,50 @@ describe("workflow ops", () => {
     }
   });
 
+  it("preserves unresolved and resolved run-gate callback shapes", async () => {
+    writeState(ownerState(process.pid));
+    const cwd = mkTmp("wf-gate-shapes");
+    const projectDir = join(cwd, ".little-coder", "workflows");
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, "gate-wf.json"),
+      JSON.stringify({
+        name: "gate-wf",
+        version: 1,
+        nodes: { a: { type: "code", code: "(ctx) => 'ok'" } },
+        edges: [],
+      }),
+    );
+    const mgr = wfFakeMgr([cwd]);
+    const gateCalls: unknown[][] = [];
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+      workflowGateRefusal: (...args: unknown[]) => {
+        gateCalls.push(args);
+        return null;
+      },
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      await postOps(base, { op: "workflow.run", cwd, name: "missing" });
+      await postOps(base, { op: "workflow.run", cwd, name: "gate-wf" });
+      expect(gateCalls[0]).toEqual([cwd, "missing", "run"]);
+      expect(gateCalls[1]).toEqual([cwd, "gate-wf", "project", "run"]);
+      // Both requests spawn: the missing-name failure is carried to the
+      // child's durable preflight instead of disappearing before spawn.
+      expect(mgr.spawnCalls).toHaveLength(2);
+    } finally {
+      handle.close();
+    }
+  });
+
   it("workflow.run spawns a child whose initial prompt runs the workflow", async () => {
     writeState(ownerState(process.pid));
     const cwd = mkTmp("wf-run");
+    trustProject(cwd);
     const mgr = wfFakeMgr([cwd]);
     const handle = await startWebUiServer({
       port: 0,
@@ -4366,32 +4542,75 @@ describe("workflow ops", () => {
         initialPrompt: "/workflow run-wf",
       });
 
-      // Non-string arg value → 400, nothing spawned.
+      // Non-string arg value → a child with a durable preflight failure.
       const bad = await postOps(base, {
         op: "workflow.run",
         cwd,
         name: "run-wf",
         args: { n: 5 },
       });
-      expect(bad.status).toBe(400);
-      expect(bad.body.error).toMatch(/must be a string/);
-      // Array args → 400.
+      expect(bad.status).toBe(200);
+      expect(bad.body.preflightError).toMatch(/must be a string/);
+      // Array args take the same durable path.
       const arr = await postOps(base, {
         op: "workflow.run",
         cwd,
         name: "run-wf",
         args: [1],
       });
-      expect(arr.status).toBe(400);
-      // Unknown workflow → 400.
+      expect(arr.status).toBe(200);
+      expect(arr.body.preflightError).toMatch(/JSON object/);
+      // Unknown workflow also spawns so its failed run is durable.
       const missing = await postOps(base, {
         op: "workflow.run",
         cwd,
         name: "nope",
       });
-      expect(missing.status).toBe(400);
-      expect(missing.body.error).toMatch(/not found/);
-      expect(mgr.spawnCalls.length).toBe(2);
+      expect(missing.status).toBe(200);
+      expect(missing.body.preflightError).toMatch(/not found/);
+      expect(mgr.spawnCalls.length).toBe(5);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("workflow.run document validation spawns a durable-preflight child", async () => {
+    writeState(ownerState(process.pid));
+    const cwd = mkTmp("wf-run-invalid-doc");
+    trustProject(cwd);
+    const projectDir = join(cwd, ".little-coder", "workflows");
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, "invalid-run.json"),
+      JSON.stringify({
+        name: "invalid-run",
+        version: 1,
+        nodes: {},
+        edges: [],
+      }),
+    );
+    const mgr = wfFakeMgr([cwd]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const result = await postOps(base, {
+        op: "workflow.run",
+        cwd,
+        name: "invalid-run",
+      });
+      expect(result.status).toBe(200);
+      expect(result.body.childId).toBe(1);
+      expect(result.body.preflightError).toMatch(/at least one node/);
+      expect(mgr.spawnCalls).toHaveLength(1);
+      expect(mgr.spawnCalls[0].initialPrompt).toContain(
+        "\u001fwebui-preflight:",
+      );
+      expect(mgr.spawnCalls[0].initialPrompt).toContain("at least one node");
     } finally {
       handle.close();
     }
@@ -4408,6 +4627,8 @@ describe("workflow ops", () => {
       rpcMgr: mgr as never,
       workflowRunStatus: async (childId: number) => {
         statusCalls.push(childId);
+        if (statusCalls.length === 2)
+          return { run: null, probe: "transient", sessionId: null };
         return { runId: "r1", status: "ok", nodes: { a: { status: "ok" } } };
       },
     });
@@ -4418,11 +4639,215 @@ describe("workflow ops", () => {
       expect(r.body.run.runId).toBe("r1");
       expect(statusCalls).toEqual([42]);
 
-      // null from the callback (no run detected) → { run: null }.
+      // A detailed null session id is explicit (not omitted), so the
+      // browser can invalidate an association from the previous session.
+      const nullSession = await postOps(base, {
+        op: "workflow.status",
+        child: 42,
+      });
+      expect(nullSession.status).toBe(200);
+      expect(nullSession.body.run).toBeNull();
+      expect(nullSession.body.probe).toBe("transient");
+      expect(
+        Object.prototype.hasOwnProperty.call(nullSession.body, "sessionId"),
+      ).toBe(true);
+      expect(nullSession.body.sessionId).toBeNull();
+
       // A bad child id is rejected before the callback runs.
       const bad = await postOps(base, { op: "workflow.status", child: "x" });
       expect(bad.status).toBe(400);
-      expect(statusCalls).toEqual([42]);
+      expect(statusCalls).toEqual([42, 42]);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("coalesces workflow.status probes and preserves transient vs closed state", async () => {
+    writeState(ownerState(process.pid));
+    const cwd = mkTmp("wf-status-probe");
+    trustProject(cwd);
+    const records = [
+      {
+        id: 42,
+        pid: 4200,
+        cwd,
+        status: "ready",
+        createdAt: 1,
+        sessionFile: null,
+        sessionId: "sess-status",
+        sessionRevision: 3,
+      },
+    ];
+    const mgr = { ...wfFakeMgr([cwd]), listChildren: () => records };
+    let calls = 0;
+    let failCallback = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+      workflowRunStatus: async () => {
+        calls += 1;
+        await gate;
+        if (failCallback) throw new Error("get_state timed out");
+        return { run: null, probe: "transient", sessionId: "sess-status" };
+      },
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const first = postOps(base, { op: "workflow.status", child: 42 });
+      const second = postOps(base, { op: "workflow.status", child: 42 });
+      await vi.waitFor(() => expect(calls).toBe(1));
+      release();
+      const [a, b] = await Promise.all([first, second]);
+      expect(a.status).toBe(200);
+      expect(b.status).toBe(200);
+      expect(a.body.probe).toBe("transient");
+      expect(a.body.childStatus).toBe("ready");
+      expect(a.body.childSessionRevision).toBe(3);
+      expect(a.body.workflowVersion).toEqual(expect.any(String));
+      expect(calls).toBe(1);
+
+      failCallback = true;
+      const failed = await postOps(base, {
+        op: "workflow.status",
+        child: 42,
+      });
+      expect(failed.status).toBe(200);
+      expect(failed.body.probe).toBe("transient");
+      expect(failed.body.childStatus).toBe("ready");
+      expect(calls).toBe(2);
+
+      failCallback = false;
+      records[0].status = "dead";
+      const closed = await postOps(base, {
+        op: "workflow.status",
+        child: 42,
+      });
+      expect(closed.status).toBe(200);
+      expect(closed.body.probe).toBe("closed");
+      expect(closed.body.exited).toBe(true);
+      expect(calls).toBe(3);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("retries a status probe invalidated by a session-changing child op", async () => {
+    writeState(ownerState(process.pid));
+    const cwd = mkTmp("wf-status-generation");
+    const records = [
+      {
+        id: 43,
+        pid: 4300,
+        cwd,
+        status: "ready",
+        createdAt: 1,
+        sessionFile: null,
+        sessionId: "old-session",
+        sessionRevision: 1,
+      },
+    ];
+    const mgr = {
+      ...wfFakeMgr([cwd]),
+      listChildren: () => records,
+      newSession: async () => ({ ok: true }),
+    };
+    let calls = 0;
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>((resolve) => {
+      releaseOld = resolve;
+    });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+      workflowRunStatus: async () => {
+        calls += 1;
+        if (calls === 1) {
+          await oldGate;
+          return {
+            run: { runId: "old-run", status: "ok" },
+            probe: "ok",
+            sessionId: "old-session",
+          };
+        }
+        return {
+          run: { runId: "new-run", status: "running" },
+          probe: "ok",
+          sessionId: "new-session",
+        };
+      },
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const pendingStatus = postOps(base, {
+        op: "workflow.status",
+        child: 43,
+      });
+      await vi.waitFor(() => expect(calls).toBe(1));
+      const changed = await postOps(base, {
+        op: "child_new_session",
+        id: 43,
+      });
+      expect(changed.status).toBe(200);
+      releaseOld();
+      const result = await pendingStatus;
+      expect(result.status).toBe(200);
+      expect(result.body.run.runId).toBe("new-run");
+      expect(result.body.sessionId).toBe("new-session");
+      expect(calls).toBe(2);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("does not confirm closure while a child is only closing", async () => {
+    writeState(ownerState(process.pid));
+    const record = {
+      id: 44,
+      pid: 4400,
+      cwd: "/tmp",
+      status: "closing",
+      closed: true,
+      createdAt: 1,
+      sessionFile: null,
+      sessionId: "sess-closing",
+      sessionRevision: 1,
+    };
+    const mgr = { ...wfFakeMgr([]), listChildren: () => [record] };
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+      workflowRunStatus: async () => ({
+        run: null,
+        probe: "closed",
+        sessionId: "sess-closing",
+      }),
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const closing = await postOps(base, {
+        op: "workflow.status",
+        child: 44,
+      });
+      expect(closing.status).toBe(200);
+      expect(closing.body.probe).toBe("transient");
+      expect(closing.body.exited).toBeUndefined();
+      record.status = "dead";
+      const dead = await postOps(base, {
+        op: "workflow.status",
+        child: 44,
+      });
+      expect(dead.body.probe).toBe("closed");
+      expect(dead.body.exited).toBe(true);
     } finally {
       handle.close();
     }
@@ -4462,6 +4887,366 @@ describe("workflow ops", () => {
       expect(js.headers.get("content-type")).toMatch(/javascript/);
     } finally {
       handle.close();
+    }
+  });
+});
+
+describe("workflow trust + governing-scope storage", () => {
+  function ownerState(pid: number) {
+    return { owner: { pid, startedAt: 1, claimedAt: "t" }, members: [] };
+  }
+
+  function wfFakeMgr(allowed: string[]) {
+    const spawnCalls: Array<Record<string, unknown>> = [];
+    return {
+      spawnCalls,
+      listAllowedDirs: () => allowed,
+      listSessions: async () => [],
+      spawnChild: async (opts: Record<string, unknown>) => {
+        spawnCalls.push(opts);
+        const id = spawnCalls.length;
+        return { id, pid: 5000 + id, sessionFile: null };
+      },
+    };
+  }
+
+  async function postOps(base: string, body: unknown) {
+    const res = await fetch(`${base}/api/ops`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, body: await res.json() };
+  }
+
+  function putWorkflow(dir: string, name: string, marker = ""): void {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, `${name}.json`),
+      JSON.stringify({
+        name,
+        version: 1,
+        description: marker,
+        nodes: { a: { type: "code", code: "(ctx) => 'x'" } },
+        edges: [],
+      }),
+    );
+  }
+
+  function isolatedDirs(): {
+    home: string;
+    bundled: string;
+    restore: () => void;
+  } {
+    const oldHome = process.env.HOME;
+    const oldBundled = process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
+    const home = mkTmp("wf-home");
+    const bundled = mkTmp("wf-bundled");
+    process.env.HOME = home;
+    process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = bundled;
+    return {
+      home,
+      bundled,
+      restore: () => {
+        if (oldHome === undefined) delete process.env.HOME;
+        else process.env.HOME = oldHome;
+        if (oldBundled === undefined)
+          delete process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
+        else process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = oldBundled;
+      },
+    };
+  }
+
+  it("fails closed for project workflows while global/bundled remain usable", async () => {
+    writeState(ownerState(process.pid));
+    const dirs = isolatedDirs();
+    const cwd = mkTmp("wf-untrusted");
+    const globalDir = join(dirs.home, ".little-coder", "workflows");
+    putWorkflow(join(cwd, ".little-coder", "workflows"), "project-only");
+    putWorkflow(globalDir, "global-only", "global");
+    putWorkflow(dirs.bundled, "bundled-only", "bundled");
+    const mgr = wfFakeMgr([cwd]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const list = await postOps(base, { op: "workflow.list", cwd });
+      expect(list.status).toBe(200);
+      expect(list.body.workflows).toEqual(
+        expect.arrayContaining([
+          { name: "global-only", scope: "global" },
+          { name: "bundled-only", scope: "bundled" },
+        ]),
+      );
+      expect(list.body.workflows).not.toContainEqual({
+        name: "project-only",
+        scope: "project",
+      });
+      expect(
+        (await postOps(base, { op: "workflow.get", cwd, name: "project-only" }))
+          .status,
+      ).toBe(400);
+      expect(
+        (await postOps(base, { op: "workflow.get", cwd, name: "global-only" }))
+          .status,
+      ).toBe(200);
+      expect(
+        (await postOps(base, { op: "workflow.get", cwd, name: "bundled-only" }))
+          .status,
+      ).toBe(200);
+
+      const doc = {
+        name: "global-only",
+        version: 1,
+        nodes: { a: { type: "code", code: "(ctx) => 'changed'" } },
+        edges: [],
+      };
+      expect(
+        (
+          await postOps(base, {
+            op: "workflow.save",
+            cwd,
+            name: "global-only",
+            doc,
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        existsSync(join(cwd, ".little-coder", "workflows", "global-only.json")),
+      ).toBe(false);
+      expect(
+        (await postOps(base, { op: "workflow.run", cwd, name: "project-only" }))
+          .status,
+      ).toBe(200);
+      expect(mgr.spawnCalls).toHaveLength(1);
+      expect(
+        (await postOps(base, { op: "workflow.run", cwd, name: "global-only" }))
+          .status,
+      ).toBe(200);
+      expect(
+        (await postOps(base, { op: "workflow.run", cwd, name: "bundled-only" }))
+          .status,
+      ).toBe(200);
+      expect(mgr.spawnCalls).toHaveLength(3);
+
+      expect(
+        (
+          await postOps(base, {
+            op: "workflow.delete",
+            cwd,
+            name: "global-only",
+          })
+        ).status,
+      ).toBe(200);
+      expect(existsSync(join(globalDir, "global-only.json"))).toBe(false);
+      expect(
+        (
+          await postOps(base, {
+            op: "workflow.delete",
+            cwd,
+            name: "bundled-only",
+          })
+        ).status,
+      ).toBe(400);
+      expect(existsSync(join(dirs.bundled, "bundled-only.json"))).toBe(true);
+      expect(
+        (
+          await postOps(base, {
+            op: "workflow.delete",
+            cwd,
+            name: "project-only",
+          })
+        ).status,
+      ).toBe(400);
+    } finally {
+      handle.close();
+      dirs.restore();
+    }
+  });
+
+  it("keeps malformed project-only files explicitly deletable while untrusted projects fail closed", async () => {
+    writeState(ownerState(process.pid));
+    const dirs = isolatedDirs();
+    const cwd = mkTmp("wf-malformed-project");
+    const projectDir = join(cwd, ".little-coder", "workflows");
+    mkdirSync(projectDir, { recursive: true });
+    const file = join(projectDir, "broken.json");
+    writeFileSync(file, "{ not json");
+    const mgr = wfFakeMgr([cwd]);
+    const untrusted = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const untrustedBase = `http://127.0.0.1:${untrusted.port}`;
+    try {
+      expect(
+        (
+          await postOps(untrustedBase, {
+            op: "workflow.get",
+            cwd,
+            name: "broken",
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await postOps(untrustedBase, {
+            op: "workflow.delete",
+            cwd,
+            name: "broken",
+          })
+        ).status,
+      ).toBe(400);
+      expect(existsSync(file)).toBe(true);
+    } finally {
+      untrusted.close();
+    }
+
+    trustProject(cwd);
+    const trusted = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const trustedBase = `http://127.0.0.1:${trusted.port}`;
+    try {
+      const got = await postOps(trustedBase, {
+        op: "workflow.get",
+        cwd,
+        name: "broken",
+      });
+      expect(got.status).toBe(200);
+      expect(got.body.workflow).toBeNull();
+      expect(
+        (
+          await postOps(trustedBase, {
+            op: "workflow.delete",
+            cwd,
+            name: "broken",
+          })
+        ).status,
+      ).toBe(200);
+      expect(existsSync(file)).toBe(false);
+      expect(
+        (
+          await postOps(trustedBase, {
+            op: "workflow.delete",
+            cwd,
+            name: "broken",
+          })
+        ).status,
+      ).toBe(400);
+
+      // A malformed project override owns the name even when a global
+      // fallback exists; deleting it must not delete that fallback.
+      const globalDir = join(dirs.home, ".little-coder", "workflows");
+      putWorkflow(globalDir, "broken", "global");
+      writeFileSync(file, "{ malformed override");
+      expect(
+        (
+          await postOps(trustedBase, {
+            op: "workflow.delete",
+            cwd,
+            name: "broken",
+          })
+        ).status,
+      ).toBe(200);
+      expect(existsSync(file)).toBe(false);
+      expect(existsSync(join(globalDir, "broken.json"))).toBe(true);
+      expect(
+        (
+          await postOps(trustedBase, {
+            op: "workflow.get",
+            cwd,
+            name: "broken",
+          })
+        ).body.scope,
+      ).toBe("global");
+    } finally {
+      trusted.close();
+      dirs.restore();
+    }
+  });
+
+  it("delete follows the governing file and bundled save creates a project override", async () => {
+    writeState(ownerState(process.pid));
+    const dirs = isolatedDirs();
+    const cwd = mkTmp("wf-governed");
+    trustProject(cwd);
+    const projectDir = join(cwd, ".little-coder", "workflows");
+    const globalDir = join(dirs.home, ".little-coder", "workflows");
+    putWorkflow(projectDir, "shared", "project");
+    putWorkflow(globalDir, "shared", "global");
+    putWorkflow(dirs.bundled, "shared", "bundled");
+    const mgr = wfFakeMgr([cwd]);
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+      rpcMgr: mgr as never,
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      expect(
+        (await postOps(base, { op: "workflow.get", cwd, name: "shared" })).body
+          .scope,
+      ).toBe("project");
+      expect(
+        (await postOps(base, { op: "workflow.delete", cwd, name: "shared" }))
+          .status,
+      ).toBe(200);
+      expect(existsSync(join(projectDir, "shared.json"))).toBe(false);
+      expect(existsSync(join(globalDir, "shared.json"))).toBe(true);
+      expect(
+        (await postOps(base, { op: "workflow.get", cwd, name: "shared" })).body
+          .scope,
+      ).toBe("global");
+      expect(
+        (await postOps(base, { op: "workflow.delete", cwd, name: "shared" }))
+          .status,
+      ).toBe(200);
+      expect(
+        (await postOps(base, { op: "workflow.get", cwd, name: "shared" })).body
+          .scope,
+      ).toBe("bundled");
+
+      const doc = {
+        name: "shared",
+        version: 1,
+        nodes: { a: { type: "code", code: "(ctx) => 'override'" } },
+        edges: [],
+      };
+      expect(
+        (await postOps(base, { op: "workflow.save", cwd, name: "shared", doc }))
+          .status,
+      ).toBe(200);
+      expect(existsSync(join(projectDir, "shared.json"))).toBe(true);
+      expect(
+        JSON.parse(readFileSync(join(dirs.bundled, "shared.json"), "utf8"))
+          .description,
+      ).toBe("bundled");
+      expect(
+        (await postOps(base, { op: "workflow.delete", cwd, name: "shared" }))
+          .status,
+      ).toBe(200);
+      expect(
+        (await postOps(base, { op: "workflow.get", cwd, name: "shared" })).body
+          .scope,
+      ).toBe("bundled");
+      expect(
+        (await postOps(base, { op: "workflow.delete", cwd, name: "shared" }))
+          .status,
+      ).toBe(400);
+    } finally {
+      handle.close();
+      dirs.restore();
     }
   });
 });

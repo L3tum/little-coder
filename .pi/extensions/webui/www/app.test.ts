@@ -2301,7 +2301,7 @@ describe("workflow run-status strip + workflow.list throttle", () => {
           json: {
             ok: true,
             childId: CHILD_ID,
-            pid: 1234,
+            pid: 900 + CHILD_ID,
             sessionFile: null,
           },
         };
@@ -2336,6 +2336,59 @@ describe("workflow run-status strip + workflow.list throttle", () => {
     const strip = document.getElementById("workflowRunStrip")!;
     expect(strip.classList.contains("hidden")).toBe(false);
   }
+
+  it("disables Run confirmation when a named workflow.get is trust-refused", async () => {
+    const base = wfRoute(null);
+    await boot({
+      route: (c) =>
+        opOf(c) === "workflow.get"
+          ? { status: 400, json: { ok: false, error: "project not trusted" } }
+          : base(c),
+    });
+    const wfDir = document.getElementById("wfDir") as HTMLSelectElement;
+    wfDir.value = DIR;
+    wfDir.dispatchEvent(new Event("change"));
+    await flush();
+    document.querySelector<HTMLButtonElement>('[data-wfa="run"]')!.click();
+    await flush();
+    const ok = document.getElementById("wfRunOkBtn") as HTMLButtonElement;
+    expect(ok.disabled).toBe(true);
+    expect(document.getElementById("wfRunError")!.textContent).toContain(
+      "project not trusted",
+    );
+    ok.click();
+    await flush();
+    expect(fetchCalls.some((c) => opOf(c) === "workflow.run")).toBe(false);
+  });
+
+  it("recovers an existing child's run from marker commandArgs + cwd", async () => {
+    await boot({
+      route: wfRoute({
+        runId: "existing-run",
+        command: "workflow",
+        commandArgs: "my-wf",
+        cwd: DIR,
+        status: "running",
+        nodes: { a: { status: "running" } },
+      }),
+    });
+    const row = document.querySelector('tr[data-child="7"]')!;
+    row.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await flush();
+    await flush();
+    const strip = document.getElementById("workflowRunStrip")!;
+    expect(strip.classList.contains("hidden")).toBe(false);
+    expect(strip.textContent).toContain("my-wf");
+    expect(strip.textContent).toContain("existing-run");
+    expect(
+      fetchCalls.some(
+        (c) =>
+          opOf(c) === "workflow.get" &&
+          (c.body as Record<string, unknown>).cwd === DIR,
+      ),
+    ).toBe(true);
+    expect(wfStatusPolls()).toBeGreaterThan(0);
+  });
 
   it("after 3 consecutive no-run polls the strip poll drops to 5 s; a detected run restores 1 s", async () => {
     await boot({ route: wfRoute(null) });
@@ -2377,6 +2430,397 @@ describe("workflow run-status strip + workflow.list throttle", () => {
     vi.advanceTimersByTime(1000);
     await flush();
     expect(wfStatusPolls()).toBe(6); // t+9000: still 1 s (5 s would stop at 5)
+  });
+
+  it("keeps polling through transient status failures and stops only on confirmed closure", async () => {
+    await boot({ route: wfRoute(null) });
+    await launchWorkflow();
+    const app = (window as any).__wf;
+    fetchRoute = (c) =>
+      opOf(c) === "workflow.status"
+        ? {
+            status: 200,
+            json: { ok: true, run: null, probe: "transient" },
+          }
+        : wfRoute(null)(c);
+    vi.advanceTimersByTime(1000);
+    await flush();
+    expect(wfStatusPolls()).toBe(2);
+    expect(app.state.wfTimer).not.toBeNull();
+
+    fetchRoute = (c) =>
+      opOf(c) === "workflow.status"
+        ? {
+            status: 200,
+            json: {
+              ok: true,
+              run: null,
+              probe: "closed",
+              childStatus: "dead",
+              exited: true,
+            },
+          }
+        : wfRoute(null)(c);
+    vi.advanceTimersByTime(1000);
+    await flush();
+    expect(wfStatusPolls()).toBe(3);
+    expect(app.state.wfTimer).toBeNull();
+    vi.advanceTimersByTime(10_000);
+    await flush();
+    expect(wfStatusPolls()).toBe(3);
+  });
+
+  it("deduplicates an in-flight status poll and bounds ordinary-child probing", async () => {
+    await boot({ route: wfRoute(null) });
+    const app = (window as any).__wf;
+    document
+      .querySelector('tr[data-child="7"]')!
+      .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await flush();
+    let resolveStatus!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      resolveStatus = resolve;
+    });
+    fetchRoute = (c) =>
+      opOf(c) === "workflow.status"
+        ? { status: 200, json: pending }
+        : wfRoute(null)(c);
+    const before = wfStatusPolls();
+    const first = app.pollWfStatus(7);
+    const second = app.pollWfStatus(7);
+    await flush();
+    expect(wfStatusPolls()).toBe(before + 1);
+    resolveStatus({ ok: true, run: null, probe: "transient" });
+    await Promise.all([first, second]);
+    await flush();
+
+    // A fresh optional probe gets three confirmed no-run responses, then
+    // retires its timer instead of issuing endless getSessionId IPC.
+    fetchRoute = wfRoute(null);
+    app.startWfStrip(7, true);
+    await flush();
+    for (let i = 0; i < 3; i++) {
+      vi.advanceTimersByTime(1000);
+      await flush();
+    }
+    expect(app.state.wfTimer).toBeNull();
+    const stopped = wfStatusPolls();
+    vi.advanceTimersByTime(10_000);
+    await flush();
+    expect(wfStatusPolls()).toBe(stopped);
+  });
+
+  it("reconciles run identity and invalidates wfDocFor after a version change", async () => {
+    await boot({ route: wfRoute(null) });
+    const app = (window as any).__wf;
+    const state = app.state;
+    state.lastChildren = [
+      {
+        id: 7,
+        pid: 100,
+        createdAt: 1,
+        cwd: DIR,
+        sessionFile: "/sessions/old.jsonl",
+        sessionId: "old-session",
+        sessionRevision: 1,
+      },
+    ];
+    state.wfRuns.set(7, {
+      name: "old-wf",
+      cwd: "/old",
+      runId: "r1",
+      sessionId: "old-session",
+      childPid: 100,
+      childCreatedAt: 1,
+      sessionFile: "/sessions/old.jsonl",
+      sessionRevision: 1,
+    });
+    const info = app.wfInfoFromMarker(7, {
+      runId: "r2",
+      command: "workflow",
+      commandArgs: "new-wf",
+      cwd: DIR,
+      sessionId: "new-session",
+      status: "running",
+    });
+    expect(info.name).toBe("new-wf");
+    expect(info.cwd).toBe(DIR);
+    expect(state.wfRuns.get(7).runId).toBe("r2");
+
+    // A reused child id with a new process identity cannot keep the old
+    // name/cwd association, even when the marker has no name of its own.
+    state.lastChildren[0].pid = 101;
+    expect(
+      app.wfInfoFromMarker(7, {
+        runId: "r2",
+        commandArgs: "wf",
+        cwd: DIR,
+        status: "running",
+      }),
+    ).toBeNull();
+    expect(state.wfRuns.has(7)).toBe(false);
+
+    let gets = 0;
+    fetchRoute = (c) => {
+      if (opOf(c) === "workflow.get") {
+        gets += 1;
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            workflow: { nodes: { [gets === 1 ? "old" : "new"]: {} } },
+          },
+          workflowVersion: String(gets),
+        };
+      }
+      return wfRoute(null)(c);
+    };
+    const first = await app.wfDocFor(DIR, "new-wf");
+    const second = await app.wfDocFor(DIR, "new-wf");
+    expect(first).toBe(second);
+    expect(gets).toBe(1);
+    app.observeWfDocVersion("2", DIR, "new-wf");
+    const third = await app.wfDocFor(DIR, "new-wf");
+    expect(third.nodes.new).toBeDefined();
+    expect(gets).toBe(2);
+  });
+
+  it("retains a run when child metadata arrives and rejects a real replacement", async () => {
+    await boot({ route: wfRoute(null) });
+    const app = (window as any).__wf;
+    const state = app.state;
+    state.lastChildren = [
+      { id: 7, pid: 100, createdAt: 1, cwd: DIR, status: "ready" },
+    ];
+    state.wfRuns.set(7, {
+      name: "my-wf",
+      cwd: DIR,
+      runId: "r1",
+      sessionId: "session-1",
+      childPid: null,
+      childCreatedAt: null,
+      sessionFile: null,
+      sessionRevision: null,
+      launched: false,
+    });
+    const marker = {
+      runId: "r1",
+      command: "workflow",
+      commandArgs: "my-wf",
+      cwd: DIR,
+      sessionId: "session-1",
+      status: "running",
+    };
+    expect(app.wfInfoFromMarker(7, marker).name).toBe("my-wf");
+    expect(state.wfRuns.get(7).runId).toBe("r1");
+
+    state.wfRuns.set(7, {
+      ...state.wfRuns.get(7),
+      launched: true,
+      childPid: 100,
+      childCreatedAt: 1,
+    });
+    state.lastChildren[0].pid = 101;
+    expect(app.wfInfoFromMarker(7, { ...marker, runId: null })).toBeNull();
+    expect(state.wfRuns.has(7)).toBe(false);
+
+    // The children-table reconciler must leave the same tombstone when it
+    // removes the association before the next status response arrives.
+    state.wfRuns.set(7, {
+      name: "my-wf",
+      cwd: DIR,
+      runId: "r1",
+      sessionId: "session-1",
+      childPid: 100,
+      childCreatedAt: 1,
+      launched: false,
+    });
+    state.lastChildren[0].pid = 102;
+    app.reconcileWfChildren(state.lastChildren);
+    expect(state.wfRuns.has(7)).toBe(false);
+    expect(app.wfInfoFromMarker(7, marker)).toBeNull();
+  });
+
+  it("parses /workflow-resume and retires optional probes on non-workflow markers", async () => {
+    await boot({ route: wfRoute(null) });
+    const app = (window as any).__wf;
+    const resumed = app.wfInfoFromMarker(7, {
+      runId: "resume-run",
+      command: "workflow",
+      commandArgs: "/workflow-resume my-wf",
+      cwd: DIR,
+      status: "running",
+    });
+    expect(resumed.name).toBe("my-wf");
+
+    document
+      .querySelector('tr[data-child="7"]')!
+      .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await flush();
+    fetchRoute = (c) =>
+      opOf(c) === "workflow.status"
+        ? {
+            status: 200,
+            json: {
+              ok: true,
+              run: {
+                command: "new_session",
+                commandArgs: "/new",
+                cwd: DIR,
+                status: "running",
+              },
+            },
+          }
+        : wfRoute(null)(c);
+    await app.pollWfStatus(7);
+    await flush();
+    expect(app.state.wfPollStopped).toBe(true);
+    const stopped = wfStatusPolls();
+    vi.advanceTimersByTime(10_000);
+    await flush();
+    expect(wfStatusPolls()).toBe(stopped);
+  });
+
+  it("discards an older pending doc when a newer version is observed", async () => {
+    await boot({ route: wfRoute(null) });
+    const app = (window as any).__wf;
+    let gets = 0;
+    let resolveGet!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      resolveGet = resolve;
+    });
+    fetchRoute = (c) => {
+      if (opOf(c) === "workflow.get") {
+        gets += 1;
+        return { status: 200, json: pending };
+      }
+      return wfRoute(null)(c);
+    };
+    const first = app.wfDocFor(DIR, "my-wf");
+    const second = app.wfDocFor(DIR, "my-wf");
+    await flush();
+    expect(gets).toBe(1);
+    app.observeWfDocVersion("v2", DIR, "my-wf");
+    resolveGet({
+      ok: true,
+      workflow: { nodes: { old: {} } },
+      workflowVersion: "v1",
+    });
+    expect(await first).toBeNull();
+    expect(await second).toBeNull();
+
+    fetchRoute = (c) => {
+      if (opOf(c) === "workflow.get") {
+        gets += 1;
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            workflow: { nodes: { new: {} } },
+            workflowVersion: "v2",
+          },
+        };
+      }
+      return wfRoute(null)(c);
+    };
+    const fresh = await app.wfDocFor(DIR, "my-wf");
+    expect(fresh.nodes.new).toBeDefined();
+    expect(gets).toBe(2);
+  });
+
+  it("keeps a Run pending across dialog close/reopen and registers a late child", async () => {
+    await boot({ route: wfRoute(null) });
+    const app = (window as any).__wf;
+    app.openWfRunDialog(DIR, "my-wf");
+    await flush();
+    let resolveRun!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      resolveRun = resolve;
+    });
+    const base = wfRoute(null);
+    fetchRoute = (c) =>
+      opOf(c) === "workflow.run" ? { status: 200, json: pending } : base(c);
+    app.doWfRun();
+    await flush();
+    expect(fetchCalls.filter((c) => opOf(c) === "workflow.run")).toHaveLength(
+      1,
+    );
+    app.closeWfRunDialog();
+    app.openWfRunDialog(DIR, "my-wf");
+    await flush();
+    app.doWfRun();
+    await flush();
+    expect(fetchCalls.filter((c) => opOf(c) === "workflow.run")).toHaveLength(
+      1,
+    );
+    expect(document.getElementById("wfRunOkBtn")!.disabled).toBe(true);
+
+    resolveRun({ ok: true, childId: 7, pid: 907, sessionFile: null });
+    await flush();
+    await flush();
+    expect(app.state.wfRuns.has(7)).toBe(true);
+    expect(app.state.wfRunPending).toBe(false);
+  });
+
+  it("deduplicates workflow.list and ignores superseded responses", async () => {
+    const base = wfRoute(null, [DIR, "/srv/dir2"]);
+    const pending: Array<{
+      cwd: string;
+      resolve: (value: unknown) => void;
+    }> = [];
+    await boot({
+      route: (c) => {
+        if (opOf(c) === "workflow.list") {
+          let resolve!: (value: unknown) => void;
+          const json = new Promise((r) => {
+            resolve = r;
+          });
+          pending.push({
+            cwd: (c.body as Record<string, unknown>).cwd as string,
+            resolve,
+          });
+          return { status: 200, json };
+        }
+        return base(c);
+      },
+    });
+    const wfDir = document.getElementById("wfDir") as HTMLSelectElement;
+    wfDir.value = DIR;
+    wfDir.dispatchEvent(new Event("change"));
+    wfDir.dispatchEvent(new Event("change"));
+    await flush();
+    expect(wfListPolls()).toBe(1);
+
+    wfDir.value = "/srv/dir2";
+    wfDir.dispatchEvent(new Event("change"));
+    await flush();
+    wfDir.value = DIR;
+    wfDir.dispatchEvent(new Event("change"));
+    await flush();
+    expect(wfListPolls()).toBe(3);
+    expect(pending.map((p) => p.cwd)).toEqual([DIR, "/srv/dir2", DIR]);
+
+    pending[0].resolve({
+      ok: true,
+      workflows: [{ name: "stale", scope: "project" }],
+    });
+    await flush();
+    expect(document.querySelector("#wfList tbody")!.textContent).not.toContain(
+      "stale",
+    );
+    pending[2].resolve({
+      ok: true,
+      workflows: [{ name: "fresh", scope: "project" }],
+    });
+    await flush();
+    expect(document.querySelector("#wfList tbody")!.textContent).toContain(
+      "fresh",
+    );
+    pending[1].resolve({
+      ok: true,
+      workflows: [{ name: "other", scope: "project" }],
+    });
+    await flush();
   });
 
   it("workflow.list throttle: no auto re-list within 10 s of an unchanged allowlist; a changed allowlist lists immediately", async () => {

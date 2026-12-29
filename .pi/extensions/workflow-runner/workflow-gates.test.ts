@@ -12,7 +12,7 @@
  *     action refusal string when refused, and a RETHROW of non-trust
  *     errors (never swallowed into a refusal message);
  *   - canWorkflowAction's untrusted matrix, including the "run" rule that
- *     keys off the PROJECT file's DISK presence — not the effective scope.
+ *     resolves project → global → bundled scope (with malformed fallthrough).
  *
  * Fixture conventions copied from index.test.ts: a throwaway
  * PI_CODING_AGENT_DIR whose trust.json marks canonicalRepoKey(fixturesRoot)
@@ -50,12 +50,16 @@ import {
   DEFAULT_MAX_FAN_OUT,
   DEFAULT_MAX_SUBAGENTS_PER_RUN,
 } from "../_shared/workflow-def.mjs";
+import { newestWorkflowRunMarkerMeta } from "../_shared/delegation-log.js";
 import {
   WorkflowTrustError,
   assertWorkflowActionable,
   canWorkflowAction,
+  isWorkflowVisible,
   projectWorkflowsTrusted,
   resolveWorkflowSettings,
+  runWorkflowByName,
+  WORKFLOW_WEB_PREFLIGHT_PREFIX,
   workflowGateRefusal,
 } from "./workflow-gates.js";
 
@@ -439,10 +443,9 @@ describe("canWorkflowAction policy matrix (untrusted fail-closed)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// canWorkflowAction — "run" keys off the PROJECT file's disk presence
-// (two-scope tree: a loadable same-named GLOBAL file must not make a
-//  missing project file look present, and a project file must block the
-//  run even when a same-named global loads fine)
+// canWorkflowAction — run trust follows the resolved scope. A valid project
+// file blocks an untrusted run; a malformed project file falls through to
+// loadable global/bundled files.
 // ---------------------------------------------------------------------------
 
 describe("canWorkflowAction: run keys off the project file's disk presence (two-scope tree)", () => {
@@ -479,11 +482,221 @@ describe("canWorkflowAction: run keys off the project file's disk presence (two-
     expect(canWorkflowAction(untrustedCwd, "wf1", "run")).toBe(true);
   });
 
-  it("refuses run: a project file on disk blocks it even when a loadable same-named global exists", () => {
+  it("refuses run: a valid project file blocks it even when a loadable same-named global exists", () => {
     writeWorkflow(globalWfDir, "wf1");
     const projectWfDir = join(untrustedCwd, ".little-coder", "workflows");
     mkdirSync(projectWfDir, { recursive: true });
     writeWorkflow(projectWfDir, "wf1");
     expect(canWorkflowAction(untrustedCwd, "wf1", "run")).toBe(false);
+  });
+});
+
+describe("bundled workflows and malformed-project run resolution", () => {
+  let root: string;
+  let untrustedCwd: string;
+  let trustedCwd: string;
+  let projectWfDir: string;
+  let bundledWfDir: string;
+  let savedBundled: string | undefined;
+  let savedOverride: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "lc-wf-bundled-gates-"));
+    untrustedCwd = join(root, "project");
+    trustedCwd = join(
+      fixturesRoot,
+      `lc-wf-bundled-trusted-${Date.now()}-${Math.random()}`,
+    );
+    projectWfDir = join(untrustedCwd, ".little-coder", "workflows");
+    bundledWfDir = join(root, "bundled");
+    mkdirSync(projectWfDir, { recursive: true });
+    mkdirSync(trustedCwd, { recursive: true });
+    mkdirSync(bundledWfDir, { recursive: true });
+    savedBundled = process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
+    savedOverride = process.env.LITTLE_CODER_WORKFLOWS_DIR;
+    process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = bundledWfDir;
+    delete process.env.LITTLE_CODER_WORKFLOWS_DIR;
+  });
+
+  afterEach(() => {
+    if (savedBundled === undefined)
+      delete process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
+    else process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = savedBundled;
+    if (savedOverride === undefined)
+      delete process.env.LITTLE_CODER_WORKFLOWS_DIR;
+    else process.env.LITTLE_CODER_WORKFLOWS_DIR = savedOverride;
+    rmSync(root, { recursive: true, force: true });
+    rmSync(trustedCwd, { recursive: true, force: true });
+  });
+
+  it("keeps bundled workflows visible/trusted while saves are refused and delete is storage-guarded", () => {
+    expect(isWorkflowVisible(false, "bundled")).toBe(true);
+    expect(isWorkflowVisible(false, "project")).toBe(false);
+    expect(isWorkflowVisible(false, "unknown" as never)).toBe(false);
+    expect(canWorkflowAction(untrustedCwd, "wf1", "bundled", "open")).toBe(
+      true,
+    );
+    expect(canWorkflowAction(untrustedCwd, "wf1", "bundled", "run")).toBe(true);
+    expect(canWorkflowAction(untrustedCwd, "wf1", "bundled", "save")).toBe(
+      false,
+    );
+    expect(canWorkflowAction(untrustedCwd, "wf1", "bundled", "delete")).toBe(
+      true,
+    );
+    expect(
+      workflowGateRefusal(trustedCwd, "wf1", "bundled", "delete"),
+    ).toBeNull();
+  });
+
+  it("falls through a malformed project file to bundled, then fails closed when bundled is absent", () => {
+    writeFileSync(join(projectWfDir, "wf1.json"), "{ not json");
+    writeWorkflow(bundledWfDir, "wf1");
+    expect(canWorkflowAction(untrustedCwd, "wf1", "run")).toBe(true);
+    expect(workflowGateRefusal(untrustedCwd, "wf1", "run")).toBeNull();
+
+    rmSync(join(bundledWfDir, "wf1.json"));
+    expect(canWorkflowAction(untrustedCwd, "wf1", "run")).toBe(false);
+    expect(workflowGateRefusal(untrustedCwd, "wf1", "run")).toContain(
+      "project-scoped",
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Outer preflight failures still use the runner's durable ledger + marker.
+// ---------------------------------------------------------------------------
+
+describe("outer workflow preflight durability", () => {
+  const sessionId = "sess-outer-preflight";
+  let tmp: string;
+  let wfDir: string;
+  let delegRoot: string;
+  let cwd: string;
+  let untrustedRoot: string;
+  let untrustedCwd: string;
+  let savedWorkflowsDir: string | undefined;
+  let savedDelegationsDir: string | undefined;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(fixturesRoot, "lc-wf-outer-preflight-"));
+    wfDir = join(tmp, "workflows");
+    delegRoot = join(tmp, "delegations");
+    cwd = join(tmp, "project");
+    untrustedRoot = mkdtempSync(join(tmpdir(), "lc-wf-outer-untrusted-"));
+    untrustedCwd = join(untrustedRoot, "project");
+    mkdirSync(wfDir, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(untrustedCwd, { recursive: true });
+    writeWorkflow(wfDir, "wf1");
+    savedWorkflowsDir = process.env.LITTLE_CODER_WORKFLOWS_DIR;
+    savedDelegationsDir = process.env.LITTLE_CODER_DELEGATIONS_DIR;
+    process.env.LITTLE_CODER_WORKFLOWS_DIR = wfDir;
+    process.env.LITTLE_CODER_DELEGATIONS_DIR = delegRoot;
+  });
+
+  afterEach(() => {
+    if (savedWorkflowsDir === undefined)
+      delete process.env.LITTLE_CODER_WORKFLOWS_DIR;
+    else process.env.LITTLE_CODER_WORKFLOWS_DIR = savedWorkflowsDir;
+    if (savedDelegationsDir === undefined)
+      delete process.env.LITTLE_CODER_DELEGATIONS_DIR;
+    else process.env.LITTLE_CODER_DELEGATIONS_DIR = savedDelegationsDir;
+    rmSync(tmp, { recursive: true, force: true });
+    rmSync(untrustedRoot, { recursive: true, force: true });
+  });
+
+  async function runAndInspect(
+    runCwd: string,
+    rawRest: string,
+    expectedStatus: "ok" | "failed" = "failed",
+  ): Promise<{
+    marker: Record<string, unknown>;
+    entries: Array<{ customType: string; data: Record<string, unknown> }>;
+    notifications: Array<{ message: string; level?: string }>;
+  }> {
+    const entries: Array<{
+      customType: string;
+      data: Record<string, unknown>;
+    }> = [];
+    const notifications: Array<{ message: string; level?: string }> = [];
+    const pi = {
+      appendEntry: (customType: string, data: Record<string, unknown>) => {
+        entries.push({ customType, data });
+      },
+      getFlag: () => false,
+      events: { emit: () => {} },
+    } as never;
+    const ctx = {
+      cwd: runCwd,
+      sessionManager: { getHeader: () => ({ id: sessionId }) },
+      ui: {
+        notify: (message: string, level?: "info" | "warning" | "error") => {
+          notifications.push({ message, level });
+        },
+      },
+    } as never;
+    await runWorkflowByName(pi, "wf1", rawRest, ctx);
+    const marker = newestWorkflowRunMarkerMeta(
+      join(delegRoot, sessionId),
+    ).value;
+    expect(marker).toBeTruthy();
+    const runId = marker?.runId;
+    expect(runId).toEqual(expect.any(String));
+    const mine = entries.filter((entry) => entry.data.runId === runId);
+    const starts = mine.filter((entry) => entry.data.phase === "start");
+    const ends = mine.filter((entry) => entry.data.phase === "end");
+    expect(starts).toHaveLength(1);
+    expect(ends).toHaveLength(1);
+    expect(starts[0].data.status).toBe("running");
+    expect(ends[0].data.status).toBe(expectedStatus);
+    expect(ends[0].data.startedAt).toEqual(expect.any(String));
+    expect(ends[0].data.finishedAt).toEqual(expect.any(String));
+    expect(marker?.status).toBe(expectedStatus);
+    expect(marker?.finishedAt).toEqual(expect.any(String));
+    return { marker: marker!, entries, notifications };
+  }
+
+  it("trust refusal records one failed start/end pair and state.json", async () => {
+    const { marker, notifications } = await runAndInspect(
+      untrustedCwd,
+      "hello",
+    );
+    expect(marker.error).toContain("not trusted");
+    expect(notifications).toContainEqual({
+      message: expect.stringContaining("not trusted"),
+      level: "warning",
+    });
+  });
+
+  it("malformed arguments record the parse error in the durable failed run", async () => {
+    const { marker, notifications } = await runAndInspect(cwd, "{bad");
+    expect(marker.error).toContain("invalid JSON");
+    expect(notifications.some((n) => n.message.includes("invalid JSON"))).toBe(
+      true,
+    );
+  });
+
+  it("normal execution still emits exactly one durable start/end pair", async () => {
+    writeWorkflow(wfDir, "wf1", {
+      nodes: {
+        a: { type: "action", action: "notify", message: "{{args.msg}}" },
+      },
+    });
+    const { marker, entries } = await runAndInspect(cwd, "hello", "ok");
+    const mine = entries.filter((entry) => entry.data.runId === marker.runId);
+    expect(mine.filter((entry) => entry.data.phase === "start")).toHaveLength(
+      1,
+    );
+    expect(mine.filter((entry) => entry.data.phase === "end")).toHaveLength(1);
+  });
+
+  it("web validation failures carried by the child prompt are durable too", async () => {
+    const error = "arg n: value must be a string";
+    const { marker, notifications } = await runAndInspect(
+      cwd,
+      `${WORKFLOW_WEB_PREFLIGHT_PREFIX}${JSON.stringify({ error, level: "error" })}`,
+    );
+    expect(marker.error).toBe(error);
+    expect(notifications).toContainEqual({ message: error, level: "error" });
   });
 });

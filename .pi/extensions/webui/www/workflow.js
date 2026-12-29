@@ -2,12 +2,11 @@
 /* Workflow editor (docs/workflows.md — plan step 8).
  *
  * CSP-compliant classic script (external file, no inline handlers).
- * The graph is a columnar auto-arrangement: longest-path-depth columns,
- * topological row order (the pure layoutGraph below — exposed on window
- * for the test harness, same pattern as app.js's computeTailSet/sig).
- * Nodes are absolutely-positioned HTML divs inside flex columns; wires
- * are an SVG overlay drawn from node bounding boxes after each render
- * (and on window resize). All document changes go through the shared
+ * The graph has a free-form canvas: nodes are draggable HTML divs with
+ * transient pan/zoom state; layoutGraph below remains the pure deterministic
+ * Auto layout reset (exposed on window for the test harness). Wires are an
+ * SVG overlay drawn from transient node positions after each render/drag.
+ * All document changes go through the shared
  * validator (workflow.validate op) — the SAME validator the server's
  * workflow.save and the runner use, so a green "valid" means runnable.
  */
@@ -49,12 +48,86 @@ const fallbackEsc = (s) =>
 const esc = (s) =>
   typeof window.esc === "function" ? window.esc(s) : fallbackEsc(s);
 
+let wfAuthPromptOpen = false;
+
+function showWorkflowAuthPrompt(message) {
+  if (wfAuthPromptOpen) return;
+  wfAuthPromptOpen = true;
+  const overlay = document.createElement("div");
+  overlay.id = "wfAuthOverlay";
+  overlay.className = "auth-overlay";
+  overlay.style.cssText =
+    "position:fixed;inset:0;z-index:1000;display:flex;align-items:center;" +
+    "justify-content:center;background:rgba(0,0,0,.55)";
+  const card = document.createElement("div");
+  card.className = "auth-card";
+  const title = document.createElement("div");
+  title.className = "auth-title";
+  title.textContent = "Password required";
+  const text = document.createElement("div");
+  text.className = "auth-text";
+  text.textContent =
+    "This dashboard is password protected. Enter the password set with /web-ui-password.";
+  const input = document.createElement("input");
+  input.type = "password";
+  input.autocomplete = "current-password";
+  input.placeholder = "password";
+  const errEl = document.createElement("div");
+  errEl.className = "auth-error";
+  errEl.textContent = message || "";
+  const btn = document.createElement("button");
+  btn.textContent = "Unlock";
+  const submit = async () => {
+    const pw = input.value;
+    if (!pw) {
+      errEl.textContent = "enter a password";
+      return;
+    }
+    btn.disabled = true;
+    errEl.textContent = "";
+    let status = 0;
+    try {
+      const res = await fetch("/api/ops", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Web-UI-Password": pw,
+        },
+        body: JSON.stringify({ op: "stream_ticket" }),
+      });
+      status = res.status;
+    } catch {
+      status = 0;
+    } finally {
+      input.value = "";
+    }
+    if (status === 200) {
+      location.reload();
+      return;
+    }
+    btn.disabled = false;
+    errEl.textContent =
+      status === 401
+        ? "wrong password"
+        : status
+          ? `HTTP ${status}`
+          : "server unreachable";
+  };
+  btn.addEventListener("click", () => void submit());
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") void submit();
+  });
+  card.append(title, text, input, errEl, btn);
+  overlay.appendChild(card);
+  document.body.appendChild(overlay);
+  input.focus();
+}
+
 function postOp(op) {
   // No credential header: an authed browser rides the HttpOnly session
-  // cookie the server sets on /api/ops (see www/app.js auth notes); fetch
-  // attaches it automatically on same-origin requests. A 401 (expired /
-  // rotated / absent session) simply surfaces as an error here — the
-  // dashboard page owns the password prompt, this editor does not.
+  // cookie. A missing/expired session gets the same one-shot password
+  // prompt as the dashboard instead of a dead-end HTTP 401.
   return fetch("/api/ops", {
     method: "POST",
     credentials: "same-origin",
@@ -67,7 +140,13 @@ function postOp(op) {
     } catch {
       body = {};
     }
-    if (!res.ok && !body.ok) body.error = body.error || `HTTP ${res.status}`;
+    if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
+    if (res.status === 401) {
+      showWorkflowAuthPrompt(body.error);
+      body.ok = false;
+      body.error = body.error || "authentication required";
+    } else if (!res.ok && !body.ok)
+      body.error = body.error || `HTTP ${res.status}`;
     return body;
   });
 }
@@ -76,7 +155,7 @@ function postOp(op) {
 const state = {
   dir: "", // storage cwd (from ?dir=; allowlist-verified by the server)
   name: "", // workflow name (editable in the bar)
-  scope: "", // "" | "project" | "global" — where the loaded doc came from
+  scope: "", // "" | "project" | "global" | "bundled" — loaded doc source
   doc: { nodes: {}, edges: [], args: {} },
   agents: [], // workflow.agents catalog (subagent inspector select)
   snippets: [], // workflow.templates → code-snippet palette
@@ -85,13 +164,52 @@ const state = {
   wiringFrom: null, // click-to-wire: source node id (next node click = target)
   validateTimer: null,
   validateSeq: 0,
+  validatePending: false,
+  validatePromise: null,
+  savePending: false,
+  saveSeq: 0,
+  runPending: false,
+  runToken: 0,
+  runStopped: false,
+  runPollInFlight: null,
+  runPollToken: null,
+  runPollChild: null,
+  runPollSeq: 0,
+  loadError: "",
+  loadErrorBlocking: false,
   history: null, // WfHistory snapshot stack (undo/redo)
+  // Transient canvas state. Node positions and pan/zoom deliberately live
+  // outside doc: they are view state and are never serialized by
+  // currentDoc()/workflow.save.
+  positions: Object.create(null),
+  graphView: { x: 0, y: 0, scale: 1 },
+  graphDrag: null,
+  graphDragFrame: null,
+  graphSuppressClick: false,
+  graphElements: new Map(),
+  graphMeasurements: new Map(),
+  graphWireElements: new Map(),
+  graphCanvasSize: null,
+  editRevision: 0,
+  graphRevision: 0,
+  graphAutoPositions: null,
+  graphAutoRevision: -1,
+  runTimer: null,
+  runChild: null,
   loaded: false,
 };
 
 function currentDoc() {
   const d = state.doc || {};
+  const doc = { ...d };
+  // Canvas geometry is view state, never workflow content. Drop a stale
+  // positions field even when an older/hand-edited file contains one.
+  delete doc.positions;
   return {
+    // Preserve extension/unknown top-level fields loaded from disk. The
+    // editor intentionally knows only the core workflow shape; dropping
+    // unrecognised fields here would make every save destructive.
+    ...doc,
     name: state.name,
     version: 1,
     description: typeof d.description === "string" ? d.description : undefined,
@@ -112,6 +230,16 @@ function currentDoc() {
 }
 
 // ── layoutGraph (PURE) ────────────────────────────────────────────────────
+/** Match workflow-graph.ts's total string coercion, including objects with
+ *  a null prototype (String() can throw for those). */
+function graphSafeString(value) {
+  try {
+    return String(value ?? "");
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Columnar auto-arrangement: columns by longest-path depth (entry nodes =
  * column 0; depth(n) = 1 + max(depth(preds))), rows in topological (Kahn)
@@ -124,134 +252,380 @@ function currentDoc() {
  *   (ascending depth), each with its node ids in row order.
  */
 function layoutGraph(doc) {
-  const nodes = (doc && doc.nodes) || {};
-  const edges = (doc && Array.isArray(doc.edges) ? doc.edges : []) || [];
-  const ids = Object.keys(nodes);
+  // Keep this algorithm in parity with workflow-runner/workflow-graph.ts:
+  // Kahn processes only acyclic nodes; every unprocessed node (including
+  // the downstream frontier of a cycle) shares the final stranded column.
+  if (!doc || typeof doc !== "object") return [];
+  const nodes =
+    doc.nodes && typeof doc.nodes === "object"
+      ? doc.nodes
+      : Object.create(null);
+  let ids;
+  try {
+    ids = Object.keys(nodes);
+  } catch {
+    return [];
+  }
   const known = new Set(ids);
-  const preds = new Map(ids.map((i) => [i, []]));
-  const succs = new Map(ids.map((i) => [i, []]));
-  for (const e of edges) {
-    if (e && known.has(e.from) && known.has(e.to)) {
-      preds.get(e.to).push(e.from);
-      succs.get(e.from).push(e.to);
+  const preds = new Map(ids.map((id) => [id, []]));
+  const succs = new Map(ids.map((id) => [id, []]));
+  const edges = Array.isArray(doc.edges) ? doc.edges : [];
+  for (const edge of edges) {
+    if (!edge || typeof edge !== "object") continue;
+    const from = graphSafeString(edge.from);
+    const to = graphSafeString(edge.to);
+    if (known.has(from) && known.has(to)) {
+      preds.get(to).push(from);
+      succs.get(from).push(to);
     }
   }
+  const remaining = new Map(ids.map((id) => [id, preds.get(id).length]));
   const depth = new Map();
-  const remaining = new Map(ids.map((i) => [i, preds.get(i).length]));
-  const queue = ids.filter((i) => remaining.get(i) === 0);
-  for (const i of queue) depth.set(i, 0);
+  const queue = ids.filter((id) => remaining.get(id) === 0);
+  const queued = new Set(queue);
+  for (const id of queue) depth.set(id, 0);
   const topo = [];
-  const q = [...queue];
-  while (q.length) {
-    const n = q.shift();
-    topo.push(n);
-    for (const m of succs.get(n)) {
-      remaining.set(m, remaining.get(m) - 1);
-      const d = Math.max(depth.get(m) ?? 0, (depth.get(n) ?? 0) + 1);
-      depth.set(m, d);
-      if (remaining.get(m) === 0) q.push(m);
+  const processed = new Set();
+  // Indexed queue: large disconnected graphs do not pay Array.shift's
+  // quadratic copying cost. The queued set also makes duplicate edges and
+  // self-loops harmless to the processing pass.
+  for (let qi = 0; qi < queue.length; qi += 1) {
+    const id = queue[qi];
+    if (processed.has(id)) continue;
+    processed.add(id);
+    topo.push(id);
+    const d = depth.get(id) ?? 0;
+    for (const next of succs.get(id) || []) {
+      depth.set(next, Math.max(depth.get(next) ?? 0, d + 1));
+      const left = (remaining.get(next) ?? 0) - 1;
+      remaining.set(next, left);
+      if (left === 0 && !queued.has(next)) {
+        queued.add(next);
+        queue.push(next);
+      }
     }
   }
-  const maxDepth = Math.max(0, ...[...depth.values()].map((d) => d + 1)) - 1;
-  const strandedDepth = maxDepth + 1; // cycle members: one final column
+  let maxDepth = -1;
+  for (const d of depth.values()) maxDepth = Math.max(maxDepth, d);
+  const strandedDepth = maxDepth + 1;
+  const topoPos = new Map(topo.map((id, i) => [id, i]));
   const byDepth = new Map();
   for (const id of ids) {
-    const d = depth.has(id) ? depth.get(id) : strandedDepth;
-    if (!byDepth.has(d)) byDepth.set(d, []);
-    byDepth.get(d).push(id);
+    const d = processed.has(id) ? (depth.get(id) ?? 0) : strandedDepth;
+    const column = byDepth.get(d) || [];
+    column.push(id);
+    byDepth.set(d, column);
   }
-  const topoPos = new Map(topo.map((id, i) => [id, i]));
-  const pos = (id) =>
-    topoPos.has(id) ? topoPos.get(id) : Number.MAX_SAFE_INTEGER;
-  const columns = [...byDepth.keys()]
-    .sort((a, b) => a - b)
-    .map((d) => {
-      const arr = byDepth.get(d);
-      arr.sort((a, b) => pos(a) - pos(b) || a.localeCompare(b));
-      return { depth: d, nodes: arr };
+  return [...byDepth.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([d, column]) => {
+      column.sort((a, b) => {
+        const ap = topoPos.has(a) ? topoPos.get(a) : Number.MAX_SAFE_INTEGER;
+        const bp = topoPos.has(b) ? topoPos.get(b) : Number.MAX_SAFE_INTEGER;
+        return ap - bp || a.localeCompare(b);
+      });
+      return { depth: d, nodes: column };
     });
-  return columns;
 }
 window.layoutGraph = layoutGraph;
 
-// ── rendering ─────────────────────────────────────────────────────────────
+// ── rendering / free-form canvas ─────────────────────────────────────────
+const GRAPH_NODE_W = 168;
+const GRAPH_NODE_H = 64;
+const GRAPH_COL_GAP = 220;
+const GRAPH_ROW_GAP = 104;
+const GRAPH_MARGIN = 40;
+
+function automaticGraphPositions() {
+  if (
+    state.graphAutoPositions &&
+    state.graphAutoRevision === state.graphRevision
+  ) {
+    return state.graphAutoPositions;
+  }
+  const positions = Object.create(null);
+  for (const col of layoutGraph(state.doc)) {
+    col.nodes.forEach((id, row) => {
+      positions[id] = {
+        x: GRAPH_MARGIN + col.depth * GRAPH_COL_GAP,
+        y: GRAPH_MARGIN + row * GRAPH_ROW_GAP,
+      };
+    });
+  }
+  state.graphAutoPositions = positions;
+  state.graphAutoRevision = state.graphRevision;
+  return positions;
+}
+
+function ensureGraphPositions() {
+  const nodes = (state.doc && state.doc.nodes) || {};
+  const ids = Object.keys(nodes);
+  const next = Object.create(null);
+  let automatic = null;
+  for (const id of ids) {
+    const old = state.positions[id];
+    if (old && Number.isFinite(old.x) && Number.isFinite(old.y)) {
+      // Reuse position objects as well as the dictionary's values. Drag and
+      // selection-only renders must not invalidate every cached extent.
+      next[id] = old;
+      continue;
+    }
+    // Do not recompute the whole layout on every render when all existing
+    // positions are still valid; only a newly-added node needs the cache.
+    automatic ??= automaticGraphPositions();
+    const auto = automatic[id];
+    next[id] = auto
+      ? { x: auto.x, y: auto.y }
+      : { x: GRAPH_MARGIN, y: GRAPH_MARGIN };
+  }
+  state.positions = next;
+  return next;
+}
+
+function applyGraphView() {
+  const canvas = $("wfGraphCanvas");
+  const view = state.graphView;
+  if (canvas) {
+    canvas.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`;
+  }
+  const zoom = $("wfZoomLabel");
+  if (zoom) zoom.textContent = `${Math.round(view.scale * 100)}%`;
+}
+
+function autoLayoutGraph() {
+  // Reset only the view. This is intentionally not a document mutation:
+  // positions never enter undo history or workflow JSON. Always rebuild the
+  // automatic layout so a reset also picks up any direct doc mutation.
+  state.graphAutoPositions = null;
+  state.graphAutoRevision = -1;
+  const automatic = automaticGraphPositions();
+  state.positions = Object.create(null);
+  for (const id of Object.keys(automatic)) {
+    state.positions[id] = { x: automatic[id].x, y: automatic[id].y };
+  }
+  state.graphView = { x: 0, y: 0, scale: 1 };
+  renderGraph();
+}
+
+function sizeGraphCanvas() {
+  let maxX = 0;
+  let maxY = 0;
+  for (const id of Object.keys(state.positions)) {
+    const p = state.positions[id];
+    if (!p) continue;
+    const el = state.graphElements.get(id);
+    let h = state.graphMeasurements.get(id);
+    if (h === undefined) {
+      // Cache the real anchor height once per render; drag frames and wire
+      // drawing then reuse it instead of forcing layout on every pointer move.
+      const measured = el ? el.offsetHeight : 0;
+      h = measured || GRAPH_NODE_H;
+      state.graphMeasurements.set(id, h);
+    }
+    maxX = Math.max(maxX, p.x + GRAPH_NODE_W);
+    maxY = Math.max(maxY, p.y + h);
+  }
+  const width = Math.max(1200, maxX + GRAPH_MARGIN * 2);
+  const height = Math.max(800, maxY + GRAPH_MARGIN * 2);
+  const sizeKey = `${width}x${height}`;
+  if (state.graphCanvasSize === sizeKey) return;
+  state.graphCanvasSize = sizeKey;
+  const cols = $("wfNodeColumns");
+  const svg = $("wfWires");
+  const canvas = $("wfGraphCanvas");
+  if (cols) {
+    cols.style.width = `${width}px`;
+    cols.style.height = `${height}px`;
+  }
+  if (svg) {
+    svg.setAttribute("width", String(width));
+    svg.setAttribute("height", String(height));
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  }
+  if (canvas) {
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+  }
+}
+
 function renderGraph() {
   const cols = $("wfNodeColumns");
-  const layout = layoutGraph(state.doc);
-  let html = "";
-  for (const col of layout) {
-    html += '<div class="wf-col">';
-    for (const id of col.nodes) {
-      const def = state.doc.nodes[id] || {};
-      const sel = state.selectedNode === id ? " selected" : "";
-      const wm = state.wiringFrom === id ? " wire-mode" : "";
-      html += `<div class="wf-node${sel}${wm}" data-node="${esc(id)}">
-        <div class="wf-node-id">${esc(id)}</div>
-        <div class="wf-node-type">${esc(def.type || "?")}</div>
-      </div>`;
+  if (!cols) return;
+  const positions = ensureGraphPositions();
+  const ids = Object.keys((state.doc && state.doc.nodes) || {});
+  // Build nodes through DOM APIs rather than an HTML attribute string. HTML
+  // parsing normalizes CR/CRLF and replaces NUL, which would make two distinct
+  // ids collapse to the same dataset key.
+  const fragment = document.createDocumentFragment();
+  for (const id of ids) {
+    const def = state.doc.nodes[id] || {};
+    const el = document.createElement("div");
+    el.className =
+      "wf-node" +
+      (state.selectedNode === id ? " selected" : "") +
+      (state.wiringFrom === id ? " wire-mode" : "");
+    el.dataset.node = id;
+    const idEl = document.createElement("div");
+    idEl.className = "wf-node-id";
+    idEl.textContent = id;
+    const typeEl = document.createElement("div");
+    typeEl.className = "wf-node-type";
+    typeEl.textContent = graphSafeString(def.type || "?");
+    el.append(idEl, typeEl);
+    fragment.append(el);
+  }
+  if (!ids.length) {
+    const empty = document.createElement("div");
+    empty.className = "wf-muted wf-empty-graph";
+    empty.textContent = "no nodes yet — add one in the inspector →";
+    fragment.append(empty);
+  }
+  cols.replaceChildren(fragment);
+  state.graphElements = new Map();
+  state.graphMeasurements = new Map();
+  for (const el of cols.querySelectorAll(".wf-node[data-node]")) {
+    if (el.dataset.node !== undefined)
+      state.graphElements.set(el.dataset.node, el);
+  }
+  // Set geometry through CSSOM rather than inline style attributes so the
+  // editor remains compatible with the strict style-src 'self' CSP.
+  for (const id of ids) {
+    const el = state.graphElements.get(id);
+    const p = positions[id];
+    if (el && p) {
+      el.style.left = `${p.x}px`;
+      el.style.top = `${p.y}px`;
     }
-    html += "</div>";
   }
-  if (!layout.length) {
-    html =
-      '<div class="wf-muted">no nodes yet — add one in the inspector →</div>';
-  }
-  cols.innerHTML = html;
+  sizeGraphCanvas();
+  applyGraphView();
   drawWires();
 }
 
-function cssEscape(s) {
-  // node ids are [A-Za-z0-9._-] (validator charset) — safe in attribute
-  // selectors without CSS.escape; this is the belt-and-suspenders half.
-  return String(s).replace(/["\\]/g, "\\$&");
+/** Selection/wiring changes do not mutate the document, validation input, or
+ *  undo history. Update only classes and leave all node/wire identities intact. */
+function renderGraphSelection() {
+  for (const [id, el] of state.graphElements) {
+    el.classList.toggle("selected", state.selectedNode === id);
+    el.classList.toggle("wire-mode", state.wiringFrom === id);
+  }
+  updateWireSelection();
+}
+
+function updateWireSelection() {
+  for (const [edge, record] of state.graphWireElements || []) {
+    record.path.classList.toggle("wire-active", state.selectedEdge === edge);
+  }
+}
+
+function graphNodePoint(id, source) {
+  const key = graphSafeString(id);
+  const p = state.positions[key];
+  if (!p) return null;
+  const el = state.graphElements.get(key);
+  let h = state.graphMeasurements.get(key);
+  if (h === undefined) {
+    // jsdom (and nodes whose contents have not laid out yet) has no offset
+    // height. The fallback is also a stable wire anchor during a drag.
+    const measured = el ? el.offsetHeight : 0;
+    h = measured || GRAPH_NODE_H;
+    state.graphMeasurements.set(key, h);
+  }
+  return source
+    ? { x: p.x + GRAPH_NODE_W, y: p.y + h / 2 }
+    : { x: p.x, y: p.y + h / 2 };
+}
+
+function setSvgAttr(el, name, value) {
+  const next = String(value);
+  if (el.getAttribute(name) !== next) el.setAttribute(name, next);
 }
 
 function drawWires() {
   const svg = $("wfWires");
-  const container = $("wfNodeColumns");
-  if (!svg || !container) return;
-  // Origin = the SVG's own box (the overlay is a sibling of the columns
-  // container, and wfGraphArea's padding offsets them relative to each
-  // other — relative-to-svg keeps the two in register).
-  const sr = svg.getBoundingClientRect();
-  svg.setAttribute("width", Math.max(0, sr.width));
-  svg.setAttribute("height", Math.max(0, sr.height));
-  const paths = (state.doc.edges || [])
-    .map((e, i) => {
-      const a = container.querySelector(
-        `.wf-node[data-node="${cssEscape(e.from)}"]`,
+  if (!svg) return;
+  if (!state.graphWireElements) state.graphWireElements = new Map();
+  const edges = Array.isArray(state.doc.edges) ? state.doc.edges : [];
+  const desired = [];
+  const desiredIndices = new Set();
+  for (let i = 0; i < edges.length; i += 1) {
+    const e = edges[i];
+    if (!e || typeof e !== "object") continue;
+    const from = graphSafeString(e.from);
+    const to = graphSafeString(e.to);
+    const a = graphNodePoint(from, true);
+    const b = graphNodePoint(to, false);
+    if (!a || !b) continue;
+    const x1 = a.x;
+    const y1 = a.y;
+    const x2 = b.x;
+    const y2 = b.y;
+    const mx = (x1 + x2) / 2;
+    const srcDef = (state.doc.nodes || {})[from];
+    const srcType = srcDef && srcDef.type;
+    const rawLabel = typeof e.label === "string" && e.label ? e.label : "";
+    // An `if` edge the user has not labelled yet still gets a name — the
+    // branch it leads to — so the graph shows both arms immediately.
+    const label = rawLabel || (srcType === "if" ? to : "");
+    desired.push({
+      index: i,
+      d: `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`,
+      className:
+        "wf-wire" +
+        (state.selectedEdge === i ? " wire-active" : "") +
+        (e.kind === "map" ? " wire-map" : "") +
+        (srcType === "switch" || srcType === "if" ? " wire-branch" : ""),
+      label,
+      labelX: mx,
+      labelY: (y1 + y2) / 2 - 6,
+    });
+    desiredIndices.add(i);
+  }
+
+  for (const item of desired) {
+    const i = item.index;
+    let record = state.graphWireElements.get(i);
+    if (!record) {
+      const path = document.createElementNS(
+        "http://www.w3.org/2000/svg",
+        "path",
       );
-      const b = container.querySelector(
-        `.wf-node[data-node="${cssEscape(e.to)}"]`,
+      path.setAttribute("data-edge", String(i));
+      svg.append(path);
+      record = { path, label: null };
+      state.graphWireElements.set(i, record);
+    } else if (record.path.parentNode !== svg) {
+      svg.append(record.path);
+    }
+    setSvgAttr(record.path, "data-edge", i);
+    setSvgAttr(record.path, "class", item.className);
+    setSvgAttr(record.path, "d", item.d);
+    if (item.label && !record.label) {
+      record.label = document.createElementNS(
+        "http://www.w3.org/2000/svg",
+        "text",
       );
-      if (!a || !b) return "";
-      const ra = a.getBoundingClientRect();
-      const rb = b.getBoundingClientRect();
-      const x1 = ra.right - sr.left;
-      const y1 = ra.top + ra.height / 2 - sr.top;
-      const x2 = rb.left - sr.left;
-      const y2 = rb.top + rb.height / 2 - sr.top;
-      const mx = (x1 + x2) / 2;
-      const cls = "wf-wire" + (state.selectedEdge === i ? " wire-active" : "");
-      const isMap = e.kind === "map";
-      const srcDef = (state.doc.nodes || {})[e.from];
-      const srcType = srcDef && srcDef.type;
-      const isBranch = srcType === "switch" || srcType === "if";
-      const rawLabel = typeof e.label === "string" && e.label ? e.label : "";
-      // An `if` edge the user has not labelled yet still gets a name — the
-      // branch it leads to — so the graph shows both arms immediately.
-      const label = rawLabel || (srcType === "if" ? String(e.to || "") : "");
-      const labelEl = label
-        ? `<text class="wf-wire-label" x="${mx}" y="${(y1 + y2) / 2 - 6}" text-anchor="middle">${esc(label)}</text>`
-        : "";
-      return (
-        `<path class="${cls}${isMap ? " wire-map" : ""}${isBranch ? " wire-branch" : ""}" data-edge="${i}" ` +
-        `d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}"/>` +
-        labelEl
-      );
-    })
-    .join("");
-  svg.innerHTML = paths;
+      record.label.setAttribute("class", "wf-wire-label");
+      svg.append(record.label);
+    } else if (!item.label && record.label) {
+      record.label.remove();
+      record.label = null;
+    }
+    if (record.label) {
+      if (record.label.parentNode !== svg) svg.append(record.label);
+      setSvgAttr(record.label, "x", item.labelX);
+      setSvgAttr(record.label, "y", item.labelY);
+      setSvgAttr(record.label, "text-anchor", "middle");
+      if (record.label.textContent !== item.label)
+        record.label.textContent = item.label;
+    }
+  }
+  for (const [i, record] of state.graphWireElements) {
+    if (desiredIndices.has(i)) continue;
+    record.path.remove();
+    record.label?.remove();
+    state.graphWireElements.delete(i);
+  }
 }
 
 // ── inspector ─────────────────────────────────────────────────────────────
@@ -462,7 +836,7 @@ function edgeInspector(idx) {
     }
     ${
       e.kind === "map"
-        ? '<label>Fan-out limit (optional, ≤ maxFanOut)</label><input type="number" min="1" data-field="limit" value="" placeholder="none" />'
+        ? `<label>Fan-out limit (optional, ≤ maxFanOut)</label><input type="number" min="1" data-field="limit" value="${esc(e.limit ?? "")}" placeholder="none" />"`
         : ""
     }
     <div class="wf-actions">
@@ -525,6 +899,21 @@ function renderInspector() {
 }
 
 // ── graph mutations ───────────────────────────────────────────────────────
+function hasNodeDef(nodes, id) {
+  return Boolean(nodes && Object.prototype.hasOwnProperty.call(nodes, id));
+}
+
+function setNodeDef(nodes, id, def) {
+  // defineProperty also handles the magic "__proto__" key as a real own
+  // property instead of changing the nodes object's prototype.
+  Object.defineProperty(nodes, id, {
+    value: def,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 function uniqueNodeId(type) {
   const ids = Object.keys(state.doc.nodes || {});
   if (!ids.includes(type)) return type;
@@ -556,49 +945,97 @@ function addNode(type) {
                   ? { type, action: "notify", message: "" }
                   : { type, prompt: "" };
   state.doc.nodes = state.doc.nodes || {};
-  state.doc.nodes[id] = def;
+  setNodeDef(state.doc.nodes, id, def);
   state.selectedNode = id;
   state.selectedEdge = null;
   afterChange();
 }
 
 function deleteNode(id) {
-  if (!state.doc.nodes || !state.doc.nodes[id]) return;
+  if (!hasNodeDef(state.doc.nodes, id)) return;
   delete state.doc.nodes[id];
-  state.doc.edges = (state.doc.edges || []).filter(
-    (e) => e.from !== id && e.to !== id,
-  );
+  delete state.positions[id];
+  state.doc.edges = (
+    Array.isArray(state.doc.edges) ? state.doc.edges : []
+  ).filter((e) => !e || (e.from !== id && e.to !== id));
   if (state.selectedNode === id) state.selectedNode = null;
   if (state.wiringFrom === id) state.wiringFrom = null;
   state.selectedEdge = null;
   afterChange();
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Rewrite one complete {{ref}}, preserving the author's whitespace. */
+function rewriteTemplateReference(template, oldRef, newRef) {
+  const re = new RegExp(`(\\{\\{\\s*)${escapeRegExp(oldRef)}(\\s*\\}\\})`, "g");
+  return template.replace(
+    re,
+    (_match, prefix, suffix) => `${prefix}${newRef}${suffix}`,
+  );
+}
+
+/** Rewrite refs only in fields the runner actually treats as templates. */
+function rewriteTemplateFields(nodes, oldRef, newRef) {
+  for (const def of Object.values(nodes || {})) {
+    if (!def || typeof def !== "object") continue;
+    if (def.type === "subagent" && typeof def.task === "string") {
+      def.task = rewriteTemplateReference(def.task, oldRef, newRef);
+    }
+    if (
+      (def.type === "switch" || def.type === "if") &&
+      typeof def.input === "string"
+    ) {
+      def.input = rewriteTemplateReference(def.input, oldRef, newRef);
+    }
+    if (def.type === "gate" && typeof def.prompt === "string") {
+      def.prompt = rewriteTemplateReference(def.prompt, oldRef, newRef);
+    }
+    if (def.type === "action") {
+      if (def.action === "notify" && typeof def.message === "string") {
+        def.message = rewriteTemplateReference(def.message, oldRef, newRef);
+      } else if (
+        def.action === "write_file" &&
+        typeof def.content === "string"
+      ) {
+        def.content = rewriteTemplateReference(def.content, oldRef, newRef);
+      }
+    }
+  }
+}
+
 function renameNode(oldId, newId) {
-  if (!state.doc.nodes || !state.doc.nodes[oldId]) return;
+  if (!hasNodeDef(state.doc.nodes, oldId)) return;
   newId = String(newId || "").trim();
   if (!newId || newId === oldId) return;
-  if (state.doc.nodes[newId]) {
+  if (hasNodeDef(state.doc.nodes, newId)) {
     flash("node id already exists");
     return;
   }
   const doc = state.doc;
-  doc.nodes[newId] = doc.nodes[oldId];
+  setNodeDef(doc.nodes, newId, doc.nodes[oldId]);
   delete doc.nodes[oldId];
-  for (const e of doc.edges || []) {
+  for (const e of Array.isArray(doc.edges) ? doc.edges : []) {
+    if (!e || typeof e !== "object") continue;
     if (e.from === oldId) e.from = newId;
     if (e.to === oldId) e.to = newId;
   }
   for (const def of Object.values(doc.nodes)) {
-    if (def && typeof def.input === "string" && def.input === oldId)
+    if (
+      def &&
+      (def.type === "split" || def.type === "join") &&
+      typeof def.input === "string" &&
+      def.input === oldId
+    ) {
       def.input = newId;
-    // template refs: rewrite {{oldId}} → {{newId}} (word-boundary safe:
-    // {{ and }} delimit the ref, so a substring rename can't over-match
-    // beyond the braces — a ref named `ab` won't touch `{{abc}}`).
-    if (def && typeof def.task === "string")
-      def.task = def.task.replaceAll(`{{${oldId}}}`, `{{${newId}}}`);
-    if (def && typeof def.prompt === "string")
-      def.prompt = def.prompt.replaceAll(`{{${oldId}}}`, `{{${newId}}}`);
+    }
+  }
+  rewriteTemplateFields(doc.nodes, oldId, newId);
+  if (state.positions[oldId]) {
+    state.positions[newId] = state.positions[oldId];
+    delete state.positions[oldId];
   }
   state.selectedNode = newId;
   afterChange();
@@ -606,7 +1043,9 @@ function renameNode(oldId, newId) {
 
 function addEdge(from, to) {
   if (!from || !to || from === to) return;
-  const edges = (state.doc.edges = state.doc.edges || []);
+  const edges = (state.doc.edges = Array.isArray(state.doc.edges)
+    ? state.doc.edges
+    : []);
   const src = state.doc.nodes[from];
   const isSwitch = !!src && src.type === "switch";
   // Labeled edges: wiring from a switch attaches the next UNWIRED case
@@ -651,7 +1090,7 @@ function addEdge(from, to) {
   if (
     state.doc.nodes[from] &&
     state.doc.nodes[from].type === "gate" &&
-    edges.some((e) => e.from === from)
+    edges.some((e) => e && e.from === from)
   ) {
     flash("gate nodes have exactly one outgoing edge");
     return;
@@ -663,7 +1102,8 @@ function addEdge(from, to) {
 }
 
 function deleteEdge(idx) {
-  const edges = state.doc.edges || [];
+  const edges = Array.isArray(state.doc.edges) ? state.doc.edges : [];
+  state.doc.edges = edges;
   if (idx < 0 || idx >= edges.length) return;
   edges.splice(idx, 1);
   state.selectedEdge = null;
@@ -809,6 +1249,9 @@ function deleteCase(label) {
 }
 
 function afterChange() {
+  if (state.loadError && !state.loadErrorBlocking) state.loadError = "";
+  state.graphRevision += 1;
+  state.graphAutoPositions = null;
   renderGraph();
   renderInspector();
   commitHistory();
@@ -829,17 +1272,18 @@ function resetHistory() {
 }
 
 function clearStaleSelection() {
-  if (state.selectedNode && !state.doc.nodes[state.selectedNode]) {
+  if (state.selectedNode && !hasNodeDef(state.doc.nodes, state.selectedNode)) {
     state.selectedNode = null;
   }
+  const edges = Array.isArray(state.doc.edges) ? state.doc.edges : [];
   if (
     state.selectedEdge !== null &&
     state.selectedEdge !== undefined &&
-    !state.doc.edges[state.selectedEdge]
+    !edges[state.selectedEdge]
   ) {
     state.selectedEdge = null;
   }
-  if (state.wiringFrom && !state.doc.nodes[state.wiringFrom]) {
+  if (state.wiringFrom && !hasNodeDef(state.doc.nodes, state.wiringFrom)) {
     state.wiringFrom = null;
   }
 }
@@ -886,49 +1330,177 @@ function flash(msg) {
 }
 
 // ── validation (shared validator, debounced) ──────────────────────────────
-function scheduleValidate() {
-  clearTimeout(state.validateTimer);
-  state.validateTimer = setTimeout(doValidate, 300);
+function updateRunButton() {
+  const btn = $("wfRunBtn");
+  if (btn) {
+    btn.disabled = Boolean(
+      !state.loaded ||
+      state.runPending ||
+      state.savePending ||
+      state.validatePending ||
+      state.validateTimer !== null ||
+      state.loadError ||
+      state.loadErrorBlocking,
+    );
+  }
+  const save = $("wfSaveBtn");
+  if (save) {
+    save.disabled = Boolean(
+      !state.loaded ||
+      state.savePending ||
+      state.runPending ||
+      state.validatePending ||
+      state.loadError ||
+      state.loadErrorBlocking,
+    );
+  }
 }
 
-async function doValidate(silent) {
-  const seq = ++state.validateSeq;
-  const res = await postOp({ op: "workflow.validate", doc: currentDoc() });
-  if (seq !== state.validateSeq) return; // stale (a newer change superseded)
-  const el = $("wfValidateStatus");
-  if (res.ok) {
-    el.textContent = "valid ✓";
-    el.className = "ok";
-  } else if (!silent) {
-    el.textContent = `invalid: ${res.error || "validation failed"}`;
-    el.className = "err";
+function scheduleValidate() {
+  state.editRevision += 1;
+  // Invalidate any response already in flight immediately; waiting for the
+  // debounce timer to fire would leave a stale "valid" status visible.
+  state.validateSeq += 1;
+  clearTimeout(state.validateTimer);
+  state.validateTimer = setTimeout(() => {
+    state.validateTimer = null;
+    void doValidate();
+  }, 300);
+  updateRunButton();
+}
+
+function workflowSnapshot() {
+  const doc = currentDoc();
+  // Freeze the exact graph that is validated and saved. Without this clone,
+  // an edit made while validation is awaiting the network would be saved
+  // under a different (unvalidated) snapshot.
+  try {
+    return {
+      dir: state.dir,
+      name: state.name,
+      doc: structuredClone(doc),
+      editRevision: state.editRevision,
+    };
+  } catch {
+    return {
+      dir: state.dir,
+      name: state.name,
+      doc: JSON.parse(JSON.stringify(doc)),
+      editRevision: state.editRevision,
+    };
   }
-  return res.ok;
+}
+
+async function doValidate(silent, snapshot = null) {
+  clearTimeout(state.validateTimer);
+  state.validateTimer = null;
+  const target = snapshot || workflowSnapshot();
+  const seq = ++state.validateSeq;
+  state.validatePending = true;
+  updateRunButton();
+  try {
+    const res = await postOp({
+      op: "workflow.validate",
+      doc: target.doc,
+      ...(target.dir ? { cwd: target.dir } : {}),
+    });
+    if (seq !== state.validateSeq) return false; // a newer change superseded
+    if (state.loadError) return Boolean(res.ok);
+    const el = $("wfValidateStatus");
+    if (res.ok) {
+      el.textContent = "valid ✓";
+      el.className = "ok";
+    } else if (!silent) {
+      el.textContent = `invalid: ${res.error || "validation failed"}`;
+      el.className = "err";
+    }
+    return Boolean(res.ok);
+  } catch (err) {
+    if (seq === state.validateSeq && !silent && !state.loadError) {
+      const el = $("wfValidateStatus");
+      el.textContent = `invalid: ${err?.message || err}`;
+      el.className = "err";
+    }
+    return false;
+  } finally {
+    if (seq === state.validateSeq) {
+      state.validatePending = false;
+      updateRunButton();
+    }
+  }
 }
 
 // ── save / load ───────────────────────────────────────────────────────────
-async function saveWorkflowDoc() {
-  const ok = await doValidate(true);
-  const el = $("wfValidateStatus");
-  if (!ok) {
-    el.textContent = "cannot save — invalid workflow (see status)";
-    el.className = "err";
-    return;
-  }
-  const res = await postOp({
-    op: "workflow.save",
-    cwd: state.dir,
-    name: state.name,
-    doc: currentDoc(),
-  });
-  if (res.ok) {
-    el.textContent = `saved → ${res.path || "project scope"}`;
-    el.className = "ok";
-    state.scope = "project";
-    updateScopeNote();
-  } else {
-    el.textContent = `save failed: ${res.error || "unknown error"}`;
-    el.className = "err";
+async function saveWorkflowDoc(snapshot = null) {
+  if (state.savePending || (state.runPending && !snapshot)) return false;
+  clearTimeout(state.validateTimer);
+  state.validateTimer = null;
+  const target = snapshot || workflowSnapshot();
+  const targetRevision = target.editRevision;
+  const documentChanged = () =>
+    targetRevision !== undefined && targetRevision !== state.editRevision;
+  const showDocumentChanged = () => {
+    if (saveSeq === state.saveSeq) {
+      const el = $("wfValidateStatus");
+      el.textContent = "document changed; save again";
+      el.className = "err";
+    }
+  };
+  const saveSeq = ++state.saveSeq;
+  state.savePending = true;
+  updateRunButton();
+  try {
+    const ok = await doValidate(true, target);
+    if (!ok || saveSeq !== state.saveSeq) {
+      if (saveSeq === state.saveSeq) {
+        const el = $("wfValidateStatus");
+        el.textContent = "cannot save — invalid workflow (see status)";
+        el.className = "err";
+      }
+      return false;
+    }
+    if (documentChanged()) {
+      showDocumentChanged();
+      return false;
+    }
+    const res = await postOp({
+      op: "workflow.save",
+      cwd: target.dir,
+      name: target.name,
+      doc: target.doc,
+    });
+    if (saveSeq !== state.saveSeq) return false;
+    if (documentChanged()) {
+      showDocumentChanged();
+      return false;
+    }
+    const el = $("wfValidateStatus");
+    if (res.ok) {
+      if (!state.loadError) {
+        el.textContent = `saved → ${res.path || "project scope"}`;
+        el.className = "ok";
+      }
+      state.scope = "project";
+      updateScopeNote();
+      return true;
+    }
+    if (!state.loadError) {
+      el.textContent = `save failed: ${res.error || "unknown error"}`;
+      el.className = "err";
+    }
+    return false;
+  } catch (err) {
+    if (saveSeq === state.saveSeq && !state.loadError) {
+      const el = $("wfValidateStatus");
+      el.textContent = `save failed: ${err?.message || err}`;
+      el.className = "err";
+    }
+    return false;
+  } finally {
+    if (saveSeq === state.saveSeq) {
+      state.savePending = false;
+      updateRunButton();
+    }
   }
 }
 
@@ -947,6 +1519,8 @@ async function loadTemplate(id) {
   state.doc.nodes = state.doc.nodes || {};
   state.doc.edges = state.doc.edges || [];
   state.doc.args = state.doc.args || {};
+  state.positions = Object.create(null);
+  state.graphView = { x: 0, y: 0, scale: 1 };
   state.selectedNode = null;
   state.selectedEdge = null;
   state.wiringFrom = null;
@@ -957,11 +1531,318 @@ async function loadTemplate(id) {
 function updateScopeNote() {
   const el = $("wfScopeNote");
   el.textContent =
-    state.scope === "global"
-      ? "(loaded from global — Save creates a project override)"
+    state.scope === "global" || state.scope === "bundled"
+      ? `(loaded from ${state.scope} — Save creates a project override)${state.scope === "bundled" ? "; bundled is read-only" : ""}`
       : state.scope
         ? `(scope: ${state.scope})`
         : "";
+}
+
+// ── free-form drag / pan / zoom ──────────────────────────────────────────
+function graphClientPoint(e) {
+  return { x: e.clientX || 0, y: e.clientY || 0 };
+}
+
+function zoomGraph(nextScale, anchor) {
+  const viewport = $("wfGraphViewport");
+  const old = state.graphView;
+  const scale = Math.max(0.35, Math.min(2.5, nextScale));
+  const rect = anchor ? null : viewport?.getBoundingClientRect();
+  const ax = anchor?.x ?? (rect ? rect.width / 2 : 0);
+  const ay = anchor?.y ?? (rect ? rect.height / 2 : 0);
+  // Keep the canvas point under the cursor stationary while zooming.
+  state.graphView = {
+    scale,
+    x: ax - ((ax - old.x) / old.scale) * scale,
+    y: ay - ((ay - old.y) / old.scale) * scale,
+  };
+  applyGraphView();
+}
+
+function beginGraphDrag(e) {
+  if (e.button !== undefined && e.button !== 0) return;
+  if (e.target.closest("button, #wfGraphControls, #wfRunStatus")) return;
+  const node = e.target.closest(".wf-node[data-node]");
+  const wire = e.target.closest("path[data-edge]");
+  if (wire) return;
+  const point = graphClientPoint(e);
+  if (state.graphDragFrame !== null) {
+    if (typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(state.graphDragFrame);
+    }
+    state.graphDragFrame = null;
+  }
+  if (node) {
+    const id = node.dataset.node;
+    const p = state.positions[id];
+    if (!p) return;
+    state.graphDrag = {
+      mode: "node",
+      id,
+      startX: point.x,
+      startY: point.y,
+      currentX: point.x,
+      currentY: point.y,
+      originX: p.x,
+      originY: p.y,
+      moved: false,
+    };
+  } else {
+    state.graphDrag = {
+      mode: "pan",
+      startX: point.x,
+      startY: point.y,
+      currentX: point.x,
+      currentY: point.y,
+      originX: state.graphView.x,
+      originY: state.graphView.y,
+      moved: false,
+    };
+  }
+}
+
+function applyGraphDrag() {
+  const drag = state.graphDrag;
+  if (!drag) return;
+  const dx = drag.currentX - drag.startX;
+  const dy = drag.currentY - drag.startY;
+  if (drag.mode === "node") {
+    const p = state.positions[drag.id];
+    if (!p) return;
+    p.x = drag.originX + dx / state.graphView.scale;
+    p.y = drag.originY + dy / state.graphView.scale;
+    const el = state.graphElements.get(drag.id);
+    if (el) {
+      el.style.left = `${p.x}px`;
+      el.style.top = `${p.y}px`;
+    }
+    sizeGraphCanvas();
+    drawWires();
+  } else {
+    state.graphView.x = drag.originX + dx;
+    state.graphView.y = drag.originY + dy;
+    applyGraphView();
+  }
+}
+
+function scheduleGraphDrag() {
+  if (state.graphDragFrame !== null) return;
+  const raf = window.requestAnimationFrame;
+  if (typeof raf !== "function") {
+    applyGraphDrag();
+    return;
+  }
+  let callbackRan = false;
+  const frame = raf(() => {
+    callbackRan = true;
+    state.graphDragFrame = null;
+    applyGraphDrag();
+  });
+  // Some DOM shims invoke the callback synchronously and return undefined;
+  // do not leave a bogus pending frame in that case.
+  if (!callbackRan) state.graphDragFrame = frame ?? 0;
+}
+
+function moveGraphDrag(e) {
+  const drag = state.graphDrag;
+  if (!drag) return;
+  const point = graphClientPoint(e);
+  drag.currentX = point.x;
+  drag.currentY = point.y;
+  const dx = point.x - drag.startX;
+  const dy = point.y - drag.startY;
+  if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 3) return;
+  drag.moved = true;
+  state.graphSuppressClick = true;
+  scheduleGraphDrag();
+}
+
+function endGraphDrag() {
+  if (state.graphDragFrame !== null) {
+    const frame = state.graphDragFrame;
+    state.graphDragFrame = null;
+    if (typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(frame);
+    }
+    // Never lose the final pointer position when pointerup arrives before
+    // the scheduled animation frame.
+    applyGraphDrag();
+  }
+  state.graphDrag = null;
+  // The click immediately following pointerup is suppressed; a later
+  // ordinary click is not. The timeout also covers synthetic test events.
+  if (state.graphSuppressClick) {
+    setTimeout(() => {
+      state.graphSuppressClick = false;
+    }, 0);
+  }
+}
+
+// ── editor run/status controls ───────────────────────────────────────────
+function renderEditorRunStatus(run, childId) {
+  const el = $("wfRunStatus");
+  if (!el) return;
+  if (!run) {
+    el.textContent = `child ${childId} — no workflow marker yet`;
+    return;
+  }
+  const nodes = Object.entries(run.nodes || {})
+    .map(([id, value]) => `${id}:${value?.status || "?"}`)
+    .join(" · ");
+  el.textContent = `child ${childId} · ${run.runId || "run"} · ${run.status || "running"}${nodes ? ` · ${nodes}` : ""}`;
+  if (run.error) el.textContent += ` · ${run.error}`;
+}
+
+function editorRunCurrent(childId, token) {
+  return (
+    token === state.runToken && childId === state.runChild && !state.runStopped
+  );
+}
+
+function scheduleEditorRunPoll(childId, token) {
+  if (!editorRunCurrent(childId, token)) return;
+  if (state.runTimer !== null) clearTimeout(state.runTimer);
+  state.runTimer = setTimeout(() => {
+    state.runTimer = null;
+    void pollEditorRun(childId, token);
+  }, 1000);
+}
+
+async function pollEditorRun(childId, token = state.runToken) {
+  childId = Number(childId);
+  if (!Number.isInteger(childId) || childId <= 0) return;
+  if (!editorRunCurrent(childId, token)) return;
+  if (
+    state.runPollInFlight &&
+    state.runPollToken === token &&
+    state.runPollChild === childId
+  )
+    return state.runPollInFlight;
+  const pollSeq = ++state.runPollSeq;
+  const promise = (async () => {
+    try {
+      const res = await postOp({ op: "workflow.status", child: childId });
+      if (!editorRunCurrent(childId, token) || pollSeq !== state.runPollSeq)
+        return;
+      const closed =
+        res.probe === "closed" ||
+        res.closed === true ||
+        res.exited === true ||
+        res.childStatus === "dead" ||
+        res.childStatus === "closed";
+      if (!res.ok) {
+        if (closed) {
+          state.runStopped = true;
+          const status = $("wfRunStatus");
+          if (status)
+            status.textContent = `child ${childId} exited — no workflow marker`;
+        }
+        return;
+      }
+      if (res.run) renderEditorRunStatus(res.run, childId);
+      else if (closed)
+        $("wfRunStatus").textContent =
+          `child ${childId} exited — no workflow marker`;
+      else if (res.probe === "transient")
+        $("wfRunStatus").textContent =
+          `child ${childId} — status temporarily unavailable; retrying…`;
+      else
+        $("wfRunStatus").textContent =
+          `child ${childId} — no workflow marker yet`;
+      const terminal =
+        res.run && ["ok", "failed", "rejected"].includes(res.run.status);
+      if (closed || (terminal && res.probe !== "transient")) {
+        state.runStopped = true;
+        if (state.runTimer !== null) clearTimeout(state.runTimer);
+        state.runTimer = null;
+      }
+    } catch {
+      // A failed status request is transient; the finally schedules a retry.
+    } finally {
+      if (editorRunCurrent(childId, token)) {
+        scheduleEditorRunPoll(childId, token);
+      }
+    }
+  })();
+  state.runPollInFlight = promise;
+  state.runPollToken = token;
+  state.runPollChild = childId;
+  promise
+    .finally(() => {
+      if (state.runPollInFlight === promise) {
+        state.runPollInFlight = null;
+        state.runPollToken = null;
+        state.runPollChild = null;
+      }
+    })
+    .catch(() => {});
+  return promise;
+}
+
+async function runWorkflowFromEditor() {
+  if (state.runPending || state.savePending) return;
+  if (!state.loaded || state.loadErrorBlocking) return;
+  if (!state.dir || !state.name) {
+    flash("choose a directory and workflow name first");
+    return;
+  }
+  if (state.loadError) {
+    const status = $("wfRunStatus");
+    if (status) status.textContent = state.loadError;
+    return;
+  }
+  const token = ++state.runToken;
+  state.runPending = true;
+  state.runStopped = false;
+  state.runPollSeq += 1;
+  state.runPollInFlight = null;
+  state.runPollToken = null;
+  state.runPollChild = null;
+  if (state.runTimer !== null) clearTimeout(state.runTimer);
+  state.runTimer = null;
+  clearTimeout(state.validateTimer);
+  state.validateTimer = null;
+  updateRunButton();
+  const status = $("wfRunStatus");
+  if (status) status.textContent = "validating and saving…";
+  try {
+    const snapshot = workflowSnapshot();
+    // Validate and save this exact snapshot before spawning. A second Run
+    // click is guarded by runPending, and a newer token makes every old
+    // completion harmless.
+    const saved = await saveWorkflowDoc(snapshot);
+    if (!saved || token !== state.runToken) return;
+    const res = await postOp({
+      op: "workflow.run",
+      cwd: snapshot.dir,
+      name: snapshot.name,
+    });
+    if (token !== state.runToken) return;
+    if (!res.ok) {
+      if (status)
+        status.textContent = `run failed: ${res.error || "unknown error"}`;
+      return;
+    }
+    const childId = Number(res.childId);
+    if (!Number.isInteger(childId) || childId <= 0) {
+      if (status)
+        status.textContent = "run failed: server returned no child id";
+      return;
+    }
+    state.runChild = childId;
+    state.runStopped = false;
+    renderEditorRunStatus({ runId: "starting", status: "running" }, childId);
+    void pollEditorRun(childId, token);
+  } catch (err) {
+    if (token === state.runToken && status) {
+      status.textContent = `run failed: ${err?.message || err}`;
+    }
+  } finally {
+    if (token === state.runToken) {
+      state.runPending = false;
+      updateRunButton();
+    }
+  }
 }
 
 // ── event wiring (CSP: no inline handlers) ────────────────────────────────
@@ -973,10 +1854,38 @@ function wireEvents() {
   $("wfValidateBtn").addEventListener("click", () => void doValidate());
   $("wfUndoBtn").addEventListener("click", undoHistory);
   $("wfRedoBtn").addEventListener("click", redoHistory);
+  $("wfRunBtn").addEventListener("click", () => void runWorkflowFromEditor());
+  $("wfAutoLayoutBtn").addEventListener("click", autoLayoutGraph);
+  $("wfZoomInBtn").addEventListener("click", () =>
+    zoomGraph(state.graphView.scale * 1.2),
+  );
+  $("wfZoomOutBtn").addEventListener("click", () =>
+    zoomGraph(state.graphView.scale / 1.2),
+  );
+
+  const viewport = $("wfGraphViewport");
+  viewport.addEventListener("pointerdown", beginGraphDrag);
+  viewport.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      const rect = viewport.getBoundingClientRect();
+      zoomGraph(state.graphView.scale * (e.deltaY < 0 ? 1.1 : 1 / 1.1), {
+        x: (e.clientX || 0) - rect.left,
+        y: (e.clientY || 0) - rect.top,
+      });
+    },
+    { passive: false },
+  );
+  document.addEventListener("pointermove", moveGraphDrag);
+  document.addEventListener("pointerup", endGraphDrag);
+  document.addEventListener("pointercancel", endGraphDrag);
 
   const nameInput = $("wfNameInput");
   nameInput.addEventListener("input", () => {
     state.name = nameInput.value.trim();
+    state.loadError = "";
+    state.loadErrorBlocking = false;
     scheduleValidate();
     renderInspector();
   });
@@ -990,6 +1899,11 @@ function wireEvents() {
 
   // Graph area: node click (select / wire target), wire click (select edge).
   $("wfGraphArea").addEventListener("click", (e) => {
+    if (e.target.closest("#wfGraphControls, #wfRunStatus")) return;
+    if (state.graphSuppressClick) {
+      state.graphSuppressClick = false;
+      return;
+    }
     const nodeEl = e.target.closest(".wf-node[data-node]");
     if (nodeEl) {
       const id = nodeEl.dataset.node;
@@ -999,16 +1913,19 @@ function wireEvents() {
         addEdge(src, id);
         return;
       }
+      if (id === undefined) return;
       state.selectedNode = id;
       state.selectedEdge = null;
-      afterChange();
+      renderGraphSelection();
+      renderInspector();
       return;
     }
     const wireEl = e.target.closest("path[data-edge]");
     if (wireEl) {
       state.selectedEdge = Number(wireEl.dataset.edge);
       state.selectedNode = null;
-      afterChange();
+      renderGraphSelection();
+      renderInspector();
       return;
     }
     // Click on empty graph area: clear selection.
@@ -1016,7 +1933,8 @@ function wireEvents() {
       state.selectedNode = null;
       state.selectedEdge = null;
       state.wiringFrom = null;
-      afterChange();
+      renderGraphSelection();
+      renderInspector();
     }
   });
 
@@ -1025,8 +1943,10 @@ function wireEvents() {
   insp.addEventListener("input", (e) => {
     const t = e.target;
     if (t.dataset.field !== undefined) onFieldInput(t);
-    if (t.dataset.casekey !== undefined || t.dataset.caseval !== undefined)
-      onCaseInput(t);
+    // Case labels commit on change (below), not input: re-rendering on
+    // every keystroke would replace the input and lose focus. Case values
+    // still live-sync without a re-render.
+    if (t.dataset.caseval !== undefined) onCaseInput(t);
     // Arg-key renames do NOT flow through `input` — the re-key re-renders
     // the row, which would replace the field being typed into. They commit
     // on `change` (blur / Enter) in onArgKeyChange below.
@@ -1040,7 +1960,11 @@ function wireEvents() {
       (t.type === "checkbox" || t.tagName === "SELECT")
     )
       onFieldInput(t);
-    if (t.dataset.caseop !== undefined && t.tagName === "SELECT")
+    if (
+      (t.dataset.caseop !== undefined && t.tagName === "SELECT") ||
+      t.dataset.casekey !== undefined ||
+      t.dataset.caseval !== undefined
+    )
       onCaseInput(t);
     // Arg-key rename commits here: onArgKeyChange re-keys + re-renders,
     // then the commit below is what puts it in the undo history.
@@ -1071,10 +1995,12 @@ function wireEvents() {
     else if (act === "deledge") deleteEdge(state.selectedEdge);
     else if (act === "wire") {
       state.wiringFrom = state.selectedNode;
-      afterChange();
+      renderGraphSelection();
+      renderInspector();
     } else if (act === "wiring") {
       state.wiringFrom = null;
-      afterChange();
+      renderGraphSelection();
+      renderInspector();
     } else if (act === "rename") {
       const inp = $("wfRenameInput");
       if (inp) renameNode(state.selectedNode, inp.value);
@@ -1097,7 +2023,8 @@ function wireEvents() {
     if (e.key === "Escape") {
       if (state.wiringFrom) {
         state.wiringFrom = null;
-        afterChange();
+        renderGraphSelection();
+        renderInspector();
       }
     }
     const mod = e.ctrlKey || e.metaKey;
@@ -1131,6 +2058,13 @@ function onFieldInput(t) {
         return;
       } else if (f === "limit") {
         // (edge field — handled below)
+      } else if (f === "action") {
+        def.action = t.value;
+        // Switch between notify / write_file / plan_phase inspectors now;
+        // otherwise the old variant's fields remain visible until blur.
+        renderInspector();
+        scheduleValidate();
+        return;
       } else def[f] = t.value;
       scheduleValidate();
     }
@@ -1143,6 +2077,7 @@ function onFieldInput(t) {
     if (f === "kind") {
       e.kind = t.value === "map" ? "map" : "normal";
       if (e.kind !== "map") delete e.limit;
+      renderInspector();
     } else if (f === "label") {
       const v = String(t.value || "").trim();
       if (v) e.label = v;
@@ -1199,6 +2134,7 @@ function onArgKeyChange(t) {
     const v = state.doc.args[oldKey];
     delete state.doc.args[oldKey];
     state.doc.args[newKey] = v || { type: "string", required: false };
+    rewriteTemplateFields(state.doc.nodes, `args.${oldKey}`, `args.${newKey}`);
   } else {
     t.value = oldKey; // blank or unchanged → snap back
   }
@@ -1279,19 +2215,33 @@ async function boot() {
     }
   }
 
+  state.loadError = "";
+  state.loadErrorBlocking = false;
   if (state.name) {
     const res = await postOp({
       op: "workflow.get",
       cwd: state.dir,
       name: state.name,
     });
-    if (res.ok && res.workflow) {
+    if (!res.ok) {
+      state.loadError = res.error || `could not open workflow "${state.name}"`;
+      state.loadErrorBlocking = true;
+      const el = $("wfValidateStatus");
+      el.textContent = state.loadError;
+      el.className = "wf-muted err";
+    } else if (res.workflow) {
       state.doc = res.workflow;
       state.doc.nodes = state.doc.nodes || {};
       state.doc.edges = state.doc.edges || [];
       state.doc.args = state.doc.args || {};
-      state.scope = res.scope === "global" ? "global" : "project";
+      state.scope = res.scope || "project";
       updateScopeNote();
+    } else {
+      state.loadError = `workflow "${state.name}" was not found or is malformed`;
+      state.loadErrorBlocking = false;
+      const el = $("wfValidateStatus");
+      el.textContent = state.loadError;
+      el.className = "wf-muted err";
     }
   }
   state.history = typeof WfHistory === "function" ? new WfHistory() : null;
@@ -1300,7 +2250,8 @@ async function boot() {
   state.loaded = true;
   renderGraph();
   renderInspector();
-  void doValidate(true);
+  if (state.loadError) updateRunButton();
+  else void doValidate(true);
 }
 
 boot();
@@ -1310,6 +2261,14 @@ boot();
 window.__wf = {
   state,
   layoutGraph,
+  autoLayoutGraph,
+  zoomGraph,
+  runWorkflowFromEditor,
+  saveWorkflowDoc,
+  doValidate,
+  pollEditorRun,
+  updateRunButton,
+  workflowSnapshot,
   // The editor's esc (lazy: window.esc when the module has loaded,
   // fallbackEsc otherwise) — the differential parity test in
   // workflow.test.ts drives BOTH arms through this.

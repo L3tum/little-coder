@@ -46,7 +46,7 @@
 import { createServer } from "node:http";
 import { pbkdf2, randomBytes, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -78,15 +78,26 @@ import {
   deleteWorkflow,
   isValidWorkflowName,
   listWorkflows,
-  loadWorkflow,
+  loadWorkflowWithScope,
   sanitizeWorkflowName,
   saveWorkflow,
   starterTemplates,
   validateWorkflow,
   workflowScope,
+  workflowsDirs,
 } from "../_shared/workflow-def.mjs";
+import {
+  resolveKey,
+  resolveLittleCoderSettings,
+} from "../_shared/little-coder-settings.mjs";
+import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 
 const WWW_DIR = join(dirname(fileURLToPath(import.meta.url)), "www");
+
+// Keep in sync with WORKFLOW_WEB_PREFLIGHT_PREFIX in workflow-gates.ts.
+// workflow.run uses this internal prompt envelope when validation fails
+// before spawn: the child still creates its durable failed run.
+const WORKFLOW_WEB_PREFLIGHT_PREFIX = "\u001fwebui-preflight:";
 
 /** Async PBKDF2 (see defaultKdf): the credential derivation must not run
  * on the event loop (a wrong-password flood must not become an
@@ -762,7 +773,7 @@ export function createAuthThrottle(opts = {}) {
  * whenever the record is set/clear, so a /web-ui-password set/clear moves the
  * bind within one tick WITHOUT a restart (handle.host tracks the LIVE bind).
  *
- * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>, opts?: {token?: string}) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => unknown, getAllowedOrigins?: () => unknown, authFailLimit?: number, authFailWindowMs?: number, kdf?: (password: string, saltHex: string, iter: number) => import("node:buffer").Buffer | Promise<import("node:buffer").Buffer>, streamTicketTtlMs?: number, streamTicketsMax?: number, sessionTtlMs?: number, sessionsMax?: number, ownerControls?: import("./owner-controls.ts").OwnerControls | null, rpcMgr?: import("./rpc-children.ts").RpcChildManager | null, addAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, removeAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, workflowAgents?: (cwd: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>, workflowRunStatus?: (childId: number) => Record<string, unknown> | null | Promise<Record<string, unknown> | null>}} [opts]
+ * @param {{port?: number, staticDir?: string, pollMs?: number, createServer?: typeof createServer, ownerPid?: number, tailPollMs?: number, enqueueOp?: (pid: number, op: Record<string, unknown>, opts?: {token?: string}) => Promise<{ok: boolean, error?: string}>, sseMaxBufferedBytes?: number, getPasswordHash?: () => unknown, getAllowedOrigins?: () => unknown, authFailLimit?: number, authFailWindowMs?: number, kdf?: (password: string, saltHex: string, iter: number) => import("node:buffer").Buffer | Promise<import("node:buffer").Buffer>, streamTicketTtlMs?: number, streamTicketsMax?: number, sessionTtlMs?: number, sessionsMax?: number, ownerControls?: import("./owner-controls.ts").OwnerControls | null, rpcMgr?: import("./rpc-children.ts").RpcChildManager | null, addAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, removeAllowedDir?: (dir: string) => Promise<{ok: boolean, error?: string}>, workflowAgents?: (cwd: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>, workflowRunStatus?: (childId: number) => Record<string, unknown> | {run: Record<string, unknown> | null, probe: "ok" | "transient" | "closed", sessionId?: string | null} | null | Promise<Record<string, unknown> | {run: Record<string, unknown> | null, probe: "ok" | "transient" | "closed", sessionId?: string | null} | null>, workflowSessionChanged?: (childId: number, options?: {preserveMarker?: boolean}) => void | Promise<void>, workflowList?: (cwd: string) => Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>} | Promise<Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>}>, workflowGateRefusal?: (cwd: string, name: string, scope: string, action?: string) => string | null | Promise<string | null>, workflowSettings?: (cwd: string) => {maxFanOut?: number} | Promise<{maxFanOut?: number}>, workflowVisible?: (cwd: string) => Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>} | Promise<Array<Record<string, unknown>> | {visible: Array<Record<string, unknown>>}>, workflowGate?: (cwd: string, name: string, scope: string, action?: string) => string | null | Promise<string | null>, resolveWorkflowSettings?: (cwd: string) => {maxFanOut?: number} | Promise<{maxFanOut?: number}>, workflowMaxFanOut?: (cwd: string) => number | Promise<number>}} [opts]
  * @returns {Promise<{port: number, host: string, close: () => void}>}
  */
 export function startWebUiServer(opts = {}) {
@@ -802,11 +813,45 @@ export function startWebUiServer(opts = {}) {
   //   workflowRunStatus(id) → the NEWEST workflow run-state marker for web-UI
   //                           child `id` (child session id → delegation dir
   //                           → newest `<runId>/state.json`), or null.
+  //   workflowList(cwd)     → the TUI's trust-filtered visible listing.
+  //   workflowGateRefusal(…)→ the TUI's open/save/delete/run policy decision.
+  //   workflowSettings(cwd) → resolveWorkflowSettings(cwd), including maxFanOut.
   const workflowAgents =
     typeof opts.workflowAgents === "function" ? opts.workflowAgents : null;
   const workflowRunStatus =
     typeof opts.workflowRunStatus === "function"
       ? opts.workflowRunStatus
+      : null;
+  const workflowSessionChanged =
+    typeof opts.workflowSessionChanged === "function"
+      ? opts.workflowSessionChanged
+      : null;
+  // Coalesce concurrent status requests for the same child. The browser's
+  // single-flight poll prevents the common case; this also covers reloads
+  // and two tabs without issuing duplicate getSessionId RPCs.
+  const workflowStatusInFlight = new Map();
+  const workflowStatusGeneration = new Map();
+  const workflowList =
+    typeof opts.workflowList === "function"
+      ? opts.workflowList
+      : typeof opts.workflowVisible === "function"
+        ? opts.workflowVisible
+        : null;
+  const workflowGate =
+    typeof opts.workflowGateRefusal === "function"
+      ? opts.workflowGateRefusal
+      : typeof opts.workflowGate === "function"
+        ? opts.workflowGate
+        : null;
+  const workflowSettings =
+    typeof opts.workflowSettings === "function"
+      ? opts.workflowSettings
+      : typeof opts.resolveWorkflowSettings === "function"
+        ? opts.resolveWorkflowSettings
+        : null;
+  const workflowMaxFanOut =
+    typeof opts.workflowMaxFanOut === "function"
+      ? opts.workflowMaxFanOut
       : null;
   const sseMaxBufferedBytes =
     typeof opts.sseMaxBufferedBytes === "number" && opts.sseMaxBufferedBytes > 0
@@ -1031,6 +1076,222 @@ export function startWebUiServer(opts = {}) {
       );
     return name;
   }
+
+  // The production owner always injects the workflow-gates.ts policy from
+  // index.ts. These plain-ESM fallbacks keep startWebUiServer useful to
+  // standalone callers/tests without importing TS, while preserving the
+  // same fail-closed trust matrix. Do not replace the injected callbacks
+  // with these fallbacks in the owner wiring: workflow-gates.ts remains the
+  // single policy implementation used by the TUI.
+  function fallbackProjectTrusted(cwd) {
+    try {
+      const resolved = resolveLittleCoderSettings(cwd);
+      return isProjectTrustedFailClosed(cwd, resolved.defaultProjectTrust);
+    } catch {
+      return false;
+    }
+  }
+
+  function fallbackVisibleWorkflows(cwd) {
+    const trusted = fallbackProjectTrusted(cwd);
+    return listWorkflows(cwd).filter((w) => w.scope !== "project" || trusted);
+  }
+
+  async function visibleWorkflowList(cwd) {
+    if (!workflowList) return fallbackVisibleWorkflows(cwd);
+    const result = await workflowList(cwd);
+    // Accept both the listing array and visibleWorkflows()'s envelope so
+    // small test/standalone adapters can use either shape.
+    return Array.isArray(result) ? result : result?.visible || [];
+  }
+
+  function workflowRefusalMessage(name, action, scope) {
+    if (action === "delete" && scope === "bundled")
+      return `cannot delete — bundled workflow "${name}" is read-only`;
+    if (action === "open")
+      return `Workflow "${name}" is project-scoped and this project is not trusted — trust the project (/trust) to open project workflows.`;
+    if (action === "run")
+      return `Workflow "${name}" is project-scoped and this project is not trusted — trust the project (/trust) to run project workflows.`;
+    if (action === "delete")
+      return "cannot delete — this project is not trusted (project workflows are fail-closed)";
+    return "cannot save — this project is not trusted (project workflows are fail-closed)";
+  }
+
+  async function workflowActionRefusal(cwd, name, scope, action) {
+    if (workflowGate) {
+      // Preserve the canonical gate's two run call shapes: unresolved names
+      // use (cwd, name, "run"), while a loaded document uses its scope plus
+      // the explicit run action.
+      const refusal =
+        action === "run" && !scope
+          ? await workflowGate(cwd, name, "run")
+          : await workflowGate(cwd, name, scope || "project", action);
+      if (refusal) return refusal;
+      // The shared gate intentionally treats bundled as visible for open;
+      // storage itself is read-only, so the web surface refuses delete even
+      // when an injected policy callback allows the action.
+      if (action === "delete" && scope === "bundled")
+        return `cannot delete — bundled workflow "${name}" is read-only`;
+      return null;
+    }
+    if (action === "delete" && scope === "bundled")
+      return workflowRefusalMessage(name, action, scope);
+    const trusted = fallbackProjectTrusted(cwd);
+    if (trusted) return null;
+    if (action === "run") {
+      const resolvedScope = scope || workflowScope(cwd, name);
+      if (resolvedScope)
+        return resolvedScope === "project"
+          ? workflowRefusalMessage(name, action, resolvedScope)
+          : null;
+      // No loadable document: a malformed project-only file still fails
+      // closed; an actually absent name retains the normal not-found path.
+      return existsSync(join(workflowsDirs(cwd).project, `${name}.json`))
+        ? workflowRefusalMessage(name, action, "project")
+        : null;
+    }
+    if (action === "open" || action === "delete") {
+      if (scope === "project")
+        return workflowRefusalMessage(name, action, scope);
+      return null; // global + bundled open; global delete remains allowed
+    }
+    // Saving always writes a project override, even for a global/bundled
+    // source, so an untrusted project may not save any of them.
+    return workflowRefusalMessage(name, action, scope);
+  }
+
+  /** A cheap, filesystem-backed revision for the browser's wfDocFor memo.
+   *  It covers external edits as well as saves made by another tab, and the
+   *  trust bit covers a /trust change without requiring a server restart. */
+  function workflowFileRevision(dir, name) {
+    try {
+      const st = statSync(join(dir, `${name}.json`));
+      return `${st.mtimeMs}:${st.size}:${st.ino}:${st.ctimeMs}`;
+    } catch {
+      return "missing";
+    }
+  }
+
+  function workflowDocVersion(cwd, name) {
+    const dirs = workflowsDirs(cwd);
+    let trusted = "0";
+    try {
+      trusted = fallbackProjectTrusted(cwd) ? "1" : "0";
+    } catch {
+      trusted = "0";
+    }
+    return [
+      trusted,
+      workflowFileRevision(dirs.project, name),
+      workflowFileRevision(dirs.global, name),
+      workflowFileRevision(dirs.bundled, name),
+    ].join("|");
+  }
+
+  function workflowTreeVersion(cwd) {
+    const dirs = workflowsDirs(cwd);
+    let trusted = "0";
+    try {
+      trusted = fallbackProjectTrusted(cwd) ? "1" : "0";
+    } catch {
+      trusted = "0";
+    }
+    const scopes = [];
+    for (const dir of [dirs.project, dirs.global, dirs.bundled]) {
+      try {
+        const files = readdirSync(dir).sort();
+        scopes.push(
+          files
+            .map((file) => {
+              try {
+                const st = statSync(join(dir, file));
+                return `${file}:${st.mtimeMs}:${st.size}:${st.ino}:${st.ctimeMs}`;
+              } catch {
+                return `${file}:missing`;
+              }
+            })
+            .join(","),
+        );
+      } catch {
+        scopes.push("missing");
+      }
+    }
+    return [trusted, ...scopes].join("|");
+  }
+
+  function projectWorkflowFileExists(cwd, name) {
+    if (!isValidWorkflowName(name)) return false;
+    return existsSync(join(workflowsDirs(cwd).project, `${name}.json`));
+  }
+
+  function projectWorkflowFileLoadable(cwd, name) {
+    if (!projectWorkflowFileExists(cwd, name)) return false;
+    try {
+      const doc = JSON.parse(
+        readFileSync(join(workflowsDirs(cwd).project, `${name}.json`), "utf8"),
+      );
+      return doc !== null && typeof doc === "object" && !Array.isArray(doc);
+    } catch {
+      return false;
+    }
+  }
+
+  function workflowRunName(run) {
+    if (!run || typeof run !== "object") return null;
+    let raw = run.commandArgs ?? run.prompt ?? run.name;
+    if (typeof raw !== "string") return null;
+    raw = raw.trim();
+    if (/^\/workflow(?:\s|$)/.test(raw))
+      raw = raw.slice("/workflow".length).trim();
+    if (!raw || raw.startsWith("{") || raw.startsWith("/")) return null;
+    const match = raw.match(/^([a-z0-9][a-z0-9_-]*)(?:\s|$)/i);
+    return match?.[1] ?? null;
+  }
+
+  function positiveFanOut(value) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0)
+      return Math.trunc(value);
+    if (typeof value === "string") {
+      const n = Number.parseInt(value, 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return null;
+  }
+
+  function fallbackWorkflowMaxFanOut(cwd) {
+    try {
+      const resolved = resolveLittleCoderSettings(cwd);
+      const trusted = isProjectTrustedFailClosed(
+        cwd,
+        resolved.defaultProjectTrust,
+      );
+      const workflows =
+        /** @type {any} */ (resolveKey(resolved, "workflows", trusted)) || {};
+      return positiveFanOut(workflows?.maxFanOut) ?? DEFAULT_MAX_FAN_OUT;
+    } catch {
+      return DEFAULT_MAX_FAN_OUT;
+    }
+  }
+
+  async function maxFanOutFor(cwd, body) {
+    // Validation without cwd is deliberately pure: no settings/disk read.
+    if (!cwd) {
+      return typeof body?.maxFanOut === "number"
+        ? body.maxFanOut
+        : DEFAULT_MAX_FAN_OUT;
+    }
+    if (workflowSettings) {
+      const settings = await workflowSettings(cwd);
+      const configured = positiveFanOut(settings?.maxFanOut);
+      if (configured !== null) return configured;
+    }
+    if (workflowMaxFanOut) {
+      const configured = positiveFanOut(await workflowMaxFanOut(cwd));
+      if (configured !== null) return configured;
+    }
+    return fallbackWorkflowMaxFanOut(cwd);
+  }
+
   /**
    * Run a guarded op; `fn` returns a plain result object or throws.
    * "owner only" → 403; other errors → 400. Never lets a rejection escape
@@ -1437,11 +1698,13 @@ export function startWebUiServer(opts = {}) {
       res.end("not found");
       return;
     }
-    // P4: strong opaque ETag from (mtimeMs, size) — no hashing, no content
-    // read on a cache hit. `Cache-Control: no-cache` forces revalidation via
-    // If-None-Match: never serves a stale dashboard after an update, but an
-    // unchanged file is a 304 (no full retransfer).
-    const etag = `"${st.mtimeMs}-${st.size}"`;
+    // P4: strong opaque ETag from (mtimeMs, size, ctimeMs, ino) — no hashing,
+    // no content read on a cache hit. ctime/inode also change for a same-size
+    // rewrite with a restored mtime (or a file replacement). `Cache-Control:
+    // no-cache` forces revalidation via If-None-Match: never serves a stale
+    // dashboard after an update, but an unchanged file is a 304 (no full
+    // retransfer).
+    const etag = `"${st.mtimeMs}-${st.size}-${st.ctimeMs}-${st.ino}"`;
     const inm = req.headers["if-none-match"];
     if (typeof inm === "string" && inm.length > 0 && etagMatches(inm, etag)) {
       res.writeHead(304, {
@@ -1587,6 +1850,48 @@ export function startWebUiServer(opts = {}) {
       });
     };
 
+    const sessionChangingChildOps = new Set([
+      "child_resume",
+      "child_new_session",
+      "child_switch_session",
+      "child_fork",
+      "child_clone",
+      "child_close",
+    ]);
+    const childOpMayChangeSession = (op, body) => {
+      if (sessionChangingChildOps.has(op)) return true;
+      if (["child_prompt", "child_steer", "child_follow_up"].includes(op)) {
+        return /^\s*\/(?:new|resume|fork|clone|workflow|workflow-resume)(?:\s|$)/.test(
+          typeof body?.message === "string" ? body.message : "",
+        );
+      }
+      return false;
+    };
+    const beginChildSessionChange = (body) => {
+      const id = Number(body.id);
+      // Invalidate only the in-flight generation here. The session/marker
+      // cache is invalidated after a successful op below, so a validation
+      // failure does not discard the last known good session identity.
+      workflowStatusInFlight.delete(id);
+      workflowStatusGeneration.set(
+        id,
+        (workflowStatusGeneration.get(id) ?? 0) + 1,
+      );
+    };
+    const invalidateChildSession = async (body, preserveMarker = false) => {
+      beginChildSessionChange(body);
+      try {
+        if (workflowSessionChanged) {
+          await workflowSessionChanged(body.id, { preserveMarker });
+        } else {
+          rpcMgr?.invalidateSessionId?.(body.id);
+        }
+      } catch {
+        // Session invalidation is best-effort; the manager's own revision
+        // still protects the next status probe.
+      }
+    };
+
     // RPC child operations share the same manager gate and error
     // envelope as the hand-written operations. Spawn/resume retain
     // their larger stderr-tail error cap.
@@ -1594,7 +1899,22 @@ export function startWebUiServer(opts = {}) {
       add(
         op,
         "manager",
-        async (body, snap) => await childOp(body, rpcMgr, snap),
+        async (body, snap) => {
+          const changesSession = childOpMayChangeSession(op, body);
+          if (changesSession) beginChildSessionChange(body);
+          const result = await childOp(body, rpcMgr, snap);
+          if (
+            ["child_prompt", "child_steer", "child_follow_up"].includes(op) &&
+            result &&
+            typeof result === "object" &&
+            result.sent === false
+          )
+            throw new Error("child prompt was not sent");
+          if (changesSession) {
+            await invalidateChildSession(body, op === "child_close");
+          }
+          return result;
+        },
         {
           errorMaxLen:
             op === "child_spawn" || op === "child_resume" ? 2000 : undefined,
@@ -1976,37 +2296,68 @@ export function startWebUiServer(opts = {}) {
     // ── Workflows (user-defined agent pipelines — docs/workflows.md) ──
     // All owner-gated. The dir-touching ops (list/get/save/delete/
     // agents/run) route cwd through requireWorkflowCwd (allowlist-
-    // verified); validate/templates are pure (no disk); status resolves
+    // verified). Validation without cwd stays pure; with cwd it resolves
+    // the same trust-gated workflow settings as the TUI. Status resolves
     // the newest run-state marker for a web-UI child via the injected
     // callback.
     const handle_workflow_list = async (body, snap) => {
       const cwd = requireWorkflowCwd(snap, body.cwd);
-      return { workflows: listWorkflows(cwd) };
+      return {
+        workflows: await visibleWorkflowList(cwd),
+        workflowVersion: workflowTreeVersion(cwd),
+      };
     };
 
     add("workflow.list", "manager", handle_workflow_list);
     const handle_workflow_get = async (body, snap) => {
       const cwd = requireWorkflowCwd(snap, body.cwd);
       const name = requireWorkflowName(body);
-      const workflow = loadWorkflow(cwd, name);
-      // Storage scope (the editor shows "loaded from global — Save
-      // creates a project override"): project file wins, else global.
-      let scope = null;
-      if (workflow !== null) {
-        scope = workflowScope(cwd, name);
+      const resolved = loadWorkflowWithScope(cwd, name);
+      if (!resolved) {
+        // A malformed project-only file is still a real, explicitly
+        // deletable project entry. Apply the open trust gate before
+        // returning the empty document; an untrusted project must not turn
+        // that entry into a silent global/bundled fallback.
+        if (projectWorkflowFileExists(cwd, name)) {
+          const refusal = await workflowActionRefusal(
+            cwd,
+            name,
+            "project",
+            "open",
+          );
+          if (refusal) throw new Error(refusal);
+        }
+        return {
+          workflow: null,
+          scope: null,
+          workflowVersion: workflowDocVersion(cwd, name),
+        };
       }
-      return { workflow, scope };
+      const refusal = await workflowActionRefusal(
+        cwd,
+        name,
+        resolved.scope,
+        "open",
+      );
+      if (refusal) throw new Error(refusal);
+      return {
+        workflow: resolved.doc,
+        scope: resolved.scope,
+        workflowVersion: workflowDocVersion(cwd, name),
+      };
     };
 
     add("workflow.get", "manager", handle_workflow_get);
-    const handle_workflow_validate = async (body) => {
-      // Pure: no cwd, no allowlist. A validation failure is a 400 with
-      // the error list (the editor surfaces it live and on Save).
+    const handle_workflow_validate = async (body, snap) => {
+      // No cwd = pure validation (the original standalone API). The web
+      // editor sends cwd, which both allowlists the project and resolves
+      // its trust-gated maxFanOut through workflow-gates.ts.
+      const cwd =
+        typeof body.cwd === "string" && body.cwd.trim()
+          ? requireWorkflowCwd(snap, body.cwd)
+          : null;
       const v = validateWorkflow(body.doc, {
-        maxFanOut:
-          typeof body.maxFanOut === "number"
-            ? body.maxFanOut
-            : DEFAULT_MAX_FAN_OUT,
+        maxFanOut: await maxFanOutFor(cwd, body),
       });
       if (!v.ok) throw new Error(asFailure(v).errors.join("; "));
       return { ok: true, workflow: v.workflow };
@@ -2015,30 +2366,53 @@ export function startWebUiServer(opts = {}) {
     add("workflow.validate", "owner", handle_workflow_validate);
     const handle_workflow_save = async (body, snap) => {
       const cwd = requireWorkflowCwd(snap, body.cwd);
+      const name = requireWorkflowName(body);
+      // A web save always creates/updates the PROJECT override. Resolve
+      // the source scope for the trust gate (global/bundled remain visible
+      // in an untrusted project, but saving still writes project scope).
+      const existing = loadWorkflowWithScope(cwd, name);
+      const scope = existing?.scope || "project";
       // Validate FIRST (the shared validator is the single source of
       // truth with the runner): an invalid doc never touches disk.
       const v = validateWorkflow(body.doc, {
-        maxFanOut:
-          typeof body.maxFanOut === "number"
-            ? body.maxFanOut
-            : DEFAULT_MAX_FAN_OUT,
+        maxFanOut: await maxFanOutFor(cwd, body),
       });
       if (!v.ok) throw new Error(asFailure(v).errors.join("; "));
-      const name = requireWorkflowName(body);
-      // The file is always written under the validated name; the doc's
-      // own `name` field is normalized to it so path and doc agree.
-      const saved = saveWorkflow(cwd, { ...body.doc, name });
+      const refusal = await workflowActionRefusal(cwd, name, scope, "save");
+      if (refusal) throw new Error(refusal);
+      // Explicit project scope also makes a bundled source a project
+      // override; bundled package files are never modified.
+      const saved = saveWorkflow(cwd, { ...body.doc, name }, "project");
       if (!saved.ok) throw new Error(asFailure(saved).error);
-      return { ok: true, path: saved.path };
+      return {
+        ok: true,
+        path: saved.path,
+        workflowVersion: workflowDocVersion(cwd, name),
+      };
     };
 
     add("workflow.save", "manager", handle_workflow_save);
     const handle_workflow_delete = async (body, snap) => {
       const cwd = requireWorkflowCwd(snap, body.cwd);
       const name = requireWorkflowName(body);
-      const del = deleteWorkflow(cwd, name);
+      const resolved = loadWorkflowWithScope(cwd, name);
+      const projectFileExists = projectWorkflowFileExists(cwd, name);
+      // A malformed project override still owns the name in the listing,
+      // even when a global/bundled fallback loads. Delete that override
+      // first instead of accidentally deleting the fallback document.
+      const scope =
+        projectFileExists && !projectWorkflowFileLoadable(cwd, name)
+          ? "project"
+          : (resolved?.scope ?? (projectFileExists ? "project" : null));
+      if (!scope) throw new Error("not found");
+      const refusal = await workflowActionRefusal(cwd, name, scope, "delete");
+      if (refusal) throw new Error(refusal);
+      // Delete exactly the governing file. A malformed project-only file
+      // has no loaded document but still has an explicit project target;
+      // bundled package files remain read-only.
+      const del = deleteWorkflow(cwd, name, scope);
       if (!del.ok) throw new Error(asFailure(del).error);
-      return { ok: true };
+      return { ok: true, workflowVersion: workflowDocVersion(cwd, name) };
     };
 
     add("workflow.delete", "manager", handle_workflow_delete);
@@ -2065,32 +2439,60 @@ export function startWebUiServer(opts = {}) {
     const handle_workflow_run = async (body, snap) => {
       const cwd = requireWorkflowCwd(snap, body.cwd);
       const name = requireWorkflowName(body);
-      if (loadWorkflow(cwd, name) === null)
-        throw new Error(`workflow "${name}" not found`);
-      // Args: a plain string → string object (or absent). JSON is
-      // embedded in the run prompt verbatim — no whitespace in
-      // JSON.stringify output, so the prompt's single-token JSON parse
-      // in the /workflow command stays unambiguous.
+      let resolved = null;
+      let preflightError = null;
       let argsJson = "";
-      if (body.args !== undefined) {
-        if (
-          !body.args ||
-          typeof body.args !== "object" ||
-          Array.isArray(body.args)
-        )
-          throw new Error('args must be a JSON object, e.g. {"q":"..."}');
-        const flat = {};
-        for (const [k, val] of Object.entries(body.args)) {
-          if (typeof val !== "string")
-            throw new Error(`arg ${k}: value must be a string`);
-          flat[k] = val;
+      try {
+        resolved = loadWorkflowWithScope(cwd, name);
+        // Keep the canonical trust gate, but do not reject before spawn:
+        // the child carries this failure through the durable preflight
+        // wrapper and therefore gets a runId + start/end/failed marker.
+        const refusal = await workflowActionRefusal(
+          cwd,
+          name,
+          resolved?.scope || null,
+          "run",
+        );
+        if (refusal) {
+          preflightError = { error: refusal, level: "warning" };
+        } else {
+          if (!resolved) throw new Error(`workflow "${name}" not found`);
+          const valid = validateWorkflow(resolved.doc, {
+            maxFanOut: await maxFanOutFor(cwd, body),
+          });
+          if (!valid.ok) throw new Error(asFailure(valid).errors.join("; "));
+          // Args: a plain string → string object (or absent). JSON is
+          // embedded in the run prompt verbatim — no whitespace in
+          // JSON.stringify output, so the prompt's single-token JSON parse
+          // in the /workflow command stays unambiguous.
+          if (body.args !== undefined) {
+            if (
+              !body.args ||
+              typeof body.args !== "object" ||
+              Array.isArray(body.args)
+            )
+              throw new Error('args must be a JSON object, e.g. {"q":"..."}');
+            const flat = Object.create(null);
+            for (const [k, val] of Object.entries(body.args)) {
+              if (typeof val !== "string")
+                throw new Error(`arg ${k}: value must be a string`);
+              flat[k] = val;
+            }
+            argsJson = ` ${JSON.stringify(flat)}`;
+          }
         }
-        argsJson = ` ${JSON.stringify(flat)}`;
+      } catch (err) {
+        preflightError = {
+          error: err instanceof Error ? err.message : String(err),
+          level: "error",
+        };
       }
-      // Spawn a web-UI child whose INITIAL PROMPT runs the workflow
-      // (proven end-to-end by scripts/workflows-e2e.mjs). The child
-      // pane shows the transcript; the run-status strip reads the
-      // marker via workflow.status.
+      if (preflightError) {
+        argsJson = ` ${WORKFLOW_WEB_PREFLIGHT_PREFIX}${JSON.stringify(preflightError)}`;
+      }
+      // Spawn a web-UI child whose INITIAL PROMPT runs the workflow (or
+      // records the validation failure). The child pane shows the
+      // transcript; workflow.status reads its durable marker.
       const child = await rpcMgr.spawnChild({
         cwd,
         initialPrompt: `/workflow ${name}${argsJson}`,
@@ -2100,6 +2502,8 @@ export function startWebUiServer(opts = {}) {
         childId: child.id,
         pid: child.pid,
         sessionFile: child.sessionFile ?? null,
+        workflowVersion: workflowDocVersion(cwd, name),
+        ...(preflightError ? { preflightError: preflightError.error } : {}),
       };
     };
 
@@ -2109,8 +2513,132 @@ export function startWebUiServer(opts = {}) {
       const childId = Number(body.child);
       if (!Number.isInteger(childId) || childId <= 0)
         throw new Error("child: a valid child id is required");
-      const run = await workflowRunStatus(childId);
-      return { run: run ?? null };
+
+      let raw;
+      let callbackFailed = false;
+      for (;;) {
+        const generation = workflowStatusGeneration.get(childId) ?? 0;
+        let pending = workflowStatusInFlight.get(childId);
+        if (!pending) {
+          pending = Promise.resolve().then(() => workflowRunStatus(childId));
+          workflowStatusInFlight.set(childId, pending);
+          // Settle-based cleanup keeps the entry alive for every waiter.
+          // Deleting it in each waiter's finally would let a third request
+          // start a duplicate probe before the other waiters resume.
+          pending
+            .finally(() => {
+              if (workflowStatusInFlight.get(childId) === pending) {
+                workflowStatusInFlight.delete(childId);
+              }
+            })
+            .catch(() => {});
+        }
+        try {
+          raw = await pending;
+          callbackFailed = false;
+        } catch {
+          // A rejected probe is transient, not proof that the child exited.
+          // Keep the response envelope successful so the browser schedules
+          // its next poll; listChildren below can still confirm closure.
+          raw = null;
+          callbackFailed = true;
+        }
+        if (generation !== (workflowStatusGeneration.get(childId) ?? 0)) {
+          // A session/run-changing child op superseded this callback. Join
+          // the new generation instead of returning the old session's marker.
+          callbackFailed = false;
+          continue;
+        }
+        break;
+      }
+
+      // Older embedders return the marker directly. The owner additionally
+      // returns {run, probe, sessionId}; accept both without changing the
+      // legacy callback contract.
+      const detailed =
+        raw &&
+        typeof raw === "object" &&
+        Object.prototype.hasOwnProperty.call(raw, "run") &&
+        (Object.prototype.hasOwnProperty.call(raw, "probe") ||
+          Object.prototype.hasOwnProperty.call(raw, "sessionId"));
+      const run = detailed ? raw.run : raw;
+      const hasDetailedSession =
+        detailed && Object.prototype.hasOwnProperty.call(raw, "sessionId");
+      let records = [];
+      try {
+        records = rpcMgr?.listChildren?.() ?? [];
+      } catch {
+        records = [];
+      }
+      const child =
+        (Array.isArray(records) ? records : []).find(
+          (c) => c && Number(c.id) === childId,
+        ) ?? null;
+      const closing = child?.status === "closing";
+      const closed = Boolean(
+        child &&
+        (child.status === "dead" ||
+          child.exited === true ||
+          (child.closed === true && !closing) ||
+          child.status === "closed"),
+      );
+      const callbackProbe = callbackFailed
+        ? "transient"
+        : detailed
+          ? ["ok", "transient", "closed"].includes(raw.probe)
+            ? raw.probe
+            : "transient"
+          : "ok";
+      // A close request is still in flight until the exit event. Do not let
+      // an older callback's closed result stop polling prematurely.
+      const probe = closed
+        ? "closed"
+        : closing && callbackProbe === "closed"
+          ? "transient"
+          : callbackProbe;
+      const sessionId = hasDetailedSession
+        ? typeof raw.sessionId === "string" && raw.sessionId
+          ? raw.sessionId
+          : null
+        : (child?.sessionId ?? null);
+      const runCwd =
+        typeof run?.cwd === "string"
+          ? run.cwd
+          : typeof child?.cwd === "string"
+            ? child.cwd
+            : null;
+      const runName = workflowRunName(run);
+      let workflowVersion = null;
+      if (runCwd) {
+        try {
+          workflowVersion = runName
+            ? workflowDocVersion(runCwd, runName)
+            : workflowTreeVersion(runCwd);
+        } catch {
+          workflowVersion = null;
+        }
+      }
+      return {
+        run: run ?? null,
+        probe,
+        ...(hasDetailedSession || sessionId || child
+          ? { sessionId: sessionId ?? null }
+          : {}),
+        ...(child
+          ? {
+              childStatus: child.status,
+              childPid: child.pid,
+              childCreatedAt: child.createdAt,
+              childSessionFile: child.sessionFile ?? null,
+              childSessionRevision:
+                typeof child.sessionRevision === "number"
+                  ? child.sessionRevision
+                  : null,
+            }
+          : {}),
+        ...(closed || (probe === "closed" && !closing) ? { exited: true } : {}),
+        ...(runCwd ? { workflowVersion } : {}),
+      };
     };
 
     add("workflow.status", "owner", handle_workflow_status);

@@ -9,10 +9,15 @@ import {
   vi,
 } from "vitest";
 import {
+  existsSync,
+  linkSync,
+  lstatSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -396,7 +401,7 @@ describe("/workflow argument parsing", () => {
   it("errors on malformed JSON", async () => {
     writeWorkflow(wfDir, "wf1");
     const { notifications } = await invokeWorkflow("wf1 {bad");
-    expect(executeWorkflowMock).not.toHaveBeenCalled();
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
     expect(notifications.some((n) => n.message.includes("invalid JSON"))).toBe(
       true,
     );
@@ -407,7 +412,7 @@ describe("/workflow argument parsing", () => {
       args: { q: { type: "string" }, n: { type: "string" } },
     });
     const { notifications } = await invokeWorkflow("wf2 bare text");
-    expect(executeWorkflowMock).not.toHaveBeenCalled();
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
     const err = notifications.find((n) => n.level === "error");
     expect(err?.message).toContain("q");
     expect(err?.message).toContain("n");
@@ -417,7 +422,7 @@ describe("/workflow argument parsing", () => {
   it("errors when a no-arg workflow gets raw text", async () => {
     writeWorkflow(wfDir, "wf0", { args: {} });
     const { notifications } = await invokeWorkflow("wf0 extra");
-    expect(executeWorkflowMock).not.toHaveBeenCalled();
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
     expect(notifications.some((n) => n.message.includes("no arguments"))).toBe(
       true,
     );
@@ -425,7 +430,7 @@ describe("/workflow argument parsing", () => {
 
   it("still reports an unknown workflow", async () => {
     const { notifications } = await invokeWorkflow('missing {"a":1}');
-    expect(executeWorkflowMock).not.toHaveBeenCalled();
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
     expect(notifications.some((n) => n.message.includes("not found"))).toBe(
       true,
     );
@@ -502,6 +507,24 @@ describe("workflow-as-command bindings", () => {
     const fakePi = await loadExtension();
     expect(fakePi.registeredCommands).toContain("loaded-cmd");
     expect(fakePi.commands.get("loaded-cmd")).toBeDefined();
+  });
+
+  it("batches host registry lookups during load-time registration", async () => {
+    writeWorkflow(wfDir, "wf1", { command: "cmd1" });
+    writeWorkflow(wfDir, "wf2", { command: "cmd2" });
+    const fakePi = makePi();
+    const getCommands = vi.fn(fakePi.pi.getCommands);
+    const getAllTools = vi.fn(fakePi.pi.getAllTools);
+    fakePi.pi.getCommands = getCommands;
+    fakePi.pi.getAllTools = getAllTools;
+
+    extension(fakePi.pi as unknown as ExtensionAPI);
+
+    expect(getCommands).toHaveBeenCalledTimes(1);
+    expect(getAllTools).toHaveBeenCalledTimes(1);
+    expect(fakePi.registeredCommands).toEqual(
+      expect.arrayContaining(["cmd1", "cmd2"]),
+    );
   });
 
   it("refuses a command name already taken by another source", async () => {
@@ -582,7 +605,7 @@ describe("workflow-as-command bindings", () => {
     expect(notifications.some((n) => n.message.includes("subagent mode"))).toBe(
       true,
     );
-    expect(executeWorkflowMock).not.toHaveBeenCalled();
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -679,9 +702,118 @@ describe("workflow-as-tool bindings", () => {
     );
     expect(res.isError).toBeUndefined();
     expect(res.content[0].text).toBe("WORKFLOW OUTPUT");
-    expect(executeWorkflowMock).toHaveBeenCalledWith(
-      expect.objectContaining({ name: "wf1", args: { msg: "from tool" } }),
+    const runOptions = executeWorkflowMock.mock.calls[0][0] as {
+      name: string;
+      args: Record<string, string>;
+    };
+    expect(runOptions.name).toBe("wf1");
+    const fenced = runOptions.args.msg;
+    const nonce = fenced.match(/^<msg nonce="([0-9a-f]{12})">/)?.[1];
+    expect(nonce).toBeDefined();
+    expect(fenced).toContain("from tool");
+    expect(fenced).toContain(`</msg nonce="${nonce}">`);
+  });
+
+  it("fences every string tool argument with a fresh nonce", async () => {
+    writeWorkflow(wfDir, "wf1", {
+      args: {
+        msg: { type: "string", required: true },
+        other: { type: "string" },
+      },
+    });
+    const fakePi = await loadExtension();
+    await invoke(fakePi, "register-workflow-tool", "wf1 my_tool d");
+    executeWorkflowMock.mockResolvedValue({
+      ok: false,
+      status: "failed",
+      runId: "r3",
+      error: "done",
+    });
+    const def = fakePi.registeredTools[0];
+    await def.execute(
+      "tc-multi",
+      { msg: "first", other: "second" },
+      undefined,
+      null,
+      { cwd, sessionManager: null, ui: undefined },
     );
+
+    const runOptions = executeWorkflowMock.mock.calls[0][0] as {
+      args: Record<string, string>;
+    };
+    const msgNonce = runOptions.args.msg.match(
+      /^<msg nonce="([0-9a-f]{12})">/,
+    )?.[1];
+    const otherNonce = runOptions.args.other.match(
+      /^<other nonce="([0-9a-f]{12})">/,
+    )?.[1];
+    expect(msgNonce).toBeDefined();
+    expect(otherNonce).toBeDefined();
+    expect(msgNonce).not.toBe(otherNonce);
+    expect(runOptions.args.msg).toContain("first");
+    expect(runOptions.args.other).toContain("second");
+  });
+
+  it("keeps empty tool args as the runner's absent-value sentinel", async () => {
+    writeWorkflow(wfDir, "wf1", {
+      args: { msg: { type: "string", required: true, default: "fallback" } },
+    });
+    const fakePi = await loadExtension();
+    await invoke(fakePi, "register-workflow-tool", "wf1 my_tool d");
+    executeWorkflowMock.mockResolvedValue({
+      ok: false,
+      status: "failed",
+      runId: "r4",
+      error: "done",
+    });
+    const def = fakePi.registeredTools[0];
+    await def.execute("tc-empty", { msg: "" }, undefined, null, {
+      cwd,
+      sessionManager: null,
+      ui: undefined,
+    });
+    const runOptions = executeWorkflowMock.mock.calls[0][0] as {
+      args: Record<string, string>;
+    };
+    expect(runOptions.args.msg).toBe("");
+  });
+
+  it("preserves __proto__ in tool schemas and execution arguments", async () => {
+    writeWorkflow(wfDir, "wf1", {
+      args: JSON.parse(
+        '{"__proto__":{"type":"string","required":true},"msg":{"type":"string"}}',
+      ),
+    });
+    const fakePi = await loadExtension();
+    await invoke(fakePi, "register-workflow-tool", "wf1 proto_tool d");
+    const def = fakePi.registeredTools[0];
+    const properties = def.parameters.properties;
+    expect(Object.prototype.hasOwnProperty.call(properties, "__proto__")).toBe(
+      true,
+    );
+    expect(properties?.__proto__).toBeTruthy();
+    expect(def.parameters.required).toContain("__proto__");
+
+    executeWorkflowMock.mockResolvedValue({
+      ok: false,
+      status: "failed",
+      runId: "proto-run",
+      error: "done",
+    });
+    await def.execute(
+      "tc-proto",
+      JSON.parse('{"__proto__":"proto-value","msg":"ordinary"}'),
+      undefined,
+      null,
+      { cwd, sessionManager: null, ui: undefined },
+    );
+    const runOptions = executeWorkflowMock.mock.calls[0][0] as {
+      args: Record<string, string>;
+    };
+    expect(
+      Object.prototype.hasOwnProperty.call(runOptions.args, "__proto__"),
+    ).toBe(true);
+    expect(runOptions.args.__proto__).toContain("proto-value");
   });
 
   it("reports a failed run as an error tool result", async () => {
@@ -720,7 +852,7 @@ describe("workflow-as-tool bindings", () => {
     });
     expect(res.isError).toBe(true);
     expect(res.content[0].text).toContain("subagent mode");
-    expect(executeWorkflowMock).not.toHaveBeenCalled();
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
   });
 
   it("re-registers persisted tool bindings at load time", async () => {
@@ -778,6 +910,379 @@ describe("workflow-as-tool bindings", () => {
     const notes = await invoke(fakePi, "register-workflow-tool", "wf1 t d");
     expect(notes.some((n) => n.message.includes("subagent mode"))).toBe(true);
     expect(readWorkflow(wfDir, "wf1").tool).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Binding validation, trust, scope, and transactional restoration
+// ---------------------------------------------------------------------------
+
+describe("workflow binding validation and transactions", () => {
+  let tmp: string;
+  let cwd: string;
+  let wfDir: string;
+  let bundledDir: string;
+  let untrustedRoot: string;
+  let savedBundled: string | undefined;
+  let savedOverride: string | undefined;
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(fixturesRoot, "lc-wf-binding-tx-"));
+    cwd = join(tmp, "project");
+    wfDir = join(cwd, ".little-coder", "workflows");
+    bundledDir = join(tmp, "bundled");
+    mkdirSync(wfDir, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(bundledDir, { recursive: true });
+    untrustedRoot = mkdtempSync(join(tmpdir(), "lc-wf-binding-untrusted-"));
+    savedBundled = process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
+    savedOverride = process.env.LITTLE_CODER_WORKFLOWS_DIR;
+    process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = bundledDir;
+    delete process.env.LITTLE_CODER_WORKFLOWS_DIR;
+    clearSubagentEnv();
+    executeWorkflowMock.mockReset();
+  });
+
+  afterEach(() => {
+    if (savedBundled === undefined)
+      delete process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
+    else process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = savedBundled;
+    if (savedOverride === undefined)
+      delete process.env.LITTLE_CODER_WORKFLOWS_DIR;
+    else process.env.LITTLE_CODER_WORKFLOWS_DIR = savedOverride;
+    restoreSubagentEnv();
+    rmSync(tmp, { recursive: true, force: true });
+    rmSync(untrustedRoot, { recursive: true, force: true });
+  });
+
+  async function loadExtension() {
+    const fakePi = makePi();
+    extension(fakePi.pi as unknown as ExtensionAPI);
+    return fakePi;
+  }
+
+  async function invoke(
+    fakePi: Awaited<ReturnType<typeof loadExtension>>,
+    command: string,
+    args: string,
+    runCwd: string = cwd,
+  ) {
+    const cmd = fakePi.commands.get(command)!;
+    const { ctx, notifications } = makeCtx(runCwd);
+    await cmd.handler(args, ctx);
+    return notifications;
+  }
+
+  function writeOverFanOutWorkflow(): void {
+    writeWorkflow(wfDir, "wf1", {
+      command: "oldcmd",
+      nodes: {
+        source: { type: "code", code: "(ctx) => ['a', 'b']" },
+        target: { type: "code", code: "(ctx) => 1" },
+      },
+      edges: [{ from: "source", to: "target", kind: "map", limit: 3 }],
+    });
+  }
+
+  it("validates bind and unbind with the project's resolved maxFanOut", async () => {
+    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".pi", "settings.json"),
+      JSON.stringify({ little_coder: { workflows: { maxFanOut: 1 } } }),
+    );
+    writeOverFanOutWorkflow();
+    const fakePi = await loadExtension();
+
+    const bindNotes = await invoke(
+      fakePi,
+      "register-workflow-command",
+      "wf1 newcmd",
+    );
+    expect(bindNotes.some((n) => n.message.includes("maxFanOut 1"))).toBe(true);
+    expect(readWorkflow(wfDir, "wf1").command).toBe("oldcmd");
+    expect(fakePi.commands.has("newcmd")).toBe(false);
+
+    const unbindNotes = await invoke(
+      fakePi,
+      "unregister-workflow-command",
+      "wf1",
+    );
+    expect(unbindNotes.some((n) => n.message.includes("maxFanOut 1"))).toBe(
+      true,
+    );
+    expect(readWorkflow(wfDir, "wf1").command).toBe("oldcmd");
+  });
+
+  it("refuses untrusted-project bind and unbind before file or live mutation", async () => {
+    const untrustedCwd = join(untrustedRoot, "project");
+    const untrustedWfDir = join(untrustedCwd, ".little-coder", "workflows");
+    mkdirSync(untrustedWfDir, { recursive: true });
+    writeWorkflow(untrustedWfDir, "wf1", { command: "oldcmd" });
+    const fakePi = await loadExtension();
+
+    const bindNotes = await invoke(
+      fakePi,
+      "register-workflow-command",
+      "wf1 newcmd",
+      untrustedCwd,
+    );
+    expect(bindNotes.some((n) => n.message.includes("not trusted"))).toBe(true);
+    expect(readWorkflow(untrustedWfDir, "wf1").command).toBe("oldcmd");
+    expect(fakePi.commands.has("newcmd")).toBe(false);
+
+    const unbindNotes = await invoke(
+      fakePi,
+      "unregister-workflow-command",
+      "wf1",
+      untrustedCwd,
+    );
+    expect(unbindNotes.some((n) => n.message.includes("not trusted"))).toBe(
+      true,
+    );
+    expect(readWorkflow(untrustedWfDir, "wf1").command).toBe("oldcmd");
+  });
+
+  it("saves and removes bundled command/tool bindings as project overrides", async () => {
+    writeWorkflow(bundledDir, "bwf");
+    const fakePi = await loadExtension();
+
+    await invoke(fakePi, "register-workflow-command", "bwf newcmd");
+    expect(readWorkflow(wfDir, "bwf").command).toBe("newcmd");
+    expect(readWorkflow(bundledDir, "bwf").command).toBeUndefined();
+    expect(fakePi.commands.has("newcmd")).toBe(true);
+    await invoke(fakePi, "unregister-workflow-command", "bwf");
+    expect(readWorkflow(wfDir, "bwf").command).toBeUndefined();
+
+    await invoke(
+      fakePi,
+      "register-workflow-tool",
+      "bwf bundled_tool Bundled tool",
+    );
+    expect(readWorkflow(wfDir, "bwf").tool).toBe("bundled_tool");
+    expect(readWorkflow(wfDir, "bwf").toolDescription).toBe("Bundled tool");
+    expect(readWorkflow(bundledDir, "bwf").tool).toBeUndefined();
+    expect(fakePi.registeredTools.map((t) => t.name)).toContain("bundled_tool");
+    await invoke(fakePi, "unregister-workflow-tool", "bwf");
+    expect(readWorkflow(wfDir, "bwf").tool).toBeUndefined();
+    expect(readWorkflow(wfDir, "bwf").toolDescription).toBeUndefined();
+  });
+
+  it("restores previous command/tool fields when live registration fails", async () => {
+    writeWorkflow(wfDir, "wf1", {
+      command: "oldcmd",
+      tool: "old_tool",
+      toolDescription: "old description",
+    });
+    const fakePi = await loadExtension();
+    fakePi.pi.registerCommand = () => {
+      throw new Error("command registry boom");
+    };
+    fakePi.pi.registerTool = () => {
+      throw new Error("tool registry boom");
+    };
+
+    const commandNotes = await invoke(
+      fakePi,
+      "register-workflow-command",
+      "wf1 newcmd",
+    );
+    expect(
+      commandNotes.some((n) => n.message.includes("command registry boom")),
+    ).toBe(true);
+    expect(
+      commandNotes.some((n) => n.message.includes("previous binding restored")),
+    ).toBe(true);
+    expect(readWorkflow(wfDir, "wf1").command).toBe("oldcmd");
+
+    const toolNotes = await invoke(
+      fakePi,
+      "register-workflow-tool",
+      "wf1 new_tool new description",
+    );
+    expect(
+      toolNotes.some((n) => n.message.includes("tool registry boom")),
+    ).toBe(true);
+    const restored = readWorkflow(wfDir, "wf1");
+    expect(restored.command).toBe("oldcmd");
+    expect(restored.tool).toBe("old_tool");
+    expect(restored.toolDescription).toBe("old description");
+  });
+
+  it("normalizes a binding candidate to the loaded filename alias", async () => {
+    writeWorkflow(wfDir, "alias", { name: "internal-name" });
+    const fakePi = await loadExtension();
+
+    const notes = await invoke(
+      fakePi,
+      "register-workflow-command",
+      "alias newcmd",
+    );
+    expect(notes.at(-1)?.message).toContain("Registered /newcmd");
+    const saved = readWorkflow(wfDir, "alias");
+    expect(saved.name).toBe("alias");
+    expect(saved.command).toBe("newcmd");
+    expect(existsSync(join(wfDir, "internal-name.json"))).toBe(false);
+  });
+
+  it("restores the same alias path and original bytes on binding rollback", async () => {
+    writeWorkflow(wfDir, "alias", {
+      name: "internal-name",
+      command: "oldcmd",
+    });
+    const aliasPath = join(wfDir, "alias.json");
+    const original = readFileSync(aliasPath, "utf8");
+    const fakePi = await loadExtension();
+    fakePi.pi.registerCommand = () => {
+      throw new Error("alias registry boom");
+    };
+
+    const notes = await invoke(
+      fakePi,
+      "register-workflow-command",
+      "alias newcmd",
+    );
+    expect(notes.some((n) => n.message.includes("alias registry boom"))).toBe(
+      true,
+    );
+    expect(readFileSync(aliasPath, "utf8")).toBe(original);
+    expect(existsSync(join(wfDir, "internal-name.json"))).toBe(false);
+  });
+
+  it("restores raw snapshot bytes through atomic binding rollback", async () => {
+    const aliasPath = join(wfDir, "alias.json");
+    const original = Buffer.concat([
+      Buffer.from('{"name":"internal-'),
+      Buffer.from([0xff]),
+      Buffer.from(
+        '","version":1,"args":{"msg":{"type":"string","required":true}},"nodes":{"a":{"type":"code","code":"(ctx) => 1"}},"edges":[],"command":"oldcmd"}',
+      ),
+    ]);
+    writeFileSync(aliasPath, original);
+    const fakePi = await loadExtension();
+    fakePi.pi.registerCommand = () => {
+      throw new Error("raw snapshot registry boom");
+    };
+
+    await invoke(fakePi, "register-workflow-command", "alias newcmd");
+    expect(readFileSync(aliasPath).equals(original)).toBe(true);
+  });
+
+  it("does not overwrite an outside inode when rollback finds a symlink", async () => {
+    writeWorkflow(wfDir, "alias", {
+      name: "internal-name",
+      command: "oldcmd",
+    });
+    const aliasPath = join(wfDir, "alias.json");
+    const outside = join(tmp, "outside-alias");
+    writeFileSync(outside, "outside-precious");
+    const fakePi = await loadExtension();
+    fakePi.pi.registerCommand = () => {
+      unlinkSync(aliasPath);
+      symlinkSync(outside, aliasPath);
+      throw new Error("symlink rollback boom");
+    };
+
+    await invoke(fakePi, "register-workflow-command", "alias newcmd");
+    expect(readFileSync(outside, "utf8")).toBe("outside-precious");
+    expect(lstatSync(aliasPath).isSymbolicLink()).toBe(true);
+  });
+
+  it("does not overwrite an outside inode when rollback finds a hard link", async () => {
+    writeWorkflow(wfDir, "alias", {
+      name: "internal-name",
+      command: "oldcmd",
+    });
+    const aliasPath = join(wfDir, "alias.json");
+    const outside = join(tmp, "outside-alias");
+    writeFileSync(outside, "outside-precious");
+    const fakePi = await loadExtension();
+    fakePi.pi.registerCommand = () => {
+      unlinkSync(aliasPath);
+      linkSync(outside, aliasPath);
+      throw new Error("hard-link rollback boom");
+    };
+
+    await invoke(fakePi, "register-workflow-command", "alias newcmd");
+    expect(readFileSync(outside, "utf8")).toBe("outside-precious");
+    expect(lstatSync(aliasPath).nlink).toBe(2);
+  });
+
+  it("rolls back a bundled alias override at the filename path", async () => {
+    writeWorkflow(bundledDir, "bwf", {
+      name: "internal-bwf",
+      command: "oldcmd",
+    });
+    const fakePi = await loadExtension();
+    fakePi.pi.registerCommand = () => {
+      throw new Error("bundled alias registry boom");
+    };
+
+    const notes = await invoke(
+      fakePi,
+      "register-workflow-command",
+      "bwf newcmd",
+    );
+    expect(
+      notes.some((n) => n.message.includes("bundled alias registry boom")),
+    ).toBe(true);
+    expect(existsSync(join(wfDir, "bwf.json"))).toBe(false);
+    expect(existsSync(join(wfDir, "internal-bwf.json"))).toBe(false);
+    expect(readWorkflow(bundledDir, "bwf").command).toBe("oldcmd");
+  });
+
+  it("removes a new bundled project override when live registration fails", async () => {
+    writeWorkflow(bundledDir, "bwf", { command: "oldcmd" });
+    const fakePi = await loadExtension();
+    fakePi.pi.registerCommand = () => {
+      throw new Error("bundled command registry boom");
+    };
+
+    const notes = await invoke(
+      fakePi,
+      "register-workflow-command",
+      "bwf newcmd",
+    );
+    expect(
+      notes.some((n) => n.message.includes("bundled command registry boom")),
+    ).toBe(true);
+    expect(existsSync(join(wfDir, "bwf.json"))).toBe(false);
+    expect(readWorkflow(bundledDir, "bwf").command).toBe("oldcmd");
+  });
+
+  it("preserves bundled fields when the project override save fails", async () => {
+    writeWorkflow(bundledDir, "bwf", {
+      command: "oldcmd",
+      tool: "old_tool",
+      toolDescription: "old description",
+    });
+    // A directory at the project override path makes the atomic save fail
+    // after resolution has selected the valid bundled document.
+    mkdirSync(join(wfDir, "bwf.json"), { recursive: true });
+    const fakePi = await loadExtension();
+
+    const commandNotes = await invoke(
+      fakePi,
+      "register-workflow-command",
+      "bwf newcmd",
+    );
+    expect(
+      commandNotes.some((n) => n.message.includes("Failed to persist")),
+    ).toBe(true);
+    expect(readWorkflow(bundledDir, "bwf").command).toBe("oldcmd");
+    expect(fakePi.commands.has("newcmd")).toBe(false);
+
+    const toolNotes = await invoke(
+      fakePi,
+      "register-workflow-tool",
+      "bwf new_tool new description",
+    );
+    expect(toolNotes.some((n) => n.message.includes("Failed to persist"))).toBe(
+      true,
+    );
+    const bundled = readWorkflow(bundledDir, "bwf");
+    expect(bundled.command).toBe("oldcmd");
+    expect(bundled.tool).toBe("old_tool");
+    expect(bundled.toolDescription).toBe("old description");
   });
 });
 
@@ -909,7 +1414,7 @@ describe("/workflow-resume", () => {
     // No wf1 def in the override dir — the resume cannot re-run it.
     writeFixtureRun();
     const { notifications } = await invokeResume(runId);
-    expect(executeWorkflowMock).not.toHaveBeenCalled();
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
     expect(
       notifications.some((n) => n.message.includes('Workflow "wf1" not found')),
     ).toBe(true);
@@ -1018,13 +1523,13 @@ describe("untrusted project-scope refusal (fail-closed trust gate)", () => {
     return fakePi;
   }
 
-  it("refuses /workflow for an untrusted project (no run, a warning)", async () => {
+  it("refuses /workflow for an untrusted project (failed preflight, a warning)", async () => {
     writeWorkflow(wfDir, "wf1");
     const fakePi = await loadExtension();
     const cmd = fakePi.commands.get("workflow")!;
     const { ctx, notifications } = makeCtx(untrustedCwd);
     await cmd.handler("wf1 hello", ctx);
-    expect(executeWorkflowMock).not.toHaveBeenCalled();
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
     const warn = notifications.find(
       (n) => n.level === "warning" && n.message.includes("not trusted"),
     );
@@ -1064,7 +1569,7 @@ describe("untrusted project-scope refusal (fail-closed trust gate)", () => {
       makeSessionManager(sessionId, branch),
     );
     await cmd.handler(runId, ctx);
-    expect(executeWorkflowMock).not.toHaveBeenCalled();
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
     const warn = notifications.find(
       (n) => n.level === "warning" && n.message.includes("not trusted"),
     );
@@ -1173,7 +1678,7 @@ describe("run trust gate on bound surfaces (revoked after registration)", () => 
       // must win over the binding's existence.
       const run2 = makeCtx(cwd);
       await bound.handler("hello again", run2.ctx);
-      expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
+      expect(executeWorkflowMock).toHaveBeenCalledTimes(2);
       const warn = run2.notifications.find(
         (n) => n.level === "warning" && n.message.includes("not trusted"),
       );
@@ -1227,7 +1732,7 @@ describe("run trust gate on bound surfaces (revoked after registration)", () => 
         null,
         tctx,
       );
-      expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
+      expect(executeWorkflowMock).toHaveBeenCalledTimes(2);
       expect(res2.isError).toBe(true);
       expect(res2.content[0].text).toContain("not trusted");
       expect(res2.content[0].text).toContain(
@@ -1240,13 +1745,11 @@ describe("run trust gate on bound surfaces (revoked after registration)", () => 
 });
 
 // ---------------------------------------------------------------------------
-// Untrusted shadow run-gate corner: the "run" rule keys off the project
-// file's DISK PRESENCE, not the effective scope — a MALFORMED project file
-// that shadows a loadable same-named GLOBAL workflow still refuses the
-// run. (The refusal describe's LITTLE_CODER_WORKFLOWS_DIR override mode is
-// single-dir and cannot shadow; this needs the two-dir project→global
-// layout, with the global dir redirected through a temp HOME — the
-// HOME-redirect pattern from workflow-editor.test.ts.)
+// Untrusted shadow run-gate corner: run trust follows the RESOLVED scope,
+// not project-file presence. A MALFORMED project file therefore falls
+// through to a loadable same-named GLOBAL workflow exactly like
+// loadWorkflow. (The refusal describe's single-dir override cannot shadow;
+// this uses the two-dir project→global layout and a temp HOME.)
 // ---------------------------------------------------------------------------
 
 describe("untrusted shadow run-gate corner (malformed project file shadows a loadable global)", () => {
@@ -1261,9 +1764,8 @@ describe("untrusted shadow run-gate corner (malformed project file shadows a loa
     untrustedRoot = mkdtempSync(join(tmpdir(), "lc-wf-shadow-"));
     untrustedCwd = join(untrustedRoot, "project");
     mkdirSync(untrustedCwd, { recursive: true });
-    // The malformed PROJECT-scope file: PRESENT on disk (the run gate's
-    // key) but unparseable (so it does not shadow the global's
-    // loadability — loadWorkflow falls through to the global def).
+    // The malformed PROJECT-scope file is present but unparseable, so
+    // resolution falls through to the global def.
     const projectWfDir = join(untrustedCwd, ".little-coder", "workflows");
     mkdirSync(projectWfDir, { recursive: true });
     writeFileSync(join(projectWfDir, "wf1.json"), "{ not json");
@@ -1291,19 +1793,38 @@ describe("untrusted shadow run-gate corner (malformed project file shadows a loa
     rmSync(home, { recursive: true, force: true });
   });
 
-  it("refuses the run of a loadable global SHADOWED by a malformed untrusted project file (the trust gate, not not-found)", async () => {
+  it("fails closed when only a malformed project file exists", async () => {
+    rmSync(join(home, ".little-coder", "workflows", "wf1.json"));
     const fakePi = makePi();
     extension(fakePi.pi as unknown as ExtensionAPI);
     const cmd = fakePi.commands.get("workflow")!;
     const { ctx, notifications } = makeCtx(untrustedCwd);
     await cmd.handler("wf1 hello", ctx);
-    expect(executeWorkflowMock).not.toHaveBeenCalled();
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
     const warn = notifications.find(
       (n) => n.level === "warning" && n.message.includes("not trusted"),
     );
     expect(warn?.message).toContain('Workflow "wf1" is project-scoped');
-    // The global def IS loadable — the refusal must be the TRUST gate, not
-    // a "not found" (and not an arg-parsing or validation error).
+    expect(notifications.some((n) => n.message.includes("not found"))).toBe(
+      false,
+    );
+  });
+
+  it("runs a loadable global SHADOWED by a malformed untrusted project file", async () => {
+    const fakePi = makePi();
+    extension(fakePi.pi as unknown as ExtensionAPI);
+    const cmd = fakePi.commands.get("workflow")!;
+    const { ctx, notifications } = makeCtx(untrustedCwd);
+    await cmd.handler("wf1 hello", ctx);
+    expect(executeWorkflowMock).toHaveBeenCalledTimes(1);
+    expect(executeWorkflowMock).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "wf1", args: { msg: "hello" } }),
+    );
+    expect(
+      notifications.some(
+        (n) => n.level === "warning" && n.message.includes("project-scoped"),
+      ),
+    ).toBe(false);
     expect(notifications.some((n) => n.message.includes("not found"))).toBe(
       false,
     );

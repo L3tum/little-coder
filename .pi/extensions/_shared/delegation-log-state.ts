@@ -2,10 +2,13 @@
 // Marker writes remain atomic and best-effort; readers tolerate missing or
 // malformed sidecars.
 
-import { mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, type Stats } from "node:fs";
 import { join } from "node:path";
-import { atomicWriteJson } from "./settings-write.mjs";
-import { runDir, safeFilePart } from "./delegation-log-layout.ts";
+import {
+  runDir,
+  safeFilePart,
+  writeDelegationRunJson,
+} from "./delegation-log-layout.ts";
 
 /** On-disk run-state marker (the crash-recovery "start/terminal file"). */
 /**
@@ -129,15 +132,15 @@ export interface RunState {
  * is writing its marker).
  */
 function writeStateDirectory(
+  sessionDirectory: string,
   runDirectory: string,
   state: RunState,
   stampPid: boolean,
 ): boolean {
   try {
-    mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
     // Stamp the writer as owner unless a caller is copying an existing
     // owner snapshot (claim staging) or preserving a scanned owner pid.
-    atomicWriteJson(join(runDirectory, "state.json"), {
+    writeDelegationRunJson(sessionDirectory, runDirectory, "state.json", {
       ...state,
       ...(stampPid ? { pid: process.pid } : {}),
     });
@@ -155,8 +158,8 @@ export function writeRunStateAt(
   stampPid = true,
 ): boolean {
   const runDirectory = runDir(dir, dirName, { exact: true });
-  return runDirectory
-    ? writeStateDirectory(runDirectory, state, stampPid)
+  return runDirectory && dir
+    ? writeStateDirectory(dir, runDirectory, state, stampPid)
     : false;
 }
 
@@ -190,7 +193,7 @@ export function writeRunState(
   state: RunState,
 ): void {
   const runDirectory = resolveRunDirectoryByRunId(dir, runId);
-  if (runDirectory) writeStateDirectory(runDirectory, state, true);
+  if (runDirectory && dir) writeStateDirectory(dir, runDirectory, state, true);
 }
 
 /** Read a run-state marker; `undefined` when absent or malformed. */
@@ -273,23 +276,101 @@ export function readRunStateByRunId(
   return findRunStateByRunId(dir, runId)?.state;
 }
 
+/** Stat-only identity of one run directory and its optional state.json.
+ * Every run directory is represented, including directories whose first
+ * marker has not been published and markers which the workflow selector will
+ * skip (malformed or non-workflow documents). */
+export interface WorkflowRunMarkerFreshness {
+  name: string;
+  runDir: string;
+  runDirMtimeMs: number;
+  runDirCtimeMs: number;
+  runDirIno: number;
+  statePath: string;
+  stateMtimeMs: number | null;
+  stateSize: number | null;
+  stateCtimeMs: number | null;
+  stateIno: number | null;
+}
+
+/** The complete result of a workflow-marker scan, including the stat-only
+ * freshness snapshot used by identity-gated callers. */
+export interface NewestWorkflowRunMarkerMeta {
+  value: Record<string, unknown> | null;
+  path: string | null;
+  mtimeMs: number | null;
+  freshness: WorkflowRunMarkerFreshness[];
+}
+
+/**
+ * Stat every run directory and its state.json without parsing any marker.
+ * A null state identity means that state.json is absent, unreadable, or not
+ * a regular file. Null is returned when the session directory itself cannot
+ * be read, so callers do not mistake an unreadable directory for an empty
+ * one and reuse a stale cached value.
+ */
+export function readWorkflowRunMarkerFreshness(
+  dir: string | null | undefined,
+): WorkflowRunMarkerFreshness[] | null {
+  if (!dir) return [];
+  try {
+    const freshness: WorkflowRunMarkerFreshness[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const runPath = join(dir, entry.name);
+      let runSt: Stats;
+      try {
+        runSt = statSync(runPath);
+        if (!runSt.isDirectory()) continue;
+      } catch {
+        // The directory vanished or became unreadable during the scan. It
+        // will be added/removed on the next freshness pass if it reappears.
+        continue;
+      }
+      const statePath = join(runPath, "state.json");
+      let stateSt: Stats | null = null;
+      try {
+        const candidate = statSync(statePath);
+        if (candidate.isFile()) stateSt = candidate;
+      } catch {
+        // Missing state.json is a first-class freshness state: publishing
+        // the first marker must invalidate a cached result.
+      }
+      freshness.push({
+        name: entry.name,
+        runDir: runPath,
+        runDirMtimeMs: runSt.mtimeMs,
+        runDirCtimeMs: runSt.ctimeMs,
+        runDirIno: runSt.ino,
+        statePath,
+        stateMtimeMs: stateSt?.mtimeMs ?? null,
+        stateSize: stateSt?.size ?? null,
+        stateCtimeMs: stateSt?.ctimeMs ?? null,
+        stateIno: stateSt?.ino ?? null,
+      });
+    }
+    freshness.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    return freshness;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The newest WORKFLOW run-state marker under a session delegation dir:
  * the parsed marker (or null) plus the WINNING marker's path + mtimeMs
- * (both null when no marker won). The path/mtimeMs pair exists so a
- * caller that POLLS this (the webui's ~1/s run-status strip) can gate
- * repeated full scans on mtimes: while the dir's mtime AND the winner's
- * mtime are unchanged, a cached parse is still valid — a NEW run always
- * mints a fresh `<runId>/` subdir (writeRunState mkdirs it on first
- * write, which bumps the dir's mtime), and a live run's in-place
- * state.json updates change only the winner's mtime.
+ * (both null when no marker won). The `freshness` snapshot retains stat
+ * identity for every run directory and state.json, including missing,
+ * malformed, and non-workflow candidates, so identity-gated callers can
+ * detect any candidate change without reparsing unchanged markers.
  *
- * Two-phase: (1) stat every `<runId>/state.json` (cheap — no parse),
- * (2) read + parse NEWEST mtime first, returning the first parsed marker
- * whose `command` is "workflow". Non-workflow markers (pipeline runs
- * share the dir shape) are skipped, as are unreadable / malformed /
- * mid-write markers. Never throws: any failure resolves to value:null
- * (the caller's strip then shows "no run detected").
+ * Two-phase: (1) stat every run directory and `<runId>/state.json` (cheap —
+ * no parse), retaining freshness even when state.json is absent; (2) read +
+ * parse NEWEST mtime first, returning the first parsed marker whose `command`
+ * is "workflow". Non-workflow markers (pipeline runs share the dir shape) are
+ * skipped, as are unreadable / malformed / mid-write markers. Never throws:
+ * any failure resolves to value:null (the caller's strip then shows "no run
+ * detected").
  *
  * Winner selection is DETERMINISTIC: candidates are ordered by mtime
  * descending, and EQUAL mtimes (coarse-granularity filesystems, two
@@ -307,28 +388,35 @@ export function readRunStateByRunId(
  * rescans.
  *
  * @param {string | null | undefined} dir session delegation dir
- * @returns {value, path, mtimeMs} parsed marker + winning path/mtime, all
- *   null when no workflow marker won (or the dir is unreadable/absent)
+ * @returns {value, path, mtimeMs, freshness} parsed marker + winning
+ *   path/mtime (all null when no workflow marker won) and the complete
+ *   stat-only freshness snapshot
  */
-export function newestWorkflowRunMarkerMeta(dir: string | null | undefined): {
-  value: Record<string, unknown> | null;
-  path: string | null;
-  mtimeMs: number | null;
-} {
-  const none = { value: null, path: null, mtimeMs: null };
+export function newestWorkflowRunMarkerMeta(
+  dir: string | null | undefined,
+): NewestWorkflowRunMarkerMeta {
+  const none = (): NewestWorkflowRunMarkerMeta => ({
+    value: null,
+    path: null,
+    mtimeMs: null,
+    freshness: [],
+  });
   try {
-    if (!dir) return none;
+    if (!dir) return none();
+    // Phase 1: retain stat-only freshness for EVERY run directory, even when
+    // state.json is missing or the marker will later be skipped. The webui
+    // uses this snapshot to notice first publication and skipped-candidate
+    // replacement without parsing unchanged markers on every poll.
+    const freshness = readWorkflowRunMarkerFreshness(dir);
+    if (freshness === null) return none();
     const candidates: { name: string; path: string; mtimeMs: number }[] = [];
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      try {
-        const p = join(dir, entry.name, "state.json");
-        const st = statSync(p);
-        if (st.isFile())
-          candidates.push({ name: entry.name, path: p, mtimeMs: st.mtimeMs });
-      } catch {
-        /* no marker in this run dir */
-      }
+    for (const candidate of freshness) {
+      if (candidate.stateMtimeMs === null) continue;
+      candidates.push({
+        name: candidate.name,
+        path: candidate.statePath,
+        mtimeMs: candidate.stateMtimeMs,
+      });
     }
     // mtime descending; on EQUAL mtimes the lexicographically greater
     // run-dir name wins (the deterministic tie-break documented above).
@@ -337,6 +425,9 @@ export function newestWorkflowRunMarkerMeta(dir: string | null | undefined): {
         b.mtimeMs - a.mtimeMs ||
         (a.name < b.name ? 1 : a.name > b.name ? -1 : 0),
     );
+    // Phase 2: parse newest first until a workflow marker wins. Missing,
+    // malformed, and non-workflow candidates remain in `freshness` so a
+    // later change to any of them invalidates the caller's cache.
     for (const c of candidates) {
       try {
         const data = JSON.parse(readFileSync(c.path, "utf8")) as Record<
@@ -344,15 +435,20 @@ export function newestWorkflowRunMarkerMeta(dir: string | null | undefined): {
           unknown
         >;
         if (data && typeof data === "object" && data.command === "workflow") {
-          return { value: data, path: c.path, mtimeMs: c.mtimeMs };
+          return {
+            value: data,
+            path: c.path,
+            mtimeMs: c.mtimeMs,
+            freshness,
+          };
         }
       } catch {
         /* skip unreadable / mid-write markers */
       }
     }
-    return none;
+    return { value: null, path: null, mtimeMs: null, freshness };
   } catch {
-    return none;
+    return none();
   }
 }
 

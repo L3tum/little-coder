@@ -3,7 +3,7 @@
  * /workflow-edit, /workflow-resume, /workflow-stop, and the
  * workflow-as-command / workflow-as-tool binding commands.
  *
- *   /workflows                                list available workflows (project + global)
+ *   /workflows                                list available workflows (project + global + bundled)
  *   /workflow <name> [json-args | raw-arg]    run a named workflow (interactive-only)
  *   /workflow-edit [name]                     open the TUI workflow editor (no name: pick / new)
  *   /workflow-resume [runId]                  resume a stopped run
@@ -32,7 +32,9 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "@sinclair/typebox";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   newestWorkflowRunMarker,
   readPhaseOutput,
@@ -40,27 +42,34 @@ import {
   resumableWorkflowRunsInBranch,
   sessionDelegationDir,
 } from "../_shared/delegation-log.js";
+import {
+  prepareWriteParent,
+  pinnedWriteOptions,
+  writeAtomicText,
+} from "../_shared/delegation-log-layout.ts";
+import { untrustedDataFresh } from "../_shared/threading.js";
 import { isSubagentProcess } from "../_shared/subagent-process.js";
 import {
   WORKFLOW_BINDING_NAME_RE,
+  deleteWorkflow,
   isValidWorkflowName,
   listWorkflowsWithDocs,
-  loadWorkflow,
+  loadWorkflowWithScope,
   saveWorkflow,
   validateWorkflow,
-  workflowScope,
+  workflowsDirs,
 } from "../_shared/workflow-def.mjs";
+import { stopWorkflowRun, type WorkflowRunCtx } from "./runner.js";
 import {
-  executeWorkflow,
-  stopWorkflowRun,
-  type WorkflowRunCtx,
-} from "./runner.js";
-import {
+  executeWorkflowWithPreflight,
+  isWorkflowVisible,
+  projectWorkflowsTrusted,
   resolveWorkflowSettings,
   runWorkflowByName,
   visibleWorkflows,
+  WorkflowPreflightError,
   workflowGateRefusal,
-  type VisibleWorkflows,
+  type WorkflowScope,
   workflowRunKey,
 } from "./workflow-gates.js";
 import { showWorkflowEditor } from "./workflow-editor.js";
@@ -79,6 +88,33 @@ const WORKFLOW_EDIT_COMPLETION_TTL_MS = 2000;
 /** Test seam: drop the workflow-edit completion memo. */
 export function _clearWorkflowEditCompletionMemoForTests(): void {
   workflowEditCompletionMemo = null;
+}
+
+interface WorkflowDocumentEntry {
+  name: string;
+  scope: WorkflowScope;
+  doc: Record<string, unknown> | null;
+}
+
+/**
+ * Resolve and trust-filter workflow documents in ONE storage pass. The
+ * shared listWorkflowsWithDocs walk already performs first-hit resolution;
+ * using its docs here avoids the old visibleWorkflows + per-name load
+ * double-read during listing and binding registration.
+ */
+function visibleWorkflowDocuments(cwd: string): {
+  all: WorkflowDocumentEntry[];
+  visible: WorkflowDocumentEntry[];
+  hiddenProjectCount: number;
+} {
+  const trusted = projectWorkflowsTrusted(cwd);
+  const all = listWorkflowsWithDocs(cwd) as WorkflowDocumentEntry[];
+  const visible = all.filter((w) => isWorkflowVisible(trusted, w.scope));
+  return {
+    all,
+    visible,
+    hiddenProjectCount: all.length - visible.length,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -100,25 +136,170 @@ type BindingNotify = (
  * null) when the workflow is missing or fails validation — a broken def is
  * never mutated.
  */
+interface WorkflowBindingTarget {
+  /** Filename alias used for every save and rollback path. */
+  name: string;
+  doc: Record<string, unknown>;
+  scope: WorkflowScope;
+  /** Resolved once for the whole mutation transaction. */
+  maxFanOut: number;
+  /** Exact prior bytes for a bundled override or an alias-mismatched
+   *  writable source, so rollback restores the same path and content. */
+  projectSnapshot?: { existed: boolean; raw: Buffer | null };
+}
+
+type BindingField = "command" | "tool" | "toolDescription";
+
+/** Validate with the same trust-gated cap the runner will use. */
+function bindingValidationError(
+  cwd: string,
+  doc: Record<string, unknown>,
+  maxFanOut?: number,
+): string | null {
+  const v = validateWorkflow(doc, {
+    maxFanOut: maxFanOut ?? resolveWorkflowSettings(cwd).maxFanOut,
+  });
+  return v.ok ? null : (v.errors[0] ?? "invalid workflow");
+}
+
+/** Load, validate, and authorize a binding mutation before any write. */
 function loadWorkflowForBinding(
   cwd: string,
   name: string,
   notify: BindingNotify,
-): Record<string, unknown> | null {
-  const doc = loadWorkflow(cwd, name);
-  if (!doc) {
+): WorkflowBindingTarget | null {
+  const resolved = loadWorkflowWithScope(cwd, name);
+  if (!resolved) {
     notify(`Workflow "${name}" not found. See /workflows.`, "error");
     return null;
   }
-  const v = validateWorkflow(doc);
-  if (!v.ok) {
+  const maxFanOut = resolveWorkflowSettings(cwd).maxFanOut;
+  // The filename alias is authoritative for persistence. A document may have
+  // been hand-written with a different internal `name`; normalize the mutable
+  // candidate so saveWorkflow and every rollback target the loaded file.
+  const candidateDoc = { ...resolved.doc, name };
+  const invalid = bindingValidationError(cwd, candidateDoc, maxFanOut);
+  if (invalid) {
     notify(
-      `Workflow "${name}" is invalid and cannot be bound: ${v.errors[0]}`,
+      `Workflow "${name}" is invalid and cannot be bound: ${invalid}`,
       "error",
     );
     return null;
   }
-  return doc;
+  // Binding commands persist a save. In particular, an untrusted project
+  // cannot bind even a visible global/bundled workflow by writing an
+  // override or changing its live registry.
+  const refusal = workflowGateRefusal(cwd, name, resolved.scope, "save");
+  if (refusal) {
+    notify(refusal, "warning");
+    return null;
+  }
+  // Snapshot the exact file that saveWorkflow will replace. For a bundled
+  // workflow this is the project override (if any); for project/global it is
+  // the resolved source itself. Raw-byte restoration also preserves a
+  // hand-written internal name when a live registration rolls back.
+  const dirs = workflowsDirs(cwd);
+  const snapshotDir =
+    resolved.scope === "bundled" ? dirs.project : dirs[resolved.scope];
+  const snapshotPath = join(snapshotDir, `${name}.json`);
+  let projectSnapshot: WorkflowBindingTarget["projectSnapshot"];
+  // Bundled overrides always need byte restoration. For writable scopes,
+  // only an alias/internal-name mismatch needs a raw snapshot; ordinary
+  // rollbacks can keep the existing saveWorkflow(previous) path and avoid
+  // an extra read on every binding mutation.
+  if (resolved.scope === "bundled" || resolved.doc.name !== name) {
+    if (existsSync(snapshotPath)) {
+      try {
+        projectSnapshot = {
+          existed: true,
+          raw: readFileSync(snapshotPath),
+        };
+      } catch {
+        // Preserve the existing save error path (notably when the override
+        // path is a directory). raw:null tells rollback not to discard an
+        // unreadable original.
+        projectSnapshot = { existed: true, raw: null };
+      }
+    } else {
+      projectSnapshot = { existed: false, raw: null };
+    }
+  }
+  return {
+    name,
+    doc: resolved.doc,
+    scope: resolved.scope,
+    maxFanOut,
+    projectSnapshot,
+  };
+}
+
+/** Restore field presence as well as values (absent fields must stay absent). */
+function restoreBindingFields(
+  target: Record<string, unknown>,
+  previous: Record<string, unknown>,
+  fields: readonly BindingField[],
+): void {
+  for (const field of fields) {
+    if (Object.prototype.hasOwnProperty.call(previous, field)) {
+      target[field] = previous[field];
+    } else {
+      delete target[field];
+    }
+  }
+}
+
+/** Roll back a successfully saved candidate after live registration fails. */
+function rollbackBindingSave(
+  cwd: string,
+  scope: WorkflowScope,
+  name: string,
+  previous: Record<string, unknown>,
+  projectSnapshot?: WorkflowBindingTarget["projectSnapshot"],
+): string | null {
+  const dirs = workflowsDirs(cwd);
+  const snapshotDir = scope === "bundled" ? dirs.project : dirs[scope];
+  if (projectSnapshot?.existed) {
+    // Restore the exact prior bytes at the SAME alias path. This covers
+    // bundled overrides and project/global sources, including a malformed
+    // or differently-named internal document. Buffer input is intentional:
+    // UTF-8 decoding/re-encoding a snapshot would not be byte-preserving.
+    if (projectSnapshot.raw === null)
+      return "could not restore the previous project override";
+    try {
+      const boundary = dirs.override
+        ? dirs.project
+        : scope === "global"
+          ? homedir()
+          : resolve(cwd);
+      const rejectRootSymlink = Boolean(dirs.override);
+      const parent = prepareWriteParent(
+        snapshotDir,
+        boundary,
+        rejectRootSymlink,
+      );
+      if (!parent)
+        return "workflow storage root is outside its boundary or unsafe";
+      const destination = join(parent.path, `${name}.json`);
+      writeAtomicText(
+        destination,
+        projectSnapshot.raw,
+        pinnedWriteOptions(parent, boundary, rejectRootSymlink),
+      );
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }
+  if (scope === "bundled") {
+    // saveWorkflow("bundled") created a PROJECT override. Remove that
+    // override on failure rather than leaving a second copy behind.
+    const removed = deleteWorkflow(cwd, name, "project");
+    return removed.ok || removed.error === "not found" ? null : removed.error;
+  }
+  // Defensive fallback for an ordinary writable rollback (or a source that
+  // disappeared before its alias-mismatch snapshot could be taken).
+  const rolledBack = saveWorkflow(cwd, { ...previous, name }, scope);
+  return rolledBack.ok ? null : rolledBack.error;
 }
 
 /**
@@ -127,9 +308,15 @@ function loadWorkflowForBinding(
  * reason, or null when the name is free. A binding never shadows an
  * existing command.
  */
-function commandConflict(pi: ExtensionAPI, command: string): string | null {
+function commandConflict(
+  pi: ExtensionAPI,
+  command: string,
+  commands?: readonly { name: string; source?: string }[],
+): string | null {
   try {
-    const existing = pi.getCommands().find((c) => c.name === command);
+    const existing = (commands ?? pi.getCommands()).find(
+      (c) => c.name === command,
+    );
     if (existing)
       return `"/${command}" is already taken (source: ${existing.source})`;
   } catch {
@@ -139,9 +326,13 @@ function commandConflict(pi: ExtensionAPI, command: string): string | null {
 }
 
 /** A tool-name conflict check against pi.getAllTools() (any source). */
-function toolConflict(pi: ExtensionAPI, tool: string): string | null {
+function toolConflict(
+  pi: ExtensionAPI,
+  tool: string,
+  tools?: readonly { name: string }[],
+): string | null {
   try {
-    const existing = pi.getAllTools().find((t) => t.name === tool);
+    const existing = (tools ?? pi.getAllTools()).find((t) => t.name === tool);
     if (existing) return `tool "${tool}" is already registered`;
   } catch {
     /* no tool registry available — nothing can conflict */
@@ -162,16 +353,26 @@ function registerCommandBindingLive(
   pi.registerCommand(command, {
     description: `Run workflow "${name}" (registered command binding)`,
     handler: async (rawArgs, ctx) => {
-      if (isSubagentProcess()) {
-        ctx.ui?.notify?.(
-          `/${command} is interactive-only and is disabled in subagent mode.`,
-          "warning",
-        );
-        return;
-      }
-      await runWorkflowByName(pi, name, String(rawArgs ?? ""), ctx);
+      await runWorkflowByName(
+        pi,
+        name,
+        String(rawArgs ?? ""),
+        ctx,
+        isSubagentProcess()
+          ? {
+              interactiveOnlyMessage: `/${command} is interactive-only and is disabled in subagent mode.`,
+            }
+          : {},
+      );
     },
   });
+}
+
+/** Make an author-supplied argument name safe for a fence tag. */
+function workflowToolArgLabel(argName: string): string {
+  // Node/arg names are author-controlled, but keep the fence tag safe even
+  // for a hand-written argument with punctuation or whitespace.
+  return argName.replace(/[^A-Za-z0-9_.-]/g, "_") || "arg";
 }
 
 /**
@@ -182,7 +383,7 @@ function registerCommandBindingLive(
 function workflowToolParameters(
   args: Record<string, { required?: unknown; description?: unknown }>,
 ): TSchema {
-  const props: Record<string, TSchema> = {};
+  const props = Object.create(null) as Record<string, TSchema>;
   const required: string[] = [];
   for (const [argName, decl] of Object.entries(args)) {
     const description =
@@ -192,12 +393,14 @@ function workflowToolParameters(
     const base: TSchema = description
       ? Type.String({ description })
       : Type.String();
-    if (decl && decl.required === true) {
-      props[argName] = base;
-      required.push(argName);
-    } else {
-      props[argName] = Type.Optional(base);
-    }
+    const property = decl?.required === true ? base : Type.Optional(base);
+    Object.defineProperty(props, argName, {
+      value: property,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    if (decl?.required === true) required.push(argName);
   }
   return required.length > 0
     ? Type.Object(props, { required })
@@ -233,74 +436,73 @@ function buildWorkflowToolDefinition(
     promptSnippet: oneLine(`Run the "${name}" workflow: ${toolDescription}`),
     parameters: workflowToolParameters(declaredArgs),
     async execute(toolCallId, params, signal, _onUpdate, tctx) {
-      if (isSubagentProcess()) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Workflow "${name}" is interactive-only and is rejected in subagent mode.`,
-            },
-          ],
-          details: {},
-          isError: true,
-        };
-      }
       const cwd = tctx.cwd ?? process.cwd();
-      // Re-load: the def may have changed (or been deleted) since load time.
-      const freshDoc = loadWorkflow(cwd, name);
-      if (!freshDoc) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Workflow "${name}" not found (deleted or renamed?).`,
+      const result = await executeWorkflowWithPreflight(
+        {
+          pi,
+          ctx: {
+            cwd,
+            signal,
+            delegationDir: sessionDelegationDir(tctx.sessionManager),
+            sessionManager:
+              tctx.sessionManager as WorkflowRunCtx["sessionManager"],
+            ui: {
+              notify: tctx.ui?.notify,
+              setWorkingMessage: tctx.ui?.setWorkingMessage,
+              setWidget: tctx.ui?.setWidget,
+              select: tctx.ui?.select,
+              confirm: tctx.ui?.confirm,
             },
-          ],
-          details: {},
-          isError: true,
-        };
-      }
-      // Same fail-closed trust gate as the command path: an untrusted
-      // project's project-scoped workflows are never run (tool or command).
-      const refusal = workflowGateRefusal(cwd, name, "run");
-      if (refusal) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: refusal,
-            },
-          ],
-          details: {},
-          isError: true,
-        };
-      }
-      const args: Record<string, string> = {};
-      for (const [k, v] of Object.entries(params ?? {})) {
-        if (typeof v === "string") args[k] = v;
-      }
-      const result = await executeWorkflow({
-        pi,
-        ctx: {
-          cwd,
-          signal,
-          delegationDir: sessionDelegationDir(tctx.sessionManager),
-          sessionManager:
-            tctx.sessionManager as WorkflowRunCtx["sessionManager"],
-          ui: {
-            notify: tctx.ui?.notify,
-            setWorkingMessage: tctx.ui?.setWorkingMessage,
-            setWidget: tctx.ui?.setWidget,
-            select: tctx.ui?.select,
-            confirm: tctx.ui?.confirm,
           },
+          name,
+          doc: null,
+          args: {},
+          settings: resolveWorkflowSettings(cwd),
+          runKey: workflowRunKey(tctx),
         },
-        name,
-        doc: freshDoc,
-        args,
-        settings: resolveWorkflowSettings(cwd),
-        runKey: workflowRunKey(tctx),
-      });
+        () => {
+          if (isSubagentProcess())
+            throw new WorkflowPreflightError(
+              `Workflow "${name}" is interactive-only and is rejected in subagent mode.`,
+              "warning",
+            );
+          // Re-load: the def may have changed (or been deleted) since load
+          // time. Keep this work inside the durable outer preflight wrapper.
+          const fresh = loadWorkflowWithScope(cwd, name);
+          if (!fresh) {
+            const missingRefusal = workflowGateRefusal(cwd, name, "run");
+            throw new WorkflowPreflightError(
+              missingRefusal ??
+                `Workflow "${name}" not found (deleted or renamed?).`,
+              missingRefusal ? "warning" : "error",
+            );
+          }
+          // Same fail-closed trust gate as the command path, using the scope
+          // that actually resolved the fresh document.
+          const refusal = workflowGateRefusal(cwd, name, fresh.scope, "run");
+          if (refusal) throw new WorkflowPreflightError(refusal, "warning");
+          // Tool parameters come from the LLM, unlike the operator-supplied
+          // command-line args. Fence every string at this boundary before the
+          // runner treats {{args.*}} substitutions as trusted raw input.
+          const args = Object.create(null) as Record<string, string>;
+          for (const [k, v] of Object.entries(params ?? {})) {
+            if (typeof v === "string") {
+              // Keep the runner's empty-string "absent" sentinel intact so
+              // declared defaults and required-argument errors still work.
+              Object.defineProperty(args, k, {
+                value:
+                  v === ""
+                    ? ""
+                    : untrustedDataFresh(workflowToolArgLabel(k), v),
+                enumerable: true,
+                configurable: true,
+                writable: true,
+              });
+            }
+          }
+          return { doc: fresh.doc, args };
+        },
+      );
       if (!result.ok) {
         return {
           content: [
@@ -364,25 +566,43 @@ function registerWorkflowBindings(
     console.warn(`[workflow-runner] (${l ?? "info"}) ${m}`);
   },
 ): void {
-  let list: { name: string; scope: "project" | "global" }[];
+  let list: WorkflowDocumentEntry[];
+  let maxFanOut: number | undefined;
+  let commands: readonly { name: string; source?: string }[] = [];
+  let tools: readonly { name: string }[] = [];
   try {
-    // Fail-closed trust gate (policy layer): an untrusted project's
-    // project-scope bindings are never registered at load (they cannot
-    // be run — see projectWorkflowsTrusted).
-    list = visibleWorkflows(cwd).visible;
+    // One document pass supplies both visibility and the binding docs. The
+    // trust filter is the run gate here: untrusted projects hide project
+    // entries, while global/bundled entries remain runnable.
+    list = visibleWorkflowDocuments(cwd).visible;
+    if (list.length === 0) return;
+    // Snapshot the host registries once instead of querying them for every
+    // binding. claimedCommands/claimedTools below handle registrations made
+    // during this same load pass.
+    try {
+      commands = pi.getCommands();
+    } catch {
+      /* no command registry available — nothing can conflict */
+    }
+    try {
+      tools = pi.getAllTools();
+    } catch {
+      /* no tool registry available — nothing can conflict */
+    }
   } catch {
     return;
   }
   const claimedCommands = new Set<string>();
   const claimedTools = new Set<string>();
-  for (const { name, scope } of list) {
+  for (const { name, scope, doc: rawDoc } of list) {
     try {
-      const doc = loadWorkflow(cwd, name);
-      if (!doc) continue; // malformed files are already filtered by listWorkflows
-      const v = validateWorkflow(doc);
-      if (!v.ok) {
+      if (!rawDoc) continue; // malformed files are already filtered
+      const doc: Record<string, unknown> = { ...rawDoc, name };
+      maxFanOut ??= resolveWorkflowSettings(cwd).maxFanOut;
+      const invalid = bindingValidationError(cwd, doc, maxFanOut);
+      if (invalid) {
         notify(
-          `workflow "${name}" (${scope}): skipping command/tool bindings — invalid workflow: ${v.errors[0]}`,
+          `workflow "${name}" (${scope}): skipping command/tool bindings — invalid workflow: ${invalid}`,
           "warning",
         );
         continue;
@@ -401,7 +621,7 @@ function registerWorkflowBindings(
             "warning",
           );
         } else {
-          const conflict = commandConflict(pi, command);
+          const conflict = commandConflict(pi, command, commands);
           if (conflict) {
             notify(
               `workflow "${name}" (${scope}): ${conflict} — skipping (first hit wins)`,
@@ -440,7 +660,7 @@ function registerWorkflowBindings(
             "warning",
           );
         } else {
-          const conflict = toolConflict(pi, tool);
+          const conflict = toolConflict(pi, tool, tools);
           if (conflict) {
             notify(
               `workflow "${name}" (${scope}): ${conflict} — skipping (first hit wins)`,
@@ -497,28 +717,46 @@ function applyWorkflowCommandBinding(
     return;
   }
   const cwd = ctx.cwd ?? process.cwd();
-  const doc = loadWorkflowForBinding(cwd, name, notify);
-  if (!doc) return;
+  const target = loadWorkflowForBinding(cwd, name, notify);
+  if (!target) return;
+  const { doc, scope } = target;
   const conflict = commandConflict(pi, command);
   if (conflict) {
     notify(`Refusing to register: ${conflict}.`, "error");
     return;
   }
-  doc.command = command;
-  const scope = workflowScope(cwd, name) ?? "project";
-  const saved = saveWorkflow(cwd, doc, scope);
+  const previous = { ...doc };
+  const candidate: Record<string, unknown> = { ...doc, name, command };
+  const invalid = bindingValidationError(cwd, candidate, target.maxFanOut);
+  if (invalid) {
+    restoreBindingFields(candidate, previous, ["command"]);
+    notify(
+      `Workflow "${name}" is invalid and cannot be bound: ${invalid}`,
+      "error",
+    );
+    return;
+  }
+  const saved = saveWorkflow(cwd, candidate, scope);
   if (!saved.ok) {
-    delete doc.command;
+    restoreBindingFields(candidate, previous, ["command"]);
     notify(`Failed to persist the binding: ${saved.error}`, "error");
     return;
   }
   try {
     registerCommandBindingLive(pi, name, command);
   } catch (err) {
+    restoreBindingFields(candidate, previous, ["command"]);
+    const rollbackError = rollbackBindingSave(
+      cwd,
+      scope,
+      name,
+      previous,
+      target.projectSnapshot,
+    );
     notify(
       `Persisted the command binding, but live registration failed: ${
         err instanceof Error ? err.message : String(err)
-      }`,
+      }${rollbackError ? `; rollback failed: ${rollbackError}` : "; previous binding restored"}`,
       "warning",
     );
     return;
@@ -541,18 +779,29 @@ function applyWorkflowCommandUnbinding(
 ): void {
   const notify: BindingNotify = (m, l) => ctx.ui?.notify?.(m, l);
   const cwd = ctx.cwd ?? process.cwd();
-  const doc = loadWorkflowForBinding(cwd, name, notify);
-  if (!doc) return;
+  const target = loadWorkflowForBinding(cwd, name, notify);
+  if (!target) return;
+  const { doc, scope } = target;
   if (typeof doc.command !== "string" || doc.command.length === 0) {
     notify(`Workflow "${name}" has no command binding.`, "error");
     return;
   }
   const removed = doc.command;
-  delete doc.command;
-  const scope = workflowScope(cwd, name) ?? "project";
-  const saved = saveWorkflow(cwd, doc, scope);
+  const previous = { ...doc };
+  const candidate: Record<string, unknown> = { ...doc, name };
+  delete candidate.command;
+  const invalid = bindingValidationError(cwd, candidate, target.maxFanOut);
+  if (invalid) {
+    restoreBindingFields(candidate, previous, ["command"]);
+    notify(
+      `Workflow "${name}" is invalid and cannot be unbound: ${invalid}`,
+      "error",
+    );
+    return;
+  }
+  const saved = saveWorkflow(cwd, candidate, scope);
   if (!saved.ok) {
-    doc.command = removed;
+    restoreBindingFields(candidate, previous, ["command"]);
     notify(`Failed to persist the change: ${saved.error}`, "error");
     return;
   }
@@ -591,30 +840,51 @@ function applyWorkflowToolBinding(
     return;
   }
   const cwd = ctx.cwd ?? process.cwd();
-  const doc = loadWorkflowForBinding(cwd, name, notify);
-  if (!doc) return;
+  const target = loadWorkflowForBinding(cwd, name, notify);
+  if (!target) return;
+  const { doc, scope } = target;
   const conflict = toolConflict(pi, tool);
   if (conflict) {
     notify(`Refusing to register: ${conflict}.`, "error");
     return;
   }
-  doc.tool = tool;
-  doc.toolDescription = description;
-  const scope = workflowScope(cwd, name) ?? "project";
-  const saved = saveWorkflow(cwd, doc, scope);
+  const previous = { ...doc };
+  const candidate: Record<string, unknown> = {
+    ...doc,
+    name,
+    tool,
+    toolDescription: description,
+  };
+  const invalid = bindingValidationError(cwd, candidate, target.maxFanOut);
+  if (invalid) {
+    restoreBindingFields(candidate, previous, ["tool", "toolDescription"]);
+    notify(
+      `Workflow "${name}" is invalid and cannot be bound: ${invalid}`,
+      "error",
+    );
+    return;
+  }
+  const saved = saveWorkflow(cwd, candidate, scope);
   if (!saved.ok) {
-    delete doc.tool;
-    delete doc.toolDescription;
+    restoreBindingFields(candidate, previous, ["tool", "toolDescription"]);
     notify(`Failed to persist the binding: ${saved.error}`, "error");
     return;
   }
   try {
-    pi.registerTool(buildWorkflowToolDefinition(name, doc, pi));
+    pi.registerTool(buildWorkflowToolDefinition(name, candidate, pi));
   } catch (err) {
+    restoreBindingFields(candidate, previous, ["tool", "toolDescription"]);
+    const rollbackError = rollbackBindingSave(
+      cwd,
+      scope,
+      name,
+      previous,
+      target.projectSnapshot,
+    );
     notify(
       `Persisted the tool binding, but live registration failed: ${
         err instanceof Error ? err.message : String(err)
-      }`,
+      }${rollbackError ? `; rollback failed: ${rollbackError}` : "; previous binding restored"}`,
       "warning",
     );
     return;
@@ -636,19 +906,30 @@ function applyWorkflowToolUnbinding(
 ): void {
   const notify: BindingNotify = (m, l) => ctx.ui?.notify?.(m, l);
   const cwd = ctx.cwd ?? process.cwd();
-  const doc = loadWorkflowForBinding(cwd, name, notify);
-  if (!doc) return;
+  const target = loadWorkflowForBinding(cwd, name, notify);
+  if (!target) return;
+  const { doc, scope } = target;
   if (typeof doc.tool !== "string" || doc.tool.length === 0) {
     notify(`Workflow "${name}" has no tool binding.`, "error");
     return;
   }
   const removed = doc.tool;
-  delete doc.tool;
-  delete doc.toolDescription;
-  const scope = workflowScope(cwd, name) ?? "project";
-  const saved = saveWorkflow(cwd, doc, scope);
+  const previous = { ...doc };
+  const candidate: Record<string, unknown> = { ...doc, name };
+  delete candidate.tool;
+  delete candidate.toolDescription;
+  const invalid = bindingValidationError(cwd, candidate, target.maxFanOut);
+  if (invalid) {
+    restoreBindingFields(candidate, previous, ["tool", "toolDescription"]);
+    notify(
+      `Workflow "${name}" is invalid and cannot be unbound: ${invalid}`,
+      "error",
+    );
+    return;
+  }
+  const saved = saveWorkflow(cwd, candidate, scope);
   if (!saved.ok) {
-    doc.tool = removed;
+    restoreBindingFields(candidate, previous, ["tool", "toolDescription"]);
     notify(`Failed to persist the change: ${saved.error}`, "error");
     return;
   }
@@ -691,15 +972,15 @@ function latestWorkflowRun(ctx: {
 const extension = (pi: ExtensionAPI): void => {
   pi.registerCommand("workflows", {
     description:
-      "List available workflows (project + global) with their node count",
+      "List available workflows (project + global + bundled) with their node count",
     handler: async (_args, ctx) => {
       const cwd = ctx.cwd ?? process.cwd();
       // Fail-closed trust gate (policy layer): an untrusted project's
       // project-scope workflows are hidden from the listing (they cannot
       // run until trust — /trust).
-      let listing: VisibleWorkflows;
+      let listing: ReturnType<typeof visibleWorkflowDocuments>;
       try {
-        listing = visibleWorkflows(cwd);
+        listing = visibleWorkflowDocuments(cwd);
       } catch {
         ctx.ui?.notify?.("Could not list workflows.", "error");
         return;
@@ -708,25 +989,15 @@ const extension = (pi: ExtensionAPI): void => {
       const hiddenProjectCount = listing.hiddenProjectCount;
       if (list.length === 0 && hiddenProjectCount === 0) {
         ctx.ui?.notify?.(
-          "No workflows found. Add one under .little-coder/workflows/ (project) or ~/.little-coder/workflows/ (global).",
+          "No workflows found. Add one under .little-coder/workflows/ (project), ~/.little-coder/workflows/ (global), or the package's bundled workflows dir.",
           "info",
         );
         return;
       }
-      // Single pass: every workflow file is read+parsed at most once
-      // (listWorkflowsWithDocs), so the per-row node counts and bindings below
-      // never re-read a file visibleWorkflows already walked. A row's doc is
-      // null when its governing file is not loadable — same fallback as the
-      // old per-row loadWorkflow returned nothing.
-      let docs: Map<string, Record<string, unknown> | null>;
-      try {
-        docs = new Map(
-          listWorkflowsWithDocs(cwd).map((w) => [w.name, w.doc] as const),
-        );
-      } catch {
-        ctx.ui?.notify?.("Could not list workflows.", "error");
-        return;
-      }
+      // The visibility pass above already returned the parsed docs, so the
+      // per-row counts and bindings never trigger a second storage walk. A
+      // row's doc is null when its governing file is not loadable.
+      const docs = new Map(listing.all.map((w) => [w.name, w.doc] as const));
       const lines = list.map((w) => {
         let count = 0;
         const bindings: string[] = [];
@@ -769,13 +1040,6 @@ const extension = (pi: ExtensionAPI): void => {
   pi.registerCommand("workflow", {
     description: "Run a named workflow: /workflow <name> [json-args | raw-arg]",
     handler: async (args, ctx) => {
-      if (isSubagentProcess()) {
-        ctx.ui?.notify?.(
-          "/workflow is interactive-only and is disabled in subagent mode.",
-          "warning",
-        );
-        return;
-      }
       // First non-space token = the workflow name; the REST OF THE LINE
       // is rawRest with only leading/trailing whitespace trimmed (internal
       // whitespace runs preserved — "hello -  world" stays "hello -  world"
@@ -786,12 +1050,18 @@ const extension = (pi: ExtensionAPI): void => {
       const rawRest = (m?.[2] ?? "").trim();
       if (!name) {
         ctx.ui?.notify?.(
-          "Usage: /workflow <name> [json-args | raw-arg]   (see /workflows for the list)",
-          "info",
+          isSubagentProcess()
+            ? "/workflow is interactive-only and is disabled in subagent mode."
+            : "Usage: /workflow <name> [json-args | raw-arg]   (see /workflows for the list)",
+          isSubagentProcess() ? "warning" : "info",
         );
         return;
       }
-      await runWorkflowByName(pi, name, rawRest, ctx);
+      await runWorkflowByName(pi, name, rawRest, ctx, {
+        interactiveOnlyMessage: isSubagentProcess()
+          ? "/workflow is interactive-only and is disabled in subagent mode."
+          : undefined,
+      });
     },
   });
 
@@ -954,22 +1224,6 @@ const extension = (pi: ExtensionAPI): void => {
       }
 
       const cwd = ctx.cwd ?? process.cwd();
-      const doc = loadWorkflow(cwd, name);
-      if (!doc) {
-        ctx.ui?.notify?.(
-          `Workflow "${name}" not found (deleted or renamed?). Re-run it by name: /workflow ${name}`,
-          "error",
-        );
-        return;
-      }
-      // Same fail-closed trust gate as the run path: resuming cannot
-      // bypass it.
-      const refusal = workflowGateRefusal(cwd, name, "run");
-      if (refusal) {
-        ctx.ui?.notify?.(refusal, "warning");
-        return;
-      }
-      const settings = resolveWorkflowSettings(cwd);
       const runCtx: WorkflowRunCtx = {
         cwd,
         signal: ctx.signal,
@@ -982,25 +1236,44 @@ const extension = (pi: ExtensionAPI): void => {
           select: ctx.ui?.select,
         },
       };
-      if (seedValues.size > 0) {
-        ctx.ui?.notify?.(
-          `Resuming workflow ${run.runId}: reusing ${seedValues.size} completed node${seedValues.size === 1 ? "" : "s"}, re-running the rest (new run).`,
-          "info",
-        );
-      }
-      await executeWorkflow({
-        pi,
-        ctx: runCtx,
-        name,
-        doc,
-        args: resumeArgs,
-        settings,
-        runKey: workflowRunKey(ctx),
-        resume: {
-          fromRunId: run.runId,
-          seedValues,
+      await executeWorkflowWithPreflight(
+        {
+          pi,
+          ctx: runCtx,
+          name,
+          doc: null,
+          args: resumeArgs,
+          settings: resolveWorkflowSettings(cwd),
+          runKey: workflowRunKey(ctx),
+          resume: { fromRunId: run.runId, seedValues },
         },
-      });
+        () => {
+          const resolved = loadWorkflowWithScope(cwd, name);
+          if (!resolved) {
+            const refusal = workflowGateRefusal(cwd, name, "run");
+            throw new WorkflowPreflightError(
+              refusal ??
+                `Workflow "${name}" not found (deleted or renamed?). Re-run it by name: /workflow ${name}`,
+              refusal ? "warning" : "error",
+            );
+          }
+          // Same fail-closed trust gate as the run path: resuming cannot
+          // bypass it, and malformed project files fall through to the
+          // resolved global/bundled document exactly like loadWorkflow.
+          const refusal = workflowGateRefusal(cwd, name, resolved.scope, "run");
+          if (refusal) throw new WorkflowPreflightError(refusal, "warning");
+          if (seedValues.size > 0) {
+            ctx.ui?.notify?.(
+              `Resuming workflow ${run.runId}: reusing ${seedValues.size} completed node${seedValues.size === 1 ? "" : "s"}, re-running the rest (new run).`,
+              "info",
+            );
+          }
+          return { doc: resolved.doc, args: resumeArgs };
+        },
+        (failure) => {
+          ctx.ui?.notify?.(failure.message, failure.level);
+        },
+      );
     },
   });
 

@@ -25,3 +25,7 @@ export const isTab = (d: string): boolean => matchesKey(d, "tab");
 export const isShiftTab = (d: string): boolean => matchesKey(d, "shift+tab");
 export const isUp = (d: string): boolean => matchesKey(d, "up");
 export const isDown = (d: string): boolean => matchesKey(d, "down");
+export const isLeft = (d: string): boolean => matchesKey(d, "left");
+export const isRight = (d: string): boolean => matchesKey(d, "right");
+/** `g` toggles the edit surface between its default list and graph views. */
+export const isGraphToggle = (d: string): boolean => keyChar(d) === "g";

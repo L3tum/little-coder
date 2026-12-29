@@ -37,6 +37,7 @@
     "vendor/",
     ".pi/extensions/",
     "!/.pi/extensions/powerline-footer-unified/package.json",
+    ".pi/workflows/",
     ".pi/settings.json",
     "LICENSE",
     "NOTICE",

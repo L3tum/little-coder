@@ -230,6 +230,8 @@ function staleTestRoots() {
  * @param {string|null} [opts.sessionLog] file the stub appends a marker
  *   line to whenever invoked for a SESSION spawn (any non-`--version`
  *   argv) — proves THIS stub was the one the launcher resolved to.
+ * @param {string|null} [opts.envLog] file the stub appends the bundled
+ *   workflows environment value to on each SESSION spawn.
  */
 function writeStubPi(
   path,
@@ -237,6 +239,7 @@ function writeStubPi(
     versionLine = "1.10.0 (Pi-Bolt 1.4.9, linux-x64, JIT off)",
     probeLog = null,
     sessionLog = null,
+    envLog = null,
   } = {},
 ) {
   const lines = ["#!/bin/bash", 'if [ "$1" = "--version" ]; then'];
@@ -244,6 +247,10 @@ function writeStubPi(
   lines.push(`  echo ${JSON.stringify(versionLine)}`, "  exit 0", "fi");
   if (sessionLog)
     lines.push(`echo "session-ran" >> ${JSON.stringify(sessionLog)}`);
+  if (envLog)
+    lines.push(
+      `printf '%s\\n' "$LITTLE_CODER_BUNDLED_WORKFLOWS_DIR" >> ${JSON.stringify(envLog)}`,
+    );
   // The real session spawn: one argv element per stdout line.
   lines.push('for a in "$@"; do printf "%s\\n" "$a"; done');
   lines.push("exit 0");
@@ -943,6 +950,31 @@ describe("bolt argv composition", () => {
       expect(argv).toContain("--print");
       expect(argv).toContain("hi");
       expect(argv).not.toContain("--no-update-check");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("exports the bundled workflows dir without overwriting an explicit value", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-env-"));
+    try {
+      const stubPath = join(tmp, "stub-pi");
+      const envLog = join(tmp, "bundled-env.log");
+      writeStubPi(stubPath, { envLog });
+      const agentDir = join(tmp, "agent");
+      const first = launchBolt({ agentDir, boltBinary: stubPath });
+      expect(first.status).toBe(0);
+      const custom = join(tmp, "custom-workflows");
+      const second = launchBolt({
+        agentDir,
+        boltBinary: stubPath,
+        extraEnv: { LITTLE_CODER_BUNDLED_WORKFLOWS_DIR: custom },
+      });
+      expect(second.status).toBe(0);
+      expect(readFileSync(envLog, "utf8").trim().split("\n")).toEqual([
+        join(testPkgRoot, ".pi", "workflows"),
+        custom,
+      ]);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

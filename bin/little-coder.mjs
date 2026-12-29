@@ -322,6 +322,15 @@ const nodeArgs = existsSync(subprocessPreload)
 // diverge).
 const childEnv = { ...process.env };
 childEnv.LITTLE_CODER_MAX_OLD_SPACE_MB = String(resolveMaxOldSpaceMb());
+// Make the package-shipped workflows available to the child without
+// overriding an explicitly supplied bundled-workflows directory.
+if (process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR === undefined) {
+  childEnv.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = join(
+    pkgRoot,
+    ".pi",
+    "workflows",
+  );
+}
 // One knob drives both sides: with LITTLE_CODER_TIMING=1 the child also gets
 // PI_TIMING=1 (pi's own per-extension load timings — module import +
 // factory per extension — reported on stderr). Only set if not already

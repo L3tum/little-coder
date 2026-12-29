@@ -4,8 +4,11 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { atomicWriteText } from "./settings-write.mjs";
-import { phaseFilePart, runDir } from "./delegation-log-layout.ts";
+import {
+  phaseFilePart,
+  runDir,
+  writeDelegationRunText,
+} from "./delegation-log-layout.ts";
 import {
   findRunStateByRunId,
   resolveRunDirectoryByRunId,
@@ -86,10 +89,17 @@ export function writePhaseOutput(
   phase: string,
   text: string | undefined | null,
 ): void {
-  const p = phaseOutputPathForExistingRun(dir, runId, phase);
-  if (!p) return;
+  if (!dir) return;
+  const runDirectory = resolveRunDirectoryByRunId(dir, runId);
+  if (!runDirectory) return;
   try {
-    atomicWriteText(p, capPhaseOutput(text ?? ""));
+    writeDelegationRunText(
+      dir,
+      runDirectory,
+      phaseFilePart(phase) + ".txt",
+      capPhaseOutput(text ?? ""),
+      true,
+    );
   } catch {
     /* best-effort persistence */
   }

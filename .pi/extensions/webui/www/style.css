@@ -1024,7 +1024,7 @@ button.mini {
   border-radius: 4px;
   padding: 4px 8px;
 }
-#wfEditorBar input[name="wfName"] {
+#wfNameInput {
   width: 220px;
 }
 #wfValidateStatus {
@@ -1045,16 +1045,41 @@ button.mini {
 #wfGraphArea {
   flex: 1;
   min-width: 0;
-  overflow: auto;
-  padding: 16px;
+  overflow: hidden;
+  padding: 0;
   position: relative;
+  background-image: radial-gradient(circle, #24303b 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+#wfGraphViewport {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  cursor: grab;
+}
+#wfGraphViewport:active {
+  cursor: grabbing;
+}
+#wfGraphCanvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  will-change: transform;
 }
 #wfNodeColumns {
-  position: relative;
-  display: flex;
-  gap: 28px;
-  align-items: flex-start;
-  min-height: 100%;
+  position: absolute;
+  inset: 0;
+  display: block;
+  z-index: 1;
+  /* Let wire paths and empty-canvas clicks through; nodes opt back in. */
+  pointer-events: none;
+}
+.wf-empty-graph {
+  position: absolute;
+  left: 40px;
+  top: 40px;
+  pointer-events: none;
 }
 .wf-col {
   display: flex;
@@ -1062,13 +1087,16 @@ button.mini {
   gap: 12px;
 }
 .wf-node {
-  /* stacked inside its flex .wf-col column (the layoutGraph columns) */
+  position: absolute;
+  pointer-events: auto;
   width: 168px;
+  min-height: 64px;
+  cursor: grab;
+  user-select: none;
   border: 1px solid #2a333d;
   border-radius: 8px;
   background: #10151b;
   padding: 8px 10px;
-  cursor: pointer;
   box-sizing: border-box;
 }
 .wf-node:hover {
@@ -1093,6 +1121,7 @@ button.mini {
 #wfWires {
   position: absolute;
   inset: 0;
+  z-index: 0;
   pointer-events: none;
   overflow: visible;
 }
@@ -1109,6 +1138,46 @@ button.mini {
 #wfWires path.wire-del:hover {
   stroke: var(--err, #f44336);
   stroke-width: 3;
+}
+#wfGraphControls {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border: 1px solid #2a333d;
+  border-radius: 5px;
+  background: #10151bee;
+}
+#wfGraphControls button {
+  font: inherit;
+  font-size: 12px;
+  padding: 2px 7px;
+  border: 1px solid #2a333d;
+  border-radius: 3px;
+  background: #10151b;
+  color: inherit;
+  cursor: pointer;
+}
+#wfZoomLabel {
+  min-width: 42px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 11px;
+}
+#wfRunStatus {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 3;
+  max-width: 70%;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: #10151bee;
+  font-size: 12px;
 }
 #wfInspector {
   width: 320px;

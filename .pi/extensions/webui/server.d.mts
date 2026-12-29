@@ -74,6 +74,16 @@ export interface WebUiServerHandle {
   close: () => void;
 }
 
+export type WebUiWorkflowScope = "project" | "global" | "bundled";
+export type WebUiWorkflowAction =
+  "open" | "run" | "save" | "duplicate" | "delete";
+
+export interface WebUiWorkflowRunStatusDetail {
+  run: Record<string, unknown> | null;
+  probe: "ok" | "transient" | "closed";
+  sessionId?: string | null;
+}
+
 export interface WebUiServerOpts {
   port?: number;
   staticDir?: string;
@@ -156,7 +166,43 @@ export interface WebUiServerOpts {
    */
   workflowRunStatus?: (
     childId: number,
-  ) => Record<string, unknown> | null | Promise<Record<string, unknown> | null>;
+  ) =>
+    | Record<string, unknown>
+    | WebUiWorkflowRunStatusDetail
+    | null
+    | Promise<Record<string, unknown> | WebUiWorkflowRunStatusDetail | null>;
+  /** Invalidate cached session/marker identity after a session operation. */
+  workflowSessionChanged?: (
+    childId: number,
+    options?: { preserveMarker?: boolean },
+  ) => void | Promise<void>;
+  /** Trust-filtered workflow listing, wired to visibleWorkflows(cwd). */
+  workflowList?: (
+    cwd: string,
+  ) =>
+    | Array<{ name: string; scope: WebUiWorkflowScope }>
+    | { visible: Array<{ name: string; scope: WebUiWorkflowScope }> }
+    | Promise<
+        | Array<{ name: string; scope: WebUiWorkflowScope }>
+        | { visible: Array<{ name: string; scope: WebUiWorkflowScope }> }
+      >;
+  /** TUI-compatible open/save/delete/run refusal (null when allowed). */
+  workflowGateRefusal?: (
+    cwd: string,
+    name: string,
+    scope: WebUiWorkflowScope | "run",
+    action?: WebUiWorkflowAction,
+  ) => string | null | Promise<string | null>;
+  /** Trust-gated workflow settings, wired to resolveWorkflowSettings(cwd). */
+  workflowSettings?: (
+    cwd: string,
+  ) => { maxFanOut?: number } | Promise<{ maxFanOut?: number }>;
+  /** Optional scalar maxFanOut adapter for standalone callers. */
+  workflowMaxFanOut?: (cwd: string) => number | Promise<number>;
+  /** Aliases accepted by the plain-ESM server for small integrations. */
+  workflowVisible?: WebUiServerOpts["workflowList"];
+  workflowGate?: WebUiServerOpts["workflowGateRefusal"];
+  resolveWorkflowSettings?: WebUiServerOpts["workflowSettings"];
   /**
    * Lazy callback returning the stored web-UI credential record.
    * Called per request for /events + /api/* — a LAZY callback so

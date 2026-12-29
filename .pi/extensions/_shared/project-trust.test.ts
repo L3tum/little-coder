@@ -11,6 +11,8 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -139,6 +141,34 @@ describe("readTrustDecision memo (P2)", () => {
     expect(readTrustDecision(agentDir, projectCwd)).toBe(null);
   });
 
+  it("re-reads a same-size, same-mtime, same-inode true-to-false rewrite", () => {
+    const file = join(agentDir, "trust.json");
+    const key = realpathSync(projectCwd);
+    const trusted = JSON.stringify({ [key]: true });
+    const distrusted = JSON.stringify({ [key]: false });
+    // `false` is one byte longer than `true`; trailing JSON whitespace keeps
+    // the trusted representation the same size as the distrusted one.
+    const sameSizeTrusted =
+      trusted + " ".repeat(distrusted.length - trusted.length);
+    expect(sameSizeTrusted).toHaveLength(distrusted.length);
+    const stamp = new Date("2020-01-01T00:00:00.000Z");
+    writeFileSync(file, sameSizeTrusted);
+    utimesSync(file, stamp, stamp);
+    expect(readTrustDecision(agentDir, projectCwd)).toBe(true);
+    const before = statSync(file);
+
+    // Rewrite in place, then restore the original mtime. The inode, size, and
+    // mtime all stay unchanged; only ctime can expose this content rewrite.
+    writeFileSync(file, distrusted);
+    utimesSync(file, stamp, stamp);
+    const after = statSync(file);
+    expect(after.size).toBe(before.size);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+    expect(after.ino).toBe(before.ino);
+    expect(after.ctimeMs).not.toBe(before.ctimeMs);
+    expect(readTrustDecision(agentDir, projectCwd)).toBe(false);
+  });
+
   it("invalidates when the file is deleted", () => {
     const file = join(agentDir, "trust.json");
     writeTrust({ [realpathSync(projectCwd)]: true });
@@ -152,6 +182,60 @@ describe("readTrustDecision memo (P2)", () => {
     expect(readTrustDecision(agentDir, projectCwd)).toBe(true);
     expect(readTrustDecision(agentDir, projectCwd)).toBe(true);
     expect(readTrustDecision(agentDir, projectCwd)).toBe(true);
+  });
+});
+
+describe("trust symlinked workflow/agent content (PT#)", () => {
+  it("canonicalizes in-repo links and fails closed for outside/dangling targets", () => {
+    const workflows = join(projectCwd, ".little-coder", "workflows");
+    const agents = join(projectCwd, ".pi", "agents");
+    const shared = join(projectCwd, "shared");
+    mkdirSync(workflows, { recursive: true });
+    mkdirSync(agents, { recursive: true });
+    mkdirSync(shared, { recursive: true });
+    const outside = mkdtempSync(join(tmpdir(), "lc-pt-outside-"));
+    try {
+      const insideTarget = join(shared, "inside.md");
+      const outsideTarget = join(outside, "outside.md");
+      writeFileSync(insideTarget, "inside");
+      writeFileSync(outsideTarget, "outside");
+      const insideLink = join(workflows, "inside.json");
+      const outsideLink = join(agents, "outside.md");
+      const danglingLink = join(workflows, "dangling.json");
+      symlinkSync(insideTarget, insideLink);
+      symlinkSync(outsideTarget, outsideLink);
+      symlinkSync(join(projectCwd, "missing-target"), danglingLink);
+      writeTrust({
+        [realpathSync(projectCwd)]: true,
+        // Even an explicit trust entry for the outside target must not make
+        // repository-controlled content trusted through an escaping link.
+        [realpathSync(outside)]: true,
+      });
+      expect(readTrustDecision(agentDir, insideLink)).toBe(true);
+      expect(readTrustDecision(agentDir, outsideLink)).toBe(null);
+      expect(readTrustDecision(agentDir, danglingLink)).toBe(null);
+      expect(isProjectTrustedFailClosed(outsideLink, "always")).toBe(false);
+      expect(isProjectTrustedFailClosed(danglingLink, "always")).toBe(false);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("invalidates the memo when trust.json changes symlink targets", () => {
+    const first = join(agentDir, "first.trust");
+    const second = join(agentDir, "second.trust");
+    const trust = join(agentDir, "trust.json");
+    const repoKey = realpathSync(projectCwd);
+    writeFileSync(first, JSON.stringify({ [repoKey]: true }));
+    writeFileSync(second, JSON.stringify({ [repoKey]: false }));
+    const stamp = new Date("2020-01-01T00:00:00.000Z");
+    utimesSync(first, stamp, stamp);
+    utimesSync(second, stamp, stamp);
+    symlinkSync(first, trust);
+    expect(readTrustDecision(agentDir, projectCwd)).toBe(true);
+    unlinkSync(trust);
+    symlinkSync(second, trust);
+    expect(readTrustDecision(agentDir, projectCwd)).toBe(false);
   });
 });
 

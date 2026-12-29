@@ -24,8 +24,9 @@ import {
   DEFAULT_MAX_FAN_OUT,
   DEFAULT_MAX_SUBAGENTS_PER_RUN,
   listWorkflows,
-  loadWorkflow,
+  loadWorkflowWithScope,
   parseWorkflowArgs,
+  workflowScope,
   workflowsDirs,
 } from "../_shared/workflow-def.mjs";
 import {
@@ -35,7 +36,9 @@ import {
 import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 import {
   executeWorkflow,
+  type ExecuteWorkflowOptions,
   type WorkflowRunCtx,
+  type WorkflowRunResult,
   type WorkflowRunSettings,
 } from "./runner.js";
 
@@ -114,12 +117,12 @@ export function projectWorkflowsTrusted(cwd: string): boolean {
 // Rules (all fail-closed; the trust decision comes from
 // projectWorkflowsTrusted, whose read failures fail closed):
 //
-//   VISIBLE / OPEN / DELETE  global: always · project: only when trusted
-//   RUN                      refused while a project file for the name
-//                            EXISTS on disk — disk presence, not the
-//                            effective scope: a broken project file that
-//                            shadows a loadable same-named global still
-//                            blocks the run
+//   VISIBLE / OPEN           global + bundled: always · project: only when trusted
+//   DELETE                   global + bundled: trust-allowed; bundled storage
+//                            is read-only and returns not-found
+//   RUN                      use the RESOLVED scope (project → global → bundled,
+//                            with malformed-file fallthrough); project/null is
+//                            refused when the project is untrusted
 //   SAVE / DUPLICATE         never — an untrusted project writes no defs
 //                            (the editor saves to project scope even for
 //                            an opened global)
@@ -129,7 +132,7 @@ export function projectWorkflowsTrusted(cwd: string): boolean {
 // touches the user's own global scope; see docs/workflows.md, Security
 // model).
 
-export type WorkflowScope = "project" | "global";
+export type WorkflowScope = "project" | "global" | "bundled";
 export type WorkflowAction = "open" | "run" | "save" | "duplicate" | "delete";
 
 /** A workflow listing entry (name + storage scope). */
@@ -154,30 +157,40 @@ export class WorkflowTrustError extends Error {
  * closed: an untrusted project passes only the rules in the section
  * header.
  *
- * Self-documenting signature: the "run" overload takes NO `scope`
- * argument — the run rule does not consult the storage scope at all (it
- * keys off the project file's disk presence), so the uniform 4-arg shape
- * was renamed into two contracts the type system enforces:
- * scope-dependent actions take the caller-resolved scope; run takes none.
  * The rule itself lives in canWorkflowActionCore (the single home for the
- * fail-closed rules); the overloads below are the typed public surface.
+ * fail-closed rules). Run accepts either the resolved scope (preferred by
+ * callers that already loaded the document) or the legacy three-argument
+ * form, which resolves the scope here. The fallback disk check is only for
+ * an unloadable name: it distinguishes an absent workflow (still a clean
+ * not-found path) from a malformed project-only file (fail closed).
  */
 function canWorkflowActionCore(
   cwd: string,
   name: string,
   scope: WorkflowScope | "run",
-  action?: Exclude<WorkflowAction, "run">,
+  action?: WorkflowAction,
 ): boolean {
+  const isRun = scope === "run" || action === "run";
+  const resolvedScope = scope === "run" ? undefined : scope;
+  const effectiveAction = isRun ? "run" : action;
   const trusted = projectWorkflowsTrusted(cwd);
   if (trusted) return true;
-  if (scope === "run") {
-    // Do not "simplify" run to use a scope: the run gate keys off the
-    // project file's disk presence (a broken project file must not
-    // shadow a loadable same-named global into runnability).
-    return !existsSync(join(workflowsDirs(cwd).project, `${name}.json`));
+  if (isRun) {
+    // Resolution, not project-file presence, is authoritative whenever a
+    // loadable project/global/bundled document exists. A malformed project
+    // file therefore falls through to a valid global/bundled file just as
+    // loadWorkflow does.
+    // Keep the legacy disk-error seam even when resolution later finds a
+    // fallback document; unexpected I/O errors must not become a refusal.
+    const dirs = resolvedScope ? null : workflowsDirs(cwd);
+    const scope = resolvedScope ?? workflowScope(cwd, name);
+    if (scope !== null) return scope === "global" || scope === "bundled";
+    // No loadable document: preserve the historical missing-name behavior,
+    // but fail closed for a malformed project-only file.
+    return !existsSync(join(dirs!.project, `${name}.json`));
   }
-  if (action === "open" || action === "delete") {
-    return isWorkflowVisible(trusted, scope);
+  if (effectiveAction === "open" || effectiveAction === "delete") {
+    return isWorkflowVisible(trusted, resolvedScope as WorkflowScope);
   }
   // "save" / "duplicate" — and, unreachable through the overloads, a
   // missing action — are refused by an untrusted project: fail-closed.
@@ -193,13 +206,19 @@ export function canWorkflowAction(
 export function canWorkflowAction(
   cwd: string,
   name: string,
+  scope: WorkflowScope,
+  action: "run",
+): boolean;
+export function canWorkflowAction(
+  cwd: string,
+  name: string,
   action: "run",
 ): boolean;
 export function canWorkflowAction(
   cwd: string,
   name: string,
   scopeOrAction: WorkflowScope | "run",
-  action?: Exclude<WorkflowAction, "run">,
+  action?: WorkflowAction,
 ): boolean {
   return canWorkflowActionCore(cwd, name, scopeOrAction, action);
 }
@@ -220,20 +239,25 @@ export function assertWorkflowActionable(
 export function assertWorkflowActionable(
   cwd: string,
   name: string,
+  scope: WorkflowScope,
+  action: "run",
+): void;
+export function assertWorkflowActionable(
+  cwd: string,
+  name: string,
   action: "run",
 ): void;
 export function assertWorkflowActionable(
   cwd: string,
   name: string,
   scopeOrAction: WorkflowScope | "run",
-  action?: Exclude<WorkflowAction, "run">,
+  action?: WorkflowAction,
 ): void {
   if (!canWorkflowActionCore(cwd, name, scopeOrAction, action)) {
+    const isRun = scopeOrAction === "run" || action === "run";
     throw new WorkflowTrustError(
       name,
-      scopeOrAction === "run"
-        ? "run"
-        : (action as Exclude<WorkflowAction, "run">),
+      isRun ? "run" : (action as Exclude<WorkflowAction, "run">),
     );
   }
 }
@@ -244,7 +268,8 @@ export function assertWorkflowActionable(
  * refuses it. Non-trust errors (unexpected — e.g. a throwing disk
  * check) are rethrown, never swallowed. Call sites keep their own
  * surfacing channel (notify / editor status line / tool error result).
- * Overload shape mirrors canWorkflowAction (run takes no scope).
+ * Overload shape mirrors canWorkflowAction: run accepts either an already
+ * resolved scope or the legacy three-argument form.
  */
 export function workflowGateRefusal(
   cwd: string,
@@ -255,19 +280,27 @@ export function workflowGateRefusal(
 export function workflowGateRefusal(
   cwd: string,
   name: string,
+  scope: WorkflowScope,
+  action: "run",
+): string | null;
+export function workflowGateRefusal(
+  cwd: string,
+  name: string,
   action: "run",
 ): string | null;
 export function workflowGateRefusal(
   cwd: string,
   name: string,
   scopeOrAction: WorkflowScope | "run",
-  action?: Exclude<WorkflowAction, "run">,
+  action?: WorkflowAction,
 ): string | null {
   try {
     // Narrow before dispatching so each overload is called with its own
     // exact shape (the union argument would match neither).
     if (scopeOrAction === "run") {
       assertWorkflowActionable(cwd, name, "run");
+    } else if (action === "run") {
+      assertWorkflowActionable(cwd, name, scopeOrAction, "run");
     } else {
       assertWorkflowActionable(
         cwd,
@@ -292,13 +325,15 @@ export function isWorkflowVisible(
   trusted: boolean,
   scope: WorkflowScope,
 ): boolean {
-  return scope === "global" || trusted;
+  // Global user files and package-bundled files are trusted independently
+  // of the current project. Only project-authored definitions are gated.
+  return scope === "global" || scope === "bundled" || trusted;
 }
 
 /** The trust-filtered view of the workflow listing in `cwd`. */
 export interface VisibleWorkflows {
   /** The workflows visible/listable in `cwd` under the trust policy
-   *  (global always, project-scope only when trusted). */
+   *  (global + bundled always, project-scope only when trusted). */
   visible: WorkflowListingEntry[];
   /** How many project-scope entries the policy hid (0 when trusted) —
    *  feeds the "/trust to enable" note. */
@@ -363,6 +398,163 @@ function untrustedProjectWorkflowMessage(name: string): string {
   return `Workflow "${name}" is project-scoped and this project is not trusted — trust the project (/trust) to run project workflows.`;
 }
 
+/** An outer entry failure which must still produce a durable failed run. */
+export class WorkflowPreflightError extends Error {
+  readonly level: "info" | "warning" | "error";
+  readonly errorMessage: string;
+
+  constructor(
+    message: string,
+    level: "info" | "warning" | "error" = "error",
+    errorMessage = message,
+  ) {
+    super(message);
+    this.name = "WorkflowPreflightError";
+    this.level = level;
+    this.errorMessage = errorMessage;
+  }
+}
+
+interface PreparedWorkflowRun {
+  doc: unknown;
+  args: Record<string, string>;
+}
+
+export interface WorkflowPreflightFailure {
+  message: string;
+  level: "info" | "warning" | "error";
+  error: string;
+  runId?: string;
+}
+
+function preflightFailure(
+  cause: unknown,
+): Omit<WorkflowPreflightFailure, "runId"> {
+  if (cause instanceof WorkflowPreflightError) {
+    return {
+      message: cause.message,
+      level: cause.level,
+      error: cause.errorMessage,
+    };
+  }
+  if (cause instanceof WorkflowTrustError) {
+    return { message: cause.message, level: "warning", error: cause.message };
+  }
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return { message, level: "error", error: message };
+}
+
+/**
+ * ValidateWorkflow reads a document after executeWorkflow has emitted its
+ * durable start. A proxy which throws the outer error from every document
+ * trap therefore reuses the runner's normal start/end/failed-marker path,
+ * without executing any nodes or adding a second ledger pair.
+ */
+function outerFailureDocument(cause: unknown): unknown {
+  const throwFailure = (): never => {
+    throw cause;
+  };
+  return new Proxy(
+    {},
+    {
+      get: throwFailure,
+      ownKeys: throwFailure,
+      getOwnPropertyDescriptor: throwFailure,
+      has: throwFailure,
+    },
+  );
+}
+
+/**
+ * Run the outer command/binding/tool preflight inside the runner's durable
+ * lifecycle. Successful preparation goes straight to executeWorkflow (one
+ * normal ledger). An outer failure is thrown by a document proxy during the
+ * runner's validation phase, so executeWorkflow still owns the single
+ * start/end pair and failed state.json. The runner notification is suppressed
+ * only on this path; `onFailure` preserves each surface's existing warning /
+ * error / tool-result channel.
+ */
+export async function executeWorkflowWithPreflight(
+  opts: ExecuteWorkflowOptions,
+  preflight: () => PreparedWorkflowRun,
+  onFailure: (failure: WorkflowPreflightFailure) => void = () => {},
+): Promise<WorkflowRunResult> {
+  let prepared: PreparedWorkflowRun;
+  try {
+    prepared = preflight();
+  } catch (cause) {
+    const failure = preflightFailure(cause);
+    let result: WorkflowRunResult | undefined;
+    try {
+      result = await executeWorkflow({
+        ...opts,
+        doc: outerFailureDocument(cause),
+        args: {},
+        ctx: {
+          ...opts.ctx,
+          ui: opts.ctx.ui ? { ...opts.ctx.ui, notify: () => {} } : undefined,
+        },
+      });
+    } catch {
+      // executeWorkflow's public contract is NEVER rejects. Keep the outer
+      // failure surfaced even if a host/test double violates that contract.
+    }
+    const durableFailure = { ...failure, runId: result?.runId };
+    try {
+      onFailure(durableFailure);
+    } catch {
+      // Notifications remain best-effort, as they are in the runner.
+    }
+    return {
+      ok: false,
+      status: "failed",
+      runId: result?.runId ?? "",
+      error: failure.error,
+    };
+  }
+  return executeWorkflow({
+    ...opts,
+    doc: prepared.doc,
+    args: prepared.args,
+  });
+}
+
+/** Internal web-server prompt envelope. The plain-ESM server cannot import
+ * this TS module, so server.mjs uses the identical literal prefix. */
+export const WORKFLOW_WEB_PREFLIGHT_PREFIX = "\u001fwebui-preflight:";
+
+/** Decode a validation failure which the web server could not reject before
+ * spawning its child. Valid command arguments never use this envelope. */
+function webPreflightError(rawRest: string): WorkflowPreflightError | null {
+  const raw = rawRest.trimStart();
+  if (!raw.startsWith(WORKFLOW_WEB_PREFLIGHT_PREFIX)) return null;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(raw.slice(WORKFLOW_WEB_PREFLIGHT_PREFIX.length));
+  } catch {
+    return new WorkflowPreflightError(
+      "invalid web workflow preflight payload",
+      "error",
+    );
+  }
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    typeof (payload as { error?: unknown }).error !== "string" ||
+    !(payload as { error: string }).error
+  ) {
+    return new WorkflowPreflightError(
+      "invalid web workflow preflight payload",
+      "error",
+    );
+  }
+  const level = (payload as { level?: unknown }).level;
+  return new WorkflowPreflightError(
+    (payload as { error: string }).error,
+    level === "warning" || level === "info" ? level : "error",
+  );
+}
+
 /**
  * Shared run path for /workflow and the registered command bindings: load
  * the workflow by name, parse the raw trailing arguments (single-arg
@@ -375,32 +567,9 @@ export async function runWorkflowByName(
   name: string,
   rawRest: string,
   ctx: ExtensionCommandContext,
+  options: { interactiveOnlyMessage?: string } = {},
 ): Promise<void> {
   const cwd = ctx.cwd ?? process.cwd();
-  const doc = loadWorkflow(cwd, name);
-  if (!doc) {
-    ctx.ui?.notify?.(`Workflow "${name}" not found. See /workflows.`, "error");
-    return;
-  }
-  // Fail-closed trust gate: a PROJECT-scoped def runs code the repo wrote,
-  // so an untrusted project's project workflows never run (the "run" rule
-  // keys off the project file's disk presence — scope not in the contract).
-  try {
-    assertWorkflowActionable(cwd, name, "run");
-  } catch (e) {
-    if (e instanceof WorkflowTrustError) {
-      ctx.ui?.notify?.(e.message, "warning");
-      return;
-    }
-    throw e;
-  }
-  const declaredArgs = (doc.args ?? {}) as Record<string, unknown>;
-  const parsedArgs = parseWorkflowArgs(rawRest, Object.keys(declaredArgs));
-  if (parsedArgs.error) {
-    ctx.ui?.notify?.(`/workflow ${name}: ${parsedArgs.error}`, "error");
-    return;
-  }
-  const settings = resolveWorkflowSettings(cwd);
   const runCtx: WorkflowRunCtx = {
     cwd,
     signal: ctx.signal,
@@ -414,13 +583,57 @@ export async function runWorkflowByName(
       confirm: ctx.ui?.confirm,
     },
   };
-  await executeWorkflow({
-    pi,
-    ctx: runCtx,
-    name,
-    doc,
-    args: parsedArgs.args,
-    settings,
-    runKey: workflowRunKey(ctx),
-  });
+  await executeWorkflowWithPreflight(
+    {
+      pi,
+      ctx: runCtx,
+      name,
+      doc: null,
+      args: {},
+      settings: resolveWorkflowSettings(cwd),
+      runKey: workflowRunKey(ctx),
+    },
+    () => {
+      if (options.interactiveOnlyMessage)
+        throw new WorkflowPreflightError(
+          options.interactiveOnlyMessage,
+          "warning",
+        );
+      // The web server has already validated the request. If it found an
+      // outer error, it still spawned this child so the runner can durably
+      // record that failed attempt instead of losing the run before spawn.
+      const webFailure = webPreflightError(rawRest);
+      if (webFailure) throw webFailure;
+
+      const resolved = loadWorkflowWithScope(cwd, name);
+      if (!resolved) {
+        // A malformed project-only file is a trust refusal, not a missing
+        // workflow. With no project file at all, retain the normal not-found
+        // response (the run gate's absent-name fallback allows the lookup).
+        const refusal = workflowGateRefusal(cwd, name, "run");
+        if (refusal) throw new WorkflowPreflightError(refusal, "warning");
+        throw new WorkflowPreflightError(
+          `Workflow "${name}" not found. See /workflows.`,
+          "error",
+        );
+      }
+      // Fail-closed trust gate: use the scope that actually supplied the doc.
+      // A malformed project file has already fallen through to global/bundled
+      // by loadWorkflowWithScope, so it cannot incorrectly block that run.
+      assertWorkflowActionable(cwd, name, resolved.scope, "run");
+      const declaredArgs = (resolved.doc.args ?? {}) as Record<string, unknown>;
+      const parsedArgs = parseWorkflowArgs(rawRest, Object.keys(declaredArgs));
+      if (parsedArgs.error) {
+        throw new WorkflowPreflightError(
+          `/workflow ${name}: ${parsedArgs.error}`,
+          "error",
+          parsedArgs.error,
+        );
+      }
+      return { doc: resolved.doc, args: parsedArgs.args };
+    },
+    (failure) => {
+      ctx.ui?.notify?.(failure.message, failure.level);
+    },
+  );
 }

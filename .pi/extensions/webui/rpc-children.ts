@@ -73,6 +73,12 @@ export interface RpcChildRecord {
   runtimePid: number | null;
   cwd: string;
   sessionFile: string | null;
+  /** Cached current session identity (additive; older managers may omit). */
+  sessionId?: string | null;
+  /** Incremented whenever a session-changing command invalidates the cache. */
+  sessionRevision?: number;
+  /** True after closeChild requested closure (dead is also confirmed). */
+  closed?: boolean;
   status: ChildStatus;
   createdAt: number;
   /**
@@ -257,6 +263,11 @@ interface Child {
   runtimePid: number | null;
   cwd: string;
   sessionFile: string | null;
+  /** Last session id returned by get_state, and its revision-generation. */
+  sessionId: string | null;
+  sessionIdAt: number;
+  sessionIdPromise: Promise<unknown> | null;
+  sessionRevision: number;
   status: ChildStatus;
   createdAt: number;
   /** Epoch ms when marked dead (null while alive); eviction ordering key. */
@@ -321,6 +332,8 @@ export interface RpcChildManager {
   getSessionStats(id: number): Promise<unknown>;
   setSessionName(id: number, name: string): Promise<unknown>;
   getSessionId(id: number): Promise<unknown>;
+  /** Forget the cached session identity after a session replacement. */
+  invalidateSessionId?(id: number): void;
   getCommands(id: number): Promise<SlashPaletteEntry[]>;
   pendingExtRequests(id: number): PendingExtRequest[];
   /**
@@ -672,6 +685,9 @@ export function createRpcChildManager(
       runtimePid: c.runtimePid,
       cwd: c.cwd,
       sessionFile: c.sessionFile,
+      ...(c.sessionId ? { sessionId: c.sessionId } : {}),
+      sessionRevision: c.sessionRevision,
+      ...(c.closed ? { closed: true } : {}),
       status: c.status,
       createdAt: c.createdAt,
       ...(c.deadAt !== null ? { deadAt: c.deadAt } : {}),
@@ -834,13 +850,15 @@ export function createRpcChildManager(
    * the composer on a potentially long LLM turn. The child's late response is
    * dropped safely (handleStdoutLine finds no pending for that id).
    */
-  function sendCommandFire(c: Child, cmd: Record<string, unknown>): void {
-    if (c.closed || c.status === "dead") return;
+  function sendCommandFire(c: Child, cmd: Record<string, unknown>): boolean {
+    if (c.closed || c.status === "dead" || !c.proc.stdin) return false;
     const id = String(++c.cmdSeq);
     try {
-      c.proc.stdin?.write(JSON.stringify({ ...cmd, id }) + "\n");
+      c.proc.stdin.write(JSON.stringify({ ...cmd, id }) + "\n");
+      return true;
     } catch {
       // pipe broken — the exit/error handlers mark the child dead
+      return false;
     }
   }
 
@@ -929,6 +947,10 @@ export function createRpcChildManager(
       // match the child's actual cwd.
       cwd: ensured.path,
       sessionFile: null,
+      sessionId: null,
+      sessionIdAt: 0,
+      sessionIdPromise: null,
+      sessionRevision: 0,
       status: "starting",
       createdAt: Date.now(),
       cmdSeq: 0,
@@ -970,6 +992,8 @@ export function createRpcChildManager(
       const state = (await sendCommand(c, { type: "get_state" })) as
         RpcStateData | undefined;
       c.sessionFile = state?.sessionFile ?? null;
+      c.sessionId = state?.sessionId ?? null;
+      c.sessionIdAt = Date.now();
       c.status = "ready";
 
       return { id: c.id, pid: c.pid, sessionFile: c.sessionFile };
@@ -1058,6 +1082,86 @@ export function createRpcChildManager(
     return { id, pid, sessionFile: sf };
   }
 
+  /** Session ids change on /new, /resume, /fork and session replacement.
+   *  Keep the last good id for a short revalidation window, but never let a
+   *  failed refresh pin that id forever. */
+  const SESSION_ID_CACHE_TTL_MS = 30_000;
+
+  function noteSessionState(c: Child, state: RpcStateData | undefined): void {
+    c.sessionFile =
+      typeof state?.sessionFile === "string" ? state.sessionFile : null;
+  }
+
+  function invalidateSessionId(id: number): void {
+    const c = children.get(Number(id));
+    if (!c) return;
+    c.sessionRevision += 1;
+    c.sessionId = null;
+    c.sessionIdAt = 0;
+    c.sessionIdPromise = null;
+    // Null is an explicit unknown-session signal to the dashboard. The next
+    // get_state repopulates it; the revision also invalidates index.ts's
+    // independent marker/session cache.
+    c.sessionFile = null;
+  }
+
+  function sessionCommandMayReplace(message: unknown): boolean {
+    if (typeof message !== "string") return false;
+    const command = message.trimStart().split(/\s+/, 1)[0];
+    return [
+      "/new",
+      "/resume",
+      "/fork",
+      "/clone",
+      "/workflow",
+      "/workflow-resume",
+    ].includes(command);
+  }
+
+  function getSessionId(id: number): Promise<unknown> {
+    const c = byId(id);
+    if (c.closed) {
+      return Promise.reject(new Error(`web-UI child ${id} is closed`));
+    }
+    const now = Date.now();
+    if (c.sessionId && now - c.sessionIdAt < SESSION_ID_CACHE_TTL_MS) {
+      return Promise.resolve(c.sessionId);
+    }
+    if (c.sessionIdPromise) return c.sessionIdPromise;
+    const revision = c.sessionRevision;
+    const promise: Promise<unknown> = sendCommand(c, { type: "get_state" })
+      .then((raw) => {
+        const state = raw as RpcStateData | undefined;
+        const sessionId =
+          typeof state?.sessionId === "string" && state.sessionId.length > 0
+            ? state.sessionId
+            : null;
+        if (revision === c.sessionRevision) {
+          // A late response for an older session must not overwrite the
+          // session file (or id) installed by a newer /new or /resume.
+          noteSessionState(c, state);
+          c.sessionId = sessionId;
+          c.sessionIdAt = sessionId ? Date.now() : 0;
+        }
+        return sessionId;
+      })
+      .catch((err) => {
+        // A timeout is not an exit. Drop only the refresh freshness marker;
+        // the next poll must issue a fresh get_state rather than reuse the
+        // old id indefinitely.
+        if (revision === c.sessionRevision) {
+          c.sessionId = null;
+          c.sessionIdAt = 0;
+        }
+        throw err;
+      })
+      .finally(() => {
+        if (c.sessionIdPromise === promise) c.sessionIdPromise = null;
+      });
+    c.sessionIdPromise = promise;
+    return promise;
+  }
+
   function prompt(
     id: number,
     message: string,
@@ -1065,10 +1169,16 @@ export function createRpcChildManager(
   ): Promise<unknown> {
     const c = byId(id);
     if (typeof message !== "string") throw new Error("message is required");
+    const replacesSession = sessionCommandMayReplace(message);
     const cmd: Record<string, unknown> = { type: "prompt", message };
     if (behavior === "steer" || behavior === "followUp")
       cmd.streamingBehavior = behavior;
-    sendCommandFire(c, cmd);
+    // Write first: a broken pipe must leave the last known session cache
+    // intact. Stdout is asynchronous, so invalidating immediately after
+    // the write still rejects any late get_state reply with the old id.
+    if (!sendCommandFire(c, cmd))
+      throw new Error(`web-UI child ${id} pipe is unavailable`);
+    if (replacesSession) invalidateSessionId(id);
     return Promise.resolve({ sent: true });
   }
 
@@ -1158,23 +1268,41 @@ export function createRpcChildManager(
     cycleModel: (id) => sendCommand(byId(id), { type: "cycle_model" }),
     setThinkingLevel: (id, level) =>
       sendCommand(byId(id), { type: "set_thinking_level", level }),
-    newSession: (id, parentSession) => {
+    newSession: async (id, parentSession) => {
       const c = byId(id);
       const cmd: Record<string, unknown> = { type: "new_session" };
-      // parentSession is a filesystem path — same containment as switch_session.
+      // Validate the explicit path before sending, so a bad path leaves the
+      // previous session cache intact.
       if (parentSession)
         cmd.parentSession = requireChildSessionFile(c, parentSession);
-      return sendCommand(c, cmd);
+      const result = await sendCommand(c, cmd);
+      // Invalidate only after the command succeeds. A rejected/closed child
+      // must not discard the last known good session identity.
+      invalidateSessionId(id);
+      return result;
     },
-    switchSession: (id, sessionPath) => {
+    switchSession: async (id, sessionPath) => {
       const c = byId(id);
-      return sendCommand(c, {
+      const validatedPath = requireChildSessionFile(c, sessionPath);
+      const result = await sendCommand(c, {
         type: "switch_session",
-        sessionPath: requireChildSessionFile(c, sessionPath),
+        sessionPath: validatedPath,
       });
+      invalidateSessionId(id);
+      return result;
     },
-    fork: (id, entryId) => sendCommand(byId(id), { type: "fork", entryId }),
-    clone: (id) => sendCommand(byId(id), { type: "clone" }),
+    fork: async (id, entryId) => {
+      const c = byId(id);
+      const result = await sendCommand(c, { type: "fork", entryId });
+      invalidateSessionId(id);
+      return result;
+    },
+    clone: async (id) => {
+      const c = byId(id);
+      const result = await sendCommand(c, { type: "clone" });
+      invalidateSessionId(id);
+      return result;
+    },
     exportHtml: async (id, outputPath) => {
       const c = byId(id);
       const cmd: Record<string, unknown> = { type: "export_html" };
@@ -1191,10 +1319,8 @@ export function createRpcChildManager(
       sendCommand(byId(id), { type: "get_session_stats" }),
     setSessionName: (id, name) =>
       sendCommand(byId(id), { type: "set_session_name", name }),
-    getSessionId: (id) =>
-      sendCommand(byId(id), { type: "get_state" }).then(
-        (s) => (s as RpcStateData | undefined)?.sessionId,
-      ),
+    getSessionId,
+    invalidateSessionId,
     async getCommands(id) {
       const data = (await sendCommand(byId(id), { type: "get_commands" })) as
         | {

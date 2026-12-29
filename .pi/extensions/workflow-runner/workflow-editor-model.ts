@@ -155,16 +155,27 @@ interface NormDoc extends WorkflowDoc {
   args: Record<string, WfArgDecl>;
 }
 
+function hasOwn(dictionary: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(dictionary, key);
+}
+
+/** Copy a JSON dictionary without invoking Object.prototype setters.
+ *  In particular, `{}` treats an assignment to `__proto__` as a prototype
+ *  mutation; a null-prototype dictionary makes every valid key an own key. */
+function ownDictionary<T>(value: unknown): Record<string, T> {
+  const out = Object.create(null) as Record<string, T>;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+  const source = value as Record<string, T>;
+  for (const key of Object.keys(source)) out[key] = source[key];
+  return out;
+}
+
 function norm(doc: WorkflowDoc): NormDoc {
   // norm() re-attaches nodes/edges/args below, so the cast is sound.
   const d = cloneDoc(doc) as NormDoc;
-  if (!d.nodes || typeof d.nodes !== "object" || Array.isArray(d.nodes)) {
-    d.nodes = {};
-  }
+  d.nodes = ownDictionary<WfNodeDef>(d.nodes);
   if (!Array.isArray(d.edges)) d.edges = [];
-  if (!d.args || typeof d.args !== "object" || Array.isArray(d.args)) {
-    d.args = {};
-  }
+  d.args = ownDictionary<WfArgDecl>(d.args);
   return d;
 }
 
@@ -221,7 +232,7 @@ const NODE_DEFAULTS: Record<string, (type: string) => WfNodeDef> = {
 /** Add a node of `type` with a fresh unique id (web addNode defaults). */
 export function addNode(doc: WorkflowDoc, type: string): EditResult {
   return edit(doc, (d) => {
-    const make = NODE_DEFAULTS[type];
+    const make = hasOwn(NODE_DEFAULTS, type) ? NODE_DEFAULTS[type] : undefined;
     if (!make) return res(d, false, `unknown node type: ${String(type)}`);
     const id = uniqueNodeId(d, type);
     d.nodes[id] = make(type);
@@ -232,19 +243,75 @@ export function addNode(doc: WorkflowDoc, type: string): EditResult {
 /** Delete a node and every edge touching it (web deleteNode). */
 export function deleteNode(doc: WorkflowDoc, id: string): EditResult {
   return edit(doc, (d) => {
-    if (!d.nodes[id]) return res(d, false, `no such node: ${id}`);
+    if (!hasOwn(d.nodes, id)) return res(d, false, `no such node: ${id}`);
     delete d.nodes[id];
     d.edges = d.edges.filter((e) => e.from !== id && e.to !== id);
     return res(d, true);
   });
 }
 
+/** Escape a literal template reference for use in a RegExp. */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Rewrite one complete template reference, retaining the author's whitespace
+ * around the reference (`{{ oldId }}` → `{{ newId }}`). The braces and the
+ * exact ref make the match word-boundary safe; a callback replacement also
+ * keeps `$` sequences in node/arg ids literal.
+ */
+function rewriteTemplateReference(
+  template: string,
+  oldRef: string,
+  newRef: string,
+): string {
+  const re = new RegExp(`(\\{\\{\\s*)${escapeRegExp(oldRef)}(\\s*\\}\\})`, "g");
+  return template.replace(
+    re,
+    (_match, prefix: string, suffix: string) => `${prefix}${newRef}${suffix}`,
+  );
+}
+
+/** Rewrite node/arg references in precisely the fields the runner treats as
+ * templates. Code bodies and write_file.path are deliberately excluded. */
+function rewriteTemplateFields(
+  nodes: Record<string, WfNodeDef>,
+  oldRef: string,
+  newRef: string,
+): void {
+  for (const def of Object.values(nodes)) {
+    if (!def || typeof def !== "object") continue;
+    if (def.type === "subagent" && typeof def.task === "string") {
+      def.task = rewriteTemplateReference(def.task, oldRef, newRef);
+    }
+    if (
+      (def.type === "switch" || def.type === "if") &&
+      typeof def.input === "string"
+    ) {
+      def.input = rewriteTemplateReference(def.input, oldRef, newRef);
+    }
+    if (def.type === "gate" && typeof def.prompt === "string") {
+      def.prompt = rewriteTemplateReference(def.prompt, oldRef, newRef);
+    }
+    if (def.type === "action") {
+      if (def.action === "notify" && typeof def.message === "string") {
+        def.message = rewriteTemplateReference(def.message, oldRef, newRef);
+      } else if (
+        def.action === "write_file" &&
+        typeof def.content === "string"
+      ) {
+        def.content = rewriteTemplateReference(def.content, oldRef, newRef);
+      }
+    }
+  }
+}
+
 /**
  * Rename a node (web renameNode): node key + every edge endpoint + exact
- * `def.input` + `{{oldId}}` → `{{newId}}` inside task/prompt templates.
- * The brace delimiters make the template rewrite word-boundary safe (a
- * ref named `ab` never touches `{{abc}}`). Blank or unchanged → no-op;
- * target id already taken → error (doc unchanged).
+ * split/join `def.input` + node refs in every template-bearing field.
+ * Both `{{oldId}}` and whitespace forms such as `{{ oldId }}` are rewritten.
+ * Blank or unchanged → no-op; target id already taken → error (doc unchanged).
  */
 export function renameNode(
   doc: WorkflowDoc,
@@ -252,10 +319,10 @@ export function renameNode(
   newId: string,
 ): EditResult {
   return edit(doc, (d) => {
-    if (!d.nodes[oldId]) return res(d, false, `no such node: ${oldId}`);
+    if (!hasOwn(d.nodes, oldId)) return res(d, false, `no such node: ${oldId}`);
     const next = String(newId ?? "").trim();
     if (!next || next === oldId) return res(d, false);
-    if (d.nodes[next]) {
+    if (hasOwn(d.nodes, next)) {
       return res(d, false, `node id already exists: ${next}`);
     }
     d.nodes[next] = d.nodes[oldId];
@@ -265,16 +332,16 @@ export function renameNode(
       if (e.to === oldId) e.to = next;
     }
     for (const def of Object.values(d.nodes)) {
-      if (def && typeof def.input === "string" && def.input === oldId) {
+      if (
+        def &&
+        (def.type === "split" || def.type === "join") &&
+        typeof def.input === "string" &&
+        def.input === oldId
+      ) {
         def.input = next;
       }
-      if (def && typeof def.task === "string") {
-        def.task = def.task.replaceAll(`{{${oldId}}}`, `{{${next}}}`);
-      }
-      if (def && typeof def.prompt === "string") {
-        def.prompt = def.prompt.replaceAll(`{{${oldId}}}`, `{{${next}}}`);
-      }
     }
+    rewriteTemplateFields(d.nodes, oldId, next);
     return res(d, true);
   });
 }
@@ -295,9 +362,9 @@ export function addEdge(
     if (!from || !to || from === to) {
       return res(d, false, "cannot wire a node to itself");
     }
-    const src = d.nodes[from];
+    const src = hasOwn(d.nodes, from) ? d.nodes[from] : undefined;
     if (!src) return res(d, false, `no such node: ${from}`);
-    if (!d.nodes[to]) return res(d, false, `no such node: ${to}`);
+    if (!hasOwn(d.nodes, to)) return res(d, false, `no such node: ${to}`);
     const isSwitch = src.type === "switch";
     let label: string | undefined;
     if (isSwitch) {
@@ -434,8 +501,8 @@ export function setNodeField(
   value: string | boolean,
 ): EditResult {
   return edit(doc, (d) => {
-    const def = d.nodes[nodeId];
-    const kind = NODE_FIELDS[field];
+    const def = hasOwn(d.nodes, nodeId) ? d.nodes[nodeId] : undefined;
+    const kind = hasOwn(NODE_FIELDS, field) ? NODE_FIELDS[field] : undefined;
     if (!def || !kind) {
       return res(d, false, `no such node field: ${String(field)}`);
     }
@@ -637,7 +704,7 @@ export function addArg(doc: WorkflowDoc): EditResult {
 /** Remove a workflow arg. */
 export function removeArg(doc: WorkflowDoc, key: string): EditResult {
   return edit(doc, (d) => {
-    if (!d.args[key]) return res(d, false, `no such arg: ${key}`);
+    if (!hasOwn(d.args, key)) return res(d, false, `no such arg: ${key}`);
     delete d.args[key];
     return res(d, true);
   });
@@ -654,11 +721,14 @@ export function renameArg(
   return edit(doc, (d) => {
     const newKey = String(raw ?? "").trim();
     if (!newKey || newKey === oldKey) return res(d, false);
-    const v = d.args[oldKey];
+    const v = hasOwn(d.args, oldKey) ? d.args[oldKey] : undefined;
     // Deliberate defensive divergence from the web editor's legacy create-on-absent behavior (TUI model is otherwise a 1:1 port; the parity test never drives a missing key).
     if (!v) return res(d, false, `no such arg: ${oldKey}`);
     delete d.args[oldKey];
     d.args[newKey] = v;
+    // Arg references use the same template fields as node references, but
+    // are namespaced with `args.`. Keep split/join inputs exact node ids.
+    rewriteTemplateFields(d.nodes, `args.${oldKey}`, `args.${newKey}`);
     return res(d, true);
   });
 }
@@ -672,7 +742,7 @@ export function setArgField(
   value: string | boolean,
 ): EditResult {
   return edit(doc, (d) => {
-    const v = d.args[key];
+    const v = hasOwn(d.args, key) ? d.args[key] : undefined;
     if (!v) return res(d, false, `no such arg: ${key}`);
     if (field === "default") {
       if (value) v.default = String(value);

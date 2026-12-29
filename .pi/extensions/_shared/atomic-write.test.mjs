@@ -7,12 +7,15 @@
 import { describe, it, expect } from "vitest";
 import {
   existsSync,
+  linkSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -109,6 +112,156 @@ describe("atomic-write.mjs (lock-free atomic writer)", () => {
       // The symlink is intact (not replaced with a regular file)...
       expect(lstatSync(tmp).isSymbolicLink()).toBe(true);
       // ...its target is untouched, and the destination was never written.
+      expect(readFileSync(target, "utf-8")).toBe("precious");
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects dangling destination symlinks for JSON and text writes", () => {
+    const root = mkTmp("dangling");
+    try {
+      const missing = join(root, "not-created");
+      const jsonPath = join(root, "doc.json");
+      const textPath = join(root, "out.txt");
+      symlinkSync(missing, jsonPath);
+      symlinkSync(missing, textPath);
+      expect(() => atomicWriteJson(jsonPath, { x: 1 })).toThrow(/symlink/);
+      expect(() => atomicWriteText(textPath, "new")).toThrow(/symlink/);
+      expect(lstatSync(jsonPath).isSymbolicLink()).toBe(true);
+      expect(lstatSync(textPath).isSymbolicLink()).toBe(true);
+      expect(existsSync(missing)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a hard-linked destination without changing the other link", () => {
+    const root = mkTmp("hardlink");
+    try {
+      const other = join(root, "other.json");
+      const path = join(root, "doc.json");
+      writeFileSync(other, "precious");
+      linkSync(other, path);
+      expect(() => atomicWriteJson(path, { replacement: true })).toThrow(
+        /hard-linked/,
+      );
+      expect(readFileSync(other, "utf-8")).toBe("precious");
+      expect(readFileSync(path, "utf-8")).toBe("precious");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("captures a missing expected root before a replacement during mkdir", () => {
+    const root = mkTmp("expected-root-race");
+    try {
+      const expected = join(root, "expected");
+      const outside = join(root, "outside");
+      mkdirSync(outside);
+      const options = {
+        expectedParent: expected,
+        get directoryMode() {
+          // The expected root was absent when it was captured. Replace that
+          // missing path with an outside symlink before ensureParent walks it.
+          symlinkSync(outside, expected, "dir");
+          return 0o700;
+        },
+      };
+      expect(() =>
+        atomicWriteJson(join(expected, "doc.json"), { x: 1 }, options),
+      ).toThrow(/write parent|expected storage root/);
+      expect(existsSync(join(outside, "doc.json"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts when the write parent symlink is replaced before rename", () => {
+    const root = mkTmp("replace-parent");
+    try {
+      const actual = join(root, "actual");
+      const outside = join(root, "outside");
+      const alias = join(root, "alias");
+      mkdirSync(actual);
+      mkdirSync(outside);
+      symlinkSync(actual, alias, "dir");
+      const path = join(alias, "doc.json");
+      let swapped = false;
+      expect(() =>
+        atomicWriteJson(
+          path,
+          { x: 1 },
+          {
+            guard: () => {
+              if (!swapped) {
+                swapped = true;
+                unlinkSync(alias);
+                symlinkSync(outside, alias, "dir");
+              }
+              return true;
+            },
+          },
+        ),
+      ).toThrow(/parent was replaced/);
+      expect(swapped).toBe(true);
+      expect(existsSync(join(actual, "doc.json"))).toBe(false);
+      expect(existsSync(join(outside, "doc.json"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rolls back the destination when a post-rename race guard fails", () => {
+    const root = mkTmp("rollback");
+    try {
+      const path = join(root, "doc.json");
+      writeFileSync(path, "old\\n");
+      let calls = 0;
+      const guard = () => ++calls === 1;
+      expect(() =>
+        atomicWriteJson(path, { replacement: true }, { guard }),
+      ).toThrow(/guard rejected/);
+      expect(readFileSync(path, "utf-8")).toBe("old\\n");
+
+      const missing = join(root, "missing.json");
+      calls = 0;
+      expect(() =>
+        atomicWriteJson(missing, { replacement: true }, { guard }),
+      ).toThrow(/guard rejected/);
+      expect(existsSync(missing)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("detects a temp symlink replacement before rename", () => {
+    const root = mkTmp("replace-temp");
+    try {
+      const path = join(root, "doc.json");
+      const target = join(root, "target.txt");
+      const tmp = `${path}.tmp-${process.pid}`;
+      writeFileSync(target, "precious");
+      let swapped = false;
+      expect(() =>
+        atomicWriteJson(
+          path,
+          { x: 1 },
+          {
+            guard: () => {
+              if (!swapped) {
+                swapped = true;
+                unlinkSync(tmp);
+                symlinkSync(target, tmp);
+              }
+              return true;
+            },
+          },
+        ),
+      ).toThrow(/temp was replaced/);
+      expect(swapped).toBe(true);
+      expect(lstatSync(tmp).isSymbolicLink()).toBe(true);
       expect(readFileSync(target, "utf-8")).toBe("precious");
       expect(existsSync(path)).toBe(false);
     } finally {

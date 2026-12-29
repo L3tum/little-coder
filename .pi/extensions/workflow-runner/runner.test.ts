@@ -4,6 +4,10 @@ import {
   readFileSync,
   rmSync,
   existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -18,6 +22,7 @@ import {
   type SingleResult,
 } from "../_shared/delegation/api.js";
 import { __resetSettingsCache } from "../_shared/delegation/settings.js";
+import { acquireSettingsLock } from "../_shared/settings-write.mjs";
 import {
   executeWorkflow,
   getActiveRun,
@@ -377,7 +382,11 @@ afterEach(() => {
 function makeCtx(
   opts: {
     select?: (title: string, options: string[]) => Promise<string | undefined>;
-    confirm?: (title: string, message: string) => Promise<boolean>;
+    confirm?: (
+      title: string,
+      message: string,
+      opts?: { signal?: AbortSignal; timeout?: number },
+    ) => Promise<boolean>;
     notify?: (message: string, level?: "info" | "warning" | "error") => void;
   } = {},
 ): WorkflowRunCtx {
@@ -402,6 +411,28 @@ const baseSettings: WorkflowRunSettings = {
 
 function readResult(resultPath?: string): string {
   return resultPath ? readFileSync(resultPath, "utf8") : "";
+}
+
+/** Every terminal run, including preflight failures, must leave the same
+ * durable start/end pair and a failed state.json marker. */
+function expectFailedSidecars(
+  res: Awaited<ReturnType<typeof executeWorkflow>>,
+  entries: LedgerEntry[],
+): void {
+  const marker = readRunState(join(tmp, "delegations"), res.runId);
+  expect(marker?.status).toBe("failed");
+  expect(marker?.error).toBe(res.error);
+  const starts = entries.filter(
+    (e) => e.data?.runId === res.runId && e.data?.phase === "start",
+  );
+  const ends = entries.filter(
+    (e) => e.data?.runId === res.runId && e.data?.phase === "end",
+  );
+  expect(starts).toHaveLength(1);
+  expect(starts[0].data?.status).toBe("running");
+  expect(ends).toHaveLength(1);
+  expect(ends[0].data?.status).toBe("failed");
+  expect(ends[0].data?.error).toBe(res.error);
 }
 
 /**
@@ -502,6 +533,34 @@ describe("executeWorkflow — map fan-out with limit clamping", () => {
     expect(md).toContain("processed:b");
     expect(md).toContain("processed:c");
     expect(md).not.toContain("processed:d");
+  });
+
+  it("mints a fresh nonce for every map-item wrapping operation", async () => {
+    const { pi } = makePi();
+    const tasks: string[] = [];
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "map-limit",
+      doc: mapLimitDoc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn: async (opts): Promise<SingleResult> => {
+        tasks.push(opts.task);
+        return fakeResult("processed");
+      },
+      runKey: "t-map-fresh-nonces",
+    });
+    expect(res.ok).toBe(true);
+    expect(tasks).toHaveLength(3);
+    const nonces = tasks.map(
+      (task) => task.match(/<item nonce="([0-9a-f]{12})">/)?.[1],
+    );
+    expect(nonces.every((nonce) => nonce !== undefined)).toBe(true);
+    expect(new Set(nonces).size).toBe(3);
   });
 });
 
@@ -685,7 +744,7 @@ describe("executeWorkflow — subagent execution budget", () => {
 
 describe("executeWorkflow — invalid doc", () => {
   it("fails fast with the validation errors (no subagents spawned)", async () => {
-    const { pi } = makePi();
+    const { pi, entries, timingEvents } = makePi();
     let calls = 0;
     const runAgentFn = async (): Promise<SingleResult> => {
       calls += 1;
@@ -719,6 +778,10 @@ describe("executeWorkflow — invalid doc", () => {
     expect(res.ok).toBe(false);
     expect(res.status).toBe("failed");
     expect(calls).toBe(0);
+    expectFailedSidecars(res, entries);
+    // Preflight never emitted delegation start, so there is no matching end
+    // (and no unmatched timer release) on this terminal path.
+    expect(timingEvents.map((event) => event.kind)).toEqual([]);
   });
 });
 
@@ -1067,6 +1130,16 @@ describe("executeWorkflow — stop while a gate prompt is open", () => {
     const marker = readRunState(join(tmp, "delegations"), res.runId);
     expect(marker?.status).toBe("failed");
     expect(marker?.error).toMatch(/aborted \(workflow stopped\)/);
+    // The open gate is not a completed seed: it must be re-prompted on resume.
+    expect(marker?.nodes?.approve?.status).toBe("failed");
+    expect(
+      readPhaseOutput(join(tmp, "delegations"), res.runId, "approve"),
+    ).toBe(undefined);
+    expect(
+      entries.some(
+        (e) => e.data?.phase === "approve" && e.data?.status === "ok",
+      ),
+    ).toBe(false);
     const end = entries.find((e) => e.data?.phase === "end");
     expect(end?.data?.status).toBe("failed");
   });
@@ -1101,16 +1174,33 @@ describe("executeWorkflow — resume of a stopped run (seed persistence)", () =>
     expect(res1.status).toBe("failed");
     expect(res1.error).toMatch(/aborted \(workflow stopped\)/);
 
-    // `src` completed in run 1 and its output was persisted.
-    const seededRaw = readPhaseOutput(delegDir, res1.runId, "src");
-    expect(seededRaw).toBe(JSON.stringify("secret plan"));
-    const seed = JSON.parse(seededRaw) as string;
+    // Rebuild the resume seed exactly as the marker/phase-sidecar contract
+    // does. On the buggy path the open gate was incorrectly marked ok and
+    // persisted, which would incorrectly seed it here.
+    const seedValues = new Map<string, string | string[]>();
+    const marker1 = readRunState(delegDir, res1.runId);
+    for (const [nodeId, nodeState] of Object.entries(marker1?.nodes ?? {})) {
+      if (nodeState.status !== "ok") continue;
+      const raw = readPhaseOutput(delegDir, res1.runId, nodeId);
+      if (raw === undefined) continue;
+      const parsed = JSON.parse(raw) as string | string[];
+      seedValues.set(nodeId, parsed);
+    }
+    expect(seedValues.has("src")).toBe(true);
+    expect(seedValues.has("approve")).toBe(false);
+    expect(readPhaseOutput(delegDir, res1.runId, "approve")).toBeUndefined();
 
-    // Run 2: resume from run 1 with the completed node seeded; the gate is
-    // approved this time, so the run completes.
+    // Run 2: resume from run 1 with only completed nodes seeded. The gate is
+    // approved this time, so the run completes — but only after prompting.
+    let resumeGateCalls = 0;
     const res2 = await executeWorkflow({
       pi,
-      ctx: makeCtx({ select: async () => "Approve" as string }),
+      ctx: makeCtx({
+        select: async () => {
+          resumeGateCalls += 1;
+          return "Approve" as string;
+        },
+      }),
       name: "gate-doc",
       doc: gateDoc,
       args: {},
@@ -1121,11 +1211,12 @@ describe("executeWorkflow — resume of a stopped run (seed persistence)", () =>
       runKey: "t-resume-2",
       resume: {
         fromRunId: res1.runId,
-        seedValues: new Map<string, string | string[]>([["src", seed]]),
+        seedValues,
       },
     });
     expect(res2.ok).toBe(true);
     expect(res2.status).toBe("ok");
+    expect(resumeGateCalls).toBe(1);
     expect(readResult(res2.resultPath)).toContain("done: secret plan");
 
     // The FLAGSHIP regression: the seeded node's output is RE-PERSISTED under
@@ -1213,7 +1304,7 @@ describe("executeWorkflow — run args (resolveArgs)", () => {
   };
 
   it("treats an explicitly-provided empty string for a required arg as absent (same as undefined/missing)", async () => {
-    const { pi } = makePi();
+    const { pi, entries } = makePi();
     const res = await executeWorkflow({
       pi,
       ctx: makeCtx(),
@@ -1229,10 +1320,11 @@ describe("executeWorkflow — run args (resolveArgs)", () => {
     expect(res.ok).toBe(false);
     expect(res.status).toBe("failed");
     expect(res.error).toMatch(/missing required argument: q/);
+    expectFailedSidecars(res, entries);
   });
 
   it("still fails when a required arg is absent (no key at all)", async () => {
-    const { pi } = makePi();
+    const { pi, entries } = makePi();
     const res = await executeWorkflow({
       pi,
       ctx: makeCtx(),
@@ -1248,6 +1340,7 @@ describe("executeWorkflow — run args (resolveArgs)", () => {
     expect(res.ok).toBe(false);
     expect(res.status).toBe("failed");
     expect(res.error).toMatch(/missing required argument: q/);
+    expectFailedSidecars(res, entries);
   });
 });
 
@@ -1519,6 +1612,78 @@ describe("executeWorkflow — project-agent trust gate", () => {
     expect(confirms).toEqual([]);
     expect(existsSync(settingsFile())).toBe(false);
   });
+
+  it("a throwing trust confirmation resolves as a failed, ledgered run", async () => {
+    const proj = projectAgent("proj-agent-throw", "throw");
+    const { pi, entries } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({
+        confirm: async () => {
+          throw new Error("confirm exploded");
+        },
+      }),
+      name: agentDoc(proj.name).name,
+      doc: agentDoc(proj.name),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [proj],
+      runKey: "t-trust-throw",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toBe("confirm exploded");
+    expectFailedSidecars(res, entries);
+  });
+
+  it("stopWorkflowRun aborts a pending trust confirmation", async () => {
+    const proj = projectAgent("proj-agent-stop", "stop");
+    const { pi, entries } = makePi();
+    const runKey = "t-trust-stop";
+    let confirmCalls = 0;
+    let confirmSignal: AbortSignal | undefined;
+    let resolveConfirm: ((approved: boolean) => void) | undefined;
+    const confirm = (
+      _title: string,
+      _message: string,
+      opts?: { signal?: AbortSignal },
+    ): Promise<boolean> => {
+      confirmCalls += 1;
+      confirmSignal = opts?.signal;
+      return new Promise<boolean>((resolve) => {
+        resolveConfirm = resolve;
+      });
+    };
+    const pending = executeWorkflow({
+      pi,
+      ctx: makeCtx({ confirm }),
+      name: agentDoc(proj.name).name,
+      doc: agentDoc(proj.name),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [proj],
+      runKey,
+    });
+    await waitUntil(
+      () => confirmCalls === 1,
+      3000,
+      "the project-agent trust confirmation to open",
+    );
+    expect(getActiveRun(runKey)).toBeTruthy();
+    expect(stopWorkflowRun(runKey)).toBe(1);
+    expect(confirmSignal?.aborted).toBe(true);
+    const res = await pending;
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toBe("aborted (workflow stopped)");
+    expectFailedSidecars(res, entries);
+    expect(getActiveRun(runKey)).toBeUndefined();
+    resolveConfirm?.(true);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1533,7 +1698,7 @@ describe("executeWorkflow — preflight / execution failure branches", () => {
   });
 
   it("unknown agent pre-check fails the run before any node", async () => {
-    const { pi } = makePi();
+    const { pi, entries } = makePi();
     let calls = 0;
     const runAgentFn = async (): Promise<SingleResult> => {
       calls += 1;
@@ -1556,6 +1721,32 @@ describe("executeWorkflow — preflight / execution failure branches", () => {
     expect(res.status).toBe("failed");
     expect(res.error).toBe("unknown agent(s): ghost-agent");
     expect(calls).toBe(0);
+    expectFailedSidecars(res, entries);
+  });
+
+  it("a throwing agent catalog discovery failure is terminal and ledgered", async () => {
+    const { pi, entries } = makePi();
+    const catalog = {
+      map: () => {
+        throw new Error("catalog exploded");
+      },
+    } as unknown as AgentConfig[];
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "discovery-throw",
+      doc: singleAgentDoc("fake-agent", "discovery-throw"),
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: catalog,
+      runKey: "t-discovery-throw",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toBe("catalog exploded");
+    expectFailedSidecars(res, entries);
   });
 
   it("a rejecting runAgentFn fails the run and surfaces the thrown error", async () => {
@@ -1619,7 +1810,7 @@ describe("executeWorkflow — preflight / execution failure branches", () => {
   });
 
   it("canUseSubagentTool === false fails with 'delegation disabled' before any node", async () => {
-    const { pi } = makePi();
+    const { pi, entries } = makePi();
     let calls = 0;
     const runAgentFn = async (): Promise<SingleResult> => {
       calls += 1;
@@ -1642,10 +1833,11 @@ describe("executeWorkflow — preflight / execution failure branches", () => {
     expect(res.status).toBe("failed");
     expect(res.error).toBe("delegation disabled");
     expect(calls).toBe(0);
+    expectFailedSidecars(res, entries);
   });
 
   it("subagent level 'off' fails with 'subagents off' before any node", async () => {
-    const { pi } = makePi();
+    const { pi, entries } = makePi();
     let calls = 0;
     const runAgentFn = async (): Promise<SingleResult> => {
       calls += 1;
@@ -1668,6 +1860,7 @@ describe("executeWorkflow — preflight / execution failure branches", () => {
     expect(res.status).toBe("failed");
     expect(res.error).toBe("subagents off");
     expect(calls).toBe(0);
+    expectFailedSidecars(res, entries);
   });
 
   it("a gate with no select UI ends the run 'rejected' (headless, no hang)", async () => {
@@ -2288,6 +2481,54 @@ describe("executeWorkflow — action nodes", () => {
     expect(readResult(res.resultPath)).toContain(join(tmp, "out", "spec.md"));
   });
 
+  it("write_file rejects final symlinks and hard-linked inodes", async () => {
+    const { pi } = makePi();
+    const outside = mkdtempSync(join(tmpdir(), "wf-write-outside-"));
+    const outsideFile = join(outside, "secret.md");
+    writeFileSync(outsideFile, "outside-precious");
+    const runWrite = (path: string, runKey: string) =>
+      executeWorkflow({
+        pi,
+        ctx: makeCtx(),
+        name: runKey,
+        doc: {
+          name: runKey,
+          nodes: {
+            w: { type: "action", action: "write_file", path, content: "new" },
+          },
+          edges: [],
+        } as never,
+        args: {},
+        settings: baseSettings,
+        depthOverride: DEPTH,
+        subagentLevelOverride: "high",
+        agentCatalogOverride: [AGENT],
+        runKey,
+      });
+    try {
+      symlinkSync(outsideFile, join(tmp, "linked.md"));
+      const linked = await runWrite("linked.md", "t-act-final-link");
+      expect(linked.ok).toBe(false);
+      expect(readFileSync(outsideFile, "utf8")).toBe("outside-precious");
+      expect(lstatSync(join(tmp, "linked.md")).isSymbolicLink()).toBe(true);
+
+      const missing = join(tmp, "missing-target");
+      symlinkSync(missing, join(tmp, "dangling.md"));
+      const dangling = await runWrite("dangling.md", "t-act-dangling-link");
+      expect(dangling.ok).toBe(false);
+      expect(existsSync(missing)).toBe(false);
+      expect(lstatSync(join(tmp, "dangling.md")).isSymbolicLink()).toBe(true);
+
+      linkSync(outsideFile, join(tmp, "hard.md"));
+      const hard = await runWrite("hard.md", "t-act-hard-link");
+      expect(hard.ok).toBe(false);
+      expect(readFileSync(outsideFile, "utf8")).toBe("outside-precious");
+      expect(statSync(join(tmp, "hard.md")).nlink).toBe(2);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   it("a path escaping the cwd fails the node and writes nothing", async () => {
     const { pi } = makePi();
     const escape = join(dirname(tmp), "escaped-lc-test.md");
@@ -2424,6 +2665,512 @@ describe("executeWorkflow — action nodes", () => {
     // Unanswered enter is retried once (bounded) by the shared handshake —
     // still no exit, since nothing ever entered the planning phase.
     expect(planModeRequests).toEqual(["enter", "enter"]);
+  });
+});
+
+describe("executeWorkflow — approved-audit correctness regressions", () => {
+  it("nonce-fences and truncates upstream gate substitutions without changing literal prompt text", async () => {
+    const { pi } = makePi();
+    let title = "";
+    const doc = {
+      name: "gate-fenced-prompt",
+      nodes: {
+        src: { type: "code", code: "(ctx) => 'x'.repeat(70 * 1024)" },
+        approve: {
+          type: "gate",
+          prompt: "Literal approval instructions: {{src}}",
+        },
+        done: { type: "code", code: "(ctx) => 'done'" },
+      },
+      edges: [
+        { from: "src", to: "approve" },
+        { from: "approve", to: "done" },
+      ],
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx({
+        select: async (prompt) => {
+          title = prompt;
+          return "Reject";
+        },
+      }),
+      name: doc.name,
+      doc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-gate-fenced-prompt",
+    });
+    expect(res.status).toBe("rejected");
+    expect(title.startsWith("Literal approval instructions: ")).toBe(true);
+    expect(title).toMatch(/<src nonce="[0-9a-f]{12}">/);
+    expect(title).toContain("[TRUNCATED");
+    expect(title).toContain("<gated-value nonce=");
+  });
+
+  it("rejects a scalar map source instead of treating it as one item", async () => {
+    const { pi, entries } = makePi();
+    let calls = 0;
+    const doc = {
+      name: "map-scalar-source",
+      nodes: {
+        source: { type: "code", code: "(ctx) => 'scalar'" },
+        worker: {
+          type: "subagent",
+          agent: "fake-agent",
+          task: "Process {{item}}",
+        },
+      },
+      edges: [{ from: "source", to: "worker", kind: "map" }],
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: doc.name,
+      doc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runAgentFn: async (): Promise<SingleResult> => {
+        calls += 1;
+        return fakeResult("should-not-run");
+      },
+      runKey: "t-map-scalar-source",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toMatch(/map source must be an array/);
+    expect(calls).toBe(0);
+    expectFailedSidecars(res, entries);
+  });
+
+  it("stops map-fanned actions through the root controller without ctx.signal", async () => {
+    const { pi } = makePi();
+    const runKey = "t-action-root-stop";
+    const actionMessages: string[] = [];
+    let stopCount = 0;
+    const ctx = makeCtx({
+      notify: (message) => {
+        if (!message.startsWith("map-action ")) return;
+        actionMessages.push(message);
+        if (stopCount === 0) stopCount = stopWorkflowRun(runKey);
+      },
+    });
+    const doc = {
+      name: "map-action-root-stop",
+      nodes: {
+        source: { type: "code", code: "(ctx) => ['a','b','c']" },
+        act: {
+          type: "action",
+          action: "notify",
+          message: "map-action {{item}}",
+        },
+      },
+      edges: [{ from: "source", to: "act", kind: "map" }],
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx,
+      name: doc.name,
+      doc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey,
+    });
+    expect(stopCount).toBe(1);
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toBe("aborted (workflow stopped)");
+    expect(actionMessages).toEqual(["map-action a"]);
+  });
+});
+
+describe("executeWorkflow — storage alias and dictionary regressions", () => {
+  it("result.md refuses a hard-linked destination without changing its alias", async () => {
+    const { pi } = makePi();
+    const outside = mkdtempSync(join(tmpdir(), "wf-result-outside-"));
+    const outsideFile = join(outside, "result.md");
+    writeFileSync(outsideFile, "result-precious");
+    let resultAlias = "";
+    try {
+      const res = await executeWorkflow({
+        pi,
+        ctx: makeCtx(),
+        name: "result-hardlink",
+        doc: {
+          name: "result-hardlink",
+          nodes: {
+            work: { type: "subagent", agent: "fake-agent", task: "work" },
+          },
+          edges: [],
+        } as never,
+        args: {},
+        settings: baseSettings,
+        depthOverride: DEPTH,
+        subagentLevelOverride: "high",
+        agentCatalogOverride: [AGENT],
+        runAgentFn: async (): Promise<SingleResult> => {
+          const runName = readdirSync(join(tmp, "delegations")).find((name) =>
+            existsSync(join(tmp, "delegations", name, "state.json")),
+          );
+          if (!runName) throw new Error("run directory was not created");
+          resultAlias = join(tmp, "delegations", runName, "result.md");
+          linkSync(outsideFile, resultAlias);
+          return fakeResult("done");
+        },
+        runKey: "t-result-hardlink",
+      });
+      expect(res.ok).toBe(true);
+      expect(resultAlias).not.toBe("");
+      expect(readFileSync(outsideFile, "utf8")).toBe("result-precious");
+      expect(statSync(resultAlias).nlink).toBe(2);
+      expect(res.resultPath).toBeUndefined();
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves own __proto__ args and node-state entries during execution", async () => {
+    const { pi } = makePi();
+    const doc = JSON.parse(`{
+      "name": "proto-exec",
+      "args": { "__proto__": { "type": "string", "required": true } },
+      "nodes": {
+        "__proto__": { "type": "code", "code": "(ctx) => ctx.args['__proto__']" },
+        "sink": { "type": "code", "code": "(ctx) => ctx.inputs['__proto__'] + ':' + ctx.args['__proto__']" }
+      },
+      "edges": [{ "from": "__proto__", "to": "sink" }]
+    }`);
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "proto-exec",
+      doc,
+      args: JSON.parse('{"__proto__":"arg-value"}'),
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-proto-exec",
+    });
+    expect(res.ok).toBe(true);
+    const marker = readRunState(join(tmp, "delegations"), res.runId);
+    expect(
+      Object.prototype.hasOwnProperty.call(marker?.workflowArgs, "__proto__"),
+    ).toBe(true);
+    expect(marker?.workflowArgs?.__proto__).toBe("arg-value");
+    expect(
+      Object.prototype.hasOwnProperty.call(marker?.nodes, "__proto__"),
+    ).toBe(true);
+    expect(marker?.nodes?.__proto__?.status).toBe("ok");
+    expect(readResult(res.resultPath)).toContain("arg-value:arg-value");
+  });
+});
+
+describe("executeWorkflow — global agent-control write protection", () => {
+  let home: string;
+  let agentDir: string;
+  let previousHome: string | undefined;
+  let previousAgentDir: string | undefined;
+
+  beforeEach(() => {
+    home = join(tmp, "home");
+    agentDir = join(home, ".pi", "agent");
+    mkdirSync(agentDir, { recursive: true });
+    previousHome = process.env.HOME;
+    previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.HOME = home;
+    // Exercise the default ~/.pi/agent convention unless a test opts into
+    // the PI_CODING_AGENT_DIR convention below.
+    delete process.env.PI_CODING_AGENT_DIR;
+    __resetSettingsCache();
+  });
+
+  afterEach(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    __resetSettingsCache();
+  });
+
+  function seedControls(dir = agentDir): {
+    trust: string;
+    settings: string;
+  } {
+    // The explicit false decision and defaultProjectTrust="never" make the
+    // run cwd untrusted while keeping both control files valid JSON.
+    const trust = `${JSON.stringify({ [tmp]: false }, null, 2)}\n`;
+    const settings = `${JSON.stringify(
+      {
+        defaultProjectTrust: "never",
+        little_coder: { workflows: { maxFanOut: 1 } },
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(join(dir, "trust.json"), trust);
+    writeFileSync(join(dir, "settings.json"), settings);
+    __resetSettingsCache();
+    return { trust, settings };
+  }
+
+  function expectControlsUnchanged(
+    dir: string,
+    original: { trust: string; settings: string },
+  ): void {
+    expect(readFileSync(join(dir, "trust.json"), "utf8")).toBe(original.trust);
+    expect(readFileSync(join(dir, "settings.json"), "utf8")).toBe(
+      original.settings,
+    );
+  }
+
+  async function runWrite(
+    path: string,
+    runKey: string,
+    name = "control-write",
+  ) {
+    const { pi, entries } = makePi();
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name,
+      doc: {
+        name,
+        nodes: {
+          w: {
+            type: "action",
+            action: "write_file",
+            path,
+            content: "replacement",
+          },
+        },
+        edges: [],
+      } as never,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey,
+    });
+    return { res, entries };
+  }
+
+  it.each(["trust.json", "settings.json"])(
+    "rejects canonical ~/.pi/agent/%s without changing either control file",
+    async (file) => {
+      const original = seedControls();
+      const { res, entries } = await runWrite(
+        `~/.pi/agent/${file}`,
+        `t-control-${file}`,
+      );
+      expect(res.ok).toBe(false);
+      expect(res.status).toBe("failed");
+      expect(res.error).toMatch(/global agent-control/);
+      expect(res.resultPath).toBeUndefined();
+      expectControlsUnchanged(agentDir, original);
+      expectFailedSidecars(res, entries);
+      expect(readdirSync(agentDir).some((name) => name.includes(".tmp-"))).toBe(
+        false,
+      );
+    },
+  );
+
+  it("keeps settings lock release and reacquisition intact when a workflow targets its sidecar", async () => {
+    const original = seedControls();
+    const settingsPath = join(agentDir, "settings.json");
+    const lockPath = `${settingsPath}.lock`;
+    const release = await acquireSettingsLock(settingsPath);
+    expect(existsSync(lockPath)).toBe(true);
+    const writes: Array<Awaited<ReturnType<typeof runWrite>>> = [];
+    let releaseError: unknown;
+
+    try {
+      writes.push(
+        await runWrite(
+          "~/.pi/agent/settings.json.lock/workflow-write.txt",
+          "t-control-lock-release",
+        ),
+      );
+    } finally {
+      try {
+        await release();
+      } catch (err) {
+        releaseError = err;
+      }
+    }
+
+    // On the buggy path the workflow child makes release's rmdir fail, and
+    // this acquisition then observes the stranded sidecar as ELOCKED. On the
+    // fixed path both operations succeed and the sidecar is removed.
+    let reacquireError: unknown;
+    let reacquireRelease: (() => void) | undefined;
+    try {
+      reacquireRelease = await acquireSettingsLock(settingsPath, {
+        maxRetries: 1,
+        retryDelayMs: 0,
+      });
+    } catch (err) {
+      reacquireError = err;
+    }
+    if (reacquireRelease) await reacquireRelease();
+
+    const { res, entries } = writes[0]!;
+    expect(res.ok).toBe(false);
+    expect(res.error).toMatch(/global agent-control/);
+    expect(res.error).toContain(lockPath);
+    expect(releaseError).toBeUndefined();
+    expect(reacquireError).toBeUndefined();
+    expect(existsSync(lockPath)).toBe(false);
+    expect(existsSync(join(lockPath, "workflow-write.txt"))).toBe(false);
+    expectControlsUnchanged(agentDir, original);
+    expectFailedSidecars(res, entries);
+  });
+
+  it("honors a tilde PI_CODING_AGENT_DIR for both control files", async () => {
+    const customAgentDir = join(home, "custom-agent");
+    mkdirSync(customAgentDir, { recursive: true });
+    process.env.PI_CODING_AGENT_DIR = "~/custom-agent";
+    const original = seedControls(customAgentDir);
+    for (const file of ["trust.json", "settings.json"]) {
+      const { res, entries } = await runWrite(
+        `~/custom-agent/${file}`,
+        `t-control-custom-${file}`,
+      );
+      expect(res.ok).toBe(false);
+      expect(res.status).toBe("failed");
+      expect(res.error).toMatch(/global agent-control/);
+      expectFailedSidecars(res, entries);
+      expectControlsUnchanged(customAgentDir, original);
+    }
+  });
+
+  it("rejects symlinked agent-dir and filename aliases without mutation", async () => {
+    const original = seedControls();
+    const agentAlias = join(home, "agent-alias");
+    symlinkSync(agentDir, agentAlias, "dir");
+    for (const file of ["trust.json", "settings.json"]) {
+      const { res, entries } = await runWrite(
+        `~/agent-alias/${file}`,
+        `t-control-alias-${file}`,
+      );
+      expect(res.ok).toBe(false);
+      expect(res.error).toMatch(/global agent-control/);
+      expectFailedSidecars(res, entries);
+      expectControlsUnchanged(agentDir, original);
+    }
+
+    const fileAlias = join(home, "settings-alias.json");
+    symlinkSync(join(agentDir, "settings.json"), fileAlias);
+    const { res, entries } = await runWrite(
+      "~/settings-alias.json",
+      "t-control-file-alias",
+    );
+    expect(res.ok).toBe(false);
+    expect(res.error).toMatch(/global agent-control/);
+    expectFailedSidecars(res, entries);
+    expectControlsUnchanged(agentDir, original);
+    expect(lstatSync(agentAlias).isSymbolicLink()).toBe(true);
+    expect(lstatSync(fileAlias).isSymbolicLink()).toBe(true);
+  });
+
+  it("protects project, global, and bundled workflows in an untrusted project", async () => {
+    const original = seedControls();
+    for (const scope of ["project", "global", "bundled"]) {
+      const { res, entries } = await runWrite(
+        "~/.pi/agent/settings.json",
+        `t-control-scope-${scope}`,
+        `control-${scope}`,
+      );
+      expect(res.ok).toBe(false);
+      expect(res.status).toBe("failed");
+      expect(res.error).toMatch(/global agent-control/);
+      expectFailedSidecars(res, entries);
+      expectControlsUnchanged(agentDir, original);
+    }
+  });
+
+  it("allows legitimate same-named writes elsewhere under home", async () => {
+    const original = seedControls();
+    for (const file of ["trust.json", "settings.json"]) {
+      const { res } = await runWrite(
+        `~/notes/${file}`,
+        `t-control-safe-${file}`,
+      );
+      expect(res.ok).toBe(true);
+      expect(res.status).toBe("ok");
+      expect(readFileSync(join(home, "notes", file), "utf8")).toBe(
+        "replacement",
+      );
+    }
+    expectControlsUnchanged(agentDir, original);
+  });
+
+  it.each(["trust.json", "settings.json"])(
+    "resolveWorkflowFilePath rejects %s.lock and all descendants without blocking lookalikes",
+    async (file) => {
+      const { resolveWorkflowFilePath } = await import("./runner.js");
+      const lock = join(agentDir, `${file}.lock`);
+      mkdirSync(join(lock, "nested"), { recursive: true });
+      const rawLock = `~/.pi/agent/${file}.lock`;
+
+      expect(resolveWorkflowFilePath(tmp, rawLock)).toBeUndefined();
+      expect(
+        resolveWorkflowFilePath(tmp, `${rawLock}/workflow-write.txt`),
+      ).toBeUndefined();
+      expect(
+        resolveWorkflowFilePath(
+          tmp,
+          `${rawLock}/nested/deeper/workflow-write.txt`,
+        ),
+      ).toBeUndefined();
+      // A string-prefix match is not a directory descendant.
+      expect(
+        resolveWorkflowFilePath(
+          tmp,
+          `~/.pi/agent/${file}.lock-backup/allowed.txt`,
+        ),
+      ).toBe(join(agentDir, `${file}.lock-backup`, "allowed.txt"));
+      // The same sidecar name is ordinary data outside the agent dir.
+      expect(
+        resolveWorkflowFilePath(tmp, `~/notes/${file}.lock/allowed.txt`),
+      ).toBe(join(home, "notes", `${file}.lock`, "allowed.txt"));
+    },
+  );
+
+  it("resolveWorkflowFilePath rejects canonical and symlinked lock-sidecar aliases", async () => {
+    const { resolveWorkflowFilePath } = await import("./runner.js");
+    const lock = join(agentDir, "settings.json.lock");
+    mkdirSync(join(lock, "nested"), { recursive: true });
+    writeFileSync(join(lock, "nested", "existing.txt"), "lock-owned");
+
+    const agentAlias = join(home, "agent-alias");
+    const lockAlias = join(home, "settings-lock-alias");
+    const fileAlias = join(home, "settings-lock-file-alias");
+    symlinkSync(agentDir, agentAlias, "dir");
+    symlinkSync(lock, lockAlias, "dir");
+    symlinkSync(join(lock, "nested", "existing.txt"), fileAlias);
+
+    const rejected = [
+      join(lock, "nested", "canonical-write.txt"),
+      "~/.pi/agent/settings.json.lock",
+      "~/agent-alias/settings.json.lock/nested/agent-alias-write.txt",
+      "~/settings-lock-alias/lock-alias-write.txt",
+      "~/settings-lock-alias/nested/deep-write.txt",
+      "~/settings-lock-file-alias",
+    ];
+    for (const path of rejected) {
+      expect(resolveWorkflowFilePath(tmp, path)).toBeUndefined();
+    }
   });
 });
 

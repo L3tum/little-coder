@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { layoutGraph as tuiLayoutGraph } from "../../workflow-runner/workflow-graph.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 // esc.js is a module script in the browser; for the classic eval below the
@@ -160,26 +161,23 @@ function wfState(): {
     wiringFrom: string | null;
     name: string;
     dir: string;
+    positions: Record<string, { x: number; y: number }>;
+    graphView: { x: number; y: number; scale: number };
     history?: { canUndo: boolean; canRedo: boolean } | null;
   };
   layoutGraph: (doc: unknown) => Array<{ depth: number; nodes: string[] }>;
+  autoLayoutGraph: () => void;
+  zoomGraph: (scale: number) => void;
+  ops: {
+    renameNode: (oldId: string, newId: string) => void;
+    onArgKeyChange: (target: {
+      dataset: { argkey?: string };
+      value: string;
+    }) => void;
+  };
 } {
   const w = window as unknown as {
-    __wf: {
-      state: {
-        doc: {
-          nodes: Record<string, unknown>;
-          edges: Array<Record<string, unknown>>;
-          args: Record<string, unknown>;
-        };
-        selectedNode: string | null;
-        selectedEdge: number | null;
-        wiringFrom: string | null;
-        name: string;
-        dir: string;
-      };
-      layoutGraph: (doc: unknown) => Array<{ depth: number; nodes: string[] }>;
-    };
+    __wf: ReturnType<typeof wfState>;
   };
   return w.__wf;
 }
@@ -212,7 +210,15 @@ beforeEach(() => {
       return Promise.resolve({
         ok: canned.status < 400,
         status: canned.status,
-        json: () => Promise.resolve(structuredClone(canned.json)),
+        json: () => {
+          const value = canned.json as PromiseLike<unknown> | unknown;
+          if (
+            value &&
+            typeof (value as PromiseLike<unknown>).then === "function"
+          )
+            return value as PromiseLike<unknown>;
+          return Promise.resolve(structuredClone(value));
+        },
         text: () => Promise.resolve(JSON.stringify(canned.json)),
       } as Response);
     }),
@@ -232,6 +238,10 @@ afterEach(() => {
   ).__wf?.state;
   if (st?.validateTimer)
     clearTimeout(st.validateTimer as ReturnType<typeof setTimeout>);
+  // The pure layout tests re-eval the classic script, replacing window.__wf;
+  // clear every timer as well so a timer owned by an earlier editor instance
+  // cannot fire after this test's fetch stub has been removed.
+  vi.clearAllTimers();
   vi.unstubAllGlobals();
 });
 
@@ -280,6 +290,76 @@ describe("layoutGraph (pure, deterministic)", () => {
     // early after the no-dir notice: no fetches, no listeners). layoutGraph
     // is exposed on window for this harness.
     new Function(WORKFLOW_SRC)();
+  });
+
+  it("uses only processed topological nodes for cycle columns, matching the TUI", () => {
+    const doc = {
+      nodes: { root: {}, a: {}, b: {}, downstream: {} },
+      edges: [
+        { from: "root", to: "a" },
+        { from: "a", to: "b" },
+        { from: "b", to: "a" },
+        { from: "b", to: "downstream" },
+      ],
+    };
+    expect(wfState().layoutGraph(doc)).toEqual([
+      { depth: 0, nodes: ["root"] },
+      { depth: 2, nodes: ["a", "b", "downstream"] },
+    ]);
+  });
+
+  it("handles prototype and malformed ids without selector failures", () => {
+    const doc = JSON.parse(`{
+      "nodes": {
+        "__proto__": {},
+        "line\\nbreak": {},
+        "quote\\\"\\\\": {},
+        "code1": {}
+      },
+      "edges": [{"from":"__proto__","to":"line\\nbreak"}]
+    }`);
+    expect(() => wfState().layoutGraph(doc)).not.toThrow();
+    expect(
+      wfState()
+        .layoutGraph(doc)
+        .flatMap((c) => c.nodes),
+    ).toEqual(
+      expect.arrayContaining(["__proto__", "line\nbreak", 'quote"\\', "code1"]),
+    );
+  });
+
+  it("matches the TUI layout for cycles, duplicates, and malformed endpoints", () => {
+    const nullPrototypeEndpoint = Object.create(null);
+    const docs: any[] = [
+      {
+        nodes: { a: {}, b: {}, downstream: {}, isolated: {} },
+        edges: [
+          { from: "a", to: "b" },
+          { from: "b", to: "a" },
+          { from: "b", to: "downstream" },
+          { from: "a", to: "a" },
+        ],
+      },
+      {
+        nodes: { a: {}, b: {}, c: {} },
+        edges: [
+          { from: "a", to: "b" },
+          { from: "a", to: "b" },
+          { from: "b", to: "c" },
+        ],
+      },
+      {
+        nodes: Object.assign(Object.create(null), { a: {}, b: {} }),
+        edges: [
+          { from: nullPrototypeEndpoint, to: "a" },
+          { from: "a", to: nullPrototypeEndpoint },
+          { from: 1, to: "b" },
+        ],
+      },
+    ];
+    for (const doc of docs) {
+      expect(lg()(doc)).toEqual(tuiLayoutGraph(doc).columns);
+    }
   });
 
   it("places a linear chain in one node per column, in order", () => {
@@ -346,6 +426,20 @@ describe("layoutGraph (pure, deterministic)", () => {
     expect(lg()(doc)).toEqual(out);
   });
 
+  it("strands nodes downstream of a cycle with the cycle", () => {
+    const doc = {
+      nodes: { a: {}, b: {}, downstream: {} },
+      edges: [
+        { from: "a", to: "b" },
+        { from: "b", to: "a" },
+        { from: "b", to: "downstream" },
+      ],
+    };
+    const out = lg()(doc);
+    expect(out).toHaveLength(1);
+    expect(out[0].nodes).toEqual(["a", "b", "downstream"]);
+  });
+
   it("ignores edges referencing unknown nodes and is repeatable", () => {
     const doc = {
       nodes: { x: {} },
@@ -358,6 +452,80 @@ describe("layoutGraph (pure, deterministic)", () => {
 });
 
 describe("editor: graph-document round-trip", () => {
+  it("preserves CR, CRLF, NUL, and prototype ids in the graph DOM", async () => {
+    const ids = ["code1", "a\rb", "a\r\nb", "a\0b", "__proto__", "constructor"];
+    const nodes = Object.create(null);
+    for (const id of ids) nodes[id] = { type: "code", code: "(ctx) => id" };
+    await loadEditorWithDoc({
+      name: "my-wf",
+      version: 1,
+      args: {},
+      nodes,
+      edges: [],
+    });
+    const app = (window as any).__wf;
+    const elements = [
+      ...document.querySelectorAll<HTMLElement>(".wf-node[data-node]"),
+    ];
+    expect(elements).toHaveLength(ids.length);
+    expect(elements.map((el) => el.dataset.node)).toEqual(
+      expect.arrayContaining(ids),
+    );
+    for (const id of ids) {
+      const el = elements.find((candidate) => candidate.dataset.node === id)!;
+      expect(app.state.graphElements.get(id)).toBe(el);
+      click(el);
+      expect(app.state.selectedNode).toBe(id);
+    }
+  });
+
+  it("selection changes do not rebuild nodes or schedule validation/history", async () => {
+    await loadEditor();
+    await waitFor(() => !$("wfRunBtn").disabled);
+    const app = (window as any).__wf;
+    const original = nodeEl("code1")!;
+    const beforeDoc = JSON.stringify(app.state.doc);
+    const beforeEdit = app.state.editRevision;
+    const beforeGraph = app.state.graphRevision;
+    const beforeValidate = fetchCalls.filter(
+      (c) => opOf(c) === "workflow.validate",
+    ).length;
+    click(original);
+    expect(nodeEl("code1")).toBe(original);
+    expect(app.state.selectedNode).toBe("code1");
+    expect(JSON.stringify(app.state.doc)).toBe(beforeDoc);
+    expect(app.state.editRevision).toBe(beforeEdit);
+    expect(app.state.graphRevision).toBe(beforeGraph);
+    expect(
+      fetchCalls.filter((c) => opOf(c) === "workflow.validate"),
+    ).toHaveLength(beforeValidate);
+  });
+
+  it("keeps wire path identity while dragging a node", async () => {
+    await loadEditor();
+    const app = (window as any).__wf;
+    const path = edgePath(0)!;
+    const node = nodeEl("code2")!;
+    const beforeX = app.state.positions.code2.x;
+    node.dispatchEvent(
+      new MouseEvent("pointerdown", {
+        bubbles: true,
+        button: 0,
+        clientX: 0,
+        clientY: 0,
+      }),
+    );
+    document.dispatchEvent(
+      new MouseEvent("pointermove", {
+        bubbles: true,
+        clientX: 25,
+        clientY: 0,
+      }),
+    );
+    await waitFor(() => app.state.positions.code2.x > beforeX);
+    expect(edgePath(0)).toBe(path);
+  });
+
   it("Save posts the exact document (args/nodes/edges) it loaded", async () => {
     await loadEditor();
     click($("wfSaveBtn"));
@@ -401,6 +569,22 @@ describe("editor: binding round-trip (command/tool/toolDescription survive save)
     expect(stDoc.command).toBe(BOUND_DOC.command);
     expect(stDoc.tool).toBe(BOUND_DOC.tool);
     expect(stDoc.toolDescription).toBe(BOUND_DOC.toolDescription);
+  });
+
+  it("preserves unknown top-level fields through a save round-trip", async () => {
+    const custom = {
+      ...structuredClone(DOC),
+      future_extension: { enabled: true, nested: ["keep", 1] },
+    };
+    await loadEditorWithDoc(custom);
+    click($("wfSaveBtn"));
+    await waitFor(() => fetchCalls.some((c) => opOf(c) === "workflow.save"));
+    const save = fetchCalls.find((c) => opOf(c) === "workflow.save")!;
+    const doc = (save.body as Record<string, unknown>).doc as Record<
+      string,
+      unknown
+    >;
+    expect(doc.future_extension).toEqual(custom.future_extension);
   });
 
   it("a doc without bindings saves without the binding keys (no phantoms)", async () => {
@@ -787,6 +971,478 @@ describe("editor: undo/redo (history integration)", () => {
       'textarea[data-field="code"]',
     ) as HTMLTextAreaElement;
     expect(ta2.value.endsWith("// edited")).toBe(false);
+  });
+});
+
+describe("editor: malformed graph ids and named-open trust failures", () => {
+  it("renders newline, quote, backslash and __proto__ node ids", async () => {
+    const doc = JSON.parse(`{
+      "name":"my-wf",
+      "nodes": {
+        "code1": {"type":"code","code":"(ctx) => 'x'"},
+        "__proto__": {"type":"code"},
+        "line\\nbreak": {"type":"code"},
+        "quote\\\"\\\\": {"type":"code"}
+      },
+      "edges": [{"from":"__proto__","to":"line\\nbreak"}]
+    }`);
+    await loadEditorWithDoc(doc);
+    const ids = [...document.querySelectorAll<HTMLElement>(".wf-node")].map(
+      (el) => el.dataset.node,
+    );
+    expect(ids).toEqual(
+      expect.arrayContaining(["__proto__", "line\nbreak", 'quote"\\', "code1"]),
+    );
+    expect(document.querySelector("#wfWires")!.innerHTML).toContain("wf-wire");
+  });
+
+  it("surfaces a named workflow.get trust refusal and disables Run", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/workflow.html?dir=%2Fwork&name=my-wf",
+    );
+    fetchRoute = (c) =>
+      opOf(c) === "workflow.get"
+        ? {
+            status: 400,
+            json: { ok: false, error: "project is not trusted" },
+          }
+        : defaultRoute(c);
+    new Function(ESC_SRC)();
+    new Function(HISTORY_SRC)();
+    new Function(WORKFLOW_SRC)();
+    await waitFor(() =>
+      $("wfValidateStatus").textContent.includes("project is not trusted"),
+    );
+    expect(($("wfRunBtn") as HTMLButtonElement).disabled).toBe(true);
+    click($("wfRunBtn"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchCalls.some((c) => opOf(c) === "workflow.run")).toBe(false);
+  });
+
+  it("guards Run during save and ignores a stale status completion by run token", async () => {
+    await loadEditor();
+    await waitFor(() => !($("wfRunBtn") as HTMLButtonElement).disabled);
+    const app = wfState() as any;
+    let resolveSave!: (value: unknown) => void;
+    const saveResponse = new Promise((resolve) => {
+      resolveSave = resolve;
+    });
+    fetchRoute = (c) => {
+      if (opOf(c) === "workflow.validate")
+        return { status: 200, json: { ok: true, workflow: {} } };
+      if (opOf(c) === "workflow.save")
+        return { status: 200, json: saveResponse };
+      if (opOf(c) === "workflow.run")
+        return { status: 200, json: { ok: true, childId: 91 } };
+      if (opOf(c) === "workflow.status")
+        return {
+          status: 200,
+          json: { ok: true, run: null, probe: "transient" },
+        };
+      return defaultRoute(c);
+    };
+    const first = app.runWorkflowFromEditor();
+    const second = app.runWorkflowFromEditor();
+    await waitFor(
+      () => fetchCalls.filter((c) => opOf(c) === "workflow.save").length === 1,
+    );
+    expect(fetchCalls.filter((c) => opOf(c) === "workflow.save")).toHaveLength(
+      1,
+    );
+    expect(($("wfRunBtn") as HTMLButtonElement).disabled).toBe(true);
+    resolveSave({ ok: true, path: "/fake/path.json" });
+    await Promise.all([first, second]);
+    await waitFor(() => fetchCalls.some((c) => opOf(c) === "workflow.run"));
+    expect(fetchCalls.filter((c) => opOf(c) === "workflow.run")).toHaveLength(
+      1,
+    );
+
+    // Start a status request for the old run, then replace the run token and
+    // child before resolving it. Its terminal response must not repaint the
+    // new run's status or schedule another old timer.
+    let resolveOld!: (value: unknown) => void;
+    const oldResponse = new Promise((resolve) => {
+      resolveOld = resolve;
+    });
+    fetchRoute = (c) =>
+      opOf(c) === "workflow.status"
+        ? { status: 200, json: oldResponse }
+        : defaultRoute(c);
+    app.state.runChild = 91;
+    app.state.runToken = 100;
+    app.state.runStopped = false;
+    app.state.runPollInFlight = null;
+    const oldPoll = app.pollEditorRun(91, 100);
+    await waitFor(() => fetchCalls.some((c) => opOf(c) === "workflow.status"));
+    app.state.runToken = 101;
+    app.state.runChild = 92;
+    app.state.runPollInFlight = null;
+    resolveOld({
+      ok: true,
+      run: { runId: "old-run", status: "ok", nodes: {} },
+    });
+    await oldPoll;
+    expect($("wfRunStatus").textContent).not.toContain("old-run");
+  });
+  it("does not spawn a run when the document changes during save", async () => {
+    await loadEditor();
+    await waitFor(() => !$("wfRunBtn").disabled);
+    const app = wfState() as any;
+    let resolveSave!: (value: unknown) => void;
+    const saveResponse = new Promise((resolve) => {
+      resolveSave = resolve;
+    });
+    fetchRoute = (c) => {
+      if (opOf(c) === "workflow.validate")
+        return { status: 200, json: { ok: true } };
+      if (opOf(c) === "workflow.save")
+        return { status: 200, json: saveResponse };
+      return defaultRoute(c);
+    };
+    const running = app.runWorkflowFromEditor();
+    await waitFor(() => fetchCalls.some((c) => opOf(c) === "workflow.save"));
+    app.ops.addNode("code3");
+    resolveSave({ ok: true, path: "/fake/path.json" });
+    await running;
+    expect(fetchCalls.some((c) => opOf(c) === "workflow.run")).toBe(false);
+    expect($("wfValidateStatus").textContent).toContain(
+      "document changed; save again",
+    );
+  });
+
+  it("starts a new editor poll for a new token without clearing the old in-flight request", async () => {
+    await loadEditor();
+    const app = wfState() as any;
+    let resolveOld!: (value: unknown) => void;
+    let resolveNew!: (value: unknown) => void;
+    const oldResponse = new Promise((resolve) => {
+      resolveOld = resolve;
+    });
+    const newResponse = new Promise((resolve) => {
+      resolveNew = resolve;
+    });
+    fetchRoute = (c) => {
+      if (opOf(c) === "workflow.status") {
+        const child = (c.body as Record<string, unknown>).child;
+        return {
+          status: 200,
+          json: child === 91 ? oldResponse : newResponse,
+        };
+      }
+      return defaultRoute(c);
+    };
+    app.state.runChild = 91;
+    app.state.runToken = 100;
+    app.state.runStopped = false;
+    app.state.runPollInFlight = null;
+    const oldPoll = app.pollEditorRun(91, 100);
+    await waitFor(() =>
+      fetchCalls.some(
+        (c) =>
+          opOf(c) === "workflow.status" &&
+          (c.body as Record<string, unknown>).child === 91,
+      ),
+    );
+    app.state.runToken = 101;
+    app.state.runChild = 92;
+    app.state.runStopped = false;
+    // Deliberately leave runPollInFlight pointing at the old request.
+    const newPoll = app.pollEditorRun(92, 101);
+    await waitFor(() =>
+      fetchCalls.some(
+        (c) =>
+          opOf(c) === "workflow.status" &&
+          (c.body as Record<string, unknown>).child === 92,
+      ),
+    );
+    resolveOld({
+      ok: true,
+      run: { runId: "old-run", status: "ok", nodes: {} },
+    });
+    await oldPoll;
+    expect($("wfRunStatus").textContent).not.toContain("old-run");
+    resolveNew({
+      ok: true,
+      run: { runId: "new-run", status: "running", nodes: {} },
+    });
+    await newPoll;
+    expect($("wfRunStatus").textContent).toContain("new-run");
+    app.state.runStopped = true;
+    if (app.state.runTimer !== null) clearTimeout(app.state.runTimer);
+  });
+});
+
+describe("editor: free-form canvas, complete rename rewrites, and inspector fixes", () => {
+  function pointer(
+    target: EventTarget,
+    type: string,
+    x: number,
+    y: number,
+  ): void {
+    target.dispatchEvent(
+      new MouseEvent(type, {
+        bubbles: true,
+        button: 0,
+        clientX: x,
+        clientY: y,
+      }),
+    );
+  }
+
+  it("drags nodes, pans, zooms, and resets to auto layout without adding view state to the doc", async () => {
+    await loadEditor();
+    const st = wfState();
+    const original = { ...st.state.positions.code1 };
+    pointer(nodeEl("code1")!, "pointerdown", 10, 10);
+    pointer(document, "pointermove", 60, 45);
+    pointer(document, "pointerup", 60, 45);
+    expect(st.state.positions.code1.x).toBe(original.x + 50);
+    expect(st.state.positions.code1.y).toBe(original.y + 35);
+
+    const viewport = $("wfGraphViewport");
+    pointer(viewport, "pointerdown", 100, 100);
+    pointer(document, "pointermove", 130, 140);
+    pointer(document, "pointerup", 130, 140);
+    expect(st.state.graphView.x).toBe(30);
+    expect(st.state.graphView.y).toBe(40);
+
+    st.autoLayoutGraph();
+    expect(st.state.positions.code1).toEqual(original);
+    expect(st.state.graphView).toEqual({ x: 0, y: 0, scale: 1 });
+    st.zoomGraph(1.5);
+    expect(st.state.graphView.scale).toBe(1.5);
+    expect($("wfGraphCanvas").style.transform).toContain("scale(1.5)");
+    expect(JSON.stringify(st.state.doc)).not.toContain("positions");
+  });
+
+  it("throttles drag rendering with rAF and flushes the final pointer position", async () => {
+    await loadEditor();
+    const st = wfState();
+    const original = { ...st.state.positions.code1 };
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrame = 1;
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      const id = nextFrame++;
+      frames.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      frames.delete(id);
+    });
+    const draggedNode = nodeEl("code1")!;
+    let heightReads = 0;
+    Object.defineProperty(draggedNode, "offsetHeight", {
+      configurable: true,
+      get: () => {
+        heightReads += 1;
+        return 80;
+      },
+    });
+    st.state.graphMeasurements.clear();
+    pointer(draggedNode, "pointerdown", 10, 10);
+    pointer(document, "pointermove", 20, 20);
+    pointer(document, "pointermove", 40, 40);
+    expect(frames.size).toBe(1);
+    expect(st.state.positions.code1.x).toBe(original.x);
+    const [id, callback] = frames.entries().next().value!;
+    frames.delete(id);
+    callback(0);
+    expect(st.state.positions.code1.x).toBe(original.x + 30);
+
+    pointer(document, "pointermove", 60, 60);
+    pointer(document, "pointerup", 60, 60);
+    expect(st.state.positions.code1.x).toBe(original.x + 50);
+    expect(st.state.positions.code1.y).toBe(original.y + 50);
+    expect(frames.size).toBe(0);
+    expect(heightReads).toBe(1);
+  });
+
+  it("renames node and arg refs in every runner template field", async () => {
+    const doc = {
+      name: "my-wf",
+      version: 1,
+      args: { x: { type: "string", required: false } },
+      nodes: {
+        code1: { type: "code", code: "boot fixture" },
+        old: { type: "code", code: "{{ old }}" },
+        sub: {
+          type: "subagent",
+          task: "{{old}} {{ old }} {{oldish}} {{args.x}}",
+        },
+        sw: {
+          type: "switch",
+          input: "{{ old }} {{args.x}}",
+          cases: [{ label: "default", default: true }],
+        },
+        iff: { type: "if", input: "{{old}}" },
+        gate: { type: "gate", prompt: "{{ old }}" },
+        notify: {
+          type: "action",
+          action: "notify",
+          message: "{{old}} {{ args.x }}",
+        },
+        write: {
+          type: "action",
+          action: "write_file",
+          path: "{{old}}",
+          content: "{{ old }} {{args.x}}",
+        },
+        split: { type: "split", input: "old", delimiter: "-" },
+        join: { type: "join", input: "old", delimiter: "\\n" },
+      },
+      edges: [{ from: "old", to: "split" }],
+    };
+    await loadEditorWithDoc(doc);
+    wfState().ops.renameNode("old", "new");
+    const nodes = wfState().state.doc.nodes as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(nodes.sub.task).toBe("{{new}} {{ new }} {{oldish}} {{args.x}}");
+    expect(nodes.sw.input).toBe("{{ new }} {{args.x}}");
+    expect(nodes.iff.input).toBe("{{new}}");
+    expect(nodes.gate.prompt).toBe("{{ new }}");
+    expect(nodes.notify.message).toBe("{{new}} {{ args.x }}");
+    expect(nodes.write.content).toBe("{{ new }} {{args.x}}");
+    expect(nodes.write.path).toBe("{{old}}");
+    expect(nodes.split.input).toBe("new");
+    expect(nodes.join.input).toBe("new");
+    expect(nodes.old).toBeUndefined();
+    expect(nodes.new.code).toBe("{{ old }}"); // code bodies are not templates
+
+    wfState().ops.onArgKeyChange({
+      dataset: { argkey: "x" },
+      value: "y",
+    });
+    const renamed = wfState().state.doc.nodes as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(renamed.sub.task).toContain("{{args.y}}");
+    expect(renamed.sw.input).toContain("{{args.y}}");
+    expect(renamed.notify.message).toContain("{{ args.y }}");
+    expect(renamed.write.content).toContain("{{args.y}}");
+  });
+
+  it("rerenders action variants, renders map limits, and commits switch labels on change", async () => {
+    const doc = {
+      name: "my-wf",
+      version: 1,
+      args: {},
+      nodes: {
+        code1: { type: "code", code: "boot fixture" },
+        action: { type: "action", action: "notify", message: "hello" },
+        source: { type: "code", code: "x" },
+        target: { type: "code", code: "y" },
+        sw: {
+          type: "switch",
+          input: "x",
+          cases: [{ label: "default", default: true }],
+        },
+      },
+      edges: [
+        { from: "source", to: "target", kind: "map", limit: 4 },
+        { from: "sw", to: "target", label: "default" },
+      ],
+    };
+    await loadEditorWithDoc(doc);
+    click(nodeEl("action")!);
+    const kind = document.querySelector(
+      'select[data-field="action"]',
+    ) as HTMLSelectElement;
+    kind.value = "write_file";
+    kind.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(
+      document.querySelector('textarea[data-field="content"]'),
+    ).not.toBeNull();
+    expect(document.querySelector('textarea[data-field="message"]')).toBeNull();
+
+    click(edgePath(0)!);
+    const limit = document.querySelector(
+      'input[data-field="limit"]',
+    ) as HTMLInputElement;
+    expect(limit.value).toBe("4");
+    limit.value = "7";
+    limit.dispatchEvent(new Event("input", { bubbles: true }));
+    expect((wfState().state.doc.edges[0] as { limit: number }).limit).toBe(7);
+
+    click(nodeEl("sw")!);
+    const label = document.querySelector(
+      'input[data-casekey="default"]',
+    ) as HTMLInputElement;
+    label.focus();
+    label.value = "renamed";
+    label.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelector('input[data-casekey="default"]')).toBe(label);
+    label.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(
+      (wfState().state.doc.nodes.sw as { cases: Array<{ label: string }> })
+        .cases[0].label,
+    ).toBe("renamed");
+  });
+
+  it("prompts for the dashboard password on an editor 401", async () => {
+    fetchRoute = (c) => {
+      const op = opOf(c);
+      if (
+        op === "workflow.agents" ||
+        op === "workflow.templates" ||
+        op === "stream_ticket"
+      ) {
+        return { status: 401, json: { ok: false, error: "password required" } };
+      }
+      return defaultRoute(c);
+    };
+    await loadEditor();
+    const overlay = document.getElementById("wfAuthOverlay")!;
+    expect(overlay).not.toBeNull();
+    expect(overlay.querySelector(".auth-error")!.textContent).toBe(
+      "password required",
+    );
+    const input = overlay.querySelector("input") as HTMLInputElement;
+    input.value = "wrong";
+    (overlay.querySelector("button") as HTMLButtonElement).click();
+    await waitFor(
+      () =>
+        overlay.querySelector(".auth-error")!.textContent === "wrong password",
+    );
+    const handshake = fetchCalls.find(
+      (c) => opOf(c) === "stream_ticket" && c.headers["X-Web-UI-Password"],
+    )!;
+    expect(handshake.headers["X-Web-UI-Password"]).toBe("wrong");
+  });
+
+  it("runs the saved editor document and renders child status", async () => {
+    await loadEditor();
+    fetchRoute = (c) => {
+      if (opOf(c) === "workflow.run")
+        return { status: 200, json: { ok: true, childId: 42, pid: 42 } };
+      if (opOf(c) === "workflow.status")
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            run: { runId: "editor-run", status: "running", nodes: {} },
+          },
+        };
+      return defaultRoute(c);
+    };
+    $("wfRunBtn").click();
+    await waitFor(() => fetchCalls.some((c) => opOf(c) === "workflow.run"));
+    await waitFor(() => $("wfRunStatus").textContent.includes("editor-run"));
+    const run = fetchCalls.find((c) => opOf(c) === "workflow.run")!;
+    expect(run.body).toMatchObject({ cwd: "/work", name: "my-wf" });
+    expect($("wfRunStatus").textContent).toContain("child 42");
+  });
+
+  it("sends cwd for validation and exposes Run/auto-layout controls", async () => {
+    await loadEditor();
+    const validation = fetchCalls.find((c) => opOf(c) === "workflow.validate")!;
+    expect((validation.body as Record<string, unknown>).cwd).toBe("/work");
+    expect($("wfRunBtn")).not.toBeNull();
+    expect($("wfAutoLayoutBtn")).not.toBeNull();
   });
 });
 

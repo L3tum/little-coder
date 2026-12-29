@@ -1,16 +1,23 @@
 /**
  * Unit suite for _shared/workflow-def.mjs — the workflow definition core:
  * validator (all graph rules), template renderer, split/join semantics,
- * storage (project→global precedence, atomic save, malformed skip, env
- * override), and the starter templates.
+ * storage (project→global→bundled precedence, atomic save, malformed skip,
+ * env overrides), and the starter templates.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import lockfile from "proper-lockfile";
 import {
   mkdtempSync,
   mkdirSync,
   rmSync,
   writeFileSync,
   existsSync,
+  linkSync,
+  lstatSync,
+  readFileSync,
+  readdirSync,
+  symlinkSync,
+  unlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,6 +54,7 @@ import {
 } from "./workflow-def.mjs";
 
 let tmp;
+let previousBundledEnv;
 
 // checkjs: with strictNullChecks off, boolean-discriminant narrowing does not
 // hold for the .d.mts-declared result unions (validateWorkflow & co.); this
@@ -54,10 +62,19 @@ let tmp;
 const unwrap = (r) => r;
 
 beforeEach(() => {
+  previousBundledEnv = process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
   tmp = mkdtempSync(join(tmpdir(), "lc-workflow-def-"));
+  // Keep the package fallback out of the legacy two-scope fixtures. Tests
+  // for bundled resolution opt into a real temporary bundled directory.
+  process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = join(tmp, "bundled-empty");
 });
 afterEach(() => {
   delete process.env.LITTLE_CODER_WORKFLOWS_DIR;
+  if (previousBundledEnv === undefined) {
+    delete process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
+  } else {
+    process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = previousBundledEnv;
+  }
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -182,6 +199,38 @@ describe("validateWorkflow", () => {
     expect(r.ok).toBe(false);
     expect(unwrap(r).errors.some((e) => e.includes("cycle"))).toBe(true);
   });
+
+  it.each([5000, 20000])(
+    "handles %i-node chains and cycles without recursion overflow",
+    (count) => {
+      const nodes = {};
+      const edges = [];
+      const ids = [];
+      for (let i = 0; i < count; i++) {
+        const id = `n${i}`;
+        ids.push(id);
+        nodes[id] = { type: "code", code: "(ctx) => 1" };
+        if (i > 0) edges.push({ from: `n${i - 1}`, to: id });
+      }
+
+      // The node cap still applies; deep graphs must return validation errors
+      // rather than overflowing the JavaScript call stack during DFS.
+      const acyclic = validateWorkflow(baseDoc({ nodes, edges }));
+      expect(acyclic.ok).toBe(false);
+      expect(unwrap(acyclic).errors).toEqual([
+        `too many nodes (${count} > ${MAX_WORKFLOW_NODES})`,
+      ]);
+
+      edges.push({ from: ids[count - 1], to: ids[0] });
+      const cyclic = validateWorkflow(baseDoc({ nodes, edges }));
+      expect(cyclic.ok).toBe(false);
+      expect(unwrap(cyclic).errors).toEqual([
+        `too many nodes (${count} > ${MAX_WORKFLOW_NODES})`,
+        "no entry node (every node has an incoming edge — cycle?)",
+        `cycle detected: ${ids.join(" → ")} → ${ids[0]}`,
+      ]);
+    },
+  );
 
   it("rejects two entry nodes", () => {
     const r = validateWorkflow(
@@ -874,6 +923,527 @@ describe("storage", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Bundled storage: package fallback, precedence, and read-only writes
+// ---------------------------------------------------------------------------
+
+describe("bundled storage", () => {
+  function useBundledDir() {
+    const dir = join(tmp, "bundled");
+    mkdirSync(dir, { recursive: true });
+    process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = dir;
+    return dir;
+  }
+
+  it("uses the bundled env dir and the package-relative fallback", () => {
+    const proj = join(tmp, "proj");
+    const configured = join(tmp, "configured-bundled");
+    process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR = configured;
+    expect(workflowsDirs(proj).bundled).toBe(configured);
+
+    const prevPkgRoot = process.env.LITTLE_CODER_PKG_ROOT;
+    const pkgRoot = join(tmp, "pkg-root");
+    const fallback = join(pkgRoot, ".pi", "workflows");
+    mkdirSync(fallback, { recursive: true });
+    process.env.LITTLE_CODER_PKG_ROOT = pkgRoot;
+    delete process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
+    try {
+      expect(workflowsDirs(proj).bundled).toBe(fallback);
+    } finally {
+      if (prevPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
+      else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
+    }
+  });
+
+  it("keeps LITTLE_CODER_WORKFLOWS_DIR an outright single-dir override", () => {
+    const proj = join(tmp, "proj");
+    const override = join(tmp, "override");
+    const bundled = useBundledDir();
+    mkdirSync(override, { recursive: true });
+    writeFileSync(
+      join(override, "override-only.json"),
+      JSON.stringify(baseDoc({ name: "override-only" })),
+    );
+    writeFileSync(
+      join(bundled, "bundled-only.json"),
+      JSON.stringify(baseDoc({ name: "bundled-only" })),
+    );
+    process.env.LITTLE_CODER_WORKFLOWS_DIR = override;
+
+    const dirs = workflowsDirs(proj);
+    expect(dirs.project).toBe(override);
+    expect(dirs.global).toBe(override);
+    expect(dirs.bundled).toBeNull();
+    expect(loadWorkflow(proj, "bundled-only")).toBeNull();
+    expect(workflowScope(proj, "bundled-only")).toBeNull();
+    expect(loadWorkflowWithScope(proj, "bundled-only")).toBeNull();
+    expect(listWorkflows(proj)).toEqual([
+      { name: "override-only", scope: "project" },
+    ]);
+  });
+
+  it("resolves and lists project → global → bundled consistently", () => {
+    isolatedScopes(({ gDir, pDir, proj }) => {
+      const bDir = useBundledDir();
+      const name = "precedence";
+      const project = baseDoc({ name, description: "project" });
+      const global = baseDoc({ name, description: "global" });
+      const bundled = baseDoc({ name, description: "bundled" });
+      writeFileSync(join(pDir, `${name}.json`), JSON.stringify(project));
+      writeFileSync(join(gDir, `${name}.json`), JSON.stringify(global));
+      writeFileSync(join(bDir, `${name}.json`), JSON.stringify(bundled));
+
+      const expectResolution = (scope, doc) => {
+        expect(loadWorkflow(proj, name)).toEqual(doc);
+        expect(workflowScope(proj, name)).toBe(scope);
+        expect(loadWorkflowWithScope(proj, name)).toEqual({
+          name,
+          scope,
+          doc,
+        });
+        expect(listWorkflows(proj)).toEqual([{ name, scope }]);
+        expect(listWorkflowsWithDocs(proj)).toEqual([{ name, scope, doc }]);
+      };
+
+      expectResolution("project", project);
+      unlinkSync(join(pDir, `${name}.json`));
+      expectResolution("global", global);
+      unlinkSync(join(gDir, `${name}.json`));
+      expectResolution("bundled", bundled);
+    });
+  });
+
+  it("falls through malformed project and global files to bundled", () => {
+    isolatedScopes(({ gDir, pDir, proj }) => {
+      const bDir = useBundledDir();
+      const name = "broken-everywhere";
+      const bundled = baseDoc({ name, description: "bundled" });
+      writeFileSync(join(pDir, `${name}.json`), "{ not json");
+      writeFileSync(join(gDir, `${name}.json`), "[1,2]");
+      writeFileSync(join(bDir, `${name}.json`), JSON.stringify(bundled));
+
+      expect(loadWorkflow(proj, name)).toEqual(bundled);
+      expect(workflowScope(proj, name)).toBe("bundled");
+      expect(loadWorkflowWithScope(proj, name)).toEqual({
+        name,
+        scope: "bundled",
+        doc: bundled,
+      });
+      expect(listWorkflowsWithDocs(proj)).toEqual([
+        { name, scope: "bundled", doc: bundled },
+      ]);
+    });
+  });
+
+  it("never saves or deletes bundled and retains explicit writable scopes", () => {
+    isolatedScopes(({ gDir, pDir, proj }) => {
+      const bDir = useBundledDir();
+      const name = "readonly";
+      const bundled = baseDoc({ name, description: "bundled" });
+      const project = baseDoc({ name, description: "project" });
+      const global = baseDoc({ name, description: "global" });
+      const bundledPath = join(bDir, `${name}.json`);
+      writeFileSync(bundledPath, JSON.stringify(bundled));
+
+      const saved = saveWorkflow(proj, project, "bundled");
+      expect(saved).toEqual({ ok: true, path: join(pDir, `${name}.json`) });
+      expect(JSON.parse(readFileSync(bundledPath, "utf8"))).toEqual(bundled);
+      expect(loadWorkflow(proj, name)).toEqual(project);
+
+      // Explicit bundled deletion and the default writable-scope walk both
+      // leave the package file untouched.
+      expect(deleteWorkflow(proj, name, "bundled")).toEqual({
+        ok: false,
+        error: "not found",
+      });
+      expect(existsSync(bundledPath)).toBe(true);
+      expect(deleteWorkflow(proj, name)).toEqual({ ok: true });
+      expect(existsSync(join(pDir, `${name}.json`))).toBe(false);
+      expect(existsSync(bundledPath)).toBe(true);
+      expect(deleteWorkflow(proj, name)).toEqual({
+        ok: false,
+        error: "not found",
+      });
+
+      // Explicit project/global deletion still targets only that scope.
+      writeFileSync(join(pDir, `${name}.json`), JSON.stringify(project));
+      writeFileSync(join(gDir, `${name}.json`), JSON.stringify(global));
+      expect(deleteWorkflow(proj, name, "global")).toEqual({ ok: true });
+      expect(existsSync(join(pDir, `${name}.json`))).toBe(true);
+      expect(existsSync(bundledPath)).toBe(true);
+      expect(deleteWorkflow(proj, name, "project")).toEqual({ ok: true });
+      expect(existsSync(bundledPath)).toBe(true);
+    });
+  });
+
+  it("refuses writes through a symlinked project workflows directory", () => {
+    isolatedScopes(({ pDir, proj }) => {
+      const bDir = useBundledDir();
+      const name = "symlinked-readonly";
+      const bundled = baseDoc({ name, description: "bundled" });
+      writeFileSync(join(bDir, `${name}.json`), JSON.stringify(bundled));
+      rmSync(pDir, { recursive: true, force: true });
+      symlinkSync(bDir, pDir, "dir");
+
+      const saved = saveWorkflow(proj, baseDoc({ name }), "project");
+      expect(saved).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/read-only/),
+      });
+      expect(
+        JSON.parse(readFileSync(join(bDir, `${name}.json`), "utf8")),
+      ).toEqual(bundled);
+      expect(deleteWorkflow(proj, name, "project")).toEqual({
+        ok: false,
+        error: "not found",
+      });
+      expect(existsSync(join(bDir, `${name}.json`))).toBe(true);
+    });
+  });
+
+  it("rejects project and global storage roots symlinked outside their boundaries", () => {
+    isolatedScopes(({ gDir, pDir, proj }) => {
+      const outsideProject = join(tmp, "outside-project-storage");
+      const outsideGlobal = join(tmp, "outside-global-storage");
+      mkdirSync(outsideProject, { recursive: true });
+      mkdirSync(outsideGlobal, { recursive: true });
+      rmSync(pDir, { recursive: true, force: true });
+      rmSync(gDir, { recursive: true, force: true });
+      symlinkSync(outsideProject, pDir, "dir");
+      symlinkSync(outsideGlobal, gDir, "dir");
+
+      const projectSave = saveWorkflow(proj, baseDoc({ name: "outside-p" }));
+      const globalSave = saveWorkflow(
+        proj,
+        baseDoc({ name: "outside-g" }),
+        "global",
+      );
+      expect(projectSave.ok).toBe(false);
+      expect(globalSave.ok).toBe(false);
+      expect(existsSync(join(outsideProject, "outside-p.json"))).toBe(false);
+      expect(existsSync(join(outsideGlobal, "outside-g.json"))).toBe(false);
+      expect(deleteWorkflow(proj, "outside-p", "project").ok).toBe(false);
+      expect(deleteWorkflow(proj, "outside-g", "global").ok).toBe(false);
+    });
+  });
+
+  it("rejects a missing storage root below an escaping symlinked ancestor", () => {
+    isolatedScopes(({ proj }) => {
+      const outside = join(tmp, "outside-missing-root");
+      mkdirSync(outside, { recursive: true });
+      const littleCoder = join(proj, ".little-coder");
+      rmSync(littleCoder, { recursive: true, force: true });
+      symlinkSync(outside, littleCoder, "dir");
+      const result = saveWorkflow(proj, baseDoc({ name: "missing-root" }));
+      expect(result.ok).toBe(false);
+      expect(existsSync(join(outside, "workflows"))).toBe(false);
+      expect(deleteWorkflow(proj, "missing-root", "project").ok).toBe(false);
+    });
+  });
+
+  it("rejects a missing root replaced before the atomic write", () => {
+    isolatedScopes(({ pDir, proj }) => {
+      const outside = join(tmp, "outside-replaced-root");
+      mkdirSync(outside, { recursive: true });
+      rmSync(pDir, { recursive: true, force: true });
+      const doc = baseDoc({ name: "root-race" });
+      let nameReads = 0;
+      Object.defineProperty(doc, "name", {
+        enumerable: true,
+        get() {
+          nameReads += 1;
+          // The fifth read is the canonical destination construction, after
+          // storageRootSnapshot captured the missing project root.
+          if (nameReads === 5) symlinkSync(outside, pDir, "dir");
+          return "root-race";
+        },
+      });
+      expect(saveWorkflow(proj, doc, "project").ok).toBe(false);
+      expect(existsSync(join(outside, "root-race.json"))).toBe(false);
+    });
+  });
+
+  it("rejects dangling and hard-linked workflow destinations without deleting aliases", () => {
+    isolatedScopes(({ pDir, proj }) => {
+      const name = "alias-safety";
+      const path = join(pDir, `${name}.json`);
+      const other = join(tmp, "alias-other.json");
+      writeFileSync(other, "precious");
+      linkSync(other, path);
+      expect(saveWorkflow(proj, baseDoc({ name })).ok).toBe(false);
+      expect(deleteWorkflow(proj, name, "project").ok).toBe(false);
+      expect(readFileSync(other, "utf8")).toBe("precious");
+
+      unlinkSync(path);
+      symlinkSync(join(tmp, "missing-target"), path);
+      expect(saveWorkflow(proj, baseDoc({ name })).ok).toBe(false);
+      expect(lstatSync(path).isSymbolicLink()).toBe(true);
+      expect(deleteWorkflow(proj, name, "project").ok).toBe(false);
+      expect(lstatSync(path).isSymbolicLink()).toBe(true);
+    });
+  });
+
+  it("protects bundled files reached through file symlinks and hard links", () => {
+    isolatedScopes(({ pDir, proj }) => {
+      const bDir = useBundledDir();
+      const name = "bundled-alias";
+      const bundledPath = join(bDir, `${name}.json`);
+      const projectPath = join(pDir, `${name}.json`);
+      writeFileSync(bundledPath, JSON.stringify(baseDoc({ name })));
+      symlinkSync(bundledPath, projectPath);
+      expect(saveWorkflow(proj, baseDoc({ name })).ok).toBe(false);
+      expect(deleteWorkflow(proj, name, "project")).toEqual({
+        ok: false,
+        error: "not found",
+      });
+      unlinkSync(projectPath);
+      linkSync(bundledPath, projectPath);
+      expect(saveWorkflow(proj, baseDoc({ name })).ok).toBe(false);
+      expect(deleteWorkflow(proj, name, "project")).toEqual({
+        ok: false,
+        error: "not found",
+      });
+      expect(existsSync(bundledPath)).toBe(true);
+    });
+  });
+
+  it("loads the bundled deep-plan workflow with its corrected output", () => {
+    const prevHome = process.env.HOME;
+    const prevPkgRoot = process.env.LITTLE_CODER_PKG_ROOT;
+    process.env.HOME = join(tmp, "home");
+    delete process.env.LITTLE_CODER_PKG_ROOT;
+    delete process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
+    try {
+      const doc = /** @type {any} */ (loadWorkflow(tmp, "deep-plan"));
+      expect(doc?.name).toBe("deep-plan");
+      expect(validateWorkflow(doc).ok).toBe(true);
+      expect(doc.nodes.spec.path).toBe("plans/deep-plan.md");
+      expect(doc.nodes.announce.message).toContain("deep-plan: spec written");
+      expect(doc.nodes.announce.message).not.toContain("deep-plan-lite");
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevPkgRoot === undefined) delete process.env.LITTLE_CODER_PKG_ROOT;
+      else process.env.LITTLE_CODER_PKG_ROOT = prevPkgRoot;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Global agent-control storage aliases
+// ---------------------------------------------------------------------------
+
+describe("agent-control storage aliases", () => {
+  const controlNames = ["settings", "trust"];
+
+  function withControls(body) {
+    isolatedScopes(({ proj, gDir, pDir }) => {
+      const home = join(tmp, "home");
+      const agentDir = join(home, ".pi", "agent");
+      const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      mkdirSync(agentDir, { recursive: true });
+      for (const name of controlNames) {
+        writeFileSync(
+          join(agentDir, `${name}.json`),
+          JSON.stringify({ preserved: name }),
+        );
+      }
+      try {
+        body({ agentDir, proj, gDir, pDir, home });
+      } finally {
+        if (previousAgentDir === undefined) {
+          delete process.env.PI_CODING_AGENT_DIR;
+        } else {
+          process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+        }
+      }
+    });
+  }
+
+  function expectRejected({ agentDir, proj }, name, scope) {
+    const control = join(agentDir, `${name}.json`);
+    const before = readFileSync(control, "utf8");
+    const saved = saveWorkflow(proj, baseDoc({ name }), scope);
+    const afterSave = readFileSync(control, "utf8");
+    // Restore the sentinel so delete is exercised independently even when
+    // save incorrectly overwrote the agent-control file.
+    writeFileSync(control, before);
+    const deleted = deleteWorkflow(proj, name, scope);
+    expect(saved.ok).toBe(false);
+    expect(afterSave).toBe(before);
+    expect(deleted.ok).toBe(false);
+    expect(readFileSync(control, "utf8")).toBe(before);
+  }
+
+  /** Hold a real control lock and prove it can be released and reacquired. */
+  function withControlLock(name, body) {
+    withControls((context) => {
+      const control = join(context.agentDir, `${name}.json`);
+      const lockDir = `${control}.lock`;
+      const options = { realpath: false, lockfilePath: lockDir };
+      const release = lockfile.lockSync(control, options);
+      try {
+        body({ ...context, control, lockDir });
+      } finally {
+        try {
+          // Remove only workflow artifacts created by the operation. The lock
+          // sidecar itself stays in place until proper-lockfile releases it.
+          if (existsSync(lockDir)) {
+            for (const entry of readdirSync(lockDir)) {
+              rmSync(join(lockDir, entry), {
+                recursive: true,
+                force: true,
+              });
+            }
+          }
+        } finally {
+          release();
+        }
+      }
+      expect(existsSync(lockDir)).toBe(false);
+      const reacquire = lockfile.lockSync(control, options);
+      reacquire();
+    });
+  }
+
+  /** Exercise save and delete independently against one lock descendant. */
+  function expectLockSidecarRejected({ proj }, lockDir, name, scope) {
+    const path = join(lockDir, `${name}.json`);
+    const saved = saveWorkflow(proj, baseDoc({ name }), scope);
+    const saveCreated = existsSync(path);
+
+    // Delete must be exercised even if save incorrectly created the file.
+    const sentinel = JSON.stringify(
+      baseDoc({ name, description: "lock-sidecar sentinel" }),
+    );
+    writeFileSync(path, sentinel);
+    const deleted = deleteWorkflow(proj, name, scope);
+    const afterDelete = existsSync(path) ? readFileSync(path, "utf8") : null;
+
+    expect(saved).toEqual({
+      ok: false,
+      error: "global agent-control files are read-only",
+    });
+    expect(saveCreated).toBe(false);
+    expect(deleted).toEqual({ ok: false, error: "not found" });
+    expect(afterDelete).toBe(sentinel);
+  }
+
+  for (const name of controlNames) {
+    it(`rejects ${name}.json save/delete through a direct override root`, () => {
+      withControls((context) => {
+        process.env.LITTLE_CODER_WORKFLOWS_DIR = context.agentDir;
+        expectRejected(context, name, "project");
+      });
+    });
+
+    it(`rejects ${name}.json save/delete through a symlinked global root`, () => {
+      withControls(({ agentDir, proj, gDir }) => {
+        rmSync(gDir, { recursive: true, force: true });
+        symlinkSync(agentDir, gDir, "dir");
+        expectRejected({ agentDir, proj }, name, "global");
+      });
+    });
+
+    it(`rejects ${name}.json save/delete through a symlinked override ancestor`, () => {
+      withControls(({ agentDir, proj, home }) => {
+        // The final root is a real directory after following this ancestor
+        // link, so the override's final-root symlink refusal cannot hide the
+        // canonical agent-directory alias.
+        const piAlias = join(home, "pi-alias");
+        symlinkSync(join(home, ".pi"), piAlias, "dir");
+        process.env.LITTLE_CODER_WORKFLOWS_DIR = join(piAlias, "agent");
+        expectRejected({ agentDir, proj }, name, "project");
+      });
+    });
+
+    it(`rejects ${name}.json save/delete through a symlinked workflow file`, () => {
+      withControls(({ agentDir, proj, pDir }) => {
+        const alias = join(pDir, `${name}.json`);
+        symlinkSync(join(agentDir, `${name}.json`), alias);
+        expectRejected({ agentDir, proj }, name, "project");
+        expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+      });
+    });
+
+    it(`preserves ${name}.json.lock across save/delete through a direct override root`, () => {
+      withControlLock(name, (context) => {
+        process.env.LITTLE_CODER_WORKFLOWS_DIR = context.lockDir;
+        expectLockSidecarRejected(
+          context,
+          context.lockDir,
+          "lock-direct",
+          "project",
+        );
+      });
+    });
+
+    it(`preserves ${name}.json.lock across save/delete through a symlinked global root`, () => {
+      withControlLock(name, ({ proj, gDir, lockDir }) => {
+        rmSync(gDir, { recursive: true, force: true });
+        symlinkSync(lockDir, gDir, "dir");
+        expectLockSidecarRejected({ proj }, lockDir, "lock-global", "global");
+      });
+    });
+
+    it(`preserves ${name}.json.lock across save/delete through a symlinked override root`, () => {
+      withControlLock(name, ({ proj, home, lockDir }) => {
+        const alias = join(home, "lock-override");
+        symlinkSync(lockDir, alias, "dir");
+        process.env.LITTLE_CODER_WORKFLOWS_DIR = alias;
+        expectLockSidecarRejected(
+          { proj },
+          lockDir,
+          "lock-override",
+          "project",
+        );
+      });
+    });
+
+    it(`preserves ${name}.json.lock across save/delete through a symlinked workflow file`, () => {
+      withControlLock(name, ({ proj, pDir, lockDir }) => {
+        const alias = join(pDir, "lock-file.json");
+        symlinkSync(join(lockDir, "lock-file.json"), alias);
+        expectLockSidecarRejected({ proj }, lockDir, "lock-file", "project");
+        expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+      });
+    });
+
+    it(`allows ${name} workflow JSON in an ordinary override root`, () => {
+      withControls(({ agentDir, proj }) => {
+        const ordinary = join(tmp, `ordinary-${name}`);
+        mkdirSync(ordinary, { recursive: true });
+        process.env.LITTLE_CODER_WORKFLOWS_DIR = ordinary;
+        const control = join(agentDir, `${name}.json`);
+        const before = readFileSync(control, "utf8");
+        expect(saveWorkflow(proj, baseDoc({ name })).ok).toBe(true);
+        expect(existsSync(join(ordinary, `${name}.json`))).toBe(true);
+        expect(deleteWorkflow(proj, name).ok).toBe(true);
+        expect(existsSync(join(ordinary, `${name}.json`))).toBe(false);
+        expect(readFileSync(control, "utf8")).toBe(before);
+      });
+    });
+  }
+
+  it("allows workflow JSON in lock-sidecar-prefixed sibling directories", () => {
+    withControls(({ agentDir, proj }) => {
+      for (const name of controlNames) {
+        const ordinary = join(agentDir, `${name}.json.lock-workflows`);
+        mkdirSync(ordinary, { recursive: true });
+        process.env.LITTLE_CODER_WORKFLOWS_DIR = ordinary;
+        const workflowName = `ordinary-${name}`;
+        expect(saveWorkflow(proj, baseDoc({ name: workflowName })).ok).toBe(
+          true,
+        );
+        expect(existsSync(join(ordinary, `${workflowName}.json`))).toBe(true);
+        expect(deleteWorkflow(proj, workflowName).ok).toBe(true);
+        expect(existsSync(join(ordinary, `${workflowName}.json`))).toBe(false);
+      }
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Starter templates + palette
 // ---------------------------------------------------------------------------
 
@@ -1505,6 +2075,17 @@ describe("parseWorkflowArgs", () => {
   it("is robust to null argNames (defensive — the default only applies to undefined)", () => {
     expect(parseWorkflowArgs("v", null).error).toMatch(/no arguments/);
   });
+
+  it("preserves a valid __proto__ JSON argument key", () => {
+    const result = parseWorkflowArgs('{"__proto__":"safe","constructor":2}');
+    expect(Object.keys(result.args)).toEqual(["__proto__", "constructor"]);
+    expect(Object.prototype.hasOwnProperty.call(result.args, "__proto__")).toBe(
+      true,
+    );
+    expect(result.args.__proto__).toBe("safe");
+    expect(result.args.constructor).toBe("2");
+    expect(Object.getPrototypeOf(result.args)).toBe(null);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1590,6 +2171,39 @@ describe("validator: per-arg description", () => {
     expect(unwrap(r).errors).toContainEqual(
       expect.stringMatching(/arg q: description must be a string/),
     );
+  });
+});
+
+describe("workflow dictionaries preserve __proto__", () => {
+  it("retains __proto__ arg and node keys through validation/desugaring", () => {
+    const doc = JSON.parse(`{
+      "name":"proto-dict",
+      "version":1,
+      "args":{"__proto__":{"type":"string"}},
+      "nodes":{
+        "__proto__":{"type":"code","code":"'yes'"},
+        "route":{"type":"if","input":"{{__proto__}}"},
+        "yes":{"type":"code","code":"1"},
+        "no":{"type":"code","code":"0"}
+      },
+      "edges":[
+        {"from":"__proto__","to":"route"},
+        {"from":"route","to":"yes","label":"true"},
+        {"from":"route","to":"no","label":"false"}
+      ]
+    }`);
+    const result = validateWorkflow(doc);
+    expect(result.ok).toBe(true);
+    const workflow = unwrap(result).workflow;
+    expect(
+      Object.prototype.hasOwnProperty.call(workflow.args, "__proto__"),
+    ).toBe(true);
+    expect(
+      Object.prototype.hasOwnProperty.call(workflow.nodes, "__proto__"),
+    ).toBe(true);
+    expect(workflow.nodes.__proto__.type).toBe("code");
+    expect(workflow.nodes.route.type).toBe("switch");
+    expect(Object.getPrototypeOf(workflow.nodes)).toBe(null);
   });
 });
 

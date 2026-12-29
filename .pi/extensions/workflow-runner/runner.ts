@@ -31,9 +31,9 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, dirname, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   CUSTOM_TYPE_WORKFLOW_RUN_STATE,
   ensureDelegationDir,
@@ -46,9 +46,21 @@ import {
   type WorkflowNodeRunState,
 } from "../_shared/delegation-log.js";
 import {
-  createFenceNonce,
+  canonicalWriteParent,
+  prepareWriteParent,
+  pinnedWriteOptions,
+  writeAtomicText,
+  writeDelegationRunText,
+} from "../_shared/delegation-log-layout.ts";
+import {
+  canonicalizePath,
+  isPathWithin,
+  // @ts-expect-error atomic-write.mjs is the shared plain-JS implementation.
+} from "../_shared/atomic-write.mjs";
+import { getAgentDir } from "../_shared/little-coder-settings.mjs";
+import {
   truncateForThreading,
-  untrustedData,
+  untrustedDataFresh,
 } from "../_shared/threading.js";
 import {
   activityLine,
@@ -185,7 +197,11 @@ export interface WorkflowRunCtx {
       opts?: { signal?: AbortSignal; timeout?: number },
     ): Promise<string | undefined>;
     /** One-shot trust confirmation (project agents). Absent = headless. */
-    confirm?: (title: string, message: string) => Promise<boolean>;
+    confirm?: (
+      title: string,
+      message: string,
+      opts?: { signal?: AbortSignal; timeout?: number },
+    ) => Promise<boolean>;
   };
 }
 
@@ -304,6 +320,39 @@ function createRootController(external?: AbortSignal): AbortController {
   return c;
 }
 
+/** Wait for a trust confirmation without letting a pending UI promise pin
+ * the run after /workflow-stop aborts its root controller. */
+async function awaitTrustConfirmation(
+  confirm: (
+    title: string,
+    message: string,
+    opts?: { signal?: AbortSignal; timeout?: number },
+  ) => Promise<boolean>,
+  title: string,
+  message: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted) throw new Error("aborted (workflow stopped)");
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new Error("aborted (workflow stopped)"));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const approved = await Promise.race([
+      Promise.resolve().then(() => {
+        if (signal.aborted) throw new Error("aborted (workflow stopped)");
+        return confirm(title, message, { signal });
+      }),
+      aborted,
+    ]);
+    if (signal.aborted) throw new Error("aborted (workflow stopped)");
+    return approved;
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /**
  * Child controller for one node / map item (the childPipelineController
  * pattern): an abort on THIS child takes down only this node, while a root
@@ -383,7 +432,8 @@ interface FencedParams {
 /**
  * Render a subagent task template, wrapping EVERY upstream value (node
  * outputs and the map `item`) in a nonce-tagged untrusted-data fence and
- * byte-bounding it with truncateForThreading. `args.*` refs are trusted
+ * byte-bounding it with truncateForThreading. Every wrapping operation gets
+ * a fresh nonce. `args.*` refs are trusted
  * user input and substituted raw; `{{index}}`/`{{count}}` are numeric. A
  * ref naming a pruned node (unchosen switch branch) renders as an empty
  * string. Returns the rendered text or a validation error (unknown ref).
@@ -391,14 +441,17 @@ interface FencedParams {
 function renderFencedTask(
   template: string,
   p: FencedParams,
-  nonce: string,
 ): { ok: true; text: string } | { ok: false; error: string } {
   const re = /\{\{\s*([^{}]+?)\s*\}\}/g;
   // Pruned node ids as a Set for O(1) lookup (accepts array or Set; the
   // runner passes its live Set — topological order guarantees every
   // predecessor, ran or pruned, is settled before this render, so it is
   // complete here).
-  const pruned = p.pruned ? new Set(p.pruned) : null;
+  const pruned = p.pruned
+    ? p.pruned instanceof Set
+      ? p.pruned
+      : new Set(p.pruned)
+    : null;
   let out = "";
   let last = 0;
   let m: RegExpExecArray | null;
@@ -413,10 +466,9 @@ function renderFencedTask(
           error: `{{${ref}}} is only available on map-fanned nodes`,
         };
       if (ref === "item")
-        substituted = untrustedData(
+        substituted = untrustedDataFresh(
           "item",
           truncateForThreading(p.item ?? ""),
-          nonce,
         );
       else
         substituted = String(ref === "index" ? (p.index ?? 0) : (p.count ?? 0));
@@ -438,7 +490,7 @@ function renderFencedTask(
       } else {
         const v = p.inputs[ref];
         const joined = Array.isArray(v) ? v.join("\n") : v;
-        substituted = untrustedData(ref, truncateForThreading(joined), nonce);
+        substituted = untrustedDataFresh(ref, truncateForThreading(joined));
       }
     }
     out += substituted;
@@ -459,7 +511,6 @@ interface Exec {
   name: string;
   runId: string;
   settings: WorkflowRunSettings;
-  nonce: string;
   args: Record<string, string>;
   depth: DelegationDepthConfig;
   agents: Map<string, AgentConfig>;
@@ -534,21 +585,17 @@ async function execSubagent(
     thinking: def.thinking ?? base.thinking,
   };
 
-  const rendered = renderFencedTask(
-    def.task ?? "",
-    {
-      args: exec.args,
-      inputs,
-      // Topological order: all of this node's predecessors (ran or pruned)
-      // are settled before it renders, so exec.prunedNodes is complete.
-      pruned: exec.prunedNodes,
-      mapMode: map !== undefined,
-      item: map?.item,
-      index: map?.index,
-      count: map?.count,
-    },
-    exec.nonce,
-  );
+  const rendered = renderFencedTask(def.task ?? "", {
+    args: exec.args,
+    inputs,
+    // Topological order: all of this node's predecessors (ran or pruned)
+    // are settled before it renders, so exec.prunedNodes is complete.
+    pruned: exec.prunedNodes,
+    mapMode: map !== undefined,
+    item: map?.item,
+    index: map?.index,
+    count: map?.count,
+  });
   if (!rendered.ok) return { ok: false, error: rendered.error };
 
   // Subagent EXECUTION budget (map items count individually).
@@ -673,17 +720,19 @@ async function execGate(
     return { ok: true, value: src, rejected: true };
   }
 
-  const promptRender = renderTemplate(def.prompt ?? "", {
+  const promptRender = renderFencedTask(def.prompt ?? "", {
     args: exec.args,
-    inputs: inputs as Record<string, string | string[]>,
+    inputs,
     // Topological order guarantees every pruned predecessor is recorded in
     // exec.prunedNodes before this gate renders its prompt.
     pruned: exec.prunedNodes,
+    mapMode: false,
   });
-  const title = `${promptRender.ok ? promptRender.text : (def.prompt ?? "")}\n\n${untrustedData(
+  if (!promptRender.ok)
+    return { ok: false, error: `gate node ${nodeId}: ${promptRender.error}` };
+  const title = `${promptRender.text}\n\n${untrustedDataFresh(
     "gated-value",
     truncateForThreading(valueText),
-    exec.nonce,
   )}`;
 
   let choice: string | undefined;
@@ -801,25 +850,90 @@ function execSwitch(
   return { ok: true, value: rendered.text, branch: choice.branch };
 }
 
+interface WorkflowFileTarget {
+  /** Canonical destination, with only the parent canonicalized. */
+  path: string;
+  /** Original parent alias, retained so replacement races can be rejected. */
+  parentAlias: string;
+  boundary: string;
+  /** Global agent-control file or lock sidecar aliased by this destination. */
+  agentControl?: string;
+}
+
+/**
+ * Return the global agent-control path (if any) aliased by `path`.
+ *
+ * PI's agent dir is resolved by the shared little-coder settings helper:
+ * `$PI_CODING_AGENT_DIR` (including `~` expansion) or `~/.pi/agent`.
+ * Canonicalize the complete path, not just its parent, so both a symlinked
+ * agent-dir alias and a symlinked filename/sidecar alias are protected. The
+ * lexical comparisons also cover missing/dangling control files and lock
+ * directories. Exact trust.json/settings.json files are protected, as are
+ * every `<control>.lock` directory and all of its descendants: proper-lockfile
+ * releases a lock with rmdir, so a workflow-created child would strand the
+ * sidecar and make the next acquisition fail with ELOCKED. The check is
+ * scope-independent: global and bundled workflows can run in an untrusted
+ * project and must not bypass pi's persistent trust/settings store.
+ */
+function globalAgentControlPath(path: string): string | undefined {
+  let agentDir: string;
+  let candidateAbsolute: string;
+  let candidate: { path: string };
+  try {
+    agentDir = getAgentDir();
+    candidateAbsolute = resolve(path);
+    candidate = canonicalizePath(path);
+  } catch {
+    return undefined;
+  }
+  for (const fileName of ["trust.json", "settings.json"]) {
+    const control = join(agentDir, fileName);
+    try {
+      const controlAbsolute = resolve(control);
+      if (candidateAbsolute === controlAbsolute) return control;
+      const protectedPath = canonicalizePath(controlAbsolute);
+      if (
+        candidate.path === protectedPath.path ||
+        candidate.path === controlAbsolute
+      ) {
+        return control;
+      }
+    } catch {
+      // The atomic writer remains the final fail-closed check if a path
+      // cannot be canonicalized.
+    }
+
+    const lock = `${control}.lock`;
+    try {
+      const lockAbsolute = resolve(lock);
+      if (isPathWithin(lockAbsolute, candidateAbsolute)) return lock;
+      const protectedLock = canonicalizePath(lockAbsolute);
+      if (
+        isPathWithin(protectedLock.path, candidate.path) ||
+        isPathWithin(lockAbsolute, candidate.path)
+      ) {
+        return lock;
+      }
+    } catch {
+      // Keep the lexical check above as the missing-path fallback; the
+      // atomic writer remains the final fail-closed check for other errors.
+    }
+  }
+  return undefined;
+}
+
 /**
  * Resolve a `write_file` action's literal path against the run's cwd.
  *
- * Rules (the runner owns these — the validator deliberately does NOT, so
- * `path: ""` stays a VALID definition and fails at the node instead):
- * - relative → resolved against `cwd`; absolute → used as-is;
- * - a leading `~` expands to the user's home (the `delegations_root` idiom
- *   in _shared/delegation-log.ts) and the result must stay inside $HOME;
- * - the nearest EXISTING ancestor is realpath-resolved before the check, so
- *   a symlinked directory cannot smuggle the write outside the boundary;
- * - anything that escapes `cwd` (or $HOME for a `~` path) is refused.
- *
- * @returns the absolute path to write, or undefined when the path is empty
- *   or lands outside the boundary (the caller turns that into a node error).
+ * The final component is deliberately NOT realpath-resolved: a final
+ * symlink (including a dangling one) must reach the atomic writer, which
+ * rejects it rather than following it. Only the parent is canonicalized for
+ * the cwd/$HOME containment check.
  */
-export function resolveWorkflowFilePath(
+function resolveWorkflowFileTarget(
   cwd: string,
   rawPath: string,
-): string | undefined {
+): WorkflowFileTarget | undefined {
   const raw = String(rawPath ?? "").trim();
   if (!raw) return undefined;
   const home = homedir();
@@ -829,31 +943,38 @@ export function resolveWorkflowFilePath(
     ? join(home, raw.slice(1).replace(/^[\\/]/, ""))
     : raw;
   const abs = resolve(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
-  // Symlink-resolve the nearest existing ancestor: the target itself is
-  // usually not there yet (that's why we are writing it).
-  let anchor = abs;
-  while (!existsSync(anchor)) {
-    const parent = dirname(anchor);
-    if (parent === anchor) break;
-    anchor = parent;
-  }
-  let realAnchor: string;
-  try {
-    realAnchor = realpathSync(anchor);
-  } catch {
-    return undefined;
-  }
-  const real = join(realAnchor, relative(anchor, abs));
   const boundary = tildeExpanded ? home : cwd;
-  let realBoundary: string;
+  const parentAlias = dirname(abs);
+  const parent = canonicalWriteParent(parentAlias, boundary);
+  const realBoundary = canonicalWriteParent(boundary);
+  if (!parent || !realBoundary) return undefined;
+  const target = join(parent.path, basename(abs));
+  // The cwd/home itself is not a file destination.
+  if (target === realBoundary.path) return undefined;
+  const agentControl = globalAgentControlPath(target);
+  return {
+    path: target,
+    parentAlias,
+    boundary,
+    ...(agentControl ? { agentControl } : {}),
+  };
+}
+
+/** Return a safe canonical destination for callers that only need a path. */
+export function resolveWorkflowFilePath(
+  cwd: string,
+  rawPath: string,
+): string | undefined {
+  const target = resolveWorkflowFileTarget(cwd, rawPath);
+  if (!target || target.agentControl) return undefined;
   try {
-    realBoundary = realpathSync(boundary);
+    const st = lstatSync(target.path);
+    if (st.isSymbolicLink() || st.nlink > 1) return undefined;
   } catch {
-    realBoundary = resolve(boundary);
+    // A missing final component is the normal create-file case. The atomic
+    // writer repeats this check immediately before and after rename.
   }
-  const rel = relative(realBoundary, real);
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return undefined;
-  return real;
+  return target.path;
 }
 
 /**
@@ -861,7 +982,7 @@ export function resolveWorkflowFilePath(
  * one effect, one of three variants — `notify` (a notify carrying the
  * rendered `message`), `write_file` (write `content` to the literal `path`),
  * `plan_phase` (enter/exit plannotator's planning phase, the SAME handshake
- * the /deep-plan pipeline drives). Always synchronous work (writeFileSync /
+ * the /deep-plan pipeline drives). Always synchronous work (atomicWriteText /
  * an awaited channel emit), always fire-and-forget-safe, never prompts, and
  * it NEVER throws — a failed effect is a node failure like any other, which
  * the main loop records as `failed` with the run's normal terminal handling.
@@ -893,7 +1014,7 @@ async function execAction(
   // VALUES — so it must not happen after a stop either. The main loop's
   // top-of-iteration abort check already covers the normal case; this covers
   // an abort that lands while a map fan-out of action nodes is in flight.
-  if (exec.ctx.signal?.aborted)
+  if (exec.rootController.signal.aborted)
     return { ok: false, error: "aborted (workflow stopped)" };
   const kind = def.action;
 
@@ -917,27 +1038,87 @@ async function execAction(
     const content = render(String(def.content ?? ""));
     if (!content.ok)
       return { ok: false, error: `action node ${nodeId}: ${content.error}` };
-    const target = resolveWorkflowFilePath(exec.cwd, String(def.path ?? ""));
+    const target = resolveWorkflowFileTarget(exec.cwd, String(def.path ?? ""));
     if (!target)
       return {
         ok: false,
         error: `action node ${nodeId}: write_file path must be non-empty and stay inside the working directory (got ${JSON.stringify(def.path ?? "")})`,
       };
+    if (target.agentControl) {
+      return {
+        ok: false,
+        error: `action node ${nodeId}: write_file cannot write global agent-control path ${target.agentControl} (trust.json and settings.json are protected, including their .lock sidecar directories)`,
+      };
+    }
     try {
-      // 0700 on the directories we CREATE (the result-file idiom: a
-      // workspace artifact, not the 0600 private-credential mode);
-      // default mode on the file itself — the caller chose the path.
-      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-      writeFileSync(target, content.text);
+      const parent = prepareWriteParent(target.parentAlias, target.boundary);
+      if (!parent) throw new Error("unsafe write_file parent");
+      const destination = join(parent.path, basename(target.path));
+      if (globalAgentControlPath(destination)) {
+        throw new Error(
+          "write_file destination is a protected global agent-control file or settings lock sidecar",
+        );
+      }
+      const defaultMode = 0o666 & ~process.umask();
+      let outputMode = defaultMode;
+      try {
+        const previous = lstatSync(destination);
+        if (
+          previous.isFile() &&
+          !previous.isSymbolicLink() &&
+          previous.nlink === 1
+        ) {
+          outputMode = previous.mode & 0o777;
+        }
+      } catch {
+        // A missing destination uses writeFileSync's default creation mode.
+      }
+      const options = pinnedWriteOptions(
+        parent,
+        target.boundary,
+        false,
+        (paths) => {
+          if (
+            globalAgentControlPath(paths.destination) ||
+            globalAgentControlPath(destination)
+          ) {
+            throw new Error(
+              "write_file destination changed to a protected global agent-control file or settings lock sidecar",
+            );
+          }
+          // atomic-write invokes the guard before and after rename. The temp
+          // name disappears only after the latter, when the inode is safe to
+          // chmod through the anchored destination path.
+          let tempExists = true;
+          try {
+            lstatSync(paths.tmp);
+          } catch {
+            tempExists = false;
+          }
+          if (!tempExists) {
+            const written = lstatSync(paths.destination);
+            if (
+              !written.isFile() ||
+              written.isSymbolicLink() ||
+              written.nlink !== 1
+            ) {
+              throw new Error("write_file destination changed after rename");
+            }
+            // Preserve writeFileSync's default mode for new artifacts while
+            // retaining the atomic writer's rename and alias checks.
+            chmodSync(paths.destination, outputMode);
+          }
+          return true;
+        },
+      );
+      writeAtomicText(destination, content.text, options);
+      return { ok: true, value: destination };
     } catch (err) {
       return {
         ok: false,
         error: `action node ${nodeId}: write_file ${def.path}: ${errMessage(err)}`,
       };
     }
-    // The RESOLVED path, so a downstream ref names the file unambiguously
-    // (the author's literal may have been relative or `~`-rooted).
-    return { ok: true, value: target };
   }
 
   if (kind === "plan_phase") {
@@ -945,6 +1126,8 @@ async function execAction(
     try {
       if (op === "enter") {
         await exec.planPhase.enter();
+        // Record the side effect before checking the stop signal so the
+        // run's finally block still releases a phase that was entered.
         exec.planPhaseHeld = true;
       } else {
         await exec.planPhase.exit();
@@ -956,6 +1139,8 @@ async function execAction(
         error: `action node ${nodeId}: plan_phase ${op}: ${errMessage(err)}`,
       };
     }
+    if (exec.rootController.signal.aborted)
+      return { ok: false, error: "aborted (workflow stopped)" };
     return { ok: true, value: op };
   }
 
@@ -1009,10 +1194,15 @@ async function executeMappedNode(
   mapEdge: Edge,
   normalInputs: Record<string, NodeValue>,
 ): Promise<NodeExecResult> {
-  const sourceVal = exec.values.get(mapEdge.from) ?? "";
-  let items: string[] = Array.isArray(sourceVal)
-    ? sourceVal.map((x) => String(x))
-    : [String(sourceVal)];
+  const sourceVal = exec.values.get(mapEdge.from);
+  if (!Array.isArray(sourceVal)) {
+    const actual = sourceVal === undefined ? "missing" : typeof sourceVal;
+    return {
+      ok: false,
+      error: `map edge ${mapEdge.from} -> ${nodeId}: map source must be an array (got ${actual})`,
+    };
+  }
+  let items: string[] = sourceVal.map((x) => String(x));
   const hardCap = exec.settings.maxFanOut;
   const edgeLimit =
     typeof mapEdge.limit === "number" && mapEdge.limit >= 1
@@ -1027,6 +1217,8 @@ async function executeMappedNode(
   const concurrency = getMaxPipelineConcurrency();
   try {
     const outputs = await mapConcurrent(items, concurrency, async (item, i) => {
+      if (exec.rootController.signal.aborted)
+        throw new Error("aborted (workflow stopped)");
       const r = await runNodeOnce(exec, nodeId, def, normalInputs, {
         item,
         index: i,
@@ -1035,6 +1227,8 @@ async function executeMappedNode(
       if (!r.ok) throw new Error(`${nodeId}[${i}]: ${r.error}`);
       return renderValue(r.value ?? "");
     });
+    if (exec.rootController.signal.aborted)
+      throw new Error("aborted (workflow stopped)");
     return { ok: true, value: outputs };
   } catch (err) {
     return { ok: false, error: errMessage(err) };
@@ -1045,28 +1239,43 @@ async function executeMappedNode(
 // Argument resolution
 // ---------------------------------------------------------------------------
 
+function setOwnDictionaryEntry<T>(
+  dictionary: Record<string, T>,
+  key: string,
+  value: T,
+): void {
+  Object.defineProperty(dictionary, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
 function resolveArgs(
   declared: Record<string, ArgDecl> | undefined,
   provided: Record<string, string>,
 ): { ok: true; args: Record<string, string> } | { ok: false; error: string } {
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, string>;
   if (declared) {
     for (const [name, decl] of Object.entries(declared)) {
-      const raw = provided[name];
+      const raw = Object.prototype.hasOwnProperty.call(provided, name)
+        ? provided[name]
+        : undefined;
       // An empty string is ABSENT (not a value): the declared default
       // applies, and a required arg without one is the missing-required
       // error — identical handling for `""`, `undefined`, and a missing
       // key. Optional args still resolve to "".
       if (raw === undefined || raw === "") {
         if (decl?.default !== undefined && typeof decl.default === "string") {
-          out[name] = decl.default;
+          setOwnDictionaryEntry(out, name, decl.default);
         } else if (decl?.required) {
           return { ok: false, error: `missing required argument: ${name}` };
         } else {
-          out[name] = "";
+          setOwnDictionaryEntry(out, name, "");
         }
       } else {
-        out[name] = raw;
+        setOwnDictionaryEntry(out, name, raw);
       }
     }
   }
@@ -1086,157 +1295,30 @@ export async function executeWorkflow(
 ): Promise<WorkflowRunResult> {
   const { pi, ctx, name, doc, args, settings } = opts;
   const cwd = ctx.cwd ?? process.cwd();
-  const notify = (m: string, l: "info" | "warning" | "error" = "info") =>
-    ctx.ui?.notify?.(m, l);
+  const notify = (m: string, l: "info" | "warning" | "error" = "info") => {
+    try {
+      ctx.ui?.notify?.(m, l);
+    } catch {
+      /* notifications are best-effort and must not reject the run */
+    }
+  };
   const runKey = opts.runKey ?? "default";
 
   const runId = makeRunId();
   const startedAt = new Date().toISOString();
   const dir = ensureDelegationDir(ctx.delegationDir);
 
-  // Shared validator (single source of truth with the editor + server).
-  const validation = validateWorkflow(doc, { maxFanOut: settings.maxFanOut });
-  if (!validation.ok) {
-    notify(
-      `Workflow "${name}" is invalid: ${validation.errors.join("; ")}`,
-      "error",
-    );
-    return {
-      ok: false,
-      status: "failed",
-      runId,
-      error: validation.errors.join("; "),
-    };
-  }
-  const wf = validation.workflow as unknown as WorkflowDoc;
-  // NB: `validation.workflow` is the DESUGARED copy — every `if` node is an
-  // ordinary two-label `switch` here (see desugarIf in _shared/workflow-def),
-  // which is why the switch-specific runner machinery (branch pruning, map
-  // suppression, seed re-derivation) needs no `if` branch of its own.
-
-  // Delegation gate (the SAME gate the pipelines apply).
-  const depth = opts.depthOverride ?? resolveDelegationDepthConfig(pi);
-  if (!depth.canUseSubagentTool) {
-    notify(
-      "Workflow subagents are disabled (delegation depth limit reached).",
-      "error",
-    );
-    return { ok: false, status: "failed", runId, error: "delegation disabled" };
-  }
-  const subagentLevel = opts.subagentLevelOverride ?? getSubagentLevel();
-  if (subagentLevel === "off") {
-    notify(
-      "Subagents are turned off in settings (subagent_level: off).",
-      "error",
-    );
-    return {
-      ok: false,
-      status: "failed",
-      runId,
-      error: "subagents off",
-    };
-  }
-
-  // Resolve the agents referenced by subagent nodes.
-  const agentNames = new Set<string>();
-  for (const def of Object.values(wf.nodes)) {
-    if (def.type === "subagent" && typeof def.agent === "string")
-      agentNames.add(def.agent);
-  }
-  const catalog = opts.agentCatalogOverride ?? discoverAgentCatalog(cwd);
-  const byName = new Map(catalog.map((a) => [a.name, a]));
-  const missing = [...agentNames].filter((n) => !byName.has(n));
-  const agents = applySubagentOverrides(
-    [...agentNames]
-      .map((n) => byName.get(n))
-      .filter((a): a is AgentConfig => a !== undefined),
-  );
-  if (missing.length > 0) {
-    notify(
-      `Workflow "${name}" references unknown agent(s): ${missing.join(", ")}`,
-      "error",
-    );
-    return {
-      ok: false,
-      status: "failed",
-      runId,
-      error: `unknown agent(s): ${missing.join(", ")}`,
-    };
-  }
-
-  // Project-agent trust gate (the SAME trust the subagent tool's flow
-  // applies): the catalog widens to project-scope agents, so a run that
-  // references one must come from a trusted repository. The dir is derived
-  // from the catalog (projectAgentsDirFor — identical to the
-  // discovery-derived dir the tool's flow trusts), so a grant made through
-  // the subagent tool satisfies this gate without re-prompting. One
-  // confirm per run; the choice is persisted on approve.
-  const projectAgentNames = [...agentNames].filter(
-    (n) => byName.get(n)?.source === "project",
-  );
-  if (projectAgentNames.length > 0) {
-    const projectAgentsDir = projectAgentsDirFor(catalog);
-    if (projectAgentsDir === null) {
-      // Defensive: referenced project agents imply the catalog has one, so
-      // its dir is derivable — but a null here is still fail-closed.
-      const message = `Project agent(s) ${projectAgentNames.join(", ")} are not trusted (source: (unknown)) — approve the project-agent trust prompt in an interactive session (the choice is saved) and re-run.`;
-      notify(message, "error");
-      return { ok: false, status: "failed", runId, error: message };
-    }
-    if (!areProjectAgentsTrusted(readSettings(), projectAgentsDir)) {
-      const awayMode = getAwayModeForContext(ctx);
-      if (awayMode !== null) {
-        const message = awayDangerousNote({ mode: awayMode });
-        notify(message, "error");
-        return { ok: false, status: "failed", runId, error: message };
-      }
-      const approved =
-        typeof ctx.ui?.confirm === "function"
-          ? await ctx.ui.confirm(
-              "Trust project-local agents?",
-              `Agents: ${projectAgentNames.join(", ")}\nSource: ${projectAgentsDir}\n\nProject agents are repo-controlled. Only continue for trusted repositories. This choice will be saved.`,
-            )
-          : false;
-      if (!approved) {
-        const message = `Project agent(s) ${projectAgentNames.join(", ")} are not trusted (source: ${projectAgentsDir}) — approve the project-agent trust prompt in an interactive session (the choice is saved) and re-run.`;
-        notify(message, "error");
-        return { ok: false, status: "failed", runId, error: message };
-      }
-      await trustProjectAgents(projectAgentsDir);
-    }
-  }
-
-  // Resolve the run arguments.
-  const resolvedArgs = resolveArgs(wf.args, args);
-  if (!resolvedArgs.ok) {
-    notify(`Workflow "${name}": ${resolvedArgs.error}`, "error");
-    return { ok: false, status: "failed", runId, error: resolvedArgs.error };
-  }
-
-  // Graph structure + topological order.
-  const nodeIds = Object.keys(wf.nodes);
-  const edges = Array.isArray(wf.edges) ? wf.edges : [];
-  const incoming = buildIncoming(edges, nodeIds);
-  const outgoing = buildOutgoing(edges, nodeIds);
-  const order = topoOrder(nodeIds, outgoing);
-  if (!order) {
-    notify(`Workflow "${name}" contains a cycle.`, "error");
-    return { ok: false, status: "failed", runId, error: "cycle detected" };
-  }
-
+  // The controller and active-run entry must exist before any preflight
+  // awaits (notably the project-agent confirmation), so /workflow-stop can
+  // abort even a run that has not reached its node graph yet.
   const rootController = createRootController(ctx.signal);
-  // Track EVERY active run for this runKey (concurrent runs from the same
-  // session share it) — /workflow-stop must reach all of them.
-  const runEntry = activeRuns.get(runKey) ?? {
+  const initialRunEntry = activeRuns.get(runKey) ?? {
     runs: new Map<string, ActiveRun>(),
     latest: "",
   };
-  runEntry.runs.set(runId, { runId, name, controller: rootController });
-  runEntry.latest = runId;
-  activeRuns.set(runKey, runEntry);
-
-  const progress = createPipelineProgress({ ui: ctx.ui }, name, order);
-  const nonce = createFenceNonce();
+  initialRunEntry.runs.set(runId, { runId, name, controller: rootController });
+  initialRunEntry.latest = runId;
+  activeRuns.set(runKey, initialRunEntry);
 
   const append = (data: RunStateEntryData): void => {
     try {
@@ -1254,47 +1336,45 @@ export async function executeWorkflow(
     startedAt,
     updatedAt: startedAt,
     commandArgs: name,
-    // The EFFECTIVE run args (declared defaults applied) — a /workflow-resume
-    // feeds these back so {{args.*}} refs render identically on resume.
-    workflowArgs: resolvedArgs.args,
+    // Until argument resolution succeeds this is the supplied input. The
+    // effective (default-resolved) values replace it after preflight.
+    workflowArgs: { ...args },
     ...(opts.resume ? { resumedFrom: opts.resume.fromRunId } : {}),
-    // Per-node progress map (the web dashboard's run-status strip reads this
-    // every second and renders one row per node). Starts empty; bumpNode()
-    // fills it in as nodes start and finish.
     nodes: {},
   };
   const writeMarker = (patch?: Partial<RunState>): void => {
-    Object.assign(marker, patch, {
-      runId,
-      command: "workflow",
-      prompt: name,
-      cwd,
-      updatedAt: new Date().toISOString(),
-    });
-    writeRunState(dir, runId, marker);
+    try {
+      Object.assign(marker, patch, {
+        runId,
+        command: "workflow",
+        prompt: name,
+        cwd,
+        updatedAt: new Date().toISOString(),
+      });
+      writeRunState(dir, runId, marker);
+    } catch {
+      /* marker writes are best-effort */
+    }
   };
 
-  /**
-   * Record one node's progress transition in the run-state marker (the
-   * web dashboard polls state.json ~1/s and renders the node rows from
-   * `nodes`). One call per node transition, never per map item, so the
-   * marker writes stay bounded (≤ 3 per node).
-   */
-  const nodeStates: Record<string, WorkflowNodeRunState> = {};
-  const bumpNode = (
-    id: string,
-    status: WorkflowNodeRunState["status"],
-    error?: string,
-  ): void => {
-    nodeStates[id] = {
-      status,
-      at: new Date().toISOString(),
-      ...(error ? { error: error.slice(0, 300) } : {}),
-    };
-    writeMarker({ nodes: { ...nodeStates } });
+  let status: "ok" | "failed" | "rejected" = "failed";
+  let fatalError: string | undefined;
+  let resultPath: string | undefined;
+  let lastNode = "start";
+  let completedCount = 0;
+  let execRef: Exec | undefined;
+  let progressRef: PipelineProgress | undefined;
+  let preflightMessage: string | undefined;
+  let preflightComplete = false;
+  let delegationStarted = false;
+  const preflightFail = (error: string, message: string): never => {
+    preflightMessage = message;
+    throw new Error(error);
   };
 
-  // Start ledger entry + marker.
+  // The durable start pair is created before validation. Every subsequent
+  // preflight failure goes through the single catch/finally below, which
+  // writes the failed marker and terminal ledger entry.
   append({
     runId,
     command: "workflow",
@@ -1306,49 +1386,190 @@ export async function executeWorkflow(
     startedAt,
   });
   writeMarker();
-  // Timing signal (invoiceninja): every preflight gate passed — the run is
-  // live and will burn subagent wall time. Its matching end comes from the
-  // finally below on EVERY terminal path (ok/failed/rejected/aborted).
-  emitDelegationStart(pi, runId, "workflow", "workflow", name);
-
-  const exec: Exec = {
-    pi,
-    ctx,
-    cwd,
-    name,
-    runId,
-    settings,
-    nonce,
-    args: resolvedArgs.args,
-    depth,
-    agents: new Map(agents.map((a) => [a.name, a])),
-    rootController,
-    values: new Map(),
-    prunedNodes: new Set(),
-    incoming,
-    subagentExecutions: 0,
-    progress,
-    runAgentFn: opts.runAgentFn ?? runAgent,
-    planPhase: createPlannotatorPlanPhase(pi, "workflow"),
-    planPhaseHeld: false,
-  };
-
-  let status: "ok" | "failed" | "rejected" = "ok";
-  let fatalError: string | undefined;
-  let resultPath: string | undefined;
-  let lastNode = "start";
-  /** Nodes that completed ok this run (incl. resume seeds) — gates the
-   *  resume hint in the failure summary. */
-  let completedCount = 0;
-
-  // Branch pruning (switch nodes): an incoming edge is ACTIVE when its
-  // source ran (or was seeded) THIS run and — for switch sources — the edge
-  // carries the label of the branch the switch chose. A node with no active
-  // inputs is pruned (it lives on an unchosen branch) and never runs.
-  const chosenBranch = new Map<string, string>();
-  const ranNodes = new Set<string>();
 
   try {
+    // Shared validator (single source of truth with the editor + server).
+    const validation = validateWorkflow(doc, { maxFanOut: settings.maxFanOut });
+    if (!validation.ok) {
+      const error = validation.errors.join("; ");
+      return preflightFail(error, `Workflow "${name}" is invalid: ${error}`);
+    }
+    const wf = validation.workflow as unknown as WorkflowDoc;
+    // NB: `validation.workflow` is the DESUGARED copy — every `if` node is an
+    // ordinary two-label `switch` here (see desugarIf in _shared/workflow-def),
+    // which is why the switch-specific runner machinery (branch pruning, map
+    // suppression, seed re-derivation) needs no `if` branch of its own.
+
+    // Delegation gate (the SAME gate the pipelines apply).
+    const depth = opts.depthOverride ?? resolveDelegationDepthConfig(pi);
+    if (!depth.canUseSubagentTool) {
+      return preflightFail(
+        "delegation disabled",
+        "Workflow subagents are disabled (delegation depth limit reached).",
+      );
+    }
+    const subagentLevel = opts.subagentLevelOverride ?? getSubagentLevel();
+    if (subagentLevel === "off") {
+      return preflightFail(
+        "subagents off",
+        "Subagents are turned off in settings (subagent_level: off).",
+      );
+    }
+
+    // Resolve the agents referenced by subagent nodes.
+    const agentNames = new Set<string>();
+    for (const def of Object.values(wf.nodes)) {
+      if (def.type === "subagent" && typeof def.agent === "string")
+        agentNames.add(def.agent);
+    }
+    const catalog = opts.agentCatalogOverride ?? discoverAgentCatalog(cwd);
+    const byName = new Map(catalog.map((a) => [a.name, a]));
+    const missing = [...agentNames].filter((n) => !byName.has(n));
+    const agents = applySubagentOverrides(
+      [...agentNames]
+        .map((n) => byName.get(n))
+        .filter((a): a is AgentConfig => a !== undefined),
+    );
+    if (missing.length > 0) {
+      return preflightFail(
+        `unknown agent(s): ${missing.join(", ")}`,
+        `Workflow "${name}" references unknown agent(s): ${missing.join(", ")}`,
+      );
+    }
+
+    // Project-agent trust gate (the SAME trust the subagent tool's flow
+    // applies): the catalog widens to project-scope agents, so a run that
+    // references one must come from a trusted repository. The dir is derived
+    // from the catalog (projectAgentsDirFor — identical to the
+    // discovery-derived dir the tool's flow trusts), so a grant made through
+    // the subagent tool satisfies this gate without re-prompting. One
+    // confirm per run; the choice is persisted on approve.
+    const projectAgentNames = [...agentNames].filter(
+      (n) => byName.get(n)?.source === "project",
+    );
+    if (projectAgentNames.length > 0) {
+      const projectAgentsDir = projectAgentsDirFor(catalog);
+      if (projectAgentsDir === null) {
+        // Defensive: referenced project agents imply the catalog has one, so
+        // its dir is derivable — but a null here is still fail-closed.
+        const message = `Project agent(s) ${projectAgentNames.join(", ")} are not trusted (source: (unknown)) — approve the project-agent trust prompt in an interactive session (the choice is saved) and re-run.`;
+        return preflightFail(message, message);
+      }
+      if (!areProjectAgentsTrusted(readSettings(), projectAgentsDir)) {
+        const awayMode = getAwayModeForContext(ctx);
+        if (awayMode !== null) {
+          const message = awayDangerousNote({ mode: awayMode });
+          return preflightFail(message, message);
+        }
+        const confirm = ctx.ui?.confirm;
+        const approved =
+          typeof confirm === "function"
+            ? await awaitTrustConfirmation(
+                confirm,
+                "Trust project-local agents?",
+                `Agents: ${projectAgentNames.join(", ")}\nSource: ${projectAgentsDir}\n\nProject agents are repo-controlled. Only continue for trusted repositories. This choice will be saved.`,
+                rootController.signal,
+              )
+            : false;
+        if (rootController.signal.aborted)
+          throw new Error("aborted (workflow stopped)");
+        if (!approved) {
+          const message = `Project agent(s) ${projectAgentNames.join(", ")} are not trusted (source: ${projectAgentsDir}) — approve the project-agent trust prompt in an interactive session (the choice is saved) and re-run.`;
+          return preflightFail(message, message);
+        }
+        await trustProjectAgents(projectAgentsDir);
+        if (rootController.signal.aborted)
+          throw new Error("aborted (workflow stopped)");
+      }
+    }
+
+    // Resolve the run arguments.
+    const resolvedArgs = resolveArgs(wf.args, args);
+    if (!resolvedArgs.ok) {
+      return preflightFail(
+        resolvedArgs.error,
+        `Workflow "${name}": ${resolvedArgs.error}`,
+      );
+    }
+
+    // Graph structure + topological order.
+    const nodeIds = Object.keys(wf.nodes);
+    const edges = Array.isArray(wf.edges) ? wf.edges : [];
+    const incoming = buildIncoming(edges, nodeIds);
+    const outgoing = buildOutgoing(edges, nodeIds);
+    const order = topoOrder(nodeIds, outgoing);
+    if (!order) {
+      return preflightFail(
+        "cycle detected",
+        `Workflow "${name}" contains a cycle.`,
+      );
+    }
+
+    // Persist the EFFECTIVE run args (declared defaults applied) for resume.
+    writeMarker({ workflowArgs: resolvedArgs.args });
+    status = "ok";
+    preflightComplete = true;
+    // Timing starts only after every preflight gate (including cycle
+    // validation) has passed. The finally below emits the matching end on
+    // every subsequent terminal path.
+    emitDelegationStart(pi, runId, "workflow", "workflow", name);
+    delegationStarted = true;
+
+    const progress = createPipelineProgress({ ui: ctx.ui }, name, order);
+    progressRef = progress;
+
+    /**
+     * Record one node's progress transition in the run-state marker (the
+     * web dashboard polls state.json ~1/s and renders the node rows from
+     * `nodes`). One call per node transition, never per map item, so the
+     * marker writes stay bounded (≤ 3 per node).
+     */
+    const nodeStates = Object.create(null) as Record<
+      string,
+      WorkflowNodeRunState
+    >;
+    const bumpNode = (
+      id: string,
+      status: WorkflowNodeRunState["status"],
+      error?: string,
+    ): void => {
+      setOwnDictionaryEntry(nodeStates, id, {
+        status,
+        at: new Date().toISOString(),
+        ...(error ? { error: error.slice(0, 300) } : {}),
+      });
+      writeMarker({ nodes: { ...nodeStates } });
+    };
+
+    const exec: Exec = {
+      pi,
+      ctx,
+      cwd,
+      name,
+      runId,
+      settings,
+      args: resolvedArgs.args,
+      depth,
+      agents: new Map(agents.map((a) => [a.name, a])),
+      rootController,
+      values: new Map(),
+      prunedNodes: new Set(),
+      incoming,
+      subagentExecutions: 0,
+      progress,
+      runAgentFn: opts.runAgentFn ?? runAgent,
+      planPhase: createPlannotatorPlanPhase(pi, "workflow"),
+      planPhaseHeld: false,
+    };
+    execRef = exec;
+
+    // Branch pruning (switch nodes): an incoming edge is ACTIVE when its
+    // source ran (or was seeded) THIS run and — for switch sources — the edge
+    // carries the label of the branch the switch chose. A node with no active
+    // inputs is pruned (it lives on an unchosen branch) and never runs.
+    const chosenBranch = new Map<string, string>();
+    const ranNodes = new Set<string>();
+
     for (const nodeId of order) {
       if (rootController.signal.aborted) {
         status = "failed";
@@ -1420,10 +1641,14 @@ export async function executeWorkflow(
         def.type === "gate" || def.type === "switch"
           ? undefined
           : activeIn.find((e) => e.kind === "map");
-      const normalInputs: Record<string, NodeValue> = {};
+      const normalInputs = Object.create(null) as Record<string, NodeValue>;
       for (const e of activeIn)
         if (e.kind !== "map")
-          normalInputs[e.from] = exec.values.get(e.from) ?? "";
+          setOwnDictionaryEntry(
+            normalInputs,
+            e.from,
+            exec.values.get(e.from) ?? "",
+          );
 
       progress.start(nodeId);
       bumpNode(nodeId, "running");
@@ -1439,6 +1664,25 @@ export async function executeWorkflow(
       const result: NodeExecResult = mapEdge
         ? await executeMappedNode(exec, nodeId, def, mapEdge, normalInputs)
         : await runNodeOnce(exec, nodeId, def, normalInputs, undefined);
+
+      // A stop can land while the node is awaiting work (including the last
+      // item of a map fan-out). Do not record that node or the run as ok.
+      if (rootController.signal.aborted) {
+        status = "failed";
+        fatalError = "aborted (workflow stopped)";
+        progress.finish(nodeId, false, fatalError);
+        bumpNode(nodeId, "failed", fatalError);
+        append({
+          runId,
+          command: "workflow",
+          phase: nodeId,
+          status: "failed",
+          error: fatalError,
+          cwd,
+          at: new Date().toISOString(),
+        });
+        break;
+      }
 
       if (!result.ok) {
         status = "failed";
@@ -1515,9 +1759,8 @@ export async function executeWorkflow(
       try {
         const runDirectory = resolveRunDirectoryByRunId(dir, runId);
         if (runDirectory) {
-          mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
+          writeDelegationRunText(dir, runDirectory, "result.md", md);
           resultPath = join(runDirectory, "result.md");
-          writeFileSync(resultPath, md, { mode: 0o600 });
         }
       } catch {
         /* best-effort persistence */
@@ -1525,7 +1768,13 @@ export async function executeWorkflow(
     }
   } catch (err) {
     status = "failed";
-    fatalError = errMessage(err);
+    const aborted = rootController.signal.aborted;
+    fatalError = aborted ? "aborted (workflow stopped)" : errMessage(err);
+    if (!preflightComplete) {
+      if (aborted) preflightMessage = undefined;
+      else if (!preflightMessage)
+        preflightMessage = `Workflow "${name}" failed during preflight: ${fatalError}`;
+    }
   } finally {
     // Remove ONLY this runId (a concurrent run in the same session shares
     // the runKey and must keep its entry); drop the outer key once the
@@ -1536,19 +1785,22 @@ export async function executeWorkflow(
       if (runEntry.latest === runId) runEntry.latest = newestRun(runEntry);
       if (runEntry.runs.size === 0) activeRuns.delete(runKey);
     }
-    progress.dispose();
+    try {
+      progressRef?.dispose();
+    } catch {
+      /* progress cleanup is best-effort */
+    }
     // A `plan_phase` node may have ENTERED plannotator's planning phase and
     // the run may have ended without the matching exit (failure, abort, or a
     // doc that simply never exits it). Same discipline as the pipelines'
     // failure paths; only while the run still HOLDS the phase, so a clean
     // doc is not exited twice. Gated on entered() as well: the fallback-
     // timeout path means plannotator is not active and has nothing to exit.
-    if (exec.planPhaseHeld && exec.planPhase.entered()) {
-      try {
-        await exec.planPhase.exit();
-      } catch {
-        /* best-effort release */
-      }
+    try {
+      if (execRef?.planPhaseHeld && execRef.planPhase.entered())
+        await execRef.planPhase.exit();
+    } catch {
+      /* best-effort release */
     }
     const finishedAt = new Date().toISOString();
     append({
@@ -1570,18 +1822,19 @@ export async function executeWorkflow(
     });
     // The run reached its terminal state → release the time-tracking
     // extension's timer (the start signal went out after preflight).
-    emitDelegationEnd(pi, runId, "workflow");
+    if (delegationStarted) emitDelegationEnd(pi, runId, "workflow");
 
     const resumeHint =
       status === "failed" && dir && completedCount > 0
         ? ` Resume where it left off: /workflow-resume ${runId} (reuses the ${completedCount} completed node${completedCount === 1 ? "" : "s"}).`
         : "";
     const summary =
-      status === "ok"
+      preflightMessage ??
+      (status === "ok"
         ? `Workflow "${name}" finished (run ${runId}).${resultPath ? ` Result: ${resultPath}` : ""}`
         : status === "rejected"
           ? `Workflow "${name}" was rejected at a gate (run ${runId}).`
-          : `Workflow "${name}" failed at ${lastNode}: ${fatalError ?? "unknown error"} (run ${runId}).${resumeHint}`;
+          : `Workflow "${name}" failed at ${lastNode}: ${fatalError ?? "unknown error"} (run ${runId}).${resumeHint}`);
     notify(summary, status === "ok" ? "info" : "error");
   }
 

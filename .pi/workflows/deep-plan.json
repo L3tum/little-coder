@@ -1,0 +1,91 @@
+{
+  "name": "deep-plan",
+  "description": "Deep-plan in JSON: research, draft, two reviews, a final spec written to plans/ and announced to you.",
+  "version": 1,
+  "args": {
+    "change": {
+      "type": "string",
+      "required": true
+    }
+  },
+  "nodes": {
+    "research": {
+      "type": "subagent",
+      "agent": "RESEARCH",
+      "task": "Research the codebase for this change and report the files, symbols and conventions that matter. Be concrete; name files.\n\nChange: {{args.change}}"
+    },
+    "draft": {
+      "type": "subagent",
+      "agent": "PLAN",
+      "task": "Draft a step-by-step implementation plan for the change, using the research below. End with the open questions.\n\nResearch:\n{{research}}"
+    },
+    "reviewA": {
+      "type": "subagent",
+      "agent": "REVIEW",
+      "task": "Adversarially review this draft plan for correctness, missing steps and wrong assumptions:\n\n{{draft}}"
+    },
+    "reviewB": {
+      "type": "subagent",
+      "agent": "REVIEW-PLAN",
+      "task": "Review this draft plan for feasibility, scope creep and ordering:\n\n{{draft}}"
+    },
+    "final": {
+      "type": "subagent",
+      "agent": "COMPOSE",
+      "task": "Write the FINAL spec: the chosen approach and the concrete implementation steps, with both reviews' valid objections folded in. Output Markdown, starting with a `# ` title.\n\nDraft:\n{{draft}}\n\nReview A:\n{{reviewA}}\n\nReview B:\n{{reviewB}}"
+    },
+    "spec": {
+      "type": "action",
+      "action": "write_file",
+      "path": "plans/deep-plan.md",
+      "content": "{{final}}"
+    },
+    "announce": {
+      "type": "action",
+      "action": "notify",
+      "message": "deep-plan: spec written to {{spec}} — run /workflows to review it, or ask me to implement it."
+    }
+  },
+  "edges": [
+    {
+      "from": "research",
+      "to": "draft",
+      "kind": "normal"
+    },
+    {
+      "from": "draft",
+      "to": "reviewA",
+      "kind": "normal"
+    },
+    {
+      "from": "draft",
+      "to": "reviewB",
+      "kind": "normal"
+    },
+    {
+      "from": "draft",
+      "to": "final",
+      "kind": "normal"
+    },
+    {
+      "from": "reviewA",
+      "to": "final",
+      "kind": "normal"
+    },
+    {
+      "from": "reviewB",
+      "to": "final",
+      "kind": "normal"
+    },
+    {
+      "from": "final",
+      "to": "spec",
+      "kind": "normal"
+    },
+    {
+      "from": "spec",
+      "to": "announce",
+      "kind": "normal"
+    }
+  ]
+}

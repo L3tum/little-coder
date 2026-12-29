@@ -17,7 +17,9 @@ import {
   existsSync,
   symlinkSync,
   realpathSync,
+  statSync,
   utimesSync,
+  renameSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,6 +118,8 @@ import extensionFactory, {
   OWNER_MISMATCH_GRACE,
   MY_MEMBER_TOKEN,
   resolveWorkflowRunState,
+  resolveWorkflowRunStatus,
+  invalidateWorkflowSession,
   __resetFleetForTests,
 } from "./index";
 import * as dl from "../_shared/delegation-log.js";
@@ -483,8 +487,26 @@ describe("webui extension factory", () => {
     // (so /web-ui-password set/clear applies without a server restart).
     const serverOpts = startMock.mock.calls[0][0] as {
       getPasswordHash?: unknown;
+      workflowList?: (cwd: string) => Promise<unknown>;
+      workflowSettings?: (cwd: string) => Promise<{ maxFanOut?: number }>;
+      workflowGateRefusal?: (
+        cwd: string,
+        name: string,
+        scope: string,
+      ) => Promise<string | null>;
     };
     expect(typeof serverOpts.getPasswordHash).toBe("function");
+    expect(typeof serverOpts.workflowList).toBe("function");
+    expect(typeof serverOpts.workflowSettings).toBe("function");
+    expect(typeof serverOpts.workflowGateRefusal).toBe("function");
+    const policyCwd = mkTmp("wf-policy-wiring");
+    expect(Array.isArray(await serverOpts.workflowList!(policyCwd))).toBe(true);
+    expect(
+      typeof (await serverOpts.workflowSettings!(policyCwd)).maxFanOut,
+    ).toBe("number");
+    expect(
+      await serverOpts.workflowGateRefusal!(policyCwd, "absent", "run"),
+    ).toBeNull();
 
     await fireSessionShutdown(handlers);
     await until(() => {
@@ -1944,7 +1966,7 @@ describe("resolveWorkflowRunState (workflow.status callback)", () => {
   });
 });
 
-describe("resolveWorkflowRunState: session-id cache + marker mtime gate", () => {
+describe("resolveWorkflowRunState: live session ids + marker identity gate", () => {
   // Same env isolation as the sibling block: a per-test temp delegations
   // dir, restored afterwards. `scan` is a pass-through spy on the full
   // two-phase marker scan — webui/index.ts calls it through the shared
@@ -1971,8 +1993,7 @@ describe("resolveWorkflowRunState: session-id cache + marker mtime gate", () => 
     return { getSessionId: async (_id: number) => sessionId } as never;
   }
 
-  /** Fake mgr that records every getSessionId call (the stdio RPC stand-in
-   *  the cache exists to avoid repeating). */
+  /** Fake mgr that records every getSessionId call (the stdio RPC stand-in). */
   function recordingMgr(reply: (_call: number) => unknown): {
     mgr: never;
     calls: number[];
@@ -2006,9 +2027,9 @@ describe("resolveWorkflowRunState: session-id cache + marker mtime gate", () => 
   // A fixed past mtime — deterministic utimes, never "now".
   const T = 1_700_000_000_000;
 
-  // ── session-id cache: per (mgr, child), non-empty strings only ──────────
+  // ── live session-id resolution (never pinned to the first answer) ─────
 
-  it("3 polls on the same mgr → 1 getSessionId; a different mgr object re-resolves the same child", async () => {
+  it("3 polls on the same mgr share one cached getSessionId; invalidation and a new mgr re-resolve", async () => {
     writeState(
       "sess-cache",
       "r1",
@@ -2022,7 +2043,10 @@ describe("resolveWorkflowRunState: session-id cache + marker mtime gate", () => 
     expect(r1?.runId).toBe("r1");
     expect(r2?.runId).toBe("r1");
     expect(r3?.runId).toBe("r1");
-    expect(a.calls).toEqual([1]); // the stdio RPC was paid exactly once
+    expect(a.calls).toEqual([1]); // repeated polls do not repeat IPC
+    invalidateWorkflowSession(a.mgr, 1);
+    expect((await resolveWorkflowRunState(a.mgr, 1))?.runId).toBe("r1");
+    expect(a.calls).toEqual([1, 1]);
 
     const b = recordingMgr(() => "sess-cache");
     const r4 = await resolveWorkflowRunState(b.mgr, 1);
@@ -2030,7 +2054,51 @@ describe("resolveWorkflowRunState: session-id cache + marker mtime gate", () => 
     expect(b.calls).toEqual([1]); // a new manager instance re-resolves
   });
 
-  it("undefined/throwing/empty session ids are NOT cached (retried each poll); the first non-empty string is", async () => {
+  it("follows getSessionId changes instead of pinning the first session", async () => {
+    writeState(
+      "sess-old",
+      "old-run",
+      { command: "workflow", runId: "old-run", status: "running" },
+      T,
+    );
+    writeState(
+      "sess-new",
+      "new-run",
+      { command: "workflow", runId: "new-run", status: "running" },
+      T,
+    );
+    let sessionId = "sess-old";
+    const mgr = {
+      getSessionId: async () => sessionId,
+    } as never;
+    expect((await resolveWorkflowRunState(mgr, 9))?.runId).toBe("old-run");
+    sessionId = "sess-new";
+    invalidateWorkflowSession(mgr, 9);
+    expect((await resolveWorkflowRunState(mgr, 9))?.runId).toBe("new-run");
+  });
+
+  it("uses the last session marker after the child RPC exits", async () => {
+    writeState(
+      "sess-dead",
+      "terminal-run",
+      { command: "workflow", runId: "terminal-run", status: "failed" },
+      T,
+    );
+    let exited = false;
+    const mgr = {
+      getSessionId: async () => {
+        if (exited) throw new Error("child has exited");
+        return "sess-dead";
+      },
+    } as never;
+    expect((await resolveWorkflowRunState(mgr, 11))?.runId).toBe(
+      "terminal-run",
+    );
+    exited = true;
+    expect((await resolveWorkflowRunState(mgr, 11))?.status).toBe("failed");
+  });
+
+  it("undefined/throwing/empty session ids are retried; successful ids are then cached", async () => {
     writeState(
       "sess-x",
       "r1",
@@ -2052,14 +2120,282 @@ describe("resolveWorkflowRunState: session-id cache + marker mtime gate", () => 
     expect(await resolveWorkflowRunState(mgr, 3)).toBeNull(); // empty → null
     reply = "sess-x";
     const r1 = await resolveWorkflowRunState(mgr, 3);
-    expect(r1?.runId).toBe("r1"); // first non-empty answer → cached
+    expect(r1?.runId).toBe("r1");
     expect(calls).toHaveLength(5); // polls 1–5 all hit the RPC
     const r2 = await resolveWorkflowRunState(mgr, 3);
     expect(r2?.runId).toBe("r1");
-    expect(calls).toHaveLength(5); // the sixth poll is already a cache hit
+    expect(calls).toHaveLength(5);
     const r3 = await resolveWorkflowRunState(mgr, 3);
     expect(r3?.runId).toBe("r1");
-    expect(calls).toHaveLength(5); // …and so is the seventh
+    expect(calls).toHaveLength(5);
+  });
+
+  it("distinguishes transient getSessionId failures from a confirmed closed child", async () => {
+    writeState(
+      "sess-live",
+      "terminal-run",
+      { command: "workflow", runId: "terminal-run", status: "failed" },
+      T,
+    );
+    let fail = true;
+    let status = "ready";
+    const mgr = {
+      getSessionId: async () => {
+        if (fail) throw new Error("command timed out: get_state");
+        return "sess-live";
+      },
+      listChildren: () => [
+        { id: 21, status, sessionFile: null, sessionRevision: 0 },
+      ],
+    } as never;
+    const transient = await resolveWorkflowRunStatus(mgr, 21);
+    expect(transient.probe).toBe("transient");
+    expect(transient.run).toBeNull();
+
+    fail = false;
+    const live = await resolveWorkflowRunStatus(mgr, 21);
+    expect(live.probe).toBe("ok");
+    expect(live.run?.runId).toBe("terminal-run");
+
+    // Force a fresh RPC while the child is still ready. The cached terminal
+    // marker may be visible, but it is not a confirmed exit.
+    fail = true;
+    // Even a fresh cached terminal marker is revalidated; a timeout here
+    // is transient and must not be promoted to a confirmed exit.
+    const retry = await resolveWorkflowRunStatus(mgr, 21);
+    expect(retry.probe).toBe("transient");
+    expect(retry.run?.runId).toBe("terminal-run");
+
+    status = "dead";
+    const closed = await resolveWorkflowRunStatus(mgr, 21);
+    expect(closed.probe).toBe("closed");
+    expect(closed.run?.runId).toBe("terminal-run");
+  });
+
+  it("does not resurrect the previous session marker for a closed replacement session", async () => {
+    writeState(
+      "sess-old",
+      "old-run",
+      { command: "workflow", runId: "old-run", status: "failed" },
+      T,
+    );
+    mkdirSync(join(delegationsDir, "sess-new"), { recursive: true });
+    let record = {
+      id: 31,
+      status: "ready",
+      sessionId: "sess-old",
+      sessionRevision: 1,
+      sessionFile: null,
+    };
+    const mgr = {
+      getSessionId: async () => record.sessionId,
+      listChildren: () => [record],
+    } as never;
+    expect((await resolveWorkflowRunStatus(mgr, 31)).run?.runId).toBe(
+      "old-run",
+    );
+    record = {
+      id: 31,
+      status: "dead",
+      sessionId: "sess-new",
+      sessionRevision: 2,
+      sessionFile: null,
+    };
+    const closed = await resolveWorkflowRunStatus(mgr, 31);
+    expect(closed.probe).toBe("closed");
+    expect(closed.sessionId).toBe("sess-new");
+    expect(closed.run).toBeNull();
+  });
+
+  it("invalidates a fresh session cache when only the record session id changes", async () => {
+    writeState(
+      "sess-id-old",
+      "old-run",
+      { command: "workflow", runId: "old-run", status: "running" },
+      T,
+    );
+    writeState(
+      "sess-id-new",
+      "new-run",
+      { command: "workflow", runId: "new-run", status: "running" },
+      T,
+    );
+    let record = { id: 32, status: "ready", sessionId: "sess-id-old" };
+    let calls = 0;
+    const mgr = {
+      getSessionId: async () => {
+        calls += 1;
+        return record.sessionId;
+      },
+      listChildren: () => [record],
+    } as never;
+    expect((await resolveWorkflowRunStatus(mgr, 32)).run?.runId).toBe(
+      "old-run",
+    );
+    record = { ...record, sessionId: "sess-id-new" };
+    expect((await resolveWorkflowRunStatus(mgr, 32)).run?.runId).toBe(
+      "new-run",
+    );
+    expect(calls).toBe(2);
+  });
+
+  it("suppresses a terminal marker invalidated by a same-session workflow run", async () => {
+    writeState(
+      "sess-run",
+      "old-terminal",
+      { command: "workflow", runId: "old-terminal", status: "failed" },
+      T,
+    );
+    const mgr = fixtureMgr("sess-run");
+    expect((await resolveWorkflowRunStatus(mgr, 35)).run?.runId).toBe(
+      "old-terminal",
+    );
+
+    invalidateWorkflowSession(mgr, 35);
+    // The old terminal value must not stop the replacement run's poll while
+    // the new state.json has not been written yet.
+    expect((await resolveWorkflowRunStatus(mgr, 35)).run).toBeNull();
+
+    writeState(
+      "sess-run",
+      "new-run",
+      { command: "workflow", runId: "new-run", status: "running" },
+      T + 100_000,
+    );
+    utimesSync(
+      join(delegationsDir, "sess-run"),
+      (T + 200_000) / 1000,
+      (T + 200_000) / 1000,
+    );
+    expect((await resolveWorkflowRunStatus(mgr, 35)).run?.runId).toBe(
+      "new-run",
+    );
+  });
+
+  it("invalidates a dead child's old terminal marker when its session revision changes", async () => {
+    writeState(
+      "sess-dead",
+      "old-dead-run",
+      { command: "workflow", runId: "old-dead-run", status: "ok" },
+      T,
+    );
+    let record = {
+      id: 37,
+      status: "ready",
+      sessionId: "sess-dead",
+      sessionRevision: 1,
+      sessionFile: null,
+    };
+    let fail = false;
+    const mgr = {
+      getSessionId: async () => {
+        if (fail) throw new Error("get_state timed out");
+        return "sess-dead";
+      },
+      listChildren: () => [record],
+    } as never;
+    expect((await resolveWorkflowRunStatus(mgr, 37)).run?.runId).toBe(
+      "old-dead-run",
+    );
+    record = { ...record, status: "dead", sessionRevision: 2 };
+    fail = true;
+    const closed = await resolveWorkflowRunStatus(mgr, 37);
+    expect(closed.probe).toBe("closed");
+    expect(closed.run).toBeNull();
+
+    writeState(
+      "sess-dead",
+      "new-dead-run",
+      { command: "workflow", runId: "new-dead-run", status: "ok" },
+      T + 100_000,
+    );
+    utimesSync(
+      join(delegationsDir, "sess-dead"),
+      (T + 200_000) / 1000,
+      (T + 200_000) / 1000,
+    );
+    expect((await resolveWorkflowRunStatus(mgr, 37)).run?.runId).toBe(
+      "new-dead-run",
+    );
+  });
+
+  it("treats a requested close as transient until the exit is confirmed", async () => {
+    let record = {
+      id: 36,
+      status: "closing",
+      closed: true,
+      sessionId: "sess-closing",
+      sessionRevision: 1,
+      sessionFile: null,
+    };
+    const mgr = {
+      getSessionId: async () => {
+        throw new Error("command timed out: get_state");
+      },
+      listChildren: () => [record],
+    } as never;
+    expect((await resolveWorkflowRunStatus(mgr, 36)).probe).toBe("transient");
+    record = { ...record, status: "dead" };
+    expect((await resolveWorkflowRunStatus(mgr, 36)).probe).toBe("closed");
+  });
+
+  it("deduplicates concurrent session-id RPCs for one child", async () => {
+    writeState(
+      "sess-concurrent",
+      "r1",
+      { command: "workflow", runId: "r1", status: "running" },
+      T,
+    );
+    let calls = 0;
+    let resolveSession!: (value: string) => void;
+    const mgr = {
+      getSessionId: () => {
+        calls += 1;
+        return new Promise<string>((resolve) => {
+          resolveSession = resolve;
+        });
+      },
+    } as never;
+    const first = resolveWorkflowRunStatus(mgr, 22);
+    const second = resolveWorkflowRunStatus(mgr, 22);
+    await Promise.resolve();
+    expect(calls).toBe(1);
+    resolveSession("sess-concurrent");
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.run?.runId).toBe("r1");
+    expect(b.run?.runId).toBe("r1");
+    expect(calls).toBe(1);
+  });
+
+  it("honors a child that closes while the session RPC is in flight", async () => {
+    writeState(
+      "sess-close-during-rpc",
+      "terminal-run",
+      { command: "workflow", runId: "terminal-run", status: "failed" },
+      T,
+    );
+    let record = {
+      id: 34,
+      status: "ready",
+      sessionId: "sess-close-during-rpc",
+      sessionRevision: 1,
+      sessionFile: null,
+    };
+    let resolveSession!: (value: string) => void;
+    const mgr = {
+      getSessionId: () =>
+        new Promise<string>((resolve) => {
+          resolveSession = resolve;
+        }),
+      listChildren: () => [record],
+    } as never;
+    const pending = resolveWorkflowRunStatus(mgr, 34);
+    await Promise.resolve();
+    record = { ...record, status: "dead" };
+    resolveSession("sess-close-during-rpc");
+    const result = await pending;
+    expect(result.probe).toBe("closed");
+    expect(result.run?.runId).toBe("terminal-run");
   });
 
   // ── per-dir marker cache: the mtime gate ─────────────────────────────────
@@ -2081,7 +2417,7 @@ describe("resolveWorkflowRunState: session-id cache + marker mtime gate", () => 
     expect(scan).toHaveBeenCalledTimes(1);
   });
 
-  it("a marker rewrite with the mtime restored stays cached (no scan, no re-read of the new bytes)", async () => {
+  it("a same-size marker rewrite with restored mtime re-reads the new bytes", async () => {
     const p = writeState(
       "sess-g2",
       "r1",
@@ -2090,19 +2426,58 @@ describe("resolveWorkflowRunState: session-id cache + marker mtime gate", () => 
     );
     const mgr = fixtureMgr("sess-g2");
     const r1 = await resolveWorkflowRunState(mgr, 1);
+    expect(r1?.status).toBe("running");
+    expect(scan).toHaveBeenCalledTimes(1);
+    const before = statSync(p);
+
+    // "running" is five bytes longer than "ok". Trailing JSON whitespace
+    // keeps the file size identical while the status changes.
+    const replacement =
+      JSON.stringify({ command: "workflow", runId: "r1", status: "ok" }) +
+      " ".repeat(5);
+    writeFileSync(p, replacement);
+    expect(statSync(p).size).toBe(before.size);
+    utimesSync(p, T / 1000, T / 1000);
+    expect(statSync(p).mtimeMs).toBe(before.mtimeMs);
+
+    const r2 = await resolveWorkflowRunState(mgr, 1);
+    expect(r2?.status).toBe("ok");
+    expect(r2).not.toBe(r1);
+    expect(scan).toHaveBeenCalledTimes(1); // single-file identity refresh
+  });
+
+  it("atomic replacement with restored file and directory mtimes invalidates the cached marker", async () => {
+    const p = writeState(
+      "sess-g2-atomic",
+      "r1",
+      { command: "workflow", runId: "r1", status: "running" },
+      T,
+    );
+    const sessDir = join(delegationsDir, "sess-g2-atomic");
+    // Use a fixed, exactly representable directory mtime so restoring it
+    // after rename cannot be defeated by sub-millisecond rounding.
+    utimesSync(sessDir, T / 1000, T / 1000);
+    const dirMtime = statSync(sessDir).mtimeMs;
+    const mgr = fixtureMgr("sess-g2-atomic");
+    expect((await resolveWorkflowRunState(mgr, 1))?.status).toBe("running");
     expect(scan).toHaveBeenCalledTimes(1);
 
-    // Rewrite the bytes in place, then restore the file mtime: neither the
-    // dir mtime nor the winner's mtime moved → the cached parse is served
-    // without reading the new bytes.
+    const replacement = `${p}.replacement`;
     writeFileSync(
-      p,
+      replacement,
       JSON.stringify({ command: "workflow", runId: "r1", status: "ok" }),
     );
+    utimesSync(replacement, T / 1000, T / 1000);
+    renameSync(replacement, p);
     utimesSync(p, T / 1000, T / 1000);
+    // Rename normally moves the parent mtime too; restore it so this test
+    // exercises the winning-file inode/ctime identity path, not just the
+    // directory-mtime fast path.
+    utimesSync(sessDir, T / 1000, T / 1000);
+    expect(statSync(sessDir).mtimeMs).toBe(dirMtime);
+
     const r2 = await resolveWorkflowRunState(mgr, 1);
-    expect(r2).toBe(r1);
-    expect(r2?.status).toBe("running"); // still the pre-rewrite parse
+    expect(r2?.status).toBe("ok");
     expect(scan).toHaveBeenCalledTimes(1);
   });
 
@@ -2170,6 +2545,128 @@ describe("resolveWorkflowRunState: session-id cache + marker mtime gate", () => 
     expect(await resolveWorkflowRunState(mgr, 1)).toBeNull();
     expect(await resolveWorkflowRunState(mgr, 1)).toBeNull();
     expect(scan).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-scans a negative cache when an existing run dir gets its first marker", async () => {
+    const sessDir = join(delegationsDir, "sess-g5b");
+    mkdirSync(join(sessDir, "run-late"), { recursive: true });
+    const mgr = fixtureMgr("sess-g5b");
+    const now = Date.now();
+    const date = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      expect(await resolveWorkflowRunState(mgr, 1)).toBeNull();
+      expect(scan).toHaveBeenCalledTimes(1);
+      const parentMtime = statSync(sessDir).mtimeMs;
+      writeState(
+        "sess-g5b",
+        "run-late",
+        { command: "workflow", runId: "run-late", status: "running" },
+        T,
+      );
+      // The run directory already existed, so writing state.json does not
+      // move its parent's mtime. Restore it explicitly for other filesystems.
+      utimesSync(sessDir, parentMtime / 1000, parentMtime / 1000);
+      date.mockReturnValue(now + 251);
+      expect((await resolveWorkflowRunState(mgr, 1))?.runId).toBe("run-late");
+      expect(scan).toHaveBeenCalledTimes(2);
+    } finally {
+      date.mockRestore();
+    }
+  });
+
+  it("invalidates a cached winner when a missing-state run dir is added and then publishes its first marker", async () => {
+    const sessionId = "sess-first-valid";
+    const sessDir = join(delegationsDir, sessionId);
+    writeState(
+      sessionId,
+      "r1",
+      { command: "workflow", runId: "r1", status: "running" },
+      T,
+    );
+    // Keep the parent mtime fixed so only freshness for the run directories
+    // can invalidate the cached r1 result.
+    utimesSync(sessDir, T / 1000, T / 1000);
+    const mgr = fixtureMgr(sessionId);
+    expect((await resolveWorkflowRunState(mgr, 1))?.runId).toBe("r1");
+    expect(scan).toHaveBeenCalledTimes(1);
+    const parentMtime = statSync(sessDir).mtimeMs;
+
+    // r2 appears without state.json. Restoring the parent mtime makes the
+    // old winner-only gate miss the new run directory entirely.
+    const r2Dir = join(sessDir, "r2");
+    mkdirSync(r2Dir, { recursive: true });
+    utimesSync(sessDir, parentMtime / 1000, parentMtime / 1000);
+    expect(statSync(sessDir).mtimeMs).toBe(parentMtime);
+    expect((await resolveWorkflowRunState(mgr, 1))?.runId).toBe("r1");
+    expect(scan).toHaveBeenCalledTimes(2);
+    // An unchanged missing-state candidate stays on the cached-parse path.
+    expect((await resolveWorkflowRunState(mgr, 1))?.runId).toBe("r1");
+    expect(scan).toHaveBeenCalledTimes(2);
+
+    // Publishing r2's first valid marker must now invalidate that scan's
+    // cached r1 result even though the parent mtime is restored again.
+    const r2DirMtime = statSync(r2Dir).mtimeMs;
+    writeState(
+      sessionId,
+      "r2",
+      { command: "workflow", runId: "r2", status: "running" },
+      T + 100_000,
+    );
+    utimesSync(r2Dir, r2DirMtime / 1000, r2DirMtime / 1000);
+    utimesSync(sessDir, parentMtime / 1000, parentMtime / 1000);
+    expect(statSync(sessDir).mtimeMs).toBe(parentMtime);
+    expect((await resolveWorkflowRunState(mgr, 1))?.runId).toBe("r2");
+    expect(scan).toHaveBeenCalledTimes(3);
+  });
+
+  it("invalidates a cached winner when a skipped candidate is atomically replaced with restored mtimes", async () => {
+    const sessionId = "sess-skipped-replacement";
+    const sessDir = join(delegationsDir, sessionId);
+    writeState(
+      sessionId,
+      "r1",
+      { command: "workflow", runId: "r1", status: "running" },
+      T,
+    );
+    // r2 is newer but non-workflow, so the first scan skips it and caches r1.
+    const p2 = writeState(
+      sessionId,
+      "r2",
+      { command: "deep-plan", runId: "r2", status: "running" },
+      T + 100_000,
+    );
+    const r2Dir = join(sessDir, "r2");
+    utimesSync(r2Dir, T / 1000, T / 1000);
+    utimesSync(sessDir, T / 1000, T / 1000);
+    const mgr = fixtureMgr(sessionId);
+    expect((await resolveWorkflowRunState(mgr, 1))?.runId).toBe("r1");
+    expect(scan).toHaveBeenCalledTimes(1);
+    // The unchanged skipped candidate does not force another full scan.
+    expect((await resolveWorkflowRunState(mgr, 1))?.runId).toBe("r1");
+    expect(scan).toHaveBeenCalledTimes(1);
+    const parentMtime = statSync(sessDir).mtimeMs;
+    const r2DirMtime = statSync(r2Dir).mtimeMs;
+
+    const replacement = `${p2}.replacement`;
+    writeFileSync(
+      replacement,
+      JSON.stringify({ command: "workflow", runId: "r2", status: "ok" }),
+    );
+    utimesSync(replacement, (T + 100_000) / 1000, (T + 100_000) / 1000);
+    renameSync(replacement, p2);
+    // Restore the skipped file, its run dir, and the session dir mtimes.
+    // The skipped candidate's inode/ctime freshness must still invalidate r1.
+    utimesSync(p2, (T + 100_000) / 1000, (T + 100_000) / 1000);
+    utimesSync(r2Dir, r2DirMtime / 1000, r2DirMtime / 1000);
+    utimesSync(sessDir, parentMtime / 1000, parentMtime / 1000);
+    expect(statSync(p2).mtimeMs).toBe(T + 100_000);
+    expect(statSync(r2Dir).mtimeMs).toBe(r2DirMtime);
+    expect(statSync(sessDir).mtimeMs).toBe(parentMtime);
+
+    const r2 = await resolveWorkflowRunState(mgr, 1);
+    expect(r2?.runId).toBe("r2");
+    expect(r2?.status).toBe("ok");
+    expect(scan).toHaveBeenCalledTimes(2);
   });
 
   it("a removed dir returns null (stale cache entry dropped); a recreated dir is rescanned fresh", async () => {

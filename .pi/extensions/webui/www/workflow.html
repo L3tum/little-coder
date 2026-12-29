@@ -12,8 +12,9 @@
     external files only, no inline scripts or event handlers (the strict
     CSP in server.mjs forbids them). Layout: columnar auto-arrangement
     (longest-path-depth columns, topological row order — the pure
-    layoutGraph() in workflow.js) rendered as HTML/CSS columns with an
-    SVG wire overlay; the right-hand inspector is per-type (node), per-edge
+    layoutGraph() in workflow.js) used by the Auto layout reset; nodes can
+    be dragged on a pannable/zoomable free-form canvas with an SVG wire
+    overlay; the right-hand inspector is per-type (node), per-edge
     (wire), or workflow-level (args editor, add-node palette, templates).
   -->
     <div id="wfEditor">
@@ -63,19 +64,33 @@
           id="wfSaveBtn"
           type="button"
           title="Validate + save (project scope)"
+          disabled
         >
           Save
+        </button>
+        <button id="wfRunBtn" type="button" title="Run this workflow" disabled>
+          Run
         </button>
         <span id="wfValidateStatus" class="wf-muted" aria-live="polite"></span>
       </div>
       <div id="wfEditorBody">
         <div id="wfGraphArea">
-          <div id="wfNodeColumns"></div>
-          <!-- Wire overlay: a SIBLING of #wfNodeColumns (renderGraph replaces
-             #wfNodeColumns.innerHTML, which would wipe a nested overlay).
-             Wire coordinates are computed relative to the SVG's own
-             bounding box, so the padding offset is irrelevant. -->
-          <svg id="wfWires" xmlns="http://www.w3.org/2000/svg"></svg>
+          <div id="wfGraphViewport">
+            <div id="wfGraphCanvas">
+              <div id="wfNodeColumns"></div>
+              <!-- The SVG is a sibling of #wfNodeColumns because renderGraph
+                   replaces the latter's innerHTML. Both live in the same
+                   transformed canvas, so wires follow drag and zoom. -->
+              <svg id="wfWires" xmlns="http://www.w3.org/2000/svg"></svg>
+            </div>
+          </div>
+          <div id="wfGraphControls">
+            <button id="wfAutoLayoutBtn" type="button">Auto layout</button>
+            <button id="wfZoomOutBtn" type="button" title="Zoom out">−</button>
+            <span id="wfZoomLabel">100%</span>
+            <button id="wfZoomInBtn" type="button" title="Zoom in">+</button>
+          </div>
+          <div id="wfRunStatus" class="wf-muted" aria-live="polite"></div>
         </div>
         <div id="wfInspector"></div>
       </div>

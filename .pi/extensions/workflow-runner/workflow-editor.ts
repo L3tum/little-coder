@@ -87,11 +87,15 @@ import {
   runWorkflowByName,
   workflowGateRefusal,
   workflowRunKey,
+  type WorkflowScope,
 } from "./workflow-gates.js";
 import {
   isDown,
   isEnter,
   isEscape,
+  isGraphToggle,
+  isLeft,
+  isRight,
   isShiftTab,
   isTab,
   isUp,
@@ -117,6 +121,11 @@ import {
   type StatusLevel,
 } from "./workflow-editor-render.js";
 import { FieldSession, type FieldComp } from "./workflow-editor-field.js";
+import {
+  GRAPH_CANVAS_MAX_HEIGHT,
+  GRAPH_CANVAS_MAX_WIDTH,
+  renderWorkflowGraph,
+} from "./workflow-graph.js";
 import { type Row, type RowDocAccess } from "./workflow-editor-rows.js";
 import {
   addArg,
@@ -162,7 +171,7 @@ export interface WorkflowEditorEnv {
   /** Edit-mode inputs (required when phase === "edit"). */
   name?: string;
   doc?: WorkflowDoc;
-  scope?: "project" | "global";
+  scope?: WorkflowScope;
   /** "edit" with a fresh in-memory doc (the new-workflow phases). */
   fresh?: boolean;
 }
@@ -197,12 +206,15 @@ export class WorkflowEditorComponent {
     toolDescription?: string;
   } = {};
   private name = "";
-  private scope: "project" | "global" = "project";
+  private scope: WorkflowScope = "project";
   private doc: WorkflowDoc = {};
   private phase: Phase = "pick";
 
   private listIdx = 0;
   private listScroll = 0;
+  /** View state only: never serialized into the workflow document.  List
+   *  remains the default; graph mode reuses listIdx and the inspector. */
+  private graphMode = false;
   private rows: Row[] = [];
   private rowsDirty = true;
   private focusRow: string | null = null; // row id, null = list pane
@@ -268,7 +280,7 @@ export class WorkflowEditorComponent {
   private listMemo: {
     doc: WorkflowDoc;
     name: string;
-    scope: string;
+    scope: WorkflowScope;
     fresh: boolean;
     entries: ListEntry[];
   } | null = null;
@@ -545,6 +557,7 @@ export class WorkflowEditorComponent {
   }
 
   private refreshRows(): void {
+    this.clampListSelection();
     if (!this.rowsDirty) return;
     this.rows = buildEditorRows({
       phase: this.phase,
@@ -564,6 +577,17 @@ export class WorkflowEditorComponent {
   private rowById(id: string): Row | undefined {
     this.refreshRows();
     return this.rows.find((r) => r.id === id);
+  }
+
+  /** Keep arrow/action selection valid after undo/redo or a structural
+   *  deletion.  The workflow entry always makes this non-empty. */
+  private clampListSelection(): void {
+    const n = this.listEntries().length;
+    if (n === 0) {
+      this.listIdx = 0;
+      return;
+    }
+    this.listIdx = Math.max(0, Math.min(this.listIdx, n - 1));
   }
 
   // -- focus management ------------------------------------------------------
@@ -752,7 +776,8 @@ export class WorkflowEditorComponent {
           // open) — delete exactly that file. Pass it unconditionally:
           // with scope undefined the first disk hit wins, so a
           // malformed same-named project file must not shadow the
-          // governing global file (and vice versa).
+          // governing global file (and vice versa). Explicit bundled scope
+          // is a storage no-op/not-found, so package data is never removed.
           const r = deleteWorkflow(cwd, this.name, this.scope);
           if (!r.ok) {
             this.status(`delete: ${r.error}`, "error");
@@ -1389,7 +1414,9 @@ export class WorkflowEditorComponent {
       this.status(
         existing.scope === "global"
           ? `a global workflow "${name}" already exists — pick a different name (or open the global by name)`
-          : `workflow "${name}" already exists — pick a different name, or trust the project (/trust) to open the existing one`,
+          : existing.scope === "bundled"
+            ? `a bundled workflow "${name}" already exists — pick a different name (bundled files are read-only)`
+            : `workflow "${name}" already exists — pick a different name, or trust the project (/trust) to open the existing one`,
         "error",
       );
       this.requestRender();
@@ -1449,6 +1476,11 @@ export class WorkflowEditorComponent {
       return;
     }
     const scope = r.scope;
+    const refusal = workflowGateRefusal(this.cwd(), name, scope, "open");
+    if (refusal) {
+      this.status(refusal, "warning");
+      return;
+    }
     this.name = name;
     this.scope = scope;
     this.doc = cloneDoc(r.doc);
@@ -1468,22 +1500,25 @@ export class WorkflowEditorComponent {
     this.status(
       scope === "global"
         ? `opened global workflow "${name}"`
-        : `opened "${name}"`,
+        : scope === "bundled"
+          ? `opened bundled workflow "${name}" (read-only; saving creates a project override)`
+          : `opened "${name}"`,
       "info",
     );
     this.requestRender();
   }
 
   private handleListInput(data: string): void {
+    this.clampListSelection();
     const entries = this.listEntries();
     const n = entries.length;
-    if (isUp(data)) {
+    if (isUp(data) || (this.graphMode && isLeft(data))) {
       this.listIdx = (this.listIdx - 1 + n) % n;
       this.rowsDirty = true;
       this.requestRender();
       return;
     }
-    if (isDown(data)) {
+    if (isDown(data) || (this.graphMode && isRight(data))) {
       this.listIdx = (this.listIdx + 1) % n;
       this.rowsDirty = true;
       this.requestRender();
@@ -1509,6 +1544,10 @@ export class WorkflowEditorComponent {
     }
     if (matchesKey(data, "ctrl+y")) {
       this.actRedo();
+      return;
+    }
+    if (isGraphToggle(data)) {
+      this.toggleGraphMode();
       return;
     }
     if (isEscape(data)) {
@@ -1559,6 +1598,17 @@ export class WorkflowEditorComponent {
       default:
         return;
     }
+  }
+
+  private toggleGraphMode(): void {
+    this.graphMode = !this.graphMode;
+    this.status(
+      this.graphMode
+        ? "graph view — ↑↓ select · g list"
+        : "list view — g graph",
+      "info",
+    );
+    this.requestRender();
   }
 
   /** x on a focused arg/case row deletes that; otherwise the selection. */
@@ -1612,7 +1662,10 @@ export class WorkflowEditorComponent {
   }
 
   render(width: number): string[] {
-    this.width = Math.max(40, width);
+    this.width = Math.min(
+      GRAPH_CANVAS_MAX_WIDTH,
+      Math.max(1, Math.floor(width) || 1),
+    );
     const termRows = (() => {
       try {
         return (this.tui.terminal?.rows as number) || 24;
@@ -1620,7 +1673,10 @@ export class WorkflowEditorComponent {
         return 24;
       }
     })();
-    this.height = Math.max(14, termRows);
+    this.height = Math.min(
+      GRAPH_CANVAS_MAX_HEIGHT,
+      Math.max(1, Math.floor(termRows) || 1),
+    );
     // Mirror the original render-time row refresh: rows were rebuilt
     // only when the inspector pane actually rendered (edit phase with
     // no menu/confirm overlay).
@@ -1652,6 +1708,17 @@ export class WorkflowEditorComponent {
       trusted: () => this.isTrusted(),
       pickItems: () => this.pickItems(),
       list: () => this.listEntries(),
+      graphMode: this.graphMode,
+      graph: (w, h) => {
+        const selected = this.listEntries()[this.listIdx];
+        return renderWorkflowGraph(this.doc, w, h, {
+          selectedNode:
+            selected?.kind === "node" ? (selected.id ?? null) : null,
+          selectedEdge:
+            selected?.kind === "edge" ? (selected.idx ?? null) : null,
+          palette: this.p,
+        });
+      },
       pickIdx: this.pickIdx,
       newNamePrompt: promptComp
         ? { render: (w: number) => promptComp.render(w) }

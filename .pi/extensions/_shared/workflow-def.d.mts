@@ -149,31 +149,37 @@ export function joinValue(
 // Storage
 // ---------------------------------------------------------------------------
 
-/** The workflow dirs for a cwd (project / global / test override). */
+/** A workflow storage scope, in resolution precedence order. */
+export type WorkflowScope = "project" | "global" | "bundled";
+
+/** The workflow dirs for a cwd (project / global / bundled / test override). */
 export interface WorkflowDirs {
   project: string;
   global: string;
+  /** Null when bundled is unavailable or disabled by the single-dir override. */
+  bundled: string | null;
   override: string | null;
 }
 export function workflowsDirs(cwd?: string): WorkflowDirs;
-/** List visible workflows (project first-hit-wins over global). Never throws. */
+/** List visible workflows (project → global → bundled). Never throws. */
 export function listWorkflows(
   cwd?: string,
-): { name: string; scope: "project" | "global" }[];
+): { name: string; scope: WorkflowScope }[];
 /**
  * listWorkflows WITH the parsed documents: the same {name, scope}
  * projection as listWorkflows (same order, same labels, including the
  * malformed-project/shadow rules), plus `doc` — the parsed document of
  * the name's governing file, or null when that file is not loadable
- * (malformed project entry with no loadable same-named global). Single
- * pass: every workflow file is read+parsed at most once. Never throws.
+ * (malformed project entry with no loadable same-named global or bundled
+ * file). Single pass: every workflow file is read+parsed at most once. Never
+ * throws.
  */
 export function listWorkflowsWithDocs(cwd?: string): {
   name: string;
-  scope: "project" | "global";
+  scope: WorkflowScope;
   doc: Record<string, unknown> | null;
 }[];
-/** Load one workflow by name (project first-hit-wins), or null. */
+/** Load one workflow by name (project → global → bundled), or null. */
 export function loadWorkflow(
   cwd: string | undefined,
   name: string,
@@ -189,39 +195,40 @@ export function loadWorkflowWithScope(
   name: string,
 ): {
   name: string;
-  scope: "project" | "global";
+  scope: WorkflowScope;
   doc: Record<string, unknown>;
 } | null;
 /**
  * The storage scope loadWorkflow(cwd, name) would resolve `name` from, or
  * null when loadWorkflow would return null. Mirrors loadWorkflow's exact
- * resolution (project first-hit-wins, malformed-file fallthrough).
+ * resolution (project → global → bundled, malformed-file fallthrough).
  */
 export function workflowScope(
   cwd: string | undefined,
   name: string,
-): "project" | "global" | null;
+): WorkflowScope | null;
 /**
- * Save a workflow to a scope ("project" by default, or "global") (atomic).
- * Returns {ok,path|error}.
+ * Save a workflow to a writable scope ("project" by default or "global")
+ * (atomic). An explicit "bundled" save creates a PROJECT override; bundled
+ * files are read-only. Returns {ok,path|error}.
  */
 export function saveWorkflow(
   cwd: string | undefined,
   doc: Record<string, unknown>,
-  scope?: "project" | "global",
+  scope?: WorkflowScope,
 ): { ok: true; path: string } | { ok: false; error: string };
 /**
- * Delete a workflow from the scope loadWorkflow would resolve (project
- * first, then global). With an explicit `scope`, only that scope's file is
- * a candidate (the TUI editor passes it so an UNTRUSTED project deleting a
- * visible GLOBAL workflow never touches a hidden project-scope file of the
- * same name); without it the historical first-hit-wins resolution applies.
- * Never throws.
+ * Delete a workflow from a writable scope (project first, then global).
+ * With an explicit `scope`, only that scope's file is a candidate (the TUI
+ * editor passes it so an UNTRUSTED project deleting a visible GLOBAL
+ * workflow never touches a hidden project-scope file of the same name);
+ * explicit "bundled" is not found. Without it the historical first-hit-wins
+ * resolution applies. Bundled files are never deleted. Never throws.
  */
 export function deleteWorkflow(
   cwd: string | undefined,
   name: string,
-  scope?: "project" | "global",
+  scope?: WorkflowScope,
 ): { ok: true } | { ok: false; error: string };
 
 // ---------------------------------------------------------------------------
