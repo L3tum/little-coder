@@ -375,9 +375,10 @@ export function buildLoopCorrectionMessage(
 
 /**
  * Tier-2 abort reason: the text the child writes on its
- * `loop_guard_abort` line so the PARENT model sees exactly why the child
- * stopped (it rides the delegation result's errorMessage via
- * applyAbortOutcome, and the delegation ledger's error preview from there).
+ * `loop_guard_abort` line on stdout or stderr so the PARENT model sees
+ * exactly why the child stopped (it rides the delegation result's
+ * errorMessage via applyAbortOutcome, and the delegation ledger's error
+ * preview from there).
  */
 export function buildLoopAbortReason(
   period: 1 | 2,

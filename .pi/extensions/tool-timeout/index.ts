@@ -85,13 +85,13 @@ import { humanWaitActiveFor } from "../_shared/human-wait.mjs";
 //
 // Subagent children (LITTLE_CODER_SUBAGENT / PI_SUBAGENT_DEPTH set): before
 // the self-abort, one `{"type":"tool_timeout_abort","reason":...}` line is
-// written synchronously to stdout (the loop-guard `loop_guard_abort`
-// precedent) — the child runs --mode json and the parent's runner-events.js
-// parses the line, forcing the abort outcome WITH the reason so the PARENT
-// model sees exactly why the child stopped ("Subagent was aborted: tool
-// call \"bash\" ran longer than ...") instead of retrying the same hung
-// call blind. Without the line the parent still gets the canonical generic
-// abort outcome (normalizeCompletedResult's self-exited-child branch).
+// written synchronously (the loop-guard `loop_guard_abort` precedent). Pi's
+// non-interactive output guard redirects ordinary stdout writes to stderr,
+// so the parent's runner-events.js consumes the line from either pipe. It
+// forces the abort outcome WITH the reason so the PARENT model sees exactly
+// why the child stopped ("Subagent was aborted: tool call \"bash\" ran
+// longer than ...") instead of retrying the same hung call blind. Without
+// the line the parent still gets the canonical generic abort outcome (normalizeCompletedResult's self-exited-child branch).
 
 const DEFAULT_TIMEOUT_MINUTES = 30;
 const TIMEOUT_ENV = "LITTLE_CODER_TOOL_TIMEOUT_MINUTES";
@@ -224,8 +224,10 @@ export default function (pi: ExtensionAPI) {
       if (isSubagentProcess()) {
         // Child path (loop-guard precedent): the reason must reach the
         // PARENT model, and ExtensionContext.abort takes no reason argument
-        // — so it rides one JSON line on stdout, written synchronously
-        // BEFORE ctx.abort(). Best-effort: a failed write still self-aborts.
+        // — so it rides one JSON line written synchronously BEFORE
+        // ctx.abort(). Pi may redirect that stdout write to stderr in
+        // --mode json; the runner accepts both pipes. Best-effort: a failed
+        // write still self-aborts.
         try {
           process.stdout.write(
             `${JSON.stringify({ type: "tool_timeout_abort", reason })}\n`,

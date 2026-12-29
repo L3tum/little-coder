@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   getResultSummaryText,
+  processPiAbortJsonLine,
   processPiEvent,
   processPiJsonLine,
 } from "../_shared/delegation/runner-events.js";
@@ -298,6 +299,61 @@ describe("tool_timeout_abort", () => {
     );
     expect(result.loopAbortReason).toBe("loop detected: x");
     expect(result.toolTimeoutAbortReason).toBe("tool call x timed out");
+  });
+});
+
+describe("stderr abort side channel", () => {
+  it("accepts only explicit child abort records", () => {
+    const result = runningResult();
+
+    expect(
+      processPiAbortJsonLine(
+        JSON.stringify({
+          type: "tool_timeout_abort",
+          reason: "  tool call bash timed out  ",
+        }),
+        result,
+      ),
+    ).toBe(false);
+    expect(result.toolTimeoutAbortReason).toBe("tool call bash timed out");
+
+    // Ordinary stderr diagnostics and ordinary Pi events must not be
+    // interpreted as child lifecycle events.
+    expect(processPiAbortJsonLine("not json", result)).toBe(false);
+    expect(
+      processPiAbortJsonLine(
+        JSON.stringify({ type: "totally_unknown_type" }),
+        result,
+      ),
+    ).toBe(false);
+    expect(
+      processPiAbortJsonLine(
+        JSON.stringify({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "no" }],
+          },
+        }),
+        result,
+      ),
+    ).toBe(false);
+    expect(result.messages).toHaveLength(0);
+  });
+
+  it("supports every child abort reason type", () => {
+    const result = runningResult();
+    for (const [type, key] of [
+      ["loop_guard_abort", "loopAbortReason"],
+      ["tool_timeout_abort", "toolTimeoutAbortReason"],
+      ["turn_cap_abort", "turnCapAbortReason"],
+    ] as const) {
+      processPiAbortJsonLine(
+        JSON.stringify({ type, reason: " reason " }),
+        result,
+      );
+      expect(result[key]).toBe("reason");
+    }
   });
 });
 

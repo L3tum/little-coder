@@ -42,6 +42,8 @@ export default function (pi: ExtensionAPI) {
         // ExtensionContext.abort has no reason argument. Use the same JSONL
         // side channel as loop-guard/tool-timeout, written before aborting,
         // so the parent can report and classify the turn-cap stop accurately.
+        // Pi's JSON-mode stdout takeover may deliver that write on stderr;
+        // the runner consumes abort records from either pipe.
         try {
           process.stdout.write(
             `${JSON.stringify({ type: "turn_cap_abort", reason })}\n`,

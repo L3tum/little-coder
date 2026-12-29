@@ -1468,7 +1468,7 @@ describe("runAgent streaming update coalescing", () => {
         agentName: "COALESCE-AGENT",
         task: "short task",
       });
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(25);
 
       // The old path would still be waiting for its 2 s agent_end timer.
       expect(child.kill).toHaveBeenCalledWith("SIGTERM");
@@ -2640,6 +2640,95 @@ describe("runAgent tool-timeout abort line (tool_timeout_abort)", () => {
     expect(result.stopReason).toBe("aborted");
     expect(result.errorMessage).toBe(`Subagent was aborted: ${TIMEOUT_REASON}`);
     expect(isResultError(result)).toBe(true);
+  });
+
+  it("reads a fragmented timeout reason from stderr (Pi stdout takeover)", async () => {
+    // Pi's non-interactive output guard redirects extension stdout writes to
+    // stderr. The runner must recognize the side-channel record there too,
+    // including when its JSONL is split across pipe chunks.
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        const staleText = {
+          role: "assistant",
+          content: [{ type: "text", text: "Earlier partial output" }],
+        };
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({ type: "agent_end", messages: [staleText] }) + "\n",
+          ),
+        );
+        child.stderr.emit("data", Buffer.from("ordinary diagnostic\n"));
+        const reasonLine = `${JSON.stringify({
+          type: "tool_timeout_abort",
+          reason: TIMEOUT_REASON,
+        })}\n`;
+        const splitAt = Math.floor(reasonLine.length / 2);
+        child.stderr.emit("data", Buffer.from(reasonLine.slice(0, splitAt)));
+        child.stderr.emit("data", Buffer.from(reasonLine.slice(splitAt)));
+        child.emit("close", 0, null);
+      });
+    };
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "TIMEOUT-AGENT",
+      task: "short task",
+    });
+
+    expect(result.exitCode).toBe(130);
+    expect(result.stopReason).toBe("aborted");
+    expect(result.toolTimeoutAbortReason).toBe(TIMEOUT_REASON);
+    expect(result.errorMessage).toBe(`Subagent was aborted: ${TIMEOUT_REASON}`);
+    expect(result.stderr).toContain("ordinary diagnostic");
+    expect(isResultError(result)).toBe(true);
+  });
+
+  it("drains a timeout reason that arrives with agent_settled", async () => {
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        const staleText = {
+          role: "assistant",
+          content: [{ type: "text", text: "Earlier partial output" }],
+        };
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({ type: "agent_end", messages: [staleText] }) + "\n",
+          ),
+        );
+        child.stdout.emit(
+          "data",
+          Buffer.from(`${JSON.stringify({ type: "agent_settled" })}\n`),
+        );
+        // The reason is written before abort in the child, but independent
+        // pipes can deliver it after the settled event. Deliberately do not
+        // emit close: the bounded drain must still finalize the run.
+        child.stderr.emit(
+          "data",
+          Buffer.from(
+            `late diagnostic\n${JSON.stringify({
+              type: "tool_timeout_abort",
+              reason: TIMEOUT_REASON,
+            })}\n`,
+          ),
+        );
+      });
+    };
+
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "TIMEOUT-AGENT",
+      task: "short task",
+    });
+
+    expect(result.exitCode).toBe(130);
+    expect(result.stopReason).toBe("aborted");
+    expect(result.toolTimeoutAbortReason).toBe(TIMEOUT_REASON);
+    expect(result.errorMessage).toBe(`Subagent was aborted: ${TIMEOUT_REASON}`);
+    expect(result.stderr).toContain("late diagnostic");
   });
 
   it("earlier assistant text (semantic completion) does not mask the timeout abort", async () => {

@@ -47,11 +47,11 @@ import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 //      loop before the next response — lands mid-run)
 //   2nd confirmation → tier 2: stop the run (ctx.abort). In subagent
 //      children (LITTLE_CODER_SUBAGENT=1) one `{"type":"loop_guard_abort",
-//      "reason":...}` line is written to stdout BEFORE the abort — the
-//      child runs --mode json (one JSON object per line) and the parent's
-//      existing lenient line parser picks it up (runner-events.js
-//      "loop_guard_abort"), forcing the abort outcome with the loop reason
-//      so the PARENT model sees exactly why the child stopped.
+//      "reason":...}` line is written BEFORE the abort — the child runs
+//      --mode json and the parent's lenient line parser picks it up from
+//      stdout or stderr (Pi redirects extension stdout writes in that mode)
+//      as runner-events.js "loop_guard_abort", forcing the abort outcome
+//      with the loop reason so the PARENT model sees exactly why it stopped.
 //
 // Off switch (safety valve, not a tuning knob):
 //   little_coder.loop_detection: false   (settings files; project scope is
@@ -245,8 +245,9 @@ export default function (pi: ExtensionAPI) {
     if (process.env.LITTLE_CODER_SUBAGENT === "1") {
       // Child path only: the reason must reach the PARENT model, and
       // ExtensionContext.abort takes no reason argument — so it rides one
-      // JSON line on stdout (the child's --mode json channel the parent
-      // already parses leniently), written synchronously BEFORE ctx.abort().
+      // JSON line on the child's output channel, written synchronously
+      // BEFORE ctx.abort(). Pi redirects stdout to stderr in --mode json;
+      // the parent parses the record from either pipe.
       // Best-effort: if the write ever fails the child still self-aborts,
       // and the parent's normalizeCompletedResult treats a self-exited
       // child whose final turn ended "aborted" as the canonical abort

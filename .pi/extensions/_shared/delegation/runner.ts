@@ -42,7 +42,7 @@ import type { AgentConfig } from "./agents.ts";
 import { findAgentByName } from "./agents.ts";
 import { parseInheritedCliArgs } from "./runner-cli.js";
 import { getMaxQueuedSubagents } from "./settings.js";
-import { processPiJsonLine } from "./runner-events.js";
+import { processPiAbortJsonLine, processPiJsonLine } from "./runner-events.js";
 import {
   type DelegationMode,
   type SingleResult,
@@ -70,6 +70,10 @@ const SIGKILL_TIMEOUT_MS = 5000;
 // agent_settled. Current pi emits agent_settled after the prompt settles,
 // which lets the normal path finish immediately.
 const AGENT_END_GRACE_MS = 2000;
+// stdout and stderr are separate pipes. Once agent_settled arrives, give
+// already-written stderr abort records one short drain window before the
+// print-mode child is finalized; a close event normally wins this race.
+const SETTLED_STDERR_DRAIN_MS = 25;
 const SUBAGENT_DEPTH_ENV = "PI_SUBAGENT_DEPTH";
 const SUBAGENT_MAX_DEPTH_ENV = "PI_SUBAGENT_MAX_DEPTH";
 const SUBAGENT_STACK_ENV = "PI_SUBAGENT_STACK";
@@ -1272,10 +1276,23 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
       proc.stdin!.end();
 
       let buffer = "";
+      // Pi redirects ordinary stdout writes to stderr in JSON/RPC modes.
+      // Abort-reason JSONL can therefore arrive on either pipe; keep a
+      // separate partial-line buffer so diagnostics remain untouched.
+      let stderrBuffer = "";
       let didClose = false;
       let settled = false;
       let abortHandler: (() => void) | undefined;
       let semanticCompletionTimer: NodeJS.Timeout | undefined;
+      let settledDrainTimer: NodeJS.Timeout | undefined;
+      let settledFromAgent = false;
+
+      const clearSettledDrainTimer = () => {
+        if (settledDrainTimer) {
+          clearTimeout(settledDrainTimer);
+          settledDrainTimer = undefined;
+        }
+      };
 
       const clearSemanticCompletionTimer = () => {
         if (semanticCompletionTimer) {
@@ -1306,10 +1323,20 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
         sigkillTimer.unref();
       };
 
+      const flushStderrRemainder = () => {
+        if (!stderrBuffer.trim()) {
+          stderrBuffer = "";
+          return;
+        }
+        processPiAbortJsonLine(stderrBuffer, attemptResult);
+        stderrBuffer = "";
+      };
+
       const finish = (code: number) => {
         if (settled) return;
         settled = true;
         clearSemanticCompletionTimer();
+        clearSettledDrainTimer();
         if (signal && abortHandler) {
           signal.removeEventListener("abort", abortHandler);
         }
@@ -1317,15 +1344,24 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
       };
 
       const finishFromAgentSettled = () => {
-        if (didClose || settled) return;
+        if (didClose || settled || settledDrainTimer) return;
         // agent_settled is emitted after the prompt's finally path, so all
         // agent events have already been written. The print-mode process can
         // still be kept alive by an extension handle; terminate it now rather
         // than adding the full agent_end grace delay to every subagent.
+        settledFromAgent = true;
         clearSemanticCompletionTimer();
         proc.stdout!.removeListener("data", onStdoutData);
-        proc.stderr!.removeListener("data", onStderrData);
-        finish(0);
+        // Do not remove the stderr listener yet: Pi may have redirected the
+        // child's abort-reason write to this pipe, and its final chunks can
+        // arrive just after the settled event on the other pipe.
+        settledDrainTimer = setTimeout(() => {
+          settledDrainTimer = undefined;
+          if (didClose || settled) return;
+          flushStderrRemainder();
+          proc.stderr!.removeListener("data", onStderrData);
+          finish(0);
+        }, SETTLED_STDERR_DRAIN_MS);
         terminateChild();
       };
 
@@ -1340,7 +1376,7 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
 
       const flushBufferedLines = (text: string) => {
         for (const line of text.split(/\r?\n/)) {
-          if (settled) break;
+          if (settled || settledFromAgent) break;
           if (line.trim()) flushLine(line);
         }
       };
@@ -1367,9 +1403,10 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
             buffer = "";
           }
           // Flushing the tail can itself reveal agent_settled; that path has
-          // already finished and terminated the child.
-          if (settled) return;
+          // terminated the child and is draining stderr before finalizing.
+          if (settled || settledFromAgent) return;
           proc.stdout!.removeListener("data", onStdoutData);
+          flushStderrRemainder();
           proc.stderr!.removeListener("data", onStderrData);
           finish(0);
           terminateChild();
@@ -1382,13 +1419,26 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() || "";
         for (const line of lines) {
-          if (settled) break;
+          if (settled || settledFromAgent) break;
           flushLine(line);
         }
       };
 
       const onStderrData = (chunk: Buffer) => {
-        appendStderrTail(stderrTail, chunk.toString());
+        const text = chunk.toString();
+        appendStderrTail(stderrTail, text);
+        stderrBuffer += text;
+        const lines = stderrBuffer.split(/\r?\n/);
+        stderrBuffer = lines.pop() || "";
+        for (const line of lines) {
+          if (line.trim()) processPiAbortJsonLine(line, attemptResult);
+        }
+        // Diagnostics are not necessarily newline-delimited. Bound only the
+        // unterminated remainder; complete abort records above have already
+        // been parsed, even when a chunk is larger than the tail window.
+        if (stderrBuffer.length > SUBAGENT_STDERR_MAX_CHARS) {
+          stderrBuffer = stderrBuffer.slice(-SUBAGENT_STDERR_MAX_CHARS);
+        }
       };
 
       proc.stdout!.on("data", onStdoutData);
@@ -1396,8 +1446,15 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
 
       proc.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
         didClose = true;
+        clearSettledDrainTimer();
+        // The final stderr chunk may not have ended in a newline. It is
+        // still a complete abort record at process close; ordinary stderr
+        // diagnostics remain in the bounded ring above.
+        flushStderrRemainder();
         if (buffer.trim()) flushBufferedLines(buffer);
-        if (signal) {
+        if (settledFromAgent || attemptResult.sawAgentSettled) {
+          finish(0);
+        } else if (signal) {
           const signalNumber = SIGNAL_MAP[signal] ?? 0;
           appendStderr(`Process killed by signal ${signal}.`);
           finish(128 + signalNumber);

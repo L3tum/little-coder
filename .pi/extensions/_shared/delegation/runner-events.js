@@ -176,6 +176,36 @@ export function processPiJsonLine(line, result) {
   return processPiEvent(event, result);
 }
 
+const CHILD_ABORT_EVENT_TYPES = new Set([
+  "loop_guard_abort",
+  "tool_timeout_abort",
+  "turn_cap_abort",
+]);
+
+/**
+ * Parse the child-only abort side channel from stderr.
+ *
+ * Pi takes over process.stdout in non-interactive modes so extension
+ * console/stdout writes cannot corrupt its JSON event stream; those writes
+ * are redirected to stderr. The child extensions therefore emit their abort
+ * reason on stderr when the runner is using --mode json. Keep this parser
+ * separate from the normal event parser: stderr also contains arbitrary
+ * diagnostics, and only the three explicit abort records may affect a result.
+ */
+export function processPiAbortJsonLine(line, result) {
+  if (!line.trim()) return false;
+
+  let event;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    return false;
+  }
+
+  if (!event || !CHILD_ABORT_EVENT_TYPES.has(event.type)) return false;
+  return processPiEvent(event, result);
+}
+
 export function getFinalAssistantText(messages) {
   if (!Array.isArray(messages)) return "";
 

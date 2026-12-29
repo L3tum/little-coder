@@ -38,7 +38,7 @@ export interface SingleResult {
   /** Set when the child's prompt has fully settled (after agent_end). */
   sawAgentSettled?: boolean;
   /**
-   * Set by the child's `loop_guard_abort` stdout line (loop-guard
+   * Set by the child's `loop_guard_abort` output line (loop-guard
    * extension, tier-2 confirmation): the authoritative reason the child
    * self-aborted on a CONFIRMED step loop. Consumed once in
    * runSingleAttempt via applyAbortOutcome — the loop reason is
@@ -48,7 +48,7 @@ export interface SingleResult {
    */
   loopAbortReason?: string;
   /**
-   * Set by the child's `tool_timeout_abort` stdout line (tool-timeout
+   * Set by the child's `tool_timeout_abort` output line (tool-timeout
    * extension): the authoritative reason the child self-aborted because a
    * tool call ran longer than the per-call timeout (default 30 minutes).
    * Consumed once in runSingleAttempt via applyAbortOutcome — like
@@ -59,7 +59,7 @@ export interface SingleResult {
    */
   toolTimeoutAbortReason?: string;
   /**
-   * Set by the child's `turn_cap_abort` stdout line when the turn-cap
+   * Set by the child's `turn_cap_abort` output line when the turn-cap
    * extension exhausts its run ceiling. Like the loop and tool-timeout
    * reasons, this is authoritative: a child that narrated on an earlier
    * turn must still be reported as an aborted, non-complete run.
@@ -188,9 +188,10 @@ export function describeAbortReason(reason: unknown): string | undefined {
  * truth for all abort outcomes: normalizeCompletedResult (parent-side
  * aborts — a pipeline phase-watchdog abort surfaces its reason the same
  * way) and runSingleAttempt when the child self-aborted (the
- * loop_guard_abort / tool_timeout_abort reason lines make the child's guard
- * reason authoritative even if an earlier turn looked semantically complete
- * — the case where the sawAgentEnd clear actually matters).
+ * loop_guard_abort / tool_timeout_abort reason lines (stdout or stderr) make
+ * the child's guard reason authoritative even if an earlier turn looked
+ * semantically complete — the case where the sawAgentEnd clear actually
+ * matters).
  */
 export function applyAbortOutcome(
   result: SingleResult,
