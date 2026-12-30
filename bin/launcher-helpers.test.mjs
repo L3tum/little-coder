@@ -16,6 +16,7 @@ import {
   shouldAppendAgentsMd,
   shouldAppendSystemPrompt,
   isBrandingExtensionPath,
+  isRalphLoopExtensionPath,
   formatLaunchTiming,
   defaultOldSpaceMb,
   resolveMaxOldSpaceMb,
@@ -31,22 +32,28 @@ function makeExt(root, name) {
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
 describe("launcher helpers", () => {
-  it("keeps branding in normal mode and removes it in issue-agent sub-agent mode", () => {
+  it("keeps interactive-only extensions in normal mode and removes them in sub-agent mode", () => {
     const tmp = mkdtempSync(join(tmpdir(), "lc-launcher-test-"));
     try {
       const extDir = join(tmp, ".pi", "extensions");
       makeExt(extDir, "branding");
+      makeExt(extDir, "ralph-loop");
       makeExt(extDir, "issue-agent");
 
       const normal = discoverBundledExtensionArgs(extDir, {
         subagentMode: false,
       });
       expect(normal.join("\n")).toContain("branding/index.ts");
+      expect(normal.join("\n")).toContain("ralph-loop/index.ts");
       expect(normal.join("\n")).toContain("issue-agent/index.ts");
 
       const sub = discoverBundledExtensionArgs(extDir, { subagentMode: true });
       expect(sub.join("\n")).not.toContain("branding/index.ts");
+      expect(sub.join("\n")).not.toContain("ralph-loop/index.ts");
       expect(sub.join("\n")).toContain("issue-agent/index.ts");
+      expect(
+        isRalphLoopExtensionPath("x/.pi/extensions/ralph-loop/index.ts"),
+      ).toBe(true);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

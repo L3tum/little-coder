@@ -70,6 +70,7 @@ import {
 } from "../_shared/delegation-log.js";
 import { harnessIntervention } from "../_shared/intervention.js";
 import {
+  applySubagentOverrides,
   builtInLittleCoderAgents,
   makeFailureResult,
   resolveDelegationDepthConfig,
@@ -106,8 +107,13 @@ export const RALPH_ERROR_CASCADE_LIMIT = 5;
 export const RALPH_MAX_TOTAL_ERROR_NUDGES = 10;
 /** Consecutive evaluator infra failures (strikes) before terminal stop. */
 export const RALPH_MAX_JUDGE_STRIKES = 3;
-/** Default max rounds (the plan cap is 50). */
-export const RALPH_DEFAULT_MAX_ROUNDS = 10;
+/**
+ * Omitted --max-rounds means no round cap. Keep the old export as an
+ * undefined-valued compatibility seam for callers that imported it; the
+ * optional maxRounds representation avoids Infinity leaking into messages
+ * and persisted data.
+ */
+export const RALPH_DEFAULT_MAX_ROUNDS: number | undefined = undefined;
 export const RALPH_MAX_ROUNDS_CAP = 50;
 /** Per-spawn watchdog: evaluator / summarizer. */
 export const RALPH_SPAWN_TIMEOUT_MS = 10 * 60_000;
@@ -158,7 +164,12 @@ export interface RalphRun {
   command: RalphCommand;
   /** Full original command argument (persisted as commandArgs). */
   question: string;
-  maxRounds: number;
+  /** Optional round cap; undefined means continue until another stop path. */
+  maxRounds?: number;
+  /** Per-run model for every Ralph child (overrides subagent settings). */
+  model?: string;
+  /** Evaluator-only model override (wins over model and settings). */
+  evaluatorModel?: string;
   /**
    * IN-MEMORY ONLY — never persisted to the ledger or state.json (see the
    * provenance invariant on runVerify): a persisted shell command is the
@@ -441,7 +452,13 @@ function endRunLedger(
 // ---------------------------------------------------------------------------
 
 function findAgent(name: string): AgentConfig | undefined {
-  return builtInLittleCoderAgents().find((a) => a.name === name);
+  const agent = builtInLittleCoderAgents().find((a) => a.name === name);
+  if (!agent) return undefined;
+  // Ralph spawns children directly through runAgent, bypassing the
+  // subagent tool's normal catalog preparation. Apply the same live
+  // /subagent-model and /subagent-model-all overrides here so the evaluator
+  // (and workers/summarizer) never silently inherit a broken parent model.
+  return applySubagentOverrides([agent])[0];
 }
 
 /**
@@ -461,7 +478,16 @@ export async function spawnRalphAgent(
   outcome: ReturnType<typeof toPhaseOutcome>;
   result: SingleResult;
 }> {
-  const agent = findAgent(agentName);
+  const baseAgent = findAgent(agentName);
+  const agent = baseAgent
+    ? {
+        ...baseAgent,
+        ...(run.model ? { model: run.model } : {}),
+        ...(agentName === "RALPH-EVALUATOR" && run.evaluatorModel
+          ? { model: run.evaluatorModel }
+          : {}),
+      }
+    : undefined;
   const depth = resolveDelegationDepthConfig(pi);
   if (!agent) {
     return {
@@ -745,7 +771,10 @@ async function spawnSummarizer(
 // ---------------------------------------------------------------------------
 
 export interface RalphStartOptions {
-  maxRounds: number;
+  /** Undefined (or Infinity for defensive callers) means no round cap. */
+  maxRounds?: number;
+  model?: string;
+  evaluatorModel?: string;
   verify?: string;
   target?: string;
   fresh: boolean;
@@ -754,8 +783,13 @@ export interface RalphStartOptions {
 export function clampMaxRounds(
   raw: number | undefined,
   ctx?: ExtensionContext,
-): number {
-  if (raw === undefined) return RALPH_DEFAULT_MAX_ROUNDS;
+): number | undefined {
+  // No flag is the normal Ralph loop: keep going until the target or another
+  // terminal safeguard fires. Infinity is accepted defensively for callers
+  // that used an unbounded numeric sentinel before this representation.
+  if (raw === undefined || raw === Number.POSITIVE_INFINITY) {
+    return RALPH_DEFAULT_MAX_ROUNDS;
+  }
   let n = Math.floor(raw);
   if (!Number.isFinite(n) || n < 1) n = 1;
   if (n > RALPH_MAX_ROUNDS_CAP) {
@@ -794,7 +828,9 @@ export function startRalphRun(
     runId: makeRunId(),
     command,
     question,
-    maxRounds: opts.maxRounds,
+    maxRounds: clampMaxRounds(opts.maxRounds, ctx),
+    model: opts.model,
+    evaluatorModel: opts.evaluatorModel,
     verifyCmd: opts.verify,
     target: opts.target,
     fresh: opts.fresh,
@@ -821,10 +857,11 @@ export function startRalphRun(
 
 export function setRalphStatus(ctx: ExtensionContext, run: RalphRun): void {
   const mode = run.fresh ? "fresh" : "in-session";
-  ctx.ui?.setStatus?.(
-    "ralph",
-    `${run.command} round ${run.round}/${run.maxRounds} [${mode}]`,
-  );
+  const round =
+    run.maxRounds === undefined
+      ? `round ${run.round} (unlimited)`
+      : `round ${run.round}/${run.maxRounds}`;
+  ctx.ui?.setStatus?.("ralph", `${run.command} ${round} [${mode}]`);
 }
 
 export function clearRalphStatus(ctx: ExtensionContext): void {
@@ -906,7 +943,7 @@ export function applyVerdict(
       terminalReason: `target met (round ${judgedRound}, ${verdict.via})`,
     };
   }
-  if (judgedRound >= run.maxRounds) {
+  if (run.maxRounds !== undefined && judgedRound >= run.maxRounds) {
     const reason = `max rounds (${run.maxRounds}) reached`;
     return {
       verdict,
@@ -1163,7 +1200,10 @@ export async function runFreshLoop(
     run.command === "ralph-research" ? "RESEARCH" : "EXECUTION";
   const verdicts: string[] = [];
   try {
-    while (run.round <= run.maxRounds && !run.stopRequested) {
+    while (
+      !run.stopRequested &&
+      (run.maxRounds === undefined || run.round <= run.maxRounds)
+    ) {
       setRalphStatus(ctx, run);
       const { outcome } = await spawnRalphAgent(
         run,
@@ -1254,7 +1294,11 @@ export async function runFreshLoop(
       }
       // Continue: run.round already advanced in applyVerdict.
     }
-    if (!run.stopRequested && run.round > run.maxRounds) {
+    if (
+      !run.stopRequested &&
+      run.maxRounds !== undefined &&
+      run.round > run.maxRounds
+    ) {
       // The loop fell off the end (a fail on the final round already
       // returned terminal via applyVerdict, so this is belt-and-braces).
       stopRalphRun(pi, ctx, run, `max rounds (${run.maxRounds}) reached`);

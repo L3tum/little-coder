@@ -325,8 +325,8 @@ Do NOT clean up slop yourself in the main session — after the plan is approved
 //    is capped at 3 rounds, then a final harness-intervention notice and an
 //    exit to manual (the user decides). It is a PROMPT-level loop (the main
 //    agent re-spawns PLAN), and no prompt-level loop in the repo shares a cap
-//    convention — the ralph loop's cap (--max-rounds, default 10, hard cap
-//    50) is harness-driven and does not apply here, and the other finite
+//    convention — the ralph loop's optional cap (--max-rounds, hard cap 50;
+//    uncapped by default) is harness-driven and does not apply here, and the other finite
 //    budgets (token-limit auto-continue, LLM-error steer nudges) are
 //    per-feature constants. 3 rounds is an explicit, documented choice.
 // 2. WRITE → EDIT — a rejected round applies the redraft over the EXISTING

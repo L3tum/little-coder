@@ -6,15 +6,17 @@
  * session_compact cascade handlers. All run state lives in ./run.ts; the
  * message and task contracts in ./contracts.ts.
  *
- * The ralphRoundDone tool is ALWAYS registered (a tool cannot be registered
- * per-session) and is gated in BOTH places:
+ * In the main session the ralphRoundDone tool is registered and gated in
+ * BOTH places:
  *  - the tool_call handler BLOCKS the call when no run is active in THIS
- *    session (the tool is visible to every session in the process, but the
- *    run registry is per-session);
+ *    session (the tool is visible to every main-session context in the
+ *    process, but the run registry is per-session);
  *  - the tool's execute re-checks the active run for the calling session.
- * In child subagent processes (LITTLE_CODER_SUBAGENT / PI_SUBAGENT_DEPTH)
- * the commands refuse to arm and the tool is refused outright — a loop
- * inside a loop is the footgun (the same guard the mode commands use).
+ * Child subagent processes inherit the parent's --extension arguments (the
+ * runner spawns pi directly rather than through the launcher), so this entry
+ * returns before registering ANYTHING when LITTLE_CODER_SUBAGENT /
+ * PI_SUBAGENT_DEPTH is set. In particular ralphRoundDone is never injected
+ * into deep-plan or other child agents; a loop inside a loop is the footgun.
  *
  * /ralph-stop is registered even while no run is active (commands cannot be
  * unregistered) and no-ops with an info notice when nothing is running.
@@ -39,7 +41,7 @@ import {
   stopRalphRun,
   type RalphRun,
 } from "./run.js";
-import type { RalphCommand } from "./contracts.js";
+import { formatRalphMaxRounds, type RalphCommand } from "./contracts.js";
 import { isSubagentProcess } from "../_shared/subagent-process.ts";
 
 // ---------------------------------------------------------------------------
@@ -49,6 +51,10 @@ import { isSubagentProcess } from "../_shared/subagent-process.ts";
 export interface ParsedRalphArgs {
   question: string;
   maxRounds?: number;
+  /** Model for every Ralph child (worker, evaluator, summarizer). */
+  model?: string;
+  /** Evaluator-only override; wins over --model and subagent settings. */
+  evaluatorModel?: string;
   fresh: boolean;
   verify?: string;
   target?: string;
@@ -56,7 +62,8 @@ export interface ParsedRalphArgs {
 
 /**
  * Parse `/ralph-*` arguments:
- *   <question> [--max-rounds N] [--fresh] [--verify CMD] [--target TEXT]
+ *   <question> [--max-rounds N] [--model ID] [--evaluator-model ID]
+ *   [--fresh] [--verify CMD] [--target TEXT]
  * The question is the leading token run (everything before the first
  * `--` flag). --verify / --target take everything up to the next `--`
  * flag (joined with single spaces), so multi-word values work:
@@ -80,6 +87,10 @@ export function parseRalphArgs(
     if (parts.length === 0) {
       throw new Error(`${flag} requires a value`);
     }
+    // The outer for-loop increments i. Leave it on the next flag (or the
+    // final value token) so a flag immediately after --verify/--target/--model
+    // is parsed rather than skipped.
+    i -= 1;
     return parts.join(" ");
   };
   try {
@@ -106,10 +117,29 @@ export function parseRalphArgs(
         }
         out.maxRounds = n;
         i += 1;
+      } else if (t === "--model" || t === "--evaluator-model") {
+        const value = takeValue(t);
+        if (value === undefined || /\s/.test(value)) {
+          throw new Error(`${t} requires one provider/model id`);
+        }
+        if (t === "--model") out.model = value;
+        else out.evaluatorModel = value;
       } else if (t === "--verify") {
         out.verify = takeValue("--verify");
       } else if (t === "--target") {
         out.target = takeValue("--target");
+      } else if (
+        t.startsWith("--model=") ||
+        t.startsWith("--evaluator-model=")
+      ) {
+        const equal = t.indexOf("=");
+        const flag = t.slice(0, equal);
+        const value = t.slice(equal + 1);
+        if (!value || /\s/.test(value)) {
+          throw new Error(`${flag} requires one provider/model id`);
+        }
+        if (flag === "--model") out.model = value;
+        else out.evaluatorModel = value;
       } else if (t.startsWith("--max-rounds=")) {
         const n = Number(t.slice("--max-rounds=".length));
         if (!Number.isInteger(n) || n < 1) {
@@ -118,7 +148,7 @@ export function parseRalphArgs(
         out.maxRounds = n;
       } else {
         throw new Error(
-          `unknown flag "${t}" (expected --max-rounds N, --fresh, --verify CMD, --target TEXT)`,
+          `unknown flag "${t}" (expected --max-rounds N, --model ID, --evaluator-model ID, --fresh, --verify CMD, --target TEXT)`,
         );
       }
     }
@@ -152,7 +182,7 @@ function armRalphRun(
   const parsed = parseRalphArgs(args);
   if ("error" in parsed) {
     ctx.ui?.notify?.(
-      `ralph-loop: ${parsed.error}. Usage: /${command} <question> [--max-rounds N] [--fresh] [--verify CMD] [--target TEXT]`,
+      `ralph-loop: ${parsed.error}. Usage: /${command} <question> [--max-rounds N] [--model ID] [--evaluator-model ID] [--fresh] [--verify CMD] [--target TEXT]`,
       "error",
     );
     return;
@@ -166,6 +196,8 @@ function armRalphRun(
   }
   const run = startRalphRun(pi, ctx, command, parsed.question, {
     maxRounds: clampMaxRounds(parsed.maxRounds, ctx),
+    model: parsed.model,
+    evaluatorModel: parsed.evaluatorModel,
     verify: parsed.verify,
     target: parsed.target,
     fresh: parsed.fresh,
@@ -190,7 +222,7 @@ function armRalphRun(
     // a /ralph-stop checkpoint.
     void runFreshLoop(pi, ctx, run);
     ctx.ui?.notify?.(
-      `ralph-loop [fresh]: /${command} started (${run.maxRounds} rounds) — the harness drives isolated workers; /ralph-stop to stop.`,
+      `ralph-loop [fresh]: /${command} started (${formatRalphMaxRounds(run.maxRounds)} rounds) — the harness drives isolated workers; /ralph-stop to stop.`,
       "info",
     );
   } else {
@@ -208,9 +240,14 @@ function armRalphRun(
 }
 
 export default function ralphLoopExtension(pi: ExtensionAPI): void {
+  // Subagent children inherit the parent's --extension args and bypass the
+  // launcher. Register nothing there: ralphRoundDone (and the interactive
+  // commands) must not leak into deep-plan or any other child agent.
+  if (isSubagentProcess()) return;
+
   pi.registerCommand("ralph-research", {
     description:
-      "Start a ralph research loop: the model researches in rounds, the harness judges each round (verify command and/or an independent evaluator) until the target is met or rounds run out. Flags: --max-rounds N (default 10, cap 50), --fresh (isolated workers), --verify CMD (exit-0 gate), --target TEXT (judge against this). /ralph-stop stops it.",
+      "Start a ralph research loop: the model researches in rounds, the harness judges each round (verify command and/or an independent evaluator) until the target is met or the harness stops the run. Flags: --max-rounds N (optional cap, hard cap 50), --model ID (all Ralph children), --evaluator-model ID (evaluator only), --fresh (isolated workers), --verify CMD (exit-0 gate), --target TEXT (judge against this). /ralph-stop stops it.",
     handler: async (args, ctx) => {
       armRalphRun(pi, ctx, "ralph-research", args);
     },
@@ -218,7 +255,7 @@ export default function ralphLoopExtension(pi: ExtensionAPI): void {
 
   pi.registerCommand("ralph-implement", {
     description:
-      "Start a ralph implementation loop: the model implements in rounds, the harness judges each round (verify command and/or an independent evaluator) until the target is met or rounds run out. Flags: --max-rounds N (default 10, cap 50), --fresh (isolated workers), --verify CMD (exit-0 gate), --target TEXT (judge against this). /ralph-stop stops it.",
+      "Start a ralph implementation loop: the model implements in rounds, the harness judges each round (verify command and/or an independent evaluator) until the target is met or the harness stops the run. Flags: --max-rounds N (optional cap, hard cap 50), --model ID (all Ralph children), --evaluator-model ID (evaluator only), --fresh (isolated workers), --verify CMD (exit-0 gate), --target TEXT (judge against this). /ralph-stop stops it.",
     handler: async (args, ctx) => {
       armRalphRun(pi, ctx, "ralph-implement", args);
     },

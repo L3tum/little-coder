@@ -50,10 +50,13 @@ export function wireLauncherChild(
 /** True when `path` is a bundled branding extension entry point. */
 export function isBrandingExtensionPath(path: string): boolean;
 
+/** True when `path` is the interactive-only ralph-loop entry point. */
+export function isRalphLoopExtensionPath(path: string): boolean;
+
 /**
  * Enumerates bundled `.pi/extensions/<name>/index.ts` entries as
  * `--extension <path>` arg pairs, skipping `_`-prefixed entries and (in
- * subagent mode) the branding extension.
+ * subagent mode) the branding and ralph-loop extensions.
  */
 export function discoverBundledExtensionArgs(
   extDir: string,

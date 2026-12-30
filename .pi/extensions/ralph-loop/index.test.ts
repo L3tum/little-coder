@@ -33,6 +33,8 @@ const runnerState = vi.hoisted(() => ({
   calls: [] as {
     agent: string;
     task: string;
+    /** The resolved child model, including Ralph/settings overrides. */
+    model?: string;
     runOpts: {
       delegationMode: string;
       parentDepth: number;
@@ -92,6 +94,7 @@ vi.mock("../_shared/delegation/runner.js", async (importOriginal) => {
       runnerState.calls.push({
         agent: agentName,
         task: opts.task,
+        model: opts.agents?.[0]?.model,
         runOpts: {
           delegationMode: opts.delegationMode,
           parentDepth: opts.parentDepth,
@@ -204,6 +207,15 @@ async function makePi() {
   return { commands, handlers, events, tools, userMessages, messageOpts, pi };
 }
 
+function writeSubagentModels(models: Record<string, string>): void {
+  const agentDir = join(process.env.HOME as string, ".pi", "agent");
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.writeFileSync(
+    join(agentDir, "settings.json"),
+    JSON.stringify({ little_coder: { subagent_models: models } }),
+  );
+}
+
 function makeCtx(opts: { sessionId?: string; sessionName?: string } = {}) {
   const notifications: { text: string; level?: string }[] = [];
   const statusCalls: { key: string; text: string | undefined }[] = [];
@@ -302,35 +314,18 @@ describe("ralph-loop registration and guards", () => {
     );
   });
 
-  it("refuses both commands in a subagent env (no message, no run, no spawn) and blocks the tool too", async () => {
+  it("registers nothing in a subagent env, so ralphRoundDone cannot leak into children", async () => {
     vi.stubEnv("LITTLE_CODER_SUBAGENT", "1");
-    const { handlers, events, userMessages } = await makePi();
-    const { ctx, notifications } = makeCtx({ sessionId: "s-guard" });
+    const { commands, tools, events, userMessages } = await makePi();
+    const { ctx } = makeCtx({ sessionId: "s-guard" });
 
-    await handlers["ralph-research"]("some question", ctx);
-    await handlers["ralph-implement"]("some task", ctx);
-
+    expect(commands).toEqual([]);
+    expect(tools["ralphRoundDone"]).toBeUndefined();
+    expect(events["tool_call"]).toBeUndefined();
     expect(userMessages).toEqual([]);
     expect(runnerState.calls).toEqual([]);
     const { getActiveRalphRun } = await runModule();
     expect(getActiveRalphRun(ctx.sessionManager)).toBeUndefined();
-    // Both refusals surfaced.
-    expect(
-      notifications.filter((n) => n.text.includes("main-session only")),
-    ).toHaveLength(2);
-    // The tool_call guard blocks the tool in a subagent env too (the child
-    // process must never be able to end a round of the parent's loop).
-    const blocked = events["tool_call"](
-      {
-        type: "tool_call",
-        toolCallId: "c1",
-        toolName: "ralphRoundDone",
-        input: {},
-      },
-      ctx,
-    );
-    expect(blocked).toMatchObject({ block: true });
-    expect(String((blocked as { reason?: string }).reason)).toMatch(/subagent/);
   });
 
   it("blocks ralphRoundDone via the tool_call guard and re-refuses in execute", async () => {
@@ -365,6 +360,122 @@ describe("ralph-loop registration and guards", () => {
 
 // ---------------------------------------------------------------------------
 // 2. In-session start
+// ---------------------------------------------------------------------------
+
+describe("ralph defaults and child model configuration", () => {
+  it("omits the round cap by default and keeps explicit caps finite", async () => {
+    const { clampMaxRounds } = await runModule();
+    expect(clampMaxRounds(undefined)).toBeUndefined();
+    expect(clampMaxRounds(Number.POSITIVE_INFINITY)).toBeUndefined();
+    expect(clampMaxRounds(3)).toBe(3);
+
+    const { handlers, userMessages } = await makePi();
+    const { ctx } = makeCtx({ sessionId: "s-default-cap" });
+    await handlers["ralph-research"]("research without a cap", ctx);
+    const { getActiveRalphRun } = await runModule();
+    const run = getActiveRalphRun(ctx.sessionManager);
+    expect(run?.maxRounds).toBeUndefined();
+    expect(userMessages[0]).toContain("Rounds: unlimited");
+  });
+
+  it("does not stop at the old ten-round default", async () => {
+    runnerState.output["RALPH-EVALUATOR"] = failVerdict("still incomplete");
+    const { handlers, tools } = await makePi();
+    const { ctx } = makeCtx({ sessionId: "s-over-ten" });
+    await handlers["ralph-implement"]("keep going", ctx);
+
+    for (let round = 1; round <= 11; round += 1) {
+      await tools["ralphRoundDone"].execute(
+        `c${round}`,
+        {},
+        undefined,
+        undefined,
+        ctx,
+      );
+    }
+    const { getActiveRalphRun } = await runModule();
+    const run = getActiveRalphRun(ctx.sessionManager);
+    expect(run?.maxRounds).toBeUndefined();
+    expect(run?.round).toBe(12);
+    expect(run?.stopRequested).toBe(false);
+  });
+
+  it("honors /subagent-model settings and per-run evaluator precedence", async () => {
+    writeSubagentModels({
+      "RALPH-EVALUATOR": "settings/evaluator",
+      all: "settings/all",
+      "RALPH-SUMMARIZER": "settings/summarizer",
+    });
+    runnerState.output["RALPH-EVALUATOR"] = passVerdict("ok");
+    const { handlers, tools } = await makePi();
+    const { ctx } = makeCtx({ sessionId: "s-model-settings" });
+    await handlers["ralph-implement"](
+      "task --evaluator-model flag/evaluator --model flag/all",
+      ctx,
+    );
+    await tools["ralphRoundDone"].execute(
+      "model-c1",
+      {},
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    const evaluator = runnerState.calls.find(
+      (call) => call.agent === "RALPH-EVALUATOR",
+    );
+    const summarizer = runnerState.calls.find(
+      (call) => call.agent === "RALPH-SUMMARIZER",
+    );
+    expect(evaluator?.model).toBe("flag/evaluator");
+    expect(summarizer?.model).toBe("flag/all");
+  });
+
+  it("uses named subagent settings before the all fallback", async () => {
+    writeSubagentModels({
+      "RALPH-EVALUATOR": "settings/evaluator",
+      all: "settings/all",
+    });
+    runnerState.output["RALPH-EVALUATOR"] = passVerdict("ok");
+    const { handlers, tools } = await makePi();
+    const { ctx } = makeCtx({ sessionId: "s-model-named" });
+    await handlers["ralph-research"]("research with settings", ctx);
+    await tools["ralphRoundDone"].execute(
+      "model-c2",
+      {},
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(
+      runnerState.calls.find((call) => call.agent === "RALPH-EVALUATOR")?.model,
+    ).toBe("settings/evaluator");
+    expect(
+      runnerState.calls.find((call) => call.agent === "RALPH-SUMMARIZER")
+        ?.model,
+    ).toBe("settings/all");
+  });
+
+  it("parses both model flag spellings without consuming the question", async () => {
+    const { parseRalphArgs } = await import("./index.ts");
+    expect(
+      parseRalphArgs(
+        "fix the parser --model=provider/all --evaluator-model provider/judge --max-rounds=4",
+      ),
+    ).toMatchObject({
+      question: "fix the parser",
+      model: "provider/all",
+      evaluatorModel: "provider/judge",
+      maxRounds: 4,
+    });
+    expect(parseRalphArgs("task --model")).toEqual({
+      error: "--model requires a value",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2b. In-session start (continued)
 // ---------------------------------------------------------------------------
 
 describe("in-session start", () => {
@@ -557,7 +668,9 @@ describe("verdict pipeline (in-session)", () => {
     expect(r1.content[0].text).toContain("FAIL");
     expect(r1.content[0].text).toContain("not done yet");
     // The next-round follow-up is queued (the loop restarts on it).
-    expect(userMessages[userMessages.length - 1]).toContain("round 2 of 10");
+    expect(userMessages[userMessages.length - 1]).toContain(
+      "round 2 (unlimited)",
+    );
 
     const r2 = await tools["ralphRoundDone"].execute(
       "c2",
@@ -567,7 +680,9 @@ describe("verdict pipeline (in-session)", () => {
       ctx,
     );
     expect(r2.content[0].text).toContain("still missing tests");
-    expect(userMessages[userMessages.length - 1]).toContain("round 3 of 10");
+    expect(userMessages[userMessages.length - 1]).toContain(
+      "round 3 (unlimited)",
+    );
 
     const r3 = await tools["ralphRoundDone"].execute(
       "c3",

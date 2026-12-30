@@ -97,10 +97,11 @@ Use `/ralph-research <question>` or `/ralph-implement <task>` to run work as a h
 /ralph-research "Which ORM should this codebase migrate to?" --target "a decision with 3+ named candidates, trade-offs per candidate, and a concrete recommendation with rationale"
 /ralph-implement "Add pagination to the /issues endpoint" --verify "npm test" --target "endpoint returns page/total, tests pass" --max-rounds 15
 /ralph-implement "big task" --fresh   # main agent stays idle; RESEARCH/EXECUTION child runs per round
+/ralph-research "compare the options" --evaluator-model anthropic/claude-sonnet-4
 /ralph-stop
 ```
 
-Flags (`--target` / `--verify` / `--max-rounds`), in-session versus `--fresh` mode, and every stop condition: [docs/ralph-loop.md](./docs/ralph-loop.md).
+Flags (`--target` / `--verify` / `--max-rounds` / `--model` / `--evaluator-model`), in-session versus `--fresh` mode, evaluator-model configuration through `/subagent-model`, and every stop condition: [docs/ralph-loop.md](./docs/ralph-loop.md). With no `--max-rounds`, a Ralph loop has no round cap; it continues until the target is met or a safeguard stops it.
 
 ### Delegation records, crash recovery & timeouts
 

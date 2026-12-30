@@ -164,6 +164,13 @@ export function isBrandingExtensionPath(path) {
   );
 }
 
+/** Ralph is interactive-only; nested launcher children must not load it. */
+export function isRalphLoopExtensionPath(path) {
+  return /(?:^|[/\\])\.pi[/\\]extensions[/\\]ralph-loop[/\\]index\.ts$/.test(
+    path,
+  );
+}
+
 function canonicalInside(root, candidate) {
   try {
     const rootReal = realpathSync(root);
@@ -203,7 +210,12 @@ export function discoverBundledExtensionArgs(
         ? canonicalInside(subdirReal, resolved)
         : null;
       if (!resolvedReal) continue;
-      if (subagentMode && isBrandingExtensionPath(resolvedReal)) continue;
+      if (
+        subagentMode &&
+        (isBrandingExtensionPath(resolvedReal) ||
+          isRalphLoopExtensionPath(resolvedReal))
+      )
+        continue;
       extArgs.push("--extension", resolvedReal);
     } catch {
       // skip unreadable entries
