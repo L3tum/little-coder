@@ -24,9 +24,10 @@ import { lookup } from "node:dns/promises";
  * SSRF guard (Security M3): true when `host` is a local/private address the
  * agent browser must never be pointed at — loopback (127.0.0.0/8, ::1),
  * "this host"/unspecified (0.0.0.0/8, ::), `localhost` and `*.localhost`,
- * link-local (169.254.0.0/16, fe80::/16), or
- * RFC1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), including
- * IPv4-mapped IPv6 forms (`::ffff:127.0.0.1`) and the deprecated
+ * link-local (169.254.0.0/16, fe80::/16), RFC1918
+ * (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), or IPv6 unique-local
+ * addresses (ULA, fc00::/7), including IPv4-mapped IPv6 forms
+ * (`::ffff:127.0.0.1`) and the deprecated
  * IPv4-compatible `::/96` form (`::127.0.0.1`). Called with
  * `new URL(url).hostname` from the BrowserNavigate path, and with every IP
  * a public hostname RESOLVES to (see `resolvedRestrictedIp` below).
@@ -86,6 +87,10 @@ export function isRestrictedLocalAddress(host: string): boolean {
           `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`,
         );
       }
+      // Unique local addresses (RFC 4193): fc00::/7 covers fc00:: through
+      // fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff. The /7 mask is 0xfe00;
+      // checking only fc00::/8 would leave fd00::/8 open.
+      if ((groups[0] & 0xfe00) === 0xfc00) return true;
       // ::1 (loopback), :: (unspecified — "this host"), fe80::/16 (link-local).
       const prefixZero = groups.slice(0, 7).every((g) => g === 0);
       if (prefixZero && groups[7] === 1) return true;
@@ -113,7 +118,9 @@ export function isRestrictedLocalAddress(host: string): boolean {
  * The guard for the AGENT-INITIATED OUTBOUND FETCH tools (webfetch /
  * websearch) — the shared local-address list PLUS CGNAT 100.64.0.0/10.
  *
- * CGNAT is deliberately NOT added to isRestrictedLocalAddress itself:
+ * ULA (fc00::/7) is part of the shared local/private policy above, so both
+ * the browser and the fetch tools reject it. CGNAT is deliberately NOT added
+ * to isRestrictedLocalAddress itself:
  * browser/index.test.ts documents 100.64.0.0/10 as a deliberate allowance
  * of the research browser's policy, and the browser's behavior must not
  * drift. The fetch tools run a strictly-wider policy because 100.64.0.0/10

@@ -685,7 +685,7 @@ describe("acquireSlot / releaseSlot", () => {
     const res = await acquireSlot({ waitMs: 5 });
     expect(res.ok).toBe(true);
     expect(res.slotId).toBeTruthy();
-    expect(res.degraded).toBeUndefined();
+    expect((res as any).degraded as any).toBeUndefined();
     const doc = readState();
     expect(doc.slots.map((s) => (s as any).slotId)).toContain(res.slotId);
     await releaseSlot(res.slotId);

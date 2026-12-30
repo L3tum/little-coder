@@ -42,14 +42,15 @@ export function sanitizeWorkflowName(raw: unknown): string;
 
 /** The template reference context (see workflow-def.mjs renderTemplate). */
 export interface TemplateCtx {
-  args?: Record<string, string>;
-  inputs?: Record<string, string | string[]>;
+  /** Own-key dictionaries; null-prototype objects and malformed values are safe. */
+  args?: Record<string, unknown> | null;
+  inputs?: Record<string, unknown> | null;
   /**
    * Node ids pruned this run (unchosen switch branches — they never ran,
    * so they have no entry in `inputs`). A ref naming a pruned node renders
    * as an empty string; a ref naming nothing in the doc is still an error.
    */
-  pruned?: string[] | Set<string>;
+  pruned?: readonly string[] | Set<string> | null;
   mapMode?: boolean;
   item?: string;
   index?: number;
@@ -68,14 +69,14 @@ export type TemplateRenderResult =
  * still errors.
  */
 export function renderTemplate(
-  template: string,
-  ctx?: TemplateCtx,
+  template: unknown,
+  ctx?: TemplateCtx | null,
 ): TemplateRenderResult;
 /** List the unknown refs in a template (empty when all resolve). */
 export function unknownTemplateRefs(
-  template: string,
-  args: Set<string>,
-  inputs: Set<string>,
+  template: unknown,
+  args: Set<string> | null | undefined,
+  inputs: Set<string> | null | undefined,
   mapMode: boolean,
 ): string[];
 
@@ -95,8 +96,8 @@ export function unknownTemplateRefs(
  * - otherwise → `error` listing the declared arg names + JSON form
  */
 export function parseWorkflowArgs(
-  rawArgs: string | undefined,
-  argNames?: string[],
+  rawArgs: unknown,
+  argNames?: readonly unknown[] | null,
 ): { args: Record<string, string>; error?: string };
 
 // ---------------------------------------------------------------------------
@@ -114,7 +115,7 @@ export type WorkflowValidationResult =
  */
 export function validateWorkflow(
   doc: unknown,
-  limits?: { maxFanOut?: number },
+  limits?: { maxFanOut?: unknown } | null,
 ): WorkflowValidationResult;
 
 /**
@@ -135,14 +136,14 @@ export function desugarIf<T>(doc: T): T;
 // ---------------------------------------------------------------------------
 
 export function splitValue(
-  text: string,
-  delimiter: string,
+  text: unknown,
+  delimiter: unknown,
   trim?: boolean,
   dropEmpty?: boolean,
 ): string[];
 export function joinValue(
   value: string | string[] | unknown,
-  delimiter: string,
+  delimiter: unknown,
 ): string;
 
 // ---------------------------------------------------------------------------

@@ -21,7 +21,10 @@ describe("createRenderScheduler", () => {
     defaultDelayMs = 33,
   ): { scheduler: RenderScheduler; render: ReturnType<typeof vi.fn> } {
     const r = render ?? vi.fn();
-    return { scheduler: createRenderScheduler(r, defaultDelayMs), render: r };
+    return {
+      scheduler: createRenderScheduler(r, defaultDelayMs),
+      render: r,
+    } as any;
   }
 
   it("fires the render once after the default delay", () => {

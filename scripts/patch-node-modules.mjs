@@ -50,14 +50,6 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// File-stub patches: replace entire file contents (no oldText matching needed).
-// These fix .ts source files shipped in node_modules that have missing dev deps,
-// causing tsc errors. TypeScript's skipLibCheck only applies to .d.ts files.
-// (The three plannotator stubs that used to live here — claude-agent-sdk,
-// opencode-sdk, html-to-markdown — are baked into vendor/plannotator as
-// stubbed sources; see vendor/plannotator/VENDORING.md.)
-const FILE_STUBS = [];
-
 const PI_VENDOR_CHUNK_NAME = "chunk-JVUZSMYM.js";
 const PI_VENDOR_PATCH_NAME = "pi bundle: vendored runtime chunk";
 const PI_VENDOR_UPSTREAM_SHA256 =
@@ -931,18 +923,17 @@ export function applyTextPatch(current, patch) {
 }
 
 /**
- * Apply all file-stub and text patches under `root` (default: cwd, i.e. the
+ * Apply all text patches under `root` (default: cwd, i.e. the
  * project root containing node_modules). Failures are collected, not thrown:
  * a stale upstream package (text changed since the patch was written) must
  * not crash postinstall silently — instead every failure is reported.
  *
  * @param {string} [root]
  * @param {Array<{name: string, path: string[], oldText: string, newText: string, alreadyAppliedText?: string[], resolvePath?: (root: string) => string | null, required?: boolean}>} [patches]
- * @param {Array<{name: string, path: string[], content: string}>} [fileStubs]
  * @returns {{ ok: boolean, failed: { name: string, error: Error }[], entries: { name: string, state: string, error?: string }[], summary: Record<string, number> }}
- *   `ok` is true when every patch/stub applied (or was a no-op); `failed`
+ *   `ok` is true when every patch applied (or was a no-op); `failed`
  *   lists `{ name, error }` for each failure. `entries` records the final
- *   state of every patch/stub (applied | no-op | skipped-target |
+ *   state of every patch (applied | no-op | skipped-target |
  *   target-missing | failed) so the postinstall entrypoint can persist the
  *   status for later inspection (see recordPatchStatus); `summary` counts
  *   them by category.
@@ -950,7 +941,6 @@ export function applyTextPatch(current, patch) {
 export function applyPostinstallPatches(
   root = process.cwd(),
   patches = PATCHES,
-  fileStubs = FILE_STUBS,
 ) {
   const failed = [];
   const entries = [];
@@ -990,35 +980,6 @@ export function applyPostinstallPatches(
           "[postinstall] pi bundle vendor sync skipped: pi-coding-agent is not installed",
         );
       }
-    }
-  }
-
-  // Apply full file stubs (e.g. tsc type stubs for generated files)
-  for (const stub of fileStubs) {
-    const file = join(root, ...stub.path);
-    if (!existsSync(file)) {
-      entries.push({ name: stub.name, state: "target-missing" });
-      continue;
-    }
-    const current = readFileSync(file, "utf8");
-    if (current === stub.content) {
-      entries.push({ name: stub.name, state: "no-op" }); // already patched
-      continue;
-    }
-    try {
-      writeFileSync(file, stub.content);
-      console.warn(
-        `[postinstall] stubbed ${stub.path.join("/")} — provider file disabled/stubbed by little-coder postinstall (${stub.name})`,
-      );
-      console.log(`[postinstall] applied file stub: ${stub.name}`);
-      entries.push({ name: stub.name, state: "applied" });
-    } catch (e) {
-      failed.push({ name: stub.name, error: e });
-      entries.push({
-        name: stub.name,
-        state: "failed",
-        error: String(e.message ?? e),
-      });
     }
   }
 

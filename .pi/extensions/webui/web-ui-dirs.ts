@@ -9,7 +9,7 @@
  * addAllowedDir/removeAllowedDir ops), so the whitelist can never drift
  * between the two surfaces.
  */
-import { realpathSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import {
   getAgentDir,
@@ -17,6 +17,7 @@ import {
   updateGlobalSettings,
 } from "../_shared/little-coder-settings.mjs";
 import { expandHome } from "../_shared/webui-state.mjs";
+import { canonicalizePath } from "../_shared/security-policy.mjs";
 
 /** Result of one whitelist mutation. */
 type DirOpResult = { ok: boolean; error?: string };
@@ -60,6 +61,41 @@ function isSystemRoot(real: string): boolean {
   return SYSTEM_ROOTS.has(real);
 }
 
+/** Canonical path used for allowlist identity comparisons. */
+function canonicalDir(dir: string): string | null {
+  if (typeof dir !== "string" || !dir.trim()) return null;
+  try {
+    // Do not path.resolve the raw spelling: link/.. is kernel-ordered.
+    return canonicalizePath(process.cwd(), expandHome(dir));
+  } catch {
+    return null;
+  }
+}
+
+/** Drop non-string entries and canonical duplicates while preserving order. */
+function dedupeEntries(entries: unknown[]): {
+  dirs: string[];
+  changed: boolean;
+} {
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  let changed = false;
+  for (const entry of entries) {
+    if (typeof entry !== "string") {
+      changed = true;
+      continue;
+    }
+    const key = canonicalDir(entry) ?? `raw:${expandHome(entry)}`;
+    if (seen.has(key)) {
+      changed = true;
+      continue;
+    }
+    seen.add(key);
+    dirs.push(entry);
+  }
+  return { dirs, changed: changed || dirs.length !== entries.length };
+}
+
 /** The spawn-whitelist surface shared by /web-ui-dirs and the web-UI server. */
 export interface DirWhitelist {
   add(dir: string): Promise<DirOpResult>;
@@ -72,49 +108,47 @@ export function createDirWhitelist(): DirWhitelist {
     if (typeof dir !== "string" || !dir.trim())
       return { ok: false, error: "path is required" };
     const expanded = expandHome(dir);
-    let real: string;
+    const real = canonicalDir(expanded);
+    if (real === null) {
+      return { ok: false, error: `path does not exist: ${dir}` };
+    }
+    let stats;
     try {
-      real = realpathSync(expanded);
+      stats = statSync(real);
     } catch {
       return { ok: false, error: `path does not exist: ${dir}` };
     }
-    if (!isDir(real)) return { ok: false, error: `not a directory: ${dir}` };
+    if (!stats.isDirectory()) {
+      return { ok: false, error: `not a directory: ${dir}` };
+    }
     if (isSystemRoot(real)) {
       return {
         ok: false,
         error: `refusing to allowlist a system directory: ${real}`,
       };
     }
-    const current = list();
-    if (
-      current.some((d) => {
-        try {
-          return realpathSync(expandHome(d)) === real;
-        } catch {
-          return false;
-        }
-      })
-    ) {
-      return { ok: true };
-    }
     const res = await updateGlobalSettings((doc) => {
       const ns = doc.little_coder as Record<string, unknown> | undefined;
       if (!ns || typeof ns !== "object" || Array.isArray(ns)) {
         // Absent or corrupt namespace: do NOT spread it (an Array would
-        // spread into a nonsense object and clobber the file). A
-        // non-object/array-free namespace is unusable, and `current` is []
-        // in every reachable case of this branch, so replace wholesale.
-        // Persist the RESOLVED path: the read side re-expands entries at
-        // spawn time against a (possibly different) owner's cwd, so a
-        // relative entry would silently change meaning later.
+        // spread into a nonsense object and clobber the file). Persist the
+        // RESOLVED path so later owners cannot change its meaning.
         doc.little_coder = { web_ui_allowed_dirs: [real] };
-      } else {
-        const arr = ns.web_ui_allowed_dirs;
-        ns.web_ui_allowed_dirs = [
-          ...(Array.isArray(arr) ? (arr as string[]) : []),
-          real,
-        ];
+        return;
       }
+      const arr = ns.web_ui_allowed_dirs;
+      const entries = Array.isArray(arr) ? arr : [];
+      // This normalization runs INSIDE updateGlobalSettings' settings lock.
+      // The old unlocked list() pre-check could race with another add and
+      // persist duplicate aliases (including symlink aliases).
+      const normalized = dedupeEntries(entries);
+      const found = normalized.dirs.some((d) => canonicalDir(d) === real);
+      if (found) {
+        if (Array.isArray(arr) && !normalized.changed) return false;
+        ns.web_ui_allowed_dirs = normalized.dirs;
+        return;
+      }
+      ns.web_ui_allowed_dirs = [...normalized.dirs, real];
     });
     return res.ok ? { ok: true } : { ok: false, error: res.error };
   }
@@ -122,13 +156,11 @@ export function createDirWhitelist(): DirWhitelist {
   async function remove(dir: string): Promise<DirOpResult> {
     if (typeof dir !== "string" || !dir.trim())
       return { ok: false, error: "path is required" };
+    const target = canonicalDir(dir);
     const isSame = (d: string): boolean => {
       if (d === dir) return true;
-      try {
-        return realpathSync(expandHome(d)) === realpathSync(expandHome(dir));
-      } catch {
-        return false;
-      }
+      const canonical = canonicalDir(d);
+      return target !== null && canonical === target;
     };
     // Pre-check against an UNLOCKED snapshot: friendly error only. The real
     // index is recomputed INSIDE the mutate closure below — a concurrent
@@ -143,12 +175,16 @@ export function createDirWhitelist(): DirWhitelist {
       if (!ns || typeof ns !== "object" || Array.isArray(ns)) return;
       const arr = ns.web_ui_allowed_dirs;
       if (!Array.isArray(arr)) return;
-      const idx = (arr as unknown[]).findIndex(
-        (d) => typeof d === "string" && isSame(d),
+      const kept = (arr as unknown[]).filter(
+        (d) => typeof d === "string" && !isSame(d),
       );
-      // No match inside the lock (concurrently removed) → no-op success.
-      if (idx < 0) return;
-      (arr as string[]).splice(idx, 1);
+      // Remove EVERY matching duplicate, not just the first array index.
+      // Normalize the survivors in the same locked critical section too.
+      const normalized = dedupeEntries(kept);
+      const changed = kept.length !== arr.length || normalized.changed;
+      // No match and no cleanup inside the lock → no-op success.
+      if (!changed) return false;
+      ns.web_ui_allowed_dirs = normalized.dirs;
     });
     return res.ok ? { ok: true } : { ok: false, error: res.error };
   }
@@ -162,12 +198,4 @@ export function createDirWhitelist(): DirWhitelist {
   }
 
   return { add, remove, list };
-}
-
-function isDir(p: string): boolean {
-  try {
-    return statSync(p).isDirectory();
-  } catch {
-    return false;
-  }
 }

@@ -1,36 +1,17 @@
-"""Tests for gaia_scorer — the GAIA-faithful scorer that gates every
-benchmark number we publish (used by gaia.py and gaia_validate_submission.py).
+"""Regression tests for the official-style GAIA local scorer.
 
-Failure directions are NOT equally costly: a false FAIL hides capability,
-but a false PASS silently INFLATES scores. Tests therefore lean on
-no-inflation regression cases ("1,000" vs "1000", "50%" vs "50", substring
-vs exact match, empty-after-normalization matches).
+The upstream leaderboard scorer (huggingface.co/spaces/gaia-benchmark/
+leaderboard/raw/main/scorer.py) defines the comparability contract:
+  * numbers: strip $ % , and compare floats exactly (no tolerance);
+  * lists: split on , ;, check lengths, and compare positionally;
+  * strings: lowercase, remove all whitespace, and remove punctuation;
+  * list strings preserve punctuation; accents and articles are not removed.
 
-Reference for "faithful" is the official scorer the module docstring cites:
-huggingface.co/spaces/gaia-benchmark/leaderboard (raw scorer.py):
-  * number: strip $ % , then EXACT float compare (no tolerance);
-  * list: split on , ; COMPARE POSITIONALLY (order matters) + length check;
-  * string: lowercase + remove ALL whitespace + punctuation;
-  * NO article removal, NO accent stripping.
-Where this port deviates from the official rules, each test pins the current
-behavior and marks it DEVIATION with its direction (lenient = could inflate;
-strict = can only undercount) so nobody silently worsens the dangerous side.
-
-BUG FOUND AND FIXED here: article+punctuation stripping normalized pure-
-article answers to "", so score("The", "A") returned (True, "string-match")
-and score("!", "  ") matched too — two distinct answers scored correct.
-Fixed in gaia_scorer._match_key (raw-casefold fallback when normalization
-empties); see test_empty_normalized_answers_never_cross_match.
-
-BUGS REPORTED, NOT FIXED (design forks; tightening would silently move
-historical comparability, so the owner must decide):
-  * order-insensitive list compare (official is positional) — tests below;
-  * empty list items dropped (official length-checks => False);
-  * abs tol=1e-6 (official is exact float equality);
-  * accent + article + in-word-whitespace lenience on strings.
-
+The tests retain the local API's strict None/empty, unit/scientific-number,
+and punctuation-only no-cross-match guards in addition to the official rules.
 Run: python3 -m pytest benchmarks/test_gaia_scorer.py -q
 """
+
 from __future__ import annotations
 
 import os
@@ -39,7 +20,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gaia_scorer import extract_final_answer, score  # noqa: E402
+from gaia_scorer import extract_final_answer, score
 
 
 def correct(pred, gold):
@@ -90,7 +71,7 @@ def test_numeric_matches(pred, gold):
         ("5", "-5"),
         ("fifty", "50"),  # words never satisfy the numeric branch
         ("50", "fifty"),  # ... in either direction
-        ("1e3", "1000"),  # scientific notation is NOT parsed as a number
+        ("1e3", "1000"),  # strict local guard: scientific notation is not numeric
         ("5,5", "5"),  # comma-laden pred against a plain numeric gold
         ("1 000", "1000"),  # space thousands separator is not stripped
         ("0x10", "16"),
@@ -102,22 +83,18 @@ def test_numeric_mismatches(pred, gold):
 
 
 def test_percent_and_currency_never_inflate_a_plain_number():
-    # DANGEROUS DIRECTION regression: "50%"/"$50" are NOT plain "50".
-    # The port scores them False; the official scorer (strips $ and %)
-    # would score True — kept strict: undercounting is the safe side, and
-    # loosening would silently inflate past-score comparability.
+    # Retain the local strict unit guard.  Upstream would strip $ and %, but
+    # local scores are explicitly non-comparable because of this guard.
     assert correct("50%", "50") is False
     assert correct("$50", "50") is False
-    # Reverse: a unit-bearing GOLD falls to the string branch, where the
-    # punctuation strip makes bare "50" match "50%" (official agrees).
     assert correct("50", "50%") is True
 
 
-def test_numeric_tolerance_is_absolute_and_tiny():
-    # Port choice (DEVIATION vs official exact float equality) pinned so a
-    # future loosening of tol= is loud: 1e-7 passes, 1e-3 does not.
-    assert correct("5.0000001", "5") is True
+def test_numeric_tolerance_is_exact():
+    # Official GAIA uses == after float normalization, not abs tol=1e-6.
+    assert correct("5.0000001", "5") is False
     assert correct("5.001", "5") is False
+    assert correct("5.0", "5") is True
 
 
 def test_comma_grouped_gold_is_treated_as_a_list_in_both_scorers():
@@ -127,9 +104,8 @@ def test_comma_grouped_gold_is_treated_as_a_list_in_both_scorers():
     assert correct("1000", "1,000") is False
     # ...while an identically-comma'd answer does.
     assert correct("1,000", "1,000") is True
-    # DEVIATION (strict): official compares list float elements by value,
-    # so "01, 2" would match "1, 2" there; the sorted-string port says no.
-    assert correct("01, 2", "1, 2") is False
+    # List elements which are floats are compared by value as well.
+    assert correct("01, 2", "1, 2") is True
 
 
 def test_unicode_digit_numbers():
@@ -146,17 +122,7 @@ def test_unicode_digit_numbers():
         ("A, B", "a, b"),  # case-insensitive items
         ("a; b", "a, b"),  # semicolon separator equals comma
         ("a,b", "a; b"),
-        ("cat, dog", "dog, cat"),
-        # DEVIATION (lenient vs official): lists are compared SORTED, so
-        # order never matters; the official zip compare is positional and
-        # would score this False. Left as-is: re-ordering this port would
-        # silently invalidate historical scores in the other direction.
-        ("b, a", "a, b"),
-        ("U.S.A., UK", "usa, u.k."),  # punctuation stripped from items
-        # DEVIATION (lenient): empty items are dropped, so a trailing
-        # comma is forgiven; officially the length check fails.
-        ("a, b,", "a, b"),
-        ("a,,b", "a, b"),
+        ("a,,b", "a,,b"),  # identical empty items remain significant
     ],
 )
 def test_list_matches(pred, gold):
@@ -171,6 +137,11 @@ def test_list_matches(pred, gold):
         ("a, a", "a, b"),
         ("a, a", "a"),  # duplicates are not collapsed
         ("dog", "cat, dog"),  # substring-of-list is not a match
+        ("cat, dog", "dog, cat"),  # order is significant
+        ("b, a", "a, b"),
+        ("U.S.A., UK", "usa, u.k."),  # list strings preserve punctuation
+        ("a, b,", "a, b"),  # trailing empty item changes the length
+        ("a,,b", "a, b"),  # an empty item is not discarded
     ],
 )
 def test_list_mismatches(pred, gold):
@@ -185,10 +156,7 @@ def test_list_mismatches(pred, gold):
         ("Paris.", "paris"),  # trailing punctuation dropped
         ("New  York", "new york"),  # whitespace collapsed
         ("don't", "dont"),  # apostrophes are punctuation
-        ("cafe", "café"),  # DEVIATION (lenient): accents stripped
-        # DEVIATION (lenient): articles dropped from both sides.
-        ("the answer", "answer"),
-        ("answer", "The Answer"),
+        ("newyork", "new york"),  # all whitespace is removed
         # Uppercase single letter "A" is an article but a legit GAIA
         # answer too — exact equality must survive normalization:
         ("A", "A"),
@@ -207,9 +175,9 @@ def test_string_matches(pred, gold):
         ("Paris, France", "Paris"),  # gold without comma: string compare
         ("the answer is 42", "42"),  # gold numeric: numeric branch
         ("42 apples", "42"),
-        ("newyork", "new york"),
-        # DEVIATION note (strict): officially ALL whitespace is removed,
-        # so "newyork" == "new york" there; stricter here, safe side.
+        ("cafe", "café"),  # accents are not stripped
+        ("the answer", "answer"),  # articles are not removed
+        ("answer", "The Answer"),
         ("New-York City", "new york"),
         ("cat", "cats"),
     ],
@@ -219,18 +187,31 @@ def test_string_mismatches_no_substring_inflation(pred, gold):
 
 
 def test_empty_normalized_answers_never_cross_match():
-    # BUG (fixed): with article+punctuation stripping, "The", "A", "!" all
-    # normalized to "", so DISTINCT answers scored as matches, e.g.
-    #   score("The", "A") -> (True, "string-match")
-    #   score("!", "  ")  -> (True, "string-match")
-    # After the _match_key fix, raw-casefold fallback keeps identical
-    # answers matching but distinct ones never match.
+    # Keep the local no-inflation guard for punctuation-only scalar answers.
+    # Articles are no longer stripped, so "The" and "A" remain distinct;
+    # the raw-casefold fallback also keeps "!" from matching whitespace.
     assert correct("The", "A") is False
     assert correct("An", "the") is False
     assert correct("!", "  ") is False
     assert correct("the, cat", "a, cat") is False  # same via the list branch
     assert correct("A", "A") is True  # the legit case survives
     assert correct("the", "the") is True
+
+
+# ------------------------------------------------ official semantics pins
+def test_official_list_order_empty_items_and_numeric_elements():
+    assert correct("b, a", "a, b") is False
+    assert correct("a, b,", "a, b") is False
+    assert correct("a,,b", "a,,b") is True
+    assert correct("1.0, 2", "1, 2") is True
+    assert correct("1.0000001, 2", "1, 2") is False
+
+
+def test_official_accent_article_and_whitespace_normalization():
+    assert correct("cafe", "café") is False
+    assert correct("the answer", "answer") is False
+    assert correct("answer", "The Answer") is False
+    assert correct("newyork", "new york") is True
 
 
 # ------------------------------------------------- extract_final_answer

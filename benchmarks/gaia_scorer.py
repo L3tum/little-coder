@@ -5,71 +5,96 @@ Port of the normalization + match rules used by the GAIA scorer
 do NOT add homegrown fuzzy matching. If the grader is wrong on a specific
 task, record the raw answer and flag it for manual review rather than
 loosening the scorer.
+
+The requested official branch semantics are implemented below.  The local API
+retains strict guards for None/empty input, punctuation-only scalar strings,
+and unit/scientific-notation numbers; those cases differ from the upstream
+function, so local scores are explicitly marked non-comparable rather than
+being presented as an exact leaderboard reproduction.
 """
+
 from __future__ import annotations
 
 import re
 import string
-import unicodedata
 
-_ARTICLES = {"a", "an", "the"}
+# False because of the deliberate strict guards documented above.  Normal
+# numeric/list/string inputs follow the official rules.
+LOCAL_SCORER_COMPARABLE = False
+
 _NUMBER_RE = re.compile(r"[-+]?\d*\.?\d+")
 
 
-def _strip_accents(s: str) -> str:
-    return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn")
-
-
-def _normalize_text(s: str) -> str:
-    s = _strip_accents(str(s)).lower()
-    # Drop punctuation
-    s = s.translate(str.maketrans("", "", string.punctuation))
-    # Drop articles
-    words = [w for w in s.split() if w not in _ARTICLES]
-    return " ".join(words).strip()
-
-
-def _is_numeric(s: str) -> bool:
-    return bool(_NUMBER_RE.fullmatch(str(s).strip().replace(",", "")))
-
-
-def _match_key(s: str) -> str:
-    """Comparison key for string/list items.
-
-    _normalize_text drops articles and punctuation, so an answer made of
-    only articles/punctuation ("A", "the", "!") normalizes to the empty
-    string — matching those empties would score ANY two of them equal
-    (predicted "The" vs gold "A" => correct): silent false-positive
-    inflation the official gaia-benchmark scorer never exhibits (it does
-    not strip articles at all). When normalization erases everything, fall
-    back to the raw casefold: identical answers still match ("A" == "A"),
-    distinct ones don't ("The" != "A"). Consequence: "the!" no longer
-    matches "the" via the empty route — accepted: the inflation it removes
-    is far more costly than this corner's lenience.
-    """
-    norm = _normalize_text(s)
-    return norm if norm else str(s).casefold().strip()
-
-
-def _to_number(s: str) -> float:
-    return float(str(s).strip().replace(",", ""))
-
-
-def _numeric_match(a: str, b: str, tol: float = 1e-6) -> bool:
+def _normalize_number_str(number_str: str) -> float:
+    """Normalize the local strict numeric form (commas only)."""
+    number_str = str(number_str).strip().replace(",", "")
+    if not _NUMBER_RE.fullmatch(number_str):
+        return float("inf")
     try:
-        return abs(_to_number(a) - _to_number(b)) <= tol
-    except Exception:
+        return float(number_str)
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+def _is_float(element: object) -> bool:
+    # Keep the old strict unit/scientific-notation guards.  In particular,
+    # commas are not removed here: a comma-bearing gold is a list, as upstream.
+    text = str(element).strip()
+    if not _NUMBER_RE.fullmatch(text):
+        return False
+    try:
+        float(text)
+        return True
+    except (TypeError, ValueError):
         return False
 
 
+def _normalize_str(input_str: object, remove_punct: bool = True) -> str:
+    """Official string normalization: remove whitespace, lowercase, punctuation."""
+    no_spaces = re.sub(r"\s", "", str(input_str))
+    if remove_punct:
+        return no_spaces.lower().translate(str.maketrans("", "", string.punctuation))
+    return no_spaces.lower()
+
+
+def _normalize_text(s: str) -> str:
+    return _normalize_str(s)
+
+
+def _match_key(s: str, *, remove_punct: bool = True) -> str:
+    """Return the official comparison key, retaining a strict empty guard.
+
+    The fallback prevents two distinct punctuation-only answers from both
+    becoming the empty string in the scalar string branch.  List items use
+    ``remove_punct=False``, exactly as the official scorer does.
+    """
+    norm = _normalize_str(s, remove_punct=remove_punct)
+    if norm or not remove_punct:
+        return norm
+    return str(s).casefold().strip()
+
+
+def _is_numeric(s: str) -> bool:
+    # Kept as a compatibility alias for callers of the old private helper.
+    return _is_float(s)
+
+
+def _to_number(s: str) -> float:
+    return _normalize_number_str(s)
+
+
+def _numeric_match(a: str, b: str) -> bool:
+    # GAIA uses exact float equality; there is deliberately no tolerance.
+    return _to_number(a) == _to_number(b)
+
+
 def _split_list(s: str) -> list[str]:
-    # GAIA list answers are comma-separated; semicolons appear occasionally
-    parts = re.split(r"[;,]\s*", str(s).strip())
-    return [p.strip() for p in parts if p.strip()]
+    # Preserve empty elements: the official length check makes them significant.
+    return re.split(r"[,;]", str(s))
 
 
 def score(predicted: str, gold: str) -> tuple[bool, str]:
-    """Return (is_correct, reason). Reason helps debug false-fails."""
+    """Return (is_correct, reason) using the official GAIA match branches."""
     if predicted is None:
         return False, "predicted is None"
     if gold is None or gold == "":
@@ -79,21 +104,33 @@ def score(predicted: str, gold: str) -> tuple[bool, str]:
     if not p_raw:
         return False, "predicted is empty"
 
-    # List answers
-    if "," in g_raw or ";" in g_raw:
-        p_list = sorted(_match_key(x) for x in _split_list(p_raw))
-        g_list = sorted(_match_key(x) for x in _split_list(g_raw))
-        if p_list == g_list:
-            return True, "list-match"
-        return False, f"list-mismatch pred={p_list} gold={g_list}"
-
-    # Numeric answers
-    if _is_numeric(g_raw):
-        if _is_numeric(p_raw) and _numeric_match(p_raw, g_raw):
+    # The official scorer detects a numeric gold before checking for lists.
+    if _is_float(g_raw):
+        if _numeric_match(p_raw, g_raw):
             return True, "numeric-match"
         return False, f"numeric-mismatch pred={p_raw} gold={g_raw}"
 
-    # String normalized match
+    # Lists are positional, retain empty items, and compare each element as
+    # either an exact float or a whitespace/case-normalized string.
+    if "," in g_raw or ";" in g_raw:
+        p_list = _split_list(p_raw)
+        g_list = _split_list(g_raw)
+        if len(p_list) != len(g_list):
+            return False, f"list-length-mismatch pred={p_list} gold={g_list}"
+        comparisons = []
+        for p_elem, g_elem in zip(p_list, g_list):
+            if _is_float(g_elem):
+                comparisons.append(_numeric_match(p_elem, g_elem))
+            else:
+                comparisons.append(
+                    _match_key(p_elem, remove_punct=False) == _match_key(g_elem, remove_punct=False)
+                )
+        if all(comparisons):
+            return True, "list-match"
+        return False, f"list-mismatch pred={p_list} gold={g_list}"
+
+    # Scalar string normalization removes all whitespace and punctuation but
+    # does not strip accents or articles.
     p_key, g_key = _match_key(p_raw), _match_key(g_raw)
     if p_key == g_key:
         return True, "string-match"

@@ -83,7 +83,7 @@ describe("workflow-editor-model: node defaults + ids", () => {
   it("numbers further nodes of a type (type2, type3…)", () => {
     let d = addNode(doc(), "code").doc;
     d = addNode(d, "code").doc;
-    expect(Object.keys(d.nodes)).toEqual(["code", "code2"]);
+    expect(Object.keys(d.nodes as any)).toEqual(["code", "code2"]);
   });
 
   it("uniqueNodeId: bare type when free, then type2/type3…", () => {
@@ -124,47 +124,49 @@ describe("workflow-editor-model: node defaults + ids", () => {
     d = addNode(d, "join").doc;
     d = addNode(d, "switch").doc;
     d = addNode(d, "gate").doc;
-    expect(d.nodes.split).toEqual({
+    expect(d.nodes!.split).toEqual({
       type: "split",
       input: "",
       delimiter: "-",
       trim: true,
       dropEmpty: true,
     });
-    expect(d.nodes.join.delimiter).toBe("\n");
-    expect(d.nodes.switch.cases).toEqual([{ label: "default", default: true }]);
-    expect(d.nodes.gate).toEqual({ type: "gate", prompt: "" });
+    expect(d.nodes!.join.delimiter).toBe("\n");
+    expect(d.nodes!.switch.cases).toEqual([
+      { label: "default", default: true },
+    ]);
+    expect(d.nodes!.gate).toEqual({ type: "gate", prompt: "" });
   });
 
   it("uses the web defaults for the new node types (if, action)", () => {
     let d = addNode(doc(), "if").doc;
     d = addNode(d, "action").doc;
     // An `if` starts as a bare predicate-less test — no cases array.
-    expect(d.nodes.if).toEqual({ type: "if", input: "" });
+    expect(d.nodes!.if).toEqual({ type: "if", input: "" });
     // An action defaults to the safest, side-effect-lightest variant.
-    expect(d.nodes.action).toEqual({
+    expect(d.nodes!.action).toEqual({
       type: "action",
       action: "notify",
       message: "",
     });
     // The palette order matches the shared list (both editors read it).
-    expect(Object.keys(d.nodes)).toEqual(["if", "action"]);
+    expect(Object.keys(d.nodes as any)).toEqual(["if", "action"]);
     expect(ACTION_KINDS).toEqual(["notify", "write_file", "plan_phase"]);
   });
 
   it("if predicate: the op picker moves the value, truthiness drops it", () => {
     let d = addNode(doc(), "if").doc;
-    expect(ifPredicateOp(d.nodes.if)).toBe("");
+    expect(ifPredicateOp(d.nodes!.if)).toBe("");
     d = setIfPredicateOp(d, "if", "contains").doc;
-    expect(d.nodes.if).toEqual({ type: "if", input: "", contains: "" });
+    expect(d.nodes!.if).toEqual({ type: "if", input: "", contains: "" });
     d = setIfPredicateValue(d, "if", "TODO").doc;
-    expect(d.nodes.if.contains).toBe("TODO");
+    expect(d.nodes!.if.contains).toBe("TODO");
     // Switching operator MOVES the value (never leaves a second op key).
     d = setIfPredicateOp(d, "if", "matches").doc;
-    expect(d.nodes.if).toEqual({ type: "if", input: "", matches: "TODO" });
+    expect(d.nodes!.if).toEqual({ type: "if", input: "", matches: "TODO" });
     // Truthiness removes the predicate entirely.
     d = setIfPredicateOp(d, "if", "").doc;
-    expect(d.nodes.if).toEqual({ type: "if", input: "" });
+    expect(d.nodes!.if).toEqual({ type: "if", input: "" });
     // Setting a value with no operator selected is a no-op with a reason.
     const r = setIfPredicateValue(d, "if", "x");
     expect(r.changed).toBe(false);
@@ -177,7 +179,7 @@ describe("workflow-editor-model: node defaults + ids", () => {
     d = setNodeField(d, "action", "path", "plans/x.md").doc;
     d = setNodeField(d, "action", "content", "{{writer}}").doc;
     d = setNodeField(d, "action", "op", "exit").doc;
-    expect(d.nodes.action).toEqual({
+    expect(d.nodes!.action).toEqual({
       type: "action",
       action: "write_file",
       message: "",
@@ -225,17 +227,17 @@ describe("workflow-editor-model: renameNode (web rename semantics)", () => {
     const r = renameNode(start, "b", "bee");
     expect(r.changed).toBe(true);
     const d = r.doc;
-    expect(d.nodes.bee).toBeTruthy();
-    expect(d.nodes.b).toBeUndefined();
+    expect(d.nodes!.bee).toBeTruthy();
+    expect(d.nodes!.b).toBeUndefined();
     expect(d.edges).toEqual([
       { from: "a", to: "bee" },
       { from: "a", to: "c" },
       { from: "bee", to: "g" },
     ]);
-    expect(d.nodes.c.input).toBe("a");
+    expect(d.nodes!.c.input).toBe("a");
     // {{b}} → {{bee}} but {{ab}} untouched (braces are the word boundary)
-    expect(d.nodes.a.task).toBe("review {{bee}} and {{ab}}-x");
-    expect(d.nodes.g.prompt).toBe("ok {{bee}}");
+    expect(d.nodes!.a.task).toBe("review {{bee}} and {{ab}}-x");
+    expect(d.nodes!.g.prompt).toBe("ok {{bee}}");
   });
 
   it("parity: rewrites every template field, exact split/join inputs, and whitespace refs", () => {
@@ -277,21 +279,21 @@ describe("workflow-editor-model: renameNode (web rename semantics)", () => {
     const r = renameNode(start, "old", "new");
     expect(r.changed).toBe(true);
     const nodes = r.doc.nodes;
-    expect(nodes.split.input).toBe("new");
-    expect(nodes.join.input).toBe("new");
-    expect(nodes.sub.task).toBe(
+    expect(nodes!.split.input).toBe("new");
+    expect(nodes!.join.input).toBe("new");
+    expect(nodes!.sub.task).toBe(
       "{{new}} / {{ new }} / {{old2}} / {{args.old}}",
     );
-    expect(nodes.sw.input).toBe("{{ new }} + {{new}} + {{args.old}}");
-    expect(nodes.iff.input).toBe("{{ new }}");
-    expect(nodes.gate.prompt).toBe("approve {{ new }}");
-    expect(nodes.notify.message).toBe("{{new}} / {{ args.old }}");
-    expect(nodes.write.content).toBe("{{ new }} / {{args.old}}");
+    expect(nodes!.sw.input).toBe("{{ new }} + {{new}} + {{args.old}}");
+    expect(nodes!.iff.input).toBe("{{ new }}");
+    expect(nodes!.gate.prompt).toBe("approve {{ new }}");
+    expect(nodes!.notify.message).toBe("{{new}} / {{ args.old }}");
+    expect(nodes!.write.content).toBe("{{ new }} / {{args.old}}");
     // Literal paths, inactive action variants, and code bodies are not templates.
-    expect(nodes.write.path).toBe("{{old}}");
-    expect(nodes.plan.message).toBe("{{old}}");
-    expect(nodes.plan.content).toBe("{{old}}");
-    expect(nodes.new.code).toBe("{{old}} {{ args.old }}");
+    expect(nodes!.write.path).toBe("{{old}}");
+    expect(nodes!.plan.message).toBe("{{old}}");
+    expect(nodes!.plan.content).toBe("{{old}}");
+    expect(nodes!.new.code).toBe("{{old}} {{ args.old }}");
   });
 
   it("never rewrites code bodies ({{oldId}} stays verbatim)", () => {
@@ -307,10 +309,10 @@ describe("workflow-editor-model: renameNode (web rename semantics)", () => {
     const r = renameNode(start, "a", "b");
     expect(r.changed).toBe(true);
     const d = r.doc;
-    expect(d.nodes.a).toBeUndefined();
-    expect(d.nodes.b).toBeTruthy();
-    expect(d.nodes.b.code).toBe(code); // code body byte-identical
-    expect(d.nodes.s.task).toBe("run {{b}} and {{ab}}-x");
+    expect(d.nodes!.a).toBeUndefined();
+    expect(d.nodes!.b).toBeTruthy();
+    expect(d.nodes!.b.code).toBe(code); // code body byte-identical
+    expect(d.nodes!.s.task).toBe("run {{b}} and {{ab}}-x");
   });
 
   it("rejects a taken target id (doc unchanged)", () => {
@@ -321,7 +323,7 @@ describe("workflow-editor-model: renameNode (web rename semantics)", () => {
     const r = renameNode(start, "a", "b");
     expect(r.changed).toBe(false);
     expect(r.error).toMatch(/already exists/);
-    expect(r.doc.nodes.a).toBeTruthy();
+    expect(r.doc.nodes!.a).toBeTruthy();
   });
 
   it("blank or unchanged ids are no-ops", () => {
@@ -392,12 +394,12 @@ describe("workflow-editor-model: edges", () => {
       c: { type: "code", code: "" },
     });
     const r1 = addEdge(start, "s", "a");
-    expect(r1.doc.edges[0]).toEqual({ from: "s", to: "a", label: "default" });
+    expect(r1.doc.edges![0]).toEqual({ from: "s", to: "a", label: "default" });
     const r2 = addEdge(r1.doc, "s", "b");
-    expect(r2.doc.edges[1]).toEqual({ from: "s", to: "b", label: "alpha" });
+    expect(r2.doc.edges![1]).toEqual({ from: "s", to: "b", label: "alpha" });
     // all cases wired → falls back to the first case label
     const r3 = addEdge(r2.doc, "s", "c");
-    expect(r3.doc.edges[2]).toEqual({ from: "s", to: "c", label: "default" });
+    expect(r3.doc.edges![2]).toEqual({ from: "s", to: "c", label: "default" });
     // same label+target is a duplicate
     expect(addEdge(r3.doc, "s", "c").changed).toBe(false);
   });
@@ -426,9 +428,9 @@ describe("workflow-editor-model: edges", () => {
       [{ from: "a", to: "b", kind: "map", limit: 4 }],
     );
     const r = setEdgeKind(start, 0, "normal");
-    expect(r.doc.edges[0]).toEqual({ from: "a", to: "b", kind: "normal" });
+    expect(r.doc.edges![0]).toEqual({ from: "a", to: "b", kind: "normal" });
     const back = setEdgeKind(r.doc, 0, "map");
-    expect(back.doc.edges[0].limit).toBeUndefined();
+    expect(back.doc.edges![0].limit).toBeUndefined();
   });
 
   it('setEdgeLimit: int ≥ 1 sets ("12.5" → 12 truncation), 0/negative/NaN clears', () => {
@@ -439,12 +441,12 @@ describe("workflow-editor-model: edges", () => {
       },
       [{ from: "a", to: "b", kind: "map", limit: 4 }],
     );
-    expect(setEdgeLimit(start, 0, "12").doc.edges[0].limit).toBe(12);
-    expect(setEdgeLimit(start, 0, "12.5").doc.edges[0].limit).toBe(12); // parseInt truncates
-    expect(setEdgeLimit(start, 0, "0").doc.edges[0].limit).toBeUndefined();
-    expect(setEdgeLimit(start, 0, "-5").doc.edges[0].limit).toBeUndefined();
-    expect(setEdgeLimit(start, 0, "abc").doc.edges[0].limit).toBeUndefined();
-    expect(setEdgeLimit(start, 0, "").doc.edges[0].limit).toBeUndefined();
+    expect(setEdgeLimit(start, 0, "12").doc.edges![0].limit).toBe(12);
+    expect(setEdgeLimit(start, 0, "12.5").doc.edges![0].limit).toBe(12); // parseInt truncates
+    expect(setEdgeLimit(start, 0, "0").doc.edges![0].limit).toBeUndefined();
+    expect(setEdgeLimit(start, 0, "-5").doc.edges![0].limit).toBeUndefined();
+    expect(setEdgeLimit(start, 0, "abc").doc.edges![0].limit).toBeUndefined();
+    expect(setEdgeLimit(start, 0, "").doc.edges![0].limit).toBeUndefined();
     expect(setEdgeLimit(start, 0, "abc").error).toBeUndefined();
   });
 
@@ -463,8 +465,8 @@ describe("workflow-editor-model: edges", () => {
       },
       [{ from: "s", to: "t", label: "a" }],
     );
-    expect(setEdgeLabel(start, 0, "  b  ").doc.edges[0].label).toBe("b");
-    expect(setEdgeLabel(start, 0, "   ").doc.edges[0].label).toBeUndefined();
+    expect(setEdgeLabel(start, 0, "  b  ").doc.edges![0].label).toBe("b");
+    expect(setEdgeLabel(start, 0, "   ").doc.edges![0].label).toBeUndefined();
   });
 
   it("deleteEdge removes by index; deleteNode removes touching edges", () => {
@@ -478,7 +480,7 @@ describe("workflow-editor-model: edges", () => {
     expect(deleteEdge(start, 0).doc.edges).toEqual([]);
     expect(deleteEdge(start, 5).error).toMatch(/no such edge/);
     const r = deleteNode(start, "a");
-    expect(r.doc.nodes.a).toBeUndefined();
+    expect(r.doc.nodes!.a).toBeUndefined();
     expect(r.doc.edges).toEqual([]);
   });
 });
@@ -489,10 +491,10 @@ describe("workflow-editor-model: node fields + switch cases", () => {
       a: { type: "split", input: "", delimiter: "-" },
     });
     expect(
-      setNodeField(start, "a", "delimiter", ",").doc.nodes.a.delimiter,
+      setNodeField(start, "a", "delimiter", ",").doc.nodes!.a.delimiter,
     ).toBe(",");
-    expect(setNodeField(start, "a", "trim", true).doc.nodes.a.trim).toBe(true);
-    expect(setNodeField(start, "a", "trim", false).doc.nodes.a.trim).toBe(
+    expect(setNodeField(start, "a", "trim", true).doc.nodes!.a.trim).toBe(true);
+    expect(setNodeField(start, "a", "trim", false).doc.nodes!.a.trim).toBe(
       false,
     );
     expect(setNodeField(start, "a", "hack", "1").error).toMatch(
@@ -527,22 +529,22 @@ describe("workflow-editor-model: node fields + switch cases", () => {
       0,
       "contains",
     );
-    expect(r.doc.nodes.s.cases[0]).toEqual({ label: "a", contains: "x" });
+    expect(r.doc.nodes!.s.cases![0]).toEqual({ label: "a", contains: "x" });
     const r2 = setSwitchCaseOp(r.doc, "s", 0, "default");
-    expect(r2.doc.nodes.s.cases[0]).toEqual({ label: "a", default: true });
+    expect(r2.doc.nodes!.s.cases![0]).toEqual({ label: "a", default: true });
     const r3 = setSwitchCaseOp(r2.doc, "s", 0, "matches");
-    expect(r3.doc.nodes.s.cases[0]).toEqual({ label: "a", matches: "" });
+    expect(r3.doc.nodes!.s.cases![0]).toEqual({ label: "a", matches: "" });
   });
 
   it("setSwitchCaseValue is ignored for default cases", () => {
     const d = switchDoc({ label: "a", default: true });
-    expect(setSwitchCaseValue(d, "s", 0, "x").doc.nodes.s.cases[0]).toEqual({
+    expect(setSwitchCaseValue(d, "s", 0, "x").doc.nodes!.s.cases![0]).toEqual({
       label: "a",
       default: true,
     });
     const d2 = switchDoc({ label: "a", equals: "" });
     expect(
-      setSwitchCaseValue(d2, "s", 0, "x").doc.nodes.s.cases[0].equals,
+      setSwitchCaseValue(d2, "s", 0, "x").doc.nodes!.s.cases![0].equals,
     ).toBe("x");
   });
 
@@ -569,30 +571,30 @@ describe("workflow-editor-model: node fields + switch cases", () => {
       /already in use/,
     );
     const r = setSwitchCaseLabel(start, "s", 0, "zeta");
-    expect(r.doc.nodes.s.cases[0].label).toBe("zeta");
-    expect(r.doc.edges[0].label).toBe("zeta");
-    expect(r.doc.edges[1].label).toBe("b");
+    expect(r.doc.nodes!.s.cases![0].label).toBe("zeta");
+    expect(r.doc.edges![0].label).toBe("zeta");
+    expect(r.doc.edges![1].label).toBe("b");
   });
 
   it("addSwitchCase picks the next free caseN; remove/move behave", () => {
     let d = switchDoc({ label: "default", default: true });
     d = addSwitchCase(d, "s").doc;
     d = addSwitchCase(d, "s").doc;
-    expect(d.nodes.s.cases.map((c: any) => c.label)).toEqual([
+    expect(d.nodes!.s.cases!.map((c: any) => c.label)).toEqual([
       "default",
       "case2",
       "case3",
     ]);
-    expect(d.nodes.s.cases[1]).toEqual({ label: "case2", equals: "" });
+    expect(d.nodes!.s.cases![1]).toEqual({ label: "case2", equals: "" });
     const moved = moveSwitchCase(d, "s", 2, -1);
-    expect(moved.doc.nodes.s.cases.map((c: any) => c.label)).toEqual([
+    expect(moved.doc.nodes!.s.cases!.map((c: any) => c.label)).toEqual([
       "default",
       "case3",
       "case2",
     ]);
     expect(moveSwitchCase(d, "s", 0, -1).error).toMatch(/list end/);
     const removed = removeSwitchCase(d, "s", 1);
-    expect(removed.doc.nodes.s.cases.length).toBe(2);
+    expect(removed.doc.nodes!.s.cases!.length).toBe(2);
   });
 });
 
@@ -600,10 +602,10 @@ describe("workflow-editor-model: args + bindings", () => {
   it("addArg picks arg, arg2, …; removeArg removes", () => {
     let d = addArg(doc()).doc;
     d = addArg(d).doc;
-    expect(Object.keys(d.args)).toEqual(["arg", "arg2"]);
-    expect(d.args.arg).toEqual({ type: "string", required: false });
+    expect(Object.keys(d.args as any)).toEqual(["arg", "arg2"]);
+    expect(d.args!.arg).toEqual({ type: "string", required: false });
     d = removeArg(d, "arg").doc;
-    expect(Object.keys(d.args)).toEqual(["arg2"]);
+    expect(Object.keys(d.args as any)).toEqual(["arg2"]);
   });
 
   it("renameArg re-keys (collision overwrites, web semantics)", () => {
@@ -611,12 +613,12 @@ describe("workflow-editor-model: args + bindings", () => {
       old: { type: "string", required: true, default: "d" },
     });
     const r = renameArg(start, "old", "fresh");
-    expect(r.doc.args.fresh).toEqual({
+    expect(r.doc.args!.fresh).toEqual({
       type: "string",
       required: true,
       default: "d",
     });
-    expect(r.doc.args.old).toBeUndefined();
+    expect(r.doc.args!.old).toBeUndefined();
     expect(renameArg(start, "old", "  ").changed).toBe(false);
   });
 
@@ -657,20 +659,20 @@ describe("workflow-editor-model: args + bindings", () => {
     );
     const r = renameArg(start, "old", "fresh");
     expect(r.changed).toBe(true);
-    expect(r.doc.args.old).toBeUndefined();
-    expect(r.doc.args.fresh).toBeTruthy();
+    expect(r.doc.args!.old).toBeUndefined();
+    expect(r.doc.args!.fresh).toBeTruthy();
     const nodes = r.doc.nodes;
-    expect(nodes.sub.task).toBe(
+    expect(nodes!.sub.task).toBe(
       "{{args.fresh}} / {{ args.fresh }} / {{args.other}} / {{old}}",
     );
-    expect(nodes.split.input).toBe("old");
-    expect(nodes.sw.input).toBe("{{ args.fresh }} / {{args.fresh}}");
-    expect(nodes.iff.input).toBe("{{args.fresh}}");
-    expect(nodes.gate.prompt).toBe("{{ args.fresh }}");
-    expect(nodes.notify.message).toBe("{{args.fresh}} / {{ args.fresh }}");
-    expect(nodes.write.content).toBe("{{ args.fresh }} / {{args.fresh}}");
-    expect(nodes.write.path).toBe("{{args.old}}");
-    expect(nodes.old.code).toBe("{{args.old}}");
+    expect(nodes!.split.input).toBe("old");
+    expect(nodes!.sw.input).toBe("{{ args.fresh }} / {{args.fresh}}");
+    expect(nodes!.iff.input).toBe("{{args.fresh}}");
+    expect(nodes!.gate.prompt).toBe("{{ args.fresh }}");
+    expect(nodes!.notify.message).toBe("{{args.fresh}} / {{ args.fresh }}");
+    expect(nodes!.write.content).toBe("{{ args.fresh }} / {{args.fresh}}");
+    expect(nodes!.write.path).toBe("{{args.old}}");
+    expect(nodes!.old.code).toBe("{{args.old}}");
   });
 
   it("renameArg with an absent source key fails (no bare arg created)", () => {
@@ -681,7 +683,7 @@ describe("workflow-editor-model: args + bindings", () => {
     expect(r.changed).toBe(false);
     expect(r.error).toMatch(/no such arg/);
     expect(r.doc).toEqual(start); // doc unchanged
-    expect(r.doc.args.fresh).toBeUndefined(); // no new key created
+    expect(r.doc.args!.fresh).toBeUndefined(); // no new key created
   });
 
   it("renameArg supports __proto__ keys without prototype loss", () => {
@@ -710,11 +712,11 @@ describe("workflow-editor-model: args + bindings", () => {
       msg: { type: "string", default: "x", description: "hi", required: false },
     });
     d = setArgField(d, "msg", "default", "").doc;
-    expect(d.args.msg.default).toBeUndefined();
+    expect(d.args!.msg.default).toBeUndefined();
     d = setArgField(d, "msg", "description", "  ").doc;
-    expect(d.args.msg.description).toBeUndefined();
+    expect(d.args!.msg.description).toBeUndefined();
     d = setArgField(d, "msg", "required", true).doc;
-    expect(d.args.msg.required).toBe(true);
+    expect(d.args!.msg.required).toBe(true);
   });
 
   it("setDescription + setBindingField (blank clears the binding)", () => {
@@ -750,7 +752,7 @@ describe("workflow-editor-model: EditorHistory (web WfHistory port)", () => {
     h.commit(d3);
     const u1 = h.undo();
     expect(u1).toEqual(d2);
-    u1!.nodes.a.code = "mutated";
+    u1!.nodes!.a.code = "mutated";
     expect(h.undo()).toEqual(doc()); // u2
     const r = h.redo();
     expect(r).toEqual(d2);
@@ -821,8 +823,8 @@ describe("workflow-editor-model: EditorHistory (web WfHistory port)", () => {
       { from: "a", to: "a" },
     ]);
     const c = cloneDoc(start);
-    c.nodes.a.code = "zz";
-    expect(start.nodes.a.code).toBe("");
+    c.nodes!.a.code = "zz";
+    expect(start.nodes!.a.code).toBe("");
   });
 });
 

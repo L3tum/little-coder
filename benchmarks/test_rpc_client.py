@@ -1,32 +1,35 @@
 """Light tests for rpc_client.PiRpc.
 
-These exercise startup + RPC round-trips but don't require a live LLM —
-they use pi's built-in get_state command, which responds without hitting
-the provider.
+The live get_state test is an integration test and is skipped when pi is
+unavailable.  The propagation and remaining RPC tests use mocks and run
+without a pi installation or a live LLM.
 
 Run with:
     python -m pytest benchmarks/test_rpc_client.py -v
 """
+
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import threading
 import uuid
+from collections import deque
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from rpc_client import REPO_ROOT, TB_SHELL_PREFIX, PiRpc, _extension_paths  # noqa: E402
+from rpc_client import REPO_ROOT, TB_SHELL_PREFIX, PiRpc, _extension_paths
 
 PI_BIN = REPO_ROOT / "node_modules" / ".bin" / "pi"
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(scope="module")
 def _skip_if_no_pi():
     if not PI_BIN.exists():
         pytest.skip(f"pi CLI not installed at {PI_BIN} — run `npm install`")
@@ -40,6 +43,7 @@ def test_extension_enumeration_finds_scaffold():
         assert required in names, f"missing required extension: {required}"
 
 
+@pytest.mark.usefixtures("_skip_if_no_pi")
 def test_rpc_get_state_from_arbitrary_cwd(tmp_path):
     """PiRpc should work from any cwd, not just the repo root."""
     rpc = PiRpc(model="llamacpp/qwen3.6-35b-a3b", cwd=str(tmp_path))
@@ -56,37 +60,74 @@ def test_rpc_get_state_from_arbitrary_cwd(tmp_path):
         rpc.close(timeout=3)
 
 
+def _mock_pi_rpc(tmp_path: Path, **kwargs):
+    """Construct PiRpc without starting a real pi process or reader threads."""
+    pi_bin = tmp_path / "pi"
+    pi_bin.touch()
+    process = MagicMock()
+    process.stdin = io.StringIO()
+    process.stdout = io.StringIO("")
+    process.stderr = io.StringIO("")
+    process.wait.return_value = 0
+    with (
+        patch("rpc_client.PI_BIN", pi_bin),
+        patch("rpc_client.subprocess.Popen", return_value=process) as popen,
+        patch("rpc_client.threading.Thread"),
+    ):
+        rpc = PiRpc(model="test-model", cwd=str(tmp_path), **kwargs)
+    return rpc, popen
+
+
+def _expected_pi_argv(
+    pi_bin: Path, model: str, allowed_tools: list[str] | None = None
+) -> list[str]:
+    cmd = [str(pi_bin), "--mode", "rpc", "--no-session", "--model", model]
+    for extension in _extension_paths():
+        cmd.extend(["-e", extension])
+    if allowed_tools:
+        cmd.extend(["--tools", ",".join(allowed_tools)])
+    agents_md = REPO_ROOT / "AGENTS.md"
+    if agents_md.exists():
+        cmd.extend(["--no-context-files", "--system-prompt", str(agents_md)])
+    return cmd
+
+
 def test_rpc_allowed_tools_env_propagates(tmp_path):
-    """LITTLE_CODER_ALLOWED_TOOLS should reach the tool-gating extension."""
-    rpc = PiRpc(
-        model="llamacpp/qwen3.6-35b-a3b",
-        cwd=str(tmp_path),
-        allowed_tools=["Read", "Bash"],
+    """The child receives the allow-list in both argv and its environment."""
+    allowed_tools = ["Read", "Bash"]
+    _rpc, popen = _mock_pi_rpc(
+        tmp_path,
+        allowed_tools=allowed_tools,
+        env={"LITTLE_CODER_TEST_PROPAGATION": "present"},
     )
-    try:
-        rid = str(uuid.uuid4())
-        rpc._send({"id": rid, "type": "get_state"})
-        resp = rpc._await_response(rid, timeout=20)
-        assert resp["success"] is True
-    finally:
-        rpc.close(timeout=3)
+
+    assert popen.call_args.args[0] == _expected_pi_argv(
+        tmp_path / "pi", "test-model", allowed_tools
+    )
+    spawn_kwargs = popen.call_args.kwargs
+    assert spawn_kwargs["cwd"] == str(tmp_path)
+    assert spawn_kwargs["env"]["LITTLE_CODER_ALLOWED_TOOLS"] == "Read,Bash"
+    assert spawn_kwargs["env"]["LITTLE_CODER_TEST_PROPAGATION"] == "present"
 
 
 def test_rpc_tb_mode_env_propagates(tmp_path):
-    """tb_mode=True sets LITTLE_CODER_TB_MODE=1 for the subprocess."""
-    rpc = PiRpc(
-        model="llamacpp/qwen3.6-35b-a3b",
-        cwd=str(tmp_path),
+    """tb_mode and session settings reach the spawned child process."""
+    allowed_tools = ["Bash"]
+    _rpc, popen = _mock_pi_rpc(
+        tmp_path,
+        allowed_tools=allowed_tools,
         tb_mode=True,
         session_id="test-tb",
     )
-    try:
-        rid = str(uuid.uuid4())
-        rpc._send({"id": rid, "type": "get_state"})
-        resp = rpc._await_response(rid, timeout=20)
-        assert resp["success"] is True
-    finally:
-        rpc.close(timeout=3)
+
+    assert popen.call_args.args[0] == _expected_pi_argv(
+        tmp_path / "pi", "test-model", allowed_tools
+    )
+    spawn_kwargs = popen.call_args.kwargs
+    assert spawn_kwargs["cwd"] == str(tmp_path)
+    assert spawn_kwargs["env"]["LITTLE_CODER_ALLOWED_TOOLS"] == "Bash"
+    assert spawn_kwargs["env"]["LITTLE_CODER_TB_MODE"] == "1"
+    assert spawn_kwargs["env"]["LITTLE_CODER_SESSION_ID"] == "test-tb"
 
 
 # ---- Unit tests (no live subprocess) ----
@@ -99,7 +140,7 @@ def _make_mock_rpc():
     rpc._tb_shell_handler = None
     rpc._notifications = []
     rpc._lock = threading.Lock()
-    rpc._event_q = []
+    rpc._event_q = deque()
     rpc._cv = threading.Condition(rpc._lock)
     rpc._responses = {}
     rpc._stderr_buf = []
@@ -128,11 +169,13 @@ def test_handle_ui_request_confirm_auto_accepts():
 
 def test_handle_ui_request_select_takes_first_option():
     rpc = _make_mock_rpc()
-    rpc._handle_ui_request({
-        "method": "select",
-        "id": "req-2",
-        "options": ["opt_a", "opt_b"],
-    })
+    rpc._handle_ui_request(
+        {
+            "method": "select",
+            "id": "req-2",
+            "options": ["opt_a", "opt_b"],
+        }
+    )
     rpc._send.assert_called_once_with(
         {"type": "extension_ui_response", "id": "req-2", "value": "opt_a"}
     )
@@ -140,23 +183,25 @@ def test_handle_ui_request_select_takes_first_option():
 
 def test_handle_ui_request_select_empty_options_sends_empty_string():
     rpc = _make_mock_rpc()
-    rpc._handle_ui_request({
-        "method": "select",
-        "id": "req-3",
-        "options": [],
-    })
-    rpc._send.assert_called_once_with(
-        {"type": "extension_ui_response", "id": "req-3", "value": ""}
+    rpc._handle_ui_request(
+        {
+            "method": "select",
+            "id": "req-3",
+            "options": [],
+        }
     )
+    rpc._send.assert_called_once_with({"type": "extension_ui_response", "id": "req-3", "value": ""})
 
 
 def test_handle_ui_request_editor_returns_prefill():
     rpc = _make_mock_rpc()
-    rpc._handle_ui_request({
-        "method": "editor",
-        "id": "req-4",
-        "prefill": "some prefill text",
-    })
+    rpc._handle_ui_request(
+        {
+            "method": "editor",
+            "id": "req-4",
+            "prefill": "some prefill text",
+        }
+    )
     rpc._send.assert_called_once_with(
         {"type": "extension_ui_response", "id": "req-4", "value": "some prefill text"}
     )
@@ -164,11 +209,13 @@ def test_handle_ui_request_editor_returns_prefill():
 
 def test_handle_ui_request_notify_appends_to_notifications():
     rpc = _make_mock_rpc()
-    rpc._handle_ui_request({
-        "method": "notify",
-        "message": "hello world",
-        "notifyType": "info",
-    })
+    rpc._handle_ui_request(
+        {
+            "method": "notify",
+            "message": "hello world",
+            "notifyType": "info",
+        }
+    )
     rpc._send.assert_not_called()
     assert rpc.notifications() == [{"message": "hello world", "notifyType": "info"}]
 
@@ -183,11 +230,13 @@ def test_handle_ui_request_input_with_tb_shell_prefix_calls_handler():
     rpc = _make_mock_rpc()
     rpc._tb_shell_handler = MagicMock(return_value="handler result")
     payload = json.dumps({"cmd": "ls"})
-    rpc._handle_ui_request({
-        "method": "input",
-        "id": "req-5",
-        "title": f"{TB_SHELL_PREFIX}{payload}",
-    })
+    rpc._handle_ui_request(
+        {
+            "method": "input",
+            "id": "req-5",
+            "title": f"{TB_SHELL_PREFIX}{payload}",
+        }
+    )
     rpc._tb_shell_handler.assert_called_once_with({"cmd": "ls"})
     rpc._send.assert_called_once_with(
         {"type": "extension_ui_response", "id": "req-5", "value": "handler result"}
@@ -196,23 +245,25 @@ def test_handle_ui_request_input_with_tb_shell_prefix_calls_handler():
 
 def test_handle_ui_request_input_without_tb_prefix_sends_empty():
     rpc = _make_mock_rpc()
-    rpc._handle_ui_request({
-        "method": "input",
-        "id": "req-6",
-        "title": "regular question",
-    })
-    rpc._send.assert_called_once_with(
-        {"type": "extension_ui_response", "id": "req-6", "value": ""}
+    rpc._handle_ui_request(
+        {
+            "method": "input",
+            "id": "req-6",
+            "title": "regular question",
+        }
     )
+    rpc._send.assert_called_once_with({"type": "extension_ui_response", "id": "req-6", "value": ""})
 
 
 def test_handle_ui_request_unknown_method_is_fire_and_forget():
     rpc = _make_mock_rpc()
-    rpc._handle_ui_request({
-        "method": "setStatus",
-        "id": "req-7",
-        "value": "working...",
-    })
+    rpc._handle_ui_request(
+        {
+            "method": "setStatus",
+            "id": "req-7",
+            "value": "working...",
+        }
+    )
     rpc._send.assert_not_called()
 
 
@@ -220,11 +271,13 @@ def test_handle_ui_request_handler_exception_is_caught():
     rpc = _make_mock_rpc()
     rpc._tb_shell_handler = MagicMock(side_effect=RuntimeError("boom"))
     payload = json.dumps({"cmd": "bad"})
-    rpc._handle_ui_request({
-        "method": "input",
-        "id": "req-8",
-        "title": f"{TB_SHELL_PREFIX}{payload}",
-    })
+    rpc._handle_ui_request(
+        {
+            "method": "input",
+            "id": "req-8",
+            "title": f"{TB_SHELL_PREFIX}{payload}",
+        }
+    )
     rpc._send.assert_called_once()
     call_args = rpc._send.call_args[0][0]
     assert "Error in TB shell handler" in call_args["value"]
@@ -235,49 +288,47 @@ def test_handle_ui_request_handler_exception_is_caught():
 
 def test_drain_events_until_returns_events_until_predicate_matches():
     rpc = _make_mock_rpc()
-    rpc._event_q = [
-        {"type": "message_update", "id": 1},
-        {"type": "tool_execution_start", "id": 2},
-        {"type": "agent_end", "id": 3},
-    ]
-    result = rpc._drain_events_until(
-        lambda ev: ev.get("type") == "agent_end", timeout=5.0
+    rpc._event_q = deque(
+        [
+            {"type": "message_update", "id": 1},
+            {"type": "tool_execution_start", "id": 2},
+            {"type": "agent_end", "id": 3},
+        ]
     )
+    result = rpc._drain_events_until(lambda ev: ev.get("type") == "agent_end", timeout=5.0)
     assert len(result) == 3
     assert result[-1]["type"] == "agent_end"
 
 
 def test_drain_events_until_empty_when_no_events_and_no_timeout_wait():
     rpc = _make_mock_rpc()
-    rpc._event_q = []
-    result = rpc._drain_events_until(
-        lambda ev: False, timeout=0.0
-    )
+    rpc._event_q = deque()
+    result = rpc._drain_events_until(lambda ev: False, timeout=0.0)
     assert result == []
 
 
 def test_drain_events_until_collects_all_when_predicate_never_matches():
     rpc = _make_mock_rpc()
-    rpc._event_q = [
-        {"type": "message_update"},
-        {"type": "tool_execution_start"},
-    ]
-    result = rpc._drain_events_until(
-        lambda ev: ev.get("type") == "agent_end", timeout=0.0
+    rpc._event_q = deque(
+        [
+            {"type": "message_update"},
+            {"type": "tool_execution_start"},
+        ]
     )
+    result = rpc._drain_events_until(lambda ev: ev.get("type") == "agent_end", timeout=0.0)
     assert len(result) == 2
 
 
 def test_drain_events_until_stops_at_first_match():
     rpc = _make_mock_rpc()
-    rpc._event_q = [
-        {"type": "start"},
-        {"type": "end"},
-        {"type": "extra"},
-    ]
-    result = rpc._drain_events_until(
-        lambda ev: ev.get("type") == "end", timeout=5.0
+    rpc._event_q = deque(
+        [
+            {"type": "start"},
+            {"type": "end"},
+            {"type": "extra"},
+        ]
     )
+    result = rpc._drain_events_until(lambda ev: ev.get("type") == "end", timeout=5.0)
     assert len(result) == 2
     assert result[-1]["type"] == "end"
 
@@ -370,9 +421,8 @@ def test_context_manager_calls_close():
         rpc._stderr_buf = []
         rpc._lock = threading.Lock()
         rpc._cv = threading.Condition(rpc._lock)
-        rpc.__enter__ = lambda self: self
-        rpc.__exit__ = lambda self, *a: self.close()
-        rpc.close()
+        with rpc:
+            pass
         assert rpc._closed is True
 
 

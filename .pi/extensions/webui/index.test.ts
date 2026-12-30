@@ -1,12 +1,4 @@
-import {
-  describe,
-  expect,
-  it,
-  beforeEach,
-  afterEach,
-  vi,
-  type Mock,
-} from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { pbkdf2Sync } from "node:crypto";
 import {
   mkdtempSync,
@@ -322,7 +314,7 @@ beforeEach(() => {
   // so force the default-port resolution.
   delete process.env.WEBUI_PORT;
   startMock.mockReset();
-  startMock.mockResolvedValue({ port: 0, close: vi.fn() });
+  startMock.mockResolvedValue({ port: 0, close: vi.fn() } as any);
   if (stateSpy.fn) {
     stateSpy.fn.mockClear();
     stateSpy.done = 0;
@@ -369,12 +361,12 @@ describe("webui extension factory", () => {
       handlers,
       makeSessionCtx({ mode: "print", sessionFile: "/s/sub.jsonl" }),
     );
-    await until(() => {
+    await until((() => {
       const st = readState();
       return (
         st?.members as Array<{ pid: number; subagent?: boolean }> | undefined
       )?.some((m) => m.pid === process.pid && m.subagent === true);
-    });
+    }) as any);
     void pi;
     await fireSessionShutdown(handlers);
   });
@@ -392,12 +384,12 @@ describe("webui extension factory", () => {
       handlers,
       makeSessionCtx({ mode: "print", sessionFile: "/s/sub.jsonl" }),
     );
-    await until(() => {
+    await until((() => {
       const st = readState();
       return (
         st?.members as Array<{ pid: number; subagent?: boolean }> | undefined
       )?.some((m) => m.pid === process.pid && m.subagent === true);
-    });
+    }) as any);
     const st = readState()!;
     const member = (st.members as Array<Record<string, unknown>>).find(
       (m) => m.pid === process.pid,
@@ -552,7 +544,7 @@ describe("webui extension factory", () => {
       () =>
         (readState()?.members as Array<{ pid: number }> | undefined)?.some(
           (m) => m.pid === process.pid,
-        ),
+        ) as any,
       3000,
       "member registration",
     );
@@ -707,6 +699,13 @@ describe("webui extension factory", () => {
     extensionFactory(piAsFactoryArg);
     await fireSessionStart(handlers, makeSessionCtx());
     await until(() => !!readState()?.owner, 3000, "ownership");
+    // Ownership is claimed just before the asynchronous server start; wait
+    // for that start result too instead of racing the mock's promise slot.
+    await until(
+      () => startMock.mock.results.length > 0,
+      3000,
+      "server start result",
+    );
     const firstHandle = (await vi.mocked(startMock).mock.results[0].value) as {
       close: () => void;
     };
@@ -979,7 +978,7 @@ describe("webui extension factory", () => {
       () =>
         (readState()?.members as Array<{ pid: number }> | undefined)?.some(
           (m) => m.pid === process.pid,
-        ),
+        ) as any,
       3000,
       "child registration",
     );
@@ -1070,7 +1069,7 @@ describe("webui extension factory", () => {
       () =>
         (readState()?.members as Array<{ pid: number }> | undefined)?.some(
           (m) => m.pid === process.pid,
-        ),
+        ) as any,
       3000,
       "child member registration (tick #1 done)",
     );
@@ -1143,7 +1142,7 @@ describe("webui extension factory", () => {
       () =>
         (readState()?.members as Array<{ pid: number }> | undefined)?.some(
           (m) => m.pid === process.pid,
-        ),
+        ) as any,
       3000,
       "child member registration (tick #1 done)",
     );
@@ -1444,7 +1443,7 @@ describe("webui extension factory", () => {
     // re-claims.
     watchdog!();
     await until(
-      () => firstHandle.close.mock.calls.length > 0,
+      () => ((firstHandle.close as any).mock as any).calls.length > 0,
       2000,
       "watchdog server close",
     );
@@ -1571,7 +1570,7 @@ describe("webui extension factory", () => {
     expect(tickFn).toBeDefined();
     tickFn!(); // owner branch → assertOwner → owner-live → stopAll(false)
     await until(
-      () => firstHandle.close.mock.calls.length > 0,
+      () => ((firstHandle.close as any).mock as any).calls.length > 0,
       2000,
       "server close (step-down)",
     );
@@ -1685,7 +1684,7 @@ describe("webui extension factory", () => {
       // (quit releases nothing: death-driven reaping; reload releases so
       // the fresh module scope re-claims).
       await until(
-        () => firstHandle.close.mock.calls.length > 0,
+        () => ((firstHandle.close as any).mock as any).calls.length > 0,
         2000,
         "server close (terminal shutdown)",
       );
@@ -1703,7 +1702,7 @@ describe("webui extension factory", () => {
       // Tear down cleanly (fresh factory per case; quit latches).
       await fireSessionShutdown(handlers, "quit");
       await until(
-        () => firstHandle.close.mock.calls.length > 0,
+        () => ((firstHandle.close as any).mock as any).calls.length > 0,
         2000,
         "teardown server close",
       );
@@ -1713,7 +1712,7 @@ describe("webui extension factory", () => {
 });
 
 describe("ops poll dispatch (web → TUI send/abort/compact)", () => {
-  let intervalSpy: ReturnType<typeof vi.spyOn>;
+  let intervalSpy: any;
 
   beforeEach(() => {
     // Capture the 500 ms ops-poll interval so we can trigger it
@@ -2084,7 +2083,7 @@ describe("resolveWorkflowRunState: live session ids + marker identity gate", () 
   // cost contract: an idle poll does zero scans).
   const prevDelegationsDir = process.env.LITTLE_CODER_DELEGATIONS_DIR;
   let delegationsDir: string;
-  let scan: Mock;
+  let scan: any;
 
   beforeEach(() => {
     delegationsDir = mkTmp("delegations");

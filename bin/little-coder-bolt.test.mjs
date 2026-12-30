@@ -1218,3 +1218,100 @@ describe("two-launcher agentDir parity", () => {
     },
   );
 });
+
+// Directly signal the bolt launcher parent (not just its native child) to pin
+// the same SIGINT/SIGTERM/SIGHUP forwarding used by the Node launcher.
+describe.skipIf(!existsSync("/proc"))(
+  "bolt parent signal forwarding (Linux-only)",
+  () => {
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+      it(
+        `forwards ${signal} sent to the bolt launcher parent`,
+        { timeout: 20_000 },
+        async () => {
+          const tmp = mkdtempSync(join(tmpdir(), "lc-bolt-parent-sig-"));
+          const agentDir = join(tmp, "agent");
+          const readyFile = join(tmp, "ready");
+          const signalLog = join(tmp, "signals.log");
+          const stubPath = join(tmp, "stub-pi");
+          const nodeStubPath = join(tmp, "stub-pi.mjs");
+          writeFileSync(
+            nodeStubPath,
+            `import { appendFileSync, writeFileSync } from "node:fs";
+if (process.argv[2] === "--version") {
+  console.log("1.10.0 (Pi-Bolt 1.4.9, linux-x64, JIT off)");
+  process.exit(0);
+}
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(sig, () => {
+    appendFileSync(process.env.LC_SIGNAL_LOG, sig + "\\n");
+    process.exit(0);
+  });
+}
+writeFileSync(process.env.LC_READY_FILE, String(process.pid));
+setInterval(() => {}, 1000);
+`,
+          );
+          // exec replaces the wrapper with Node, so the signal traps and the
+          // ready-file pid both belong to the actual session child.
+          writeFileSync(
+            stubPath,
+            `#!/bin/bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(nodeStubPath)} "$@"\n`,
+          );
+          chmodSync(stubPath, 0o755);
+          let launcher;
+          let childPid = null;
+          try {
+            launcher = spawn(process.execPath, [BOLT_LAUNCHER], {
+              cwd: testPkgRoot,
+              stdio: ["ignore", "pipe", "pipe"],
+              env: boltEnv({
+                agentDir,
+                boltBinary: stubPath,
+                extraEnv: {
+                  LC_READY_FILE: readyFile,
+                  LC_SIGNAL_LOG: signalLog,
+                },
+              }),
+            });
+            launcher.stdout.resume();
+            launcher.stderr.resume();
+            const closed = new Promise((resolve) =>
+              launcher.once("close", (code, sig) => resolve([code, sig])),
+            );
+
+            const deadline = Date.now() + 5_000;
+            while (!existsSync(readyFile)) {
+              if (launcher.exitCode !== null || launcher.signalCode !== null) {
+                throw new Error(
+                  "bolt launcher exited before the stub was ready",
+                );
+              }
+              if (Date.now() > deadline) {
+                throw new Error("bolt stub did not become ready within 5 s");
+              }
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            childPid = Number(readFileSync(readyFile, "utf8"));
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            process.kill(launcher.pid, signal);
+            const [code, sig] = await closed;
+            expect(code).toBe(0);
+            expect(sig).toBeNull();
+            expect(readFileSync(signalLog, "utf8").trim()).toBe(signal);
+          } finally {
+            if (childPid) {
+              try {
+                process.kill(childPid, "SIGKILL");
+              } catch {
+                // already gone
+              }
+            }
+            launcher?.kill("SIGKILL");
+            rmSync(tmp, { recursive: true, force: true });
+          }
+        },
+      );
+    }
+  },
+);

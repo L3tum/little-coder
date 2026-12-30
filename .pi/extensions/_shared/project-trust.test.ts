@@ -272,3 +272,25 @@ describe("isProjectTrustedFailClosed (PT# matrix)", () => {
     expect(isProjectTrustedFailClosed(projectCwd, "ask")).toBe(true);
   });
 });
+
+describe("kernel-order trust reproduction", () => {
+  it("an untrusted link/.. alias does not inherit the lexical repo trust", () => {
+    const repo = realpathSync(projectCwd);
+    const outside = join(
+      dirname(repo),
+      `outside-trust-${process.pid}-${Date.now()}`,
+    );
+    const nested = join(outside, "nested");
+    mkdirSync(nested, { recursive: true });
+    symlinkSync(nested, join(repo, "link"), "dir");
+    try {
+      const raw = `${repo}/link/..`;
+      writeTrust({ [repo]: true, [realpathSync(outside)]: false });
+      expect(canonicalRepoKey(raw)).toBe(realpathSync(outside));
+      expect(readTrustDecision(agentDir, raw)).toBe(false);
+      expect(isProjectTrustedFailClosed(raw, "always")).toBe(false);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});

@@ -1397,7 +1397,7 @@ describe("resumableWorkflowRunsInBranch (the /workflow-resume input)", () => {
     nodes: Record<string, unknown>,
     files: Record<string, string>,
   ): void {
-    writeRunState(dir, "w1", marker as RunState);
+    writeRunState(dir, "w1", marker as unknown as RunState);
     for (const [nodeId, text] of Object.entries(files)) {
       writePhaseOutput(dir, "w1", nodeId, text);
     }

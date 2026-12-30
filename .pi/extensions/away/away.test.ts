@@ -49,13 +49,13 @@ describe("/away extension", () => {
   // ── the command ───────────────────────────────────────────────────────
 
   it("bare /away sets the default pass mode", async () => {
-    away(mockPi);
+    away(mockPi as any);
     await awayCommand()("", makeCtx());
     expect(getAwayMode(SESSION)).toBe("pass");
   });
 
   it("accepts disable / pass; off clears; unknown args warn and change nothing", async () => {
-    away(mockPi);
+    away(mockPi as any);
     const cmd = awayCommand();
     const ctx = makeCtx();
 
@@ -78,7 +78,7 @@ describe("/away extension", () => {
   });
 
   it("status reports the stance without changing it", async () => {
-    away(mockPi);
+    away(mockPi as any);
     const cmd = awayCommand();
     const ctx = makeCtx();
     await cmd("status", ctx);
@@ -89,7 +89,7 @@ describe("/away extension", () => {
   });
 
   it("session_shutdown forgets the stance", async () => {
-    away(mockPi);
+    away(mockPi as any);
     setAwayMode(SESSION, "pass");
     const shutdown = handlers.session_shutdown?.[0];
     expect(shutdown).toBeTruthy();
@@ -105,14 +105,14 @@ describe("/away extension", () => {
   }
 
   it("interactive tools pass through while away mode is off", async () => {
-    away(mockPi);
+    away(mockPi as any);
     expect(await gate("ask_user")).toBeUndefined();
     expect(await gate("plannotator_submit_plan")).toBeUndefined();
     expect(await gate("bash")).toBeUndefined();
   });
 
   it("disable blocks both tools with the away note", async () => {
-    away(mockPi);
+    away(mockPi as any);
     setAwayMode(SESSION, "disable");
     const ask = await gate("ask_user");
     expect(ask).toEqual({
@@ -127,7 +127,7 @@ describe("/away extension", () => {
   });
 
   it("pass blocks both tools with the decide-yourself note", async () => {
-    away(mockPi);
+    away(mockPi as any);
     setAwayMode(SESSION, "pass");
     const ask = (await gate("ask_user")) as any;
     expect(ask.block).toBe(true);
@@ -138,7 +138,7 @@ describe("/away extension", () => {
   });
 
   it("the ask_advisor hint rides the advisor probe", async () => {
-    away(mockPi);
+    away(mockPi as any);
     setAwayMode(SESSION, "pass");
     expect(advisorIsConfigured()).toBe(false);
     expect((await gate("ask_user")) as any).not.toContain("ask_advisor");
@@ -150,14 +150,14 @@ describe("/away extension", () => {
   });
 
   it("non-interactive tools are never touched", async () => {
-    away(mockPi);
+    away(mockPi as any);
     setAwayMode(SESSION, "disable");
     for (const name of ["bash", "read", "edit", "ask_advisor", "subagent"])
       expect(await gate(name)).toBeUndefined();
   });
 
   it("per-session: another session's stance does not gate this one", async () => {
-    away(mockPi);
+    away(mockPi as any);
     setAwayMode("some-other-session", "disable");
     expect(await gate("ask_user")).toBeUndefined();
   });

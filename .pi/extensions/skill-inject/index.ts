@@ -5,17 +5,20 @@ import type {
 import { getLittleCoderOptions } from "../_shared/little-coder-options.ts";
 import { Type } from "@sinclair/typebox";
 import {
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseSkillFile } from "./frontmatter.ts";
+import { parseSkillFile, type ParsedSkill } from "./frontmatter.ts";
 import {
   getAgentDir,
   readGlobalSettingsDoc,
@@ -30,7 +33,13 @@ export interface SkillEntry {
   origin: "repo" | "user";
   path: string;
   body: string;
+  /** Lazy full-body reader used for skills larger than the metadata prefix cap. */
+  bodyLoader?: () => string;
   tokenCost: number;
+  /** Cached estimates populated by the loader; optional for test fixtures. */
+  bodyTokenCost?: number;
+  prompt?: string;
+  promptTokenCost?: number;
   targetTool?: string;
   description?: string;
   keywords: string[];
@@ -40,8 +49,36 @@ export interface SkillEntry {
 const toolSkills = new Map<string, SkillEntry>();
 const explicitSkills = new Map<string, SkillEntry>();
 const allSkills: SkillEntry[] = [];
-const selectionCache = new Map<string, string>();
+const selectionCache = new Map<string, { block: string; tokenCost: number }>();
+const SELECTION_CACHE_MAX = 32;
+const SELECTION_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+let selectionCacheBytes = 0;
+let catalogSignature: string | null = null;
+let catalogRevision = 0;
+let commandApi: ExtensionAPI | null = null;
+const registeredSkillCommands = new WeakMap<ExtensionAPI, Set<string>>();
+const explicitSkillLoaders = new WeakMap<
+  ExtensionAPI,
+  (skill: SkillEntry, ctx: ExtensionContext) => void
+>();
+interface SkillMetadataCacheEntry {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  parsed: ParsedSkill | null;
+  bodyTokenCost: number;
+  large: boolean;
+  hasBody: boolean;
+}
+const skillMetadataCache = new Map<string, SkillMetadataCacheEntry>();
+const skillMetadataVersions = new Map<string, string>();
+const SKILL_METADATA_CACHE_MAX = 512;
+const SKILL_FILE_MAX_BYTES = 1024 * 1024;
+const SKILL_FULL_FILE_MAX_BYTES = 16 * 1024 * 1024;
+let skillMetadataCacheLimit = SKILL_METADATA_CACHE_MAX;
 let loaded = false;
+const CATALOG_SCAN_TTL_MS = 250;
+let lastCatalogScanMs = 0;
 const recentToolCalls: string[] = [];
 let lastFailedTool: string | null = null;
 let userTurn = 0;
@@ -173,85 +210,330 @@ function inferType(sourceDir: string, fmType: unknown): string {
   return sourceDir || "skill";
 }
 
-function walkMarkdown(dir: string): string[] {
-  if (!existsSync(dir)) return [];
-  const out: string[] = [];
-  for (const name of readdirSync(dir).sort()) {
-    const path = join(dir, name);
-    try {
-      if (statSync(path).isDirectory()) out.push(...walkMarkdown(path));
-      else if (name.endsWith(".md")) out.push(path);
-    } catch {}
+function walkMarkdown(dir: string, out: string[] = []): string[] {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkMarkdown(path, out);
+    } else if (entry.isFile() && entry.name.endsWith(".md")) {
+      out.push(path);
+    } else if (entry.isSymbolicLink()) {
+      try {
+        const info = statSync(path);
+        if (info.isDirectory()) walkMarkdown(path, out);
+        else if (info.isFile() && entry.name.endsWith(".md")) out.push(path);
+      } catch {}
+    }
   }
   return out;
 }
 
-function loadSkills(): void {
-  if (loaded) return;
-  loaded = true;
+function readSkillPrefix(path: string, maxBytes: number): string {
+  const fd = openSync(path, "r");
+  try {
+    const buffer = Buffer.alloc(maxBytes);
+    let bytes = 0;
+    while (bytes < buffer.length) {
+      const count = readSync(fd, buffer, bytes, buffer.length - bytes, bytes);
+      if (count === 0) break;
+      bytes += count;
+    }
+    return buffer.subarray(0, bytes).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function enforceSkillMetadataCacheLimit(): void {
+  while (skillMetadataCache.size > skillMetadataCacheLimit) {
+    const oldest = skillMetadataCache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    skillMetadataCache.delete(oldest);
+  }
+}
+
+function cacheSkillMetadata(
+  path: string,
+  entry: SkillMetadataCacheEntry,
+): void {
+  skillMetadataCache.delete(path);
+  skillMetadataCache.set(path, entry);
+  enforceSkillMetadataCacheLimit();
+}
+
+function readSkillMetadata(path: string): SkillMetadataCacheEntry | null {
+  try {
+    const stat = statSync(path);
+    const cached = skillMetadataCache.get(path);
+    if (
+      cached &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.ctimeMs === stat.ctimeMs &&
+      cached.size === stat.size
+    ) {
+      // Refresh LRU recency without repeating file I/O or token estimation.
+      skillMetadataCache.delete(path);
+      skillMetadataCache.set(path, cached);
+      enforceSkillMetadataCacheLimit();
+      return cached;
+    }
+
+    const large = stat.size > SKILL_FILE_MAX_BYTES;
+    let parsed: ParsedSkill | null = null;
+    let hasBody = false;
+    if (!large) {
+      parsed = parseSkillFile(readFileSync(path, "utf-8"));
+      hasBody = Boolean(parsed?.body?.length);
+    } else {
+      parsed = parseSkillFile(readSkillPrefix(path, SKILL_FILE_MAX_BYTES));
+      hasBody = Boolean(parsed?.body?.length);
+      if ((!parsed || !parsed.body) && stat.size <= SKILL_FULL_FILE_MAX_BYTES) {
+        const full = parseSkillFile(readFileSync(path, "utf-8"));
+        if (full) {
+          parsed = full;
+          hasBody = Boolean(full.body?.length);
+        }
+      }
+      if (parsed) parsed = { ...parsed, body: "" };
+    }
+    const lazyBody = large;
+    const entry: SkillMetadataCacheEntry = {
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      size: stat.size,
+      parsed,
+      // Large bodies are estimated from their bounded on-disk size and read
+      // lazily only when the skill is actually injected.
+      bodyTokenCost: parsed
+        ? estimateTokens(lazyBody ? stat.size : parsed.body.length)
+        : 0,
+      large: lazyBody,
+      hasBody,
+    };
+    cacheSkillMetadata(path, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+function getCachedSelectionBlock(
+  key: string,
+): { block: string; tokenCost: number } | undefined {
+  const cached = selectionCache.get(key);
+  if (cached) {
+    // Refresh LRU recency without rebuilding the rendered block.
+    selectionCache.delete(key);
+    selectionCache.set(key, cached);
+  }
+  return cached;
+}
+
+function cacheSelectionBlock(
+  key: string,
+  value: { block: string; tokenCost: number },
+): void {
+  const previous = selectionCache.get(key);
+  if (previous) {
+    selectionCacheBytes -= Buffer.byteLength(previous.block);
+    selectionCache.delete(key);
+  }
+  const bytes = Buffer.byteLength(value.block);
+  if (bytes > SELECTION_CACHE_MAX_BYTES) return;
+  selectionCache.set(key, value);
+  selectionCacheBytes += bytes;
+  while (
+    selectionCache.size > SELECTION_CACHE_MAX ||
+    selectionCacheBytes > SELECTION_CACHE_MAX_BYTES
+  ) {
+    const oldest = selectionCache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    const entry = selectionCache.get(oldest);
+    if (entry) selectionCacheBytes -= Buffer.byteLength(entry.block);
+    selectionCache.delete(oldest);
+  }
+}
+
+function loadSkills(
+  force = false,
+  api: ExtensionAPI | null = commandApi,
+): void {
+  const now = Date.now();
+  if (loaded && !force && now - lastCatalogScanMs < CATALOG_SCAN_TTL_MS) {
+    if (api) registerSkillCommands(api);
+    return;
+  }
+  lastCatalogScanMs = now;
   const roots = [
     { root: repoSkillsRoot(), origin: "repo" as const },
     { root: userSkillsRoot(), origin: "user" as const },
   ];
+  const files: Array<{
+    path: string;
+    root: string;
+    origin: "repo" | "user";
+    metadata: SkillMetadataCacheEntry | null;
+  }> = [];
+  const signatures: string[] = [];
+
+  // Discover the complete catalog before reading metadata so the LRU capacity
+  // covers malformed and empty files as well as valid skills.
   for (const { root, origin } of roots) {
     for (const path of walkMarkdown(root)) {
-      const parsed = parseSkillFile(readFileSync(path, "utf-8"));
-      if (!parsed?.body) continue;
-      if (parsed.warnings.length)
-        console.debug("[skill-inject] frontmatter:", path, parsed.warnings);
-      const fm = parsed.frontmatter;
-      const rel = relative(root, path).split(/[\\/]/);
-      const sourceDir =
-        origin === "user" ? "user" : rel[0] || basename(dirname(path));
-      const type = inferType(sourceDir, fm.type);
-      const targetTool =
-        typeof fm.target_tool === "string" && fm.target_tool
-          ? fm.target_tool
-          : undefined;
-      const name =
-        (typeof fm.name === "string" && fm.name) ||
-        (typeof fm.topic === "string" && fm.topic) ||
-        targetTool ||
-        basename(path, ".md");
-      const description =
-        typeof fm.description === "string" && fm.description
-          ? fm.description
-          : firstBodyLine(parsed.body);
-      let tokenCost = typeof fm.token_cost === "number" ? fm.token_cost : 150;
-      if (type !== "tool" && tokenCost > PER_ENTRY_CAP)
-        tokenCost = PER_ENTRY_CAP;
-      const keywords = Array.isArray(fm.keywords)
-        ? (fm.keywords as string[]).map((k) => k.toLowerCase())
-        : [];
-      const requiresTools = Array.isArray(fm.requires_tools)
-        ? (fm.requires_tools as string[])
-        : [];
-      const entry = {
-        name,
-        type,
-        sourceDir,
-        origin,
-        path,
-        body: parsed.body,
-        tokenCost,
-        targetTool,
-        description,
-        keywords,
-        requiresTools,
-      };
-      allSkills.push(entry);
-      explicitSkills.set(`${origin}:${name}`, entry);
-      explicitSkills.set(`${origin}:${name.toLowerCase()}`, entry);
-      explicitSkills.set(`${origin}:${normalizeSkillName(name)}`, entry);
-      if (origin === "user" || !explicitSkills.has(name)) {
-        explicitSkills.set(name, entry);
-        explicitSkills.set(name.toLowerCase(), entry);
-        explicitSkills.set(normalizeSkillName(name), entry);
-      }
-      if (targetTool && (origin === "user" || !toolSkills.has(targetTool)))
-        toolSkills.set(targetTool, entry);
+      files.push({ path, root, origin, metadata: null });
     }
   }
+  skillMetadataCacheLimit = Math.max(
+    SKILL_METADATA_CACHE_MAX,
+    files.length * 2 + 16,
+  );
+  enforceSkillMetadataCacheLimit();
+  // readFileSync + parseSkillFile + token estimation happen only when
+  // readSkillMetadata sees a new mtime/ctime/size key.
+  for (const file of files) {
+    const metadata = readSkillMetadata(file.path);
+    file.metadata = metadata;
+    signatures.push(
+      `${file.origin}:${file.path}:${metadata?.mtimeMs ?? "missing"}:${metadata?.ctimeMs ?? "missing"}:${metadata?.size ?? "missing"}`,
+    );
+  }
+  const activePaths = new Set(files.map((file) => file.path));
+  for (const cachedPath of skillMetadataCache.keys()) {
+    if (!activePaths.has(cachedPath)) skillMetadataCache.delete(cachedPath);
+  }
+  const nextSignature = signatures.join("\n");
+  if (loaded && nextSignature === catalogSignature) {
+    lastCatalogScanMs = Date.now();
+    enforceSkillMetadataCacheLimit();
+    if (api) registerSkillCommands(api);
+    return;
+  }
+
+  catalogRevision++;
+  selectionCache.clear();
+  selectionCacheBytes = 0;
+  const previousByPath = new Map(allSkills.map((skill) => [skill.path, skill]));
+  const nextSkills: SkillEntry[] = [];
+  for (const { path, root, origin, metadata } of files) {
+    const parsed = metadata?.parsed;
+    if (
+      !metadata ||
+      !parsed ||
+      metadata.hasBody === false ||
+      (!parsed.body && !metadata.large)
+    ) {
+      skillMetadataVersions.delete(path);
+      continue;
+    }
+    const version = `${metadata.mtimeMs}:${metadata.ctimeMs}:${metadata.size}`;
+    const previous = previousByPath.get(path);
+    if (previous && skillMetadataVersions.get(path) === version) {
+      nextSkills.push(previous);
+      continue;
+    }
+    if (parsed.warnings.length)
+      console.debug("[skill-inject] frontmatter:", path, parsed.warnings);
+    const fm = parsed.frontmatter;
+    const rel = relative(root, path).split(/[\\/]/);
+    const sourceDir =
+      origin === "user" ? "user" : rel[0] || basename(dirname(path));
+    const type = inferType(sourceDir, fm.type);
+    const targetTool =
+      typeof fm.target_tool === "string" && fm.target_tool
+        ? fm.target_tool
+        : undefined;
+    const name =
+      (typeof fm.name === "string" && fm.name) ||
+      (typeof fm.topic === "string" && fm.topic) ||
+      targetTool ||
+      basename(path, ".md");
+    const description =
+      typeof fm.description === "string" && fm.description
+        ? fm.description
+        : firstBodyLine(parsed.body);
+    let tokenCost = typeof fm.token_cost === "number" ? fm.token_cost : 150;
+    if (type !== "tool" && tokenCost > PER_ENTRY_CAP) tokenCost = PER_ENTRY_CAP;
+    const keywords = Array.isArray(fm.keywords)
+      ? (fm.keywords as string[]).map((k) => k.toLowerCase())
+      : [];
+    const requiresTools = Array.isArray(fm.requires_tools)
+      ? (fm.requires_tools as string[])
+      : [];
+    const entry: SkillEntry = {
+      name,
+      type,
+      sourceDir,
+      origin,
+      path,
+      body: parsed.body,
+      bodyLoader: metadata.large
+        ? () => {
+            if (statSync(path).size > SKILL_FULL_FILE_MAX_BYTES) return "";
+            const full = parseSkillFile(readFileSync(path, "utf-8"));
+            return full?.body ?? "";
+          }
+        : undefined,
+      tokenCost,
+      bodyTokenCost: metadata.bodyTokenCost,
+      targetTool,
+      description,
+      keywords,
+      requiresTools,
+    };
+
+    if (previous) {
+      const promptChanged =
+        previous.body !== entry.body ||
+        previous.name !== entry.name ||
+        previous.targetTool !== entry.targetTool ||
+        previous.bodyLoader !== undefined ||
+        entry.bodyLoader !== undefined;
+      Object.assign(previous, entry);
+      if (promptChanged) {
+        previous.prompt = undefined;
+        previous.promptTokenCost = undefined;
+      }
+      nextSkills.push(previous);
+    } else {
+      nextSkills.push(entry);
+    }
+    skillMetadataVersions.set(path, version);
+  }
+  for (const cachedPath of skillMetadataVersions.keys()) {
+    if (!activePaths.has(cachedPath)) skillMetadataVersions.delete(cachedPath);
+  }
+
+  allSkills.length = 0;
+  for (const skill of nextSkills) allSkills.push(skill);
+  toolSkills.clear();
+  explicitSkills.clear();
+  for (const entry of allSkills) {
+    const { origin, name, targetTool } = entry;
+    for (const alias of skillNameAliases(name)) {
+      explicitSkills.set(`${origin}:${alias}`, entry);
+      if (origin === "user" || !explicitSkills.has(alias)) {
+        explicitSkills.set(alias, entry);
+      }
+    }
+    if (targetTool && (origin === "user" || !toolSkills.has(targetTool)))
+      toolSkills.set(targetTool, entry);
+  }
+  skillMetadataCacheLimit = Math.max(
+    SKILL_METADATA_CACHE_MAX,
+    files.length * 2 + 16,
+  );
+  enforceSkillMetadataCacheLimit();
+  catalogSignature = nextSignature;
+  loaded = true;
+  lastCatalogScanMs = Date.now();
+  selectionCache.clear();
+  if (api) registerSkillCommands(api);
 }
 
 function firstBodyLine(body: string): string | undefined {
@@ -324,7 +606,8 @@ function selectToolSkills(
     )
       return;
     if (allowed && !allowed.has(name)) return;
-    const recent = recentInjected.get(sk.name);
+    const recentKey = sk.targetTool ?? `${sk.origin}:${sk.path}:${sk.name}`;
+    const recent = recentInjected.get(recentKey);
     if (!force && recent !== undefined && userTurn - recent < COOLDOWN_TURNS) {
       suppressedRecent.push(sk);
       return;
@@ -374,15 +657,56 @@ function looksLikeReviewTask(text: string): boolean {
   return !!text && REVIEW_TRIGGERS.some((re) => re.test(text));
 }
 
+function ensureSkillBody(skill: SkillEntry): (() => void) | null {
+  const loader = skill.bodyLoader;
+  if (!loader) return null;
+  const previousBody = skill.body;
+  const previousTokenCost = skill.bodyTokenCost;
+  try {
+    const body = loader();
+    skill.body = body;
+    const cached = skillMetadataCache.get(skill.path);
+    skill.bodyTokenCost =
+      cached?.parsed?.body === body
+        ? cached.bodyTokenCost
+        : estimateTokens(body.length);
+  } catch {
+    // Keep the bounded metadata placeholder if the full read fails.
+  }
+  skill.prompt = undefined;
+  skill.promptTokenCost = undefined;
+  return () => {
+    skill.body = previousBody;
+    skill.bodyTokenCost = previousTokenCost;
+    skill.bodyLoader = loader;
+    skill.prompt = undefined;
+    skill.promptTokenCost = undefined;
+  };
+}
+
 function buildBlock(tools: SkillEntry[], refs: SkillEntry[]): string {
   let out = "";
   if (tools.length > 0) {
     out += "\n\n## Tool Usage Guidance\n";
-    for (const s of tools) out += `\n### ${s.targetTool}\n${s.body}\n`;
+    for (const s of tools) {
+      const release = ensureSkillBody(s);
+      try {
+        out += `\n### ${s.targetTool}\n${s.body}\n`;
+      } finally {
+        release?.();
+      }
+    }
   }
   if (refs.length > 0) {
     out += "\n\n## Skill Reference\n";
-    for (const s of refs) out += `\n### ${s.name}\n${s.body}\n`;
+    for (const s of refs) {
+      const release = ensureSkillBody(s);
+      try {
+        out += `\n### ${s.name}\n${s.body}\n`;
+      } finally {
+        release?.();
+      }
+    }
   }
   return out;
 }
@@ -393,14 +717,29 @@ function buildBlock(tools: SkillEntry[], refs: SkillEntry[]): string {
 // identical (Math.ceil(text.length / 3.5) vs Math.ceil(chars / 3.5)).
 
 function explicitSkillPrompt(skill: SkillEntry): string {
-  const title = skill.targetTool ?? skill.name;
-  return [
-    `The user explicitly loaded skill '${skill.name}' via /skill:${skill.name}.`,
-    `Apply this skill guidance for the next response:`,
-    ``,
-    `## ${title}`,
-    skill.body,
-  ].join("\n");
+  const release = ensureSkillBody(skill);
+  try {
+    if (skill.prompt !== undefined && skill.promptTokenCost !== undefined) {
+      return skill.prompt;
+    }
+    const title = skill.targetTool ?? skill.name;
+    const prompt = [
+      `The user explicitly loaded skill '${skill.name}' via /skill:${skill.name}.`,
+      `Apply this skill guidance for the next response:`,
+      ``,
+      `## ${title}`,
+      skill.body,
+    ].join("\n");
+    // Small skills retain their rendered prompt. Lazy large skills release
+    // their body and prompt after the caller receives the rendered string.
+    if (!skill.bodyLoader) {
+      skill.prompt = prompt;
+      skill.promptTokenCost = estimateTokens(prompt.length);
+    }
+    return prompt;
+  } finally {
+    release?.();
+  }
 }
 
 /**
@@ -411,8 +750,17 @@ function normalizeSkillName(name: string): string {
   return name.toLowerCase().replace(/[_]+/g, "-");
 }
 
-function findExplicitSkill(name: string): SkillEntry | undefined {
-  loadSkills();
+function skillNameAliases(name: string): Set<string> {
+  const lower = name.toLowerCase();
+  const hyphenated = normalizeSkillName(lower);
+  return new Set([name, lower, hyphenated, hyphenated.replace(/-+/g, "_")]);
+}
+
+function findExplicitSkill(
+  name: string,
+  api: ExtensionAPI | null = commandApi,
+): SkillEntry | undefined {
+  loadSkills(true, api);
   const key = name.trim();
   // Try exact match, lowercase, then normalized (underscore ↔ hyphen)
   return (
@@ -433,17 +781,24 @@ function copyDir(src: string, dest: string): void {
   }
 }
 
-function promotableUserSkills(): SkillEntry[] {
-  loadSkills();
+function promotableUserSkills(
+  api: ExtensionAPI | null = commandApi,
+): SkillEntry[] {
+  loadSkills(true, api);
+  const repoNames = new Set(
+    allSkills
+      .filter((skill) => skill.origin === "repo")
+      .map((skill) => skill.name),
+  );
   return allSkills.filter(
-    (s) =>
-      s.origin === "user" &&
-      !allSkills.some((r) => r.origin === "repo" && r.name === s.name),
+    (skill) => skill.origin === "user" && !repoNames.has(skill.name),
   );
 }
 
-function listPromotableUserSkills(): string {
-  const skills = promotableUserSkills();
+function listPromotableUserSkills(
+  api: ExtensionAPI | null = commandApi,
+): string {
+  const skills = promotableUserSkills(api);
   if (skills.length === 0)
     return "No user skills are promotable; every user skill name already exists in repo skills.";
   return [
@@ -452,13 +807,15 @@ function listPromotableUserSkills(): string {
   ].join("\n");
 }
 
-function listAllSkills(): string {
-  loadSkills();
+function listAllSkills(api: ExtensionAPI | null = commandApi): string {
+  loadSkills(true, api);
   if (allSkills.length === 0) return "No skills loaded.";
   const groups = new Map<string, SkillEntry[]>();
   for (const s of allSkills) {
     const key = s.sourceDir || s.type;
-    groups.set(key, [...(groups.get(key) ?? []), s]);
+    const group = groups.get(key);
+    if (group) group.push(s);
+    else groups.set(key, [s]);
   }
   const lines: string[] = [];
   for (const [group, entries] of [...groups.entries()].sort((a, b) =>
@@ -476,8 +833,38 @@ function listAllSkills(): string {
   return lines.join("\n");
 }
 
+function registerSkillCommands(pi: ExtensionAPI): void {
+  let registered = registeredSkillCommands.get(pi);
+  if (!registered) {
+    registered = new Set<string>();
+    registeredSkillCommands.set(pi, registered);
+  }
+  for (const skill of allSkills) {
+    const commandNames = skillNameAliases(skill.name);
+    for (const commandName of commandNames) {
+      const command = `skill:${commandName}`;
+      if (registered.has(command)) continue;
+      pi.registerCommand(command, {
+        description: skill.description ?? `Load skill: ${skill.name}`,
+        handler: async (_args, ctx) => {
+          loadSkills(true, pi);
+          const current =
+            explicitSkills.get(commandName) ??
+            explicitSkills.get(commandName.toLowerCase()) ??
+            explicitSkills.get(normalizeSkillName(commandName)) ??
+            allSkills.find((candidate) => candidate.name === commandName);
+          if (current) explicitSkillLoaders.get(pi)?.(current, ctx);
+        },
+      });
+      registered.add(command);
+    }
+  }
+}
+
 export default function (pi: ExtensionAPI) {
-  loadSkills();
+  commandApi = pi;
+  loadSkills(true, pi);
+  registerSkillCommands(pi);
 
   const loadExplicitSkill = (
     skill: SkillEntry,
@@ -486,6 +873,7 @@ export default function (pi: ExtensionAPI) {
     pi.sendUserMessage(explicitSkillPrompt(skill), { deliverAs: "steer" });
     if (ctx.hasUI) ctx.ui.notify(`Loaded skill: ${skill.name}`, "info");
   };
+  explicitSkillLoaders.set(pi, loadExplicitSkill);
 
   pi.registerCommand("skill-budgets", {
     description:
@@ -543,7 +931,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("skills", {
     description: "List all available skills",
     handler: async (_args, ctx) => {
-      if (ctx.hasUI) ctx.ui.notify(listAllSkills(), "info");
+      if (ctx.hasUI) ctx.ui.notify(listAllSkills(pi), "info");
     },
   });
 
@@ -551,9 +939,10 @@ export default function (pi: ExtensionAPI) {
     description:
       "Copy a user-level skill into repo skills/user/ after duplicate checks",
     handler: async (args, ctx) => {
+      loadSkills(true, pi);
       const raw = String(args ?? "").trim();
       if (!raw) {
-        ctx.ui?.notify?.(listPromotableUserSkills(), "info");
+        ctx.ui?.notify?.(listPromotableUserSkills(pi), "info");
         return;
       }
       const force = /(?:^|\s)--force(?:\s|$)/.test(raw);
@@ -601,6 +990,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       copyDir(srcDir, dest);
+      loadSkills(true, pi);
       ctx.ui?.notify?.(
         `Promoted user skill '${skill.name}' to ${dest}`,
         "info",
@@ -611,6 +1001,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("skill", {
     description: "Load a skill by name (also available as /skill:<name>)",
     getArgumentCompletions: (prefix) => {
+      loadSkills(false, pi);
       const p = prefix.toLowerCase();
       const matches = allSkills
         .filter((s) => s.name.toLowerCase().startsWith(p))
@@ -622,7 +1013,7 @@ export default function (pi: ExtensionAPI) {
       return matches.length > 0 ? matches : null;
     },
     handler: async (args, ctx) => {
-      const skill = findExplicitSkill(args);
+      const skill = findExplicitSkill(args, pi);
       if (!skill) {
         if (ctx.hasUI)
           ctx.ui.notify(`Unknown skill: ${args.trim() || "<empty>"}`, "error");
@@ -631,13 +1022,6 @@ export default function (pi: ExtensionAPI) {
       loadExplicitSkill(skill, ctx);
     },
   });
-
-  for (const skill of allSkills) {
-    pi.registerCommand(`skill:${skill.name}`, {
-      description: skill.description ?? `Load skill: ${skill.name}`,
-      handler: async (_args, ctx) => loadExplicitSkill(skill, ctx),
-    });
-  }
 
   pi.registerTool({
     // Verb-prefixed like list_subagents / list_tools (and distinct from the
@@ -650,7 +1034,7 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({}),
     async execute() {
       return {
-        content: [{ type: "text", text: listAllSkills() }],
+        content: [{ type: "text", text: listAllSkills(pi) }],
         details: {},
       };
     },
@@ -670,7 +1054,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("before_agent_start", async (event, ctx) => {
     userTurn += 1;
-    loadSkills();
+    loadSkills(false, pi);
     if (allSkills.length === 0) return;
     const opts = getLittleCoderOptions(
       (event as unknown as { systemPromptOptions?: Record<string, unknown> })
@@ -678,7 +1062,9 @@ export default function (pi: ExtensionAPI) {
     );
     const basePrompt = event.systemPrompt ?? "";
     const contextLimit: number = opts.contextLimit ?? 8192;
-    if (estimateTokens(basePrompt.length) > contextLimit * 0.4) {
+    // Compute this once per turn; the long-conversation warning below reuses it.
+    const contextTokens = estimateTokens(basePrompt.length);
+    if (contextTokens > contextLimit * 0.4) {
       try {
         ctx.ui?.notify?.(
           `skill-inject: base prompt exceeds 40% context limit (${contextLimit}); skipping skill injection this turn`,
@@ -726,7 +1112,6 @@ export default function (pi: ExtensionAPI) {
         : { selected: [], skippedBudget: [], suppressedRecent: [] };
     const tools = toolSelection.selected;
     const researchTask = looksLikeResearchTask(prompt);
-    const contextTokens = estimateTokens(basePrompt.length);
     const shouldWarnLong =
       (contextTokens > contextLimit * 0.75 || userTurn >= 16) &&
       userTurn - longConversationLastWarnTurn >= 6;
@@ -742,20 +1127,28 @@ export default function (pi: ExtensionAPI) {
     )
       return;
 
-    const key = `${tools
-      .map((s) => s.targetTool)
-      .sort()
-      .join("|")}::${refs
-      .map((s) => s.name)
-      .sort()
-      .join("|")}`;
-    let block = selectionCache.get(key);
-    if (block === undefined) {
-      block = buildBlock(tools, refs);
-      selectionCache.set(key, block);
+    const key = JSON.stringify([
+      catalogRevision,
+      tools
+        .map((skill) => [
+          skill.origin,
+          skill.path,
+          skill.targetTool ?? skill.name,
+        ])
+        .sort(),
+      refs.map((skill) => [skill.origin, skill.path, skill.name]).sort(),
+    ]);
+    let cachedBlock = getCachedSelectionBlock(key);
+    if (cachedBlock === undefined) {
+      const block = buildBlock(tools, refs);
+      cachedBlock = { block, tokenCost: estimateTokens(block.length) };
+      cacheSelectionBlock(key, cachedBlock);
     }
     const directive = researchTask ? RESEARCH_DIRECTIVE : "";
-    for (const s of [...tools, ...refs]) recentInjected.set(s.name, userTurn);
+    for (const s of [...tools, ...refs]) {
+      const key = s.targetTool ?? `${s.origin}:${s.path}:${s.name}`;
+      recentInjected.set(key, userTurn);
+    }
 
     try {
       const parts: string[] = [];
@@ -785,6 +1178,6 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify(`skill-inject: ${parts.join(" ")}`, "info");
     } catch {}
 
-    return { systemPrompt: basePrompt + block + directive };
+    return { systemPrompt: basePrompt + cachedBlock.block + directive };
   });
 }

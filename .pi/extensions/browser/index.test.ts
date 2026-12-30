@@ -4,7 +4,9 @@
 //     (256KB) at set time; the footer's total/has_more/past-end are derived
 //     from the stored string, so a >256KB page walks to a consistent end.
 // (c) isRestrictedLocalAddress (SSRF guard, Security M3): BrowserNavigate
-//     must refuse local/private targets (loopback, link-local, RFC1918).
+//     must refuse local/private targets (loopback, link-local, RFC1918, and
+//     IPv6 ULA). CGNAT remains a deliberate browser allowance; route and CDP
+// network guards apply the same policy to redirects and subresources.
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
 const BIG_TEXT = "x".repeat(300 * 1024); // > 256KB
@@ -20,8 +22,14 @@ vi.mock("playwright", () => {
     waitForLoadState: vi.fn(async () => {}),
     close: vi.fn(async () => {}),
   };
+  const fakeCdp = {
+    on: vi.fn(),
+    send: vi.fn(async () => {}),
+    detach: vi.fn(async () => {}),
+  };
   const fakeContext = {
     newPage: vi.fn(async () => fakePage),
+    newCDPSession: vi.fn(async () => fakeCdp),
     close: vi.fn(async () => {}),
   };
   const fakeBrowser = {
@@ -35,6 +43,7 @@ vi.mock("playwright", () => {
     __fakePage: fakePage,
     __fakeBrowser: fakeBrowser,
     __fakeContext: fakeContext,
+    __fakeCdp: fakeCdp,
   };
 });
 
@@ -49,9 +58,12 @@ import browserExtension, {
   __getBrowserSessions,
   __setDnsLookupForTests,
 } from "./index.ts";
-import { __fakePage, __fakeBrowser, __fakeContext, chromium } from "playwright";
+import { chromium } from "playwright";
+const { __fakePage, __fakeBrowser, __fakeContext, __fakeCdp } =
+  (await import("playwright")) as any;
 
 const fakePage: any = __fakePage;
+const fakeCdp: any = __fakeCdp;
 
 // Hermetic by default: every test in this file resolves hostnames through
 // a fake (public) answer instead of the real OS resolver. Individual tests
@@ -288,7 +300,7 @@ describe("browser idle release (LITTLE_CODER_BROWSER_IDLE_MINUTES)", () => {
 
       const sess = __getBrowserSessions().get(key);
       expect(sess).toBeDefined();
-      expect(sess.busy).toBe(2);
+      expect(sess!.busy).toBe(2);
 
       // Op A completes while op B is still in flight: busy drops 2 -> 1, so
       // the idle window must NOT start counting yet (the core concurrency
@@ -296,8 +308,8 @@ describe("browser idle release (LITTLE_CODER_BROWSER_IDLE_MINUTES)", () => {
       deferrals[0]({ status: () => 200 });
       const resA = await opA;
       expect(resA.isError).toBeUndefined();
-      expect(sess.busy).toBe(1);
-      expect(sess.idleTimer).toBeNull();
+      expect(sess!.busy).toBe(1);
+      expect(sess!.idleTimer).toBeNull();
 
       // Two full idle windows pass with op B still in flight: no reset.
       await vi.advanceTimersByTimeAsync(2 * 60 * 1000);
@@ -309,8 +321,8 @@ describe("browser idle release (LITTLE_CODER_BROWSER_IDLE_MINUTES)", () => {
       deferrals[1]({ status: () => 200 });
       const resB = await opB;
       expect(resB.isError).toBeUndefined();
-      expect(sess.busy).toBe(0);
-      expect(sess.idleTimer).not.toBeNull();
+      expect(sess!.busy).toBe(0);
+      expect(sess!.idleTimer).not.toBeNull();
       await vi.advanceTimersByTimeAsync(61 * 1000);
       expect(__getBrowserSessions().get(key)).toBeUndefined();
       expect(fakePage.close).toHaveBeenCalledTimes(1);
@@ -411,7 +423,7 @@ describe("browser idle release (LITTLE_CODER_BROWSER_IDLE_MINUTES)", () => {
     await tools.get("BrowserHistory").execute("t1", {}); // completion -> arms the 5-min timer
     expect(__getBrowserSessions().size).toBe(1);
     const s = __getBrowserSessions().get(key);
-    expect(s.idleTimer).not.toBeNull();
+    expect(s!.idleTimer).not.toBeNull();
 
     // The extension must wire session_shutdown to resetBrowserSession:
     // close the handles, clear the map…
@@ -421,7 +433,7 @@ describe("browser idle release (LITTLE_CODER_BROWSER_IDLE_MINUTES)", () => {
     expect(__fakeContext.close).toHaveBeenCalledTimes(1);
     expect(__fakeBrowser.close).toHaveBeenCalledTimes(1);
     // …and disarm the armed timer with it.
-    expect(s.idleTimer).toBeNull();
+    expect(s!.idleTimer).toBeNull();
     await vi.advanceTimersByTimeAsync(6 * 60 * 1000);
     expect(fakePage.close).toHaveBeenCalledTimes(1); // no late reset
   });
@@ -459,7 +471,7 @@ describe("ensureSession concurrent launch (Performance P-4)", () => {
   });
 
   it("concurrent ensureSession() calls share a single launch (no duplicate chromium)", async () => {
-    const before = chromium.launch.mock.calls.length;
+    const before = ((chromium.launch as any).mock as any).calls.length;
     const [a, b] = await Promise.all([ensureSession(), ensureSession()]);
     // Exactly ONE chromium launch for both concurrent callers.
     expect(chromium.launch).toHaveBeenCalledTimes(before + 1);
@@ -472,10 +484,10 @@ describe("ensureSession concurrent launch (Performance P-4)", () => {
   });
 
   it("sequential ensureSession() calls launch once (regression)", async () => {
-    const before = chromium.launch.mock.calls.length;
+    const before = ((chromium.launch as any).mock as any).calls.length;
     const a = await ensureSession();
     expect(chromium.launch).toHaveBeenCalledTimes(before + 1);
-    const mid = chromium.launch.mock.calls.length;
+    const mid = ((chromium.launch as any).mock as any).calls.length;
     const b = await ensureSession();
     // Second call takes the fast path: no further launch.
     expect(chromium.launch).toHaveBeenCalledTimes(mid);
@@ -484,13 +496,13 @@ describe("ensureSession concurrent launch (Performance P-4)", () => {
   });
 
   it("reset during an in-flight launch closes what the launch produces (no leaked chromium)", async () => {
-    const launchBefore = chromium.launch.mock.calls.length;
+    const launchBefore = ((chromium.launch as any).mock as any).calls.length;
     const browserCloseBefore = __fakeBrowser.close.mock.calls.length;
     const contextCloseBefore = __fakeContext.close.mock.calls.length;
     const pageCloseBefore = fakePage.close.mock.calls.length;
     // Hold the launch open: chromium.launch stays pending until released.
     let releaseLaunch: (b: unknown) => void = () => {};
-    chromium.launch.mockImplementationOnce(
+    ((chromium.launch as any).mockImplementationOnce as any)(
       () => new Promise((resolve) => (releaseLaunch = resolve)),
     );
     try {
@@ -498,7 +510,10 @@ describe("ensureSession concurrent launch (Performance P-4)", () => {
       // Wait until the launch is truly in flight (the extension's dynamic
       // import of the mocked playwright needs more than a few microtasks).
       await vi.waitFor(
-        () => expect(chromium.launch.mock.calls.length).toBe(launchBefore + 1),
+        () =>
+          expect(((chromium.launch as any).mock as any).calls.length).toBe(
+            launchBefore + 1,
+          ),
         { timeout: 2_000 },
       );
 
@@ -520,7 +535,9 @@ describe("ensureSession concurrent launch (Performance P-4)", () => {
     } finally {
       // Never leak the held-open once-implementation into later tests.
       releaseLaunch(__fakeBrowser);
-      chromium.launch.mockImplementation(async () => __fakeBrowser);
+      ((chromium.launch as any).mockImplementation as any)(
+        async () => __fakeBrowser,
+      );
     }
   });
 });
@@ -702,6 +719,16 @@ describe("isRestrictedLocalAddress (SSRF guard)", () => {
     expect(isRestrictedLocalAddress("::ffff:8.8.8.8")).toBe(false);
   });
 
+  it("blocks IPv6 ULA fc00::/7 while preserving the CGNAT allowance", () => {
+    expect(isRestrictedLocalAddress("fc00::1")).toBe(true);
+    expect(isRestrictedLocalAddress("fd00::1")).toBe(true);
+    expect(isRestrictedLocalAddress("fdff:ffff::1")).toBe(true);
+    expect(isRestrictedLocalAddress("fbff:ffff::1")).toBe(false);
+    expect(isRestrictedLocalAddress("fe00::1")).toBe(false);
+    // CGNAT remains deliberately allowed by the browser policy.
+    expect(isRestrictedLocalAddress("100.64.0.1")).toBe(false);
+  });
+
   it("allows public addresses and hostnames", () => {
     expect(isRestrictedLocalAddress("8.8.8.8")).toBe(false);
     expect(isRestrictedLocalAddress("1.1.1.1")).toBe(false);
@@ -729,6 +756,8 @@ describe("isRestrictedLocalAddress (SSRF guard)", () => {
       "http://10.0.0.5/",
       "http://172.16.1.1/",
       "http://192.168.1.1/",
+      "http://[fc00::1]/",
+      "http://[fdff:ffff::1]/",
     ]) {
       const res = await nav.execute("t1", { url });
       expect(res.isError, url).toBe(true);
@@ -805,6 +834,11 @@ describe("isRestrictedLocalAddress (SSRF guard)", () => {
     await handler(odd);
     expect(odd.continue).toHaveBeenCalled();
     expect(odd.abort).not.toHaveBeenCalled();
+    // Parser normalization must not turn a malformed HTTP URL into a bypass.
+    const malformed = mkRoute("\thttp://[");
+    await handler(malformed);
+    expect(malformed.abort).toHaveBeenCalledWith("blockedbyclient");
+    expect(malformed.continue).not.toHaveBeenCalled();
   });
 
   it("blocks navigation that redirects to a local address", async () => {
@@ -824,5 +858,196 @@ describe("isRestrictedLocalAddress (SSRF guard)", () => {
     } finally {
       fakePage.url.mockReturnValue("https://example.com/page");
     }
+  });
+});
+
+describe("browser network guard DNS validation", () => {
+  function mkRoute(url: string) {
+    return {
+      request: () => ({ url: () => url }),
+      abort: vi.fn(async () => {}),
+      continue: vi.fn(async () => {}),
+    };
+  }
+
+  async function setupNetworkGuard() {
+    await resetBrowserSession();
+    fakePage.route.mockClear();
+    fakePage.goto.mockReset();
+    fakePage.goto.mockImplementation(async () => ({ status: () => 200 }));
+    fakePage.url.mockReturnValue("https://example.com/page");
+    fakePage.title.mockReset();
+    fakePage.title.mockImplementation(async () => "Example");
+
+    const tools = registerBrowserTools();
+    await tools.get("enableBrowserTools").execute("t1", {});
+    const nav = tools.get("BrowserNavigate");
+    const initial = await nav.execute("t1", { url: "https://example.com/" });
+    expect(initial.isError).toBeUndefined();
+    expect(fakePage.route).toHaveBeenCalledTimes(1);
+    return { handler: fakePage.route.mock.calls[0][1], nav };
+  }
+
+  afterEach(async () => {
+    await resetBrowserSession();
+    fakePage.goto.mockReset();
+    fakePage.goto.mockImplementation(async () => ({ status: () => 200 }));
+    fakePage.url.mockReturnValue("https://example.com/page");
+    fakePage.title.mockReset();
+    fakePage.title.mockImplementation(async () => "Example");
+  });
+
+  it("resolves redirect and subresource hostnames and blocks restricted DNS answers", async () => {
+    const { handler } = await setupNetworkGuard();
+    const resolved: string[] = [];
+    __setDnsLookupForTests(async (hostname) => {
+      resolved.push(hostname);
+      if (hostname === "redirect.example") {
+        return ["2001:4860:4860::8888", "fc00::1"];
+      }
+      if (hostname === "assets.example") return ["::ffff:127.0.0.1"];
+      return ["93.184.215.14"];
+    });
+
+    // A redirect is a fresh request and must not rely on the original URL's
+    // literal-only classification.
+    const redirect = mkRoute("https://redirect.example/next");
+    await handler(redirect);
+    expect(redirect.abort).toHaveBeenCalledWith("blockedbyclient");
+    expect(redirect.continue).not.toHaveBeenCalled();
+
+    // Subresources use the same DNS seam; mapped IPv4 answers are checked too.
+    const subresource = mkRoute("https://assets.example/app.js");
+    await handler(subresource);
+    expect(subresource.abort).toHaveBeenCalledWith("blockedbyclient");
+    expect(subresource.continue).not.toHaveBeenCalled();
+
+    const publicRoute = mkRoute("https://public.example/img.png");
+    await handler(publicRoute);
+    expect(publicRoute.continue).toHaveBeenCalled();
+    expect(publicRoute.abort).not.toHaveBeenCalled();
+    expect(resolved).toEqual([
+      "redirect.example",
+      "assets.example",
+      "public.example",
+    ]);
+  });
+
+  it("aborts a request when its DNS resolver fails, without continuing it", async () => {
+    const { handler } = await setupNetworkGuard();
+    __setDnsLookupForTests(async () => {
+      throw new Error("DNS unavailable");
+    });
+    const route = mkRoute("https://public.example/subresource.js");
+    await handler(route);
+    expect(route.abort).toHaveBeenCalledWith("blockedbyclient");
+    expect(route.continue).not.toHaveBeenCalled();
+  });
+
+  it("continues normal public navigation and does not re-resolve public IP literals", async () => {
+    const { handler } = await setupNetworkGuard();
+    const resolved: string[] = [];
+    __setDnsLookupForTests(async (hostname) => {
+      resolved.push(hostname);
+      return ["93.184.215.14"];
+    });
+    const publicRoute = mkRoute("https://public.example/img.png");
+    await handler(publicRoute);
+    expect(publicRoute.continue).toHaveBeenCalled();
+
+    const literal = mkRoute("https://[2001:4860:4860::8888]/img.png");
+    await handler(literal);
+    expect(literal.continue).toHaveBeenCalled();
+    expect(literal.abort).not.toHaveBeenCalled();
+    expect(resolved).toEqual(["public.example"]);
+  });
+
+  it("rechecks a redirected final hostname through the DNS seam", async () => {
+    const { nav } = await setupNetworkGuard();
+    fakePage.url.mockReturnValue("https://final.example/");
+    __setDnsLookupForTests(async (hostname) =>
+      hostname === "example.com" ? ["93.184.215.14"] : ["fd00::1"],
+    );
+    const result = await nav.execute("t1", {
+      url: "https://example.com/redirect",
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("redirected");
+    expect(result.content[0].text).toContain("fd00::1");
+  });
+
+  it("preserves public IPv6 navigation and the browser CGNAT allowance", async () => {
+    const { handler, nav } = await setupNetworkGuard();
+    const publicIpv6 = "https://[2001:4860:4860::8888]/";
+    fakePage.url.mockReturnValue(publicIpv6);
+    __setDnsLookupForTests(async () => {
+      throw new Error("literals must not need DNS");
+    });
+    const navigation = await nav.execute("t1", { url: publicIpv6 });
+    expect(navigation.isError).toBeUndefined();
+
+    const cgnatLiteral = mkRoute("http://100.64.0.1/admin");
+    await handler(cgnatLiteral);
+    expect(cgnatLiteral.continue).toHaveBeenCalled();
+
+    __setDnsLookupForTests(async (hostname) =>
+      hostname === "cgnat.example" ? ["100.64.0.1"] : ["93.184.215.14"],
+    );
+    const cgnatName = mkRoute("https://cgnat.example/admin");
+    await handler(cgnatName);
+    expect(cgnatName.continue).toHaveBeenCalled();
+    expect(cgnatName.abort).not.toHaveBeenCalled();
+  });
+
+  it("guards every Chromium Fetch redirect hop with DNS and fail-closed errors", async () => {
+    await setupNetworkGuard();
+    const registration = fakeCdp.on.mock.calls.find(
+      ([event]: any[]) => event === "Fetch.requestPaused",
+    );
+    expect(registration).toBeDefined();
+    const onPaused = registration![1] as (event: any) => void;
+    fakeCdp.send.mockClear();
+
+    __setDnsLookupForTests(async (hostname) => {
+      if (hostname === "redirect.example") return ["fc00::1"];
+      if (hostname === "broken.example") throw new Error("DNS down");
+      return ["93.184.215.14"];
+    });
+
+    // Unlike page.route, Chromium's Fetch domain sees the redirect target.
+    onPaused({
+      requestId: "redirect-hop",
+      request: { url: "https://redirect.example/next" },
+    });
+    await vi.waitFor(() =>
+      expect(fakeCdp.send).toHaveBeenCalledWith("Fetch.failRequest", {
+        requestId: "redirect-hop",
+        errorReason: "BlockedByClient",
+      }),
+    );
+    expect(fakeCdp.send).not.toHaveBeenCalledWith("Fetch.continueRequest", {
+      requestId: "redirect-hop",
+    });
+
+    onPaused({
+      requestId: "public-hop",
+      request: { url: "https://public.example/img.png" },
+    });
+    await vi.waitFor(() =>
+      expect(fakeCdp.send).toHaveBeenCalledWith("Fetch.continueRequest", {
+        requestId: "public-hop",
+      }),
+    );
+
+    onPaused({
+      requestId: "broken-hop",
+      request: { url: "https://broken.example/app.js" },
+    });
+    await vi.waitFor(() =>
+      expect(fakeCdp.send).toHaveBeenCalledWith("Fetch.failRequest", {
+        requestId: "broken-hop",
+        errorReason: "BlockedByClient",
+      }),
+    );
   });
 });

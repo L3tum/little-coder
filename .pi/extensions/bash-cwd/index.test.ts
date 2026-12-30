@@ -1,5 +1,12 @@
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  rmSync,
+  symlinkSync,
+  realpathSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -60,6 +67,50 @@ describe("resolveWorkspaceCwd", () => {
       reason:
         "Error: bash.cwd must be the current working directory or one of its subdirectories. Rejected: /tmp",
     });
+  });
+});
+
+describe("resolveWorkspaceCwd symlink containment", () => {
+  let root: string;
+  let outside: string;
+
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "bash-cwd-link-root-")));
+    outside = realpathSync(
+      mkdtempSync(join(tmpdir(), "bash-cwd-link-outside-")),
+    );
+    mkdirSync(join(root, "inside"));
+    mkdirSync(join(outside, "nested"));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  it("rejects a symlink escape and preserves link/.. kernel ordering", () => {
+    symlinkSync(join(outside, "nested"), join(root, "escape"), "dir");
+    expect(resolveWorkspaceCwd("escape", root).ok).toBe(false);
+
+    // Lexical path.resolve would collapse this to root and incorrectly allow
+    // it. The kernel follows escape -> outside/nested, then .. -> outside.
+    const ordered = resolveWorkspaceCwd("escape/..", root);
+    expect(ordered.ok).toBe(false);
+    expect((ordered as any).reason as any).toContain(outside);
+  });
+
+  it("accepts an internal link/.. that resolves back to the workspace", () => {
+    symlinkSync(join(root, "inside"), join(root, "inner"), "dir");
+    expect(resolveWorkspaceCwd("inner/..", root)).toEqual({
+      ok: true,
+      path: root,
+    });
+  });
+
+  it("fails closed for a symlink loop", () => {
+    symlinkSync("loop-b", join(root, "loop-a"));
+    symlinkSync("loop-a", join(root, "loop-b"));
+    expect(resolveWorkspaceCwd("loop-a", root).ok).toBe(false);
   });
 });
 

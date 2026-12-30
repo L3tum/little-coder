@@ -9,7 +9,9 @@ import {
   applyTextPatch,
   isPatchApplied,
   PATCHES,
+  // @ts-expect-error -- untyped JavaScript test fixture
 } from "../../../scripts/patch-node-modules.mjs";
+// @ts-expect-error -- untyped JavaScript test fixture
 import { getVendorPatches } from "../../../scripts/vendor-plannotator.mjs";
 
 describe("plan mode integration", () => {
@@ -109,7 +111,7 @@ describe("plan mode integration", () => {
     // every baked-in upstream patch shows up as a locally edited file. A
     // vendor refresh that silently loses an edit (or a stray local edit)
     // drifts this list.
-    expect(getVendorPatches(vendorDir).map((p) => p.path)).toEqual([
+    expect(getVendorPatches(vendorDir).map((p: any) => p.path)).toEqual([
       "generated/ai/providers/claude-agent-sdk.ts",
       "generated/ai/providers/opencode-sdk.ts",
       "generated/html-to-markdown.ts",
@@ -123,11 +125,11 @@ describe("plan mode integration", () => {
     // Upstream ships source importing SDKs we do not install; the vendor copy
     // replaces those files with 3-line stubs so npm run typecheck passes
     // (providers unused by little-coder). Stubs growing past stub size means
-    // they are being restored to broken upstream source.
+    // they are being restored to broken upstream source. The HTML converter is
+    // intentionally not a stub: it has a bounded, tested local fallback.
     for (const rel of [
       "generated/ai/providers/claude-agent-sdk.ts",
       "generated/ai/providers/opencode-sdk.ts",
-      "generated/html-to-markdown.ts",
     ]) {
       const text = readFileSync(join(vendorDir, rel), "utf8");
       expect(text.length).toBeLessThan(200);
@@ -159,7 +161,7 @@ describe("plan mode integration", () => {
 
   it("pi-vcc proactive trigger patch guards against double compaction", () => {
     const patch = PATCHES.find(
-      (p) =>
+      (p: any) =>
         p.name ===
         "pi-vcc: proactive trigger guards against double/triple compaction",
     );
@@ -179,7 +181,7 @@ describe("plan mode integration", () => {
 
   it("pi-vcc proactive trigger patch matches the installed dependency", () => {
     const patch = PATCHES.find(
-      (p) =>
+      (p: any) =>
         p.name ===
         "pi-vcc: proactive trigger guards against double/triple compaction",
     );
@@ -195,7 +197,7 @@ describe("plan mode integration", () => {
 
   it("pi-vcc defers to pi-core when pi-core will compact on agent_end", () => {
     const patch = PATCHES.find(
-      (p) =>
+      (p: any) =>
         p.name ===
         "pi-vcc: proactive trigger defers to pi-core threshold compaction",
     );
@@ -207,7 +209,7 @@ describe("plan mode integration", () => {
 
     // Also verify the supporting patches apply on top of the main patch.
     const helper = PATCHES.find(
-      (p) =>
+      (p: any) =>
         p.name === "pi-vcc: proactive threshold mirrors pi-core reserveTokens",
     );
     expect(helper).toBeDefined();
@@ -218,7 +220,7 @@ describe("plan mode integration", () => {
 
   it("pi-vcc deferred resume swallows a stale extension ctx", () => {
     const patch = PATCHES.find(
-      (p) =>
+      (p: any) =>
         p.name ===
         "pi-vcc: make deferred invisible continue resilient to stale ctx",
     );

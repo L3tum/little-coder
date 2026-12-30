@@ -32,6 +32,14 @@ function readSettings(): Record<string, unknown> {
   >;
 }
 
+function storedDirs(): string[] {
+  return (
+    readSettings().little_coder as {
+      web_ui_allowed_dirs: string[];
+    }
+  ).web_ui_allowed_dirs;
+}
+
 beforeEach(() => {
   process.env.PI_CODING_AGENT_DIR = mkTmp("agent");
 });
@@ -78,6 +86,36 @@ describe("web-ui-dirs whitelist (createDirWhitelist)", () => {
     const r2 = await wl.remove(target);
     expect(r2.ok).toBe(false);
     expect(r2.error).toContain("not in the allowlist");
+  });
+
+  it("deduplicates canonical aliases under the settings lock", async () => {
+    const target = mkTmp("locked-target");
+    const link = join(mkTmp("locked-links"), "link");
+    symlinkSync(target, link);
+    const wl = createDirWhitelist();
+
+    const results = await Promise.all([wl.add(target), wl.add(link)]);
+    expect(results).toEqual([{ ok: true }, { ok: true }]);
+    expect(storedDirs()).toEqual([realpathSync(target)]);
+  });
+
+  it("remove deletes every duplicate and dedupes the survivors", async () => {
+    const target = mkTmp("duplicate-target");
+    const other = mkTmp("duplicate-other");
+    const link = join(mkTmp("duplicate-links"), "link");
+    symlinkSync(target, link);
+    writeFileSync(
+      settingsPath(),
+      JSON.stringify({
+        little_coder: {
+          web_ui_allowed_dirs: [target, link, target, other, other],
+        },
+      }),
+    );
+    const wl = createDirWhitelist();
+
+    expect(await wl.remove(target)).toEqual({ ok: true });
+    expect(storedDirs()).toEqual([realpathSync(other)]);
   });
 
   it("a corrupt (Array) little_coder namespace is replaced wholesale, not spread", async () => {

@@ -45,6 +45,10 @@ const TAIL_BYTES_DEFAULT = 512 * 1024;
 // Floor for tailBytes: a window smaller than this can leave history empty
 // for normal session lines.
 const TAIL_BYTES_MIN = 16 * 1024;
+// A JSONL record may span several 1 MiB append reads. Bound the accumulated
+// partial record without rejecting legitimate multi-MB tool outputs (the
+// existing stream tests exercise 5 MB records).
+const ENTRY_BYTES_DEFAULT = 8 * 1024 * 1024;
 
 /**
  * @param {{
@@ -52,6 +56,7 @@ const TAIL_BYTES_MIN = 16 * 1024;
  *   historyLimit?: number,
  *   pollMs?: number,
  *   tailBytes?: number,
+ *   maxEntryBytes?: number,
  * }} [opts]
  * @returns {{
  *   tail: (pid: number, sessionFile: string | null, token?: string) => {history: Array<Record<string, unknown>>, ready: boolean},
@@ -78,6 +83,12 @@ export function createSessionTailers(opts = {}) {
     opts.tailBytes > 0
       ? Math.max(opts.tailBytes, TAIL_BYTES_MIN)
       : TAIL_BYTES_DEFAULT;
+  const maxEntryBytes =
+    typeof opts.maxEntryBytes === "number" &&
+    Number.isFinite(opts.maxEntryBytes) &&
+    opts.maxEntryBytes > 0
+      ? Math.max(1, Math.floor(opts.maxEntryBytes))
+      : ENTRY_BYTES_DEFAULT;
 
   /** pid -> tailer */
   const tailers = new Map();
@@ -217,7 +228,7 @@ export function createSessionTailers(opts = {}) {
       token: tok(token),
       /** Byte-stream state (offset, partial-line buffer, stat identity) —
        *  see createByteTail in _shared/entry-stream.mjs. */
-      stream: createByteTail(),
+      stream: createByteTail({ maxBytes: maxEntryBytes }),
       watch: null,
       timer: null,
       /** [] until first successful read; null = never read (pending) */
@@ -301,7 +312,7 @@ export function createSessionTailers(opts = {}) {
     for (const m of members ?? []) {
       if (m && typeof m.pid === "number") byPid.set(m.pid, m);
     }
-    for (const [pid, t] of [...tailers]) {
+    for (const [pid, t] of tailers) {
       const member = byPid.get(pid);
       if (!member) {
         stopTailer(pid);
@@ -339,7 +350,7 @@ export function createSessionTailers(opts = {}) {
   }
 
   function close() {
-    for (const pid of [...tailers.keys()]) stopTailer(pid);
+    for (const pid of tailers.keys()) stopTailer(pid);
   }
 
   return {

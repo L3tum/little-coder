@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  applySubAgentEnv,
+  composeLauncherArgv,
   discoverBundledExtensionArgs,
   shouldAppendAgentsMd,
   shouldAppendSystemPrompt,
@@ -50,17 +50,6 @@ describe("launcher helpers", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
-
-  it("sets quiet/offline sub-agent environment", () => {
-    const env = applySubAgentEnv({});
-    expect(env).toMatchObject({
-      LITTLE_CODER_NO_UPDATE_CHECK: "1",
-      PI_OFFLINE: "1",
-      PI_SKIP_VERSION_CHECK: "1",
-      CI: "1",
-      LITTLE_CODER_SUBAGENT: "1",
-    });
   });
 
   it("does not append the same system prompt path twice", () => {
@@ -192,23 +181,6 @@ describe("launcher helpers", () => {
     }
   });
 
-  // ---- applySubAgentEnv edge cases ----
-
-  it("mutates environment in place (same reference)", () => {
-    const env = { PATH: "/usr/bin" };
-    const result = applySubAgentEnv(env);
-    expect(result).toBe(env);
-    expect(env.LITTLE_CODER_SUBAGENT).toBe("1");
-  });
-
-  it("preserves existing environment variables", () => {
-    const env = { PATH: "/usr/bin", HOME: "/home/user" };
-    applySubAgentEnv(env);
-    expect(env.PATH).toBe("/usr/bin");
-    expect(env.HOME).toBe("/home/user");
-    expect(env.LITTLE_CODER_SUBAGENT).toBe("1");
-  });
-
   // ---- isBrandingExtensionPath ----
 
   it("matches standard unix branding path", () => {
@@ -232,6 +204,49 @@ describe("launcher helpers", () => {
     expect(
       isBrandingExtensionPath("/home/user/.pi/extensions/branding/main.ts"),
     ).toBe(false);
+  });
+});
+
+// ---- composeLauncherArgv ----
+
+describe("composeLauncherArgv", () => {
+  it("shares prompt/extension ordering and strips the launcher-only update flag", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-argv-test-"));
+    try {
+      const pkgRoot = join(tmp, "pkg");
+      const cwd = join(tmp, "cwd");
+      mkdirSync(pkgRoot, { recursive: true });
+      mkdirSync(cwd, { recursive: true });
+      const agentsMd = join(pkgRoot, "AGENTS.md");
+      const cwdAgentsMd = join(cwd, "AGENTS.md");
+      writeFileSync(agentsMd, "base\n");
+      writeFileSync(cwdAgentsMd, "project\n");
+      const extArgs = ["--extension", join(tmp, "ext", "index.ts")];
+      const packageArgs = ["--extension", join(tmp, "pkg-ext", "index.js")];
+
+      expect(
+        composeLauncherArgv({
+          pkgRoot,
+          cwd,
+          rawUserArgs: ["--print", "--no-update-check", "hello"],
+          extArgs,
+          packageArgs,
+        }),
+      ).toEqual([
+        "--no-context-files",
+        "--no-extensions",
+        "--system-prompt",
+        agentsMd,
+        "--append-system-prompt",
+        cwdAgentsMd,
+        ...extArgs,
+        ...packageArgs,
+        "--print",
+        "hello",
+      ]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 

@@ -438,7 +438,10 @@ describe("hasFinalAssistantOutput", () => {
     expect(
       hasFinalAssistantOutput({
         messages: [
-          { role: "assistant", content: [{ type: "text", text: "hello" }] },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "hello" }],
+          } as any,
         ],
       }),
     ).toBe(true);
@@ -451,9 +454,9 @@ describe("hasFinalAssistantOutput", () => {
           {
             role: "assistant",
             content: [
-              { type: "tool-call", callId: "1", name: "read", input: {} },
+              { type: "toolCall", callId: "1", name: "read", input: {} } as any,
             ],
-          },
+          } as any,
         ],
       }),
     ).toBe(false);
@@ -463,18 +466,23 @@ describe("hasFinalAssistantOutput", () => {
     expect(
       hasFinalAssistantOutput({
         messages: [
-          { role: "user", content: [{ type: "text", text: "hi" }] },
+          { role: "user", content: [{ type: "text", text: "hi" }] } as any,
           {
             role: "assistant",
             content: [
-              { type: "tool-call", callId: "1", name: "read", input: {} },
+              { type: "toolCall", callId: "1", name: "read", input: {} } as any,
             ],
           },
           {
             role: "tool",
-            content: [{ type: "tool-result", toolUseId: "1", content: "data" }],
-          },
-          { role: "assistant", content: [{ type: "text", text: "found it" }] },
+            content: [
+              { type: "tool-result", toolUseId: "1", content: "data" } as any,
+            ],
+          } as any,
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "found it" }],
+          } as any,
         ],
       }),
     ).toBe(true);
@@ -484,7 +492,10 @@ describe("hasFinalAssistantOutput", () => {
     expect(
       hasFinalAssistantOutput({
         messages: [
-          { role: "assistant", content: [{ type: "text", text: "   " }] },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "   " }],
+          } as any,
         ],
       }),
     ).toBe(false);
@@ -501,7 +512,10 @@ describe("hasSemanticCompletion", () => {
       hasSemanticCompletion({
         sawAgentEnd: false,
         messages: [
-          { role: "assistant", content: [{ type: "text", text: "hello" }] },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "hello" }],
+          } as any,
         ],
       }),
     ).toBe(false);
@@ -516,7 +530,10 @@ describe("hasSemanticCompletion", () => {
         sawAgentEnd: true,
         stopReason: "error",
         messages: [
-          { role: "assistant", content: [{ type: "text", text: "partial" }] },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "partial" }],
+          } as any,
         ],
       }),
     ).toBe(false);
@@ -536,7 +553,10 @@ describe("hasSemanticCompletion", () => {
       hasSemanticCompletion({
         sawAgentEnd: true,
         messages: [
-          { role: "assistant", content: [{ type: "text", text: "done" }] },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "done" }],
+          } as any,
         ],
       }),
     ).toBe(true);
@@ -550,9 +570,14 @@ describe("hasSemanticCompletion", () => {
           {
             role: "assistant",
             content: [
-              { type: "tool-call", callId: "1", name: "write", input: {} },
+              {
+                type: "toolCall",
+                callId: "1",
+                name: "write",
+                input: {},
+              } as any,
             ],
-          },
+          } as any,
         ],
       }),
     ).toBe(false);
@@ -579,8 +604,8 @@ describe("normalizeCompletedResult", () => {
     });
     normalizeCompletedResult(r, true);
     expect(r.exitCode).toBe(0);
-    expect(r.stopReason).toBeUndefined();
-    expect(r.errorMessage).toBeUndefined();
+    expect((r as any).stopReason as any).toBeUndefined();
+    expect((r as any).errorMessage as any).toBeUndefined();
   });
 
   it("aborted + no semantic success: exitCode → 130, stopReason → aborted", () => {
@@ -590,8 +615,8 @@ describe("normalizeCompletedResult", () => {
     });
     normalizeCompletedResult(r, true);
     expect(r.exitCode).toBe(130);
-    expect(r.stopReason).toBe("aborted");
-    expect(r.errorMessage).toBe("Subagent was aborted.");
+    expect((r as any).stopReason as any).toBe("aborted");
+    expect((r as any).errorMessage as any).toBe("Subagent was aborted.");
     expect(r.stderr).toBe("Subagent was aborted.");
   });
 
@@ -618,7 +643,7 @@ describe("normalizeCompletedResult", () => {
       ],
     });
     normalizeCompletedResult(r, true);
-    expect(r.sawAgentEnd).toBe(false);
+    expect((r as any).sawAgentEnd as any).toBe(false);
     expect(isResultSuccess(r)).toBe(false);
     expect(isResultError(r)).toBe(true);
   });
@@ -631,8 +656,8 @@ describe("normalizeCompletedResult", () => {
       new Error("RESEARCH exceeded the 1800000 ms phase timeout"),
     );
     expect(r.exitCode).toBe(130);
-    expect(r.stopReason).toBe("aborted");
-    expect(r.errorMessage).toBe(
+    expect((r as any).stopReason as any).toBe("aborted");
+    expect((r as any).errorMessage as any).toBe(
       "Subagent was aborted: RESEARCH exceeded the 1800000 ms phase timeout",
     );
     expect(r.stderr).toBe(
@@ -643,13 +668,13 @@ describe("normalizeCompletedResult", () => {
   it("aborted + reason-less abort (undefined/blank reason): generic message unchanged", () => {
     const r1 = makeResult({ exitCode: 130, messages: [] });
     normalizeCompletedResult(r1, true, undefined);
-    expect(r1.errorMessage).toBe("Subagent was aborted.");
+    expect((r1 as any).errorMessage as any).toBe("Subagent was aborted.");
     const r2 = makeResult({ exitCode: 130, messages: [] });
     normalizeCompletedResult(r2, true, "   ");
-    expect(r2.errorMessage).toBe("Subagent was aborted.");
+    expect((r2 as any).errorMessage as any).toBe("Subagent was aborted.");
     const r3 = makeResult({ exitCode: 130, messages: [] });
     normalizeCompletedResult(r3, true, new Error(""));
-    expect(r3.errorMessage).toBe("Subagent was aborted.");
+    expect((r3 as any).errorMessage as any).toBe("Subagent was aborted.");
   });
 
   it("aborted + semantic success + reason: the suffixed message is still cleared", () => {
@@ -664,8 +689,8 @@ describe("normalizeCompletedResult", () => {
     });
     normalizeCompletedResult(r, true, new Error("phase timeout"));
     expect(r.exitCode).toBe(0);
-    expect(r.stopReason).toBeUndefined();
-    expect(r.errorMessage).toBeUndefined();
+    expect((r as any).stopReason as any).toBeUndefined();
+    expect((r as any).errorMessage as any).toBeUndefined();
   });
 
   it("exitCode > 0 + clean semantic success: exitCode → 0, stopReason cleared", () => {
@@ -684,7 +709,7 @@ describe("normalizeCompletedResult", () => {
     normalizeCompletedResult(r, false);
     expect(r.exitCode).toBe(0);
     // stopReason "stop" is the child's real final turn — it is kept.
-    expect(r.stopReason).toBe("stop");
+    expect((r as any).stopReason as any).toBe("stop");
   });
 
   it("exitCode > 0 + error final turn: NOT downgraded (the error is real)", () => {
@@ -703,8 +728,8 @@ describe("normalizeCompletedResult", () => {
     });
     normalizeCompletedResult(r, false);
     expect(r.exitCode).toBe(1);
-    expect(r.stopReason).toBe("error");
-    expect(r.errorMessage).toBe("503 service unavailable");
+    expect((r as any).stopReason as any).toBe("error");
+    expect((r as any).errorMessage as any).toBe("503 service unavailable");
   });
 
   it("exitCode > 0 + no semantic success: stopReason → error", () => {
@@ -714,8 +739,8 @@ describe("normalizeCompletedResult", () => {
       messages: [],
     });
     normalizeCompletedResult(r, false);
-    expect(r.stopReason).toBe("error");
-    expect(r.errorMessage).toBe("something went wrong");
+    expect((r as any).stopReason as any).toBe("error");
+    expect((r as any).errorMessage as any).toBe("something went wrong");
   });
 
   it("exitCode === 0: no changes", () => {
@@ -725,8 +750,8 @@ describe("normalizeCompletedResult", () => {
     });
     normalizeCompletedResult(r, false);
     expect(r.exitCode).toBe(0);
-    expect(r.stopReason).toBeUndefined();
-    expect(r.errorMessage).toBeUndefined();
+    expect((r as any).stopReason as any).toBeUndefined();
+    expect((r as any).errorMessage as any).toBeUndefined();
   });
 
   it("self-exited child with an aborted final turn: canonical abort outcome (lost loop line fallback)", () => {
@@ -750,9 +775,9 @@ describe("normalizeCompletedResult", () => {
     });
     normalizeCompletedResult(r, false);
     expect(r.exitCode).toBe(130);
-    expect(r.stopReason).toBe("aborted");
-    expect(r.errorMessage).toBe("Subagent was aborted.");
-    expect(r.sawAgentEnd).toBe(false);
+    expect((r as any).stopReason as any).toBe("aborted");
+    expect((r as any).errorMessage as any).toBe("Subagent was aborted.");
+    expect((r as any).sawAgentEnd as any).toBe(false);
     expect(isResultError(r)).toBe(true);
     expect(isResultSuccess(r)).toBe(false);
   });
@@ -967,8 +992,8 @@ describe("applyAbortOutcome", () => {
     const r = makeResult({ exitCode: 1, messages: [] });
     applyAbortOutcome(r, "loop detected: period-2 rhythm");
     expect(r.exitCode).toBe(130);
-    expect(r.stopReason).toBe("aborted");
-    expect(r.errorMessage).toBe(
+    expect((r as any).stopReason as any).toBe("aborted");
+    expect((r as any).errorMessage as any).toBe(
       "Subagent was aborted: loop detected: period-2 rhythm",
     );
     expect(r.stderr).toBe(
@@ -984,13 +1009,13 @@ describe("applyAbortOutcome", () => {
     });
     applyAbortOutcome(r, "   ");
     expect(r.exitCode).toBe(130);
-    expect(r.stopReason).toBe("aborted");
-    expect(r.errorMessage).toBe("Subagent was aborted.");
+    expect((r as any).stopReason as any).toBe("aborted");
+    expect((r as any).errorMessage as any).toBe("Subagent was aborted.");
     expect(r.stderr).toBe("child stderr");
 
     const r2 = makeResult({ exitCode: 130, messages: [] });
     applyAbortOutcome(r2);
-    expect(r2.errorMessage).toBe("Subagent was aborted.");
+    expect((r2 as any).errorMessage as any).toBe("Subagent was aborted.");
   });
 
   it("overrides a semantically-successful result (the loop line is authoritative)", () => {
@@ -1007,8 +1032,8 @@ describe("applyAbortOutcome", () => {
     });
     applyAbortOutcome(r, "loop detected: period-1 rhythm");
     expect(r.exitCode).toBe(130);
-    expect(r.stopReason).toBe("aborted");
-    expect(r.errorMessage).toBe(
+    expect((r as any).stopReason as any).toBe("aborted");
+    expect((r as any).errorMessage as any).toBe(
       "Subagent was aborted: loop detected: period-1 rhythm",
     );
     expect(isResultError(r)).toBe(true);

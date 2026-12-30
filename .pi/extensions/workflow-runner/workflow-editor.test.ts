@@ -304,7 +304,7 @@ describe("WorkflowEditorComponent (headless)", () => {
   it("edit phase: wire (w) adds an edge to the selected node; x removes it", () => {
     const fakes = makeFakes(tmp);
     const doc = validDoc();
-    doc.nodes.b = { type: "code", code: "" };
+    doc.nodes!.b = { type: "code", code: "" };
     const c = makeEditor(fakes, { phase: "edit", name: "wf", doc });
     // list: 0=workflow, 1=a, 2=b → select "a" (index 1)
     c.handleInput("\x1b[B"); // down
@@ -322,7 +322,7 @@ describe("WorkflowEditorComponent (headless)", () => {
   it("edit phase: x on a selected node deletes the node and its edges; the list clamps to the workflow row", () => {
     const fakes = makeFakes(tmp);
     const doc = validDoc();
-    doc.nodes.b = { type: "code", code: "(ctx) => 'b'" };
+    doc.nodes!.b = { type: "code", code: "(ctx) => 'b'" };
     doc.edges = [{ from: "a", to: "b" }];
     const c = makeEditor(fakes, { phase: "edit", name: "wf", doc });
     // list: 0=workflow, 1=a, 2=b, 3=edge → select node a (index 1).
@@ -354,8 +354,8 @@ describe("WorkflowEditorComponent (headless)", () => {
   it("edit phase: deleting a node reindexes the list; x on the surviving edge deletes exactly it (stale-selection pin)", () => {
     const fakes = makeFakes(tmp);
     const doc = validDoc();
-    doc.nodes.b = { type: "code", code: "(ctx) => 'b'" };
-    doc.nodes.c = { type: "code", code: "(ctx) => 'c'" };
+    doc.nodes!.b = { type: "code", code: "(ctx) => 'b'" };
+    doc.nodes!.c = { type: "code", code: "(ctx) => 'c'" };
     doc.edges = [
       { from: "a", to: "b" },
       { from: "b", to: "c" },
@@ -432,7 +432,7 @@ describe("WorkflowEditorComponent (headless)", () => {
     const fakes = makeFakes(tmp);
     trustTmpProject();
     const doc = validDoc();
-    (doc.nodes.a as any).task = "review {{args.missing}}";
+    (doc.nodes!.a as any).task = "review {{args.missing}}";
     const c = makeEditor(fakes, { phase: "edit", name: "wf", doc });
     const lines = c.render(80).join("\n");
     expect(lines).toContain("✗");
@@ -605,9 +605,9 @@ describe("WorkflowEditorComponent (headless)", () => {
     // A doc with a long node id, long task, and an edge so the inspector
     // and list panes both have content to clamp.
     const doc = validDoc("a-very-long-workflow-name-for-clamping");
-    (doc.nodes.a as any).task =
+    (doc.nodes!.a as any).task =
       "review this extremely long task text that definitely overflows a narrow pane";
-    doc.nodes.b = { type: "code", code: "(ctx) => ctx" };
+    doc.nodes!.b = { type: "code", code: "(ctx) => ctx" };
     doc.edges = [{ from: "a", to: "b" }];
     const c = makeEditor(fakes, { phase: "edit", name: doc.name, doc });
     // pi-tui's truncateToWidth injects ANSI resets, so measure VISUAL width
@@ -642,7 +642,7 @@ describe("WorkflowEditorComponent (headless)", () => {
   it("edit phase: node rename via Enter + focus change commits once (S1)", () => {
     const fakes = makeFakes(tmp);
     const doc = validDoc();
-    doc.nodes.b = { type: "code", code: "" };
+    doc.nodes!.b = { type: "code", code: "" };
     doc.edges = [{ from: "a", to: "b" }];
     const c = makeEditor(fakes, { phase: "edit", name: "wf", doc });
     // Select node "a" (list: workflow, a, b, edge) so its rename row
@@ -1355,7 +1355,7 @@ describe("WorkflowEditorComponent (headless)", () => {
     c.render(120);
     selectDown(c, 2);
     c.render(120);
-    const byId = Object.fromEntries(rows().map((r) => [r.id, r]));
+    const byId = Object.fromEntries(rows().map((r: any) => [r.id, r]));
     expect(byId["n.check.input"].label).toMatch(/input/);
     expect(byId["n.check.input"].text).toBe("{{src}}");
     expect(byId["n.check.predicate"].text).toBe("contains");
@@ -1412,13 +1412,13 @@ describe("WorkflowEditorComponent (headless)", () => {
       options?: () => string[];
     }>;
     const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
-    expect(byId["n.w.action"].options()).toEqual([
+    expect(byId["n.w.action"].options!()).toEqual([
       "notify",
       "write_file",
       "plan_phase",
     ]);
-    expect(byId["n.w.path"].display()).toBe("plans/x.md");
-    expect(byId["n.w.content"].display()).toBe("{{a}}");
+    expect(byId["n.w.path"].display!()).toBe("plans/x.md");
+    expect(byId["n.w.content"].display!()).toBe("{{a}}");
     // The plan_phase-only `op` row is NOT composed for a write_file variant.
     expect(byId["n.w.op"]).toBeUndefined();
     // Neither is another variant's message field.
@@ -2131,7 +2131,7 @@ describe("run pre-flight (agent trust)", () => {
     );
     const fakes = makeFakes(tmp);
     const doc = validDoc("agentwf2");
-    doc.nodes.a = { type: "subagent", agent: "uagent-x", task: "job" };
+    doc.nodes!.a = { type: "subagent", agent: "uagent-x", task: "job" };
     const c = openSaved(fakes, "agentwf2", doc);
     // Select node a — its inspector rows (incl. the agent picker) are
     // only built for the selected entry.
@@ -2405,7 +2405,7 @@ describe("WorkflowEditorComponent graph view", () => {
   it("defaults to list mode and g toggles without changing the document JSON", () => {
     const fakes = makeFakes(tmp);
     const doc = validDoc();
-    doc.nodes.b = { type: "code", code: "(ctx) => 'b'" };
+    doc.nodes!.b = { type: "code", code: "(ctx) => 'b'" };
     doc.edges = [{ from: "a", to: "b", label: "next" }];
     const c = makeEditor(fakes, { phase: "edit", name: "wf", doc });
     const before = JSON.stringify((c as any).doc);
@@ -2433,7 +2433,7 @@ describe("WorkflowEditorComponent graph view", () => {
   it("keeps graph selection, inspector focus, and editing actions wired to listIdx", () => {
     const fakes = makeFakes(tmp);
     const doc = validDoc();
-    doc.nodes.b = { type: "code", code: "(ctx) => 'b'" };
+    doc.nodes!.b = { type: "code", code: "(ctx) => 'b'" };
     const c = makeEditor(fakes, { phase: "edit", name: "wf", doc });
     c.handleInput("g");
     selectDown(c, 1); // workflow, a, b
@@ -2502,7 +2502,7 @@ describe("WorkflowEditorComponent graph view", () => {
   it("keeps arg and switch-case editing available in graph mode", () => {
     const fakes = makeFakes(tmp);
     const doc = validDoc();
-    doc.nodes.sw = {
+    doc.nodes!.sw = {
       type: "switch",
       input: "{{a}}",
       cases: [{ label: "one", equals: "1" }],

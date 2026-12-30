@@ -23,6 +23,7 @@ const CACHE_TTL_MS = 3000; // 3 seconds for file status (invalidate* still refre
 // command in another terminal). 1500 ms keeps out-of-band detection snappy
 // while cutting the idle spawn rate 3×.
 const BRANCH_TTL_MS = 1500;
+const GIT_OUTPUT_MAX_CHARS = 1024 * 1024;
 // Caches are keyed by cwd: a session switch to another repo must not serve
 // the previous repo's branch/status (the old single-slot caches leaked
 // across repos for up to a TTL) and each repo keeps independent refresh
@@ -95,6 +96,7 @@ function runGit(args: string[], timeoutMs = 200): Promise<string | null> {
     });
 
     let stdout = "";
+    let outputTruncated = false;
     let resolved = false;
     let timeoutId: NodeJS.Timeout | null = null;
 
@@ -106,11 +108,19 @@ function runGit(args: string[], timeoutMs = 200): Promise<string | null> {
     };
 
     proc.stdout.on("data", (data) => {
-      stdout += data.toString();
+      if (outputTruncated) return;
+      const chunk = data.toString();
+      const remaining = GIT_OUTPUT_MAX_CHARS - stdout.length;
+      if (chunk.length > remaining) {
+        outputTruncated = true;
+        stdout += chunk.slice(0, Math.max(0, remaining));
+      } else {
+        stdout += chunk;
+      }
     });
 
     proc.on("close", (code) => {
-      finish(code === 0 ? stdout.trim() : null);
+      finish(code === 0 && !outputTruncated ? stdout.trim() : null);
     });
 
     proc.on("error", () => {

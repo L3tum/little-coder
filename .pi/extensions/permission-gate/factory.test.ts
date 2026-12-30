@@ -1961,7 +1961,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       const secPi: any = { on: vi.fn(), registerCommand: vi.fn() };
       secMod.default(secPi);
       const secCommands = Object.fromEntries(
-        secPi.registerCommand.mock.calls.map(([n, d]) => [n, d]),
+        secPi.registerCommand.mock.calls.map(([n, d]: any) => [n, d]),
       );
       await secCommands["insecure-session"].handler("all ask", ctx);
       const file = join(agentDir, "security-session", "session-1.json");
@@ -1985,7 +1985,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       const secPi: any = { on: vi.fn(), registerCommand: vi.fn() };
       secMod.default(secPi);
       const secCommands = Object.fromEntries(
-        secPi.registerCommand.mock.calls.map(([n, d]) => [n, d]),
+        secPi.registerCommand.mock.calls.map(([n, d]: any) => [n, d]),
       );
       await secCommands[args[0]].handler(args[1], ctx);
       return secCommands;
@@ -2004,7 +2004,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
           readFileSync(join(agentDir, "settings.json"), "utf-8"),
         );
         rmSync(join(agentDir, "settings.json"));
-        await fireSecCommand([cmd, "allow"], ctx);
+        await fireSecCommand([cmd, "allow"] as any, ctx);
         const viaAlias = JSON.parse(
           readFileSync(join(agentDir, "settings.json"), "utf-8"),
         );

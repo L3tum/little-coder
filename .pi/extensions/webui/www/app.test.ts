@@ -4,9 +4,10 @@
 // loaded first, in index.html order).
 //
 // app.js is a plain browser script (no module exports, no exports guard).
-// It is evaluated with `new Function(src)()` after the jsdom document is set
-// up from index.html and the browser APIs jsdom lacks are stubbed on the
-// global scope:
+// It is evaluated through browser-script-harness.ts (function-scoped
+// `new Function` plus a file-URL sourceURL for V8 coverage) after the jsdom
+// document is set up from index.html and the browser APIs jsdom lacks are
+// stubbed on the global scope:
 //   • EventSource — tiny fake with a test helper to emit {event, data} SSE
 //     frames and to fire open/error so app.js's reconnect logic runs.
 //   • fetch — capturing stub that routes each /api/ops body to a canned
@@ -24,6 +25,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { evaluateBrowserScript } from "./browser-script-harness.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 // esc.js is a module script in the browser; for the classic eval below the
@@ -240,8 +242,8 @@ async function boot(
   vi.stubGlobal("confirm", () => true);
 
   // index.html order: esc.js (module) first, then app.js (classic).
-  new Function(ESC_SRC)();
-  new Function(APP_SRC)();
+  evaluateBrowserScript(ESC_SRC, join(here, "esc.js"));
+  evaluateBrowserScript(APP_SRC, join(here, "app.js"));
   await flush();
   return FakeEventSource.instances[FakeEventSource.instances.length - 1];
 }
@@ -474,12 +476,12 @@ describe("fleet wall", () => {
     const lost = document.querySelector("#wall .card.lost-prompts");
     expect(lost).not.toBeNull();
     // The prompt text renders verbatim but ESCAPED (no markup injection).
-    expect(lost.querySelector(".lost-prompt-item pre")!.textContent).toBe(
+    expect(lost!.querySelector(".lost-prompt-item pre")!.textContent).toBe(
       "fix the build <b>please</b>",
     );
-    expect(lost.querySelector(".lost-prompt-item b")).toBeNull();
+    expect(lost!.querySelector(".lost-prompt-item b")).toBeNull();
     // It is NOT a member card: the pid-keyed wall diff never matches it.
-    expect(lost.querySelector("[data-pid]")).toBeNull();
+    expect(lost!.querySelector("[data-pid]")).toBeNull();
 
     // An identical frame is a no-op (signature diff) — one section stays.
     es.emit(
@@ -545,7 +547,7 @@ describe("fleet wall", () => {
     expect(badge()!.getAttribute("title")).toContain("rm -rf /");
     expect(badge()!.getAttribute("title")).toContain("denied");
     // Detail pane carries the same badge.
-    card().click();
+    ((card() as any).click as any)();
     await flush();
     expect(
       document.getElementById("detailBadges")!.querySelector(".badge.danger"),
@@ -631,7 +633,7 @@ describe("fleet wall", () => {
     await flush();
     const badges = () => document.getElementById("detailBadges")!;
     // Both flags → running badge AND the uncounted (degraded) badge.
-    document.querySelector('.card[data-pid="300"]')!.click();
+    ((document.querySelector('.card[data-pid="300"]')! as any).click as any)();
     await flush();
     expect(badges().querySelector(".badge.running")).not.toBeNull();
     expect(badges().querySelector(".badge.degraded")!.textContent).toBe(
@@ -639,7 +641,7 @@ describe("fleet wall", () => {
     );
     expect(badges().querySelector(".badge.idle")).toBeNull();
     // Degraded only → uncounted badge, no running badge.
-    document.querySelector('.card[data-pid="200"]')!.click();
+    ((document.querySelector('.card[data-pid="200"]')! as any).click as any)();
     await flush();
     expect(badges().querySelector(".badge.running")).toBeNull();
     expect(badges().querySelector(".badge.degraded")!.textContent).toBe(
@@ -729,7 +731,10 @@ describe("wall: tails, subagents, diagnostics", () => {
     ]);
     await flush();
     const cards = document.querySelectorAll("#wall .card[data-pid]");
-    expect([...cards].map((c) => c.dataset.pid)).toEqual(["100", "400"]);
+    expect([...cards].map((c) => ((c as any).dataset as any).pid)).toEqual([
+      "100",
+      "400",
+    ]);
     const c100 = document.querySelector('.card[data-pid="100"]')!;
     expect(c100.querySelector(".badge.subcount")!.textContent).toBe("⌁2 sub");
     expect(c100.querySelector(".badge.subagent")).toBeNull();
@@ -879,7 +884,7 @@ describe("wall: tails, subagents, diagnostics", () => {
       member({ pid: 300, sessionName: "other" }),
     ]);
     await flush();
-    document.querySelector('.card[data-pid="100"]')!.click();
+    ((document.querySelector('.card[data-pid="100"]')! as any).click as any)();
     await flush();
     const list = document.getElementById("subagentList")!;
     expect(list.classList.contains("hidden")).toBe(false);
@@ -932,7 +937,7 @@ describe("wall: tails, subagents, diagnostics", () => {
     const chips = document.querySelectorAll("#dirChips .dir-chip");
     expect(chips).toHaveLength(1);
     expect(chips[0].textContent).toContain("↦");
-    expect(chips[0].title).toBe(
+    expect((chips[0] as any).title as any).toBe(
       "/srv/projects — everything under it is a valid spawn dir",
     );
   });
@@ -1115,7 +1120,9 @@ describe("op buttons (member pane)", () => {
       }),
     );
     await flush();
-    document.querySelector(`.card[data-pid="${pid}"]`)!.click();
+    (
+      (document.querySelector(`.card[data-pid="${pid}"]`)! as any).click as any
+    )();
     await flush();
     // TUI member pane: attached-terminal controls + send composer.
     expect(document.querySelector('[data-tctl="abort"]')).not.toBeNull();
@@ -1137,7 +1144,7 @@ describe("op buttons (member pane)", () => {
       }),
     );
     await flush();
-    document.querySelector(`.card[data-pid="300"]`)!.click();
+    ((document.querySelector(`.card[data-pid="300"]`)! as any).click as any)();
     await flush();
     // The pane opens with the web-rpc badge + the drive-from-the-table
     // notice (the transcript/tail is still the useful part) …
@@ -1269,7 +1276,7 @@ describe("op buttons (child pane)", () => {
     const row = document.querySelector(`tr[data-child="${id}"]`);
     expect(row).not.toBeNull();
     expect(row!.textContent).toContain(`pid ${900 + id}`);
-    row!.click();
+    ((row! as any).click as any)();
     await flush();
     expect(document.getElementById("controls")!.textContent).toContain(
       `Child ${id}`,
@@ -1400,7 +1407,7 @@ describe("Esc key layering", () => {
   const esc = (): void =>
     document.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
-    );
+    ) as any;
   const overlay = (): HTMLElement => document.getElementById("focusOverlay")!;
   const dialog = (): HTMLElement => document.getElementById("spawnDialog")!;
 
@@ -1417,7 +1424,7 @@ describe("Esc key layering", () => {
       }),
     );
     await flush();
-    document.querySelector('.card[data-pid="200"]')!.click();
+    ((document.querySelector('.card[data-pid="200"]')! as any).click as any)();
     await flush();
     expect(overlay().classList.contains("hidden")).toBe(false);
   }
@@ -1470,14 +1477,14 @@ describe("nested subagent focus", () => {
     );
     await flush();
     // Open the parent screen; its subagent list shows sub-a.
-    document.querySelector('.card[data-pid="100"]')!.click();
+    ((document.querySelector('.card[data-pid="100"]')! as any).click as any)();
     await flush();
     const overlay = document.getElementById("focusOverlay")!;
     const subagentList = document.getElementById("subagentList")!;
     expect(overlay.classList.contains("hidden")).toBe(false);
     expect(subagentList.classList.contains("hidden")).toBe(false);
     // Click the subagent row → nested focus on the sub.
-    document.querySelector(".sub-row")!.click();
+    ((document.querySelector(".sub-row")! as any).click as any)();
     await flush();
     expect(document.getElementById("detailTitle")!.textContent).toContain(
       "200",
@@ -1532,7 +1539,9 @@ describe("slash drop-down", () => {
   const key = (k: string): void =>
     document
       .getElementById("slashSearch")!
-      .dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
+      .dispatchEvent(
+        new KeyboardEvent("keydown", { key: k, bubbles: true }),
+      ) as any;
 
   async function openOwnerPane(): Promise<void> {
     const es = await boot({ route: SLASH_ROUTE });
@@ -1544,7 +1553,7 @@ describe("slash drop-down", () => {
       }),
     );
     await flush();
-    document.querySelector('.card[data-pid="100"]')!.click();
+    ((document.querySelector('.card[data-pid="100"]')! as any).click as any)();
     await flush();
     expect(
       document.getElementById("slashWrap")!.classList.contains("hidden"),
@@ -1563,14 +1572,14 @@ describe("slash drop-down", () => {
 
     // Filter narrows the list (control-first ordering preserved).
     const search = document.getElementById("slashSearch")!;
-    search.value = "sto";
+    (search as any).value = "sto";
     search.dispatchEvent(new Event("input"));
     await flush();
     expect(items()).toHaveLength(1);
     expect(items()[0].textContent).toContain("/stop");
 
     // Reset the filter; ArrowDown/ArrowUp move the active row.
-    search.value = "";
+    (search as any).value = "";
     search.dispatchEvent(new Event("input"));
     await flush();
     expect(items()).toHaveLength(3);
@@ -1597,7 +1606,7 @@ describe("slash drop-down", () => {
     document.getElementById("slashBtn")!.click();
     await flush();
     const search = document.getElementById("slashSearch")!;
-    search.value = "new";
+    (search as any).value = "new";
     search.dispatchEvent(new Event("input"));
     await flush();
     key("Enter");
@@ -1704,13 +1713,14 @@ describe("children table no-op poll", () => {
     const row = document.querySelector('tr[data-child="1"]')!;
     expect(row).not.toBeNull();
     const details = row.querySelector("details.stderr-tail")!;
-    details.open = true; // the user expanded "why did the spawn die"
+    (details as any).open = true; // the user expanded "why did the spawn die"
     // Next 2.5 s poll with UNCHANGED data → signature skip.
     vi.advanceTimersByTime(2500);
     await flush();
     expect(document.querySelector('tr[data-child="1"]')).toBe(row); // not rebuilt
     expect(
-      document.querySelector('tr[data-child="1"] details.stderr-tail')!.open,
+      (document.querySelector('tr[data-child="1"] details.stderr-tail')! as any)
+        .open as any,
     ).toBe(true); // still open
   });
 
@@ -1745,13 +1755,15 @@ describe("children table no-op poll", () => {
     await boot({ route });
     await flush();
     const details = document.querySelector("details.stderr-tail")!;
-    details.open = true;
+    (details as any).open = true;
     // Data changes (stderr tail grows) → the signature changes → rebuild.
     stderr = "boom\nsecond line\nthird line";
     vi.advanceTimersByTime(2500);
     await flush();
     const rebuilt = document.querySelector('tr[data-child="1"]')!;
-    expect(rebuilt.querySelector("details.stderr-tail")!.open).toBe(true);
+    expect(
+      (rebuilt.querySelector("details.stderr-tail")! as any).open as any,
+    ).toBe(true);
     expect(rebuilt.textContent).toContain("third line");
   });
 });
@@ -1942,11 +1954,11 @@ describe("dead-child spawn guard", () => {
     const deadRow = document.querySelector('tr[data-child="1"]')!;
     expect(deadRow.classList.contains("dead-row")).toBe(true);
     expect(deadRow.textContent).toContain("dead (code 3)");
-    deadRow.click();
+    ((deadRow as any).click as any)();
     await flush();
     expect(overlay.classList.contains("hidden")).toBe(true); // pane did NOT open
     // Live row: still a pane action.
-    document.querySelector('tr[data-child="2"]')!.click();
+    ((document.querySelector('tr[data-child="2"]')! as any).click as any)();
     await flush();
     expect(overlay.classList.contains("hidden")).toBe(false);
     expect(document.getElementById("controls")!.textContent).toContain(
@@ -2113,9 +2125,10 @@ describe("trust-model banner", () => {
 });
 
 // ── TAIL-CAP POLICY (computeTailSet — pure) ────────────────────────────────
-// Direct unit tests of the wall's admission policy. The harness evals app.js
-// with `new Function(src)()`, so top-level names reach the tests only via
-// the window hooks app.js installs (window.computeTailSet / window.sig).
+// Direct unit tests of the wall's admission policy. The harness evaluates
+// app.js in the same function scope as before, so top-level names reach the
+// tests only via the window hooks app.js installs
+// (window.computeTailSet / window.sig).
 interface TailPolicy {
   computeTailSet: (
     members: { pid: number }[],
@@ -2753,7 +2766,9 @@ describe("workflow run-status strip + workflow.list throttle", () => {
     expect(fetchCalls.filter((c) => opOf(c) === "workflow.run")).toHaveLength(
       1,
     );
-    expect(document.getElementById("wfRunOkBtn")!.disabled).toBe(true);
+    expect(
+      (document.getElementById("wfRunOkBtn")! as any).disabled as any,
+    ).toBe(true);
 
     resolveRun({ ok: true, childId: 7, pid: 907, sessionFile: null });
     await flush();
@@ -2905,6 +2920,285 @@ describe("workflow run-status strip + workflow.list throttle", () => {
           (c.body as Record<string, unknown>).path === path,
       ),
     ).toBe(true);
+  });
+});
+
+describe("browser-script edge branches", () => {
+  it("renders message variants, tool calls, and system entries without dropping content", async () => {
+    await boot();
+    const app = (window as any).__wf;
+    const entries = document.getElementById("entries")!;
+    const append = (entry: unknown): boolean => app.appendEntry(entry);
+
+    expect(append(null)).toBe(false);
+    expect(
+      append({
+        id: "duplicate",
+        type: "message",
+        message: { role: "user", content: "first" },
+      }),
+    ).toBe(true);
+    expect(
+      append({
+        id: "duplicate",
+        type: "message",
+        message: { role: "user", content: "ignored duplicate" },
+      }),
+    ).toBe(false);
+
+    const circular: { self?: unknown } = {};
+    circular.self = circular;
+    append({
+      id: "assistant-edge",
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "hello" },
+          null,
+          { type: "text", text: 42 },
+          { type: "text", text: "world" },
+          { type: "thinking", thinking: "because" },
+          { type: "thinking", thinking: 7 },
+          { type: "toolCall", name: "", arguments: circular },
+          {
+            type: "toolCall",
+            name: "long",
+            arguments: { value: "x".repeat(100) },
+          },
+        ],
+      },
+    });
+    const assistant = entries.querySelector(
+      '[data-entry-id="assistant-edge"]',
+    )!;
+    expect(assistant.querySelector(".text")!.textContent).toBe("hello\nworld");
+    expect(assistant.querySelector(".think pre")!.textContent).toBe("because");
+    expect(assistant.querySelectorAll(".toolcall")).toHaveLength(2);
+    expect(assistant.querySelectorAll(".toolcall")[0].textContent).toContain(
+      "⚙ tool {}",
+    );
+    expect(assistant.querySelectorAll(".toolcall")[1].textContent).toContain(
+      "⚙ long",
+    );
+    expect(assistant.querySelectorAll(".toolcall")[1].textContent).toContain(
+      "…",
+    );
+
+    append({
+      id: "result-edge",
+      type: "message",
+      message: { role: "toolResult", content: "x".repeat(2001) },
+    });
+    const result = entries.querySelector('[data-entry-id="result-edge"]')!;
+    expect(result.querySelector(".who")!.textContent).toBe("tool result");
+    expect(result.querySelector("pre")!.textContent).toHaveLength(1998);
+    expect(result.querySelector("pre")!.textContent!.endsWith("…")).toBe(true);
+
+    append({
+      id: "system-edge",
+      type: "message",
+      message: { role: "system", content: { not: "text" } },
+    });
+    expect(
+      entries.querySelector('[data-entry-id="system-edge"]')!.textContent,
+    ).toBe("system");
+
+    append({ id: "model-edge", type: "model_change", modelId: "m2" });
+    append({ id: "model-fallback", type: "model_change" });
+    append({ id: "think-edge", type: "thinking_level_change" });
+    append({ id: "compact-edge", type: "compaction" });
+    append({
+      id: "custom-message-edge",
+      type: "custom_message",
+      message: { role: "user", content: "custom body" },
+    });
+    expect(
+      entries.querySelector('[data-entry-id="model-edge"]')!.textContent,
+    ).toBe("model: m2");
+    expect(
+      entries.querySelector('[data-entry-id="model-fallback"]')!.textContent,
+    ).toBe("model: changed");
+    expect(
+      entries.querySelector('[data-entry-id="think-edge"]')!.textContent,
+    ).toBe("thinking: changed");
+    expect(
+      entries.querySelector('[data-entry-id="compact-edge"]')!.textContent,
+    ).toBe("— context compacted —");
+    expect(
+      entries.querySelector('[data-entry-id="custom-message-edge"]')!
+        .textContent,
+    ).toContain("custom body");
+    expect(append({ type: "custom", customType: "other", data: {} })).toBe(
+      false,
+    );
+  });
+
+  it("trims the transcript DOM once and keeps the marker while removing old ids", async () => {
+    await boot();
+    const app = (window as any).__wf;
+    const entries = document.getElementById("entries")!;
+    const entry = (i: number) => ({
+      id: `trim-${i}`,
+      type: "message",
+      message: { role: "user", content: `line ${i}` },
+    });
+    for (let i = 0; i <= 300; i++) app.appendEntry(entry(i));
+    expect(entries.querySelectorAll("[data-entry-id]")).toHaveLength(300);
+    expect(entries.querySelector('[data-entry-id="trim-0"]')).toBeNull();
+    expect(entries.querySelector("[data-trim-note]")).not.toBeNull();
+
+    app.appendEntry(entry(301));
+    expect(entries.querySelectorAll("[data-trim-note]")).toHaveLength(1);
+    expect(entries.querySelector('[data-entry-id="trim-1"]')).toBeNull();
+    expect(entries.querySelector('[data-entry-id="trim-301"]')).not.toBeNull();
+    expect(app.state.seenIds.has("trim-0")).toBe(false);
+    expect(app.state.seenIds.has("trim-301")).toBe(true);
+  });
+
+  it("keeps the wall tail buffer bounded at 200 entries", async () => {
+    const es = await boot();
+    es.emit(
+      "fleet.update",
+      JSON.stringify({ owner: null, members: [member({ pid: 200 })] }),
+    );
+    for (let i = 1; i <= 201; i++) {
+      es.emit(
+        "entry",
+        JSON.stringify({
+          pid: 200,
+          entry: {
+            type: "message",
+            message: { role: "user", content: `line ${i}` },
+          },
+        }),
+      );
+    }
+    await flush();
+    const lines = document.querySelectorAll(
+      '.card[data-pid="200"] .mini .line',
+    );
+    expect(lines).toHaveLength(6);
+    expect(lines[0].textContent).toBe("you: line 196");
+    expect(lines[5].textContent).toBe("you: line 201");
+  });
+
+  it("does not evict a focused tail when stale tails fill the cap", async () => {
+    await boot();
+    const stale = Array.from({ length: 12 }, (_, i) => 100 + i);
+    const next = policy().computeTailSet(
+      [{ pid: 2 }, { pid: 1 }],
+      new Set(stale),
+      new Map(),
+      1,
+    );
+    expect(next.has(1)).toBe(true);
+    expect(next.has(2)).toBe(false);
+    expect(next.size).toBe(13);
+  });
+
+  it("truncates long directory labels and uses a pid when cwd has no basename", async () => {
+    const longDir = `/srv/${"a".repeat(60)}/project`;
+    await boot({
+      route: (c) =>
+        opOf(c) === "children"
+          ? {
+              status: 200,
+              json: { ok: true, children: [], allowedDirs: [longDir] },
+            }
+          : defaultRoute(c),
+    });
+    const es = FakeEventSource.instances.at(-1)!;
+    es.emit(
+      "fleet.update",
+      JSON.stringify({
+        owner: null,
+        members: [member({ pid: 400, cwd: "/", sessionName: null })],
+      }),
+    );
+    await flush();
+    const chip = document.querySelector("#dirChips .dir-chip")!;
+    expect(chip.textContent).toContain("…");
+    expect(chip.getAttribute("title")).toBe(
+      `${longDir} — everything under it is a valid spawn dir`,
+    );
+    expect(
+      document.querySelector('.card[data-pid="400"] .card-title')!.textContent,
+    ).toBe("400");
+  });
+
+  it("renders owner control fallbacks and non-numeric/present usage values", async () => {
+    await boot({
+      route: (c) => {
+        switch (opOf(c)) {
+          case "owner_models":
+            return {
+              status: 200,
+              json: {
+                ok: true,
+                models: [
+                  { provider: "p", id: "a" },
+                  { provider: "p", id: "b" },
+                ],
+                current: { provider: "p", id: "b" },
+              },
+            };
+          case "owner_thinking":
+            return {
+              status: 200,
+              json: { ok: true, levels: ["off", "low"], level: "low" },
+            };
+          case "owner_tools":
+            return {
+              status: 200,
+              json: {
+                ok: true,
+                active: ["read"],
+                all: [null, {}, { name: "read" }, { name: "bash" }],
+              },
+            };
+          case "owner_usage":
+            return {
+              status: 200,
+              json: {
+                ok: true,
+                usage: { percent: "12", tokens: 100, contextWindow: 1000 },
+                isIdle: false,
+              },
+            };
+          default:
+            return defaultRoute(c);
+        }
+      },
+    });
+    const es = FakeEventSource.instances.at(-1)!;
+    es.emit(
+      "fleet.update",
+      JSON.stringify({
+        owner: { pid: 100, cwd: "/home/tom/owner" },
+        members: [member({ pid: 100, sessionName: "owner" })],
+      }),
+    );
+    await flush();
+    ((document.querySelector('.card[data-pid="100"]')! as any).click as any)();
+    await flush();
+    const models = document.querySelectorAll<HTMLOptionElement>(
+      "#oc-modelSel option",
+    );
+    expect(models).toHaveLength(2);
+    expect(models[1].selected).toBe(true);
+    expect(
+      document.querySelector<HTMLSelectElement>("#oc-thinkSel")!.value,
+    ).toBe("low");
+    const tools = document.querySelectorAll<HTMLInputElement>(
+      "#oc-tools input[type=checkbox]",
+    );
+    expect(tools).toHaveLength(2);
+    expect(tools[0].checked).toBe(true);
+    expect(tools[1].checked).toBe(false);
+    expect(document.getElementById("oc-usage")!.textContent).toBe(
+      "context — · 100/1000 · busy",
+    );
   });
 });
 

@@ -4,7 +4,13 @@
  * webui-state.test.ts (the split; behavior unchanged).
  */
 import { describe, expect, it, vi } from "vitest";
-import { existsSync, lstatSync, mkdirSync, symlinkSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import { ensureSpawnDir, expandHome, isAllowedDir } from "./webui-state.mjs";
@@ -149,6 +155,55 @@ describe("expandHome / isAllowedDir (spawn whitelist)", () => {
     symlinkSync(outside, linkAsAllow);
     expect(isAllowedDir(outside, [linkAsAllow])).toBe(true);
     expect(isAllowedDir(allowed, [linkAsAllow])).toBe(false);
+  });
+
+  it("resolves link/.. in kernel order and never creates through the escaped alias", () => {
+    const root = mkTmp("kernel-dotdot");
+    const repo = join(root, "repo");
+    const outside = join(root, "outside");
+    const nested = join(outside, "nested");
+    mkdirSync(repo);
+    mkdirSync(nested, { recursive: true });
+    symlinkSync(nested, join(repo, "link"));
+
+    // Keep the raw spelling: path.join(repo, "link", "..") would erase the
+    // regression before the policy sees it.
+    const escaped = `${repo}/link/..`;
+    expect(isAllowedDir(escaped, [repo])).toBe(false);
+    expect(isAllowedDir(escaped, [outside])).toBe(true);
+
+    const rawNew = `${repo}/link/../escaped-new`;
+    const refused = ensureSpawnDir(rawNew, [repo]);
+    expect(refused.ok).toBe(false);
+    expect(existsSync(join(outside, "escaped-new"))).toBe(false);
+    expect(existsSync(join(repo, "escaped-new"))).toBe(false);
+
+    // The same spelling is valid when its kernel-resolved destination is the
+    // allowlisted outside directory; creation must use that destination.
+    const accepted = ensureSpawnDir(rawNew, [outside]);
+    expect(accepted).toEqual({
+      ok: true,
+      path: join(outside, "escaped-new"),
+    });
+    expect(existsSync(join(outside, "escaped-new"))).toBe(true);
+  });
+
+  it("refuses dangling links and regular files when .. would hide the invalid component", () => {
+    const root = mkTmp("broken-dotdot");
+    const repo = join(root, "repo");
+    mkdirSync(repo);
+    symlinkSync(join(repo, "missing-target"), join(repo, "broken"));
+    const raw = `${repo}/broken/../created-through-broken-link`;
+
+    expect(isAllowedDir(raw, [repo])).toBe(false);
+    expect(ensureSpawnDir(raw, [repo]).ok).toBe(false);
+    expect(existsSync(join(repo, "created-through-broken-link"))).toBe(false);
+
+    writeFileSync(join(repo, "regular-file"), "not a directory");
+    const rawFile = `${repo}/regular-file/../created-through-file`;
+    expect(isAllowedDir(rawFile, [repo])).toBe(false);
+    expect(ensureSpawnDir(rawFile, [repo]).ok).toBe(false);
+    expect(existsSync(join(repo, "created-through-file"))).toBe(false);
   });
 
   it("BROKEN symlink as an intermediate component with a missing tail is refused (the exact PoC shape)", () => {

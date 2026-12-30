@@ -28,7 +28,8 @@ interface BashModeEditorOptions {
   editorBoundaryShortcuts?: EditorBoundaryShortcuts;
   onInterrupt: () => void;
   onNotify: (message: string, level?: "info" | "warning" | "error") => void;
-  getHistoryEntries: (prefix: string) => string[];
+  getHistoryEntries: (prefix: string) => string[] | Promise<string[]>;
+  getHistoryCwd?: () => string;
   resolveGhostSuggestion: (
     text: string,
     signal: AbortSignal,
@@ -110,6 +111,11 @@ export class BashModeEditor extends CustomEditor {
   private shellHistoryIndex = -1;
   private shellHistoryItems: string[] = [];
   private shellHistoryDraft = "";
+  private shellHistoryNavigation: Promise<void> | null = null;
+  private shellHistoryQueuedDirection: -1 | 1 | null = null;
+  private shellHistoryQueuedGeneration = 0;
+  private shellHistoryGeneration = 0;
+  private shellHistoryCwd: string | undefined;
   private ghost: GhostSuggestion | null = null;
   private ghostAbort: AbortController | null = null;
   private ghostToken = 0;
@@ -149,6 +155,8 @@ export class BashModeEditor extends CustomEditor {
   }
 
   dismissBashModeUi(): void {
+    this.shellHistoryGeneration++;
+    this.shellHistoryQueuedDirection = null;
     this.shellHistoryIndex = -1;
     this.shellHistoryItems = [];
     this.shellHistoryDraft = "";
@@ -165,6 +173,11 @@ export class BashModeEditor extends CustomEditor {
   }
 
   handleInput(data: string): void {
+    const historyNavigation =
+      this.optionsRef.isBashModeActive() &&
+      (this.keybindingsRef.matches(data, "tui.editor.cursorUp") ||
+        this.keybindingsRef.matches(data, "tui.editor.cursorDown"));
+    if (!historyNavigation) this.shellHistoryGeneration++;
     const droppedPathText = droppedPathTextFromInput(data);
     if (droppedPathText !== null) {
       this.insertTextAtCursor(droppedPathText);
@@ -405,11 +418,63 @@ export class BashModeEditor extends CustomEditor {
   }
 
   private navigateShellHistory(direction: -1 | 1): void {
+    this.shellHistoryQueuedDirection = direction;
+    this.shellHistoryQueuedGeneration = this.shellHistoryGeneration;
+    this.scheduleShellHistoryNavigation();
+  }
+
+  private scheduleShellHistoryNavigation(): void {
+    if (this.shellHistoryNavigation) return;
+    this.shellHistoryNavigation = (async () => {
+      while (this.shellHistoryQueuedDirection !== null) {
+        const direction = this.shellHistoryQueuedDirection;
+        const generation = this.shellHistoryQueuedGeneration;
+        this.shellHistoryQueuedDirection = null;
+        if (generation !== this.shellHistoryGeneration) continue;
+        try {
+          await this.performShellHistoryNavigation(direction, generation);
+        } catch (error) {
+          console.debug(
+            "[powerline-footer] Shell history navigation failed:",
+            error,
+          );
+        }
+      }
+    })().finally(() => {
+      this.shellHistoryNavigation = null;
+      if (this.shellHistoryQueuedDirection !== null) {
+        this.scheduleShellHistoryNavigation();
+      }
+    });
+  }
+
+  private async performShellHistoryNavigation(
+    direction: -1 | 1,
+    generation: number,
+  ): Promise<void> {
+    if (generation !== this.shellHistoryGeneration) return;
+    const historyCwd = this.optionsRef.getHistoryCwd?.();
+    if (historyCwd !== undefined && historyCwd !== this.shellHistoryCwd) {
+      this.shellHistoryIndex = -1;
+      this.shellHistoryItems = [];
+      this.shellHistoryDraft = "";
+      this.shellHistoryCwd = historyCwd;
+    }
     const prefix = this.shellHistoryDraft || this.getExpandedText();
     if (this.shellHistoryIndex === -1) {
       this.shellHistoryDraft = prefix;
-      this.shellHistoryItems = this.optionsRef.getHistoryEntries(prefix);
+      const items = await this.optionsRef.getHistoryEntries(prefix);
+      if (generation !== this.shellHistoryGeneration) return;
+      if (
+        historyCwd !== undefined &&
+        historyCwd !== this.optionsRef.getHistoryCwd?.()
+      ) {
+        this.shellHistoryCwd = undefined;
+        return;
+      }
+      this.shellHistoryItems = items;
     }
+    if (generation !== this.shellHistoryGeneration) return;
 
     if (this.shellHistoryItems.length === 0) {
       this.optionsRef.onNotify("No shell history matches", "info");
@@ -459,7 +524,12 @@ export class BashModeEditor extends CustomEditor {
         this.tui.requestRender();
       })
       .catch((error) => {
-        if (error instanceof Error && error.message === "aborted") return;
+        if (
+          controller.signal.aborted ||
+          currentToken !== this.ghostToken ||
+          (error instanceof Error && error.message === "aborted")
+        )
+          return;
         console.debug(
           "[powerline-footer] Failed to resolve bash ghost suggestion:",
           error,

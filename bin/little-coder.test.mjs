@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   statSync,
+  symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -199,6 +200,46 @@ describe("resolveExtensionEntry", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("rejects absolute and parent-relative package.json.main values", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-ext-test-"));
+    try {
+      const dir = join(tmp, "ext");
+      mkdirSync(dir, { recursive: true });
+      const outside = join(tmp, "outside.js");
+      writeFileSync(outside, "module.exports = {}");
+      const pkgPath = join(dir, "package.json");
+      writeFileSync(pkgPath, JSON.stringify({ main: "../outside.js" }));
+      expect(resolveExtensionEntry(dir)).toBeNull();
+      writeFileSync(pkgPath, JSON.stringify({ main: outside }));
+      expect(resolveExtensionEntry(dir)).toBeNull();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects package.json.main and index symlinks that escape the package", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-ext-test-"));
+    try {
+      const dir = join(tmp, "ext");
+      mkdirSync(join(dir, "lib"), { recursive: true });
+      const outside = join(tmp, "outside.js");
+      writeFileSync(outside, "module.exports = {}");
+      symlinkSync(outside, join(dir, "lib", "index.js"));
+      writeFileSync(
+        join(dir, "package.json"),
+        JSON.stringify({ main: "lib/index.js" }),
+      );
+      expect(resolveExtensionEntry(dir)).toBeNull();
+
+      rmSync(join(dir, "package.json"));
+      rmSync(join(dir, "lib", "index.js"));
+      symlinkSync(outside, join(dir, "index.ts"));
+      expect(resolveExtensionEntry(dir)).toBeNull();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---- addPiResources ----
@@ -257,6 +298,26 @@ describe("addPiResources", () => {
     expect(console.warn).toHaveBeenCalledWith(
       "little-coder: skipping missing extension resource /base/does-not-exist",
     );
+  });
+
+  it("rejects absolute, parent-relative, and symlink-escaping resources", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-res-test-"));
+    try {
+      const base = join(tmp, "pkg");
+      mkdirSync(base, { recursive: true });
+      const outside = join(tmp, "outside.js");
+      writeFileSync(outside, "export default {}");
+      symlinkSync(outside, join(base, "linked.js"));
+      const args = [];
+      addPiResources(args, "--extension", base, [
+        outside,
+        "../outside.js",
+        "linked.js",
+      ]);
+      expect(args).toEqual([]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1105,5 +1166,95 @@ describe.skipIf(!existsSync("/proc"))(
         }
       },
     );
+  },
+);
+
+// Directly signal the launcher parent (not just its child) to pin the
+// SIGINT/SIGTERM/SIGHUP forwarding installed by wireLauncherChild.
+describe.skipIf(!existsSync("/proc"))(
+  "parent signal forwarding (Linux-only)",
+  () => {
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+      it(
+        `forwards ${signal} sent to the launcher parent`,
+        { timeout: 20_000 },
+        async () => {
+          const tmp = mkdtempSync(join(tmpdir(), "lc-parent-sig-"));
+          const agentDir = join(tmp, "agent");
+          const readyFile = join(tmp, "ready");
+          const signalLog = join(tmp, "signals.log");
+          const stubPath = join(tmp, "stub-pi.mjs");
+          writeFileSync(
+            stubPath,
+            `import { appendFileSync, writeFileSync } from "node:fs";
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(sig, () => {
+    appendFileSync(process.env.LC_SIGNAL_LOG, sig + "\\n");
+    process.exit(0);
+  });
+}
+writeFileSync(process.env.LC_READY_FILE, String(process.pid));
+setInterval(() => {}, 1000);
+`,
+          );
+          let launcher;
+          let childPid = null;
+          try {
+            launcher = spawn(
+              process.execPath,
+              [join(repoRoot, "bin", "little-coder.mjs")],
+              {
+                cwd: tmp,
+                stdio: ["ignore", "pipe", "pipe"],
+                env: {
+                  ...process.env,
+                  LITTLE_CODER_NO_UPDATE_CHECK: "1",
+                  LITTLE_CODER_DEV: "1",
+                  LITTLE_CODER_PI_ENTRY: stubPath,
+                  PI_CODING_AGENT_DIR: agentDir,
+                  LC_READY_FILE: readyFile,
+                  LC_SIGNAL_LOG: signalLog,
+                },
+              },
+            );
+            launcher.stdout.resume();
+            launcher.stderr.resume();
+            const closed = new Promise((resolve) =>
+              launcher.once("close", (code, sig) => resolve([code, sig])),
+            );
+
+            const deadline = Date.now() + 5_000;
+            while (!existsSync(readyFile)) {
+              if (launcher.exitCode !== null || launcher.signalCode !== null) {
+                throw new Error("launcher exited before the stub was ready");
+              }
+              if (Date.now() > deadline) {
+                throw new Error("stub did not become ready within 5 s");
+              }
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            childPid = Number(readFileSync(readyFile, "utf8"));
+            // The stub writes ready from its own top level; give the launcher
+            // a turn to finish installing its parent signal handlers.
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            process.kill(launcher.pid, signal);
+            const [code, sig] = await closed;
+            expect(code).toBe(0);
+            expect(sig).toBeNull();
+            expect(readFileSync(signalLog, "utf8").trim()).toBe(signal);
+          } finally {
+            if (childPid) {
+              try {
+                process.kill(childPid, "SIGKILL");
+              } catch {
+                // already gone
+              }
+            }
+            launcher?.kill("SIGKILL");
+            rmSync(tmp, { recursive: true, force: true });
+          }
+        },
+      );
+    }
   },
 );

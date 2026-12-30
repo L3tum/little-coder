@@ -18,7 +18,7 @@ function unknownAgentRun(runner: RunnerModule) {
     agents: [],
     agentName: "loader-fidelity-missing-agent",
     task: "loader fidelity",
-  } as Parameters<RunnerModule["runAgent"]>[0]);
+  } as unknown as Parameters<RunnerModule["runAgent"]>[0]);
 }
 
 afterEach(() => {

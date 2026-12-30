@@ -14,14 +14,17 @@ Usage:
     result = rpc.prompt_and_collect("Implement solve() in solution.py")
     rpc.close()
 """
+
 from __future__ import annotations
 
 import json
 import os
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -29,6 +32,33 @@ from typing import Callable, Optional
 REPO_ROOT = Path(__file__).parent.parent
 PI_BIN = REPO_ROOT / "node_modules" / ".bin" / "pi"
 TB_SHELL_PREFIX = "__LC_TB_SHELL__:"
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Replace *path* atomically with UTF-8 text.
+
+    Benchmark runners can be interrupted between tasks.  Writing a unique
+    temporary file beside the destination and replacing it prevents a
+    partially-written JSON/JSONL artifact from being observed after a crash.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        tmp_path.replace(path)
+    finally:
+        try:
+            tmp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def atomic_write_json(path: Path, value: object) -> None:
+    """Write JSON using the same indented representation as the runners."""
+    atomic_write_text(path, json.dumps(value, indent=2))
 
 
 def _extension_paths() -> list[str]:
@@ -52,6 +82,7 @@ def _extension_paths() -> list[str]:
 @dataclass
 class PromptResult:
     """Outcome of a single prompt_and_collect() call."""
+
     assistant_text: str = ""
     tool_calls: list[dict] = field(default_factory=list)  # [{name, args, result_text, is_error}]
     agent_ended: bool = False
@@ -80,7 +111,9 @@ class PiRpc:
         tb_shell_handler: Optional[Callable[[dict], str]] = None,
     ):
         if not PI_BIN.exists():
-            raise FileNotFoundError(f"pi CLI not found at {PI_BIN}. Run `npm install` in {REPO_ROOT}.")
+            raise FileNotFoundError(
+                f"pi CLI not found at {PI_BIN}. Run `npm install` in {REPO_ROOT}."
+            )
 
         self._tb_shell_handler = tb_shell_handler
 
@@ -147,7 +180,7 @@ class PiRpc:
 
         # Demultiplexer state
         self._responses: dict[str, dict] = {}
-        self._event_q: list[dict] = []
+        self._event_q: deque[dict] = deque()
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
         self._closed = False
@@ -205,7 +238,7 @@ class PiRpc:
             title = req.get("title", "") or ""
             if title.startswith(TB_SHELL_PREFIX) and self._tb_shell_handler is not None:
                 try:
-                    payload = json.loads(title[len(TB_SHELL_PREFIX):])
+                    payload = json.loads(title[len(TB_SHELL_PREFIX) :])
                     result = self._tb_shell_handler(payload)
                 except Exception as e:
                     result = f"Error in TB shell handler: {e}"
@@ -219,11 +252,13 @@ class PiRpc:
         elif method == "select":
             # Take the first option
             opts = req.get("options", [])
-            self._send({
-                "type": "extension_ui_response",
-                "id": rid,
-                "value": opts[0] if opts else "",
-            })
+            self._send(
+                {
+                    "type": "extension_ui_response",
+                    "id": rid,
+                    "value": opts[0] if opts else "",
+                }
+            )
         elif method == "editor":
             prefill = req.get("prefill", "") or ""
             self._send({"type": "extension_ui_response", "id": rid, "value": prefill})
@@ -231,10 +266,12 @@ class PiRpc:
             # Accumulate for the harness to persist (skill injections,
             # thinking-budget fires, quality-monitor corrections, etc.).
             with self._lock:
-                self._notifications.append({
-                    "message": req.get("message", ""),
-                    "notifyType": req.get("notifyType", "info"),
-                })
+                self._notifications.append(
+                    {
+                        "message": req.get("message", ""),
+                        "notifyType": req.get("notifyType", "info"),
+                    }
+                )
         # setStatus / setWidget / setTitle / set_editor_text are fire-and-forget
 
     # ── Send / recv ──────────────────────────────────────────────────────
@@ -264,7 +301,12 @@ class PiRpc:
         with self._cv:
             while True:
                 while self._event_q:
-                    ev = self._event_q.pop(0)
+                    # Real clients use a deque; retain compatibility with
+                    # list-based fixtures used by older unit tests.
+                    if isinstance(self._event_q, deque):
+                        ev = self._event_q.popleft()
+                    else:
+                        ev = self._event_q.pop(0)
                     collected.append(ev)
                     if predicate(ev):
                         return collected

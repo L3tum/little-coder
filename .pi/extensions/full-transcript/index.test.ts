@@ -176,7 +176,7 @@ describe("installFullTranscriptPatch", () => {
   }
 
   it("replaces context-window entries with the full branch", () => {
-    const h = harness({ store: makeStore([e("a"), e("b")]).store });
+    const h = harness({ store: makeStore([e("a"), e("b")]).store } as any);
     expect(h.applied).toBe(true);
     h.proto.renderSessionEntries.call(h.self, [e("b")]);
     expect(h.rendered).toEqual([
@@ -191,7 +191,7 @@ describe("installFullTranscriptPatch", () => {
     const h = harness({
       enabled: false,
       store: makeStore([e("a"), e("b")]).store,
-    });
+    } as any);
     const passed = [e("b")];
     h.proto.renderSessionEntries.call(h.self, passed);
     expect(h.rendered[0]).toBe(passed);
@@ -202,14 +202,14 @@ describe("installFullTranscriptPatch", () => {
       [e("1"), e("c1", "compaction", { firstKeptEntryId: "2" }), e("2")],
       3,
     );
-    const h = harness({ store });
+    const h = harness({ store } as any);
     h.proto.renderSessionEntries.call(h.self, [e("c1"), e("2")]);
     expect(calls.rehydrate).toBe(1);
     expect(calls.prune).toEqual(["2"]);
   });
 
   it("suppresses the compaction summary + cost appended in the same pass, then re-arms off", () => {
-    const h = harness({ store: makeStore([e("a")]).store });
+    const h = harness({ store: makeStore([e("a")]).store } as any);
     h.proto.renderSessionEntries.call(h.self, []);
     // compaction_end appends synchronously right after the render:
     h.proto.addMessageToChat.call(h.self, {

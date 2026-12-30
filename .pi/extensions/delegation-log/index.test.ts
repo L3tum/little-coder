@@ -27,12 +27,19 @@ function makePi(): any {
   return pi;
 }
 
-function rendererFor(pi: any, customType: string): (entry: any) => any {
+function rendererFor(
+  pi: any,
+  customType: string,
+): (entry: any, options?: { expanded?: boolean }, theme?: unknown) => any {
   const call = pi.registerEntryRenderer.mock.calls.find(
     (c: unknown[]) => c[0] === customType,
   );
   expect(call).toBeTruthy();
-  return call![1] as (entry: any) => any;
+  return call![1] as (
+    entry: any,
+    options?: { expanded?: boolean },
+    theme?: unknown,
+  ) => any;
 }
 
 function fireSessionStart(pi: any, ctx: any, event?: unknown): void {

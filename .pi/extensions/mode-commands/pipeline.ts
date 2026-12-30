@@ -72,6 +72,7 @@ import {
   STATIC_QUICK_REVIEW_PROMPT,
   STATIC_REVIEW_PROJECT_PROMPT,
   STATIC_REVIEW_PROMPT,
+  THEMED_REVIEW_THEMES,
 } from "../_shared/mode-prompts.js";
 import {
   activityLine,
@@ -2005,18 +2006,6 @@ export function judgeZeroFindings(
   };
 }
 
-// The 7 themed reviewers, shared by /review (change-scoped) and /review-project
-// (whole-codebase); the command selects the agent-name prefix.
-const THEMED_REVIEW_THEMES = [
-  "security",
-  "architecture",
-  "tests",
-  "bugs",
-  "performance",
-  "linting",
-  "ponytail",
-] as const;
-
 // Per-command pipeline configuration, keyed by command name so the two review
 // commands differ only by a discriminator rather than a 6-field options object
 // rebuilt at every call site.
@@ -2024,7 +2013,6 @@ const THEMED_REVIEW_MODES = {
   review: {
     modePrompt: STATIC_REVIEW_PROMPT,
     label: "themed code review",
-    themePrefix: "REVIEW-",
     themeTask: (theme: string) =>
       `Review the current repository changes. Use git diff to see what changed, then examine relevant files. Focus specifically on ${theme} concerns and return a structured report with findings sorted by severity.`,
     exploreTask: `Explore the repository and produce the codebase orientation report in your Output Format.
@@ -2039,7 +2027,6 @@ The themed reviewers will use this report to start their review immediately — 
   "review-project": {
     modePrompt: STATIC_REVIEW_PROJECT_PROMPT,
     label: "themed project-wide code review",
-    themePrefix: "REVIEW-PROJECT-",
     themeTask: (theme: string) =>
       `Review the entire project codebase. Use lsp and glob to explore the codebase structure, then examine relevant files. Focus specifically on ${theme} concerns and return a structured report with findings sorted by severity.`,
     exploreTask: `Explore the repository and produce the codebase orientation report in your Output Format.
@@ -2136,8 +2123,8 @@ export async function runThemedReviewPipeline(
         "info",
       );
       const themeAgents = THEMED_REVIEW_THEMES.map((theme) => ({
-        name: `${opts.themePrefix}${theme.toUpperCase()}`,
-        theme,
+        name: mode === "review" ? theme.name : theme.projectName,
+        theme: theme.theme,
       }));
       // Fail fast if any required built-in was renamed: a diagnosable startup
       // error, not a silent per-theme "FAILED" degradation.

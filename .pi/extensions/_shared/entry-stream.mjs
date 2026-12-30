@@ -121,7 +121,7 @@ export function tailWindowEntries(path, size, maxBytes) {
  * the unflushed partial-line buffer, and the stat identity (ino, mtimeMs)
  * used for same-size rewrite detection.
  *
- * @param {{maxAppendRead?: number}} [opts]
+ * @param {{maxAppendRead?: number, maxBytes?: number}} [opts]
  * @returns {{
  *   state: {offset: number, buffer: Buffer, ino: number | undefined, mtimeMs: number | undefined},
  *   classify: (st: import("node:fs").Stats | null) => "missing"|"shrink"|"unchanged"|"appended",
@@ -137,9 +137,73 @@ export function createByteTail(opts = {}) {
     typeof opts.maxAppendRead === "number" && opts.maxAppendRead > 0
       ? opts.maxAppendRead
       : MAX_APPEND_READ;
+  // `maxAppendRead` limits each filesystem read, not the size of a JSONL
+  // record.  A record can legitimately span several capped reads, so only an
+  // explicit maxBytes option caps the partial record (and complete records).
+  // Keeping the default unbounded preserves the existing multi-MB line
+  // behaviour while allowing callers with a hostile input stream to bound it.
+  const maxBytes =
+    typeof opts.maxBytes === "number" &&
+    Number.isFinite(opts.maxBytes) &&
+    opts.maxBytes > 0
+      ? Math.max(1, Math.floor(opts.maxBytes))
+      : Number.POSITIVE_INFINITY;
+
+  // Keep a geometrically grown offset buffer for the unterminated record.
+  // Incoming chunks are copied once, and capacity grows geometrically instead
+  // of Buffer.concat-copying the whole prefix for every feed. The public
+  // state.buffer is only a view of this buffer, so inspecting it after each
+  // chunk is linear too. A finite maxBytes also bounds the allocation.
+  let partialBytes = 0;
+  let partialOverflow = false;
+  const emptyBuffer = Buffer.alloc(0);
+  let partialBuffer = emptyBuffer;
+
+  const clearPartial = () => {
+    partialBytes = 0;
+    partialOverflow = false;
+    partialBuffer = emptyBuffer;
+  };
+  const ensurePartialCapacity = (required) => {
+    if (required <= partialBuffer.length) return;
+    let capacity = Math.max(
+      required,
+      partialBuffer.length === 0 ? 64 : partialBuffer.length * 2,
+    );
+    if (Number.isFinite(maxBytes)) capacity = Math.min(capacity, maxBytes);
+    const next = Buffer.alloc(capacity);
+    if (partialBytes > 0) partialBuffer.copy(next, 0, 0, partialBytes);
+    partialBuffer = next;
+  };
+  const appendPartial = (bytes) => {
+    if (bytes.length === 0 || partialOverflow) return;
+    const remaining = maxBytes - partialBytes;
+    const count = Math.min(bytes.length, remaining);
+    if (count > 0) {
+      ensurePartialCapacity(partialBytes + count);
+      bytes.copy(partialBuffer, partialBytes, 0, count);
+      partialBytes += count;
+    }
+    if (bytes.length > remaining) {
+      // Keep the bounded prefix for inspection, but discard the complete
+      // record when its newline eventually arrives.
+      partialOverflow = true;
+    }
+  };
+
   const state = {
     offset: 0,
-    buffer: Buffer.alloc(0),
+    get buffer() {
+      return partialBytes === 0
+        ? emptyBuffer
+        : partialBuffer.subarray(0, partialBytes);
+    },
+    set buffer(value) {
+      // Retain compatibility with the old mutable state field while routing
+      // writes through the same bounded chunk representation.
+      clearPartial();
+      appendPartial(Buffer.isBuffer(value) ? value : Buffer.from(value));
+    },
     /** inode for same-size rewrite detection; undefined until first stat */
     ino: undefined,
     /** mtimeMs for same-size rewrite detection; undefined until first stat */
@@ -210,14 +274,28 @@ export function createByteTail(opts = {}) {
    * @returns {Array<Record<string, unknown>>}
    */
   function feed(chunk) {
-    const data = Buffer.concat([state.buffer, chunk]);
-    const lastNl = data.lastIndexOf(0x0a);
-    if (lastNl < 0) {
-      state.buffer = data;
-      return [];
+    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const entries = [];
+    let start = 0;
+    // Split only the incoming chunk.  Segments belong to the current record
+    // until a newline; no accumulated partial data is copied on newline-free
+    // feeds.  A record is assembled once, at its terminating newline.
+    while (start < data.length) {
+      const nl = data.indexOf(0x0a, start);
+      const end = nl < 0 ? data.length : nl;
+      if (!partialOverflow) appendPartial(data.subarray(start, end));
+      if (nl < 0) break;
+      if (!partialOverflow && partialBytes > 0) {
+        entries.push(
+          ...parseJsonlLines(partialBuffer.subarray(0, partialBytes)),
+        );
+      }
+      // Oversized records are skipped through their newline, then the next
+      // record starts cleanly.  This also resynchronises after a cap overflow.
+      clearPartial();
+      start = nl + 1;
     }
-    state.buffer = data.slice(lastNl + 1);
-    return parseJsonlLines(data.slice(0, lastNl + 1));
+    return entries;
   }
 
   /**
@@ -227,7 +305,7 @@ export function createByteTail(opts = {}) {
    */
   function moveTo(st) {
     state.offset = st.size;
-    state.buffer = Buffer.alloc(0);
+    clearPartial();
     state.ino = st.ino;
     state.mtimeMs = st.mtimeMs;
   }
@@ -247,7 +325,7 @@ export function createByteTail(opts = {}) {
    */
   function resetOffset() {
     state.offset = 0;
-    state.buffer = Buffer.alloc(0);
+    clearPartial();
   }
 
   return {

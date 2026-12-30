@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { Browser, BrowserContext, Page } from "playwright";
+import type { Browser, BrowserContext, CDPSession, Page } from "playwright";
 import { Type } from "@sinclair/typebox";
 
 // The SSRF guard lives in the _shared leaf, not here: extensions must not
@@ -8,6 +8,7 @@ import { Type } from "@sinclair/typebox";
 // names stay re-exported from this module — they are its published surface
 // (browser/index.test.ts imports them from "./index.ts").
 import {
+  hostIsIpLiteral,
   isRestrictedLocalAddress,
   resolvedRestrictedIp,
   urlHostname,
@@ -63,19 +64,15 @@ interface PageDocument {
   body: PageBody;
 }
 
-/** The page's `document` (only defined when these functions run in-page). */
-function pageDocument(): PageDocument {
-  return (globalThis as typeof globalThis & { document: PageDocument })
-    .document;
-}
-
 // Inlined "Readability-lite": remove heavy structural nodes and collapse
 // whitespace. Passed to page.evaluate as a real function (not a string) —
 // Playwright silently returns undefined when given a string function literal
 // like `"() => {...}"` because it evaluates to a function *value*, not an
-// invocation. `document` is only defined in the page context.
+// invocation. Keep this function self-contained: Playwright serializes the
+// function source, so an outer helper such as `pageDocument` is not present
+// in the page realm. `document` is only defined in the page context.
 function readablePageText(): string {
-  const doc = pageDocument();
+  const doc = (globalThis as unknown as { document: PageDocument }).document;
   const clone = doc.body.cloneNode(true);
   const drop = clone.querySelectorAll(
     "script, style, noscript, iframe, nav, header, footer, aside, form",
@@ -85,7 +82,7 @@ function readablePageText(): string {
   return text;
 }
 function fallbackPageText(): string {
-  const doc = pageDocument();
+  const doc = (globalThis as unknown as { document: PageDocument }).document;
   return doc.body ? doc.body.innerText : "";
 }
 
@@ -94,6 +91,7 @@ interface BrowserSession {
   browser: Browser | null;
   context: BrowserContext | null;
   page: Page | null;
+  cdp: CDPSession | null;
   history: string[];
   extractCache: Map<string, string>;
   error: string;
@@ -231,6 +229,34 @@ function errorText(e: unknown): string {
 }
 
 /**
+ * Return whether one browser request may proceed. HTTP(S) domain names are
+ * resolved and every answer is checked; public IP literals have already been
+ * classified and need no resolver call. Any resolver failure is a denial.
+ */
+async function browserRequestAllowed(reqUrl: string): Promise<boolean> {
+  let parsed: URL;
+  try {
+    parsed = new URL(reqUrl);
+  } catch {
+    // Preserve non-HTTP schemes, but do not let a malformed HTTP(S) URL bypass
+    // validation. WHATWG removes C0 controls/spaces while parsing, so normalize
+    // them before deciding whether this was intended to be HTTP(S).
+    const normalized = reqUrl.trim().replace(/[\x00-\x20]/g, "");
+    return !/^https?:/i.test(normalized);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+
+  const hostname = parsed.hostname;
+  if (isRestrictedLocalAddress(hostname)) return false;
+  if (hostIsIpLiteral(hostname)) return true;
+  try {
+    return (await resolvedRestrictedIp(hostname)) === "";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Launch chromium + context + page and attach the handles onto `sess`
  * (or set sess.error on failure). Extracted from ensureSession so
  * concurrent callers can share a single in-flight launch via
@@ -248,22 +274,49 @@ async function launchInto(sess: BrowserSession): Promise<void> {
     });
     const page = await context.newPage();
     page.setDefaultTimeout(20_000);
-    // Network-level SSRF guard (Security M3 hardening): abort ANY request —
-    // including redirects and page-initiated subresources — whose host is a
-    // local/private address. The up-front URL check in BrowserNavigate cannot
-    // see where a public URL redirects to (or what the page fetches); this
-    // closes that gap at the network layer.
+    // Network-level SSRF guard (Security M3 hardening): abort ANY HTTP(S)
+    // request whose host is local/private or whose DNS answers include one.
+    // This route covers page-initiated subresources and is also the fallback
+    // for test doubles without CDP support.
     await page.route("**/*", async (route) => {
-      const reqUrl: string = route.request().url();
-      if (
-        (reqUrl.startsWith("http://") || reqUrl.startsWith("https://")) &&
-        isRestrictedLocalAddress(urlHostname(reqUrl))
-      ) {
-        await route.abort("blockedbyclient");
-        return;
-      }
-      await route.continue();
+      const allowed = await browserRequestAllowed(route.request().url());
+      if (allowed) await route.continue();
+      else await route.abort("blockedbyclient");
     });
+
+    // Playwright treats a request and its redirects as one unit: page.route's
+    // handler is not called again for a redirect target. Chromium's Fetch
+    // domain pauses every hop, including redirects, so validate there as well.
+    // The request remains paused until DNS validation succeeds or fails closed.
+    if (typeof context.newCDPSession === "function") {
+      const cdp = await context.newCDPSession(page);
+      sess.cdp = cdp;
+      cdp.on("Fetch.requestPaused", (event) => {
+        const requestId = event.requestId;
+        void (async () => {
+          if (await browserRequestAllowed(event.request.url)) {
+            await cdp.send("Fetch.continueRequest", { requestId });
+          } else {
+            await cdp.send("Fetch.failRequest", {
+              requestId,
+              errorReason: "BlockedByClient",
+            });
+          }
+        })().catch(() => {
+          // A validation or continuation error must not leave an unvalidated
+          // request running. Detach/close races are harmless here.
+          void cdp
+            .send("Fetch.failRequest", {
+              requestId,
+              errorReason: "BlockedByClient",
+            })
+            .catch(() => {});
+        });
+      });
+      await cdp.send("Fetch.enable", {
+        patterns: [{ urlPattern: "*", requestStage: "Request" }],
+      });
+    }
     sess.pw = playwright;
     sess.browser = browser;
     sess.context = context;
@@ -287,6 +340,7 @@ export async function ensureSession(): Promise<BrowserSession> {
       browser: null,
       context: null,
       page: null,
+      cdp: null,
       history: [],
       extractCache: new Map(),
       error: "",
@@ -315,7 +369,7 @@ export async function ensureSession(): Promise<BrowserSession> {
       // does not outlive the reset.
       if (
         sessions.get(key) !== sess &&
-        (sess.page || sess.context || sess.browser)
+        (sess.page || sess.context || sess.browser || sess.cdp)
       ) {
         // Same .catch() treatment as the context/browser closes below: a
         // rejecting page.close() must not surface as an unhandled rejection
@@ -323,6 +377,9 @@ export async function ensureSession(): Promise<BrowserSession> {
         // try/catch would not catch it).
         try {
           Promise.resolve(sess.page?.close()).catch(() => {});
+        } catch {}
+        try {
+          Promise.resolve(sess.cdp?.detach()).catch(() => {});
         } catch {}
         Promise.resolve(sess.context?.close()).catch(() => {});
         Promise.resolve(sess.browser?.close()).catch(() => {});
@@ -353,6 +410,9 @@ export async function resetBrowserSession(sessionId?: string): Promise<void> {
   }
   sessions.delete(key);
   try {
+    if (sess.cdp) await sess.cdp.detach();
+  } catch {}
+  try {
     if (sess.page) await sess.page.close();
   } catch {}
   try {
@@ -371,6 +431,7 @@ export async function resetBrowserSession(sessionId?: string): Promise<void> {
   sess.browser = null;
   sess.context = null;
   sess.page = null;
+  sess.cdp = null;
 }
 
 function errorResult(text: string) {
@@ -407,14 +468,16 @@ function registerBrowserTools(pi: ExtensionAPI): void {
       }
       // SSRF guard (Security M3), first line: the agent browser is a research
       // tool, not a local-service probe. Reject loopback/link-local/RFC1918
-      // targets so a prompt-injected model can't point it at the password-less
-      // loopback dashboard or other local services. (Redirects and
-      // subresources are covered by the network-level route guard installed
-      // in ensureSession, plus the post-goto final-URL check below.)
+      // and IPv6 ULA (fc00::/7) targets so a prompt-injected model can't point
+      // it at the password-less loopback dashboard or other local services.
+      // ULA follows the shared local/private policy; CGNAT 100.64.0.0/10
+      // remains a deliberate browser allowance (the fetch tools add it).
+      // Redirects and subresources are covered by the network-level route
+      // guard installed in ensureSession, plus the final-URL check below.
       if (isRestrictedLocalAddress(parsed.hostname)) {
         return errorResult(
           `Error: navigation to ${parsed.hostname} is blocked — local/` +
-            `private addresses (loopback, link-local, RFC1918) are off-limits ` +
+            `private addresses (loopback, link-local, RFC1918, IPv6 ULA) are off-limits ` +
             `for the agent browser: a prompt-injected model must not be able to ` +
             `reach local services such as the loopback dashboard. Use a public ` +
             `address or hostname instead.`,
@@ -424,15 +487,17 @@ function registerBrowserTools(pi: ExtensionAPI): void {
       // RESOLVE to a local address (127.0.0.1.nip.io / *.sslip.io) — re-run
       // the guard on every resolved IP before the first request. A resolver
       // failure fails closed (an unresolvable name is not navigable anyway).
-      let resolvedIp: string;
-      try {
-        resolvedIp = await resolvedRestrictedIp(parsed.hostname);
-      } catch (e: unknown) {
-        return errorResult(
-          `Error: navigation to ${parsed.hostname} is blocked — the hostname ` +
-            `could not be resolved (${errorText(e)}). The SSRF guard fails ` +
-            `closed: an unresolvable name cannot be navigated anyway.`,
-        );
+      let resolvedIp = "";
+      if (!hostIsIpLiteral(parsed.hostname)) {
+        try {
+          resolvedIp = await resolvedRestrictedIp(parsed.hostname);
+        } catch (e: unknown) {
+          return errorResult(
+            `Error: navigation to ${parsed.hostname} is blocked — the hostname ` +
+              `could not be resolved (${errorText(e)}). The SSRF guard fails ` +
+              `closed: an unresolvable name cannot be navigated anyway.`,
+          );
+        }
       }
       if (resolvedIp) {
         return errorResult(
@@ -453,12 +518,35 @@ function registerBrowserTools(pi: ExtensionAPI): void {
         // stick (the network guard aborts such requests; this catches any
         // residual case, e.g. a non-http landing URL the route never saw).
         const finalUrl = sess.page!.url();
-        if (isRestrictedLocalAddress(urlHostname(finalUrl))) {
+        const finalHost = urlHostname(finalUrl);
+        if (isRestrictedLocalAddress(finalHost)) {
           return errorResult(
             `Error: navigation to ${u} was blocked — it redirected to a ` +
               `local/private address (${finalUrl}), which is off-limits for ` +
               `the agent browser.`,
           );
+        }
+        // The route guard normally catches redirect DNS answers already. Keep
+        // the post-goto check fail-closed as well for a residual landing URL;
+        // public IP literals need no second resolver call.
+        if (finalHost && !hostIsIpLiteral(finalHost)) {
+          let finalRestrictedIp = "";
+          try {
+            finalRestrictedIp = await resolvedRestrictedIp(finalHost);
+          } catch (e: unknown) {
+            return errorResult(
+              `Error: navigation to ${u} was blocked — the redirected ` +
+                `hostname ${finalHost} could not be resolved (${errorText(e)}). ` +
+                `The SSRF guard fails closed.`,
+            );
+          }
+          if (finalRestrictedIp) {
+            return errorResult(
+              `Error: navigation to ${u} was blocked — it redirected to a ` +
+                `local/private address (${finalRestrictedIp}) at ${finalHost}, ` +
+                `which is off-limits for the agent browser.`,
+            );
+          }
         }
         pushHistory(sess.history, finalUrl);
         sess.extractCache.clear();

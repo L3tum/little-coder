@@ -161,7 +161,7 @@ beforeEach(() => {
   acquireMock.mockReset();
   acquireMock.mockResolvedValue({ ok: true, slotId: "session-slot" });
   releaseMock.mockReset();
-  releaseMock.mockResolvedValue(undefined);
+  releaseMock.mockResolvedValue(undefined as any);
   setProcessSlotIdMock.mockReset();
   setProcessSlotIdMock.mockResolvedValue(undefined);
   getProcessSlotIdMock.mockReset();
@@ -1291,6 +1291,22 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
     expect(clearPromptMock).toHaveBeenCalledWith("dead-1");
   });
 
+  it("recovery: large persisted prompts dedupe by hash without a text copy", async () => {
+    const prompt = "x".repeat(1024 * 1024);
+    lostPromptsMock.mockResolvedValue([lostEntry({ prompt })]);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      sessionManager: {
+        getSessionFile: vi.fn(() => SESSION_FILE),
+        getEntries: vi.fn(() => [userEntry(prompt)]),
+      },
+    });
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
+    expect(clearPromptMock).toHaveBeenCalledWith("dead-1");
+    expect(lostPromptsMock).toHaveBeenCalledWith({ full: true });
+  });
+
   it("recovery: multiple unrecovered entries join oldest-first", async () => {
     lostPromptsMock.mockResolvedValue([
       lostEntry({
@@ -1785,7 +1801,7 @@ describe("input gate: prompts sent against a full pool are cancellable waits", (
     peekPoolFullMock.mockReturnValue(true);
     acquireMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
     const { pi, input } = setupGate();
-    pi.sendUserMessage.mockRejectedValueOnce(new Error("boom"));
+    pi.sendUserMessage!.mockRejectedValueOnce(new Error("boom"));
     const gateCtx = makeCtx();
     await input(interactive("undeliverable"), gateCtx);
     await vi.waitFor(() =>

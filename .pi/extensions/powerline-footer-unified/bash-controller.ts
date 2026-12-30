@@ -1,9 +1,10 @@
 import { ManagedBashSession } from "./bash-mode/bash-session.ts";
 import {
-  appendProjectHistory,
+  appendProjectHistoryAsync,
+  flushProjectHistoryWrites,
   matchHistoryEntries,
-  readGlobalShellHistory,
-  readProjectHistory,
+  readGlobalShellHistoryAsync,
+  readProjectHistoryAsync,
 } from "./bash-mode/history.ts";
 import type { PowerlineCtx, PowerlineState } from "./state.ts";
 
@@ -20,7 +21,7 @@ export function getShellCwd(state: PowerlineState): string {
 }
 
 export interface BashController {
-  getShellHistoryEntries(prefix: string): string[];
+  getShellHistoryEntries(prefix: string): Promise<string[]>;
   ensureBashSession(): Promise<ManagedBashSession>;
   runShellCommand(command: string, ctx: PowerlineCtx): Promise<void>;
   setBashModeActive(value: boolean, ctx: PowerlineCtx): Promise<void>;
@@ -34,35 +35,43 @@ export function createBashController(
   state: PowerlineState,
   deps: BashControllerDeps,
 ): BashController {
-  function getShellHistoryEntries(prefix: string): string[] {
-    const project = matchHistoryEntries(
-      readProjectHistory(state.currentCtx?.cwd ?? process.cwd()).map(
-        (entry) => entry.command,
-      ),
-      prefix,
-      50,
-    );
-    const global = matchHistoryEntries(
-      readGlobalShellHistory(getShellPath()),
-      prefix,
-      50,
-    );
-    return [...new Set([...project, ...global])];
+  let pendingHistoryAppend: Promise<void> | null = null;
+
+  async function getShellHistoryEntries(prefix: string): Promise<string[]> {
+    for (;;) {
+      const cwd = getShellCwd(state);
+      const shellPath = getShellPath();
+      const [project, global] = await Promise.all([
+        readProjectHistoryAsync(cwd),
+        readGlobalShellHistoryAsync(shellPath),
+      ]);
+      if (cwd !== getShellCwd(state) || shellPath !== getShellPath()) {
+        continue;
+      }
+      const projectMatches = matchHistoryEntries(
+        project.map((entry) => entry.command),
+        prefix,
+        50,
+      );
+      const globalMatches = matchHistoryEntries(global, prefix, 50);
+      return [...new Set([...projectMatches, ...globalMatches])];
+    }
   }
 
   async function ensureBashSession(): Promise<ManagedBashSession> {
     if (!state.bashSession) {
       state.bashSession = new ManagedBashSession(
         getShellPath(),
-        state.currentCtx?.cwd ?? process.cwd(),
+        getShellCwd(state),
         state.bashTranscript,
         deps.requestStatusRender,
-        (command, cwd) =>
-          appendProjectHistory(
-            state.currentCtx?.cwd ?? process.cwd(),
+        (command, cwd) => {
+          pendingHistoryAppend = appendProjectHistoryAsync(
+            getShellCwd(state),
             command,
             cwd,
-          ),
+          );
+        },
       );
     }
     await state.bashSession.ensureReady();
@@ -76,6 +85,10 @@ export function createBashController(
     try {
       const session = await ensureBashSession();
       await session.runCommand(command);
+      const append = pendingHistoryAppend;
+      pendingHistoryAppend = null;
+      if (append) await append;
+      await flushProjectHistoryWrites();
       deps.requestStatusRender();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

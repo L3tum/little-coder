@@ -29,7 +29,7 @@ import {
   writeSecuritySessionOverrides,
 } from "./security-session.mjs";
 
-function withAgentDir(fn) {
+function withAgentDir(fn: any) {
   const dir = mkdtempSync(join(tmpdir(), "ss-agent-"));
   const prev = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
@@ -42,7 +42,7 @@ function withAgentDir(fn) {
   }
 }
 
-async function withAgentDirAsync(fn) {
+async function withAgentDirAsync(fn: any) {
   const dir = mkdtempSync(join(tmpdir(), "ss-agent-async-"));
   const prev = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
@@ -55,10 +55,10 @@ async function withAgentDirAsync(fn) {
   }
 }
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => {
+function deferred<T = any>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: any) => void;
+  const promise = new Promise<T>((res, rej) => {
     resolve = res;
     reject = rej;
   });
@@ -90,10 +90,10 @@ const { parentPort, workerData } = require("node:worker_threads");
 `;
 
 async function runConcurrentWorkerWrites(
-  agentDir,
-  sessionId,
-  workerCount,
-  writesPerWorker,
+  agentDir: any,
+  sessionId: any,
+  workerCount: any,
+  writesPerWorker: any,
 ) {
   const gate = new Int32Array(new SharedArrayBuffer(8));
   const moduleUrl = new URL("./security-session.mjs", import.meta.url).href;
@@ -115,17 +115,17 @@ async function runConcurrentWorkerWrites(
       });
       handles.push({ worker, ready, done });
       worker.on("message", (message) => {
-        if (message.type === "ready") ready.resolve();
-        else if (message.type === "done") done.resolve(message.results);
+        if (message.type === "ready") ready.resolve!(undefined);
+        else if (message.type === "done") done.resolve!(message.results);
         else if (message.type === "error") {
           const error = new Error(message.error);
-          ready.reject(error);
-          done.reject(error);
+          ready.reject!(error);
+          done.reject!(error);
         }
       });
       worker.on("error", (error) => {
-        ready.reject(error);
-        done.reject(error);
+        ready.reject!(error);
+        done.reject!(error);
       });
     }
     await Promise.all(handles.map((handle) => handle.ready.promise));
@@ -140,9 +140,9 @@ async function runConcurrentWorkerWrites(
   }
 }
 
-const overrideFile = (agentDir, id) =>
+const overrideFile = (agentDir: any, id: any) =>
   join(agentDir, "security-session", `${sanitizeSecurityId(id)}.json`);
-const approvalFile = (agentDir, id) =>
+const approvalFile = (agentDir: any, id: any) =>
   join(agentDir, "security-approval", `${sanitizeSecurityId(id)}.json`);
 
 describe("sanitizeSecurityId", () => {
@@ -176,15 +176,15 @@ describe("sanitizeSecurityId", () => {
   });
 
   it("returns null for non-strings and the empty string", () => {
-    expect(sanitizeSecurityId(null)).toBeNull();
-    expect(sanitizeSecurityId(5)).toBeNull();
+    expect(sanitizeSecurityId(null as any)).toBeNull();
+    expect(sanitizeSecurityId(5 as any)).toBeNull();
     expect(sanitizeSecurityId("")).toBeNull();
   });
 });
 
 describe("session override store (read/write/clear)", () => {
   it("round-trips all five fields and a partial field set", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       const full = {
         python: "allow",
         typescript: "deny",
@@ -192,7 +192,7 @@ describe("session override store (read/write/clear)", () => {
         paths: "deny",
         prefixes: "ask",
       };
-      expect(writeSecuritySessionOverrides("s1", full)).toBe(true);
+      expect(writeSecuritySessionOverrides("s1", full as any)).toBe(true);
       expect(readSecuritySessionOverrides("s1")).toEqual(full);
       // Partial round-trip.
       expect(writeSecuritySessionOverrides("s1", { paths: "allow" })).toBe(
@@ -374,15 +374,16 @@ describe("session override store (read/write/clear)", () => {
         python: "deny",
         exactPrefixes: { [command]: true },
       });
-      // Invalid per-entry values are skipped, not treated as a prefix
-      // replacement that would discard the standalone marker.
+      // Invalid per-entry values become an explicit deny without discarding
+      // the standalone exact marker.
       expect(
         writeSecuritySessionOverrides("exact-3", {
-          prefixes: { invalid: "ALWAYS" },
+          prefixes: { invalid: "ALWAYS" } as any,
         }),
       ).toBe(true);
       expect(readSecuritySessionOverrides("exact-3")).toEqual({
         python: "deny",
+        prefixes: { invalid: "deny" },
         exactPrefixes: { [command]: true },
       });
     });
@@ -406,7 +407,7 @@ describe("session override store (read/write/clear)", () => {
   });
 
   it("loses no disjoint entries during concurrent worker-thread RMW", async () => {
-    await withAgentDirAsync(async (agentDir) => {
+    await withAgentDirAsync(async (agentDir: any) => {
       const sessionId = "worker-rmw";
       const workerCount = 6;
       const writesPerWorker = 5;
@@ -419,8 +420,8 @@ describe("session override store (read/write/clear)", () => {
       expect(results).toHaveLength(workerCount * writesPerWorker);
       expect(results.every((result) => result === true)).toBe(true);
 
-      const prefixes = {};
-      const exactPrefixes = {};
+      const prefixes: Record<string, string> = {};
+      const exactPrefixes: Record<string, boolean> = {};
       for (let workerId = 0; workerId < workerCount; workerId++) {
         for (let index = 0; index < writesPerWorker; index++) {
           const command = `worker-${workerId}-${index}`;
@@ -439,7 +440,7 @@ describe("session override store (read/write/clear)", () => {
   }, 20_000);
 
   it("null/undefined values remove a key; an empty result deletes the file", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       writeSecuritySessionOverrides("s3", {
         python: "allow",
         paths: "deny",
@@ -455,15 +456,47 @@ describe("session override store (read/write/clear)", () => {
     });
   });
 
-  it("rejects unknown keys and invalid policy values (never persisted)", () => {
+  it("keeps repeated removals as clean no-ops and malformed partials deny", () => {
+    withAgentDir((agentDir: any) => {
+      const key = "/tmp/.env";
+      writeSecuritySessionOverrides("remove-noop", {
+        paths: { [key]: "allow" },
+      });
+      writeSecuritySessionOverrides("remove-noop", {
+        paths: { [key]: null },
+      });
+      expect(existsSync(overrideFile(agentDir, "remove-noop"))).toBe(false);
+      writeSecuritySessionOverrides("remove-noop", {
+        paths: { [key]: null },
+      });
+      expect(readSecuritySessionOverrides("remove-noop")).toBeNull();
+      expect(existsSync(overrideFile(agentDir, "remove-noop"))).toBe(false);
+      expect(writeSecuritySessionOverrides("remove-noop", 5 as any)).toBe(true);
+      expect(readSecuritySessionOverrides("remove-noop")).toEqual({
+        python: "deny",
+        typescript: "deny",
+        dangerous: "deny",
+        paths: "deny",
+        prefixes: "deny",
+      });
+    });
+  });
+
+  it("ignores unknown keys and turns invalid policy values into deny", () => {
     withAgentDir(() => {
-      expect(writeSecuritySessionOverrides("s4", { bash: "allow" })).toBe(true);
-      expect(writeSecuritySessionOverrides("s4", { python: "ALWAYS" })).toBe(
-        true,
-      );
-      expect(writeSecuritySessionOverrides("s4", { typescript: 5 })).toBe(true);
-      // Nothing valid was written → null, no file.
-      expect(readSecuritySessionOverrides("s4")).toBeNull();
+      expect(
+        writeSecuritySessionOverrides("s4", { bash: "allow" } as any),
+      ).toBe(true);
+      expect(
+        writeSecuritySessionOverrides("s4", { python: "ALWAYS" } as any),
+      ).toBe(true);
+      expect(
+        writeSecuritySessionOverrides("s4", { typescript: 5 } as any),
+      ).toBe(true);
+      expect(readSecuritySessionOverrides("s4")).toEqual({
+        python: "deny",
+        typescript: "deny",
+      });
     });
   });
 
@@ -485,7 +518,7 @@ describe("session override store (read/write/clear)", () => {
   });
 
   it("exotic ids round-trip without sharing files after sanitization", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       const ids = ["a/b", "a\\b", "café☕", "###"];
       const policies = ["allow", "deny", "ask", "deny"] as const;
       for (const [index, id] of ids.entries()) {
@@ -505,25 +538,35 @@ describe("session override store (read/write/clear)", () => {
     });
   });
 
-  it("malformed store files → null (never throws, no partial override)", () => {
-    withAgentDir((agentDir) => {
+  it("malformed store files fail closed while preserving valid fields", () => {
+    withAgentDir((agentDir: any) => {
       const file = overrideFile(agentDir, "bad");
+      const denyAll = {
+        python: "deny",
+        typescript: "deny",
+        dangerous: "deny",
+        paths: "deny",
+        prefixes: "deny",
+      };
       mkdirSync(join(agentDir, "security-session"), { recursive: true });
       writeFileSync(file, "not json{{{");
-      expect(readSecuritySessionOverrides("bad")).toBeNull();
-      // Valid JSON, wrong shape.
-      writeFileSync(file, JSON.stringify({ python: 5 }));
-      expect(readSecuritySessionOverrides("bad")).toBeNull();
+      expect(readSecuritySessionOverrides("bad")).toEqual(denyAll);
+      // A valid field is retained; its invalid sibling becomes deny.
+      writeFileSync(file, JSON.stringify({ python: 5, typescript: "ask" }));
+      expect(readSecuritySessionOverrides("bad")).toEqual({
+        python: "deny",
+        typescript: "ask",
+      });
       writeFileSync(file, JSON.stringify([1, 2]));
-      expect(readSecuritySessionOverrides("bad")).toBeNull();
-      // Valid JSON with ONE valid field → only that field surfaces.
+      expect(readSecuritySessionOverrides("bad")).toEqual(denyAll);
+      // Unknown keys do not invalidate a separately valid field.
       writeFileSync(file, JSON.stringify({ python: "ask", junk: 1 }));
       expect(readSecuritySessionOverrides("bad")).toEqual({ python: "ask" });
     });
   });
 
   it("clearSecuritySessionOverrides is idempotent and removes the file", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       writeSecuritySessionOverrides("s5", { dangerous: "deny" });
       expect(clearSecuritySessionOverrides("s5")).toBe(true);
       expect(readSecuritySessionOverrides("s5")).toBeNull();
@@ -535,14 +578,14 @@ describe("session override store (read/write/clear)", () => {
   });
 
   it("per-entry objects round-trip on paths/prefixes alongside blanket strings", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       const full = {
         python: "allow",
         typescript: "deny",
         paths: { "/abs/.env": "allow", "/abs/key.pem": "deny" },
         prefixes: { "git ": "ask", make: "allow" },
       };
-      expect(writeSecuritySessionOverrides("pe1", full)).toBe(true);
+      expect(writeSecuritySessionOverrides("pe1", full as any)).toBe(true);
       expect(readSecuritySessionOverrides("pe1")).toEqual(full);
       // 0600 kept for per-entry docs too.
       expect(statSync(overrideFile(agentDir, "pe1")).mode & 0o777).toBe(0o600);
@@ -608,7 +651,7 @@ describe("session override store (read/write/clear)", () => {
   });
 
   it("per-entry removal via null deletes ONE entry; an emptied map removes the field", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       writeSecuritySessionOverrides("pe3", {
         paths: { "/a": "allow", "/b": "deny" },
         prefixes: { make: "ask" },
@@ -654,8 +697,8 @@ describe("session override store (read/write/clear)", () => {
     });
   });
 
-  it("malformed per-entry values are dropped individually (read and write)", () => {
-    withAgentDir((agentDir) => {
+  it("malformed per-entry values become deny without losing valid siblings", () => {
+    withAgentDir((agentDir: any) => {
       // READ side: a hand-written doc with a bad value keeps the good ones.
       const file = overrideFile(agentDir, "pe5");
       mkdirSync(join(agentDir, "security-session"), { recursive: true });
@@ -668,50 +711,78 @@ describe("session override store (read/write/clear)", () => {
         }),
       );
       expect(readSecuritySessionOverrides("pe5")).toEqual({
-        paths: { "/a": "allow" },
+        paths: { "/a": "allow", "/bad": "deny", "/num": "deny" },
+        prefixes: "deny",
         python: "ask",
       });
-      // An object whose values are ALL invalid → treated as absent.
+      // An object whose values are ALL invalid still produces deny entries.
       writeFileSync(
         file,
         JSON.stringify({ paths: { "/a": "nope" }, prefixes: "deny" }),
       );
       expect(readSecuritySessionOverrides("pe5")).toEqual({
+        paths: { "/a": "deny" },
         prefixes: "deny",
       });
-      // Empty object → absent.
+      // An empty per-entry object is malformed state, not a base allow.
       writeFileSync(file, JSON.stringify({ paths: {}, python: "deny" }));
       expect(readSecuritySessionOverrides("pe5")).toEqual({
+        paths: "deny",
         python: "deny",
       });
-      // WRITE side: invalid entries never persist; valid ones do.
+      // WRITE side: invalid entries persist as deny; valid ones do too.
       expect(
         writeSecuritySessionOverrides("pe6", {
-          paths: { "/ok": "allow", "/bad": "ALWAYS", "/num": 5 },
+          paths: { "/ok": "allow", "/bad": "ALWAYS", "/num": 5 } as any,
         }),
       ).toBe(true);
       expect(readSecuritySessionOverrides("pe6")).toEqual({
-        paths: { "/ok": "allow" },
+        paths: { "/ok": "allow", "/bad": "deny", "/num": "deny" },
       });
     });
   });
 
-  it("string-only keys reject objects; an object-only doc for them contributes nothing", () => {
+  it("string-only keys turn malformed objects/arrays into deny", () => {
     withAgentDir(() => {
-      // python/typescript/dangerous stay string-only — an object value is
-      // dropped (the key, not the doc).
-      writeSecuritySessionOverrides("pe7", { python: { a: "allow" } });
-      expect(readSecuritySessionOverrides("pe7")).toBeNull();
+      writeSecuritySessionOverrides("pe7", { python: { a: "allow" } } as any);
+      expect(readSecuritySessionOverrides("pe7")).toEqual({ python: "deny" });
       writeSecuritySessionOverrides("pe7", {
         python: "allow",
         dangerous: ["deny"],
+      } as any);
+      expect(readSecuritySessionOverrides("pe7")).toEqual({
+        python: "allow",
+        dangerous: "deny",
       });
-      expect(readSecuritySessionOverrides("pe7")).toEqual({ python: "allow" });
+    });
+  });
+
+  it("preserves restrictive prefix entries when the exact marker map is malformed", () => {
+    withAgentDir((agentDir: any) => {
+      const file = overrideFile(agentDir, "bad-exact");
+      mkdirSync(join(agentDir, "security-session"), { recursive: true });
+      writeFileSync(
+        file,
+        JSON.stringify({
+          prefixes: { "make ": "deny", other: "ask" },
+          exactPrefixes: "bad",
+        }),
+      );
+      expect(readSecuritySessionOverrides("bad-exact")).toEqual({
+        prefixes: { "make ": "deny", other: "ask", "": "deny" },
+        exactPrefixes: { "": false },
+      });
+      expect(
+        writeSecuritySessionOverrides("bad-exact", { exactPrefixes: null }),
+      ).toBe(true);
+      expect(readSecuritySessionOverrides("bad-exact")).toEqual({
+        prefixes: { "make ": "deny", other: "ask" },
+      });
     });
   });
 
   it("string-form files stay backward-compatible (blanket-only docs read unchanged)", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       // A doc written BEFORE per-entry support: flat policy strings.
       const file = overrideFile(agentDir, "legacy");
       mkdirSync(join(agentDir, "security-session"), { recursive: true });
@@ -738,7 +809,7 @@ describe("session override store (read/write/clear)", () => {
 
 describe("gate-approval markers (the double-prompt protocol)", () => {
   it("mark → consume exactly once; second consume is false", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       expect(markGateApproval("tc-1")).toBe(true);
       expect(existsSync(approvalFile(agentDir, "tc-1"))).toBe(true);
       expect(
@@ -752,7 +823,7 @@ describe("gate-approval markers (the double-prompt protocol)", () => {
   });
 
   it("markers are per-id: one call's approval never matches another", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       markGateApproval("tc-a");
       expect(consumeGateApproval("tc-b")).toBe(false);
       // Consuming a foreign id leaves the real marker intact.
@@ -762,7 +833,7 @@ describe("gate-approval markers (the double-prompt protocol)", () => {
   });
 
   it("rejects missing and mismatched toolCallId metadata", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       const file = approvalFile(agentDir, "tc-metadata");
       mkdirSync(join(agentDir, "security-approval"), { recursive: true });
       for (const marker of [
@@ -780,7 +851,7 @@ describe("gate-approval markers (the double-prompt protocol)", () => {
   });
 
   it("missing / malformed markers → false (fail-safe: the confirm still fires)", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       expect(consumeGateApproval("no-such-id")).toBe(false);
       const file = approvalFile(agentDir, "tc-bad");
       mkdirSync(join(agentDir, "security-approval"), { recursive: true });
@@ -794,7 +865,7 @@ describe("gate-approval markers (the double-prompt protocol)", () => {
   });
 
   it("sweepSecurityApprovalDir removes every marker (idempotent)", () => {
-    withAgentDir((agentDir) => {
+    withAgentDir((agentDir: any) => {
       markGateApproval("l1");
       markGateApproval("l2");
       markGateApproval("l3");

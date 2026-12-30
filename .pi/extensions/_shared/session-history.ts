@@ -1,9 +1,12 @@
-import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { lstatSync, readFileSync, statSync } from "node:fs";
+import { lstat, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { fileFreshnessKey } from "./freshness.mjs";
-import { listSessionFiles } from "./session-files.mjs";
+import {
+  listSessionFiles,
+  listSessionFilesAsync,
+  type SessionFileInfo,
+} from "./session-files.mjs";
 
 export interface SessionTurn {
   role: string;
@@ -65,11 +68,146 @@ export function agentDir(): string {
   return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
 
-function walkJsonl(agentDir: string): string[] {
+/**
+ * Outlines are a search/display index, not a second copy of the session
+ * transcript. Keep a bounded, normalized prefix of every event and a bounded
+ * amount of text per outline. Turn metadata is still retained so cursor-based
+ * consumers keep their existing shape; the oldest text is trimmed first when
+ * the per-outline budget is exceeded.
+ */
+export const SESSION_EVENT_TEXT_MAX_CHARS = 4096;
+export const SESSION_OUTLINE_TEXT_MAX_CHARS = 64 * 1024;
+
+const OUTLINE_TEXT_BOUNDED_KEY = "__littleCoderOutlineTextBounded";
+type OutlineWithRetentionMarker = SessionOutline & {
+  __littleCoderOutlineTextBounded?: boolean;
+};
+
+function markOutlineTextBounded(outline: SessionOutline): void {
+  Object.defineProperty(outline, OUTLINE_TEXT_BOUNDED_KEY, {
+    value: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
+
+function outlineTextIsBounded(outline: SessionOutline): boolean {
+  return (
+    (outline as OutlineWithRetentionMarker)[OUTLINE_TEXT_BOUNDED_KEY] === true
+  );
+}
+
+function walkJsonl(agentDir: string): SessionFileInfo[] {
   // Shared listing primitive (sorted-name DFS, *.jsonl filter, fail-soft);
   // the parse/sort post-processing below stays local. Takes the AGENT dir —
   // the primitive appends `/sessions` itself.
-  return listSessionFiles(agentDir, { recursive: true }).map((f) => f.path);
+  return listSessionFiles(agentDir, { recursive: true });
+}
+
+async function walkJsonlAsync(agentDir: string): Promise<SessionFileInfo[]> {
+  // The async discovery API must not pay the synchronous recursive walk.
+  return listSessionFilesAsync(agentDir, { recursive: true });
+}
+
+function infoFreshnessKey(info: SessionFileInfo): string {
+  return `${info.mtimeMs}:${info.size}`;
+}
+
+/**
+ * Freshness includes the link itself and, for symlinks, its target. The
+ * ordinary-file key remains the original `${mtimeMs}:${size}` shape, while
+ * target edits and symlink retargeting both invalidate cached outlines.
+ */
+function fileFreshnessKey(path: string): string | null {
+  try {
+    const link = lstatSync(path);
+    if (!link.isSymbolicLink()) return `${link.mtimeMs}:${link.size}`;
+    const target = statSync(path);
+    return `link:${link.mtimeMs}:${link.size}:target:${target.mtimeMs}:${target.size}`;
+  } catch {
+    return null;
+  }
+}
+
+async function fileFreshnessKeyAsync(path: string): Promise<string | null> {
+  try {
+    const link = await lstat(path);
+    if (!link.isSymbolicLink()) return `${link.mtimeMs}:${link.size}`;
+    const target = await stat(path);
+    return `link:${link.mtimeMs}:${link.size}:target:${target.mtimeMs}:${target.size}`;
+  } catch {
+    return null;
+  }
+}
+
+const WHITESPACE_CHAR = /\s/;
+
+/**
+ * Normalize whitespace and trim while retaining at most `maxChars` output
+ * characters. Unlike `text.replace(...).trim().slice(...)`, this stops at the
+ * cap for a huge event instead of materializing another full-size string.
+ * `parts` are joined with their existing separators by the caller; pending
+ * whitespace is emitted only when another non-whitespace character arrives,
+ * which gives the same leading/trailing trim semantics.
+ */
+function normalizeTextPrefix(
+  parts: Iterable<string>,
+  maxChars: number,
+): string {
+  if (maxChars <= 0) return "";
+  const output: string[] = [];
+  let length = 0;
+  let pendingSpace = false;
+  let done = false;
+  for (const part of parts) {
+    for (let i = 0; i < part.length; i++) {
+      if (length >= maxChars) {
+        done = true;
+        break;
+      }
+      const ch = part[i];
+      if (WHITESPACE_CHAR.test(ch)) {
+        if (length > 0) pendingSpace = true;
+        continue;
+      }
+      if (pendingSpace) {
+        if (length >= maxChars) {
+          done = true;
+          break;
+        }
+        output.push(" ");
+        length++;
+        pendingSpace = false;
+      }
+      if (length >= maxChars) {
+        done = true;
+        break;
+      }
+      output.push(ch);
+      length++;
+    }
+    if (done) break;
+  }
+  return output.join("");
+}
+
+function normalizeStringPrefix(text: string, maxChars: number): string {
+  // Avoid the character-by-character path for normal-sized events.
+  if (text.length <= maxChars) return text.replace(/\s+/g, " ").trim();
+  return normalizeTextPrefix([text], maxChars);
+}
+
+function* eventTextParts(content: unknown[]): Generator<string> {
+  for (let i = 0; i < content.length; i++) {
+    if (i > 0) yield "\n";
+    const item = content[i];
+    if (typeof item === "string") {
+      yield item;
+      continue;
+    }
+    const value = (item as { text?: unknown } | null | undefined)?.text;
+    yield value === null || value === undefined ? "" : String(value);
+  }
 }
 
 function eventText(obj: RawSessionEvent): string {
@@ -83,24 +221,47 @@ function eventText(obj: RawSessionEvent): string {
   return "";
 }
 
+/**
+ * Bounded form used only for cached outlines. The exported parser remains
+ * full-fidelity for breadcrumbs_read, while cache entries retain just a
+ * normalized preview instead of another copy of a complete event.
+ */
+function boundedEventText(
+  obj: RawSessionEvent,
+  maxChars = SESSION_EVENT_TEXT_MAX_CHARS,
+): string {
+  const c =
+    obj?.content ?? obj?.message?.content ?? obj?.text ?? obj?.prompt ?? "";
+  if (typeof c === "string") return normalizeStringPrefix(c, maxChars);
+  if (Array.isArray(c)) return normalizeTextPrefix(eventTextParts(c), maxChars);
+  return "";
+}
+
 // ---------------------------------------------------------------------------
 // Session-outline freshness cache
 // ---------------------------------------------------------------------------
 // discoverSessions()/discoverSessionsAsync() used to fully re-parse every
 // line of every session JSONL on each call (summarizeCosts, /breadcrumbs,
 // reflect-skills, searchSessionsWithMode all pay it). The cache keys each
-// file by its lstat freshness (one syscall, no open/read): on hit the parse
-// is skipped entirely. Bounded at OUTLINE_CACHE_MAX entries with a TRUE
+// file by its freshness (walk stat facts on a miss, a fresh target+link
+// check on a hit): on hit the parse is skipped entirely.
+// Bounded at OUTLINE_CACHE_MAX entries with a TRUE
 // LRU: the Map's insertion order doubles as recency order — a hit, a
 // re-put (file changed), or the test hook below delete+re-inserts the
 // entry to move it to most-recent,
 // and an overflow evicts ONLY the least-recently-used entry instead of
 // clearing the whole cache (the old full clear was a re-parse storm).
-// Outlines are small relative to the full JSONL they replace, and the
-// overflow check is one lstat per miss. Cache-hit entries return the SAME
+// Outlines are bounded per event/per outline and by an aggregate text
+// budget. Cache-hit entries return the SAME
 // outline object; all in-repo consumers treat outlines as read-only
 // (searchSessions spreads them, summarizeCosts only reads).
 const OUTLINE_CACHE_MAX = 2000;
+// Async discovery reads a bounded number of large JSONL files at once;
+// Promise.all over every path can otherwise retain dozens of GiB transiently.
+const ASYNC_SESSION_READ_CONCURRENCY = 4;
+// Entry-count bounding alone still permits 2000 multi-megabyte outlines.
+// Keep an aggregate text budget as a second, memory-oriented LRU bound.
+export const SESSION_OUTLINE_CACHE_MAX_TEXT_CHARS = 8 * 1024 * 1024;
 
 // Cross-instance dedup (Lever 5): pi's per-extension jiti loader creates ONE
 // module instance per importing extension (breadcrumbs, reflect-skills and
@@ -110,14 +271,179 @@ const OUTLINE_CACHE_MAX = 2000;
 // `__littleCoderSessionOutlineCache` (repo idiom: see
 // `__littleCoderSubprocessPreloadInstalled` in _shared/subprocess-preload.mjs
 // and `__lcLspRejectionGuard` in lsp-core.ts) so every instance shares ONE
-// store. Entries stay `{key, outline}` and the 2000-entry LRU bound is
-// unchanged (a hit or re-put refreshes recency; an overflow evicts the
-// single least-recently-used entry); cache-hit entries still return the
+// store. Entries keep their enumerable `{key, outline}` shape (accounting
+// metadata is non-enumerable) and the 2000-entry LRU bound is unchanged
+// (a hit or re-put refreshes recency; an overflow evicts the
+// least-recently-used entry); cache-hit entries still return the
 // SAME outline object, which is exactly why consumers treat outlines as
 // read-only.
 const OUTLINE_CACHE_GLOBAL_KEY = "__littleCoderSessionOutlineCache";
-type OutlineCacheEntry = { key: string; outline: SessionOutline };
-type OutlineCacheStore = Map<string, OutlineCacheEntry>;
+type OutlineCacheEntry = {
+  key: string;
+  outline: SessionOutline;
+  textChars?: number;
+};
+type OutlineCacheAccounting = { size: number; textChars: number };
+type OutlineCacheStore = Map<string, OutlineCacheEntry> & {
+  __littleCoderAccounting?: OutlineCacheAccounting;
+  __littleCoderInstrumented?: boolean;
+};
+
+function retainedTextLength(text: unknown): number {
+  return typeof text === "string" ? text.length : String(text ?? "").length;
+}
+
+function entryTextChars(entry: OutlineCacheEntry): number {
+  // Compute from the outline rather than trusting the optional snapshot:
+  // callers can mutate a seeded outline in place between cache operations.
+  let chars = 0;
+  for (const turn of entry.outline.turns)
+    chars += retainedTextLength(turn.text);
+  return chars;
+}
+
+function accountingFor(
+  cache: OutlineCacheStore,
+  force = false,
+): OutlineCacheAccounting {
+  const current = cache.__littleCoderAccounting;
+  // Tests and cross-instance callers can seed the public Map directly. A
+  // size mismatch (or a seed without accounting metadata) invalidates the
+  // cached accounting and rebuilds it once.
+  if (force || !current || current.size !== cache.size) {
+    let textChars = 0;
+    for (const entry of cache.values()) textChars += entryTextChars(entry);
+    const accounting = { size: cache.size, textChars };
+    setAccounting(cache, accounting);
+    // Frozen/exotic Maps cannot store metadata; returning the local value
+    // keeps the fail-soft cache path usable without throwing.
+    return accounting;
+  }
+  return current;
+}
+
+function setAccounting(
+  cache: OutlineCacheStore,
+  accounting: OutlineCacheAccounting,
+): void {
+  try {
+    Object.defineProperty(cache, "__littleCoderAccounting", {
+      value: accounting,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  } catch {
+    // Accounting is an optimization; a frozen global Map must not make
+    // discovery or cache clearing throw.
+  }
+}
+
+function storeAccounting(
+  cache: OutlineCacheStore,
+  accounting: OutlineCacheAccounting,
+): void {
+  accounting.size = cache.size;
+  setAccounting(cache, accounting);
+}
+
+function invalidateAccounting(cache: OutlineCacheStore): void {
+  // The public test/global cache is a plain Map. Direct set/delete/clear
+  // calls must invalidate same-size replacements as well as size changes.
+  Reflect.deleteProperty(cache, "__littleCoderAccounting");
+}
+
+function cacheSet(
+  cache: OutlineCacheStore,
+  path: string,
+  entry: OutlineCacheEntry,
+): void {
+  // Bypass the instrumented public method; cachePut maintains accounting
+  // explicitly and must not invalidate it after every internal LRU move.
+  Map.prototype.set.call(cache, path, entry);
+}
+
+function cacheDelete(cache: OutlineCacheStore, path: string): void {
+  Map.prototype.delete.call(cache, path);
+}
+
+function cacheClear(cache: OutlineCacheStore): void {
+  Map.prototype.clear.call(cache);
+}
+
+function instrumentOutlineCacheStore(cache: OutlineCacheStore): void {
+  if (cache.__littleCoderInstrumented) return;
+  try {
+    Object.defineProperties(cache, {
+      __littleCoderInstrumented: {
+        value: true,
+        configurable: true,
+        enumerable: false,
+      },
+      set: {
+        value: function (
+          this: OutlineCacheStore,
+          path: string,
+          entry: OutlineCacheEntry,
+        ) {
+          // Direct replacements are also LRU touches. Preserve Map's
+          // return value while moving an existing key to most-recent.
+          if (Map.prototype.has.call(this, path))
+            Map.prototype.delete.call(this, path);
+          const result = Map.prototype.set.call(this, path, entry);
+          invalidateAccounting(this);
+          return result;
+        },
+        configurable: true,
+        writable: true,
+      },
+      delete: {
+        value: function (this: OutlineCacheStore, path: string) {
+          const result = Map.prototype.delete.call(this, path);
+          invalidateAccounting(this);
+          return result;
+        },
+        configurable: true,
+        writable: true,
+      },
+      clear: {
+        value: function (this: OutlineCacheStore) {
+          Map.prototype.clear.call(this);
+          invalidateAccounting(this);
+        },
+        configurable: true,
+        writable: true,
+      },
+    });
+  } catch {
+    // A frozen/exotic global Map remains usable; accountingFor still
+    // rebuilds when its size or entry metadata changes.
+  }
+}
+
+function evictOldestOutline(
+  cache: OutlineCacheStore,
+  accounting: OutlineCacheAccounting,
+): void {
+  const next = cache.keys().next();
+  if (next.done) return;
+  const oldest = next.value;
+  const entry = cache.get(oldest);
+  if (entry) accounting.textChars -= entryTextChars(entry);
+  cacheDelete(cache, oldest);
+}
+
+function enforceOutlineCacheBounds(cache: OutlineCacheStore): void {
+  const accounting = accountingFor(cache);
+  while (
+    cache.size > 0 &&
+    (cache.size > OUTLINE_CACHE_MAX ||
+      accounting.textChars > SESSION_OUTLINE_CACHE_MAX_TEXT_CHARS)
+  ) {
+    evictOldestOutline(cache, accounting);
+    storeAccounting(cache, accounting);
+  }
+}
 
 function outlineCacheStore(): OutlineCacheStore {
   const g = globalThis as Record<string, unknown>;
@@ -126,6 +452,7 @@ function outlineCacheStore(): OutlineCacheStore {
     store = new Map();
     g[OUTLINE_CACHE_GLOBAL_KEY] = store;
   }
+  instrumentOutlineCacheStore(store);
   return store;
 }
 
@@ -139,7 +466,9 @@ export function __getOutlineCacheStore(): OutlineCacheStore {
 
 /** Test helper: drop the session-outline freshness cache. */
 export function clearSessionOutlineCache(): void {
-  outlineCacheStore().clear();
+  const cache = outlineCacheStore();
+  cacheClear(cache);
+  setAccounting(cache, { size: 0, textChars: 0 });
 }
 
 /**
@@ -153,8 +482,8 @@ export function __touchOutlineCacheEntry(path: string): boolean {
   const cache = outlineCacheStore();
   const hit = cache.get(path);
   if (!hit) return false;
-  cache.delete(path);
-  cache.set(path, hit);
+  cacheDelete(cache, path);
+  cacheSet(cache, path, hit);
   return true;
 }
 
@@ -162,8 +491,8 @@ export function __touchOutlineCacheEntry(path: string): boolean {
  * Test hook (test-only): the same cachePut path the real parse seams use —
  * including the LRU overflow eviction — so tests can drive an overflow
  * deterministically without writing OUTLINE_CACHE_MAX+1 session files.
- * Alias (identical signature to cachePut's public shape): a wrapper would
- * just add an indirection the call sites never use.
+ * Exported directly so tests exercise the exact cachePut path. The optional
+ * fourth argument is a raw-seed escape hatch for aggregate-budget fixtures.
  */
 export const __outlineCachePutForTests = cachePut;
 
@@ -171,96 +500,230 @@ function cachePut(
   path: string,
   key: string | null,
   outline: SessionOutline,
+  boundOutline = true,
 ): void {
+  if (boundOutline) boundOutlineInPlace(outline);
   const cache = outlineCacheStore();
+  // Instrumented Map mutations invalidate accounting; normal insertions
+  // otherwise update it incrementally instead of rescanning the cache. Raw
+  // test seeds opt out of bounding and therefore request a full reconciliation.
+  const accounting = accountingFor(cache, !boundOutline);
   if (cache.has(path)) {
     // Re-put after a freshness-key change (file modified → re-parsed):
     // a plain Map.set would update the value IN PLACE, leaving the entry
     // at its stale recency position — delete + re-insert moves it to
     // most-recent, keeping Map iteration order == LRU recency order.
-    cache.delete(path);
-  } else if (cache.size >= OUTLINE_CACHE_MAX) {
-    // LRU overflow: evict ONLY the least-recently-used entry (Map
-    // iteration order = insertion order, kept in recency order by the
-    // refresh-on-hit delete+re-insert) instead of a full clear.
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
+    const previous = cache.get(path);
+    if (previous) accounting.textChars -= entryTextChars(previous);
+    cacheDelete(cache, path);
   }
-  cache.set(path, { key: key ?? "missing", outline });
+  // A caller can seed the exposed Map directly. Evict as many old entries
+  // as necessary, rather than assuming it was exactly at capacity.
+  while (cache.size >= OUTLINE_CACHE_MAX) {
+    evictOldestOutline(cache, accounting);
+    storeAccounting(cache, accounting);
+  }
+  let textChars = 0;
+  for (const turn of outline.turns) textChars += retainedTextLength(turn.text);
+  const entry: OutlineCacheEntry = { key: key ?? "missing", outline };
+  // Keep the documented {key, outline} shape enumerable for existing cache
+  // test hooks while storing the accounting metadata out of band.
+  Object.defineProperty(entry, "textChars", {
+    value: textChars,
+    enumerable: false,
+  });
+  cacheSet(cache, path, entry);
+  accounting.textChars += textChars;
+  storeAccounting(cache, accounting);
+  enforceOutlineCacheBounds(cache);
 }
 
-function cachedParseSessionFile(path: string): SessionOutline | undefined {
-  const key = fileFreshnessKey(path);
-  const cache = outlineCacheStore();
-  const hit = cache.get(path);
-  if (hit && hit.key === key) {
-    // Refresh recency (LRU): re-insert to move this entry to the
-    // most-recent position. Same object, no copy.
-    cache.delete(path);
-    cache.set(path, hit);
-    return hit.outline;
+function cachedParseSessionFile(
+  path: string,
+  walkFreshnessKey?: string | null,
+): SessionOutline | undefined {
+  try {
+    const cache = outlineCacheStore();
+    const hit = cache.get(path);
+    // Walk facts avoid a second stat on a miss. On a hit, use a fresh
+    // target+link key so post-walk edits and symlink retargeting invalidate.
+    const key = hit
+      ? fileFreshnessKey(path)
+      : walkFreshnessKey === undefined
+        ? fileFreshnessKey(path)
+        : walkFreshnessKey;
+    if (hit && hit.key === key) {
+      if (!outlineTextIsBounded(hit.outline)) {
+        boundOutlineInPlace(hit.outline);
+        invalidateAccounting(cache);
+      }
+      // Refresh recency (LRU): re-insert to move this entry to the
+      // most-recent position. Same object, no copy.
+      cacheDelete(cache, path);
+      cacheSet(cache, path, hit);
+      enforceOutlineCacheBounds(cache);
+      return hit.outline;
+    }
+    const outline = parseSessionFileOutline(path);
+    if (outline) cachePut(path, key, outline);
+    return outline;
+  } catch {
+    return undefined;
   }
-  const outline = parseSessionFile(path);
-  if (outline) cachePut(path, key, outline);
-  return outline;
 }
 
 async function cachedParseSessionFileAsync(
   path: string,
+  walkFreshnessKey?: string | null,
 ): Promise<SessionOutline | undefined> {
-  const key = fileFreshnessKey(path);
-  const cache = outlineCacheStore();
-  const hit = cache.get(path);
-  if (hit && hit.key === key) {
-    // Refresh recency (LRU): re-insert to move this entry to the
-    // most-recent position. Same object, no copy.
-    cache.delete(path);
-    cache.set(path, hit);
-    return hit.outline;
+  try {
+    const cache = outlineCacheStore();
+    const hit = cache.get(path);
+    // Awaited target+link freshness on hits; no synchronous walk or
+    // freshness scan is hidden on this hot path.
+    let key =
+      hit || walkFreshnessKey === undefined
+        ? await fileFreshnessKeyAsync(path)
+        : walkFreshnessKey;
+    if (hit && hit.key === key) {
+      // The first lstat may have been deferred while another writer changed
+      // the file. Confirm once after the await before reusing the outline.
+      const confirmedKey = await fileFreshnessKeyAsync(path);
+      if (confirmedKey === key && cache.get(path) === hit) {
+        if (!outlineTextIsBounded(hit.outline)) {
+          boundOutlineInPlace(hit.outline);
+          invalidateAccounting(cache);
+        }
+        cacheDelete(cache, path);
+        cacheSet(cache, path, hit);
+        enforceOutlineCacheBounds(cache);
+        return hit.outline;
+      }
+      key = confirmedKey;
+    }
+    const outline = await parseSessionFileOutlineAsync(path);
+    if (outline) cachePut(path, key, outline);
+    return outline;
+  } catch {
+    return undefined;
   }
-  const outline = await parseSessionFileAsync(path);
-  if (outline) cachePut(path, key, outline);
-  return outline;
+}
+
+type OutlineTextTrimState = { head: number; chars: number };
+
+function trimOutlineText(
+  turns: SessionTurn[],
+  textTurnIndices: number[],
+  state: OutlineTextTrimState,
+): void {
+  while (
+    state.chars > SESSION_OUTLINE_TEXT_MAX_CHARS &&
+    state.head < textTurnIndices.length
+  ) {
+    const oldIndex = textTurnIndices[state.head++];
+    const oldText = turns[oldIndex].text;
+    if (oldText) {
+      turns[oldIndex].text = "";
+      state.chars -= oldText.length;
+    }
+  }
+}
+
+/** Bound an outline seeded by an older loader or the public cache hook. */
+function boundOutlineInPlace(outline: SessionOutline): void {
+  if (outlineTextIsBounded(outline)) return;
+  const textTurnIndices: number[] = [];
+  const state: OutlineTextTrimState = { head: 0, chars: 0 };
+  for (let i = 0; i < outline.turns.length; i++) {
+    const turn = outline.turns[i];
+    const text =
+      typeof turn.text === "string" ? turn.text : String(turn.text ?? "");
+    turn.text =
+      text.length > SESSION_EVENT_TEXT_MAX_CHARS
+        ? text.slice(0, SESSION_EVENT_TEXT_MAX_CHARS)
+        : text;
+    if (turn.text) {
+      textTurnIndices.push(i);
+      state.chars += turn.text.length;
+    }
+  }
+  trimOutlineText(outline.turns, textTurnIndices, state);
+  markOutlineTextBounded(outline);
 }
 
 function parseSessionContent(
   content: string,
   path: string,
+  boundedOutline: boolean,
 ): SessionOutline | undefined {
   try {
     const turns: SessionTurn[] = [];
+    // Text is retained newest-first within the per-outline budget. Keep a
+    // compact queue of text-bearing turn indices so trimming old text does
+    // not repeatedly scan the turn array.
+    const textTurnIndices: number[] = [];
+    const textTrimState: OutlineTextTrimState = { head: 0, chars: 0 };
     let cwd: string | undefined;
     let project: string | undefined;
     let date: string | undefined;
-    for (const line of content.split("\n")) {
-      if (!line.trim()) continue;
-      let obj: RawSessionEvent;
-      try {
-        obj = JSON.parse(line);
-      } catch {
-        continue;
+    // Scan JSONL lines in place rather than content.split("\n"), which
+    // allocates an array containing every complete session line.
+    let lineStart = 0;
+    while (lineStart <= content.length) {
+      const newline = content.indexOf("\n", lineStart);
+      const lineEnd = newline < 0 ? content.length : newline;
+      const line = content.slice(lineStart, lineEnd);
+      if (line.trim()) {
+        let obj: RawSessionEvent | undefined;
+        try {
+          obj = JSON.parse(line);
+        } catch {
+          obj = undefined;
+        }
+        if (obj) {
+          cwd ||= obj.cwd || obj.projectCwd || obj.session?.cwd;
+          project ||=
+            obj.project ||
+            obj.projectName ||
+            (cwd ? cwd.split(/[\\/]/).pop() : undefined);
+          date ||= obj.timestamp || obj.time || obj.createdAt;
+          const role = obj.role || obj.message?.role || obj.type;
+          const toolName = obj.toolName || obj.name || obj.tool?.name;
+          const text = boundedOutline
+            ? boundedEventText(obj)
+            : eventText(obj).replace(/\s+/g, " ").trim();
+          if (role || toolName || text) {
+            turns.push({
+              role: role || (toolName ? "tool" : "event"),
+              toolName,
+              text,
+              timestamp: obj.timestamp || obj.time,
+              cost: obj.cost ?? obj.usage?.cost ?? obj.message?.cost,
+              provider:
+                obj.provider ?? obj.modelProvider ?? obj.message?.provider,
+              model: obj.model ?? obj.modelName ?? obj.message?.model,
+            });
+            if (boundedOutline && text.length > 0) {
+              textTurnIndices.push(turns.length - 1);
+              textTrimState.chars += text.length;
+              trimOutlineText(turns, textTurnIndices, textTrimState);
+              // Reclaim the queue's consumed prefix occasionally without
+              // doing a splice for every trimmed event.
+              if (
+                textTrimState.head >= 1024 &&
+                textTrimState.head * 2 >= textTurnIndices.length
+              ) {
+                textTurnIndices.splice(0, textTrimState.head);
+                textTrimState.head = 0;
+              }
+            }
+          }
+        }
       }
-      cwd ||= obj.cwd || obj.projectCwd || obj.session?.cwd;
-      project ||=
-        obj.project ||
-        obj.projectName ||
-        (cwd ? cwd.split(/[\\/]/).pop() : undefined);
-      date ||= obj.timestamp || obj.time || obj.createdAt;
-      const role = obj.role || obj.message?.role || obj.type;
-      const toolName = obj.toolName || obj.name || obj.tool?.name;
-      const text = eventText(obj).replace(/\s+/g, " ").trim();
-      if (role || toolName || text)
-        turns.push({
-          role: role || (toolName ? "tool" : "event"),
-          toolName,
-          text,
-          timestamp: obj.timestamp || obj.time,
-          cost: obj.cost ?? obj.usage?.cost ?? obj.message?.cost,
-          provider: obj.provider ?? obj.modelProvider ?? obj.message?.provider,
-          model: obj.model ?? obj.modelName ?? obj.message?.model,
-        });
+      if (newline < 0) break;
+      lineStart = newline + 1;
     }
-    return {
+    const outline: SessionOutline = {
       id: relative(agentDir(), path).replace(/\.jsonl$/, ""),
       path,
       cwd,
@@ -268,6 +731,8 @@ function parseSessionContent(
       date,
       turns,
     };
+    if (boundedOutline) markOutlineTextBounded(outline);
+    return outline;
   } catch {
     return undefined;
   }
@@ -275,46 +740,116 @@ function parseSessionContent(
 
 export function parseSessionFile(path: string): SessionOutline | undefined {
   try {
-    return parseSessionContent(readFileSync(path, "utf-8"), path);
+    // Public transcript reads must retain complete event text. Cached
+    // outlines use the bounded parser below instead.
+    return parseSessionContent(readFileSync(path, "utf-8"), path, false);
   } catch {
     return undefined;
   }
 }
 
-async function parseSessionFileAsync(
+function parseSessionFileOutline(path: string): SessionOutline | undefined {
+  try {
+    return parseSessionContent(readFileSync(path, "utf-8"), path, true);
+  } catch {
+    return undefined;
+  }
+}
+
+async function parseSessionFileOutlineAsync(
   path: string,
 ): Promise<SessionOutline | undefined> {
   try {
     const content = await readFile(path, "utf-8");
-    return parseSessionContent(content, path);
+    return parseSessionContent(content, path, true);
   } catch {
     return undefined;
   }
 }
 
-export function discoverSessions(base = agentDir()): SessionOutline[] {
-  return walkJsonl(base)
-    .map(cachedParseSessionFile)
-    .filter((x): x is SessionOutline => !!x)
-    .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+function outlineDateForSort(session: SessionOutline): string {
+  return typeof session.date === "string" ? session.date : "";
+}
+
+export function discoverSessions(base?: string): SessionOutline[] {
+  try {
+    const root = base ?? agentDir();
+    return walkJsonl(root)
+      .map((info) => cachedParseSessionFile(info.path, infoFreshnessKey(info)))
+      .filter((x): x is SessionOutline => !!x)
+      .sort((a, b) =>
+        outlineDateForSort(b).localeCompare(outlineDateForSort(a)),
+      );
+  } catch {
+    return [];
+  }
 }
 
 export async function discoverSessionsAsync(
-  base = agentDir(),
+  base?: string,
 ): Promise<SessionOutline[]> {
-  const paths = walkJsonl(base);
-  const results = await Promise.all(
-    paths.map((p) => cachedParseSessionFileAsync(p)),
-  );
-  return results
-    .filter((x): x is SessionOutline => !!x)
-    .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+  try {
+    const root = base ?? agentDir();
+    const files = await walkJsonlAsync(root);
+    const results: Array<SessionOutline | undefined> = new Array(files.length);
+    let nextIndex = 0;
+    const worker = async (): Promise<void> => {
+      while (nextIndex < files.length) {
+        const index = nextIndex++;
+        const info = files[index];
+        try {
+          results[index] = await cachedParseSessionFileAsync(
+            info.path,
+            infoFreshnessKey(info),
+          );
+        } catch {
+          results[index] = undefined;
+        }
+      }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(ASYNC_SESSION_READ_CONCURRENCY, files.length) },
+        () => worker(),
+      ),
+    );
+    return results
+      .filter((x): x is SessionOutline => !!x)
+      .sort((a, b) =>
+        outlineDateForSort(b).localeCompare(outlineDateForSort(a)),
+      );
+  } catch {
+    return [];
+  }
 }
 
 export function outlineText(session: SessionOutline, maxTurns = 8): string {
-  return session.turns
-    .filter((t) => t.text && t.role !== "tool_result")
-    .slice(-maxTurns)
+  const count = Math.trunc(maxTurns);
+  if (!Number.isFinite(maxTurns) || count <= 0) {
+    // Preserve Array.slice's historical edge semantics for zero/negative,
+    // fractional-below-one, and infinite limits.
+    return session.turns
+      .filter((t) => t.text && t.role !== "tool_result")
+      .slice(-maxTurns)
+      .map(
+        (t) =>
+          `${t.role}${t.toolName ? `:${t.toolName}` : ""}: ${t.text.slice(0, 300)}`,
+      )
+      .join("\n");
+  }
+  // Select from the end without allocating a filtered copy of every turn.
+  // The selected array is bounded by maxTurns in normal callers.
+  const selected: SessionTurn[] = [];
+  for (
+    let i = session.turns.length - 1;
+    i >= 0 && selected.length < count;
+    i--
+  ) {
+    const turn = session.turns[i];
+    if (turn.text && turn.role !== "tool_result") selected.push(turn);
+  }
+  selected.reverse();
+  return selected
     .map(
       (t) =>
         `${t.role}${t.toolName ? `:${t.toolName}` : ""}: ${t.text.slice(0, 300)}`,
@@ -341,27 +876,37 @@ export function lexicalSessionScore(
   const terms = query.toLowerCase().split(/\W+/).filter(Boolean);
   if (terms.length === 0) return session.cwd === cwd ? 3 : 1;
   let score = session.cwd === cwd ? 3 : 0;
-  const project = (session.project ?? "").toLowerCase();
-  const sessionCwd = (session.cwd ?? "").toLowerCase();
-  // Precompute lowered text and path boost once per turn
-  const loweredTurns = session.turns.map((t) => ({
-    lower: t.text.toLowerCase(),
-    pathBoost: /(?:^|[\s"'`])(?:\.?\.?\/)?[\w.-]+(?:\/[\w.-]+)+/.test(t.text)
-      ? 1.5
-      : 1,
-    role: t.role,
-    toolName: t.toolName,
-  }));
+  const project =
+    typeof session.project === "string" ? session.project.toLowerCase() : "";
+  const sessionCwd =
+    typeof session.cwd === "string" ? session.cwd.toLowerCase() : "";
   for (const term of terms) {
     if (project.includes(term)) score += 3;
     if (sessionCwd.includes(term)) score += term.includes("/") ? 4 : 2;
-    for (const turn of loweredTurns) {
-      const hits = Math.min(termFrequency(turn.lower, term), 5);
+  }
+  // Score turns in place. This preserves the one-lowercase-per-turn work
+  // without allocating a second array of turn/boost records.
+  for (const turn of session.turns) {
+    const text =
+      typeof turn.text === "string" ? turn.text : String(turn.text ?? "");
+    const lower = text.toLowerCase();
+    const pathBoost = /(?:^|[\s"'`])(?:\.?\.?\/)?[\w.-]+(?:\/[\w.-]+)+/.test(
+      text,
+    )
+      ? 1.5
+      : 1;
+    const roleBoost = turn.role === "user" ? 3 : turn.role === "tool" ? 1.5 : 1;
+    for (const term of terms) {
+      const hits = Math.min(termFrequency(lower, term), 5);
       if (hits === 0) continue;
-      const roleBoost =
-        turn.role === "user" ? 3 : turn.role === "tool" ? 1.5 : 1;
-      const toolBoost = turn.toolName?.toLowerCase().includes(term) ? 2 : 1;
-      score += hits * roleBoost * turn.pathBoost * toolBoost;
+      // Keep malformed JSON fail-soft and avoid lowercasing tool names for
+      // turns that cannot match any query term.
+      const lowerToolName =
+        typeof turn.toolName === "string"
+          ? turn.toolName.toLowerCase()
+          : undefined;
+      const toolBoost = lowerToolName?.includes(term) ? 2 : 1;
+      score += hits * roleBoost * pathBoost * toolBoost;
     }
   }
   return score;

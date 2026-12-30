@@ -10,6 +10,9 @@ import * as os from "node:os";
 import { createHash } from "node:crypto";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { fileFreshnessKey } from "../_shared/freshness.mjs";
+import { resolveLittleCoderSettings } from "../_shared/little-coder-settings.mjs";
+import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
+import { canonicalizePath } from "../_shared/security-policy.mjs";
 import {
   createMessageConnection,
   StreamMessageReader,
@@ -45,6 +48,7 @@ import {
   type InitializeResult,
   type ServerCapabilities,
   DiagnosticSeverity,
+  SymbolTag,
   CodeActionKind,
   DocumentDiagnosticReportKind,
 } from "vscode-languageserver-protocol";
@@ -113,6 +117,10 @@ const INIT_TIMEOUT_MS = 30000;
 // language server is busy or has died without closing its pipes.
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_OPEN_FILES = 30;
+/** Workspace diagnostics use a small worker pool, not one unbounded Promise
+ * per file. Keep this below the open-file LRU cap so a batch cannot flood a
+ * language server with simultaneous document synchronization. */
+export const DIAGNOSTICS_CONCURRENCY_LIMIT = 4;
 const IDLE_TIMEOUT_MS = 60_000;
 const CLEANUP_INTERVAL_MS = 30_000;
 
@@ -144,10 +152,15 @@ interface LSPServerConfig {
   id: string;
   extensions: string[];
   findRoot: (file: string, cwd: string) => string | undefined;
-  spawn: (root: string) => Promise<
+  spawn: (
+    root: string,
+    authorized?: boolean,
+  ) => Promise<
     | {
         process: ChildProcessWithoutNullStreams;
         initOptions?: Record<string, unknown>;
+        /** True when the executable itself came from the project tree. */
+        projectControlled?: boolean;
       }
     | undefined
   >;
@@ -193,6 +206,10 @@ interface LSPClient {
   capabilities?: ServerCapabilities;
   root: string;
   closed: boolean;
+  /** Set for clients backed by a project-local executable. */
+  projectControlled?: boolean;
+  /** Real clients require a currently authorized root before reuse. */
+  requiresProjectTrust?: boolean;
 }
 
 export interface FileDiagnosticItem {
@@ -237,18 +254,92 @@ function normalizeFsPath(p: string): string {
   }
 }
 
+/**
+ * Canonicalize a path without losing symlink/.. ordering. The shared policy
+ * resolver also handles paths whose final component does not exist yet.
+ * Returning undefined on a loop or an unreadable component is deliberate:
+ * callers must fail closed rather than falling back to a lexical allow.
+ */
+export function canonicalLspPath(
+  cwd: string,
+  candidate: string,
+): string | undefined {
+  try {
+    // Keep a relative cwd's raw components too; path.resolve() would erase
+    // link/.. before realpath has a chance to resolve the link.
+    const base = path.isAbsolute(cwd)
+      ? cwd
+      : `${process.cwd()}${path.sep}${cwd}`;
+    return canonicalizePath(base, candidate);
+  } catch {
+    return undefined;
+  }
+}
+
+function canonicalLspRoot(cwd: string): string | undefined {
+  // Unlike a candidate below cwd, cwd itself is resolved from the process
+  // cwd. Passing cwd as both arguments would incorrectly append it twice
+  // when cwd is relative.
+  return canonicalLspPath(process.cwd(), cwd);
+}
+
+function canonicalPathWithin(root: string, candidate: string): boolean {
+  try {
+    const rel = path.relative(root, candidate);
+    return (
+      rel === "" ||
+      (rel !== ".." &&
+        !rel.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(rel))
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** True only when candidate resolves to root itself or one of its descendants. */
+export function isLspPathWithin(root: string, candidate: string): boolean {
+  const canonicalRoot = canonicalLspRoot(root);
+  const canonicalCandidate = canonicalLspPath(root, candidate);
+  return (
+    canonicalRoot !== undefined &&
+    canonicalCandidate !== undefined &&
+    canonicalPathWithin(canonicalRoot, canonicalCandidate)
+  );
+}
+
+/** Fail-closed project trust using the same trust store as permission-gate. */
+export function isLspProjectTrusted(cwd: string): boolean {
+  try {
+    const workspace = canonicalLspRoot(cwd);
+    if (!workspace) return false;
+    const settings = resolveLittleCoderSettings(workspace);
+    return isProjectTrustedFailClosed(workspace, settings.defaultProjectTrust);
+  } catch {
+    return false;
+  }
+}
+
+function existingMarkerWithin(dir: string, name: string): boolean {
+  const candidate = path.join(dir, name);
+  return fs.existsSync(candidate) && isLspPathWithin(dir, candidate);
+}
+
 function findNearestFile(
   startDir: string,
   targets: string[],
   stopDir: string,
 ): string | undefined {
-  let current = path.resolve(startDir);
-  const stop = path.resolve(stopDir);
-  while (current.length >= stop.length) {
+  const start = canonicalLspPath(stopDir, startDir);
+  const stop = canonicalLspRoot(stopDir);
+  if (!start || !stop || !canonicalPathWithin(stop, start)) return undefined;
+
+  let current = start;
+  for (;;) {
     for (const t of targets) {
-      const candidate = path.join(current, t);
-      if (fs.existsSync(candidate)) return candidate;
+      if (existingMarkerWithin(current, t)) return path.join(current, t);
     }
+    if (current === stop) break;
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
@@ -260,6 +351,9 @@ function findRoot(
   cwd: string,
   markers: string[],
 ): string | undefined {
+  // Check the file itself as well as its parent: a final-component symlink
+  // can point outside even when path.dirname(file) is inside the workspace.
+  if (!isLspPathWithin(cwd, file)) return undefined;
   const found = findNearestFile(path.dirname(file), markers, cwd);
   return found ? path.dirname(found) : undefined;
 }
@@ -269,17 +363,26 @@ function findRootByExtension(
   cwd: string,
   extensions: string[],
 ): string | undefined {
-  let current = path.resolve(path.dirname(file));
-  const stop = path.resolve(cwd);
-  while (current.length >= stop.length) {
+  if (!isLspPathWithin(cwd, file)) return undefined;
+  const start = canonicalLspPath(cwd, path.dirname(file));
+  const stop = canonicalLspRoot(cwd);
+  if (!start || !stop || !canonicalPathWithin(stop, start)) return undefined;
+
+  let current = start;
+  for (;;) {
     try {
       if (
         fs
           .readdirSync(current)
-          .some((name) => extensions.some((ext) => name.endsWith(ext)))
+          .some(
+            (name) =>
+              extensions.some((ext) => name.endsWith(ext)) &&
+              existingMarkerWithin(current, name),
+          )
       )
         return current;
     } catch {}
+    if (current === stop) break;
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
@@ -309,12 +412,56 @@ function timeout<T>(promise: Promise<T>, ms: number, name: string): Promise<T> {
   });
 }
 
+function diagnosticsDeadline(timeoutMs: number): number {
+  const bounded = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 0;
+  return Date.now() + bounded;
+}
+
+function remainingMs(deadline: number): number {
+  return Math.max(0, deadline - Date.now());
+}
+
+function withDeadline<T>(
+  operation: Promise<T>,
+  deadline: number,
+  name: string,
+): Promise<T> {
+  return timeout(operation, remainingMs(deadline), name);
+}
+
+/**
+ * Canonicalize path-bearing executables before spawn. A relative PATH entry
+ * (or a symlink into the project) is project-controlled too; bare command
+ * names still use the normal PATH lookup and are not mistaken for local files.
+ */
+function prepareSpawnCommand(
+  cmd: string,
+  root: string,
+  authorized: boolean,
+): { cmd: string; projectControlled: boolean } | undefined {
+  if (!path.isAbsolute(cmd) && !cmd.includes("/") && !cmd.includes("\\")) {
+    return { cmd, projectControlled: false };
+  }
+  const canonical = canonicalLspPath(root, cmd);
+  if (!canonical) return undefined;
+  const projectControlled = isLspPathWithin(root, canonical);
+  if (projectControlled && !authorized && !isLspProjectTrusted(root))
+    return undefined;
+  return { cmd: canonical, projectControlled };
+}
+
 function simpleSpawn(bin: string, args: string[] = ["--stdio"]) {
-  return async (root: string) => {
+  return async (root: string, authorized = false) => {
     const cmd = which(bin);
     if (!cmd) return undefined;
+    const prepared = prepareSpawnCommand(cmd, root, authorized);
+    if (!prepared) return undefined;
     return {
-      process: spawn(cmd, args, { cwd: root, stdio: ["pipe", "pipe", "pipe"] }),
+      process: spawn(prepared.cmd, args, {
+        cwd: root,
+        stdio: ["pipe", "pipe", "pipe"],
+      }),
+      projectControlled: prepared.projectControlled,
     };
   };
 }
@@ -364,15 +511,19 @@ async function spawnWithFallback(
   cmd: string,
   argsVariants: string[][],
   cwd: string,
+  authorized = false,
 ): Promise<ChildProcessWithoutNullStreams | undefined> {
+  const prepared = prepareSpawnCommand(cmd, cwd, authorized);
+  if (!prepared) return undefined;
   for (const args of argsVariants) {
-    const child = await spawnChecked(cmd, args, cwd);
+    const child = await spawnChecked(prepared.cmd, args, cwd);
     if (child) return child;
   }
   return undefined;
 }
 
 function findRootKotlin(file: string, cwd: string): string | undefined {
+  if (!isLspPathWithin(cwd, file)) return undefined;
   // Prefer Gradle settings root for multi-module projects
   const gradleRoot = findRoot(file, cwd, [
     "settings.gradle.kts",
@@ -401,7 +552,7 @@ function dirContainsNestedProjectFile(
     for (const e of entries) {
       if (!e.isDirectory()) continue;
       if (!e.name.endsWith(dirSuffix)) continue;
-      if (fs.existsSync(path.join(dir, e.name, markerFile))) return true;
+      if (existingMarkerWithin(path.join(dir, e.name), markerFile)) return true;
     }
   } catch {
     // ignore
@@ -410,11 +561,14 @@ function dirContainsNestedProjectFile(
 }
 
 function findRootSwift(file: string, cwd: string): string | undefined {
-  let current = path.resolve(path.dirname(file));
-  const stop = path.resolve(cwd);
+  if (!isLspPathWithin(cwd, file)) return undefined;
+  const start = canonicalLspPath(cwd, path.dirname(file));
+  const stop = canonicalLspRoot(cwd);
+  if (!start || !stop || !canonicalPathWithin(stop, start)) return undefined;
 
-  while (current.length >= stop.length) {
-    if (fs.existsSync(path.join(current, "Package.swift"))) return current;
+  let current = start;
+  for (;;) {
+    if (existingMarkerWithin(current, "Package.swift")) return current;
 
     // Xcode projects/workspaces store their marker files *inside* a directory
     if (dirContainsNestedProjectFile(current, ".xcodeproj", "project.pbxproj"))
@@ -428,6 +582,7 @@ function findRootSwift(file: string, cwd: string): string | undefined {
     )
       return current;
 
+    if (current === stop) break;
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
@@ -553,11 +708,12 @@ async function ensureJetBrainsKotlinLspInstalled(): Promise<
 
 async function spawnKotlinLanguageServer(
   root: string,
+  authorized = false,
 ): Promise<ChildProcessWithoutNullStreams | undefined> {
   // Prefer JetBrains Kotlin LSP (Kotlin/kotlin-lsp) – better diagnostics for Gradle/Android projects.
   const explicit = process.env.PI_LSP_KOTLIN_LSP_PATH;
   if (explicit && fs.existsSync(explicit)) {
-    return spawnWithFallback(explicit, [["--stdio"]], root);
+    return spawnWithFallback(explicit, [["--stdio"]], root, authorized);
   }
 
   const jetbrains =
@@ -566,20 +722,22 @@ async function spawnKotlinLanguageServer(
     which("kotlin-lsp.cmd") ||
     (await ensureJetBrainsKotlinLspInstalled());
   if (jetbrains) {
-    return spawnWithFallback(jetbrains, [["--stdio"]], root);
+    return spawnWithFallback(jetbrains, [["--stdio"]], root, authorized);
   }
 
   // Fallback: org.javacs/kotlin-language-server (often lacks diagnostics without full classpath)
   const kls = which("kotlin-language-server");
   if (!kls) return undefined;
-  return spawnWithFallback(kls, [[]], root);
+  return spawnWithFallback(kls, [[]], root, authorized);
 }
 
 async function spawnSourcekitLsp(
   root: string,
+  authorized = false,
 ): Promise<ChildProcessWithoutNullStreams | undefined> {
   const direct = which("sourcekit-lsp");
-  if (direct) return spawnWithFallback(direct, [[], ["--stdio"]], root);
+  if (direct)
+    return spawnWithFallback(direct, [[], ["--stdio"]], root, authorized);
 
   // macOS/Xcode: sourcekit-lsp is often available via xcrun
   const xcrun = which("xcrun");
@@ -588,6 +746,7 @@ async function spawnSourcekitLsp(
     xcrun,
     [["sourcekit-lsp"], ["sourcekit-lsp", "--stdio"]],
     root,
+    authorized,
   );
 }
 
@@ -598,10 +757,10 @@ export const LSP_SERVERS: LSPServerConfig[] = [
     extensions: [".dart"],
     findRoot: (f, cwd) =>
       findRoot(f, cwd, ["pubspec.yaml", "analysis_options.yaml"]),
-    spawn: async (root) => {
+    spawn: async (root, authorized = false) => {
       let dart = which("dart");
       const pubspec = path.join(root, "pubspec.yaml");
-      if (fs.existsSync(pubspec)) {
+      if (fs.existsSync(pubspec) && isLspPathWithin(root, pubspec)) {
         try {
           const content = fs.readFileSync(pubspec, "utf-8");
           if (
@@ -626,11 +785,14 @@ export const LSP_SERVERS: LSPServerConfig[] = [
         } catch {}
       }
       if (!dart) return undefined;
+      const prepared = prepareSpawnCommand(dart, root, authorized);
+      if (!prepared) return undefined;
       return {
-        process: spawn(dart, ["language-server", "--protocol=lsp"], {
+        process: spawn(prepared.cmd, ["language-server", "--protocol=lsp"], {
           cwd: root,
           stdio: ["pipe", "pipe", "pipe"],
         }),
+        projectControlled: prepared.projectControlled,
       };
     },
   },
@@ -638,6 +800,7 @@ export const LSP_SERVERS: LSPServerConfig[] = [
     id: "typescript",
     extensions: [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"],
     findRoot: (f, cwd) => {
+      if (!isLspPathWithin(cwd, f)) return undefined;
       if (findNearestFile(path.dirname(f), ["deno.json", "deno.jsonc"], cwd))
         return undefined;
       return findRoot(f, cwd, [
@@ -646,20 +809,35 @@ export const LSP_SERVERS: LSPServerConfig[] = [
         "jsconfig.json",
       ]);
     },
-    spawn: async (root) => {
+    spawn: async (root, authorized = false) => {
       const local = path.join(
         root,
         "node_modules/.bin/typescript-language-server",
       );
-      const cmd = fs.existsSync(local)
-        ? local
-        : which("typescript-language-server");
+      const hasLocal = fs.existsSync(local);
+      let cmd: string | undefined;
+      if (hasLocal) {
+        // A .bin shim is commonly a symlink into node_modules. It is still
+        // project-controlled only while its canonical target stays in root;
+        // never execute an escaped shim merely because its lexical path is
+        // below the project.
+        if (!isLspPathWithin(root, local)) return undefined;
+        cmd = local;
+      } else {
+        cmd = which("typescript-language-server");
+      }
       if (!cmd) return undefined;
+      // This also covers a relative PATH entry or a global symlink that
+      // resolves back into the project. The manager supplies `authorized`
+      // after explicit LSP approval; direct callers still need project trust.
+      const prepared = prepareSpawnCommand(cmd, root, authorized);
+      if (!prepared) return undefined;
       return {
-        process: spawn(cmd, ["--stdio"], {
+        process: spawn(prepared.cmd, ["--stdio"], {
           cwd: root,
           stdio: ["pipe", "pipe", "pipe"],
         }),
+        projectControlled: prepared.projectControlled,
       };
     },
   },
@@ -700,8 +878,8 @@ export const LSP_SERVERS: LSPServerConfig[] = [
     id: "kotlin",
     extensions: [".kt", ".kts"],
     findRoot: (f, cwd) => findRootKotlin(f, cwd),
-    spawn: async (root) => {
-      const proc = await spawnKotlinLanguageServer(root);
+    spawn: async (root, authorized = false) => {
+      const proc = await spawnKotlinLanguageServer(root, authorized);
       if (!proc) return undefined;
       return { process: proc };
     },
@@ -710,8 +888,8 @@ export const LSP_SERVERS: LSPServerConfig[] = [
     id: "swift",
     extensions: [".swift"],
     findRoot: (f, cwd) => findRootSwift(f, cwd),
-    spawn: async (root) => {
-      const proc = await spawnSourcekitLsp(root);
+    spawn: async (root, authorized = false) => {
+      const proc = await spawnSourcekitLsp(root, authorized);
       if (!proc) return undefined;
       return { process: proc };
     },
@@ -726,14 +904,17 @@ export const LSP_SERVERS: LSPServerConfig[] = [
     id: "csharp-lsp",
     extensions: [".cs"],
     findRoot: (f, cwd) => findRootCsharp(f, cwd),
-    spawn: async (root) => {
+    spawn: async (root, authorized = false) => {
       const cmd = which("csharp-ls") ?? which("csharp-lsp");
       if (!cmd) return undefined;
+      const prepared = prepareSpawnCommand(cmd, root, authorized);
+      if (!prepared) return undefined;
       return {
-        process: spawn(cmd, ["--stdio"], {
+        process: spawn(prepared.cmd, ["--stdio"], {
           cwd: root,
           stdio: ["pipe", "pipe", "pipe"],
         }),
+        projectControlled: prepared.projectControlled,
       };
     },
   },
@@ -741,19 +922,26 @@ export const LSP_SERVERS: LSPServerConfig[] = [
     id: "roslyn",
     extensions: [".cs"],
     findRoot: (f, cwd) => findRootCsharp(f, cwd),
-    spawn: async (root) => {
+    spawn: async (root, authorized = false) => {
       const cmd =
         which("Microsoft.CodeAnalysis.LanguageServer") ??
         which("Microsoft.CodeAnalysis.LanguageServer.dll") ??
         which("roslyn-lsp");
       if (!cmd) return undefined;
-      const args = cmd.endsWith(".dll") ? [cmd, "--stdio"] : ["--stdio"];
-      const bin = cmd.endsWith(".dll") ? (which("dotnet") ?? "dotnet") : cmd;
+      const preparedCmd = prepareSpawnCommand(cmd, root, authorized);
+      if (!preparedCmd) return undefined;
+      const isDll = cmd.endsWith(".dll");
+      const args = isDll ? [preparedCmd.cmd, "--stdio"] : ["--stdio"];
+      const bin = isDll ? (which("dotnet") ?? "dotnet") : preparedCmd.cmd;
+      const preparedBin = prepareSpawnCommand(bin, root, authorized);
+      if (!preparedBin) return undefined;
       return {
-        process: spawn(bin, args, {
+        process: spawn(preparedBin.cmd, args, {
           cwd: root,
           stdio: ["pipe", "pipe", "pipe"],
         }),
+        projectControlled:
+          preparedCmd.projectControlled || preparedBin.projectControlled,
       };
     },
   },
@@ -764,10 +952,11 @@ let sharedManager: LSPManager | null = null;
 let managerCwd: string | null = null;
 
 export function getOrCreateManager(cwd: string): LSPManager {
-  if (!sharedManager || managerCwd !== cwd) {
+  const nextCwd = canonicalLspRoot(cwd) ?? cwd;
+  if (!sharedManager || managerCwd !== nextCwd) {
     sharedManager?.shutdown().catch(() => {});
     sharedManager = new LSPManager(cwd);
-    managerCwd = cwd;
+    managerCwd = nextCwd;
   }
   return sharedManager;
 }
@@ -810,11 +999,18 @@ export class LSPManager {
   private spawning = new Map<string, Promise<LSPClient | undefined>>();
   private symbolCache = new WeakMap<LSPClient, Map<string, SymbolCacheEntry>>();
   private broken = new Set<string>();
+  private approvedRoots = new Set<string>();
   private cwd: string;
   private cleanupTimer: NodeJS.Timeout | null = null;
 
   constructor(cwd: string) {
-    this.cwd = cwd;
+    // Keep the manager's base stable if a hand-written caller later changes
+    // process.cwd() or retargets a workspace symlink. canonicalLspRoot also
+    // preserves the kernel's link/.. ordering before resolving the base.
+    this.cwd =
+      canonicalLspRoot(cwd) ??
+      (path.isAbsolute(cwd) ? cwd : `${process.cwd()}${path.sep}${cwd}`);
+
     this.cleanupTimer = setInterval(
       () => this.cleanupIdleFiles(),
       CLEANUP_INTERVAL_MS,
@@ -858,6 +1054,42 @@ export class LSPManager {
 
   private key(id: string, root: string) {
     return `${id}:${root}`;
+  }
+
+  /** Mark a canonical project root as explicitly approved for this session. */
+  authorizeRoot(root: string): void {
+    const canonical = canonicalLspPath(this.cwd, root);
+    if (!canonical || !isLspPathWithin(this.cwd, canonical)) return;
+    this.approvedRoots.add(canonical);
+    for (const config of LSP_SERVERS) {
+      this.broken.delete(this.key(config.id, canonical));
+    }
+  }
+
+  /** Approve every server root that can serve this file. */
+  authorizeFile(filePath: string): void {
+    const absPath = this.resolve(filePath);
+    if (!absPath || !isLspPathWithin(this.cwd, absPath)) return;
+    const ext = path.extname(absPath);
+    for (const config of LSP_SERVERS) {
+      if (!config.extensions.includes(ext)) continue;
+      const discoveredRoot = config.findRoot(absPath, this.cwd);
+      const root = discoveredRoot
+        ? canonicalLspPath(this.cwd, discoveredRoot)
+        : undefined;
+      if (
+        root &&
+        isLspPathWithin(this.cwd, root) &&
+        isLspPathWithin(root, absPath)
+      )
+        this.authorizeRoot(root);
+    }
+  }
+
+  private rootAuthorized(root: string): boolean {
+    const canonical = canonicalLspPath(this.cwd, root);
+    if (!canonical || !isLspPathWithin(this.cwd, canonical)) return false;
+    return this.approvedRoots.has(canonical) || isLspProjectTrusted(canonical);
   }
 
   private clearSymbolCache(client: LSPClient, absPath: string) {
@@ -936,9 +1168,18 @@ export class LSPManager {
     config: LSPServerConfig,
     root: string,
   ): Promise<LSPClient | undefined> {
-    const k = this.key(config.id, root);
+    const canonicalRoot = canonicalLspPath(this.cwd, root);
+    const k = this.key(config.id, canonicalRoot ?? root);
+    // Even a hand-written/custom server config must not be able to move the
+    // process outside the workspace. Normal discovery performs the same
+    // check before calling this method; keep it here as a defense in depth.
+    if (!canonicalRoot || !isLspPathWithin(this.cwd, canonicalRoot)) {
+      this.broken.add(k);
+      return undefined;
+    }
+    root = canonicalRoot;
     try {
-      const handle = await config.spawn(root);
+      const handle = await config.spawn(root, this.rootAuthorized(root));
       if (!handle) {
         this.broken.add(k);
         return undefined;
@@ -979,6 +1220,8 @@ export class LSPManager {
         stderr,
         root,
         closed: false,
+        projectControlled: handle.projectControlled === true,
+        requiresProjectTrust: true,
       };
 
       conn.onNotification(
@@ -1098,32 +1341,77 @@ export class LSPManager {
   }
 
   async getClientsForFile(filePath: string): Promise<LSPClient[]> {
-    const ext = path.extname(filePath);
-    const absPath = path.isAbsolute(filePath)
-      ? filePath
-      : path.resolve(this.cwd, filePath);
+    const absPath = this.resolve(filePath);
+    // Never discover a root, spawn a server, or send source text for a file
+    // whose canonical target escapes the workspace. This check is repeated
+    // for every discovered root below so custom configs cannot bypass it.
+    if (!absPath || !isLspPathWithin(this.cwd, absPath)) return [];
+    const ext = path.extname(absPath);
     const clients: LSPClient[] = [];
 
     for (const config of LSP_SERVERS) {
       if (!config.extensions.includes(ext)) continue;
-      const root = config.findRoot(absPath, this.cwd);
-      if (!root) continue;
+      const discoveredRoot = config.findRoot(absPath, this.cwd);
+      const root = discoveredRoot
+        ? canonicalLspPath(this.cwd, discoveredRoot)
+        : undefined;
+      if (
+        !root ||
+        !isLspPathWithin(this.cwd, root) ||
+        !isLspPathWithin(root, absPath)
+      )
+        continue;
       const k = this.key(config.id, root);
       if (this.broken.has(k)) continue;
 
       const existing = this.clients.get(k);
       if (existing) {
+        // Test/fake clients predate the authorization markers and remain
+        // usable. Real clients are withheld after trust is revoked unless
+        // this root has an explicit session approval.
+        if (
+          (existing.projectControlled || existing.requiresProjectTrust) &&
+          !this.rootAuthorized(root)
+        )
+          continue;
         clients.push(existing);
         continue;
       }
 
+      // A project root is an execution boundary. Global binaries still need
+      // an authorized LSP call (the extension prompts before this method is
+      // used for tool execution); automatic warmup is limited to trusted
+      // roots. Explicit per-file approval is recorded by authorizeFile().
+      if (!this.rootAuthorized(root)) continue;
+
       if (!this.spawning.has(k)) {
         const p = this.initClient(config, root);
         this.spawning.set(k, p);
-        p.finally(() => this.spawning.delete(k));
+        p.finally(() => this.spawning.delete(k)).catch(() => {});
       }
       const client = await this.spawning.get(k);
       if (client) {
+        // Trust may have changed while initialization was in flight. Do not
+        // return a newly initialized project-controlled client after revoke.
+        if (
+          (client.projectControlled || client.requiresProjectTrust) &&
+          !this.rootAuthorized(root)
+        ) {
+          // initClient returned a process that was not stored in the client
+          // map yet. Dispose it immediately so a trust revocation during
+          // initialization cannot leak a live language server.
+          client.closed = true;
+          try {
+            void client.connection.sendNotification("exit").catch(() => {});
+          } catch {}
+          try {
+            client.connection.end();
+          } catch {}
+          try {
+            client.process.kill();
+          } catch {}
+          continue;
+        }
         this.clients.set(k, client);
         clients.push(client);
       }
@@ -1132,15 +1420,27 @@ export class LSPManager {
   }
 
   private resolve(fp: string) {
-    const abs = path.isAbsolute(fp) ? fp : path.resolve(this.cwd, fp);
-    return normalizeFsPath(abs);
+    // Hand-written JavaScript callers can bypass the TypeScript schema. Keep
+    // invalid values on a path that cannot authorize a workspace file.
+    if (typeof fp !== "string") return "\0";
+    const canonical = canonicalLspPath(this.cwd, fp);
+    if (canonical) return canonical;
+    // Do not fall back to a lexically collapsed path: link/.. can resolve
+    // differently in the kernel. An invalid sentinel fails every boundary
+    // check instead of accidentally authorizing another file.
+    return "\0";
   }
   private langId(fp: string) {
     return LANGUAGE_IDS[path.extname(fp)] || "plaintext";
   }
   private readFile(fp: string): string | null {
     try {
-      return fs.readFileSync(fp, "utf-8");
+      // Re-check at the read boundary as well as during discovery. If a
+      // parent or final component became a symlink after the first check,
+      // never read the escaped target.
+      const canonical = canonicalLspPath(this.cwd, fp);
+      if (!canonical || !isLspPathWithin(this.cwd, canonical)) return null;
+      return fs.readFileSync(canonical, "utf-8");
     } catch {
       return null;
     }
@@ -1227,8 +1527,11 @@ export class LSPManager {
         range: s.location.range,
         selectionRange: s.location.range,
         detail: s.containerName,
-        tags: s.tags,
-        deprecated: s.deprecated,
+        // SymbolInformation.deprecated is deprecated in favor of tags.
+        // Preserve server-provided tags while converting the legacy flag.
+        tags: s.deprecated
+          ? [...new Set([...(s.tags ?? []), SymbolTag.Deprecated])]
+          : s.tags,
         children: [],
       }));
     }
@@ -1330,6 +1633,7 @@ export class LSPManager {
 
   private async loadFile(filePath: string) {
     const absPath = this.resolve(filePath);
+    if (!absPath || !isLspPathWithin(this.cwd, absPath)) return null;
     const clients = await this.getClientsForFile(absPath);
     if (!clients.length) return null;
     const freshnessKey = fileFreshnessKey(absPath);
@@ -1508,6 +1812,15 @@ export class LSPManager {
   }> {
     const absPath = this.resolve(filePath);
 
+    if (!absPath || !isLspPathWithin(this.cwd, absPath)) {
+      return {
+        diagnostics: [],
+        receivedResponse: false,
+        unsupported: true,
+        error: "File is outside the workspace",
+      };
+    }
+
     if (!fs.existsSync(absPath)) {
       return {
         diagnostics: [],
@@ -1608,10 +1921,102 @@ export class LSPManager {
     timeoutMs: number,
   ): Promise<FileDiagnosticsResult> {
     const unique = [...new Set(files.map((f) => this.resolve(f)))];
+    const results = new Array<FileDiagnosticItem>(unique.length);
+    const deadline = diagnosticsDeadline(timeoutMs);
+    let next = 0;
+
+    // Each worker owns one file at a time. The old single-file implementation
+    // remains the protocol/state-machine core; invoking it concurrently gives
+    // us parallelism without changing diagnostic result ordering or cleanup
+    // semantics. One request-level deadline is shared by every worker,
+    // including queue wait, initialization, push waits, and pull fallback;
+    // this avoids the old N × per-file-timeout workspace latency.
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const index = next++;
+        if (index >= unique.length) return;
+        const absPath = unique[index];
+        try {
+          if (!isLspPathWithin(this.cwd, absPath)) {
+            results[index] = {
+              file: absPath,
+              diagnostics: [],
+              status: "error",
+              error: "File is outside the workspace",
+            };
+            continue;
+          }
+          if (remainingMs(deadline) === 0) {
+            results[index] = {
+              file: absPath,
+              diagnostics: [],
+              status: "timeout",
+              error: "LSP did not respond",
+            };
+            continue;
+          }
+          const operation = this.diagnosticsForFileSequential(
+            [absPath],
+            remainingMs(deadline),
+          );
+          const one = await withDeadline(
+            operation,
+            deadline,
+            "workspace diagnostics",
+          );
+          results[index] = one.items[0] ?? {
+            file: absPath,
+            diagnostics: [],
+            status: "timeout",
+            error: "LSP did not respond",
+          };
+        } catch (error) {
+          const timedOut =
+            remainingMs(deadline) === 0 ||
+            (error instanceof Error && error.message.includes("timed out"));
+          results[index] = {
+            file: absPath,
+            diagnostics: [],
+            status: timedOut ? "timeout" : "error",
+            error: timedOut ? "LSP did not respond" : String(error),
+          };
+        }
+      }
+    };
+
+    const workers = Array.from(
+      { length: Math.min(DIAGNOSTICS_CONCURRENCY_LIMIT, unique.length) },
+      () => worker(),
+    );
+    await Promise.all(workers);
+    for (const c of this.clients.values()) {
+      while (c.openFiles.size > MAX_OPEN_FILES) this.evictLRU(c);
+    }
+    return {
+      items: results.filter(
+        (item): item is FileDiagnosticItem => item !== undefined,
+      ),
+    };
+  }
+
+  private async diagnosticsForFileSequential(
+    files: string[],
+    timeoutMs: number,
+  ): Promise<FileDiagnosticsResult> {
+    const unique = [...new Set(files.map((f) => this.resolve(f)))];
     const results: FileDiagnosticItem[] = [];
     const toClose: Map<LSPClient, string[]> = new Map();
 
     for (const absPath of unique) {
+      if (!isLspPathWithin(this.cwd, absPath)) {
+        results.push({
+          file: absPath,
+          diagnostics: [],
+          status: "error",
+          error: "File is outside the workspace",
+        });
+        continue;
+      }
       if (!fs.existsSync(absPath)) {
         results.push({
           file: absPath,

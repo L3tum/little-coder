@@ -41,7 +41,7 @@ describe("turn-cap extension", () => {
   };
 
   it("does not abort when no cap is set", async () => {
-    turnCap(mockPi);
+    turnCap(mockPi as any);
     const ctx = mockCtx();
     for (let i = 0; i < 100; i++) {
       await handlers.turn_start[0]({}, ctx);
@@ -51,7 +51,7 @@ describe("turn-cap extension", () => {
 
   it("aborts when turn limit is exceeded", async () => {
     process.env.LITTLE_CODER_MAX_TURNS = "3";
-    turnCap(mockPi);
+    turnCap(mockPi as any);
     // Reset counter via before_agent_start
     await handlers.before_agent_start[0]({});
 
@@ -68,7 +68,7 @@ describe("turn-cap extension", () => {
 
   it("resets counter on before_agent_start", async () => {
     process.env.LITTLE_CODER_MAX_TURNS = "2";
-    turnCap(mockPi);
+    turnCap(mockPi as any);
 
     const ctx = mockCtx();
 
@@ -88,7 +88,7 @@ describe("turn-cap extension", () => {
     const writeSpy = vi
       .spyOn(process.stdout, "write")
       .mockImplementation(() => true);
-    turnCap(mockPi);
+    turnCap(mockPi as any);
     await handlers.before_agent_start[0]({});
     const ctx = mockCtx();
 
@@ -106,7 +106,7 @@ describe("turn-cap extension", () => {
 
   it("reads maxTurns from systemPromptOptions when provided", async () => {
     process.env.LITTLE_CODER_MAX_TURNS = "100"; // high cap via env
-    turnCap(mockPi);
+    turnCap(mockPi as any);
     // Override via systemPromptOptions
     await handlers.before_agent_start[0]({
       systemPromptOptions: { littleCoder: { maxTurns: 1 } },

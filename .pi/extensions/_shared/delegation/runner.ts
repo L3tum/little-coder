@@ -92,15 +92,20 @@ export const TASK_INLINE_MAX_BYTES = 64 * 1024;
 // the @file temp-file path above. Change one, reconsider the other.
 
 /**
- * Maximum number of UTF-16 code units retained from a subagent's stderr. The
- * buffer is a rolling tail: once this many code units have been seen, older
- * chunks are evicted so a noisy child cannot grow the parent's heap without
- * bound. The cap also covers signal/spawn-error diagnostics appended at close
- * time. 64K code units keeps the usual diagnostics intact while bounding the
- * retained text to 128 KiB of UTF-16LE buffer storage.
+ * Maximum number of UTF-8 bytes retained from a subagent's stderr. The ring
+ * is a rolling byte tail, so multibyte input cannot make the cap depend on
+ * UTF-16 code-unit count. The cap also covers signal/spawn-error diagnostics
+ * appended at close time.
  */
-export const SUBAGENT_STDERR_MAX_CHARS = 64 * 1024;
-const SUBAGENT_STDERR_TAIL_MAX_BYTES = SUBAGENT_STDERR_MAX_CHARS * 2;
+export const SUBAGENT_STDERR_MAX_BYTES = 64 * 1024;
+/** @deprecated Use SUBAGENT_STDERR_MAX_BYTES; retained for API compatibility. */
+export const SUBAGENT_STDERR_MAX_CHARS = SUBAGENT_STDERR_MAX_BYTES;
+const SUBAGENT_STDERR_TAIL_MAX_BYTES = SUBAGENT_STDERR_MAX_BYTES;
+
+/** Maximum buffered bytes in an unterminated subagent stdout JSONL line. */
+export const SUBAGENT_STDOUT_MAX_BYTES = 1024 * 1024;
+/** Explicit line-oriented alias for callers that prefer that name. */
+export const SUBAGENT_STDOUT_LINE_MAX_BYTES = SUBAGENT_STDOUT_MAX_BYTES;
 
 // Shared fan-out ceilings. The subagent tool caps parallel tasks at
 // MAX_SUBAGENT_PARALLEL_TASKS and runs at most MAX_SUBAGENT_CONCURRENCY of
@@ -250,10 +255,9 @@ function resolvePiSpawn(): {
 // ---------------------------------------------------------------------------
 
 /**
- * A circular UTF-16LE byte window. `start` is the oldest retained byte and
- * `bytes` is the number of retained bytes. The buffer is allocated lazily and
- * then has a fixed capacity, so neither chunk count nor source-string slices
- * can make stderr accumulation grow without bound.
+ * A circular UTF-8 byte window. `start` is the oldest retained byte and
+ * `bytes` is the number of retained bytes. The buffer has a fixed capacity,
+ * so chunk count and source-string size cannot make stderr grow without bound.
  */
 type StderrTailRing = {
   buffer: Buffer | undefined;
@@ -265,65 +269,280 @@ function createStderrTailRing(): StderrTailRing {
   return { buffer: undefined, start: 0, bytes: 0 };
 }
 
-/**
- * Append text, discarding the oldest code units whenever the tail cap is
- * exceeded.
- */
-function appendStderrTail(ring: StderrTailRing, text: string): void {
-  // Callers decode each input chunk before this copy, preserving the old
-  // per-chunk Buffer.toString() behavior. UTF-16LE makes every offset an exact
-  // code-unit offset, including when a tail starts in the middle of a pair.
-  // Encode only the suffix of an oversized input to avoid another allocation
-  // proportional to the full chunk.
-  const tail =
-    text.length > SUBAGENT_STDERR_MAX_CHARS
-      ? text.slice(text.length - SUBAGENT_STDERR_MAX_CHARS)
-      : text;
-  const textBytes = Buffer.from(tail, "utf16le");
-  if (textBytes.length === 0) return;
+/** Append raw bytes, retaining only the newest SUBAGENT_STDERR_MAX_BYTES. */
+function appendStderrTail(ring: StderrTailRing, input: Buffer | string): void {
+  const bytes = Buffer.isBuffer(input) ? input : Buffer.from(input, "utf8");
+  if (bytes.length === 0) return;
 
   const capacity = SUBAGENT_STDERR_TAIL_MAX_BYTES;
+  // Copy only the suffix of an oversized input; the original chunk is not
+  // retained by the ring.
+  const tail =
+    bytes.length > capacity ? bytes.subarray(bytes.length - capacity) : bytes;
   const buffer = ring.buffer ?? Buffer.alloc(capacity);
   ring.buffer = buffer;
 
-  // A single chunk can exceed the whole window. Copy only its suffix; the
-  // temporary input buffer is then released instead of being retained whole.
-  if (textBytes.length >= capacity) {
-    textBytes.copy(buffer, 0, textBytes.length - capacity);
+  if (tail.length >= capacity) {
+    tail.copy(buffer, 0, tail.length - capacity);
     ring.start = 0;
     ring.bytes = capacity;
     return;
   }
 
   if (ring.bytes === 0) ring.start = 0;
-  if (ring.bytes + textBytes.length > capacity) {
-    const excess = ring.bytes + textBytes.length - capacity;
+  if (ring.bytes + tail.length > capacity) {
+    const excess = ring.bytes + tail.length - capacity;
     ring.start = (ring.start + excess) % capacity;
     ring.bytes -= excess;
   }
 
   const writeIndex = (ring.start + ring.bytes) % capacity;
-  const first = Math.min(textBytes.length, capacity - writeIndex);
-  textBytes.copy(buffer, writeIndex, 0, first);
-  if (first < textBytes.length) {
-    textBytes.copy(buffer, 0, first, textBytes.length);
-  }
-  ring.bytes += textBytes.length;
+  const first = Math.min(tail.length, capacity - writeIndex);
+  tail.copy(buffer, writeIndex, 0, first);
+  if (first < tail.length) tail.copy(buffer, 0, first, tail.length);
+  ring.bytes += tail.length;
 }
 
-/** Materialize the retained tail once, at close/finalization time. */
+/** Decode only complete UTF-8 sequences in an arbitrary byte window. */
+function decodeUtf8Window(bytes: Buffer): string {
+  let start = 0;
+  while (start < bytes.length) {
+    const byte = bytes[start];
+    if (byte <= 0x7f || (byte >= 0xc2 && byte <= 0xf4)) break;
+    start++; // continuation or invalid lead at the truncated left edge
+  }
+
+  let end = start;
+  while (end < bytes.length) {
+    const lead = bytes[end];
+    if (lead <= 0x7f) {
+      end++;
+      continue;
+    }
+    const length =
+      lead >= 0xc2 && lead <= 0xdf
+        ? 2
+        : lead >= 0xe0 && lead <= 0xef
+          ? 3
+          : lead >= 0xf0 && lead <= 0xf4
+            ? 4
+            : 0;
+    if (length === 0) {
+      end++;
+      continue;
+    }
+    if (end + length > bytes.length) break; // incomplete right-edge sequence
+    let valid = true;
+    for (let i = 1; i < length; i++) {
+      if ((bytes[end + i] & 0xc0) !== 0x80) valid = false;
+    }
+    const second = bytes[end + 1];
+    if (
+      (length === 3 && lead === 0xe0 && second < 0xa0) ||
+      (length === 3 && lead === 0xed && second > 0x9f) ||
+      (length === 4 && lead === 0xf0 && second < 0x90) ||
+      (length === 4 && lead === 0xf4 && second > 0x8f)
+    ) {
+      valid = false;
+    }
+    if (!valid) {
+      end++;
+      continue;
+    }
+    end += length;
+  }
+  return bytes.toString("utf8", start, end);
+}
+
+/** Materialize the retained byte tail once, at close/finalization time. */
 function stderrTailToString(ring: StderrTailRing): string {
   if (ring.bytes === 0) return "";
   const buffer = ring.buffer!;
   const capacity = SUBAGENT_STDERR_TAIL_MAX_BYTES;
   const end = ring.start + ring.bytes;
-  if (end <= capacity) {
-    return buffer.toString("utf16le", ring.start, end);
+  const bytes =
+    end <= capacity
+      ? buffer.subarray(ring.start, end)
+      : Buffer.concat(
+          [buffer.subarray(ring.start), buffer.subarray(0, end - capacity)],
+          ring.bytes,
+        );
+  // A capped tail can begin or end in a multibyte sequence. Drop only the
+  // incomplete boundary sequences; sequences split across input chunks are
+  // complete in the ring and decode without replacement characters.
+  return decodeUtf8Window(bytes);
+}
+
+type LineCallback = (line: string) => boolean | void;
+
+/**
+ * Incremental UTF-8 JSONL splitter. Bytes are appended to a dynamically
+ * growing buffer, newlines are found only in the incoming chunk, and decoding
+ * happens only after a complete line (or final flush) is available.
+ *
+ * An unterminated line is discarded once it exceeds maxBytes. When
+ * spoolOversize is enabled (stderr), overflow bytes are spooled to a temporary
+ * file instead of the heap so a complete abort record can still be parsed
+ * after arriving in many chunks. A newline in the current chunk also makes an
+ * oversized complete line available without spooling.
+ */
+class ByteLineSplitter {
+  private buffer = Buffer.alloc(0);
+  private length = 0;
+  private discarding = false;
+  private overflowDir: string | null = null;
+  private overflowFile: string | null = null;
+  private overflowFailed = false;
+
+  constructor(
+    private readonly maxBytes: number,
+    private readonly spoolOversize = false,
+  ) {}
+
+  private append(part: Buffer): void {
+    if (part.length === 0) return;
+    const needed = this.length + part.length;
+    if (this.buffer.length < needed) {
+      const capacity = Math.max(
+        needed,
+        this.buffer.length === 0
+          ? Math.min(this.maxBytes, 16 * 1024)
+          : this.buffer.length * 2,
+      );
+      const next = Buffer.allocUnsafe(capacity);
+      this.buffer.copy(next, 0, 0, this.length);
+      this.buffer = next;
+    }
+    part.copy(this.buffer, this.length);
+    this.length = needed;
   }
-  return Buffer.concat(
-    [buffer.subarray(ring.start), buffer.subarray(0, end - capacity)],
-    ring.bytes,
-  ).toString("utf16le");
+
+  private removeOverflow(): void {
+    if (this.overflowDir) {
+      try {
+        fs.rmSync(this.overflowDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup; the process is already finalizing.
+      }
+    }
+    this.overflowDir = null;
+    this.overflowFile = null;
+  }
+
+  private writeOverflow(part: Buffer): void {
+    if (part.length === 0 || this.overflowFailed || !this.spoolOversize) return;
+    try {
+      if (!this.overflowFile) {
+        this.overflowDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), "pi-subagent-line-"),
+        );
+        this.overflowFile = path.join(this.overflowDir, "line.jsonl");
+      }
+      fs.appendFileSync(this.overflowFile, part, { mode: 0o600 });
+    } catch {
+      this.overflowFailed = true;
+      this.removeOverflow();
+    }
+  }
+
+  private startOverflow(part: Buffer): void {
+    this.discarding = true;
+    if (this.spoolOversize && !this.overflowFailed) {
+      // Spool only after the in-memory residual crosses its byte cap. The
+      // heap stays bounded even when a complete abort record arrives in many
+      // chunks; the file is removed on delimiter, reset, or final flush.
+      if (this.length > 0) {
+        this.writeOverflow(this.buffer.subarray(0, this.length));
+      }
+      this.writeOverflow(part);
+    }
+    this.length = 0;
+    this.buffer = Buffer.alloc(0);
+  }
+
+  private readOverflow(): string | null {
+    if (!this.overflowFile || this.overflowFailed) return null;
+    try {
+      let line = fs.readFileSync(this.overflowFile, "utf8");
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      return line;
+    } catch {
+      return null;
+    }
+  }
+
+  private takeLine(): string {
+    let end = this.length;
+    if (end > 0 && this.buffer[end - 1] === 0x0d) end--;
+    const line = this.buffer.toString("utf8", 0, end);
+    const oversized = this.length > this.maxBytes;
+    this.length = 0;
+    if (oversized || this.buffer.length > this.maxBytes) {
+      this.buffer = Buffer.alloc(0);
+    }
+    return line;
+  }
+
+  private resetLine(): void {
+    this.length = 0;
+    this.discarding = false;
+    this.overflowFailed = false;
+    this.removeOverflow();
+  }
+
+  reset(): void {
+    this.buffer = Buffer.alloc(0);
+    this.resetLine();
+  }
+
+  push(chunk: Buffer | string, onLine: LineCallback): boolean {
+    const data =
+      typeof chunk === "string"
+        ? Buffer.from(chunk, "utf8")
+        : Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(chunk);
+    let offset = 0;
+    while (offset < data.length) {
+      const newline = data.indexOf(0x0a, offset);
+      const complete = newline >= 0;
+      const end = complete ? newline : data.length;
+      const part = data.subarray(offset, end);
+      if (!this.discarding) {
+        if (this.length + part.length > this.maxBytes && !complete) {
+          this.startOverflow(part);
+        } else {
+          this.append(part);
+        }
+      } else {
+        this.writeOverflow(part);
+      }
+      if (complete) {
+        const line = this.discarding
+          ? this.readOverflow()
+          : this.length > 0
+            ? this.takeLine()
+            : null;
+        this.resetLine();
+        if (line && onLine(line) === false) {
+          this.reset();
+          return false;
+        }
+        offset = newline + 1;
+        continue;
+      }
+      break;
+    }
+    return true;
+  }
+
+  finish(onLine: LineCallback): void {
+    if (!this.discarding && this.length > 0) {
+      const line = this.takeLine();
+      if (line.length > 0) onLine(line);
+    }
+    this.reset();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,11 +1494,16 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
       });
       proc.stdin!.end();
 
-      let buffer = "";
+      // Both pipes are parsed as raw bytes. In particular, a UTF-8 sequence
+      // may straddle any two data events; decoding a whole string buffer per
+      // chunk would corrupt it and would also leave the residual line
+      // unbounded. The splitters retain only an unterminated line (up to the
+      // byte cap) and decode complete lines at their boundaries.
+      const stdoutLines = new ByteLineSplitter(SUBAGENT_STDOUT_MAX_BYTES);
       // Pi redirects ordinary stdout writes to stderr in JSON/RPC modes.
       // Abort-reason JSONL can therefore arrive on either pipe; keep a
-      // separate partial-line buffer so diagnostics remain untouched.
-      let stderrBuffer = "";
+      // separate partial-line splitter so diagnostics remain untouched.
+      const stderrLines = new ByteLineSplitter(SUBAGENT_STDERR_MAX_BYTES, true);
       let didClose = false;
       let settled = false;
       let abortHandler: (() => void) | undefined;
@@ -1324,17 +1548,18 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
       };
 
       const flushStderrRemainder = () => {
-        if (!stderrBuffer.trim()) {
-          stderrBuffer = "";
-          return;
-        }
-        processPiAbortJsonLine(stderrBuffer, attemptResult);
-        stderrBuffer = "";
+        stderrLines.finish((line) => {
+          if (line.trim()) processPiAbortJsonLine(line, attemptResult);
+        });
       };
 
       const finish = (code: number) => {
         if (settled) return;
         settled = true;
+        // Release any oversized-line spool and residual bytes on every exit
+        // path, including spawn/error before a close event is guaranteed.
+        stdoutLines.reset();
+        stderrLines.reset();
         clearSemanticCompletionTimer();
         clearSettledDrainTimer();
         if (signal && abortHandler) {
@@ -1352,6 +1577,7 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
         settledFromAgent = true;
         clearSemanticCompletionTimer();
         proc.stdout!.removeListener("data", onStdoutData);
+        stdoutLines.reset();
         // Do not remove the stderr listener yet: Pi may have redirected the
         // child's abort-reason write to this pipe, and its final chunks can
         // arrive just after the settled event on the other pipe.
@@ -1374,11 +1600,16 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
         maybeFinishFromAgentEnd();
       };
 
-      const flushBufferedLines = (text: string) => {
-        for (const line of text.split(/\r?\n/)) {
-          if (settled || settledFromAgent) break;
-          if (line.trim()) flushLine(line);
+      const flushStdoutRemainder = () => {
+        if (settled || settledFromAgent) {
+          stdoutLines.reset();
+          return;
         }
+        stdoutLines.finish((line) => {
+          if (settled || settledFromAgent) return false;
+          flushLine(line);
+          return !settled && !settledFromAgent;
+        });
       };
 
       const maybeFinishFromAgentEnd = () => {
@@ -1398,10 +1629,7 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
             !attemptResult.sawAgentEnd
           )
             return;
-          if (buffer.trim()) {
-            flushBufferedLines(buffer);
-            buffer = "";
-          }
+          flushStdoutRemainder();
           // Flushing the tail can itself reveal agent_settled; that path has
           // terminated the child and is draining stderr before finalizing.
           if (settled || settledFromAgent) return;
@@ -1415,30 +1643,21 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
       };
 
       const onStdoutData = (chunk: Buffer) => {
-        buffer += chunk.toString();
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() || "";
-        for (const line of lines) {
-          if (settled || settledFromAgent) break;
+        stdoutLines.push(chunk, (line) => {
+          if (settled || settledFromAgent) return false;
           flushLine(line);
-        }
+          return !settled && !settledFromAgent;
+        });
       };
 
       const onStderrData = (chunk: Buffer) => {
-        const text = chunk.toString();
-        appendStderrTail(stderrTail, text);
-        stderrBuffer += text;
-        const lines = stderrBuffer.split(/\r?\n/);
-        stderrBuffer = lines.pop() || "";
-        for (const line of lines) {
+        // Keep the diagnostics ring in bytes and parse abort JSONL from the
+        // same raw bytes. Complete records are emitted before the residual
+        // line is capped, so a large record is not lost with the old tail.
+        appendStderrTail(stderrTail, chunk);
+        stderrLines.push(chunk, (line) => {
           if (line.trim()) processPiAbortJsonLine(line, attemptResult);
-        }
-        // Diagnostics are not necessarily newline-delimited. Bound only the
-        // unterminated remainder; complete abort records above have already
-        // been parsed, even when a chunk is larger than the tail window.
-        if (stderrBuffer.length > SUBAGENT_STDERR_MAX_CHARS) {
-          stderrBuffer = stderrBuffer.slice(-SUBAGENT_STDERR_MAX_CHARS);
-        }
+        });
       };
 
       proc.stdout!.on("data", onStdoutData);
@@ -1451,7 +1670,7 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
         // still a complete abort record at process close; ordinary stderr
         // diagnostics remain in the bounded ring above.
         flushStderrRemainder();
-        if (buffer.trim()) flushBufferedLines(buffer);
+        flushStdoutRemainder();
         if (settledFromAgent || attemptResult.sawAgentSettled) {
           finish(0);
         } else if (signal) {

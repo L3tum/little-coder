@@ -13,6 +13,7 @@ hook (Wikipedia, arxiv, search, year, name) and no attachment. We want the
 pilot to exercise BrowserNavigate / BrowserExtract / EvidenceAdd before we
 spend a turn iterating on attachment handling.
 """
+
 from __future__ import annotations
 
 import json
@@ -21,7 +22,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from gaia import _load_split  # noqa: E402
+from gaia import _load_split
 
 WEB_HOOKS = re.compile(
     r"\b(wikipedia|arxiv|paper|published|article|website|google scholar|youtube|"
@@ -70,13 +71,20 @@ def main():
 
     out = Path(__file__).parent / "gaia_runs"
     out.mkdir(parents=True, exist_ok=True)
-    (out / "_pilot_picks.json").write_text(json.dumps(
-        [{"task_id": p["task_id"],
-          "level": p.get("Level"),
-          "question": p.get("Question"),
-          "gold": p.get("Final answer")} for p in picks],
-        indent=2,
-    ))
+    (out / "_pilot_picks.json").write_text(
+        json.dumps(
+            [
+                {
+                    "task_id": p["task_id"],
+                    "level": p.get("Level"),
+                    "question": p.get("Question"),
+                    "gold": p.get("Final answer"),
+                }
+                for p in picks
+            ],
+            indent=2,
+        )
+    )
     print(f"\nwrote {out / '_pilot_picks.json'}")
     print("\nrun pilot:")
     print(f"  benchmarks/gaia_pilot.sh {' '.join(p['task_id'] for p in picks)}")

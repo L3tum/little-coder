@@ -189,7 +189,10 @@ function entryOf(contentLen: number): unknown {
 }
 
 const liveBytes = (entries: unknown[]) =>
-  entries.reduce((sum, e) => sum + (JSON.stringify(e)?.length ?? 0), 0);
+  entries.reduce(
+    (sum, e) => (sum as any) + (JSON.stringify(e)?.length ?? 0),
+    0,
+  );
 
 /** What the footer should show for a given live-entry byte count. */
 const storeLabel = (bytes: number) =>
@@ -243,7 +246,9 @@ describe("session-store-meter extension", () => {
     const mock = createMockPi();
     mockPi = mock.pi;
     handlers = mock.handlers;
-    sessionStoreMeter(mockPi as Parameters<typeof sessionStoreMeter>[0]);
+    sessionStoreMeter(
+      mockPi as unknown as Parameters<typeof sessionStoreMeter>[0],
+    );
   });
 
   afterEach(() => {
@@ -262,7 +267,7 @@ describe("session-store-meter extension", () => {
     fire("session_start", ctx);
     expect(ctx.ui.setStatus).toHaveBeenCalledWith(
       "session-store",
-      storeLabel(liveBytes(entries)),
+      storeLabel(liveBytes(entries) as any),
     );
     expect(ctx.ui.notify).not.toHaveBeenCalled();
   });
@@ -287,7 +292,7 @@ describe("session-store-meter extension", () => {
     fire("turn_end", ctx);
     expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "session-store",
-      storeLabel(liveBytes(grown)),
+      storeLabel(liveBytes(grown) as any),
     );
   });
 
@@ -342,7 +347,7 @@ describe("session-store-meter extension", () => {
     fire("session_start", ctx);
     expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "session-store",
-      storeLabel(liveBytes(full)),
+      storeLabel(liveBytes(full) as any),
     );
     // The store-prune patch empties pre-compaction payloads in memory:
     // entries stay, content goes. The session file size is unchanged.
@@ -354,7 +359,7 @@ describe("session-store-meter extension", () => {
     fire("session_compact", ctx);
     expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
       "session-store",
-      storeLabel(liveBytes(pruned)),
+      storeLabel(liveBytes(pruned) as any),
     );
   });
 
@@ -373,7 +378,9 @@ describe("session-store-meter extension", () => {
     // Re-register with the env in place (threshold is read at registration).
     const mock2 = createMockPi();
     const h2 = mock2.handlers;
-    sessionStoreMeter(mock2.pi as Parameters<typeof sessionStoreMeter>[0]);
+    sessionStoreMeter(
+      mock2.pi as unknown as Parameters<typeof sessionStoreMeter>[0],
+    );
     const entries = [entryOf(512 * 1024)]; // ×2.5 → 1.25MB ≥ 1MB
     const ctx = makeCtx(file, { entries });
     for (const h of h2["session_start"] ?? [])
@@ -391,7 +398,9 @@ describe("session-store-meter extension", () => {
     process.env.LITTLE_CODER_SESSION_STORE_WARN_MB = "1"; // 1MB estimate
     const mock2 = createMockPi();
     const h2 = mock2.handlers;
-    sessionStoreMeter(mock2.pi as Parameters<typeof sessionStoreMeter>[0]);
+    sessionStoreMeter(
+      mock2.pi as unknown as Parameters<typeof sessionStoreMeter>[0],
+    );
     const small = [entryOf(100 * 1024)]; // ×2.5 → ~256KB < 1MB
     const ctx = makeCtx(file, { entries: small });
     for (const h of h2["session_start"] ?? [])
@@ -442,7 +451,7 @@ describe("session-store-meter extension", () => {
     fire("session_start", ctx);
     expect(ctx.ui.setStatus).toHaveBeenCalledWith(
       "session-store",
-      storeLabel(liveBytes(entries)),
+      storeLabel(liveBytes(entries) as any),
     );
     rmSync(file);
     // Forced refresh must not crash and must not reset the display to 0.
@@ -486,9 +495,7 @@ describe("session-store-meter extension", () => {
     const childStub = (pid: number) =>
       ({ pid, once: vi.fn() }) as unknown as ChildProcess;
 
-    let memoryUsageSpy: ReturnType<
-      typeof vi.spyOn<typeof process, "memoryUsage">
-    >;
+    let memoryUsageSpy: any;
 
     beforeEach(() => {
       memoryUsageSpy = vi.spyOn(process, "memoryUsage").mockReturnValue({
@@ -564,7 +571,7 @@ describe("session-store-meter disabled", () => {
       vi.resetModules();
       const mod = await import("./index.ts");
       const mock = createMockPi();
-      mod.default(mock.pi as Parameters<typeof mod.default>[0]);
+      mod.default(mock.pi as unknown as Parameters<typeof mod.default>[0]);
       expect(mock.handlers).toEqual({});
       expect(mock.pi.registerCommand).not.toHaveBeenCalled();
     } finally {

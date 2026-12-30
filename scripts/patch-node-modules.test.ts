@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   applyPostinstallPatches,
   recordPatchStatus,
+  // @ts-expect-error -- untyped JavaScript test fixture
 } from "./patch-node-modules.mjs";
 
 const tempRoots: string[] = [];
@@ -38,18 +39,12 @@ const fakePatch = {
   newText: "const NEW = 2;",
 };
 
-const fakeStub = {
-  name: "tsc stub: fake provider (missing types)",
-  path: ["node_modules", "fake-pkg", "file.js"],
-  content: "export const fake = {} as any;\n",
-};
-
 describe("applyPostinstallPatches failure handling", () => {
   it("returns ok=false with the patch name when oldText is missing", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const root = makeTempRoot("const UNRELATED = true;\n");
 
-    const result = applyPostinstallPatches(root, [fakePatch], []);
+    const result = applyPostinstallPatches(root, [fakePatch]);
 
     expect(result.ok).toBe(false);
     expect(result.failed.map((f: { name: string }) => f.name)).toContain(
@@ -73,11 +68,9 @@ describe("applyPostinstallPatches failure handling", () => {
     const root = makeTempRoot("const OLD = 1;\n");
     rmSync(join(root, "node_modules", "fake-pkg", "file.js"));
 
-    const result = applyPostinstallPatches(
-      root,
-      [{ ...fakePatch, required: true }],
-      [],
-    );
+    const result = applyPostinstallPatches(root, [
+      { ...fakePatch, required: true },
+    ]);
 
     expect(result.ok).toBe(false);
     expect(result.entries[0].state).toBe("failed");
@@ -97,7 +90,7 @@ describe("applyPostinstallPatches failure handling", () => {
       resolvePath: () => null,
     };
 
-    const result = applyPostinstallPatches(root, [requiredDynamicPatch], []);
+    const result = applyPostinstallPatches(root, [requiredDynamicPatch]);
 
     expect(result.ok).toBe(false);
     expect(result.entries[0].state).toBe("failed");
@@ -109,7 +102,7 @@ describe("applyPostinstallPatches failure handling", () => {
   it("returns ok=true and rewrites the file when oldText matches", () => {
     const root = makeTempRoot("const OLD = 1;\n");
 
-    const result = applyPostinstallPatches(root, [fakePatch], []);
+    const result = applyPostinstallPatches(root, [fakePatch]);
 
     expect(result.ok).toBe(true);
     expect(result.failed).toHaveLength(0);
@@ -120,34 +113,13 @@ describe("applyPostinstallPatches failure handling", () => {
 });
 
 describe("applyPostinstallPatches transparency warnings", () => {
-  it("warns explicitly when a file stub replaces a provider file", () => {
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const root = makeTempRoot("const ORIGINAL = 1;\n");
-
-    const result = applyPostinstallPatches(root, [], [fakeStub]);
-
-    expect(result.ok).toBe(true);
-    expect(
-      readFileSync(join(root, "node_modules", "fake-pkg", "file.js"), "utf8"),
-    ).toBe("export const fake = {} as any;\n");
-    // The stub replacement must name the stubbed file and why it was stubbed.
-    const warnOutput = warnSpy.mock.calls
-      .map((args: unknown[]) => args.join(" "))
-      .join("\n");
-    expect(warnOutput).toContain("stubbed node_modules/fake-pkg/file.js");
-    expect(warnOutput).toContain(
-      "provider file disabled/stubbed by little-coder postinstall",
-    );
-    expect(warnOutput).toContain(fakeStub.name);
-  });
-
   it("warns explicitly when a text patch's expected pattern is missing", () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     // Suppress the FATAL/error lines the script prints on patch failure.
     const _errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const root = makeTempRoot("const UNRELATED = true;\n");
 
-    const result = applyPostinstallPatches(root, [fakePatch], []);
+    const result = applyPostinstallPatches(root, [fakePatch]);
 
     expect(result.ok).toBe(false);
     // The missed pattern must be warned explicitly, naming the file.
@@ -170,11 +142,7 @@ describe("patch status recording (the applied/skipped set visible AFTER install)
 
   it("records every patch's final state in entries + summary", () => {
     const root = makeTempRoot("const OLD = 1;\n");
-    const result = applyPostinstallPatches(
-      root,
-      [fakePatch, resolveNullPatch],
-      [],
-    );
+    const result = applyPostinstallPatches(root, [fakePatch, resolveNullPatch]);
     const states = Object.fromEntries(
       result.entries.map((e: { name: string; state: string }) => [
         e.name,
@@ -188,8 +156,8 @@ describe("patch status recording (the applied/skipped set visible AFTER install)
 
   it("re-run classifies an already-applied patch as no-op", () => {
     const root = makeTempRoot("const OLD = 1;\n");
-    applyPostinstallPatches(root, [fakePatch], []);
-    const result = applyPostinstallPatches(root, [fakePatch], []);
+    applyPostinstallPatches(root, [fakePatch]);
+    const result = applyPostinstallPatches(root, [fakePatch]);
     expect(result.entries[0].state).toBe("no-op");
     expect(result.summary).toEqual({ "no-op": 1 });
   });
@@ -202,7 +170,7 @@ describe("patch status recording (the applied/skipped set visible AFTER install)
     process.env.PI_CODING_AGENT_DIR = agentDir;
     try {
       const root = makeTempRoot("const OLD = 1;\n");
-      const result = applyPostinstallPatches(root, [fakePatch], []);
+      const result = applyPostinstallPatches(root, [fakePatch]);
       const file = recordPatchStatus(result, root);
       expect(file).toBe(join(agentDir, "little-coder-patch-status.json"));
       const status = JSON.parse(readFileSync(file!, "utf8"));
@@ -231,7 +199,7 @@ describe("patch status recording (the applied/skipped set visible AFTER install)
     process.env.PI_CODING_AGENT_DIR = join(blockerFile, "agent-dir");
     try {
       const root = makeTempRoot("const OLD = 1;\n");
-      const result = applyPostinstallPatches(root, [fakePatch], []);
+      const result = applyPostinstallPatches(root, [fakePatch]);
       const file = recordPatchStatus(result, root);
       expect(file).toBeNull();
       const warnOutput = warnSpy.mock.calls

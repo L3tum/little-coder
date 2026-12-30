@@ -1,4 +1,7 @@
-import { glob as fsGlob } from "node:fs/promises";
+import { glob as fsGlob, realpath } from "node:fs/promises";
+import { isAbsolute, relative, sep } from "node:path";
+import { normalizeBound } from "./limits.ts";
+import { canonicalizePath } from "../_shared/security-policy.mjs";
 
 // Bounded file globbing. The naive `for await (…glob…) { if (len>=500) break }`
 // only caps MATCHES — it does nothing about the WALK. Run from a huge root
@@ -72,13 +75,89 @@ export interface GlobOutcome {
 export const DEFAULT_MAX_SCAN = 200_000;
 export const DEFAULT_MAX_MATCHES = 500;
 
+export function normalizeMaxScan(value: unknown): number {
+  return normalizeBound(value, DEFAULT_MAX_SCAN, DEFAULT_MAX_SCAN);
+}
+
+export function normalizeMaxMatches(value: unknown): number {
+  return normalizeBound(value, DEFAULT_MAX_MATCHES, DEFAULT_MAX_MATCHES);
+}
+
+export function normalizeGlobBase(base: string): string {
+  // fs.glob does not expand ~. Keep every other spelling intact: relative
+  // bases retain their old output shape, and raw link/.. components must reach
+  // realpath in kernel order rather than being collapsed lexically.
+  return base.startsWith("~") ? canonicalizePath(process.cwd(), base) : base;
+}
+
+function withinCanonicalRoot(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+async function realpathMatch(
+  candidate: string,
+  canonicalBase: string,
+): Promise<string> {
+  // realpath, rather than path.resolve, is intentional: it resolves every
+  // symlink component before applying any following `..` component, just as
+  // the kernel does when the matched path is opened.
+  const canonicalMatch = await realpath(candidate);
+  if (!withinCanonicalRoot(canonicalBase, canonicalMatch)) {
+    throw new Error(
+      `glob match resolves outside base: ${candidate} -> ${canonicalMatch}`,
+    );
+  }
+  return canonicalMatch;
+}
+
+/** Re-check a match immediately before a reader opens it. globFiles performs
+ * the same check while walking; findRead uses this second check to close the
+ * gap between matching and reading. */
+export async function realpathMatchWithinBase(
+  match: string,
+  base: string,
+): Promise<string> {
+  const canonicalBase = await realpath(normalizeGlobBase(base));
+  return realpathMatch(match, canonicalBase);
+}
+
+// These checks are deliberately conservative for brace syntax. A standalone
+// `..` between braces/commas/slashes is an alternative path component even
+// when the raw token scan would miss it. The permission-gate performs full
+// brace expansion for its user-facing validation; doing the same conservative
+// check here also protects direct globFiles callers.
+function patternHasParentTraversal(pattern: string): boolean {
+  return (
+    pattern.split(/[\\/]+/).includes("..") ||
+    pattern.split(/[\\/,{}]+/).includes("..")
+  );
+}
+
+function patternHasAbsoluteAlternative(pattern: string): boolean {
+  if (isAbsolute(pattern)) return true;
+  // An absolute alternative starts immediately after an opening brace or a
+  // top-level comma. This may be conservative for braces embedded in a
+  // filename, which is preferable to allowing an absolute match through.
+  return /(?:^|[{,])(?:[\\/]|[A-Za-z]:[\\/])/.test(pattern);
+}
+
 export async function globFiles(
   pattern: string,
   opts: GlobOptions,
 ): Promise<GlobOutcome> {
-  const maxScan = opts.maxScan ?? DEFAULT_MAX_SCAN;
-  const maxMatches = opts.maxMatches ?? DEFAULT_MAX_MATCHES;
+  if (patternHasParentTraversal(pattern)) {
+    throw new Error(`pattern escapes base: ${pattern}`);
+  }
+  if (patternHasAbsoluteAlternative(pattern)) {
+    throw new Error(`absolute pattern ignores base: ${pattern}`);
+  }
+
+  const maxScan = normalizeMaxScan(opts.maxScan);
+  const maxMatches = normalizeMaxMatches(opts.maxMatches);
   const heavy = opts.heavyDirs ?? DEFAULT_HEAVY_DIRS;
+  const base = normalizeGlobBase(opts.base);
+  const canonicalBase = await realpath(base);
 
   const matches: string[] = [];
   let scanned = 0;
@@ -104,10 +183,25 @@ export async function globFiles(
   // `exclude` as a predicate isn't in every @types/node version's fs.glob
   // signature, but it's supported at runtime (Node 22+); cast to pass it through.
   for await (const m of fsGlob(pattern, {
-    cwd: opts.base,
+    cwd: base,
     exclude,
   } as Parameters<typeof fsGlob>[1])) {
-    matches.push(`${opts.base}/${m}`);
+    const matched = String(m);
+    // Do not path.join/resolve here: a raw `link/..` match must reach realpath
+    // in kernel order. Absolute fs.glob results are already absolute and must
+    // not be prefixed with base a second time.
+    const candidate = isAbsolute(matched) ? matched : `${base}${sep}${matched}`;
+    await realpathMatch(candidate, canonicalBase);
+
+    // Check the zero bound before pushing. This also makes maxMatches=0 and
+    // negative normalized bounds return no files instead of one accidental
+    // match. The current implementation marks a cap as truncated as soon as
+    // it is reached, preserving the existing outcome contract.
+    if (matches.length >= maxMatches) {
+      matchTruncated = true;
+      break;
+    }
+    matches.push(candidate);
     if (matches.length >= maxMatches) {
       matchTruncated = true;
       break;
@@ -125,16 +219,18 @@ export function renderGlobOutcome(
   maxScan = DEFAULT_MAX_SCAN,
   maxMatches = DEFAULT_MAX_MATCHES,
 ): string {
+  const scanCap = normalizeMaxScan(maxScan);
+  const matchCap = normalizeMaxMatches(maxMatches);
   if (o.matches.length === 0) {
     return o.scanTruncated
-      ? `No files matched (search stopped after scanning ${maxScan} entries — narrow the base path; build/dependency/cache dirs are skipped automatically).`
+      ? `No files matched (search stopped after scanning ${scanCap} entries — narrow the base path; build/dependency/cache dirs are skipped automatically).`
       : "No files matched";
   }
   let text = o.matches.join("\n");
   if (o.matchTruncated) {
-    text += `\n… (stopped at ${maxMatches} matches — narrow the pattern for the rest)`;
+    text += `\n… (stopped at ${matchCap} matches — narrow the pattern for the rest)`;
   } else if (o.scanTruncated) {
-    text += `\n… (search stopped after scanning ${maxScan} entries — results may be incomplete; narrow the base path)`;
+    text += `\n… (search stopped after scanning ${scanCap} entries — results may be incomplete; narrow the base path)`;
   }
   return text;
 }

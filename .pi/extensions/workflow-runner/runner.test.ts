@@ -1342,6 +1342,101 @@ describe("executeWorkflow — run args (resolveArgs)", () => {
     expect(res.error).toMatch(/missing required argument: q/);
     expectFailedSidecars(res, entries);
   });
+
+  it("accepts null-prototype args and guards malformed supplied values", async () => {
+    const { pi } = makePi();
+    const provided = Object.assign(Object.create(null), {
+      q: "from-null-prototype",
+    });
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "args-echo",
+      doc: echoDoc,
+      args: provided as never,
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-args-null-prototype",
+    });
+    expect(res.ok).toBe(true);
+    expect(readResult(res.resultPath)).toContain("from-null-prototype");
+
+    const fallbackDoc = {
+      ...echoDoc,
+      args: { q: { type: "string", required: true, default: "fallback" } },
+    };
+    const malformed = Object.create(null);
+    malformed.q = Object.create(null);
+    const fallback = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "args-echo",
+      doc: fallbackDoc,
+      args: malformed as never,
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-args-malformed-value",
+    });
+    expect(fallback.ok).toBe(true);
+    expect(readResult(fallback.resultPath)).toContain("fallback");
+  });
+
+  it("preserves __proto__/constructor args and never rejects on hostile getters", async () => {
+    const { pi } = makePi();
+    const doc = JSON.parse(`{
+      "name":"args-special",
+      "args":{
+        "__proto__":{"type":"string","required":true},
+        "constructor":{"type":"string","required":true}
+      },
+      "nodes":{"echo":{"type":"code","code":"(ctx) => ctx.args['__proto__'] + ':' + ctx.args.constructor"}},
+      "edges":[]
+    }`);
+    const provided = Object.assign(
+      Object.create(null),
+      JSON.parse('{"__proto__":"proto","constructor":"ctor"}'),
+    );
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "args-special",
+      doc,
+      args: provided as never,
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-args-special-keys",
+    });
+    expect(res.ok).toBe(true);
+    expect(readResult(res.resultPath)).toContain("proto:ctor");
+
+    const hostile = Object.create(null);
+    Object.defineProperty(hostile, "q", {
+      enumerable: true,
+      get() {
+        throw new Error("hostile getter");
+      },
+    });
+    const failed = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: "args-echo",
+      doc: echoDoc,
+      args: hostile as never,
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-args-hostile-getter",
+    });
+    expect(failed.status).toBe("failed");
+    expect(failed.error).toMatch(/missing required argument: q/);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2474,11 +2569,55 @@ describe("executeWorkflow — action nodes", () => {
     const file = join(tmp, "out", "spec.md");
     expect(existsSync(file)).toBe(true);
     expect(readFileSync(file, "utf8")).toBe("# T\n\nBODY\n");
-    // Default file mode (0644-ish), NOT the 0600 private-credential mode.
-    expect(statSync(file).mode & 0o777).not.toBe(0o600);
+    // New artifacts use the explicit 0644 policy, not the temp file's 0600.
+    expect(statSync(file).mode & 0o777).toBe(0o644);
     // The node's value is the RESOLVED path, so a downstream ref can name the
     // file unambiguously whatever the author wrote.
     expect(readResult(res.resultPath)).toContain(join(tmp, "out", "spec.md"));
+  });
+
+  it("write_file uses an explicit mode independent of umask and preserves existing modes", async () => {
+    const previousUmask = process.umask(0o077);
+    const runWrite = (path: string, runKey: string) => {
+      const { pi } = makePi();
+      return executeWorkflow({
+        pi,
+        ctx: makeCtx(),
+        name: runKey,
+        doc: {
+          name: runKey,
+          nodes: {
+            w: {
+              type: "action",
+              action: "write_file",
+              path,
+              content: "replacement",
+            },
+          },
+          edges: [],
+        } as never,
+        args: {},
+        settings: baseSettings,
+        depthOverride: DEPTH,
+        subagentLevelOverride: "high",
+        agentCatalogOverride: [AGENT],
+        runKey,
+      });
+    };
+    try {
+      const created = await runWrite("mode-created.md", "t-act-mode-created");
+      expect(created.ok).toBe(true);
+      expect(statSync(join(tmp, "mode-created.md")).mode & 0o777).toBe(0o644);
+
+      const existing = join(tmp, "mode-existing.md");
+      writeFileSync(existing, "old", { mode: 0o600 });
+      const updated = await runWrite("mode-existing.md", "t-act-mode-existing");
+      expect(updated.ok).toBe(true);
+      expect(readFileSync(existing, "utf8")).toBe("replacement");
+      expect(statSync(existing).mode & 0o777).toBe(0o600);
+    } finally {
+      process.umask(previousUmask);
+    }
   });
 
   it("write_file rejects final symlinks and hard-linked inodes", async () => {

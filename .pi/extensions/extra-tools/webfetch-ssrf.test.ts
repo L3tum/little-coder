@@ -61,6 +61,10 @@ describe("webfetch SSRF guard", () => {
     "http://172.16.5.4/",
     "http://100.64.0.1/", // CGNAT — fetch policy (see _shared/url-guard.ts)
     "http://[fe80::1]/",
+    "http://[fc00::1]/",
+    "http://[fdff:ffff::1]/",
+    "http://[::ffff:127.0.0.1]/",
+    "http://[::ffff:10.0.0.1]/",
     "http://0.0.0.0/",
   ];
   for (const url of blocked) {
@@ -184,6 +188,26 @@ describe("webfetch SSRF guard", () => {
         server.close((e) => (e ? reject(e) : resolve())),
       );
     }
+  });
+
+  it("stops a redirect at hop 1 when its hostname resolves to ULA", async () => {
+    __setDnsLookupForTests(async (hostname) =>
+      hostname === "pub.example.com" ? ["93.184.215.14"] : ["fc00::1"],
+    );
+    const calls = mockFetch((u) =>
+      u.pathname === "/"
+        ? new Response("", {
+            status: 302,
+            headers: { location: "https://ula.example/private" },
+          })
+        : new Response("must never be fetched"),
+    );
+    const result = await registeredTool("webfetch").execute("id", {
+      url: "https://pub.example.com/",
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("fc00::1");
+    expect(calls).toEqual(["https://pub.example.com/"]);
   });
 
   it("a public first hop that 302s to the metadata IP is stopped at hop 1 — the second request is NEVER issued", async () => {

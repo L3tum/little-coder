@@ -84,7 +84,7 @@ function makeCompositor(initialLines: string[], rootLines: string[] = []) {
       requestRender: () => {},
       doRender: () => {},
       render: () => rootLines,
-    },
+    } as any,
     terminal,
     renderCluster,
     getShowHardwareCursor: () => false,

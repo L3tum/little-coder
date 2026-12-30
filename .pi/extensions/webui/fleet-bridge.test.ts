@@ -521,7 +521,7 @@ describe("createSessionTailers", () => {
       ]);
       expect(got.length).toBe(3); // exactly one entry per line, once each
     } finally {
-      t.close();
+      t!.close();
       vi.useRealTimers();
     }
   });
@@ -597,6 +597,49 @@ describe("createSessionTailers", () => {
       appendFileSync(f, line(entry("s100")));
       await until(() => got.length === 1, 2000, "s100 entry");
       expect(got).toEqual([entry("s100")]);
+    } finally {
+      t.close();
+    }
+  });
+});
+
+describe("createSessionTailers — bounded partial records", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "lc-bridge-cap-"));
+    tmpRoots.push(dir);
+  });
+  afterEach(() => {
+    while (tmpRoots.length > 0) {
+      const p = tmpRoots.pop()!;
+      rmSync(p, { recursive: true, force: true });
+    }
+  });
+
+  it("drops an oversized partial record and resynchronizes at its newline", async () => {
+    const f = join(dir, "cap.jsonl");
+    writeFileSync(f, line(entry("init")));
+    const got: unknown[] = [];
+    // The runtime option is intentionally injectable for this regression;
+    // the public declaration remains unchanged for compatibility.
+    const t = createSessionTailers({
+      onEntry: (_pid: any, e: any) => got.push(e),
+      pollMs: 25,
+      maxEntryBytes: 1024,
+    } as any);
+    try {
+      t.tail(90, f);
+      appendFileSync(
+        f,
+        line(entry("too-big", { payload: "x".repeat(4096) })) +
+          line(entry("after-cap")),
+      );
+      await until(
+        () => got.some((e) => (e as { id: string }).id === "after-cap"),
+        2000,
+        "post-overflow entry",
+      );
+      expect(got.map((e) => (e as { id: string }).id)).toEqual(["after-cap"]);
     } finally {
       t.close();
     }

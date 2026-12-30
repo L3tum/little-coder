@@ -1469,9 +1469,9 @@ export function startWebUiServer(opts = {}) {
    * request — /web-ui-password set/clear applies without a restart, and the
    * malformed-record check below rides that same read). Returns one of:
    *   - `null` when legitimately UNSET (callback absent, or it returned
-   *     null/undefined for an absent key) — the gates stay OPEN;
-   *   - `undefined` when the read THREW (settings unreadable) or the stored
-   *     value is not a well-formed v2 KDF record (a legacy bare 64-hex
+   *     null for an absent key) — the gates stay OPEN;
+   *   - `undefined` when the read THREW, returned undefined for unknown /
+   *     malformed settings, or the stored value is not a well-formed v2 KDF record (a legacy bare 64-hex
    *     sha256, a hand-edited/truncated object, wrong type, …) — the gates
    *     FAIL CLOSED (a one-time console.warn fires for the malformed case);
    *   - the v2 record object otherwise.
@@ -1492,7 +1492,8 @@ export function startWebUiServer(opts = {}) {
       // plane.
       return undefined;
     }
-    if (v === null || v === undefined) return null; // absent key → open
+    if (v === null) return null; // legitimately absent key → open
+    if (v === undefined) return undefined; // unknown settings → fail closed
     if (!isCredentialRecord(v)) {
       if (!warnedInvalidHash) {
         warnedInvalidHash = true;
@@ -2172,7 +2173,11 @@ export function startWebUiServer(opts = {}) {
         ok: true,
         ticket,
         ttlMs: streamTicketTtlMs,
-        passwordSet: Boolean(readPasswordHash()),
+        // undefined means credential state is unknown/malformed, not that
+        // no password is set. Never advertise the open (false) trust model
+        // for that state; a valid record and an unknown state both require
+        // authentication.
+        passwordSet: readPasswordHash() !== null,
       });
       return;
     };

@@ -199,7 +199,7 @@ describe("slash-palette source parity (vs installed pi dist text)", () => {
       "duplicate in pi THINKING_LEVELS",
     ).toBe(piThinkingLevels.length);
     const missing = piThinkingLevels.filter(
-      (l) => !THINKING_LEVELS.includes(l),
+      (l) => !THINKING_LEVELS.includes(l as any),
     );
     const stale = [...THINKING_LEVELS].filter(
       (l) => !piThinkingLevels.includes(l),

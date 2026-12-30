@@ -23,9 +23,16 @@ export function tailWindowEntries(
 /**
  * Per-file byte-stream state for incremental tailing: the tracked offset,
  * the unflushed partial-line buffer, and the stat identity (ino, mtimeMs)
- * used for same-size rewrite detection.
+ * used for same-size rewrite detection. `maxBytes` optionally caps both a
+ * partial record and a complete record; `maxAppendRead` remains the per-read
+ * filesystem cap.
  */
-export function createByteTail(opts?: { maxAppendRead?: number }): {
+export function createByteTail(opts?: {
+  /** Maximum bytes read from the file in one append read (default 1 MiB). */
+  maxAppendRead?: number;
+  /** Optional byte cap for each partial or complete JSONL record. */
+  maxBytes?: number;
+}): {
   state: {
     offset: number;
     buffer: Buffer;

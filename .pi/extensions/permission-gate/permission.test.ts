@@ -3355,14 +3355,18 @@ describe("evaluateBashGated: per-segment prefix-policy matrix", () => {
   };
   const stub = (policy: string, prefix: string) => (segment: string) =>
     segment.startsWith(prefix)
-      ? { policy: policy as "allow" | "deny" | "ask", prefix, source: "global" }
+      ? {
+          policy: policy as "allow" | "deny" | "ask",
+          prefix,
+          source: "global" as const,
+        }
       : null;
 
   it("deny beats the allowlist AND the non-TS diagnostic shortcut (blocked before classification)", () => {
     const r = evaluateBashGated(
       "npm view left", // non-TS diagnostic + allowlisted either way
       ["npm view "],
-      ALL_ALLOW,
+      ALL_ALLOW as any,
       undefined,
       stub("deny", "npm "),
     );
@@ -3376,7 +3380,7 @@ describe("evaluateBashGated: per-segment prefix-policy matrix", () => {
     const r = evaluateBashGated(
       "python3 x.py",
       [],
-      ALL_ALLOW, // python scope allows…
+      ALL_ALLOW as any, // python scope allows…
       undefined,
       stub("deny", "python3"), // …but the prefix policy denies
     );
@@ -3390,7 +3394,7 @@ describe("evaluateBashGated: per-segment prefix-policy matrix", () => {
       [],
       { python: "allow", typescript: "allow", dangerous: "allow" },
       undefined,
-      stub("ask", "npx "),
+      stub("ask", "npx ") as any,
     );
     expect(r.kind).toBe("ask");
     expect(r.reason).toContain('policy "ask"');
@@ -3400,7 +3404,7 @@ describe("evaluateBashGated: per-segment prefix-policy matrix", () => {
     const r = evaluateBashGated(
       "ls -la",
       ["ls"], // builtin-safe via the explicit allowlist…
-      ALL_ALLOW,
+      ALL_ALLOW as any,
       undefined,
       stub("ask", "ls"), // …asked for by policy
     );
@@ -3413,7 +3417,7 @@ describe("evaluateBashGated: per-segment prefix-policy matrix", () => {
       [],
       { python: "deny", typescript: "allow", dangerous: "allow" },
       undefined,
-      stub("ask", "python"),
+      stub("ask", "python") as any,
     );
     expect(r.kind).toBe("block");
   });
@@ -3422,7 +3426,7 @@ describe("evaluateBashGated: per-segment prefix-policy matrix", () => {
     const r = evaluateBashGated(
       "ls -la",
       ["ls"],
-      ALL_ALLOW,
+      ALL_ALLOW as any,
       undefined,
       stub("allow", "ls"),
     );

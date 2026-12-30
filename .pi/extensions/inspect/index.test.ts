@@ -325,7 +325,7 @@ describe("inspect extension process lifetime", () => {
 // ---------------------------------------------------------------------------
 describe("pi-inspect auto-stop on session_shutdown", () => {
   let handlers: Record<string, Array<(...args: any[]) => unknown>> = {};
-  let killSpy: ReturnType<typeof vi.spyOn>;
+  let killSpy: any;
 
   const loadExtension = () => {
     handlers = {};

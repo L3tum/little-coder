@@ -94,7 +94,10 @@ describe("/fix-review command", () => {
     const { reg, sendUserMessage } = register();
     await reg.opts.handler("", withBranch(completedRun("review")));
     expect(sendUserMessage).toHaveBeenCalledTimes(1);
-    const [text, opts] = sendUserMessage.mock.calls[0] as [string, any];
+    const [text, opts] = sendUserMessage.mock.calls[0] as unknown as [
+      string,
+      any,
+    ];
     expect(text).toBe(FIX_REVIEW_INSTRUCTION);
     expect(opts).toEqual({ deliverAs: "followUp" });
   });

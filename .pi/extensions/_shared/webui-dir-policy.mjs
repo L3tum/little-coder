@@ -9,7 +9,8 @@
 
 import { lstatSync, mkdirSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, dirname, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, dirname, relative, sep } from "node:path";
+import { canonicalizePath as canonicalizePolicyPath } from "./security-policy.mjs";
 
 /**
  * Symlink-hop bound for the allowlist walk (mirrors the kernel's
@@ -18,9 +19,31 @@ import { isAbsolute, dirname, join, relative, resolve, sep } from "node:path";
  */
 const MAX_SYMLINK_HOPS = 40;
 
+/** True when the raw path contains a `..` component (not just a suffix). */
+function hasParentComponent(p) {
+  return typeof p === "string" && p.split(/[\\/]+/).includes("..");
+}
+
+/**
+ * Component-wise canonicalization shared with the permission policy. Unlike
+ * path.resolve/realpathSync's JavaScript fallback, this resolves a symlink
+ * before a following `..`, and retains missing suffixes for mkdir.
+ * @param {string} p
+ * @returns {string | null}
+ */
+function canonicalizeRaw(p) {
+  try {
+    return canonicalizePolicyPath(process.cwd(), p);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Expand a leading `~` / `~/x` to the user's home dir; everything else is
- * resolved against the process cwd (matches getAgentDir's convention).
+ * anchored at the process cwd without lexically collapsing `..`. Keeping the
+ * raw components is load-bearing: `link/..` must reach the kernel canonicalizer
+ * in that order rather than becoming the link's lexical parent first.
  * @param {string} p
  * @returns {string}
  */
@@ -29,9 +52,9 @@ export function expandHome(p) {
   const trimmed = p.trim();
   if (trimmed === "~") return homedir();
   if (trimmed.startsWith("~/") || (sep === "\\" && trimmed.startsWith("~\\"))) {
-    return join(homedir(), trimmed.slice(2));
+    return `${homedir()}${sep}${trimmed.slice(2)}`;
   }
-  return isAbsolute(trimmed) ? trimmed : resolve(trimmed);
+  return isAbsolute(trimmed) ? trimmed : `${process.cwd()}${sep}${trimmed}`;
 }
 
 /**
@@ -45,9 +68,18 @@ function resolvedPrefixes(allowedDirs) {
   const unresolved = [];
   for (const raw of allowedDirs) {
     const expanded = expandHome(String(raw));
-    const pre = realpathOrNull(expanded);
+    let pre = realpathOrNull(expanded);
+    let unresolvedPath = expanded;
+    if (hasParentComponent(expanded)) {
+      // A raw `..` may be relative to a symlink target, not to the lexical
+      // parent. Canonicalize before classifying the prefix as missing.
+      const canonical = canonicalizeRaw(expanded);
+      if (canonical === null) continue; // loop/unreadable → no grant
+      unresolvedPath = canonical;
+      pre = realpathOrNull(canonical);
+    }
     if (pre !== null) resolved.push(pre);
-    else if (expanded.length > 0) unresolved.push(expanded);
+    else if (unresolvedPath.length > 0) unresolved.push(unresolvedPath);
   }
   return { resolved, unresolved };
 }
@@ -124,7 +156,17 @@ export function isAllowedDir(candidate, allowedDirs) {
   if (prefixes.resolved.length === 0 && prefixes.unresolved.length === 0) {
     return false;
   }
-  const expanded = expandHome(candidate);
+  let expanded = expandHome(candidate);
+  if (hasParentComponent(expanded) && hasInvalidPathComponent(expanded)) {
+    return false;
+  }
+  if (hasParentComponent(expanded)) {
+    // Do not let path.resolve/join erase link/.. before the symlink is
+    // followed. The shared policy canonicalizer handles missing suffixes too.
+    const canonical = canonicalizeRaw(expanded);
+    if (canonical === null) return false;
+    expanded = canonical;
+  }
   const abs = realpathOrNull(expanded);
   if (abs !== null) return insidePrefix(abs, prefixes.resolved);
   // Missing candidate: walk up to the nearest EXISTING ancestor and
@@ -199,13 +241,32 @@ export function isAllowedDir(candidate, allowedDirs) {
  * @param {string} linkPath
  * @returns {string | null}
  */
-function resolveLinkTarget(linkPath) {
+function rawLinkTarget(linkPath) {
   try {
     const raw = readlinkSync(linkPath);
-    return raw.startsWith("/") ? raw : join(dirname(linkPath), raw);
+    return isAbsolute(raw) ? raw : `${dirname(linkPath)}${sep}${raw}`;
   } catch {
     return null;
   }
+}
+
+function resolveLinkTarget(linkPath) {
+  const target = rawLinkTarget(linkPath);
+  if (target === null) return null;
+  if (hasParentComponent(target)) {
+    // The link target itself must be resolvable by the kernel. In particular,
+    // file/.. and missing/.. are not silently repaired by canonicalization.
+    if (
+      realpathKernelOrNull(target) === null ||
+      hasInvalidPathComponent(target)
+    ) {
+      return null;
+    }
+    // Preserve link/.. ordering instead of letting path.join collapse it
+    // prematurely after the target has been verified.
+    return canonicalizeRaw(target);
+  }
+  return target;
 }
 
 /**
@@ -282,9 +343,80 @@ function symlinkTargetAllowed(target, prefixes, hop) {
 function realpathOrNull(p) {
   if (typeof p !== "string" || p.length === 0) return null;
   try {
+    // The native implementation follows symlink/.. in kernel order. The
+    // JavaScript fallback is retained for platforms/mocks without .native;
+    // raw .. paths are canonicalized by the component-wise helper above.
+    if (typeof realpathSync.native === "function") {
+      return realpathSync.native(p);
+    }
     return realpathSync(p);
   } catch {
     return null;
+  }
+}
+
+/** Native realpath for dangling-link detection, with a mock-friendly fallback. */
+function realpathKernelOrNull(p) {
+  if (typeof p !== "string" || p.length === 0) return null;
+  try {
+    if (typeof realpathSync.native === "function") {
+      return realpathSync.native(p);
+    }
+    // The JS fallback can collapse link/.. lexically. Canonicalize only in
+    // that fallback; production always takes the native branch above.
+    const canonical = hasParentComponent(p) ? canonicalizeRaw(p) : p;
+    return realpathSync(canonical ?? p);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reject invalid components encountered anywhere in the raw path. The
+ * component-wise canonicalizer intentionally retains missing write targets,
+ * but a dangling symlink is always invalid, and a regular file is invalid
+ * when a following `..` requires directory traversal (`broken/..`,
+ * `file/..`). Ordinary session-file paths remain supported. Walk with
+ * dirname (not path.join/resolve, which would erase raw ..).
+ */
+function hasInvalidPathComponent(p) {
+  let anc = p;
+  let hops = 0;
+  for (;;) {
+    let st;
+    try {
+      st = lstatSync(anc);
+    } catch {
+      const parent = dirname(anc);
+      if (parent === anc) return false;
+      anc = parent;
+      continue;
+    }
+    const suffix = p.slice(anc.length);
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) return true;
+      const target = rawLinkTarget(anc);
+      const targetReal = target === null ? null : realpathKernelOrNull(target);
+      if (targetReal === null) return true;
+      try {
+        // A file is a valid session-file candidate, but file/.. (or a
+        // file/child/..) cannot be traversed as a directory by the kernel.
+        if (
+          !lstatSync(targetReal).isDirectory() &&
+          hasParentComponent(suffix)
+        ) {
+          return true;
+        }
+      } catch {
+        return true;
+      }
+    } else if (!st.isDirectory() && hasParentComponent(suffix)) {
+      return true;
+    }
+    const parent = dirname(anc);
+    if (parent === anc) return false;
+    anc = parent;
   }
 }
 
@@ -304,14 +436,36 @@ function realpathOrNull(p) {
  */
 export function ensureSpawnDir(candidate, allowedDirs) {
   const cwd = expandHome(candidate);
-  if (!isAllowedDir(cwd, allowedDirs)) {
+  // Check the RAW alias too: canonicalizing a dangling link/.. can otherwise
+  // hide the broken link and make the canonical destination look allowed.
+  if (hasParentComponent(cwd) && hasInvalidPathComponent(cwd)) {
+    return {
+      ok: false,
+      error: `${cwd} is not in the allowed web-UI directory list — add it with /web-ui-dirs add ${cwd}`,
+    };
+  }
+  // Canonicalize before both the allow decision and mkdir. In particular,
+  // repo/link/.. where link -> outside/nested denotes outside, not repo.
+  // mkdir on the raw alias could otherwise create outside/new before the
+  // post-mkdir check had a chance to reject it.
+  const canonical = canonicalizeRaw(cwd);
+  if (canonical === null) {
+    return {
+      ok: false,
+      error: `cannot canonicalize spawn dir ${cwd} (symlink loop or unreadable path)`,
+    };
+  }
+  const allowPath = hasParentComponent(cwd) ? canonical : cwd;
+  if (!isAllowedDir(allowPath, allowedDirs)) {
     return {
       ok: false,
       error: `${cwd} is not in the allowed web-UI directory list — add it with /web-ui-dirs add ${cwd}`,
     };
   }
   try {
-    mkdirSync(cwd, { recursive: true });
+    // Create the canonical destination, never the raw alias. This also makes
+    // a missing suffix below a symlink land at the resolved target.
+    mkdirSync(canonical, { recursive: true });
   } catch (err) {
     return {
       ok: false,
@@ -321,7 +475,7 @@ export function ensureSpawnDir(candidate, allowedDirs) {
   // Post-mkdir re-verification (TOCTOU): the allow check above saw the
   // path BEFORE the mkdir; a symlink swap in that window would have the
   // created dir resolving outside the allowlist. Fail closed.
-  const real = realpathOrNull(cwd);
+  const real = realpathOrNull(canonical);
   if (real === null || !isAllowedDir(real, allowedDirs)) {
     return {
       ok: false,

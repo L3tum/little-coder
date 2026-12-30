@@ -14,11 +14,12 @@ import {
   isValidSemver,
 } from "./update-check.mjs";
 import {
+  composeLauncherArgv,
   discoverBundledExtensionArgs,
   formatLaunchTiming,
   heapCapArg,
   resolveMaxOldSpaceMb,
-  shouldAppendAgentsMd,
+  wireLauncherChild,
 } from "./launcher-helpers.mjs";
 import {
   bundledPackageArgs,
@@ -206,26 +207,14 @@ if (hasVersion) {
 recordPhase("updateprompt");
 
 // ---- 6. Compose pi argv ----
-// --no-context-files : disable pi's automatic AGENTS.md / CLAUDE.md loading
-// --no-extensions    : skip pi's auto-discovery from cwd; explicit -e flags still load
-// --system-prompt    : load <pkgRoot>/AGENTS.md as the base system prompt
-// --append-system-prompt : amend the prompt with cwd AGENTS.md when present
-//
-// Strip our own flags before forwarding to pi so it doesn't reject them.
-const userArgs = rawUserArgs.filter((a) => a !== "--no-update-check");
-const agentsMd = join(pkgRoot, "AGENTS.md");
-const cwdAgentsMd = join(process.cwd(), "AGENTS.md");
-const appendCwdAgents = shouldAppendAgentsMd(agentsMd, cwdAgentsMd);
-
-const piArgs = [
-  "--no-context-files",
-  "--no-extensions",
-  ...(existsSync(agentsMd) ? ["--system-prompt", agentsMd] : []),
-  ...(appendCwdAgents ? ["--append-system-prompt", cwdAgentsMd] : []),
-  ...extArgs,
-  ...packageArgs,
-  ...userArgs,
-];
+// The shared composer disables pi's automatic context/extension discovery,
+// loads the bundled and cwd AGENTS.md files, and strips launcher-only flags.
+const piArgs = composeLauncherArgv({
+  pkgRoot,
+  rawUserArgs,
+  extArgs,
+  packageArgs,
+});
 
 // ---- 7. Suppress pi's own version-banner by default ----
 // pi is an internal dependency here; users install `little-coder` and shouldn't
@@ -368,39 +357,4 @@ if (subagentMode) {
   child.stderr?.on("data", (chunk) => process.stderr.write(chunk));
 }
 
-const forward = (sig) => () => {
-  try {
-    child.kill(sig);
-  } catch {
-    // child already gone
-  }
-};
-// Named refs so the close handler can drop them before re-raising a fatal
-// signal. With a listener still attached, re-killing ourselves would be
-// swallowed (a registered handler suppresses the default terminate action)
-// and the launcher would NOT exit 128+signum.
-const forwardInt = forward("SIGINT");
-const forwardTerm = forward("SIGTERM");
-const forwardHup = forward("SIGHUP");
-process.on("SIGINT", forwardInt);
-process.on("SIGTERM", forwardTerm);
-process.on("SIGHUP", forwardHup);
-
-child.on("error", (err) => {
-  console.error("little-coder: failed to start pi:", err.message);
-  process.exit(1);
-});
-
-child.on("close", (code, signal) => {
-  if (signal) {
-    // The child died by a fatal signal. Drop our own forwarders FIRST so the
-    // re-raised signal hits the DEFAULT action (terminate) → exit 128+signum,
-    // instead of being swallowed by the still-attached forward handler.
-    process.removeListener("SIGINT", forwardInt);
-    process.removeListener("SIGTERM", forwardTerm);
-    process.removeListener("SIGHUP", forwardHup);
-    process.kill(process.pid, signal);
-  } else {
-    process.exit(code ?? 0);
-  }
-});
+wireLauncherChild(child, { label: "little-coder", childName: "pi" });

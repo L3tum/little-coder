@@ -248,6 +248,28 @@ done
 exit 0
 `;
 
+// Optional test double for rm. When MOCK_SEED_BUILD_LINK is set, it recreates
+// a symlink at BUILD_OUT/kit after the script's initial cleanup. This
+// lets the cache-copy regression exercise a pre-existing extraction symlink
+// without changing the production script's path layout.
+const MOCK_RM = `#!/usr/bin/env bash
+if [ -z "$MOCK_SEED_BUILD_LINK" ]; then
+  exec /bin/rm "$@"
+fi
+seed=""
+for arg in "$@"; do
+  case "$arg" in
+    */build-*/kit) ;;
+    */build-*) seed="$arg" ;;
+  esac
+done
+/bin/rm "$@" || exit $?
+if [ -n "$seed" ]; then
+  mkdir -p "$seed"
+  ln -sfn "$MOCK_OUTSIDE" "$seed/kit"
+fi
+`;
+
 // ---- harness ---------------------------------------------------------------
 
 class Harness {
@@ -291,6 +313,9 @@ class Harness {
     const mockCurl = join(this.mockbin, "curl");
     writeFileSync(mockCurl, MOCK_CURL);
     chmodSync(mockCurl, 0o755);
+    const mockRm = join(this.mockbin, "rm");
+    writeFileSync(mockRm, MOCK_RM);
+    chmodSync(mockRm, 0o755);
     this.fixturesDir = join(this.tmp, "fixtures");
     this.stageDir = join(this.tmp, "stage");
     mkdirSync(this.fixturesDir);
@@ -359,6 +384,9 @@ class Harness {
         MOCK_REDIRECT_FAIL: "",
         // Canned "old pi-bolt rejects --kit" failure for the fallback test.
         MOCK_KIT_REJECT: "",
+        // Optional pre-existing symlink injected into the kit copy destination.
+        MOCK_SEED_BUILD_LINK: "",
+        MOCK_OUTSIDE: "",
         // Pin the kit/runtime asset platform (deterministic on musl hosts
         // and non-linux dev boxes; the script's own detection is covered by
         // the fetch-side platform logic instead).
@@ -928,6 +956,85 @@ describe("compile-pi-bolt.sh kit archive member guards", () => {
       // refusal happens after its creation; the entry never is)
       expect(existsSync(h.cacheDir("bolt-v1.4.9"))).toBe(false);
       expect(existsSync(join(h.finalOut, "pi"))).toBe(true); // soft-fail intact
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("refuses an escaping symlink plus a child before writing outside the stage", () => {
+    const h = seeded();
+    try {
+      const outside = join(h.tmp, "outside-kit-target");
+      mkdirSync(outside);
+      setKitFixture(h, [
+        ...cleanKitMembers(),
+        {
+          name: "pi-bolt-kit-linux-x64/escape",
+          type: "2",
+          linkname: outside,
+        },
+        {
+          name: "pi-bolt-kit-linux-x64/escape/pwn",
+          body: "must not escape\n",
+        },
+      ]);
+      const r = h.run();
+      expect(r.status).toBe(0); // cache refusal retains the plain-compile fallback
+      expect(r.stderr).toMatch(/member beneath symlink|symlink/i);
+      expect(existsSync(join(outside, "pwn"))).toBe(false);
+      expect(existsSync(h.cacheDir("bolt-v1.4.9"))).toBe(false);
+      expect(h.log()).not.toContain("--kit:");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("refuses a kit link that escapes the kit after cache layout flattening", () => {
+    const h = seeded();
+    try {
+      setKitFixture(h, [
+        ...cleanKitMembers(),
+        {
+          name: "pi-bolt-kit-linux-x64/escape",
+          type: "2",
+          linkname: "../runtime/bun",
+        },
+      ]);
+      const r = h.run();
+      expect(r.status).toBe(0); // retain the plain-compile fallback
+      expect(r.stderr).toMatch(/outside its kit|copied kit|symlink/i);
+      expect(existsSync(h.cacheDir("bolt-v1.4.9"))).toBe(false);
+      expect(h.log()).not.toContain("--kit:");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("does not write through a pre-existing kit copy destination symlink", () => {
+    const h = seeded();
+    try {
+      // The cached kit has regular children which will be extracted through
+      // the symlink injected at BUILD_OUT/kit on the second run.
+      setKitFixture(h, [
+        ...cleanKitMembers(),
+        {
+          name: "pi-bolt-kit-linux-x64/escape/pwn",
+          body: "must not escape\n",
+        },
+      ]);
+      expect(h.run().status).toBe(0); // populate the verified cache
+      const outside = join(h.tmp, "outside-compile-destination");
+      mkdirSync(outside);
+      h.resetLogs();
+      const r = h.run({
+        MOCK_SEED_BUILD_LINK: "1",
+        MOCK_OUTSIDE: outside,
+      });
+      expect(r.status).toBe(0);
+      expect(existsSync(join(outside, "escape", "pwn"))).toBe(false);
+      // The fixed script discards the injected destination and copies into a
+      // fresh directory; the cached kit is still usable.
+      expect(h.log()).toContain("--kit:");
     } finally {
       h.cleanup();
     }

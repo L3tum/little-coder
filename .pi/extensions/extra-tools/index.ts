@@ -13,7 +13,15 @@ import {
   isRestrictedFetchAddress,
   resolvedRestrictedIp,
 } from "../_shared/url-guard.ts";
-import { globFiles, renderGlobOutcome } from "./glob.ts";
+import {
+  DEFAULT_MAX_SCAN,
+  globFiles,
+  normalizeGlobBase,
+  normalizeMaxMatches,
+  realpathMatchWithinBase,
+  renderGlobOutcome,
+} from "./glob.ts";
+import { normalizeMaxCharacters, normalizeMaxFiles } from "./limits.ts";
 
 // Ports of tools.py::_glob, _webfetch, _websearch. Pi ships its own grep/find,
 // so those are not re-registered here.
@@ -67,10 +75,11 @@ async function readBounded(
   abs: string,
   charLimit: number,
 ): Promise<{ text: string; truncated: boolean }> {
-  if (charLimit <= 0) {
+  const limit = normalizeMaxCharacters(charLimit);
+  if (limit <= 0) {
     return { text: (await readFile(abs)).toString("utf-8"), truncated: false };
   }
-  const byteCap = charLimit * 4;
+  const byteCap = limit * 4;
   const fh = await open(abs, "r");
   try {
     const buf = Buffer.alloc(byteCap);
@@ -81,7 +90,7 @@ async function readBounded(
       // A byte boundary can split a multi-byte char, leaving a trailing
       // U+FFFD — drop it so the window ends on clean text.
       if (text.endsWith("\uFFFD")) text = text.slice(0, -1);
-      text = text.slice(0, charLimit);
+      text = text.slice(0, limit);
     }
     return { text, truncated };
   } finally {
@@ -376,21 +385,31 @@ export default function (pi: ExtensionAPI) {
       path: Type.Optional(
         Type.String({ description: "Base directory (default: cwd)" }),
       ),
+      maxMatches: Type.Optional(
+        Type.Number({ description: "Max matches (default 500, 0 = none)" }),
+      ),
       ignoreDefaultExcludes: Type.Optional(
         Type.Boolean({
           description: `If true (default), skip common vendor directories (${DEFAULT_VENDOR_DIRS.join(", ")}). Set to false to include them.`,
         }),
       ),
     }),
-    async execute(_id, { pattern, path, ignoreDefaultExcludes }) {
+    async execute(_id, { pattern, path, maxMatches, ignoreDefaultExcludes }) {
       try {
         const base = path || process.cwd();
+        const matchCap = normalizeMaxMatches(maxMatches);
         const outcome = await globFiles(pattern, {
           base,
+          maxMatches: matchCap,
           heavyDirs: ignoreDefaultExcludes === false ? new Set() : undefined,
         });
         return {
-          content: [{ type: "text", text: renderGlobOutcome(outcome) }],
+          content: [
+            {
+              type: "text",
+              text: renderGlobOutcome(outcome, DEFAULT_MAX_SCAN, matchCap),
+            },
+          ],
           details: {},
         };
       } catch (e) {
@@ -471,18 +490,23 @@ export default function (pi: ExtensionAPI) {
       if (!args || typeof args !== "object")
         return args as Static<typeof findReadParams>;
       const input = args as Record<string, unknown>;
-      const maxCharacters =
+      const rawMaxFiles =
+        typeof input.maxFiles === "number" ? input.maxFiles : input.max_files;
+      const rawMaxCharacters =
         typeof input.maxCharacters === "number"
           ? input.maxCharacters
-          : typeof input.max_characters === "number"
-            ? input.max_characters
-            : undefined;
+          : input.max_characters;
       return {
         pattern: input.pattern,
         path: typeof input.path === "string" ? input.path : input.file_path,
         maxFiles:
-          typeof input.maxFiles === "number" ? input.maxFiles : input.max_files,
-        maxCharacters,
+          rawMaxFiles === undefined
+            ? undefined
+            : normalizeMaxFiles(rawMaxFiles),
+        maxCharacters:
+          rawMaxCharacters === undefined
+            ? undefined
+            : normalizeMaxCharacters(rawMaxCharacters),
         ignoreDefaultExcludes:
           typeof input.ignoreDefaultExcludes === "boolean"
             ? input.ignoreDefaultExcludes
@@ -496,8 +520,8 @@ export default function (pi: ExtensionAPI) {
       { pattern, path, maxFiles, maxCharacters, ignoreDefaultExcludes },
     ): Promise<AgentToolResult<unknown> & { isError?: boolean }> {
       const base = path || process.cwd();
-      const limit = Math.min(maxFiles ?? 5, 50);
-      const charLimit = maxCharacters ?? 4000;
+      const limit = normalizeMaxFiles(maxFiles);
+      const charLimit = normalizeMaxCharacters(maxCharacters);
       const invocation = [
         "findRead invocation:",
         `pattern=${JSON.stringify(pattern)}`,
@@ -508,8 +532,9 @@ export default function (pi: ExtensionAPI) {
         "",
       ].join("\n");
       try {
+        const matchBase = normalizeGlobBase(base);
         const outcome = await globFiles(pattern, {
-          base,
+          base: matchBase,
           maxMatches: limit,
           heavyDirs: ignoreDefaultExcludes === false ? new Set() : undefined,
         });
@@ -524,7 +549,7 @@ export default function (pi: ExtensionAPI) {
           };
         }
 
-        const capped = matches;
+        const capped = matches.slice(0, limit);
         const truncated: string[] = [];
         const parts: string[] = [];
 
@@ -535,15 +560,16 @@ export default function (pi: ExtensionAPI) {
           const batch = capped.slice(i, i + CONCURRENCY);
           const batchResults = await Promise.all(
             batch.map(async (abs) => {
-              const rel = abs.startsWith(base + "/")
-                ? abs.slice(base.length + 1)
+              const rel = abs.startsWith(matchBase + "/")
+                ? abs.slice(matchBase.length + 1)
                 : abs;
               if (!existsSync(abs)) {
                 return `--- ${abs} ---\n[File not found]`;
               }
               try {
+                const canonical = await realpathMatchWithinBase(abs, matchBase);
                 const { text, truncated: wasTruncated } = await readBounded(
-                  abs,
+                  canonical,
                   charLimit,
                 );
                 if (wasTruncated) truncated.push(rel);

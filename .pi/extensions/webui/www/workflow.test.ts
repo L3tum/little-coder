@@ -3,14 +3,15 @@
  * Workflow editor tests (plan step 10 — "Unit — editor": layoutGraph
  * column/row determinism, graph-document round-trip, click-to-wire state
  * machine). Same harness pattern as app.test.ts: the classic scripts are
- * re-eval'd with `new Function(src)()` against a jsdom document built from
- * workflow.html (minus its <script> tags), and /api/ops fetches are routed
- * to canned responses so no network or real ports are involved.
+ * re-eval'd through browser-script-harness.ts against a jsdom document built
+ * from workflow.html (minus its <script> tags), and /api/ops fetches are
+ * routed to canned responses so no network or real ports are involved.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { evaluateBrowserScript } from "./browser-script-harness.js";
 import { layoutGraph as tuiLayoutGraph } from "../../workflow-runner/workflow-graph.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -254,9 +255,9 @@ async function loadEditor(dir = "/work", name = "my-wf"): Promise<void> {
     "",
     `/workflow.html?dir=${encodeURIComponent(dir)}&name=${name}`,
   );
-  new Function(ESC_SRC)();
-  new Function(HISTORY_SRC)();
-  new Function(WORKFLOW_SRC)();
+  evaluateBrowserScript(ESC_SRC, join(here, "esc.js"));
+  evaluateBrowserScript(HISTORY_SRC, join(here, "wf-history.js"));
+  evaluateBrowserScript(WORKFLOW_SRC, join(here, "workflow.js"));
   await waitFor(() => (nodeEl("code1") !== null) === true);
   // boot also renders the inspector; wait for the first paint of the graph
   // AND a settled inspector (the boot's validate op has been sent by then).
@@ -286,10 +287,10 @@ describe("layoutGraph (pure, deterministic)", () => {
   }
 
   beforeEach(() => {
-    // The classic script is eval'd once per test (no ?dir= → boot() returns
-    // early after the no-dir notice: no fetches, no listeners). layoutGraph
-    // is exposed on window for this harness.
-    new Function(WORKFLOW_SRC)();
+    // The classic script is evaluated once per test (no ?dir= → boot()
+    // returns early after the no-dir notice: no fetches, no listeners).
+    // layoutGraph is exposed on window for this harness.
+    evaluateBrowserScript(WORKFLOW_SRC, join(here, "workflow.js"));
   });
 
   it("uses only processed topological nodes for cycle columns, matching the TUI", () => {
@@ -481,7 +482,7 @@ describe("editor: graph-document round-trip", () => {
 
   it("selection changes do not rebuild nodes or schedule validation/history", async () => {
     await loadEditor();
-    await waitFor(() => !$("wfRunBtn").disabled);
+    await waitFor(() => !(($("wfRunBtn") as any).disabled as any));
     const app = (window as any).__wf;
     const original = nodeEl("code1")!;
     const beforeDoc = JSON.stringify(app.state.doc);
@@ -806,7 +807,7 @@ describe("editor: {{ref}} chips (attribute escaping + insert)", () => {
     // Select the subagent → its inspector shows the {{code1}} chip.
     click(nodeEl(subId));
     const chip = document.querySelector("button.wf-chip[data-ref]")!;
-    expect(chip.dataset.ref).toBe("{{code1}}");
+    expect(((chip as any).dataset as any).ref).toBe("{{code1}}");
     // Normal refs render byte-identical (no entities in the markup).
     expect(chip.outerHTML).toContain('data-ref="{{code1}}"');
 
@@ -826,11 +827,11 @@ describe("editor: {{ref}} chips (attribute escaping + insert)", () => {
     click(nodeEl(subId));
     const argChip = [
       ...document.querySelectorAll("button.wf-chip[data-ref]"),
-    ].find((c) => c.dataset.ref === '{{args.a&"b}}')!;
+    ].find((c) => ((c as any).dataset as any).ref === '{{args.a&"b}}')!;
     expect(argChip.outerHTML).toContain("{{args.a&amp;&quot;b}}");
     // …and the DOM decodes the attribute back to the original ref (the
     // pre-fix markup terminated the attribute at the first raw `").
-    expect(argChip.dataset.ref).toBe('{{args.a&"b}}');
+    expect(((argChip as any).dataset as any).ref).toBe('{{args.a&"b}}');
     // Clicking the chip inserts the decoded {{ref}} into the task field.
     const ta = document.querySelector(
       'textarea[data-field="task"]',
@@ -851,6 +852,8 @@ describe("WfHistory (pure module)", () => {
     redo(): unknown;
     canUndo: boolean;
     canRedo: boolean;
+    cap: number;
+    current: unknown;
     past: unknown[];
     future: unknown[];
   };
@@ -884,19 +887,262 @@ describe("WfHistory (pure module)", () => {
     expect(h.undo()).toEqual({ n: 0 }); // C0 restored intact
   });
 
+  it("handles an empty document and normalizes constructor options", () => {
+    const empty = makeHistory();
+    expect(empty.commit({ n: 1 })).toBe(false);
+    expect(empty.undo()).toBeNull();
+    expect(empty.redo()).toBeNull();
+    empty.reset(null);
+    expect(empty.current).toBeNull();
+
+    expect(makeHistory({ cap: 2.9 }).cap).toBe(2);
+    expect(makeHistory({ cap: 0 }).cap).toBe(100);
+    expect(makeHistory({ cap: "2" as unknown as number }).cap).toBe(100);
+    expect(makeHistory(null as unknown as { cap?: number }).cap).toBe(100);
+  });
+
+  it("evicts the oldest snapshot during commit and redo when the cap shrinks", () => {
+    const h = makeHistory({ cap: 2 });
+    h.reset({ n: 0 });
+    h.commit({ n: 1 });
+    h.commit({ n: 2 });
+    h.commit({ n: 3 });
+    expect(h.past).toEqual([{ n: 1 }, { n: 2 }]);
+
+    expect(h.undo()).toEqual({ n: 2 });
+    expect(h.undo()).toEqual({ n: 1 });
+    expect(h.future).toEqual([{ n: 2 }, { n: 3 }]);
+
+    // Redo normally restores the past length. Lowering the cap makes the
+    // redo path enforce its bound too, dropping the oldest snapshot.
+    h.cap = 1;
+    expect(h.redo()).toEqual({ n: 2 });
+    expect(h.redo()).toEqual({ n: 3 });
+    expect(h.past).toEqual([{ n: 2 }]);
+    expect(h.canRedo).toBe(false);
+  });
+
   it("caps the past stack and resets on template/open", () => {
     const h = makeHistory({ cap: 3 });
     h.reset({ n: 0 });
     for (let i = 1; i <= 5; i++) h.commit({ n: i });
     expect(h.past.length).toBe(3);
     // oldest surviving snapshot is n=2 (n=0, n=1 evicted by the cap)
-    let d: unknown = h.current;
+    let d: unknown = (h as any).current as any;
     while (h.canUndo) d = h.undo();
     expect(d).toEqual({ n: 2 });
     h.reset({ fresh: true });
     expect(h.canUndo).toBe(false);
     expect(h.canRedo).toBe(false);
     expect(h.commit({ fresh: true })).toBe(false);
+  });
+});
+
+describe("editor: mutation helper edge branches", () => {
+  it("creates every node kind and allocates unique ids", async () => {
+    await loadEditor();
+    const app = (window as any).__wf;
+    const { state, ops } = app;
+    for (const type of [
+      "subagent",
+      "split",
+      "join",
+      "switch",
+      "if",
+      "action",
+      "prompt",
+      "unknown",
+    ])
+      ops.addNode(type);
+    ops.addNode("code");
+    ops.addNode("code");
+
+    expect(state.doc.nodes.subagent).toMatchObject({
+      type: "subagent",
+      agent: "",
+      task: "",
+    });
+    expect(state.doc.nodes.split).toMatchObject({
+      type: "split",
+      input: "",
+      delimiter: "-",
+      trim: true,
+      dropEmpty: true,
+    });
+    expect(state.doc.nodes.join).toMatchObject({
+      type: "join",
+      input: "",
+      delimiter: "\n",
+    });
+    expect(state.doc.nodes.switch.cases).toEqual([
+      { label: "default", default: true },
+    ]);
+    expect(state.doc.nodes.if).toEqual({ type: "if", input: "" });
+    expect(state.doc.nodes.action).toEqual({
+      type: "action",
+      action: "notify",
+      message: "",
+    });
+    expect(state.doc.nodes.prompt).toEqual({ type: "prompt", prompt: "" });
+    expect(state.doc.nodes.unknown).toEqual({ type: "unknown", prompt: "" });
+    expect(state.doc.nodes.code).toEqual({ type: "code", code: "" });
+    expect(state.doc.nodes.code3).toEqual({ type: "code", code: "" });
+  });
+
+  it("renames nodes through malformed edges and every template-bearing field", async () => {
+    await loadEditor();
+    const app = (window as any).__wf;
+    const { state, ops } = app;
+    state.doc.nodes = {
+      code1: { type: "code" },
+      split: { type: "split", input: "code1" },
+      join: { type: "join", input: "other" },
+      sub: { type: "subagent", task: "{{ code1 }}" },
+      sw: { type: "switch", input: "{{code1}}" },
+      gate: { type: "gate", prompt: "{{code1}}" },
+      notify: { type: "action", action: "notify", message: "{{code1}}" },
+      write: {
+        type: "action",
+        action: "write_file",
+        content: "{{code1}}",
+      },
+      bad: null,
+      primitive: 7,
+    };
+    state.doc.edges = [
+      null,
+      42,
+      { from: "code1", to: "split" },
+      { from: "join", to: "code1" },
+    ];
+    state.positions = { code1: { x: 10, y: 20 } };
+    state.selectedNode = "code1";
+
+    ops.renameNode("missing", "unused");
+    ops.renameNode("code1", "  ");
+    ops.renameNode("code1", "code1");
+    ops.renameNode("code1", "split");
+    expect(state.doc.nodes.code1).toBeDefined();
+
+    ops.renameNode("code1", "  renamed  ");
+    expect(state.doc.nodes.renamed).toEqual({ type: "code" });
+    expect(state.doc.nodes.code1).toBeUndefined();
+    expect(state.doc.edges[2].from).toBe("renamed");
+    expect(state.doc.edges[3].to).toBe("renamed");
+    expect(state.doc.nodes.split.input).toBe("renamed");
+    expect(state.doc.nodes.join.input).toBe("other");
+    expect(state.doc.nodes.sub.task).toBe("{{ renamed }}");
+    expect(state.doc.nodes.sw.input).toBe("{{renamed}}");
+    expect(state.doc.nodes.gate.prompt).toBe("{{renamed}}");
+    expect(state.doc.nodes.notify.message).toBe("{{renamed}}");
+    expect(state.doc.nodes.write.content).toBe("{{renamed}}");
+    expect(state.positions.renamed).toEqual({ x: 10, y: 20 });
+    expect(state.positions.code1).toBeUndefined();
+    expect(state.selectedNode).toBe("renamed");
+  });
+
+  it("assigns switch and if edge labels and enforces gate fan-out", async () => {
+    await loadEditor();
+    const app = (window as any).__wf;
+    const { state, ops } = app;
+    state.doc.nodes = {
+      a: { type: "code" },
+      b: { type: "code" },
+      sw: {
+        type: "switch",
+        cases: [
+          { label: "default", default: true },
+          { label: "case2", equals: "x" },
+          { label: "case3" },
+        ],
+      },
+      if: { type: "if" },
+      gate: { type: "gate" },
+    };
+    state.doc.edges = null;
+
+    ops.addEdge("a", "a");
+    ops.addEdge("", "b");
+    ops.addEdge("a", "b");
+    ops.addEdge("a", "b");
+    expect(state.doc.edges).toEqual([{ from: "a", to: "b" }]);
+
+    ops.addEdge("sw", "a");
+    ops.addEdge("sw", "b");
+    expect(state.doc.edges.slice(1).map((e: any) => e.label)).toEqual([
+      "default",
+      "case2",
+    ]);
+
+    ops.addEdge("if", "a");
+    ops.addEdge("if", "b");
+    expect(state.doc.edges.slice(3).map((e: any) => e.label)).toEqual([
+      "true",
+      "false",
+    ]);
+
+    ops.addEdge("gate", "a");
+    ops.addEdge("gate", "b");
+    expect(state.doc.edges.filter((e: any) => e.from === "gate")).toHaveLength(
+      1,
+    );
+    expect($("wfValidateStatus").textContent).toBe(
+      "gate nodes have exactly one outgoing edge",
+    );
+  });
+
+  it("edits switch cases through label, operator, and value fallbacks", async () => {
+    await loadEditor();
+    const app = (window as any).__wf;
+    const { state, ops } = app;
+    state.doc.nodes = {
+      sw: { type: "switch" },
+      a: { type: "code" },
+    };
+    state.doc.edges = [];
+    state.selectedNode = "sw";
+
+    ops.addCase();
+    expect(state.doc.nodes.sw.cases).toEqual([{ label: "case1", equals: "" }]);
+    state.doc.nodes.sw.cases = [
+      { label: "case2", equals: "x" },
+      { label: "case3", matches: "y" },
+    ];
+    ops.addCase();
+    expect(state.doc.nodes.sw.cases[2].label).toBe("case4");
+    ops.deleteCase("case2");
+    expect(state.doc.nodes.sw.cases.map((c: any) => c.label)).toEqual([
+      "case3",
+      "case4",
+    ]);
+
+    const target = (dataset: Record<string, string>, value: string) => ({
+      dataset,
+      value,
+    });
+    state.doc.edges.push({ from: "sw", to: "a", label: "case4" });
+    ops.onCaseInput(target({ casekey: "case4" }, "  renamed  "));
+    expect(state.doc.nodes.sw.cases[1].label).toBe("renamed");
+    expect(state.doc.edges[0].label).toBe("renamed");
+
+    const unchanged = target({ casekey: "renamed" }, "renamed");
+    ops.onCaseInput(unchanged);
+    expect(unchanged.value).toBe("renamed");
+    const clash = target({ casekey: "renamed" }, "case3");
+    ops.onCaseInput(clash);
+    expect(clash.value).toBe("renamed");
+
+    ops.onCaseInput(target({ caseop: "renamed" }, "default"));
+    expect(state.doc.nodes.sw.cases[1].default).toBe(true);
+    ops.onCaseInput(target({ caseop: "renamed" }, "matches"));
+    expect(state.doc.nodes.sw.cases[1].matches).toBe("");
+    ops.onCaseInput(target({ caseval: "renamed" }, "abc"));
+    expect(state.doc.nodes.sw.cases[1].matches).toBe("abc");
+
+    state.selectedNode = null;
+    ops.addCase();
+    ops.deleteCase("renamed");
+    expect(state.doc.nodes.sw.cases).toHaveLength(2);
   });
 });
 
@@ -912,18 +1158,18 @@ describe("editor: undo/redo (history integration)", () => {
       document.querySelector('button[data-act="addnode"][data-type="code"]')!,
     );
     expect(nodeCount()).toBe(3);
-    expect($("wfUndoBtn").disabled).toBe(false);
-    expect($("wfRedoBtn").disabled).toBe(true);
+    expect(($("wfUndoBtn") as any).disabled as any).toBe(false);
+    expect(($("wfRedoBtn") as any).disabled as any).toBe(true);
 
     key({ key: "z", ctrlKey: true });
     expect(nodeCount()).toBe(2);
-    expect($("wfUndoBtn").disabled).toBe(true);
-    expect($("wfRedoBtn").disabled).toBe(false);
+    expect(($("wfUndoBtn") as any).disabled as any).toBe(true);
+    expect(($("wfRedoBtn") as any).disabled as any).toBe(false);
 
     // The toolbar Redo button performs the same redo.
     click($("wfRedoBtn"));
     expect(nodeCount()).toBe(3);
-    expect($("wfRedoBtn").disabled).toBe(true);
+    expect(($("wfRedoBtn") as any).disabled as any).toBe(true);
     // Undo again, then redo with Ctrl+Y and with Ctrl+Shift+Z.
     key({ key: "z", ctrlKey: true });
     expect(nodeCount()).toBe(2);
@@ -943,7 +1189,7 @@ describe("editor: undo/redo (history integration)", () => {
     expect(nodeCount()).toBe(3);
 
     const sel = $("wfTemplateSel");
-    sel.value = "split-review";
+    (sel as any).value = "split-review";
     sel.dispatchEvent(new Event("change", { bubbles: true }));
     await waitFor(() => wfState().state.history?.canUndo === false);
     // The graph was replaced by the template doc.
@@ -1009,9 +1255,9 @@ describe("editor: malformed graph ids and named-open trust failures", () => {
             json: { ok: false, error: "project is not trusted" },
           }
         : defaultRoute(c);
-    new Function(ESC_SRC)();
-    new Function(HISTORY_SRC)();
-    new Function(WORKFLOW_SRC)();
+    evaluateBrowserScript(ESC_SRC, join(here, "esc.js"));
+    evaluateBrowserScript(HISTORY_SRC, join(here, "wf-history.js"));
+    evaluateBrowserScript(WORKFLOW_SRC, join(here, "workflow.js"));
     await waitFor(() =>
       $("wfValidateStatus").textContent.includes("project is not trusted"),
     );
@@ -1088,7 +1334,7 @@ describe("editor: malformed graph ids and named-open trust failures", () => {
   });
   it("does not spawn a run when the document changes during save", async () => {
     await loadEditor();
-    await waitFor(() => !$("wfRunBtn").disabled);
+    await waitFor(() => !(($("wfRunBtn") as any).disabled as any));
     const app = wfState() as any;
     let resolveSave!: (value: unknown) => void;
     const saveResponse = new Promise((resolve) => {
@@ -1240,7 +1486,7 @@ describe("editor: free-form canvas, complete rename rewrites, and inspector fixe
         return 80;
       },
     });
-    st.state.graphMeasurements.clear();
+    ((st.state as any).graphMeasurements as any).clear();
     pointer(draggedNode, "pointerdown", 10, 10);
     pointer(document, "pointermove", 20, 20);
     pointer(document, "pointermove", 40, 40);

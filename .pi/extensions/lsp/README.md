@@ -11,7 +11,8 @@ symbols, rename, code actions, diagnostics) backed by real language servers.
 - **Vendored:** 2026-05-24 (commit `f92ebb5`, "feat: Vendor-in various small
   extensions like secret-erasure and write-blocks; Add lsp and add c# support;
   …")
-- **Core files:** `lsp-core.ts` (server lifecycle + JSON-RPC), `lsp-tool.ts`
+- **Core files:** `lsp-core.ts` (server lifecycle + JSON-RPC),
+  `lsp-authorization.ts` (execution/file authorization), `lsp-tool.ts`
   (tool registration), `index.ts` (extension wiring + diagnostics).
 
 ## Upstream status (checked 2026-09-27)
@@ -46,8 +47,28 @@ for the full list):
   hardening).
 
 Upstream's own test suite (`tests/lsp.test.ts`) is intentionally **not**
-vendored; local behavior is covered by `lsp-core.test.ts` and
-`index.test.ts` in this directory.
+vendored; local behavior is covered by `lsp-core.test.ts`, `index.test.ts`,
+and `lsp-review.test.ts` in this directory.
+
+## Execution authorization and workspace boundaries
+
+- LSP calls use the shared `little_coder.security.prefixes` policy with the
+  `lsp` command segment (and action-specific forms such as `lsp symbols`).
+  The default is `ask`; a missing UI, a denied prompt,
+  manual mode without an allow, or away mode without a pre-approval blocks
+  execution. An allow policy or an explicit confirmation authorizes the
+  affected project root for the session.
+- Startup warmup does not run for untrusted projects. The preferred
+  `node_modules/.bin/typescript-language-server` executable additionally
+  requires project trust or explicit LSP approval. Other project-local
+  executables are held to the same boundary when their canonical path is
+  inside the project.
+- Source files, discovered roots, project markers, and path-bearing server
+  executables are canonicalized before use. Files and roots outside the
+  workspace are rejected, including symlink escapes.
+- Workspace diagnostics use a bounded worker pool (four files at most) and
+  one request-level deadline covering queue wait, initialization, push waits,
+  and pull fallback.
 
 ## Re-sync procedure
 

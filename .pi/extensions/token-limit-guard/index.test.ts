@@ -145,7 +145,7 @@ describe("token-limit-guard extension behavior (auto-continue OFF — pre-change
     mod._setCompactionCheckerForTests(() => false);
     extension(pi);
 
-    const turnEndHandler = handlers.get("turn_end")[0];
+    const turnEndHandler = handlers.get("turn_end")![0];
 
     const ctx = { abort: abortSpy };
     const event = {
@@ -186,7 +186,7 @@ describe("token-limit-guard extension behavior (auto-continue OFF — pre-change
     mod._setCompactionCheckerForTests(() => false);
     extension(pi);
 
-    const turnEndHandler = handlers.get("turn_end")[0];
+    const turnEndHandler = handlers.get("turn_end")![0];
 
     const ctx = { abort: abortSpy };
     // A provider quota/billing error whose message matches the token-limit
@@ -221,7 +221,7 @@ describe("token-limit-guard extension behavior (auto-continue OFF — pre-change
     extension = mod.default;
     extension(pi);
 
-    const turnEndHandler = handlers.get("turn_end")[0];
+    const turnEndHandler = handlers.get("turn_end")![0];
 
     const ctx = { abort: vi.fn() };
     const event = {
@@ -243,8 +243,8 @@ describe("token-limit-guard extension behavior (auto-continue OFF — pre-change
     mod._setCompactionCheckerForTests(() => false);
     extension(pi);
 
-    const sessionHandler = handlers.get("session_start")[0];
-    const turnEndHandler = handlers.get("turn_end")[0];
+    const sessionHandler = handlers.get("session_start")![0];
+    const turnEndHandler = handlers.get("turn_end")![0];
 
     // First, trigger a token limit turn to set the flag
     const ctx1 = { abort: vi.fn() };
@@ -281,7 +281,7 @@ describe("token-limit-guard extension behavior (auto-continue OFF — pre-change
     mod._setCompactionCheckerForTests(() => false);
     extension(pi);
 
-    const turnEndHandler = handlers.get("turn_end")[0];
+    const turnEndHandler = handlers.get("turn_end")![0];
 
     const ctx = {
       abort: vi.fn(() => {
@@ -324,7 +324,7 @@ describe("token-limit-guard extension behavior (auto-continue OFF — pre-change
     mod._setCompactionCheckerForTests(() => false);
     extension(pi);
 
-    const turnEndHandler = handlers.get("turn_end")[0];
+    const turnEndHandler = handlers.get("turn_end")![0];
 
     const ctx = { abort: abortSpy };
     const event = {
@@ -368,7 +368,7 @@ describe("token-limit-guard extension behavior (auto-continue OFF — pre-change
     mod._setCompactionCheckerForTests(() => false);
     extension(pi);
 
-    const turnEndHandler = handlers.get("turn_end")[0];
+    const turnEndHandler = handlers.get("turn_end")![0];
 
     const ctx = { abort: abortSpy };
     const event = {
@@ -405,7 +405,7 @@ describe("token-limit-guard extension behavior (auto-continue OFF — pre-change
     extension = mod.default;
     extension(pi);
 
-    const turnEndHandler = handlers.get("turn_end")[0];
+    const turnEndHandler = handlers.get("turn_end")![0];
 
     const ctx = { abort: abortSpy };
     const event = {
@@ -445,7 +445,7 @@ describe("token-limit-guard extension behavior (auto-continue OFF — pre-change
     mod._setCompactionCheckerForTests(() => true);
     extension(pi);
 
-    const turnEndHandler = handlers.get("turn_end")[0];
+    const turnEndHandler = handlers.get("turn_end")![0];
 
     const ctx = { abort: abortSpy };
     const event = {
@@ -632,7 +632,7 @@ describe("token-limit-guard auto-continue (default ON)", () => {
         sendUserMessage: freshSend,
       };
       const freshMod = await import("./index.js");
-      freshMod.default(freshPi);
+      freshMod.default(freshPi as any);
       const ctx = { abort: vi.fn() };
       for (const h of freshHandlers.get("turn_start") ?? []) await h({}, ctx);
       for (const h of freshHandlers.get("turn_end") ?? [])
@@ -669,7 +669,7 @@ describe("token-limit-guard auto-continue (default ON)", () => {
 
   it("turn_start resets tokenLimitHandled: handled-once-per-turn, then again next turn", async () => {
     const ctx = { abort: vi.fn() };
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
     // Two turn_end events with no turn_start in between: the second must be
     // skipped (handled-once-per-turn), then a new turn handles it again.
     await turnEnd(lengthStopEvent, ctx);

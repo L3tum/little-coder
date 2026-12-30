@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { evaluateBrowserScript } from "./browser-script-harness.js";
 import { validateWorkflow } from "../../_shared/workflow-def.mjs";
 import {
   addArg,
@@ -140,9 +141,11 @@ describe("workflow editor: TUI ↔ web model parity", () => {
       Element.prototype.scrollIntoView = () => {};
     }
     // Load order matches workflow.html: esc → wf-history → workflow.
-    new Function(ESC_SRC)();
-    new Function(HISTORY_SRC)();
-    new Function(WORKFLOW_SRC)();
+    // Use the same sourceURL instrumentation as the other browser-script
+    // suites so the parity mutations are included in V8 coverage.
+    evaluateBrowserScript(ESC_SRC, join(here, "esc.js"));
+    evaluateBrowserScript(HISTORY_SRC, join(here, "wf-history.js"));
+    evaluateBrowserScript(WORKFLOW_SRC, join(here, "workflow.js"));
     const wf = wfHook();
     wf.state.doc = cloneDoc(START);
     wf.state.selectedNode = null;
@@ -212,11 +215,11 @@ describe("workflow editor: TUI ↔ web model parity", () => {
       wf.state.doc.args = wf.state.doc.args || {};
       let k = "arg";
       let i = 2;
-      while (wf.state.doc.args[k]) k = `arg${i++}`;
-      wf.state.doc.args[k] = { type: "string", required: false };
+      while ((wf.state.doc.args as any)[k]) k = `arg${i++}`;
+      (wf.state.doc.args as any)[k] = { type: "string", required: false };
     };
     const webDelArg = (k: string): void => {
-      delete wf.state.doc.args[k];
+      delete (wf.state.doc.args as any)[k];
     };
 
     /** Apply one step to BOTH models, then assert the docs are identical. */

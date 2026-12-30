@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { harnessIntervention } from "../_shared/intervention.ts";
+import { canonicalizePath } from "../_shared/security-policy.mjs";
 import { estimateTokens } from "../_shared/token-estimate.ts";
 
 // Re-exported for read-guard's importers/tests (existing import path):
@@ -105,6 +106,30 @@ export function trimmedReadMessage(a: {
 type TextOrImage = { type: string; text?: string };
 
 export default function (pi: ExtensionAPI) {
+  pi.on("tool_call", async (event, ctx) => {
+    if (String(event.toolName ?? "").toLowerCase() !== "read") return;
+    const input: Record<string, unknown> =
+      event.input && typeof event.input === "object"
+        ? (event.input as Record<string, unknown>)
+        : {};
+    const key =
+      typeof input.path === "string"
+        ? "path"
+        : typeof input.file_path === "string"
+          ? "file_path"
+          : undefined;
+    if (!key || input[key] === "") return;
+    try {
+      // Use the same component-wise canonical path as permission-gate. In
+      // particular, do not lexically collapse link/.. before following the
+      // symlink, and expand ~/ paths before the built-in read opens them.
+      input[key] = canonicalizePath(ctx.cwd, String(input[key]));
+    } catch {
+      // Leave the raw spelling on resolution errors. permission-gate fails
+      // closed for a symlink loop instead of allowing a lexical fallback.
+    }
+  });
+
   pi.on("tool_result", async (event, ctx) => {
     if (String(event.toolName ?? "").toLowerCase() !== "read") return;
     if (event.isError) return;

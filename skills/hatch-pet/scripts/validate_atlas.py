@@ -66,7 +66,7 @@ def main() -> None:
             source_mode = opened.mode
             source_format = opened.format
             image = opened.convert("RGBA")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         result = {"ok": False, "errors": [f"could not open atlas: {exc}"], "warnings": []}
         print(json.dumps(result, indent=2))
         raise SystemExit(1)

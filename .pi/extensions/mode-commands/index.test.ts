@@ -29,6 +29,7 @@ import {
   throwIfPipelineStopped,
 } from "./pipeline.js";
 import {
+  THEMED_REVIEW_THEMES,
   modeUserMessage,
   STATIC_QUICK_REVIEW_PROMPT,
 } from "../_shared/mode-prompts.js";
@@ -393,7 +394,7 @@ async function makePi(
           throw new Error("plannotator emit failed (simulated)");
         }
         if (payload.action === "plan-mode") {
-          planModeRequests.push(payload.payload?.mode);
+          planModeRequests.push(payload.payload?.mode as any);
         }
         // Answer plannotator's plan-mode request immediately (unless told
         // otherwise) so the handler's fallback timeout is cleared and the
@@ -557,7 +558,7 @@ function makeCtx(
         ? { getHeader: () => ({ type: "header", id: opts.sessionId }) }
         : {}),
       ...(opts.sessionName ? { getSessionName: () => opts.sessionName } : {}),
-      ...(opts.host ? { getBranch: () => opts.host.branch } : {}),
+      ...(opts.host ? { getBranch: () => opts.host!.branch } : {}),
     };
     if (opts.host) ctx.isIdle = () => true;
   }
@@ -571,15 +572,21 @@ function makeCtx(
  * hunting six fixture sites, and a theme added to one copy and not the others
  * silently narrowed the coverage.
  */
-const THEMED_OUTPUTS: Record<string, string> = {
-  "REVIEW-SECURITY": "SEC-OUT",
-  "REVIEW-ARCHITECTURE": "ARCH-OUT",
-  "REVIEW-TESTS": "TESTS-OUT",
-  "REVIEW-BUGS": "BUGS-OUT",
-  "REVIEW-PERFORMANCE": "PERF-OUT",
-  "REVIEW-LINTING": "LINT-OUT",
-  "REVIEW-PONYTAIL": "PON-OUT",
-};
+const THEME_OUTPUT_LABELS = {
+  security: "SEC-OUT",
+  architecture: "ARCH-OUT",
+  tests: "TESTS-OUT",
+  bugs: "BUGS-OUT",
+  performance: "PERF-OUT",
+  linting: "LINT-OUT",
+  ponytail: "PON-OUT",
+} as const;
+const THEMED_OUTPUTS: Record<string, string> = Object.fromEntries(
+  THEMED_REVIEW_THEMES.map((theme) => [
+    theme.name,
+    THEME_OUTPUT_LABELS[theme.theme],
+  ]),
+);
 const THEMED_NAMES = Object.keys(THEMED_OUTPUTS);
 
 /**
@@ -653,6 +660,55 @@ afterEach(() => {
   while (tmpDirs.length) {
     fs.rmSync(tmpDirs.pop() as string, { recursive: true, force: true });
   }
+});
+
+describe("themed review metadata", () => {
+  it("pins the exact theme and agent names in pipeline order", () => {
+    expect(
+      THEMED_REVIEW_THEMES.map((theme) => [
+        theme.theme,
+        theme.name,
+        theme.projectName,
+      ]),
+    ).toEqual([
+      ["security", "REVIEW-SECURITY", "REVIEW-PROJECT-SECURITY"],
+      ["architecture", "REVIEW-ARCHITECTURE", "REVIEW-PROJECT-ARCHITECTURE"],
+      ["tests", "REVIEW-TESTS", "REVIEW-PROJECT-TESTS"],
+      ["bugs", "REVIEW-BUGS", "REVIEW-PROJECT-BUGS"],
+      ["performance", "REVIEW-PERFORMANCE", "REVIEW-PROJECT-PERFORMANCE"],
+      ["linting", "REVIEW-LINTING", "REVIEW-PROJECT-LINTING"],
+      ["ponytail", "REVIEW-PONYTAIL", "REVIEW-PROJECT-PONYTAIL"],
+    ]);
+  });
+
+  it("generates both agent families from the table without changing their defaults", async () => {
+    const { builtInLittleCoderAgents, READ_ONLY_TOOLS } =
+      await import("../_shared/delegation/agents.js");
+    const { themedReviewPrompts, themedProjectReviewPrompts } =
+      await import("../_shared/mode-prompts.js");
+    const agents = builtInLittleCoderAgents();
+    const expectedTools = [...READ_ONLY_TOOLS, "bash"];
+
+    for (const theme of THEMED_REVIEW_THEMES) {
+      expect(theme.prompt).toBe(themedReviewPrompts[theme.theme]);
+      expect(theme.projectPrompt).toBe(themedProjectReviewPrompts[theme.theme]);
+      for (const [name, description, systemPrompt] of [
+        [theme.name, theme.description, theme.prompt],
+        [theme.projectName, theme.projectDescription, theme.projectPrompt],
+      ] as const) {
+        const agent = agents.find((candidate) => candidate.name === name);
+        expect(agent, name).toMatchObject({
+          name,
+          description,
+          systemPrompt,
+          source: "user",
+          filePath: "little-coder:programmatic",
+        });
+        expect(agent?.tools, name).toEqual(expectedTools);
+        expect(agent?.thinking, name).toBe("medium");
+      }
+    }
+  });
 });
 
 // Bound by makePi() to the FRESH module instance of each test (beforeEach's
@@ -917,7 +973,7 @@ describe("deep-plan handoff lifecycle", () => {
       await handlers["deep-plan"]("some feature", ctx);
       await waitForPipelineRuns();
       const armed = await start();
-      expect(armed.systemPrompt, `${mode}: starting state`).toContain(
+      expect((armed as any).systemPrompt, `${mode}: starting state`).toContain(
         "Deep Plan Pipeline",
       );
 
@@ -2214,7 +2270,7 @@ describe("readme programmatic pipeline", () => {
     const result: any = await start();
     expect(result.message).toBeUndefined();
     // A second start stays quiet too (nothing re-arms the handoff).
-    expect((await start()).message).toBeUndefined();
+    expect(((await start()) as any).message).toBeUndefined();
   });
 });
 
@@ -3242,7 +3298,7 @@ describe("pipeline live progress panel", () => {
     const ctx: any = { cwd: "/tmp", ui: { notify: () => undefined } };
     const outcome = await runPipelineAgent(
       ctx,
-      depth,
+      depth as any,
       agent,
       "task",
       new AbortController(),
@@ -3262,7 +3318,13 @@ describe("pipeline live progress panel", () => {
     };
     const agent: any = { name: "TEST-NOSTREAM", description: "" };
     const ctx: any = { cwd: "/tmp", ui: { notify: () => undefined } };
-    await runPipelineAgent(ctx, depth, agent, "task", new AbortController());
+    await runPipelineAgent(
+      ctx,
+      depth as any,
+      agent,
+      "task",
+      new AbortController(),
+    );
     expect(runnerState.calls[runnerState.calls.length - 1].hasOnUpdate).toBe(
       false,
     );
@@ -3270,15 +3332,12 @@ describe("pipeline live progress panel", () => {
 });
 
 describe("/review-project programmatic pipeline", () => {
-  const PROJECT_THEMES: Record<string, string> = {
-    "REVIEW-PROJECT-SECURITY": "PROJ-SEC-OUT",
-    "REVIEW-PROJECT-ARCHITECTURE": "PROJ-ARCH-OUT",
-    "REVIEW-PROJECT-TESTS": "PROJ-TESTS-OUT",
-    "REVIEW-PROJECT-BUGS": "PROJ-BUGS-OUT",
-    "REVIEW-PROJECT-PERFORMANCE": "PROJ-PERF-OUT",
-    "REVIEW-PROJECT-LINTING": "PROJ-LINT-OUT",
-    "REVIEW-PROJECT-PONYTAIL": "PROJ-PON-OUT",
-  };
+  const PROJECT_THEMES: Record<string, string> = Object.fromEntries(
+    THEMED_REVIEW_THEMES.map((theme) => [
+      theme.projectName,
+      `PROJ-${THEME_OUTPUT_LABELS[theme.theme]}`,
+    ]),
+  );
   const PROJECT_THEME_NAMES = Object.keys(PROJECT_THEMES);
 
   it("runs 7 REVIEW-PROJECT-* reviewers + the shared REVIEW-SYNTHESIS (overallProjectReviewPrompt)", async () => {
@@ -4626,8 +4685,8 @@ describe("/pipeline-resume command", () => {
     const entries = (appendEntry.mock.calls as unknown[][]).filter(
       (c) => c[0] === "pipeline:run-state",
     );
-    expect(entries[0][1].phase).toBe("resume");
-    expect(entries[0][1].runId).toBe("r1");
+    expect((entries[0][1] as any).phase).toBe("resume");
+    expect((entries[0][1] as any).runId).toBe("r1");
     expect(entries.map((c) => (c[1] as any).phase)).not.toContain("start");
     expect(entries.map((c) => (c[1] as any).phase)).toEqual([
       "resume",
@@ -4699,8 +4758,8 @@ describe("/pipeline-resume command", () => {
     const entries = (appendEntry.mock.calls as unknown[][]).filter(
       (c) => c[0] === "pipeline:run-state",
     );
-    expect(entries[0][1].phase).toBe("resume");
-    expect(entries[0][1].runId).toBe("r4");
+    expect((entries[0][1] as any).phase).toBe("resume");
+    expect((entries[0][1] as any).runId).toBe("r4");
     expect(entries.map((c) => (c[1] as any).phase)).toEqual([
       "resume",
       "PLAN",
@@ -5547,9 +5606,9 @@ describe("ordered delivery (mode message before pipeline report)", () => {
       busyUntilMs: 150,
       rejectWhileBusy: true,
     });
-    seedMidSession(host);
-    const { handlers, userMessages } = await makePi({ host });
-    const { ctx, notifications } = makeCtx({ host });
+    seedMidSession(host as any);
+    const { handlers, userMessages } = await makePi({ host } as any);
+    const { ctx, notifications } = makeCtx({ host } as any);
     ctx.isIdle = host.isIdle;
     ctx.hasPendingMessages = host.hasPendingMessages;
     await handlers["review-quick"](undefined, ctx);
@@ -5593,9 +5652,9 @@ describe("ordered delivery (mode message before pipeline report)", () => {
       rejectWhileBusy: false,
       appendMs: 60_000,
     });
-    seedMidSession(host);
-    const { handlers, userMessages } = await makePi({ host });
-    const { ctx, notifications } = makeCtx({ host });
+    seedMidSession(host as any);
+    const { handlers, userMessages } = await makePi({ host } as any);
+    const { ctx, notifications } = makeCtx({ host } as any);
     ctx.isIdle = host.isIdle;
     ctx.hasPendingMessages = host.hasPendingMessages;
     await handlers["review-quick"](undefined, ctx);
@@ -5622,9 +5681,9 @@ describe("ordered delivery (mode message before pipeline report)", () => {
       busyUntilMs: Infinity,
       rejectWhileBusy: true,
     });
-    seedMidSession(host);
-    const { handlers } = await makePi({ host });
-    const { ctx, notifications } = makeCtx({ host });
+    seedMidSession(host as any);
+    const { handlers } = await makePi({ host } as any);
+    const { ctx, notifications } = makeCtx({ host } as any);
     ctx.isIdle = host.isIdle;
     ctx.hasPendingMessages = host.hasPendingMessages;
     await handlers["review-quick"](undefined, ctx);
@@ -5662,9 +5721,9 @@ describe("ordered delivery (mode message before pipeline report)", () => {
       appendMs: 140,
       noPendingApi: true,
     });
-    seedMidSession(host);
-    const { handlers } = await makePi({ host });
-    const { ctx, notifications } = makeCtx({ host });
+    seedMidSession(host as any);
+    const { handlers } = await makePi({ host } as any);
+    const { ctx, notifications } = makeCtx({ host } as any);
     ctx.isIdle = host.isIdle; // NO ctx.hasPendingMessages — minimal host
     await handlers["review-quick"](undefined, ctx);
     await waitForPipelineRuns();
@@ -6071,11 +6130,11 @@ describe("pipeline phase re-spawn (the transient second layer)", () => {
         ancestorAgentStack: [],
         maxDepth: 1,
         preventCycles: true,
-      },
+      } as any,
       { name: "RESEARCH", description: "", tools: ["read"] } as any,
       "task",
       controller,
-      false,
+      false as any,
     );
     expect(agentsSpawned()).toEqual(["RESEARCH"]);
     expect(outcome.ok).toBe(false);
@@ -6096,11 +6155,11 @@ describe("pipeline phase re-spawn (the transient second layer)", () => {
         ancestorAgentStack: [],
         maxDepth: 1,
         preventCycles: true,
-      },
+      } as any,
       { name: "RESEARCH", description: "", tools: ["read"] } as any,
       "task",
       new AbortController(),
-      false,
+      false as any,
     );
     expect(outcome.ok).toBe(true);
     expect(outcome.attempts).toBe(2);

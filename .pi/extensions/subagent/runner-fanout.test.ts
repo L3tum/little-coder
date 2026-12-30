@@ -18,11 +18,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import {
-  mapConcurrent,
-  runAgent,
-  type SingleResult,
-} from "../_shared/delegation/runner.js";
+import { mapConcurrent, runAgent } from "../_shared/delegation/runner.js";
+import type { SingleResult } from "../_shared/delegation/types.js";
 import { until } from "../_shared/until.ts";
 import {
   acquireSlot,

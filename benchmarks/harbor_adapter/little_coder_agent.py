@@ -23,12 +23,14 @@ Launch:
       --model llamacpp/qwen3.6-35b-a3b \
       --n-concurrent 1
 """
+
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
 import re
+import shlex
 import sys
 import uuid
 from pathlib import Path
@@ -51,9 +53,9 @@ def _read_version_from_package_json() -> str:
 _AGENT_VERSION = _read_version_from_package_json()
 
 
-from harbor.agents.base import BaseAgent
-from harbor.environments.base import BaseEnvironment
-from harbor.models.agent.context import AgentContext
+from harbor.agents.base import BaseAgent  # noqa: E402
+from harbor.environments.base import BaseEnvironment  # noqa: E402
+from harbor.models.agent.context import AgentContext  # noqa: E402
 
 # benchmarks/ isn't a package — let the importer resolve by sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -80,7 +82,8 @@ def _format_output(stdout: str, stderr: str, code: int, cwd: str, timed_out: boo
     deduped, last, dup = [], None, 0
     for ln in lines:
         if ln == last:
-            dup += 1; continue
+            dup += 1
+            continue
         if dup > 0:
             deduped.append(f"  [... {dup} duplicate line(s) collapsed ...]")
         dup = 0
@@ -97,7 +100,8 @@ def _format_output(stdout: str, stderr: str, code: int, cwd: str, timed_out: boo
         truncated = True
     body = "\n".join(deduped)
     bits = [f"exit={code}", f"cwd={cwd}", f"timed_out={'true' if timed_out else 'false'}"]
-    if truncated: bits.append("output_truncated=true")
+    if truncated:
+        bits.append("output_truncated=true")
     bits.append("backend=harbor-env")
     footer = "[" + " ".join(bits) + "]"
     return f"{body}\n{footer}" if body else footer
@@ -112,7 +116,9 @@ class _HarborShellProxy:
     capture the possibly-updated cwd for the next call.
     """
 
-    def __init__(self, environment: BaseEnvironment, loop: asyncio.AbstractEventLoop, logger: logging.Logger):
+    def __init__(
+        self, environment: BaseEnvironment, loop: asyncio.AbstractEventLoop, logger: logging.Logger
+    ):
         self.env = environment
         self.loop = loop
         self.logger = logger
@@ -120,7 +126,8 @@ class _HarborShellProxy:
 
     async def _exec_async(self, command: str, timeout: int) -> str:
         sentinel = f"__LC_END_{uuid.uuid4().hex[:8]}__"
-        wrapped = f"cd {self.cwd} 2>/dev/null; {{ {command} ; }} ; __rc=$? ; printf '\\n{sentinel}:%d:' $__rc ; pwd"
+        quoted_cwd = shlex.quote(str(self.cwd))
+        wrapped = f"cd {quoted_cwd} 2>/dev/null; {{ {command} ; }} ; __rc=$? ; printf '\\n{sentinel}:%d:' $__rc ; pwd"
         try:
             result = await self.env.exec(command=wrapped, timeout_sec=timeout)
         except asyncio.TimeoutError:
@@ -134,10 +141,12 @@ class _HarborShellProxy:
         marker = out.rfind(sentinel + ":")
         code = result.return_code if result.return_code is not None else 0
         if marker >= 0:
-            tail = out[marker + len(sentinel) + 1:]
+            tail = out[marker + len(sentinel) + 1 :]
             parts = tail.split(":", 1)
-            try: code = int(parts[0])
-            except (ValueError, IndexError): pass
+            try:
+                code = int(parts[0])
+            except (ValueError, IndexError):
+                pass
             if len(parts) > 1:
                 cwd_line = parts[1].lstrip("\r\n").split("\n")
                 if cwd_line and cwd_line[0].strip():
@@ -235,7 +244,9 @@ class LittleCoderAgent(BaseAgent):
                     if notes:
                         log_fh.write(f"\n=== pi notifications ({len(notes)}) ===\n")
                         for n in notes:
-                            log_fh.write(f"[{n.get('notifyType','info')}] {n.get('message','')}\n")
+                            log_fh.write(
+                                f"[{n.get('notifyType', 'info')}] {n.get('message', '')}\n"
+                            )
                     stderr = rpc.stderr()
                     if stderr:
                         log_fh.write(f"\n=== pi stderr ===\n{stderr}\n")
@@ -245,7 +256,9 @@ class LittleCoderAgent(BaseAgent):
                     "n_tool_calls": len(result.tool_calls),
                     "n_turns": result.turn_count,
                     "n_compactions": result.compaction_events,
-                    "n_notifications": len(rpc.notifications()) if hasattr(rpc, "notifications") else 0,
+                    "n_notifications": len(rpc.notifications())
+                    if hasattr(rpc, "notifications")
+                    else 0,
                     "little_coder_version": self.version(),
                     "benchmark": "terminal_bench_2.0",
                 }

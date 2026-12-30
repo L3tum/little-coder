@@ -190,3 +190,67 @@ describe("runCodeNode — untested branches", () => {
     });
   });
 });
+
+describe("runCodeNode — hostile and null-prototype inputs", () => {
+  it("accepts null-prototype ctx dictionaries and preserves special own keys", () => {
+    const args = Object.assign(
+      Object.create(null),
+      JSON.parse('{"__proto__":"arg-proto","constructor":"arg-ctor"}'),
+    );
+    const inputs = Object.assign(
+      Object.create(null),
+      JSON.parse('{"__proto__":"input-proto","constructor":"input-ctor"}'),
+    );
+    const result = runCodeNode(
+      "(ctx) => [ctx.args['__proto__'], ctx.args.constructor, ctx.inputs['__proto__'], ctx.inputs.constructor].join('|')",
+      { args, inputs },
+    );
+    expect(result).toEqual({
+      ok: true,
+      value: "arg-proto|arg-ctor|input-proto|input-ctor",
+    });
+  });
+
+  it("copies only own context keys instead of inherited constructor properties", () => {
+    const args = Object.create({ inherited: "not-an-arg" });
+    args.own = "yes";
+    const result = runCodeNode(
+      "(ctx) => [ctx.args.own, typeof ctx.args.inherited, typeof ctx.args.constructor].join('|')",
+      { args, inputs: {} },
+    );
+    expect(result).toEqual({ ok: true, value: "yes|undefined|undefined" });
+  });
+
+  it("handles a null ctx and null-prototype arrays without throwing", () => {
+    expect(runCodeNode("'ok'", null as unknown as CodeNodeCtx)).toEqual({
+      ok: true,
+      value: "ok",
+    });
+    const result = runCodeNode(
+      "(ctx) => { const a = ['x']; Object.setPrototypeOf(a, null); return a; }",
+      base,
+    );
+    expect(result).toEqual({ ok: true, value: ["x"] });
+  });
+
+  it("reports uncoercible array items and hostile thrown values as failures", () => {
+    const badArray = runCodeNode("(ctx) => [Object.create(null)]", base);
+    expect(badArray.ok).toBe(false);
+    expect(badArray.error).toContain("cannot be serialized");
+
+    const thrown = runCodeNode("(ctx) => { throw Object.create(null); }", base);
+    expect(thrown.ok).toBe(false);
+    expect(typeof thrown.error).toBe("string");
+  });
+
+  it("treats explicit null and undefined module exports as empty values", () => {
+    expect(runCodeNode("module.exports = null;", base)).toEqual({
+      ok: true,
+      value: "",
+    });
+    expect(runCodeNode("module.exports = undefined;", base)).toEqual({
+      ok: true,
+      value: "",
+    });
+  });
+});

@@ -13,11 +13,16 @@
 /** State file name (sibling of settings.json in the agent dir). */
 export const PENDING_PROMPT_STATE_FILE: string;
 /**
- * TTL (ms) for entries whose owner is GONE (dead or recycled pid) — after
- * this the session is considered abandoned and the entry is reaped.
- * In-flight (live-owner) entries are never TTL-reaped.
+ * TTL (ms) after which an entry is reaped regardless of its owner verdict.
+ * This also covers recycled-pid tolerance-window ghost entries.
  */
 export const PENDING_PROMPT_TTL_MS: number;
+/** Maximum prompt characters in the default fleet/lost-prompt view. */
+export const PENDING_PROMPT_PREVIEW_CHARS: number;
+/** Maximum number of lost prompts included in a fleet preview. */
+export const PENDING_PROMPT_FLEET_MAX_PROMPTS: number;
+/** Aggregate prompt-character budget for a fleet preview. */
+export const PENDING_PROMPT_FLEET_PREVIEW_CHARS: number;
 
 /** One durable pending-prompt record (crash-recovery payload). */
 export interface PendingPromptEntry {
@@ -25,7 +30,7 @@ export interface PendingPromptEntry {
   id: string;
   /** Owner process (the pi process holding the prompt in preflight). */
   pid: number;
-  /** The raw user prompt text (after expansion). */
+  /** Raw prompt text, or a bounded preview in the default fleet view. */
   prompt: string;
   /**
    * The owner session's JSONL file (the recovery matcher). null when the
@@ -62,8 +67,8 @@ export function isPendingPromptOwnerGoneAsync(
  */
 export function pendingPromptStatePath(): string;
 /**
- * Drop malformed entries + gone-owner entries older than the TTL.
- * In-flight (live-owner) entries are always kept. Never throws.
+ * Drop malformed entries + entries older than the TTL, regardless of owner
+ * state. Never throws.
  */
 export function reapPendingPrompts(
   entries: unknown,
@@ -98,22 +103,35 @@ export function clearPendingPrompt(
  * guarantee a consistent read). Malformed / missing file → []. Never
  * throws.
  */
-export function listPendingPrompts(): PendingPromptEntry[];
+export function listPendingPrompts(opts?: {
+  /** false returns the bounded fleet preview; default true preserves full text. */
+  full?: boolean;
+}): PendingPromptEntry[];
 /**
  * Non-blocking twin of listPendingPrompts (same kept-set semantics, async
- * verdict) — for the 1 Hz fleet path.
+ * verdict). `full:false` selects the bounded fleet preview.
  */
-export function listPendingPromptsAsync(): Promise<PendingPromptEntry[]>;
+export function listPendingPromptsAsync(opts?: {
+  full?: boolean;
+}): Promise<PendingPromptEntry[]>;
 /**
  * Entries whose owner is GONE (dead pid, or recycled pid) — the "lost while
  * queued" set (recovery candidates / the webui fleet view's lost-prompts
- * list). Never throws.
+ * list). The default is a bounded preview; `full:true` returns complete
+ * prompts for TUI recovery. Never throws.
  */
-export function lostPendingPrompts(): PendingPromptEntry[];
+export function lostPendingPrompts(opts?: {
+  /** true returns complete prompts for TUI recovery; default is bounded preview. */
+  full?: boolean;
+}): PendingPromptEntry[];
 /**
  * Non-blocking twin of lostPendingPrompts — the "lost while queued" set
  * with the async (non-blocking) verdict: the 1 Hz webui fleet path's
  * source (consumed by buildFleetSnapshot) and what session-start recovery
- * uses (filtered by session file). Never rejects.
+ * uses (filtered by session file). The default is a bounded preview;
+ * `full:true` returns complete prompts for TUI recovery. Never rejects.
  */
-export function lostPendingPromptsAsync(): Promise<PendingPromptEntry[]>;
+export function lostPendingPromptsAsync(opts?: {
+  /** true returns complete prompts for TUI recovery; default is bounded preview. */
+  full?: boolean;
+}): Promise<PendingPromptEntry[]>;

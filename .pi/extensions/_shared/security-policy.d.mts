@@ -68,6 +68,8 @@ export interface SecurityPrefixSources {
    * allow overlay even when its ordinary session entry/blanket is ask/deny.
    */
   exactPrefixes?: ReadonlySet<string>;
+  /** Corrupt exact markers; an empty marker denies the whole family. */
+  denyExactPrefixes?: ReadonlySet<string>;
 }
 
 /**
@@ -166,11 +168,12 @@ export function normalizePathPolicyKey(
 /**
  * Parse the SESSION-scope form of the paths / prefixes overrides
  * (the /insecure-session store values): a blanket policy string OR a
- * plain object of string keys to policies. Invalid values are dropped;
+ * plain object of string keys to policies. Invalid values become deny;
  * prefix keys are trimStart-sanitized the same way settings prefix keys
- * are.
+ * are. Invalid strings/shapes and invalid entries become deny (null is the
+ * absent hand-built source form).
  * @returns {blanket, entries} — never throws, never null (both may be
- *   empty for absent/malformed input).
+ *   empty for absent input).
  */
 export function parseSessionScope(value: unknown): {
   blanket: SecurityPolicy | null;

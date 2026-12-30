@@ -2638,3 +2638,109 @@ describe("listWorkflowsWithDocs", () => {
     }
   });
 });
+
+describe("workflow-def hostile and null-prototype inputs", () => {
+  const dictionary = (entries = {}) =>
+    Object.assign(Object.create(null), entries);
+
+  it("parses raw args with null-prototype name arrays and special keys", () => {
+    const names = Object.setPrototypeOf(["msg"], null);
+    const shorthand = parseWorkflowArgs("  raw value  ", names);
+    expect(shorthand.args.msg).toBe("raw value");
+
+    const special = parseWorkflowArgs(
+      '{"__proto__":"safe","constructor":2}',
+      Object.setPrototypeOf([], null),
+    );
+    expect(Object.keys(special.args)).toEqual(["__proto__", "constructor"]);
+    expect(special.args.__proto__).toBe("safe");
+    expect(special.args.constructor).toBe("2");
+    expect(Object.getPrototypeOf(special.args)).toBeNull();
+
+    const malformedValues = parseWorkflowArgs(
+      '{"nil":null,"array":[1,true],"object":{"a":1}}',
+    );
+    expect(malformedValues.args).toMatchObject({
+      nil: "null",
+      array: "1,true",
+      object: "[object Object]",
+    });
+    expect(() => parseWorkflowArgs(Symbol("raw"), null)).not.toThrow();
+  });
+
+  it("renders null contexts, null-prototype dictionaries, and pruned collections", () => {
+    expect(renderTemplate("literal", null)).toEqual({
+      ok: true,
+      text: "literal",
+    });
+    const args = dictionary(
+      JSON.parse('{"__proto__":"arg-proto","constructor":"arg-ctor"}'),
+    );
+    const inputs = dictionary(
+      JSON.parse('{"__proto__":"input-proto","constructor":"input-ctor"}'),
+    );
+    expect(
+      renderTemplate(
+        "{{args.__proto__}}|{{args.constructor}}|{{__proto__}}|{{constructor}}",
+        { args, inputs },
+      ),
+    ).toEqual({
+      ok: true,
+      text: "arg-proto|arg-ctor|input-proto|input-ctor",
+    });
+
+    const malformed = renderTemplate("{{args.bad}}", {
+      args: dictionary({ bad: Object.create(null) }),
+    });
+    expect(malformed).toEqual({ ok: true, text: "" });
+
+    const prunedArray = Object.setPrototypeOf(["gone"], null);
+    expect(
+      renderTemplate("{{gone}}", {
+        inputs: Object.create(null),
+        pruned: prunedArray,
+      }),
+    ).toEqual({ ok: true, text: "" });
+    const prunedSet = Object.setPrototypeOf(new Set(["gone"]), null);
+    expect(
+      renderTemplate("{{gone}}", {
+        inputs: Object.create(null),
+        pruned: prunedSet,
+      }),
+    ).toEqual({ ok: true, text: "" });
+
+    expect(
+      unknownTemplateRefs(
+        "{{args.ok}} {{node}}",
+        Object.setPrototypeOf(new Set(["ok"]), null),
+        Object.setPrototypeOf(new Set(["node"]), null),
+        false,
+      ),
+    ).toEqual([]);
+    expect(() => unknownTemplateRefs("{{x}}", null, null, false)).not.toThrow();
+  });
+
+  it("keeps split/join and validation never-throws under malformed values", () => {
+    expect(splitValue("a b", Object.create(null), true, true)).toEqual([
+      "a",
+      "b",
+    ]);
+    expect(joinValue(Object.create(null), ",")).toBe("");
+    expect(joinValue([Object.create(null), "x"], ",")).toBe(",x");
+    expect(joinValue([null, undefined], "|")).toBe("null|undefined");
+    expect(
+      splitValue("a b", {
+        toString() {
+          throw new Error("bad delimiter");
+        },
+      }),
+    ).toEqual(["a", "b"]);
+
+    const doc = baseDoc();
+    const nullPrototypeDoc = dictionary(doc);
+    nullPrototypeDoc.nodes = dictionary(doc.nodes);
+    expect(validateWorkflow(nullPrototypeDoc, null).ok).toBe(true);
+    expect(() => validateWorkflow({ ...baseDoc(), name: 1n })).not.toThrow();
+    expect(validateWorkflow({ ...baseDoc(), name: 1n }).ok).toBe(false);
+  });
+});

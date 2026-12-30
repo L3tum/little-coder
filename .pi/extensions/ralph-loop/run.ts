@@ -44,8 +44,12 @@
 
 import {
   appendFileSync,
+  closeSync,
+  fstatSync,
   mkdirSync,
-  readFileSync,
+  openSync,
+  readSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -263,8 +267,8 @@ function progressPathFor(
 
 function ensureProgressFile(run: RalphRun): void {
   try {
-    readFileSync(run.progressPath);
-    return; // already exists
+    statSync(run.progressPath);
+    return; // already exists — do not read the whole progress file here
   } catch {
     /* create it below */
   }
@@ -297,12 +301,68 @@ export function appendProgress(run: RalphRun, section: string): void {
   }
 }
 
+export interface BoundedTailRead {
+  text: string;
+  /** Bytes before the returned suffix; used to keep the truncation notice. */
+  omittedBytes: number;
+}
+
+/**
+ * Read only a bounded suffix of a file. Four bytes per requested UTF-16 code
+ * unit are enough to cover UTF-8, and one extra preceding byte lets us discard
+ * a partial leading code point without ever allocating the whole file.
+ */
+export function readBoundedTailSync(
+  filePath: string,
+  maxBytes: number,
+): BoundedTailRead {
+  const byteCap = Number.isFinite(maxBytes)
+    ? Math.max(0, Math.floor(maxBytes))
+    : 0;
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+    const size = fstatSync(fd).size;
+    if (byteCap === 0) return { text: "", omittedBytes: size };
+    const length = Math.min(size, byteCap + 1);
+    const start = Math.max(0, size - length);
+    const buffer = Buffer.alloc(length);
+    let read = 0;
+    while (read < length) {
+      const count = readSync(fd, buffer, read, length - read, start + read);
+      if (count === 0) break;
+      read += count;
+    }
+
+    let offset = 0;
+    // If the preceding byte is a UTF-8 continuation byte, the suffix began in
+    // the middle of a code point. Skip continuation bytes until the next lead.
+    if (start > 0 && read > 0 && (buffer[0]! & 0xc0) === 0x80) {
+      while (offset < read && (buffer[offset]! & 0xc0) === 0x80) offset++;
+    }
+    return {
+      text: buffer.subarray(offset, read).toString("utf8"),
+      omittedBytes: start + offset,
+    };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 /** The last RALPH_PROGRESS_TAIL_CHARS of the progress file. */
 export function progressTail(run: RalphRun): string {
   try {
+    // Four bytes per character plus one for the UTF-8 boundary byte. The cap
+    // is independent of progress-file size, so large rolling logs stay cheap.
+    const tail = readBoundedTailSync(
+      run.progressPath,
+      RALPH_PROGRESS_TAIL_CHARS * 4 + 1,
+    );
     return tailText(
-      readFileSync(run.progressPath, "utf-8"),
+      tail.text,
       RALPH_PROGRESS_TAIL_CHARS,
+      tail.omittedBytes,
+      tail.omittedBytes > 0 ? "bytes" : "chars",
     );
   } catch {
     return "";

@@ -4,11 +4,13 @@ Ported from benchmarks/tb_adapter/little_coder_agent.py in the Python
 little-coder. Still a Python class (TB imports it via --agent-import-path),
 but internally spawns `pi --mode rpc` for benchmark runs.
 """
+
 from __future__ import annotations
 
 import base64
 import os
 import re
+import shlex
 import sys
 import uuid
 from pathlib import Path
@@ -19,7 +21,7 @@ from terminal_bench.terminal.tmux_session import TmuxSession
 
 # benchmarks/ isn't a package; make imports work when TB points at this file
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from rpc_client import PiRpc  # noqa: E402
+from rpc_client import PiRpc
 
 DEFAULT_ALLOWED_TOOLS = ["bash"]
 DEFAULT_MODEL = "llamacpp/qwen3.6-35b-a3b"
@@ -97,17 +99,18 @@ class _TmuxShellProxy:
         self._initialized = True
 
     def _stage(self, command: str, script_path: str, sentinel: str) -> bool:
+        quoted_script_path = shlex.quote(str(script_path))
         full = (
             f"{{ {command}; }}\n"
             f"__rc=$?\n"
-            f"rm -f {script_path}\n"
+            f"rm -f {quoted_script_path}\n"
             f"printf '\\n{sentinel}:%d:' \"$__rc\"\n"
             f"pwd\n"
         )
         try:
             cmd_b64 = base64.b64encode(full.encode("utf-8", errors="replace")).decode()
             result = self.tmux.container.exec_run(
-                ["sh", "-c", f"printf '%s' '{cmd_b64}' | base64 -d > {script_path}"],
+                ["sh", "-c", f"printf '%s' '{cmd_b64}' | base64 -d > {quoted_script_path}"],
             )
             return getattr(result, "exit_code", 0) == 0
         except Exception:
@@ -120,11 +123,17 @@ class _TmuxShellProxy:
         if not self._stage(command, script_path, sentinel):
             return _format_output(
                 "Error: could not stage command to container (exec_run failed).",
-                -1, "?", False, "backend=tmux-proxy",
+                -1,
+                "?",
+                False,
+                "backend=tmux-proxy",
             )
         try:
-            self.tmux.send_keys([f"source {script_path}", "Enter"],
-                                block=True, max_timeout_sec=float(timeout))
+            self.tmux.send_keys(
+                [f"source {shlex.quote(str(script_path))}", "Enter"],
+                block=True,
+                max_timeout_sec=float(timeout),
+            )
         except Exception:
             pass
         try:
@@ -138,7 +147,7 @@ class _TmuxShellProxy:
             body = pane[prev_cursor:] if prev_cursor <= len(pane) else ""
             return _format_output(body.strip(), -1, "?", True, "backend=tmux-proxy")
 
-        tail = pane[marker + len(sentinel) + 1:]
+        tail = pane[marker + len(sentinel) + 1 :]
         parts = tail.split(":", 1)
         code = int(parts[0]) if parts and parts[0].isdigit() else -1
         cwd = "?"
@@ -160,7 +169,7 @@ class _TmuxShellProxy:
         first = body.find(sentinel)
         if first >= 0:
             eol = body.find("\n", first)
-            body = body[eol + 1:] if eol >= 0 else ""
+            body = body[eol + 1 :] if eol >= 0 else ""
         body = body.lstrip("\n\r ")
         self._cursor = new_cursor
         return _format_output(body, code, cwd, False, "backend=tmux-proxy")
@@ -200,11 +209,7 @@ class LittleCoderAgent(BaseAgent):
         **kwargs,
     ):
         super().__init__(**kwargs)
-        self._model = (
-            model_name
-            or os.environ.get("TB_LITTLE_CODER_MODEL")
-            or DEFAULT_MODEL
-        )
+        self._model = model_name or os.environ.get("TB_LITTLE_CODER_MODEL") or DEFAULT_MODEL
         self._allowed_tools = allowed_tools or DEFAULT_ALLOWED_TOOLS
         self._max_turns = max_turns
         self._verbose = verbose
@@ -272,7 +277,9 @@ class LittleCoderAgent(BaseAgent):
                     if notes:
                         log_fh.write(f"\n=== pi notifications ({len(notes)}) ===\n")
                         for n in notes:
-                            log_fh.write(f"[{n.get('notifyType','info')}] {n.get('message','')}\n")
+                            log_fh.write(
+                                f"[{n.get('notifyType', 'info')}] {n.get('message', '')}\n"
+                            )
                     stderr = rpc.stderr()
                     if stderr:
                         log_fh.write(f"\n=== pi stderr ===\n{stderr}\n")
@@ -284,6 +291,13 @@ class LittleCoderAgent(BaseAgent):
             if log_fh:
                 log_fh.flush()
                 log_fh.close()
+
+        if self._verbose:
+            print(
+                f"[little-coder] {session_id} failure_mode={failure}",
+                file=sys.stderr,
+                flush=True,
+            )
 
         return AgentResult(
             total_input_tokens=total_in,

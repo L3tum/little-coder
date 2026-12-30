@@ -56,11 +56,17 @@ export async function saveConfig(
   config: WorkspaceBoundaryConfig,
 ): Promise<void> {
   const snapshot = JSON.stringify(config, null, 2) + "\n";
-  saveConfigQueue = saveConfigQueue.then(async () => {
-    await mkdir(dirname(configPath()), { recursive: true });
-    await writeFile(configPath(), snapshot, "utf8");
-  });
-  return saveConfigQueue;
+  const path = configPath();
+  const write = async () => {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, snapshot, "utf8");
+  };
+  // Keep the tail resolved even when this caller's write fails. Otherwise a
+  // single rejected save becomes the predecessor of every later save and
+  // prevents all subsequent writes from running.
+  const operation = saveConfigQueue.then(write, write);
+  saveConfigQueue = operation.catch(() => {});
+  return operation;
 }
 
 /**
@@ -165,8 +171,157 @@ export function isWithinWorkspace(root: string, target: string): boolean {
   }
 }
 
+const MAX_BRACE_EXPANSIONS = 256;
+const MAX_BRACE_STEPS = 2048;
+
+interface BraceExpansion {
+  patterns: string[];
+  overflow: boolean;
+}
+
+/** Find the first balanced, unescaped brace group. Ranges and literal braces
+ * are left alone unless they contain an expandable nested group. */
+function braceGroup(value: string): {
+  open: number;
+  close: number;
+  body: string;
+} | null {
+  let open = -1;
+  let depth = 0;
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (value[i] === "{") {
+      if (depth === 0) open = i;
+      depth++;
+    } else if (value[i] === "}" && depth > 0) {
+      depth--;
+      if (depth === 0 && open >= 0) {
+        return { open, close: i, body: value.slice(open + 1, i) };
+      }
+    }
+  }
+  return null;
+}
+
+/** Split only top-level commas; commas in nested brace groups belong to that
+ * group's alternatives. */
+function braceAlternatives(body: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (body[i] === "{") depth++;
+    else if (body[i] === "}" && depth > 0) depth--;
+    else if (body[i] === "," && depth === 0) {
+      out.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  out.push(body.slice(start));
+  return out;
+}
+
+function expandBracePatternsDetailed(pattern: string): BraceExpansion {
+  let overflow = false;
+  let steps = 0;
+  const expand = (value: string): string[] => {
+    if (++steps > MAX_BRACE_STEPS) {
+      overflow = true;
+      return [value];
+    }
+    const group = braceGroup(value);
+    if (!group) return [value];
+    const { open, close, body } = group;
+    const prefix = value.slice(0, open);
+    const suffix = value.slice(close + 1);
+    const suffixes = expand(suffix);
+    const alternatives = braceAlternatives(body);
+
+    if (alternatives.length === 1) {
+      // A range such as {1..3} is not a list of alternatives. If a nested
+      // group did expand, however, its alternatives still need validation.
+      const bodies = expand(body);
+      if (bodies.length === 1 && bodies[0] === body) {
+        return suffixes.map((s) => prefix + value.slice(open, close + 1) + s);
+      }
+      const out: string[] = [];
+      for (const expandedBody of bodies) {
+        for (const expandedSuffix of suffixes) {
+          if (out.length >= MAX_BRACE_EXPANSIONS) {
+            overflow = true;
+            return out;
+          }
+          // Removing the non-list outer braces also makes a nested absolute
+          // alternative visible to the absolute-pattern check.
+          out.push(prefix + expandedBody + expandedSuffix);
+        }
+      }
+      return out;
+    }
+
+    const out: string[] = [];
+    for (const alternative of alternatives) {
+      for (const expandedAlternative of expand(alternative)) {
+        for (const expandedSuffix of suffixes) {
+          if (out.length >= MAX_BRACE_EXPANSIONS) {
+            overflow = true;
+            return out;
+          }
+          out.push(prefix + expandedAlternative + expandedSuffix);
+        }
+      }
+    }
+    return out;
+  };
+  return { patterns: expand(pattern), overflow };
+}
+
+/** Expand comma brace alternatives for policy inspection. The expansion is
+ * bounded so a hostile pattern cannot cause exponential work. */
+export function expandBracePatterns(pattern: string): string[] {
+  try {
+    return expandBracePatternsDetailed(pattern).patterns;
+  } catch {
+    // A pathological nesting depth must not turn policy inspection into an
+    // exception. The caller treats that as an unsafe pattern.
+    return [pattern];
+  }
+}
+
+function hasAbsoluteBracePattern(pattern: string): boolean {
+  try {
+    const expanded = expandBracePatternsDetailed(pattern);
+    // Overflow is fail-closed: there may be an absolute alternative that was
+    // not materialized because of the expansion budget.
+    return expanded.overflow || expanded.patterns.some((p) => isAbsolute(p));
+  } catch {
+    return true;
+  }
+}
+
 export function hasParentTraversal(value: string): boolean {
-  return value.split(/[\\/]+/).includes("..");
+  try {
+    const expanded = expandBracePatternsDetailed(value);
+    if (
+      expanded.overflow ||
+      expanded.patterns.some((p) => p.split(/[\\/]+/).includes(".."))
+    ) {
+      return true;
+    }
+    // Malformed brace syntax can hide a `..` alternative from the expander.
+    // Split brace/comma delimiters as a conservative second pass; numeric
+    // ranges such as {1..3} do not produce a standalone `..` token.
+    return /[{}]/.test(value) && value.split(/[\\/,{}]+/).includes("..");
+  } catch {
+    return true;
+  }
 }
 
 export function isWithinDefaultAllowedTmp(target: string): boolean {
@@ -279,27 +434,31 @@ export function getExternalWorkspaceAccess(
     // had NO branch at all: its base and pattern were never boundary-
     // checked, so `glob path=~/.ssh pattern=*` listed private keys
     // prompt-free. Same trust set now covers both tools.
-    if (
+    const trustedBase =
       isWithinDefaultAllowedTmp(base) ||
       isTrustedToolTempGlob(base, pattern) ||
-      isWithinUserSkillsRoot(base)
-    )
-      return null;
-    if (!isWithinWorkspace(cwd, base)) return { summary: base };
+      isWithinUserSkillsRoot(base);
+    if (!trustedBase && !isWithinWorkspace(cwd, base)) {
+      return { summary: base };
+    }
     // A pattern may not smuggle the match outside base: `..` traversal,
     // or an ABSOLUTE pattern (node's fs.glob matches absolute patterns
     // against the filesystem, ignoring the base — `pattern=/etc/**` listed
-    // /etc from an in-workspace call). Brace entries containing `..`
-    // (`{a,..}/x`) share hasParentTraversal's token-scan miss — known
-    // residual, vanishingly rare.
+    // /etc from an in-workspace call). Expand brace alternatives BEFORE
+    // checking them: `{a,..}/x` is the same escape as `../x`, and an
+    // absolute alternative such as `{src,/etc}/x` ignores base too.
     if (pattern && hasParentTraversal(pattern)) {
       return { summary: `${base} (pattern escapes base: ${pattern})` };
     }
-    if (pattern && isAbsolute(pattern)) {
+    if (pattern && hasAbsoluteBracePattern(pattern)) {
       return {
         summary: `${base} (absolute pattern ignores base: ${pattern})`,
       };
     }
+    // The actual match-level realpath check lives in extra-tools' glob
+    // implementation; the base exceptions above do not exempt a symlink
+    // match from that check.
+    return null;
   }
 
   return null;

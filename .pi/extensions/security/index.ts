@@ -303,6 +303,22 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  // Delete needs the non-strict canonicalizer for one specific case: a
+  // regular file followed by another component (notes.md/sub.md). The
+  // shared policy-key normalizer rejects that shape, but the delete tracker
+  // must still receive it and return its specific "Delete refused" result.
+  // Dangling links and symlink loops still throw here and fail closed.
+  const canonicalizeDeleteTarget = (
+    cwd: string,
+    rawTarget: string,
+  ): string | null => {
+    try {
+      return canonicalizePath(cwd, resolveShellWritePath(cwd, rawTarget));
+    } catch {
+      return null;
+    }
+  };
+
   const isProtectedWriteTargetPath = (rawTarget: string): boolean => {
     const value = rawTarget
       .split(SHELL_SPACE_PLACEHOLDER)
@@ -4744,7 +4760,10 @@ export default function (pi: ExtensionAPI) {
       // /security-path stores and the H1 shell-write extraction produces).
       // One fresh read: policy edits apply immediately.
       const pathView = effectivePathPolicies(cwd, sessionId);
-      const policyKey = canonicalizeWriteTarget(cwd, rawPath);
+      const policyKey =
+        verb === "delete"
+          ? canonicalizeDeleteTarget(cwd, rawPath)
+          : canonicalizeWriteTarget(cwd, rawPath);
       const canonicalPath = policyKey ?? filePath;
       const policy = policyKey ? pathPolicyFor(policyKey, pathView) : null;
       // Check the raw and canonical forms.  The raw form remains a
@@ -4759,8 +4778,10 @@ export default function (pi: ExtensionAPI) {
         !protectedPaths.some(({ pattern }) => matchesProtectedPath(pattern))
       ) {
         // Do not turn an unresolved symlink (notably ELOOP) into a
-        // policy-less pass. A raw hard-protected path falls through to
-        // the established protected-path handling below.
+        // policy-less pass. Delete uses the non-strict canonicalizer above
+        // only for a regular-file/child shape, so notes.md/sub.md still
+        // reaches the session-delete tracker; true loops remain blocked.
+        // Raw hard-protected paths fall through to the checks below.
         return {
           block: true,
           reason: `Could not resolve write target: ${filePath}`,

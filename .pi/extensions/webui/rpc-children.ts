@@ -284,6 +284,8 @@ interface Child {
   extRequests: Map<string, ExtRequestEntry>;
   /** Raw byte buffer (see ChildStdoutState.outBuf); length is bytes. */
   outBuf: Buffer;
+  /** Set after the first stdout overflow; later chunks are ignored. */
+  stdoutOverflow: boolean;
   closed: boolean;
   exitNotified: boolean;
   /** B8: ms until an unanswered extension_ui_request auto-cancels. */
@@ -373,12 +375,11 @@ export interface RpcChildManager {
  * raw byte buffer, and `outBuf.length` is literally bytes). A well-behaved
  * RPC child emits newline-delimited JSONL, so outBuf only ever holds the
  * current partial line — the cap therefore bounds the RESIDUAL partial
- * line, not complete lines (a complete line is bounded only by what a
- * well-behaved child emits — a single huge complete line still allocates
- * in full when decoded; known bound, accepted). A runaway / broken-
- * protocol child spewing non-newline bytes would otherwise grow the
- * OWNER's memory without bound — feedStdout kills the child once the
- * buffer exceeds this cap.
+ * line, not the total size of a chunk containing many small lines. A runaway
+ * / broken-protocol child spewing non-newline bytes would otherwise grow the
+ * OWNER's memory without bound — feedStdout kills the child once the residual
+ * buffer exceeds this cap. Complete JSONL lines are checked too, so a single
+ * oversized line cannot bypass the cap by arriving with a newline.
  */
 export const STDOUT_BUF_MAX = 1_048_576;
 
@@ -414,6 +415,8 @@ export interface ChildStdoutState {
   extRequestTimeoutMs?: number;
   /** B8: writes the auto-cancel line to the child's stdin (manager-provided). */
   onExtRequestCancel?: (reqId: string) => void;
+  /** Internal latch set by feedStdout after the first overflow. */
+  stdoutOverflow?: boolean;
 }
 
 /** Parse one newline-delimited line of the child's JSONL protocol stream. */
@@ -506,12 +509,12 @@ function rejectAllPending(c: ChildStdoutState, err: Error) {
 }
 
 /**
- * Consume one stdout chunk: append the RAW BYTES, dispatch any complete
- * lines (split on the 0x0a byte, decoding each line to UTF-8 only at the
- * boundary), then enforce the buffer cap on the RESIDUAL partial line in
- * REAL BYTES (kill the child on overflow). Extracted from wireChild's
- * data handler so the cap logic is directly testable with a fake record —
- * behavior-preserving.
+ * Consume one stdout chunk: append the RAW BYTES one line segment at a time,
+ * dispatch complete lines (splitting on the 0x0a byte and decoding each line
+ * to UTF-8 only at the boundary), and enforce the cap on both the projected
+ * concatenation and the RESIDUAL partial line in REAL BYTES. Extracted from
+ * wireChild's data handler so the cap logic is directly testable with a fake
+ * record.
  *
  * Decoding happens ONLY at line boundaries, never per chunk: when a
  * multibyte UTF-8 sequence straddles a chunk boundary, per-chunk
@@ -520,35 +523,78 @@ function rejectAllPending(c: ChildStdoutState, err: Error) {
  * timeout, and a dropped `extension_ui_request` meant the child's agent
  * turn blocked forever (the B8 timer is only armed on parse).
  *
- * The cap check runs AFTER line draining, not on the raw chunk: a well-
- * behaved child emits newline-delimited JSONL, so outBuf only ever holds
- * the current partial line — a multi-MB chunk of complete lines must not
- * trip the cap. A runaway / broken-protocol child spewing non-newline
- * bytes has no lines to drain, so its partial line grows without bound.
+ * The first line is measured while the chunks are being concatenated. Once
+ * concatenated, every complete line is checked BEFORE it is decoded or
+ * parsed; this closes the huge-complete-line bypass without rejecting a
+ * chunk merely because it contains many small, well-formed JSONL lines.
  */
+function overflowStdout(c: ChildStdoutState): void {
+  if (c.stdoutOverflow) return;
+  c.stdoutOverflow = true;
+  // Reject the in-flight commands and SIGKILL the child. The exit handler
+  // owns the remaining lifecycle (status flip and map cleanup).
+  rejectAllPending(c, new Error("child stdout buffer overflow"));
+  try {
+    c.proc.kill("SIGKILL");
+  } catch {
+    // already gone
+  }
+}
+
 export function feedStdout(c: ChildStdoutState, chunk: Buffer | string): void {
-  c.outBuf = Buffer.concat([
-    c.outBuf,
-    typeof chunk === "string" ? Buffer.from(chunk, "utf-8") : chunk,
-  ]);
-  let i: number;
-  while ((i = c.outBuf.indexOf(0x0a)) >= 0) {
-    const raw = c.outBuf.subarray(0, i);
-    const line = raw.toString("utf-8").trim();
-    c.outBuf = c.outBuf.subarray(i + 1);
-    if (line) handleStdoutLine(c, line);
-  }
-  if (c.outBuf.length > STDOUT_BUF_MAX) {
-    // The child is misbehaving (non-newline flood). Reject the in-flight
-    // commands and SIGKILL it; the exit handler owns the rest of the
-    // lifecycle (status flip, orphan-grandchild sweep, map cleanup).
-    rejectAllPending(c, new Error("child stdout buffer overflow"));
-    try {
-      c.proc.kill("SIGKILL");
-    } catch {
-      // already gone
+  if (c.stdoutOverflow) return;
+  const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf-8");
+
+  // Preserve the existing residual-buffer behavior for a no-newline flood:
+  // concatenate the bytes, then kill if the projected line exceeds the cap.
+  if (incoming.indexOf(0x0a) < 0) {
+    const projected = c.outBuf.length + incoming.length;
+    if (projected > STDOUT_BUF_MAX) {
+      c.outBuf =
+        c.outBuf.length === 0 ? incoming : Buffer.concat([c.outBuf, incoming]);
+      overflowStdout(c);
+      return;
     }
+    c.outBuf =
+      c.outBuf.length === 0 ? incoming : Buffer.concat([c.outBuf, incoming]);
+    return;
   }
+
+  // Walk the incoming chunk by newline instead of concatenating the whole
+  // chunk. Only the current line is combined with the prior residual, which
+  // bounds temporary allocations even when a chunk contains many JSONL lines.
+  let offset = 0;
+  let newline = incoming.indexOf(0x0a, offset);
+  while (newline >= 0) {
+    const segment = incoming.subarray(offset, newline);
+    const lineBytes = c.outBuf.length + segment.length;
+    if (lineBytes > STDOUT_BUF_MAX) {
+      c.outBuf =
+        c.outBuf.length === 0 ? segment : Buffer.concat([c.outBuf, segment]);
+      overflowStdout(c);
+      return;
+    }
+    const lineBuffer =
+      c.outBuf.length === 0 ? segment : Buffer.concat([c.outBuf, segment]);
+    const line = lineBuffer.toString("utf-8").trim();
+    c.outBuf = Buffer.alloc(0);
+    if (line) handleStdoutLine(c, line);
+    offset = newline + 1;
+    newline = incoming.indexOf(0x0a, offset);
+  }
+
+  // The bytes after the final newline are the next residual line. Check the
+  // projected size before retaining them; no complete-line parse is skipped.
+  const residual = incoming.subarray(offset);
+  const projected = c.outBuf.length + residual.length;
+  if (projected > STDOUT_BUF_MAX) {
+    c.outBuf =
+      c.outBuf.length === 0 ? residual : Buffer.concat([c.outBuf, residual]);
+    overflowStdout(c);
+    return;
+  }
+  c.outBuf =
+    c.outBuf.length === 0 ? residual : Buffer.concat([c.outBuf, residual]);
 }
 
 /**
@@ -957,6 +1003,7 @@ export function createRpcChildManager(
       pending: new Map(),
       extRequests: new Map(),
       outBuf: Buffer.alloc(0),
+      stdoutOverflow: false,
       closed: false,
       exitNotified: false,
       extRequestTimeoutMs,

@@ -1,10 +1,23 @@
+// @vitest-environment jsdom
+//
 // Unit test for the dashboard's HTML/attribute escaping (www/esc.js).
 //
 // The attribute-breakout case is the security one: values flow into
 // value="${esc(x)}" for allowed dirs, session paths, model ids, tool names
 // and extension-UI options — a dir name containing `"` is legal on Linux.
+// @ts-expect-error -- untyped JavaScript test fixture
 import { esc } from "./esc.js";
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
+import { evaluateBrowserScript } from "./browser-script-harness.js";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const ESC_SRC = readFileSync(join(here, "esc.js"), "utf8").replace(
+  /^\s*export\s*\{\s*esc\s*\};?\s*$/m,
+  "",
+);
 
 describe("esc (dashboard HTML escaping)", () => {
   it("escapes the text-context specials", () => {
@@ -40,5 +53,17 @@ describe("esc (dashboard HTML escaping)", () => {
     expect(esc(null)).toBe("");
     expect(esc(undefined)).toBe("");
     expect(esc(42)).toBe("42");
+  });
+
+  it("loads safely when no window global exists", () => {
+    vi.stubGlobal("window", undefined);
+    expect(globalThis.window).toBeUndefined();
+    try {
+      expect(() =>
+        evaluateBrowserScript(ESC_SRC, join(here, "esc.js")),
+      ).not.toThrow();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

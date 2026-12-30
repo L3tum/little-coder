@@ -13,6 +13,7 @@ import {
   setProcessSlotId,
 } from "../_shared/concurrency.mjs";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import {
   clearPendingPrompt,
@@ -1038,12 +1039,18 @@ export default function (pi: ExtensionAPI) {
   // resubmit would re-trigger a paid model run without a live human).
 
   /**
-   * The session file's user-message texts (newest first, capped at 500)
-   * — the recovery DEDUPE set: an entry whose text is already a user
+   * The session file's user-message text hashes (newest first, capped at
+   * 500) — the recovery DEDUPE set: an entry whose text is already a user
    * message in this session was persisted before the crash (crash after
    * the run started, before its settle cleared the entry) and must not be
    * restored again. Reads the READ-ONLY manager snapshot; never throws.
    */
+  function sessionTextKey(text: string): string {
+    // Hashing avoids retaining up to 500 complete user messages (some of
+    // which can be multi-megabyte tool/prompt payloads) in the dedupe set.
+    return createHash("sha256").update(text, "utf8").digest("hex");
+  }
+
   function sessionUserTexts(ctx: ExtensionContext): Set<string> {
     const out = new Set<string>();
     let entries: unknown;
@@ -1061,22 +1068,28 @@ export default function (pi: ExtensionAPI) {
       if (!e || e.type !== "message") continue;
       if (e.message?.role !== "user") continue;
       const content = e.message.content;
-      let text = "";
       if (typeof content === "string") {
-        text = content;
+        if (content) out.add(sessionTextKey(content));
       } else if (Array.isArray(content)) {
-        text = content
-          .filter(
-            (b): b is { text: string } =>
-              !!b &&
-              typeof b === "object" &&
-              (b as { type?: unknown }).type === "text" &&
-              typeof (b as { text?: unknown }).text === "string",
-          )
-          .map((b) => b.text)
-          .join("");
+        // Hash the same concatenation as the old filter/map/join(""), but
+        // never materialize that intermediate full-text string.
+        const hash = createHash("sha256");
+        let textLength = 0;
+        for (const block of content) {
+          if (
+            !block ||
+            typeof block !== "object" ||
+            (block as { type?: unknown }).type !== "text" ||
+            typeof (block as { text?: unknown }).text !== "string"
+          ) {
+            continue;
+          }
+          const text = (block as { text: string }).text;
+          hash.update(text, "utf8");
+          textLength += text.length;
+        }
+        if (textLength > 0) out.add(hash.digest("hex"));
       }
-      if (text) out.add(text);
     }
     return out;
   }
@@ -1116,7 +1129,9 @@ export default function (pi: ExtensionAPI) {
     const orphanIds = new Set<string>();
     let entries;
     try {
-      entries = (await lostPendingPromptsAsync()).filter((e) => {
+      // The fleet's default view is a bounded preview. Recovery needs the
+      // complete prompt for transcript dedupe and editor restoration.
+      entries = (await lostPendingPromptsAsync({ full: true })).filter((e) => {
         if (e.sessionFile === file) return true; // EXACT
         if (
           typeof e.sessionFile === "string" &&
@@ -1132,9 +1147,16 @@ export default function (pi: ExtensionAPI) {
       return; // recovery must never break session start
     }
     if (entries.length === 0) return;
+    // Hash both sides so large persisted prompts do not remain in the
+    // dedupe set after this recovery pass.
     const persisted = sessionUserTexts(ctx);
-    const lost = entries.filter((e) => !persisted.has(e.prompt));
-    const alreadyPersisted = entries.filter((e) => persisted.has(e.prompt));
+    const lost = [];
+    const alreadyPersisted = [];
+    for (const e of entries) {
+      const key = sessionTextKey(e.prompt);
+      if (persisted.has(key)) alreadyPersisted.push(e);
+      else lost.push(e);
+    }
     // Already in the transcript (crash after the run started): drop
     // silently — showing it again would be a duplicate.
     for (const e of alreadyPersisted) void clearPendingPrompt(e.id);
@@ -1151,7 +1173,7 @@ export default function (pi: ExtensionAPI) {
         // the text is now live in the user's editor, same semantics as the
         // Esc-cancel restore. A restore failure keeps the entries (the
         // fleet view still shows them; the next open retries).
-        const text = [...lost]
+        const text = lost
           .sort((a, b) => a.submittedAt.localeCompare(b.submittedAt))
           .map((e) => e.prompt)
           .join("\n\n");

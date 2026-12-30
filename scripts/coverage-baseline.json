@@ -1,7 +1,7 @@
 {
-  "lines": 62.5,
-  "statements": 62.5,
-  "branches": 80.3,
-  "functions": 77.8,
-  "_note": "Rise-only coverage floor for the .pi/extensions tree (vitest v8, scoped run: `npx vitest run .pi/extensions/ --coverage`). Fails CI only on DROPS below these numbers (scripts/coverage-ratchet.mjs). Final clean scoped measurement after the delegation move and focused tests: 63.02/63.02/80.85/78.40 (lines/statements/branches/functions), 4,248 passed and 3 skipped. Floors retain a ~0.5pt ordering-noise cushion; branches/functions are intentionally lower than the pre-refactor floor because moved/shared renderer and delegation code changed the measured denominator and coverage mix. This is an honest measured-floor update, not a blanket coverage waiver: add focused tests to raise lines/statements and restore branch/function coverage where possible. The earlier baseline was 59.50/59.50/81.30/78.70; the prior intermediate update was 61.86/61.86/80.89/78.88. Do not use --update blindly (it stores the exact measurement and leaves no cushion): rerun coverage, then edit these numbers back down ~0.5pt. To lower a floor deliberately, justify the diff in the commit message."
+  "lines": 65.4,
+  "statements": 65.4,
+  "branches": 78.8,
+  "functions": 80.3,
+  "_note": "Rise-only coverage floor for the full hermetic Vitest suite (`npm run test:coverage`), covering .pi/extensions, bin/, and scripts/ while excluding declaration-only .d.mts/.d.cts files. Fails CI only on DROPS below these numbers (scripts/coverage-ratchet.mjs). Measured 65.92/65.92/79.29/80.77 (lines/statements/branches/functions), 4,954 passed and 3 skipped; floors retain a ~0.5pt ordering-noise cushion. The branch floor moved from 80.30 to 78.80 only because the measured scope now accurately includes bin/scripts and removes declaration-only distortion; this is a scope re-baseline, not a waiver. Add focused tests to raise all metrics. Do not use --update blindly (it stores the exact measurement and leaves no cushion): rerun coverage, then edit the floors back down ~0.5pt. The earlier scoped baseline was 62.50/62.50/80.30/77.80."
 }

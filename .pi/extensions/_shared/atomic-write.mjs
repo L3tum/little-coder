@@ -35,6 +35,7 @@ import {
   dirname,
   isAbsolute,
   join,
+  parse,
   relative,
   resolve,
   sep,
@@ -63,119 +64,198 @@ function isMissingError(err) {
   return code === "ENOENT" || code === "ENOTDIR";
 }
 
-function invalidCanonical(path) {
-  return { path, exists: false, dangling: true, invalid: true };
+function invalidCanonical(path, nonDirectory = false) {
+  const result = { path, exists: false, dangling: true, invalid: true };
+  if (nonDirectory) result.nonDirectory = true;
+  return result;
 }
 
-function joinTail(base, tail) {
-  return tail.reduce((path, part) => join(path, part), base);
+/** Split without path.resolve/join erasing a raw `..` component. */
+function pathParts(pathname) {
+  const root = parse(pathname).root;
+  const separator = sep === "\\" ? /[\\/]+/ : "/";
+  return {
+    root,
+    components: pathname
+      .slice(root.length)
+      .split(separator)
+      .filter((component) => component.length > 0),
+  };
+}
+
+/** Make an absolute spelling without lexically collapsing any components. */
+function absoluteRaw(value) {
+  if (isAbsolute(value)) return value;
+  return `${process.cwd()}${sep}${value}`;
+}
+
+function publicCanonical(result) {
+  return {
+    path: result.path,
+    exists: result.exists,
+    dangling: result.dangling,
+    invalid: result.invalid,
+  };
 }
 
 /**
- * Resolve a path without losing dangling symlinks. realpathSync alone cannot
- * distinguish a missing path from a broken link; the lstat walk can. Missing
- * ordinary tails are retained (callers may create them), while a symlink whose
- * target is missing is marked dangling and is never silently created through.
+ * Component-wise realpath fallback. Native realpath is preferred when it is
+ * available because it has the kernel's exact symlink/.. ordering. The walk
+ * below is also used for missing paths and for platforms without the native
+ * entry point; it deliberately keeps missing ordinary tails for mkdir.
  *
- * @returns {{path: string, exists: boolean, dangling: boolean, invalid: boolean}}
+ * A symlink target is resolved as a complete path before the remaining raw
+ * components are processed. Thus `repo/link/..` first resolves `link` and
+ * only then applies `..` to the target, rather than collapsing to `repo`.
+ * `missing` is internal: it lets a symlink target containing a missing
+ * component followed by `..` remain fail-closed even when the final `..`
+ * lands on an existing directory.
  */
-function canonicalize(abs, seen, hops) {
-  if (hops > MAX_SYMLINK_HOPS || seen.has(abs)) return invalidCanonical(abs);
-  seen.add(abs);
-  try {
-    return {
-      path: realpathSync(abs),
-      exists: true,
-      dangling: false,
-      invalid: false,
-    };
-  } catch (err) {
-    if (!isMissingError(err)) return invalidCanonical(abs);
+function canonicalize(abs, state) {
+  const initial = pathParts(abs);
+  const nativeRealpath = realpathSync.native;
+  // Native realpath can accept file/.. on some kernels. Use the checked
+  // component walk for dot components so non-directory and dangling
+  // components cannot be hidden by that platform difference.
+  const hasDotComponent = initial.components.some(
+    (component) => component === "." || component === "..",
+  );
+  if (typeof nativeRealpath === "function" && !hasDotComponent) {
+    try {
+      return {
+        path: nativeRealpath(abs),
+        exists: true,
+        dangling: false,
+        invalid: false,
+        missing: false,
+      };
+    } catch (err) {
+      if (!isMissingError(err)) return invalidCanonical(abs);
+    }
   }
 
-  const tail = [];
-  let current = abs;
-  for (;;) {
+  let root = initial.root;
+  let current = root;
+  const pending = initial.components;
+  let missing = false;
+  let dangling = false;
+
+  while (pending.length > 0) {
+    const component = pending.shift();
+    if (component.length === 0 || component === ".") continue;
+    if (component === "..") {
+      current = current === root ? root : dirname(current);
+      continue;
+    }
+
+    const candidate = join(current, component);
     let st;
     try {
       // lstat, not existsSync: a dangling link still exists as a directory
       // entry and must not be mistaken for an absent path component.
-      st = lstatSync(current);
+      st = lstatSync(candidate);
     } catch (err) {
       if (!isMissingError(err)) return invalidCanonical(abs);
-      const parent = dirname(current);
-      if (parent === current) return invalidCanonical(abs);
-      tail.unshift(basename(current));
-      current = parent;
+      missing = true;
+      current = candidate;
       continue;
     }
 
     if (st.isSymbolicLink()) {
+      state.hops += 1;
+      if (state.hops > MAX_SYMLINK_HOPS) return invalidCanonical(abs);
       let raw;
       try {
-        raw = readlinkSync(current);
+        raw = readlinkSync(candidate);
       } catch {
         return invalidCanonical(abs);
       }
-      const target = resolve(dirname(current), raw);
-      const resolved = canonicalize(target, seen, hops + 1);
-      const path = joinTail(resolved.path, tail);
-      if (resolved.invalid || resolved.dangling || !resolved.exists) {
-        return {
-          path,
-          exists: false,
-          dangling: true,
-          invalid: resolved.invalid,
-        };
+      if (raw.length === 0) return invalidCanonical(abs);
+      // Do not use resolve/join here: raw target components, including ..,
+      // must reach the recursive kernel-order walk unchanged.
+      const target = isAbsolute(raw) ? raw : `${current}${sep}${raw}`;
+      const resolved = canonicalize(target, state);
+      if (resolved.invalid) return invalidCanonical(abs);
+      if (resolved.dangling || resolved.missing || !resolved.exists) {
+        // The link itself is dangling even if a following .. happens to land
+        // on an existing directory.
+        dangling = true;
       }
-      if (tail.length > 0) {
+      if (pending.length > 0 && resolved.exists) {
         try {
           if (!statSync(resolved.path).isDirectory()) {
-            return invalidCanonical(path);
+            // A regular-file component is invalid, but not a dangling
+            // symlink. The public policy-path compatibility wrapper uses
+            // that distinction for its historical error fallback.
+            return invalidCanonical(abs, true);
           }
         } catch {
-          return invalidCanonical(path);
+          return invalidCanonical(abs);
         }
       }
-      return {
-        path,
-        exists: tail.length === 0,
-        dangling: false,
-        invalid: false,
-      };
+      current = resolved.path;
+      root = parse(current).root;
+      continue;
     }
 
-    if (tail.length > 0 && !st.isDirectory()) return invalidCanonical(abs);
-    let real;
-    try {
-      real = realpathSync(current);
-    } catch {
-      return invalidCanonical(abs);
+    // A following component (including . or ..) requires this component to
+    // be a directory, just as the kernel requires it.
+    if (pending.length > 0 && !st.isDirectory()) {
+      return invalidCanonical(abs, true);
     }
-    return {
-      path: joinTail(real, tail),
-      exists: tail.length === 0,
-      dangling: false,
-      invalid: false,
-    };
+    current = candidate;
   }
+
+  let exists = false;
+  try {
+    statSync(current);
+    exists = true;
+  } catch (err) {
+    if (!isMissingError(err)) return invalidCanonical(abs);
+  }
+  return {
+    path: current,
+    exists: exists && !dangling,
+    dangling,
+    invalid: false,
+    missing,
+  };
 }
 
-/**
- * Canonicalize an existing or not-yet-created path, including symlinked
- * ancestors. The returned `dangling` flag is true for broken links and link
- * loops; `invalid` also covers unreadable/non-directory path components.
- * This is shared by the atomic writer, workflow storage, and trust resolution.
- */
-export function canonicalizePath(value) {
+function canonicalizeInput(value, absoluteOnly) {
   if (typeof value !== "string" || value.length === 0) {
     return invalidCanonical(resolve(String(value ?? "")));
   }
   try {
-    return canonicalize(resolve(value), new Set(), 0);
+    const absolute = absoluteOnly ? value : absoluteRaw(value);
+    if (absoluteOnly && !isAbsolute(absolute)) {
+      return invalidCanonical(resolve(value));
+    }
+    const canonical = canonicalize(absolute, { hops: 0 });
+    return absoluteOnly ? canonical : publicCanonical(canonical);
   } catch {
-    return invalidCanonical(resolve(value));
+    return invalidCanonical(absoluteRaw(value));
   }
+}
+
+/**
+ * Canonicalize an existing or not-yet-created absolute path in kernel order.
+ * The returned metadata retains missing-path and dangling-symlink distinctions
+ * for atomic writers and trust resolution.
+ */
+export function canonicalizeAbsolutePath(value) {
+  return canonicalizeInput(value, true);
+}
+
+/**
+ * Canonicalize an existing or not-yet-created path, including symlinked
+ * ancestors. Raw `..` components are processed only after preceding symlinks
+ * have been resolved. The returned `dangling` flag is true for broken links
+ * and link loops; `invalid` also covers unreadable/non-directory components.
+ * This is shared by the atomic writer, workflow storage, and trust resolution.
+ */
+export function canonicalizePath(value) {
+  return canonicalizeInput(value, false);
 }
 
 /** True when candidate is root or one of its descendants (canonical paths). */
@@ -536,7 +616,10 @@ function rollbackAtomicDestination(
 
 function atomicWrite(path, buf, options) {
   const opts = options && typeof options === "object" ? options : {};
-  const abs = resolve(path);
+  // Keep raw .. components until ensureParent/canonicalizePath has followed
+  // every preceding symlink. resolve(path) here would collapse link/.. too
+  // early and write into the lexical repo instead of the link target's parent.
+  const abs = absoluteRaw(path);
   const base = basename(abs);
   if (!base || base === "." || base === "..") {
     throw new Error(`invalid atomic write destination: ${path}`);

@@ -1,5 +1,11 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,6 +19,9 @@ import {
   __getOutlineCacheStore,
   __touchOutlineCacheEntry,
   __outlineCachePutForTests,
+  SESSION_EVENT_TEXT_MAX_CHARS,
+  SESSION_OUTLINE_TEXT_MAX_CHARS,
+  SESSION_OUTLINE_CACHE_MAX_TEXT_CHARS,
   type SessionOutline,
 } from "./session-history.ts";
 import { fileFreshnessKey } from "./freshness.mjs";
@@ -21,7 +30,19 @@ import { fileFreshnessKey } from "./freshness.mjs";
 // readFileSync calls the way the (destructured) import in session-history.ts
 // sees them. A module mock with a runtime counter is the only seam (node:fs
 // exports are not spy-able in-place).
-const fsMockState = { readFileSyncCalls: 0 };
+const fsMockState = {
+  readFileSyncCalls: 0,
+  readdirSyncCalls: 0,
+  statSyncCalls: 0,
+  lstatSyncCalls: 0,
+  readFileAsyncCalls: 0,
+  readdirAsyncCalls: 0,
+  statAsyncCalls: 0,
+  lstatAsyncCalls: 0,
+  afterStatSync: undefined as ((path: string) => void) | undefined,
+  afterLstatAsync: undefined as
+    ((path: string) => void | Promise<void>) | undefined,
+};
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
@@ -29,6 +50,45 @@ vi.mock("node:fs", async (importOriginal) => {
     readFileSync: (...args: Parameters<typeof actual.readFileSync>) => {
       fsMockState.readFileSyncCalls += 1;
       return actual.readFileSync(...args);
+    },
+    readdirSync: (...args: Parameters<typeof actual.readdirSync>) => {
+      fsMockState.readdirSyncCalls += 1;
+      return actual.readdirSync(...args);
+    },
+    statSync: (...args: Parameters<typeof actual.statSync>) => {
+      fsMockState.statSyncCalls += 1;
+      const result = actual.statSync(...args);
+      fsMockState.afterStatSync?.(String(args[0]));
+      return result;
+    },
+    lstatSync: (...args: Parameters<typeof actual.lstatSync>) => {
+      fsMockState.lstatSyncCalls += 1;
+      return actual.lstatSync(...args);
+    },
+  };
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    readFile: (...args: Parameters<typeof actual.readFile>) => {
+      fsMockState.readFileAsyncCalls += 1;
+      return actual.readFile(...args);
+    },
+    readdir: (...args: Parameters<typeof actual.readdir>) => {
+      fsMockState.readdirAsyncCalls += 1;
+      return actual.readdir(...args);
+    },
+    stat: (...args: Parameters<typeof actual.stat>) => {
+      fsMockState.statAsyncCalls += 1;
+      return actual.stat(...args);
+    },
+    lstat: async (...args: Parameters<typeof actual.lstat>) => {
+      fsMockState.lstatAsyncCalls += 1;
+      const result = await actual.lstat(...args);
+      await fsMockState.afterLstatAsync?.(String(args[0]));
+      return result;
     },
   };
 });
@@ -60,6 +120,30 @@ describe("session-history", () => {
     expect(parsed.project).toBe("demo");
     expect(parsed.turns.map((t) => t.role)).toContain("user");
     expect(parsed.turns.some((t) => t.toolName === "read")).toBe(true);
+  });
+
+  it("keeps public transcript parsing full-fidelity", () => {
+    const dir = mkdtempSync(join(tmpdir(), "lc-session-full-"));
+    const file = join(dir, "full.jsonl");
+    const text = `start:${"x".repeat(SESSION_EVENT_TEXT_MAX_CHARS + 1000)}:end`;
+    writeFileSync(file, JSON.stringify({ role: "user", content: text }) + "\n");
+    expect(parseSessionFile(file)?.turns[0].text).toBe(text);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("does not throw for malformed tool names on nonmatching queries", () => {
+    const session: SessionOutline = {
+      id: "malformed",
+      path: "/tmp/malformed.jsonl",
+      turns: [
+        {
+          role: "user",
+          text: "hello",
+          toolName: 7 as unknown as string,
+        },
+      ],
+    };
+    expect(() => lexicalSessionScore("missing", session)).not.toThrow();
   });
 
   it("discovers sessions and ranks lexical matches", () => {
@@ -167,6 +251,7 @@ describe("session-outline freshness cache", () => {
     root = mkdtempSync(join(tmpdir(), "lc-outline-cache-"));
     mkdirSync(sessionsDir(), { recursive: true });
     fsMockState.readFileSyncCalls = 0;
+    fsMockState.afterStatSync = undefined;
   });
 
   afterEach(() => {
@@ -199,6 +284,43 @@ describe("session-outline freshness cache", () => {
     const second = discoverSessions(root);
     expect(fsMockState.readFileSyncCalls).toBeGreaterThan(afterFirst);
     expect(second[0].turns[0].text).toBe("beta");
+  });
+
+  it("revalidates a cached outline when the file changes after the walk", () => {
+    const a = writeSession("a.jsonl", "alpha");
+    discoverSessions(root);
+    fsMockState.afterStatSync = (path) => {
+      if (path === a) {
+        writeFileSync(
+          a,
+          JSON.stringify({ role: "user", content: "beta" }) + "\n",
+        );
+      }
+    };
+    try {
+      const second = discoverSessions(root);
+      expect(second[0].turns[0].text).toBe("beta");
+    } finally {
+      fsMockState.afterStatSync = undefined;
+    }
+  });
+
+  it("invalidates cached outlines when a symlink target changes", () => {
+    const target = join(root, "target.jsonl");
+    const link = join(sessionsDir(), "linked.jsonl");
+    writeFileSync(
+      target,
+      JSON.stringify({ role: "user", content: "alpha" }) + "\n",
+    );
+    symlinkSync(target, link);
+    expect(discoverSessions(root)[0].turns[0].text).toBe("alpha");
+    // Settle the link-specific freshness key before changing the target.
+    discoverSessions(root);
+    writeFileSync(
+      target,
+      JSON.stringify({ role: "user", content: "beta with more text" }) + "\n",
+    );
+    expect(discoverSessions(root)[0].turns[0].text).toBe("beta with more text");
   });
 
   it("shares the cache across the sync and async discovery paths", async () => {
@@ -314,6 +436,59 @@ describe("session-outline freshness cache", () => {
     expect([...store.keys()]).toEqual(["b", "c", "a"]);
   });
 
+  it("rebuilds text accounting after same-size direct replacements", () => {
+    const store = __getOutlineCacheStore();
+    const chunk = "x".repeat(1024 * 1024);
+    const make = (text: string): SessionOutline => ({
+      id: "replacement",
+      path: "replacement",
+      turns: [{ role: "user", text }],
+    });
+    __outlineCachePutForTests("replace", "k", make("old"));
+    // Direct Map mutation is supported by the cross-instance test hook and
+    // must invalidate accounting even though Map.size does not change.
+    store.set("replace", { key: "k", outline: make(chunk) });
+    for (let i = 0; i < 9; i++) {
+      __outlineCachePutForTests(`new-${i}`, "k", make(chunk), false);
+    }
+    const retained = [...store.values()].reduce(
+      (sum, entry) =>
+        sum + entry.outline.turns.reduce((n, turn) => n + turn.text.length, 0),
+      0,
+    );
+    expect(retained).toBeLessThanOrEqual(SESSION_OUTLINE_CACHE_MAX_TEXT_CHARS);
+    expect(store.has("new-8")).toBe(true);
+  });
+
+  it("bounds outlines inserted through the cache seed hook", () => {
+    const store = __getOutlineCacheStore();
+    const chunk = "z".repeat(1024 * 1024);
+    __outlineCachePutForTests("bounded-seed", "k", {
+      id: "bounded-seed",
+      path: "bounded-seed",
+      turns: [{ role: "user", text: chunk }],
+    });
+    const text = store.get("bounded-seed")?.outline.turns[0].text;
+    expect(text).toHaveLength(SESSION_EVENT_TEXT_MAX_CHARS);
+    expect(text).toBe("z".repeat(SESSION_EVENT_TEXT_MAX_CHARS));
+  });
+
+  it("evicts all overflow when the exposed store was seeded beyond capacity", () => {
+    const store = __getOutlineCacheStore();
+    const make = (n: number): SessionOutline => ({
+      id: `over-${n}`,
+      path: `over-${n}`,
+      turns: [],
+    });
+    for (let i = 0; i <= OUTLINE_CACHE_MAX; i++) {
+      store.set(`over-${i}`, { key: "k", outline: make(i) });
+    }
+    expect(store.size).toBe(OUTLINE_CACHE_MAX + 1);
+    __outlineCachePutForTests("overflow-new", "k", make(9999));
+    expect(store.size).toBe(OUTLINE_CACHE_MAX);
+    expect(store.has("overflow-new")).toBe(true);
+  });
+
   it("clearSessionOutlineCache() forces a re-parse", () => {
     writeSession("a.jsonl", "alpha");
     discoverSessions(root);
@@ -418,5 +593,174 @@ describe("session outline cache: globalThis cross-instance dedup", () => {
     expect(
       (globalThis as Record<string, unknown>)[OUTLINE_CACHE_GLOBAL_KEY],
     ).toBe(store);
+  });
+});
+
+describe("session-history retention and async I/O regressions", () => {
+  let root: string;
+
+  beforeEach(() => {
+    clearSessionOutlineCache();
+    root = mkdtempSync(join(tmpdir(), "lc-session-retention-"));
+    fsMockState.afterLstatAsync = undefined;
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    clearSessionOutlineCache();
+  });
+
+  it("retains only bounded event and outline text from a 32 MiB event", () => {
+    const sessions = join(root, "sessions");
+    mkdirSync(sessions, { recursive: true });
+    const file = join(sessions, "huge.jsonl");
+    const huge = "x".repeat(32 * 1024 * 1024);
+    writeFileSync(file, JSON.stringify({ role: "user", content: huge }) + "\n");
+    const outlines = discoverSessions(root);
+    expect(outlines).toHaveLength(1);
+    const parsed = outlines[0];
+    expect(parsed.turns).toHaveLength(1);
+    expect(parsed.turns[0].text).toHaveLength(SESSION_EVENT_TEXT_MAX_CHARS);
+    expect(parsed.turns[0].text).toBe("x".repeat(SESSION_EVENT_TEXT_MAX_CHARS));
+    // The cached outline, not just the temporary parser result, is bounded.
+    expect(
+      __getOutlineCacheStore().get(file)?.outline.turns[0].text,
+    ).toHaveLength(SESSION_EVENT_TEXT_MAX_CHARS);
+    // Bounding text does not make the outline unusable for search/snippets.
+    const rows = searchSessions("x", outlines, process.cwd(), 5);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].snippet).toContain("user:");
+  });
+
+  it("bounds full-fidelity outlines seeded into the shared cache", () => {
+    const sessions = join(root, "sessions");
+    mkdirSync(sessions, { recursive: true });
+    const file = join(sessions, "seeded-full.jsonl");
+    const text = "y".repeat(SESSION_EVENT_TEXT_MAX_CHARS * 2 + 100);
+    writeFileSync(file, JSON.stringify({ role: "user", content: text }) + "\n");
+    const full = parseSessionFile(file)!;
+    const key = fileFreshnessKey(file);
+    expect(key).not.toBeNull();
+    __getOutlineCacheStore().set(file, { key: key!, outline: full });
+    const [outline] = discoverSessions(root);
+    expect(outline.turns[0].text).toHaveLength(SESSION_EVENT_TEXT_MAX_CHARS);
+    expect(outline.turns[0].text).toBe(
+      "y".repeat(SESSION_EVENT_TEXT_MAX_CHARS),
+    );
+  });
+
+  it("bounds aggregate outline text while retaining recent turns", () => {
+    const sessions = join(root, "sessions");
+    mkdirSync(sessions, { recursive: true });
+    const file = join(sessions, "many.jsonl");
+    const lines: string[] = [];
+    for (let i = 0; i < 40; i++) {
+      lines.push(
+        JSON.stringify({ role: "user", content: `${i}:` + "x".repeat(4096) }),
+      );
+    }
+    writeFileSync(file, lines.join("\n") + "\n");
+    const [parsed] = discoverSessions(root);
+    expect(parsed).toBeDefined();
+    const retained = parsed.turns.reduce((n, turn) => n + turn.text.length, 0);
+    expect(retained).toBeLessThanOrEqual(SESSION_OUTLINE_TEXT_MAX_CHARS);
+    expect(parsed.turns.at(-1)?.text.length).toBeGreaterThan(0);
+  });
+
+  it("evicts outlines when the aggregate retained-text budget is exceeded", () => {
+    const store = __getOutlineCacheStore();
+    const chunk = "x".repeat(1024 * 1024);
+    for (let i = 0; i < 9; i++) {
+      __outlineCachePutForTests(
+        `large-${i}`,
+        "k",
+        {
+          id: `large-${i}`,
+          path: `large-${i}`,
+          turns: [{ role: "user", text: chunk }],
+        },
+        false,
+      );
+    }
+    const retained = [...store.values()].reduce(
+      (sum, entry) =>
+        sum + entry.outline.turns.reduce((n, turn) => n + turn.text.length, 0),
+      0,
+    );
+    expect(retained).toBeLessThanOrEqual(SESSION_OUTLINE_CACHE_MAX_TEXT_CHARS);
+    expect(store.has("large-0")).toBe(false);
+    expect(store.has("large-8")).toBe(true);
+  });
+
+  it("revalidates async freshness when a file changes during lstat", async () => {
+    const sessions = join(root, "sessions");
+    mkdirSync(sessions, { recursive: true });
+    const file = join(sessions, "race.jsonl");
+    writeFileSync(
+      file,
+      JSON.stringify({ role: "user", content: "alpha" }) + "\n",
+    );
+    await discoverSessionsAsync(root);
+    let mutate = true;
+    fsMockState.afterLstatAsync = () => {
+      if (mutate) {
+        mutate = false;
+        writeFileSync(
+          file,
+          JSON.stringify({ role: "user", content: "beta" }) + "\n",
+        );
+      }
+    };
+    try {
+      const changed = await discoverSessionsAsync(root);
+      expect(changed[0].turns[0].text).toBe("beta");
+    } finally {
+      fsMockState.afterLstatAsync = undefined;
+    }
+  });
+
+  it("uses asynchronous walking/freshness and invalidates async cache hits", async () => {
+    const sessions = join(root, "sessions", "project");
+    mkdirSync(sessions, { recursive: true });
+    const file = join(sessions, "a.jsonl");
+    writeFileSync(
+      file,
+      JSON.stringify({ role: "user", content: "async walk" }) + "\n",
+    );
+    fsMockState.readFileSyncCalls = 0;
+    fsMockState.readdirSyncCalls = 0;
+    fsMockState.statSyncCalls = 0;
+    fsMockState.lstatSyncCalls = 0;
+    fsMockState.readFileAsyncCalls = 0;
+    fsMockState.readdirAsyncCalls = 0;
+    fsMockState.statAsyncCalls = 0;
+    fsMockState.lstatAsyncCalls = 0;
+
+    const first = await discoverSessionsAsync(root);
+    expect(first).toHaveLength(1);
+    const firstReads = fsMockState.readFileAsyncCalls;
+    expect(firstReads).toBeGreaterThan(0);
+
+    const second = await discoverSessionsAsync(root);
+    expect(second[0]).toBe(first[0]);
+    expect(fsMockState.readFileAsyncCalls).toBe(firstReads);
+    expect(fsMockState.readdirAsyncCalls).toBeGreaterThan(0);
+    expect(fsMockState.statAsyncCalls).toBeGreaterThan(0);
+    expect(fsMockState.lstatAsyncCalls).toBeGreaterThan(0);
+
+    writeFileSync(
+      file,
+      JSON.stringify({
+        role: "user",
+        content: "async beta with more text",
+      }) + "\n",
+    );
+    const changed = await discoverSessionsAsync(root);
+    expect(changed[0].turns[0].text).toBe("async beta with more text");
+    expect(fsMockState.readFileAsyncCalls).toBeGreaterThan(firstReads);
+    expect(fsMockState.readFileSyncCalls).toBe(0);
+    expect(fsMockState.readdirSyncCalls).toBe(0);
+    expect(fsMockState.statSyncCalls).toBe(0);
+    expect(fsMockState.lstatSyncCalls).toBe(0);
   });
 });

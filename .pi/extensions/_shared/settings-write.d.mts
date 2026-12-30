@@ -10,6 +10,12 @@
 // launcher (bin/launcher-internal.mjs) can import it natively and the jiti-
 // loaded TS extensions can import it with these types.
 
+import type { AtomicWriteOptions } from "./atomic-write.mjs";
+export type {
+  AtomicWriteGuardPaths,
+  AtomicWriteOptions,
+} from "./atomic-write.mjs";
+
 export interface SettingsLockOptions {
   /** proper-lockfile `stale` (ms). Default 30000. */
   staleMs?: number;
@@ -65,7 +71,11 @@ export function acquireSettingsLock(
  * atomic-write.mjs (the shared lock-free implementation, which also backs
  * the launcher's update-check cache writer).
  */
-export function atomicWriteJson(path: string, value: unknown): void;
+export function atomicWriteJson(
+  path: string,
+  value: unknown,
+  options?: AtomicWriteOptions,
+): void;
 
 /**
  * Atomically write `text` verbatim to `path` (0o600 temp + rename,
@@ -74,7 +84,11 @@ export function atomicWriteJson(path: string, value: unknown): void;
  * must never observe a torn half-write. Synchronous; throws on failure
  * (best-effort callers wrap in try/catch). Re-exported from atomic-write.mjs.
  */
-export function atomicWriteText(path: string, text: string): void;
+export function atomicWriteText(
+  path: string,
+  text: string | Buffer,
+  options?: AtomicWriteOptions,
+): void;
 
 export interface SettingsFileUpdateResult {
   ok: boolean;

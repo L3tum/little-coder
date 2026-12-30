@@ -1,7 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import setupWriteGuard from "./index.ts";
 import { normalizeWritePath } from "../_shared/normalize-write-path.ts";
 
@@ -164,5 +171,34 @@ describe("write-guard tool_call interceptor", () => {
       ctx,
     );
     expect(result).toBeUndefined();
+  });
+
+  it("does not prefix a relative ctx cwd twice", async () => {
+    const handler = getToolCallHandler();
+    const input: any = { path: "relative-fresh.md", content: "new" };
+    const result = await handler(
+      { toolName: "write", input },
+      makeCtx(relative(process.cwd(), dir)),
+    );
+    expect(result).toBeUndefined();
+    expect(input.path).toBe(join(dir, "relative-fresh.md"));
+  });
+
+  it("preserves symlink/.. kernel ordering when normalizing a write", async () => {
+    const handler = getToolCallHandler();
+    const ctx = makeCtx(dir);
+    const outside = mkdtempSync(join(tmpdir(), "wg-outside-"));
+    try {
+      mkdirSync(join(outside, "nested"));
+      symlinkSync(join(outside, "nested"), join(dir, "escape"), "dir");
+      const input: any = { path: "escape/../fresh.md", content: "new" };
+      const result = await handler({ toolName: "write", input }, ctx);
+      expect(result).toBeUndefined();
+      // Lexical join would incorrectly produce dir/fresh.md. The kernel
+      // follows escape first, then .., landing beside the outside/nested dir.
+      expect(input.path).toBe(join(outside, "fresh.md"));
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });

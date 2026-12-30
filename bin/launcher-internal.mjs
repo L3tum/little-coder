@@ -2,11 +2,20 @@
 // The launcher runs top-level code on import (preflight, FS access, await),
 // so we isolate these pure helpers into their own module.
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import {
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+  win32,
+} from "node:path";
 import { updateSettingsFile } from "../.pi/extensions/_shared/settings-write.mjs";
+import { resolveExtensionEntry as resolveSharedExtensionEntry } from "../.pi/extensions/_shared/delegation/runner-cli.js";
 
 // Re-exported for the launcher's pi-better-openai.json stamp (step 8), which
 // writes the same way as settings.json: locked + atomic + malformed-refusal.
@@ -29,42 +38,79 @@ export function readJson(path) {
   }
 }
 
-export function resolveExtensionEntry(resourcePath) {
-  if (!existsSync(resourcePath)) return null;
+function hasParentSegment(value) {
+  return value.split(/[\\/]/).includes("..");
+}
+
+function isAbsoluteResource(value) {
+  return (
+    isAbsolute(value) ||
+    win32.isAbsolute(value) ||
+    value.startsWith("/") ||
+    value.startsWith("\\")
+  );
+}
+
+function isInside(root, candidate) {
+  const rel = relative(root, candidate);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  );
+}
+
+function realRoot(path) {
   try {
-    if (!statSync(resourcePath).isDirectory()) return resourcePath;
-    for (const name of ["index.ts", "index.js", "index.mjs", "index.cjs"]) {
-      const candidate = join(resourcePath, name);
-      if (existsSync(candidate)) return candidate;
-    }
-    const pkg = readJson(join(resourcePath, "package.json"));
-    if (typeof pkg?.main === "string") {
-      const mainPath = resolve(resourcePath, pkg.main);
-      if (existsSync(mainPath)) return mainPath;
-    }
-    const codeFiles = readdirSync(resourcePath)
-      .filter((name) => /\.(?:[cm]?js|ts)$/.test(name))
-      .filter((name) => !name.endsWith(".d.ts"))
-      .sort();
-    if (codeFiles.length === 1) return join(resourcePath, codeFiles[0]);
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Return the canonical path only when the existing target stays in root. */
+function containedExistingPath(candidate, root) {
+  try {
+    if (!existsSync(candidate)) return null;
+    const rootReal = realpathSync(root);
+    const candidateReal = realpathSync(candidate);
+    return isInside(rootReal, candidateReal) ? candidateReal : null;
   } catch {
     return null;
   }
-  return resourcePath;
+}
+
+/**
+ * Shared with the subagent CLI so inherited directory entries use the same
+ * package-boundary and index/package.json.main rules.
+ */
+export function resolveExtensionEntry(resourcePath, packageRoot) {
+  return resolveSharedExtensionEntry(resourcePath, packageRoot);
 }
 
 export function addPiResources(args, flag, baseDir, resources) {
   if (!Array.isArray(resources)) return;
+  const baseReal = realRoot(baseDir);
   for (const resource of resources) {
     if (typeof resource !== "string" || resource.length === 0) continue;
-    const requestedPath = resolve(baseDir, resource);
-    // Directory-entry resolution (index.ts/package.json main/...) is only
-    // meaningful for --extension: a future --prompt-template/--theme caller
-    // must receive the exact file path it asked for, not a resolved entry.
-    const resolvedPath =
-      flag === "--extension"
-        ? resolveExtensionEntry(requestedPath)
-        : requestedPath;
+    const requestedPath = isAbsoluteResource(resource)
+      ? resource
+      : resolve(baseReal, resource);
+    if (isAbsoluteResource(resource) || hasParentSegment(resource)) {
+      console.warn(
+        `little-coder: skipping missing ${flag.slice(2)} resource ${requestedPath}`,
+      );
+      continue;
+    }
+    const containedPath = resolve(baseReal, resource);
+    if (!isInside(baseReal, containedPath)) {
+      console.warn(
+        `little-coder: skipping missing ${flag.slice(2)} resource ${containedPath}`,
+      );
+      continue;
+    }
+    // Directory-entry resolution (index.ts/package.json main/...) is the
+    // extension path used by bundled pi manifests.
+    const resolvedPath = resolveExtensionEntry(containedPath, baseReal);
     if (!resolvedPath || !existsSync(resolvedPath)) {
       console.warn(
         `little-coder: skipping missing ${flag.slice(2)} resource ${requestedPath}`,
@@ -89,16 +135,29 @@ export function bundledPackageArgs(pkgJson, opts = {}) {
     );
   }
 
+  const pkgRootReal = realRoot(pkgRoot);
   for (const packageName of packageNames) {
     if (typeof packageName !== "string" || packageName.length === 0) continue;
+    if (
+      isAbsoluteResource(packageName) ||
+      hasParentSegment(packageName) ||
+      packageName.includes("\\")
+    ) {
+      continue;
+    }
     if (subagentMode && packageName === "pi-ask-user") continue;
     const pkgJsonPath = join(
-      pkgRoot,
+      pkgRootReal,
       "node_modules",
       ...packageName.split("/"),
       "package.json",
     );
-    const depPkgJson = readJson(pkgJsonPath);
+    const depRoot = dirname(pkgJsonPath);
+    const canonicalPkgJson = containedExistingPath(
+      pkgJsonPath,
+      realRoot(depRoot),
+    );
+    const depPkgJson = canonicalPkgJson ? readJson(canonicalPkgJson) : null;
     if (!depPkgJson) {
       // Missing/corrupt package.json for a declared bundled package. This
       // used to be a silent skip; with the vendored planner load-bearing
@@ -112,8 +171,12 @@ export function bundledPackageArgs(pkgJson, opts = {}) {
     }
     const manifest = depPkgJson.pi;
     if (!manifest || typeof manifest !== "object") continue;
-    const depRoot = dirname(pkgJsonPath);
-    addPiResources(args, "--extension", depRoot, manifest.extensions);
+    addPiResources(
+      args,
+      "--extension",
+      dirname(canonicalPkgJson),
+      manifest.extensions,
+    );
   }
 
   return args;

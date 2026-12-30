@@ -55,10 +55,13 @@ describe("resolveSessionAffinity", () => {
   });
   it("env kill switch beats an explicit header list", () => {
     expect(
-      resolveSessionAffinity({
-        LITTLE_CODER_SESSION_AFFINITY: "off",
-        LITTLE_CODER_SESSION_ID_HEADERS: "a,b",
-      }).enabled,
+      resolveSessionAffinity(
+        {
+          LITTLE_CODER_SESSION_AFFINITY: "off",
+          LITTLE_CODER_SESSION_ID_HEADERS: "a,b",
+        },
+        undefined,
+      ).enabled,
     ).toBe(false);
   });
   it("env header list beats settings", () => {
@@ -170,7 +173,7 @@ describe("registered before_provider_headers handler", () => {
     headers: Record<string, string | null>,
     sessionId: string | undefined,
   ) {
-    const handler = handlers.get("before_provider_headers")[0];
+    const handler = handlers.get("before_provider_headers")![0];
     await handler(
       { type: "before_provider_headers", headers },
       makeCtx(sessionId),
@@ -268,7 +271,7 @@ describe("registered before_provider_headers handler", () => {
 
   it("a throwing sessionManager never crashes the request", async () => {
     extension(pi);
-    const handler = handlers.get("before_provider_headers")[0];
+    const handler = handlers.get("before_provider_headers")![0];
     const ctx = {
       cwd,
       sessionManager: {

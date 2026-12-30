@@ -27,9 +27,12 @@ import { type Diagnostic } from "vscode-languageserver-protocol";
 import {
   LSP_SERVERS,
   formatDiagnostic,
+  canonicalLspPath,
   getOrCreateManager,
+  isLspProjectTrusted,
   shutdownManager,
 } from "./lsp-core.js";
+import { extractLspFiles } from "./lsp-authorization.js";
 import registerLspTool from "./lsp-tool.js";
 
 type HookScope = "session" | "global";
@@ -345,7 +348,9 @@ export default function (pi: ExtensionAPI) {
   }
 
   function normalizeFilePath(filePath: string, cwd: string): string {
-    return path.isAbsolute(filePath) ? filePath : path.resolve(cwd, filePath);
+    // Preserve link/.. ordering and reject an unreadable path instead of
+    // accidentally normalizing it to a different workspace file.
+    return canonicalLspPath(cwd, filePath) ?? "\0";
   }
 
   pi.registerMessageRenderer("lsp-diagnostics", (message, options, theme) => {
@@ -393,28 +398,13 @@ export default function (pi: ExtensionAPI) {
     return absPath;
   }
 
-  function extractLspFiles(input: Record<string, unknown>): string[] {
-    const files: string[] = [];
-
-    if (typeof input.file === "string") files.push(input.file);
-    if (Array.isArray(input.files)) {
-      for (const item of input.files) {
-        if (typeof item === "string") files.push(item);
-      }
-    }
-
-    return files;
-  }
-
   function buildDiagnosticsOutput(
     filePath: string,
     diagnostics: Diagnostic[],
     cwd: string,
     includeFileHeader: boolean,
   ): { notification: string; errorCount: number; output: string } {
-    const absPath = path.isAbsolute(filePath)
-      ? filePath
-      : path.resolve(cwd, filePath);
+    const absPath = normalizeFilePath(filePath, cwd);
     const relativePath = path.relative(cwd, absPath);
     const errorCount = diagnostics.filter((e) => e.severity === 1).length;
 
@@ -587,14 +577,20 @@ export default function (pi: ExtensionAPI) {
     updateLspStatus();
 
     if (hookMode === "disabled") return;
+    // Project-controlled executables (notably the preferred local
+    // typescript-language-server) must not be started by startup warmup in
+    // an untrusted repository. On-demand LSP calls can still explicitly
+    // approve a root after the user confirms.
+    const workspace = canonicalLspPath(process.cwd(), ctx.cwd);
+    if (!workspace || !isLspProjectTrusted(workspace)) return;
 
-    const manager = getOrCreateManager(ctx.cwd);
+    const manager = getOrCreateManager(workspace);
 
     for (const [marker, ext] of Object.entries(WARMUP_MAP)) {
-      if (fs.existsSync(path.join(ctx.cwd, marker))) {
+      if (fs.existsSync(path.join(workspace, marker))) {
         setActivity("loading");
         manager
-          .getClientsForFile(path.join(ctx.cwd, `dummy${ext}`))
+          .getClientsForFile(path.join(workspace, `dummy${ext}`))
           .then((clients) => {
             if (clients.length > 0) {
               const cfg = LSP_SERVERS.find((s) => s.extensions.includes(ext));
@@ -636,9 +632,13 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_call", async (event, ctx) => {
+    const rawEvent = event as typeof event & {
+      args?: Record<string, unknown>;
+    };
+    const rawInput = rawEvent.input ?? rawEvent.args;
     const input =
-      event.input && typeof event.input === "object"
-        ? (event.input as Record<string, unknown>)
+      rawInput && typeof rawInput === "object"
+        ? (rawInput as Record<string, unknown>)
         : {};
 
     if (event.toolName === "lsp") {

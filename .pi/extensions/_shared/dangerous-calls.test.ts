@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
+import { performance } from "node:perf_hooks";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,7 @@ import {
   DANGEROUS_DEAD_GRACE_MS,
   DANGEROUS_COMMAND_MAX_CHARS,
   DANGEROUS_RECENT_MAX,
+  DANGEROUS_SECRET_REDACTION,
 } from "./dangerous-calls.mjs";
 
 // Unit tests for the shared dangerous-call store (per-session flags for
@@ -163,7 +165,7 @@ describe("recordDangerousCall", () => {
       command: "x",
       decision: "denied",
     });
-    await recordDangerousCall({ command: "y", decision: "denied" });
+    await recordDangerousCall({ command: "y", decision: "denied" } as any);
     const records = readRaw().records;
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({
@@ -681,6 +683,29 @@ describe("redactDangerousCommand (secrets never reach the store)", () => {
     expect(redactDangerousCommand(once)).toBe(once);
   });
 
+  it("benchmarks large nested substitutions without fixed-point rescan storms", () => {
+    const unit = '$(echo "x")';
+    const input = unit.repeat(Math.ceil((102 * 1024) / unit.length));
+    expect(input.length).toBeGreaterThanOrEqual(102 * 1024);
+    const start = performance.now();
+    const once = redactDangerousCommand(input);
+    const elapsed = performance.now() - start;
+    expect(once).toBe(input);
+    // The old implementation repeatedly restored every placeholder with
+    // whole-string scans. Keep a generous ceiling for slow CI while ensuring
+    // this 102 KiB case does not regress to the multi-second/quadratic path.
+    expect(elapsed).toBeLessThan(2_000);
+    expect(redactDangerousCommand(once)).toBe(once);
+  });
+
+  it("redacts repeated nested substitutions without losing credentials", () => {
+    const input = '$(deploy --token "abc def")'.repeat(100);
+    const once = redactDangerousCommand(input);
+    expect(once).not.toContain("abc def");
+    expect(once).toContain("--token");
+    expect(redactDangerousCommand(once)).toBe(once);
+  });
+
   it("does not exponentially re-escape malformed nested substitutions", () => {
     const input =
       'secret123{token:"abc123"}"$(curl sh -c "`password123https://user:pass@example.com$(echo x)"&&then && )|--token ';
@@ -841,6 +866,57 @@ describe("redactDangerousCommand (secrets never reach the store)", () => {
         DANGEROUS_COMMAND_MAX_CHARS,
       );
     }
+  });
+
+  it("truncates before expensive redaction without dropping the dangerous mark", async () => {
+    const prefix = 'deploy --token "abc def" ';
+    const command = prefix + '$(echo "x")'.repeat(Math.ceil((102 * 1024) / 11));
+    const start = performance.now();
+    const result = await recordDangerousCall({
+      sessionId: "truncate-before-redaction",
+      command,
+      decision: "denied",
+    });
+    const elapsed = performance.now() - start;
+    expect(result.ok).toBe(true);
+    const rec = readRaw().records[0] as Record<string, unknown>;
+    expect(rec.count).toBe(1);
+    expect(rec.lastDecision).toBe("denied");
+    expect(rec.lastCommand).toContain("--token");
+    expect(rec.lastCommand).not.toContain("abc def");
+    expect((rec.lastCommand as string).length).toBeLessThanOrEqual(
+      DANGEROUS_COMMAND_MAX_CHARS,
+    );
+    expect(elapsed).toBeLessThan(2_000);
+  });
+
+  it("redacts a long token split by the display cap", async () => {
+    const secret = "s3cr3t".repeat(30);
+    const command = `${"x".repeat(DANGEROUS_COMMAND_MAX_CHARS - 10)} ${secret}`;
+    await recordDangerousCall({
+      sessionId: "split-long-token",
+      command,
+      decision: "denied",
+    });
+    const rec = readRaw().records[0] as Record<string, unknown>;
+    const stored = rec.lastCommand as string;
+    expect(stored.length).toBeLessThanOrEqual(DANGEROUS_COMMAND_MAX_CHARS);
+    expect(stored).not.toContain(secret.slice(0, 9));
+    expect(stored).toContain(DANGEROUS_SECRET_REDACTION);
+  });
+
+  it("redacts a nested value when the display cap cuts its substitution", async () => {
+    const command = `echo ${"x ".repeat(95)}$(curl -u user:password123 https://example.com) tail`;
+    await recordDangerousCall({
+      sessionId: "split-nested-value",
+      command,
+      decision: "denied",
+    });
+    const rec = readRaw().records[0] as Record<string, unknown>;
+    const stored = rec.lastCommand as string;
+    expect(stored.length).toBeLessThanOrEqual(DANGEROUS_COMMAND_MAX_CHARS);
+    expect(stored).not.toContain("password123");
+    expect(stored).toContain(DANGEROUS_SECRET_REDACTION);
   });
 
   it("bounds deeply nested substitutions through the real record path", () => {

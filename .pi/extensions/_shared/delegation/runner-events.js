@@ -33,6 +33,39 @@ function getSeenMessageSignatures(result) {
   return result.__seenMessageSignatures;
 }
 
+function getSeenJsonLineSignatures(result) {
+  if (
+    !Object.prototype.hasOwnProperty.call(result, "__seenJsonLineSignatures")
+  ) {
+    Object.defineProperty(result, "__seenJsonLineSignatures", {
+      value: new Set(),
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+  }
+  return result.__seenJsonLineSignatures;
+}
+
+function claimJsonLine(result, line) {
+  const lineSignatures = getSeenJsonLineSignatures(result);
+  const lineSignature = createHash("sha256").update(line).digest("hex");
+  if (lineSignatures.has(lineSignature)) return false;
+  // Keep this optimization bounded: a child with many unrelated events must
+  // not grow a second unbounded payload index alongside result.messages.
+  if (lineSignatures.size >= 128) {
+    lineSignatures.delete(lineSignatures.values().next().value);
+  }
+  lineSignatures.add(lineSignature);
+  return true;
+}
+
+// JSON.parse creates a fresh object for every wire event. Cache signatures
+// by object identity as well, so direct/reused finalization payloads (notably
+// agent_end.messages) do not repeatedly stringify and hash the same large
+// message. The Set on result remains the cross-event dedupe authority.
+const messageSignatureCache = new WeakMap();
+
 /**
  * Dedupe signature for an assistant message: SHA-256 over the message's
  * raw JSON, first 16 hex chars.
@@ -51,10 +84,19 @@ function getSeenMessageSignatures(result) {
  * turns/tokens on the cross-event case.)
  */
 function getMessageSignature(message) {
-  return createHash("sha256")
+  const cacheable =
+    (typeof message === "object" && message !== null) ||
+    typeof message === "function";
+  if (cacheable) {
+    const cached = messageSignatureCache.get(message);
+    if (cached) return cached;
+  }
+  const signature = createHash("sha256")
     .update(JSON.stringify(message))
     .digest("hex")
     .slice(0, 16);
+  if (cacheable) messageSignatureCache.set(message, signature);
+  return signature;
 }
 
 function updateAssistantMetadata(result, message) {
@@ -166,6 +208,12 @@ export function processPiEvent(event, result) {
 export function processPiJsonLine(line, result) {
   if (!line.trim()) return false;
 
+  // Finalization can be flushed more than once at agent-end/close boundaries.
+  // Remember a compact hash of each wire line, rather than retaining and
+  // re-parsing a potentially large payload on every flush. Different wrapper
+  // lines still go through the message-level dedupe below.
+  if (!claimJsonLine(result, line)) return false;
+
   let event;
   try {
     event = JSON.parse(line);
@@ -194,6 +242,7 @@ const CHILD_ABORT_EVENT_TYPES = new Set([
  */
 export function processPiAbortJsonLine(line, result) {
   if (!line.trim()) return false;
+  if (!claimJsonLine(result, line)) return false;
 
   let event;
   try {

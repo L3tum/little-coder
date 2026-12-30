@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Aider Polyglot runner for little-coder.
+"""Python-only Aider Polyglot scaffold for little-coder.
 
-Drives `pi --mode rpc` per exercise via benchmarks/rpc_client.py::PiRpc.
-Per-language transforms (xit-strip, @Disabled-strip, cpp CMakeLists
-named dirs, cargo --include-ignored, EXERCISM_RUN_ALL_TESTS) are copied
-verbatim from little-coder's original aider_polyglot.py — the only real
-change is that the agent call site uses PiRpc instead of agent.run().
+This scaffold currently implements only the Python descriptor.  It drives
+`pi --mode rpc` per exercise via benchmarks/rpc_client.py::PiRpc; the other
+language descriptors are intentionally not implemented yet.
 
 Usage:
-    python benchmarks/aider_polyglot.py              # full run, default model
+    python benchmarks/aider_polyglot.py              # full Python run, default model
     python benchmarks/aider_polyglot.py --language python
     python benchmarks/aider_polyglot.py --exercise hello-world --language python
     python benchmarks/aider_polyglot.py --model llamacpp/qwen3.5-9b
 """
+
 from __future__ import annotations
 
 import argparse
@@ -27,7 +26,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from rpc_client import PiRpc  # noqa: E402
+from rpc_client import PiRpc, atomic_write_json, atomic_write_text
 
 BENCHMARK_ROOT = Path.home() / "Documents" / "polyglot-benchmark"
 REPO_ROOT = Path(__file__).parent.parent
@@ -39,26 +38,36 @@ DEFAULT_MODEL = "llamacpp/qwen3.6-35b-a3b"
 # the whitepaper's Polyglot configuration (no Terminal-Bench shell proxy, no
 # GAIA-style Browser/Evidence).
 ALLOWED_TOOLS = [
-    "read", "Read",
-    "write", "Write",
-    "edit", "Edit",
-    "bash", "Bash",
-    "glob", "Glob",
-    "grep", "Grep",
-    "webfetch", "WebFetch",
+    "read",
+    "Read",
+    "write",
+    "Write",
+    "edit",
+    "Edit",
+    "bash",
+    "Bash",
+    "glob",
+    "Glob",
+    "grep",
+    "Grep",
+    "webfetch",
+    "WebFetch",
 ]
 
 
 # ── Per-language descriptors ──────────────────────────────────────────────
 #
-# Keep the structure identical to little-coder's aider_polyglot.py so the
-# transforms (smoke-tested over the full 225-exercise run that produced the
-# 78.67% headline) carry over unchanged.
+# This is explicitly a Python-only scaffold.  Keep the Python descriptor
+# structure compatible with the original runner while other languages are
+# added separately.
+
 
 def _copy_exercise(src: Path, dst: Path):
     """Copy exercise tree, excluding .meta/ (solutions live there)."""
+
     def _ignore(_dir, names):
         return [".meta"] if ".meta" in names else []
+
     shutil.copytree(src, dst, ignore=_ignore)
 
 
@@ -74,7 +83,10 @@ def _run_python(work: Path, timeout: int):
     try:
         r = subprocess.run(
             ["python3", "-m", "pytest", "-x", "-q"],
-            cwd=work, capture_output=True, text=True, timeout=timeout,
+            cwd=work,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
         return r.returncode == 0, (r.stdout + r.stderr)
     except subprocess.TimeoutExpired:
@@ -102,6 +114,7 @@ LANG_DESCRIPTORS = {
 
 # ── Result file helpers ────────────────────────────────────────────────────
 
+
 def _load_results() -> dict:
     if RESULTS_FILE.exists():
         try:
@@ -112,12 +125,11 @@ def _load_results() -> dict:
 
 
 def _save_results(data: dict):
-    tmp = RESULTS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.replace(RESULTS_FILE)
+    atomic_write_json(RESULTS_FILE, data)
 
 
 # ── Core loop ──────────────────────────────────────────────────────────────
+
 
 def _build_prompt(exercise_name: str, stub_paths, test_paths, syntax_hint: str) -> str:
     stubs_list = "\n".join(f"  - {p}" for p in stub_paths)
@@ -157,9 +169,14 @@ def _run_exercise(
         prompt = _build_prompt(ex_name, stubs, tests, desc["syntax_hint"])
 
         t0 = time.time()
-        with PiRpc(model=model, cwd=str(work), allowed_tools=ALLOWED_TOOLS,
-                   session_id=f"poly-{lang}-{ex_name}",
-                   env={"LITTLE_CODER_PERMISSION_MODE": "accept-all"}) as rpc:
+        r2 = None
+        with PiRpc(
+            model=model,
+            cwd=str(work),
+            allowed_tools=ALLOWED_TOOLS,
+            session_id=f"poly-{lang}-{ex_name}",
+            env={"LITTLE_CODER_PERMISSION_MODE": "accept-all"},
+        ) as rpc:
             r1 = rpc.prompt_and_collect(prompt, timeout=900)
             passed, out = desc["run_tests"](work, desc["timeout_s"])
             attempt = "pass_1" if passed else None
@@ -176,12 +193,14 @@ def _run_exercise(
                     attempt = "pass_2"
 
         elapsed = time.time() - t0
-        (log_dir / "final_output.txt").write_text(out)
+        atomic_write_text(log_dir / "final_output.txt", out)
         if verbose:
-            print(f"[{lang}/{ex_name}] {'PASS' if passed else 'FAIL'} in {elapsed:.1f}s on {attempt or 'fail'}")
+            print(
+                f"[{lang}/{ex_name}] {'PASS' if passed else 'FAIL'} in {elapsed:.1f}s on {attempt or 'fail'}"
+            )
 
         total_turns = r1.turn_count
-        if retry and r2:
+        if r2 is not None:
             total_turns += r2.turn_count
 
         return {
@@ -194,7 +213,11 @@ def _run_exercise(
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--language", default="python")
+    ap.add_argument(
+        "--language",
+        default="python",
+        help="Exercise language (this scaffold currently supports Python only)",
+    )
     ap.add_argument("--exercise", default=None, help="Run a single exercise")
     ap.add_argument("--exercises", type=int, default=0, help="Run first N exercises (0 = all)")
     ap.add_argument("--resume", action="store_true")
@@ -203,14 +226,18 @@ def main():
     args = ap.parse_args()
 
     results = _load_results() if args.resume else {"exercises": {}, "meta": {}}
-    results["meta"].update({
-        "model": args.model,
-        "started_at": datetime.datetime.now().isoformat(),
-    })
+    results["meta"].update(
+        {
+            "model": args.model,
+            "started_at": datetime.datetime.now().isoformat(),
+        }
+    )
 
     desc = LANG_DESCRIPTORS.get(args.language)
     if desc is None:
-        sys.exit(f"No descriptor for language '{args.language}'. Supported: {list(LANG_DESCRIPTORS)}")
+        sys.exit(
+            f"No descriptor for language '{args.language}'. Supported: {list(LANG_DESCRIPTORS)}"
+        )
 
     practice = desc["practice_dir"]
     if args.exercise:
@@ -218,24 +245,23 @@ def main():
     else:
         names = sorted(p.name for p in practice.iterdir() if p.is_dir())
         if args.exercises:
-            names = names[:args.exercises]
+            names = names[: args.exercises]
 
     for name in names:
         key = f"{args.language}/{name}"
         if args.resume and results["exercises"].get(key, {}).get("status") in ("pass_1", "pass_2"):
             continue
         r = _run_exercise(
-            args.language, name, args.model,
+            args.language,
+            name,
+            args.model,
             verbose=args.verbose,
             retry=not args.no_retry,
         )
         results["exercises"][key] = r
         _save_results(results)
 
-    print(json.dumps({
-        k: v["status"]
-        for k, v in results["exercises"].items()
-    }, indent=2))
+    print(json.dumps({k: v["status"] for k, v in results["exercises"].items()}, indent=2))
 
 
 if __name__ == "__main__":

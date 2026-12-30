@@ -56,7 +56,8 @@
 //
 // SEE: plans/pending-prompt-outbox.md
 
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { getAgentDir } from "./little-coder-settings.mjs";
@@ -88,6 +89,28 @@ export const PENDING_PROMPT_STATE_FILE = "little-coder-pending-prompts.json";
 export const PENDING_PROMPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
+ * Fleet snapshots are rebuilt at 1 Hz. Keep their wire payload bounded while
+ * the `{full: true}` recovery path still returns the complete prompt.
+ */
+export const PENDING_PROMPT_PREVIEW_CHARS = 4096;
+export const PENDING_PROMPT_FLEET_MAX_PROMPTS = 256;
+export const PENDING_PROMPT_FLEET_PREVIEW_CHARS = 256 * 1024;
+
+// The parsed-outbox cache is shared by jiti's per-extension module copies.
+// Large files are cached as previews only; full recovery re-reads them rather
+// than retaining an 8 MiB (or larger) prompt graph in the cache forever.
+const OUTBOX_CACHE_FULL_PROMPT_CHARS = 1024 * 1024;
+// An explicit full-recovery request may retain one bounded complete graph so
+// repeated recovery/list calls do not reparse it. The fleet's ordinary
+// preview-only path still uses the smaller implicit cache limit above.
+const OUTBOX_CACHE_FULL_PROMPT_CHARS_ON_FULL_REQUEST = 16 * 1024 * 1024;
+const OUTBOX_CACHE_MAX_FULL_ENTRIES = 2000;
+const OUTBOX_CACHE_MAX_PATHS = 32;
+const OUTBOX_CACHE_GLOBAL_KEY = "__littleCoderPendingPromptOutboxCache";
+const PENDING_PROMPT_TRUNCATION_SUFFIX =
+  "\n… [preview truncated; reopen the session in the TUI for the full prompt]";
+
+/**
  * One durable pending-prompt record.
  * @typedef {object} PendingPromptEntry
  * @property {string} id random entry id (clear target).
@@ -116,7 +139,11 @@ export function pendingPromptStatePath() {
   return join(getAgentDir(), PENDING_PROMPT_STATE_FILE);
 }
 
-/** Validate one entry object (reaping + callers). */
+/**
+ * Validate one entry object (reaping + callers).
+ * @param {any} e
+ * @returns {e is PendingPromptEntry}
+ */
 function isEntry(e) {
   return (
     e &&
@@ -133,18 +160,186 @@ function isEntry(e) {
 }
 
 /**
- * Lock-free snapshot read of the raw entries (the rename-based atomic
- * write in updateSettingsFile guarantees a consistent read). Malformed /
- * missing file → []. Never throws.
+ * Freshness key for the atomic-rename state file. Include ctime and inode as
+ * well as mtime/size: atomic replacement and same-size rewrites must not be
+ * hidden by a coarse timestamp.
+ * @param {string} path
+ * @returns {string|null}
+ */
+function pendingPromptFreshnessKey(path) {
+  try {
+    const st = lstatSync(path);
+    return `${st.mtimeMs}:${st.size}:${st.ctimeMs}:${st.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Async freshness twin used by the fleet's non-blocking read path. */
+async function pendingPromptFreshnessKeyAsync(path) {
+  try {
+    const st = await lstat(path);
+    return `${st.mtimeMs}:${st.size}:${st.ctimeMs}:${st.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+function outboxCacheStore() {
+  const g = globalThis;
+  let store = g[OUTBOX_CACHE_GLOBAL_KEY];
+  if (!(store instanceof Map)) {
+    store = new Map();
+    g[OUTBOX_CACHE_GLOBAL_KEY] = store;
+  }
+  return store;
+}
+
+function invalidatePendingPromptOutboxCache(path) {
+  outboxCacheStore().delete(path);
+}
+
+function copyStringPrefix(text) {
+  // V8 sliced strings can retain their parent's backing storage. Flatten the
+  // small prefix so a 4 KiB preview does not keep an 8 MiB prompt alive.
+  return text.split("").join("");
+}
+
+function previewPrompt(prompt) {
+  if (prompt.length <= PENDING_PROMPT_PREVIEW_CHARS) return prompt;
+  const keep = Math.max(
+    0,
+    PENDING_PROMPT_PREVIEW_CHARS - PENDING_PROMPT_TRUNCATION_SUFFIX.length,
+  );
+  return (
+    copyStringPrefix(prompt.slice(0, keep)) + PENDING_PROMPT_TRUNCATION_SUFFIX
+  );
+}
+
+/**
+ * Build the bounded fleet/recovery-preview view. Metadata for at most the
+ * fleet cap is retained, and the aggregate prompt budget prevents thousands
+ * of large records from becoming an 8 MiB snapshot again.
+ * @param {unknown[]} entries
+ * @returns {Array<PendingPromptEntry>}
+ */
+function makePreviewEntries(entries) {
+  const previews = [];
+  let chars = 0;
+  for (const entry of entries) {
+    if (!isEntry(entry)) continue;
+    let prompt = previewPrompt(entry.prompt);
+    const remaining = PENDING_PROMPT_FLEET_PREVIEW_CHARS - chars;
+    if (prompt.length > remaining) {
+      prompt =
+        remaining > 0 ? copyStringPrefix(prompt.slice(0, remaining)) : "";
+    }
+    previews.push(prompt === entry.prompt ? entry : { ...entry, prompt });
+    chars += prompt.length;
+  }
+  return previews;
+}
+
+/** Apply the fleet's entry-count cap after liveness filtering. */
+function boundFleetPreviewEntries(entries) {
+  if (entries.length <= PENDING_PROMPT_FLEET_MAX_PROMPTS) return entries;
+  return entries.slice(0, PENDING_PROMPT_FLEET_MAX_PROMPTS);
+}
+
+/** Whether the complete parsed entries are small enough to cache too. */
+function canCacheFullEntries(entries, maxPromptChars) {
+  if (entries.length > OUTBOX_CACHE_MAX_FULL_ENTRIES) return false;
+  let chars = 0;
+  for (const entry of entries) {
+    if (!isEntry(entry)) continue;
+    chars += entry.prompt.length;
+    if (chars > maxPromptChars) return false;
+  }
+  return true;
+}
+
+function cachePut(path, key, fullEntries, previewEntries) {
+  const cache = outboxCacheStore();
+  cache.delete(path);
+  cache.set(path, { key, fullEntries, previewEntries });
+  while (cache.size > OUTBOX_CACHE_MAX_PATHS) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+/** Return a fresh cached view, or undefined on a miss. */
+function cachedEntries(path, key, full) {
+  const cache = outboxCacheStore();
+  const hit = cache.get(path);
+  if (!hit || hit.key !== key) return undefined;
+  const cached = full ? hit.fullEntries : hit.previewEntries;
+  if (!cached) return undefined;
+  // Refresh the path LRU without copying the entry graph.
+  cache.delete(path);
+  cache.set(path, hit);
+  return cached;
+}
+
+/** Cache a parsed document and return the requested view. */
+function cacheParsedEntries(path, key, entries, full) {
+  const previewEntries = makePreviewEntries(entries);
+  const fullPromptChars = full
+    ? OUTBOX_CACHE_FULL_PROMPT_CHARS_ON_FULL_REQUEST
+    : OUTBOX_CACHE_FULL_PROMPT_CHARS;
+  const fullEntries = canCacheFullEntries(entries, fullPromptChars)
+    ? entries
+    : null;
+  cachePut(path, key, fullEntries, previewEntries);
+  return full ? entries : previewEntries;
+}
+
+/**
+ * Lock-free synchronous snapshot read. Unchanged files reuse the parsed
+ * preview (and, for small outboxes, complete) entries instead of reparsing
+ * the full JSON document. Malformed / missing file → []. Never throws.
+ * @param {{full?: boolean}} [opts] full=true retains complete prompt text
  * @returns {unknown[]}
  */
-function readEntries() {
+function readEntries({ full = false } = {}) {
+  const path = pendingPromptStatePath();
+  const key = pendingPromptFreshnessKey(path);
+  const cached = cachedEntries(path, key, full);
+  if (cached) return cached;
+
+  let entries;
   try {
-    const doc = JSON.parse(readFileSync(pendingPromptStatePath(), "utf-8"));
-    return doc && Array.isArray(doc.entries) ? doc.entries : [];
+    const doc = JSON.parse(readFileSync(path, "utf-8"));
+    entries = doc && Array.isArray(doc.entries) ? doc.entries : [];
   } catch {
+    outboxCacheStore().delete(path);
     return [];
   }
+  return cacheParsedEntries(path, key, entries, full);
+}
+
+/**
+ * Async twin of readEntries for the 1 Hz fleet path. Freshness checks use
+ * fs/promises; cache hits avoid both the file read and the JSON parse.
+ * @param {{full?: boolean}} [opts]
+ * @returns {Promise<unknown[]>}
+ */
+async function readEntriesAsync({ full = false } = {}) {
+  const path = pendingPromptStatePath();
+  const key = await pendingPromptFreshnessKeyAsync(path);
+  const cached = cachedEntries(path, key, full);
+  if (cached) return cached;
+
+  let entries;
+  try {
+    const doc = JSON.parse(readFileSync(path, "utf-8"));
+    entries = doc && Array.isArray(doc.entries) ? doc.entries : [];
+  } catch {
+    outboxCacheStore().delete(path);
+    return [];
+  }
+  return cacheParsedEntries(path, key, entries, full);
 }
 
 /**
@@ -293,30 +488,40 @@ export async function reapPendingPromptsAsync(entries, now = Date.now()) {
  */
 export async function recordPendingPrompt({ prompt, sessionFile }) {
   const id = randomBytes(4).toString("hex");
+  let path;
   try {
-    const res = await updateSettingsFile(
-      pendingPromptStatePath(),
-      async (doc) => {
-        // Async reap under the lock: the recycled-pid probe is non-blocking
-        // (updateSettingsFile settles an async mutate while the lock is
-        // held, so the read-modify-write stays atomic).
-        const entries = await reapPendingPromptsAsync(doc.entries);
-        const entry = {
-          id,
-          pid: process.pid,
-          prompt: typeof prompt === "string" ? prompt : "",
-          sessionFile:
-            typeof sessionFile === "string" && sessionFile ? sessionFile : null,
-          submittedAt: new Date().toISOString(),
-        };
-        doc.entries = [...entries.filter((e) => e.pid !== process.pid), entry];
-      },
-    );
+    path = pendingPromptStatePath();
+    const res = await updateSettingsFile(path, async (doc) => {
+      // Async reap under the lock: the recycled-pid probe is non-blocking
+      // (updateSettingsFile settles an async mutate while the lock is
+      // held, so the read-modify-write stays atomic).
+      const entries = await reapPendingPromptsAsync(doc.entries);
+      const entry = {
+        id,
+        pid: process.pid,
+        prompt: typeof prompt === "string" ? prompt : "",
+        sessionFile:
+          typeof sessionFile === "string" && sessionFile ? sessionFile : null,
+        submittedAt: new Date().toISOString(),
+      };
+      // Reuse the reaper's fresh array instead of allocating filter +
+      // spread copies of every durable prompt on each record.
+      let writeIndex = 0;
+      for (const existing of entries) {
+        if (existing.pid === process.pid) continue;
+        entries[writeIndex++] = existing;
+      }
+      entries.length = writeIndex;
+      entries.push(entry);
+      doc.entries = entries;
+    });
     // res.ok false = the writer REFUSED (malformed existing file — the
     // no-clobber fail-safe) or the lock failed: nothing was recorded.
     return res.ok ? { ok: true, id } : { ok: false };
   } catch {
     return { ok: false };
+  } finally {
+    if (path) invalidatePendingPromptOutboxCache(path);
   }
 }
 
@@ -329,9 +534,11 @@ export async function recordPendingPrompt({ prompt, sessionFile }) {
  */
 export async function clearPendingPrompt(id) {
   if (typeof id !== "string" || !id) return;
+  let path;
   try {
+    path = pendingPromptStatePath();
     await updateSettingsFile(
-      pendingPromptStatePath(),
+      path,
       // Annotated: without the type, the async inference widens
       // `return false` → `Promise<boolean>` (no contextual typing through
       // the `Promise<void | false>` union) and misses the skip-write
@@ -341,14 +548,25 @@ export async function clearPendingPrompt(id) {
         async (doc) => {
           // Async reap under the lock (see recordPendingPrompt).
           const entries = await reapPendingPromptsAsync(doc.entries);
-          const remaining = entries.filter((e) => e.id !== id);
-          if (remaining.length === entries.length) return false;
-          doc.entries = remaining;
+          let writeIndex = 0;
+          let removed = false;
+          for (const existing of entries) {
+            if (existing.id === id) {
+              removed = true;
+              continue;
+            }
+            entries[writeIndex++] = existing;
+          }
+          if (!removed) return false;
+          entries.length = writeIndex;
+          doc.entries = entries;
         }
       ),
     );
   } catch {
     // fail-safe: clearing must never throw (the reaper is the backstop)
+  } finally {
+    if (path) invalidatePendingPromptOutboxCache(path);
   }
 }
 
@@ -356,20 +574,26 @@ export async function clearPendingPrompt(id) {
  * Lock-free snapshot read of all entries (the rename-based atomic write in
  * updateSettingsFile guarantees a consistent read). Malformed / missing
  * file → []. Never throws. Callers wanting the crash-recovery subset use
- * lostPendingPrompts.
+ * lostPendingPrompts. The default is the complete-list API; `{full:false}`
+ * selects the bounded fleet preview.
+ * @param {{full?: boolean}} [opts]
  * @returns {Array<PendingPromptEntry>}
  */
-export function listPendingPrompts() {
-  return reapPendingPrompts(readEntries());
+export function listPendingPrompts(opts = {}) {
+  const full = opts?.full !== false;
+  return reapPendingPrompts(readEntries({ full }));
 }
 
 /**
  * Non-blocking twin of listPendingPrompts (same kept-set semantics, async
- * verdict) — for the 1 Hz fleet path.
+ * verdict) — for the 1 Hz fleet path. The default remains the complete-list
+ * API; pass `{full:false}` for the bounded fleet preview.
+ * @param {{full?: boolean}} [opts]
  * @returns {Promise<Array<PendingPromptEntry>>}
  */
-export async function listPendingPromptsAsync() {
-  return reapPendingPromptsAsync(readEntries());
+export async function listPendingPromptsAsync(opts = {}) {
+  const full = opts?.full !== false;
+  return reapPendingPromptsAsync(await readEntriesAsync({ full }));
 }
 
 /**
@@ -378,12 +602,18 @@ export async function listPendingPromptsAsync() {
  * view's lost-prompts list). Liveness rule lives here (single
  * implementation, same rule as the slot reaper). Uses the reaper's
  * ONE-PASS verdict (kept ∩ gone-owner) — no second liveness probe per
- * entry on top of the reap. Never throws.
+ * entry on top of the reap. Never throws. The default is the bounded fleet
+ * preview; `{full:true}` returns complete prompts for TUI recovery.
+ * @param {{full?: boolean}} [opts]
  * @returns {Array<PendingPromptEntry>}
  */
-export function lostPendingPrompts() {
-  const { kept, goneIds } = reapPendingPromptsWithVerdict(readEntries());
-  return kept.filter((e) => goneIds.has(e.id));
+export function lostPendingPrompts(opts = {}) {
+  const full = opts?.full === true;
+  const { kept, goneIds } = reapPendingPromptsWithVerdict(
+    readEntries({ full }),
+  );
+  const lost = kept.filter((e) => goneIds.has(e.id));
+  return full ? lost : boundFleetPreviewEntries(lost);
 }
 
 /**
@@ -392,11 +622,16 @@ export function lostPendingPrompts() {
  * source (consumed by buildFleetSnapshot) and what session-start recovery
  * uses (filtered by session file). Uses the reaper's ONE-PASS verdict
  * (kept ∩ gone-owner) — no second probe per entry on top of the reap.
- * Never rejects.
+ * Never rejects. The default is the bounded fleet preview; `{full:true}`
+ * returns complete prompts for TUI recovery.
+ * @param {{full?: boolean}} [opts]
  * @returns {Promise<Array<PendingPromptEntry>>}
  */
-export async function lostPendingPromptsAsync() {
-  const { kept, goneIds } =
-    await reapPendingPromptsWithVerdictAsync(readEntries());
-  return kept.filter((e) => goneIds.has(e.id));
+export async function lostPendingPromptsAsync(opts = {}) {
+  const full = opts?.full === true;
+  const { kept, goneIds } = await reapPendingPromptsWithVerdictAsync(
+    await readEntriesAsync({ full }),
+  );
+  const lost = kept.filter((e) => goneIds.has(e.id));
+  return full ? lost : boundFleetPreviewEntries(lost);
 }

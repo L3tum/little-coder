@@ -123,6 +123,7 @@ export function createEditorSetup(
         },
         onNotify: (message, level = "info") => ctx.ui.notify(message, level),
         getHistoryEntries: (prefix) => deps.bash.getShellHistoryEntries(prefix),
+        getHistoryCwd: () => getShellCwd(state),
         resolveGhostSuggestion: async (text, signal) => {
           const oneOffBash = getOneOffBashCommandContext(text);
           if (oneOffBash) {

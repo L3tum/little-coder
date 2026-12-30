@@ -29,7 +29,77 @@ import { DEFAULT_CODE_NODE_TIMEOUT_MS } from "../_shared/workflow-def.mjs";
 
 /** Human-readable message for an unknown thrown value. */
 function errMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  try {
+    if (err instanceof Error) return err.message;
+  } catch {
+    // Fall through to guarded conversion for hostile thrown values.
+  }
+  try {
+    const message = (err as { message?: unknown } | null)?.message;
+    if (typeof message === "string") return message;
+  } catch {
+    // A hostile getter must not escape the never-throws boundary.
+  }
+  try {
+    return String(err);
+  } catch {
+    return "unknown error";
+  }
+}
+
+function readProperty(value: unknown, key: string): unknown {
+  if (value === null || value === undefined) return undefined;
+  try {
+    return (value as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Copy only own enumerable keys into a __proto__/constructor-safe dictionary. */
+function ownDictionary(value: unknown): Record<string, unknown> {
+  const out = Object.create(null) as Record<string, unknown>;
+  if (value === null || typeof value !== "object") return out;
+  try {
+    for (const key of Object.keys(value)) {
+      try {
+        Object.defineProperty(out, key, {
+          value: (value as Record<string, unknown>)[key],
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      } catch {
+        // Skip a hostile entry without losing the remaining context keys.
+      }
+    }
+  } catch {
+    // A revoked proxy or hostile ownKeys hook yields an empty dictionary.
+  }
+  return out;
+}
+
+/** Normalize caller-provided context without invoking hostile conversions. */
+function normalizeCodeNodeCtx(
+  ctx: CodeNodeCtx | null | undefined,
+): CodeNodeCtx {
+  const source =
+    ctx !== null && typeof ctx === "object"
+      ? (ctx as unknown as Record<string, unknown>)
+      : {};
+  const normalized: CodeNodeCtx = {
+    inputs: ownDictionary(
+      readProperty(source, "inputs"),
+    ) as CodeNodeCtx["inputs"],
+    args: ownDictionary(readProperty(source, "args")) as CodeNodeCtx["args"],
+  };
+  const item = readProperty(source, "item");
+  const index = readProperty(source, "index");
+  const count = readProperty(source, "count");
+  if (typeof item === "string") normalized.item = item;
+  if (typeof index === "number") normalized.index = index;
+  if (typeof count === "number") normalized.count = count;
+  return normalized;
 }
 
 /** The context handed to a code node body (function arg / module `ctx`). */
@@ -61,25 +131,28 @@ export interface CodeNodeResult {
  * cannot be represented (circular JSON).
  */
 function coerceOutput(v: unknown): string | string[] | { error: string } {
-  if (typeof v === "string") return v;
-  if (Array.isArray(v)) {
-    return v.map((x) =>
-      typeof x === "string"
-        ? x
-        : x === null || x === undefined
-          ? ""
-          : String(x),
-    );
-  }
-  if (v === null || v === undefined) return "";
-  if (
-    typeof v === "number" ||
-    typeof v === "boolean" ||
-    typeof v === "bigint"
-  ) {
-    return String(v);
-  }
   try {
+    if (typeof v === "string") return v;
+    if (Array.isArray(v)) {
+      // Use the intrinsic method so null-prototype arrays still work. A
+      // null-prototype object element (or another bad String conversion) is
+      // reported as a node failure rather than escaping as a TypeError.
+      return Array.prototype.map.call(v, (x: unknown) =>
+        typeof x === "string"
+          ? x
+          : x === null || x === undefined
+            ? ""
+            : String(x),
+      ) as string[];
+    }
+    if (v === null || v === undefined) return "";
+    if (
+      typeof v === "number" ||
+      typeof v === "boolean" ||
+      typeof v === "bigint"
+    ) {
+      return String(v);
+    }
     return JSON.stringify(v) ?? "";
   } catch {
     return { error: "code node returned a value that cannot be serialized" };
@@ -94,7 +167,12 @@ function coerceOutput(v: unknown): string | string[] | { error: string } {
 function finishCoerced(
   out: string | string[] | { error: string },
 ): CodeNodeResult {
-  if (typeof out === "object" && !Array.isArray(out) && "error" in out) {
+  if (
+    out !== null &&
+    typeof out === "object" &&
+    !Array.isArray(out) &&
+    Object.prototype.hasOwnProperty.call(out, "error")
+  ) {
     return { ok: false, error: (out as { error: string }).error };
   }
   return { ok: true, value: out as string | string[] };
@@ -113,90 +191,99 @@ export function runCodeNode(
   ctx: CodeNodeCtx,
   timeoutMs: number = DEFAULT_CODE_NODE_TIMEOUT_MS,
 ): CodeNodeResult {
-  if (typeof code !== "string" || code.trim().length === 0) {
-    return { ok: false, error: "code node body is empty" };
-  }
-  const effTimeout =
-    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
-      ? Math.trunc(timeoutMs)
-      : DEFAULT_CODE_NODE_TIMEOUT_MS;
+  try {
+    if (typeof code !== "string" || code.trim().length === 0) {
+      return { ok: false, error: "code node body is empty" };
+    }
+    const effTimeout =
+      typeof timeoutMs === "number" &&
+      Number.isFinite(timeoutMs) &&
+      timeoutMs > 0
+        ? Math.trunc(timeoutMs)
+        : DEFAULT_CODE_NODE_TIMEOUT_MS;
 
-  // Host-free context keys: ONLY module / exports / ctx are exposed (plus
-  // the JS language builtins the runtime always provides). Host globals are
-  // NOT context keys — but this is a CPU-timeout boundary for trusted code,
-  // not adversarial isolation (a `vm` escape to `process` is possible).
-  const module = { exports: {} as Record<string, unknown> };
-  const sandbox: Record<string, unknown> = {
-    module,
-    exports: module.exports,
-    ctx,
-  };
-  const context = vm.createContext(sandbox);
+    // Host-free context keys: ONLY module / exports / ctx are exposed (plus
+    // the JS language builtins the runtime always provides). Host globals are
+    // NOT context keys — but this is a CPU-timeout boundary for trusted code,
+    // not adversarial isolation (a `vm` escape to `process` is possible).
+    const safeCtx = normalizeCodeNodeCtx(ctx);
+    const module = { exports: {} as Record<string, unknown> };
+    const sandbox: Record<string, unknown> = {
+      module,
+      exports: module.exports,
+      ctx: safeCtx,
+    };
+    const context = vm.createContext(sandbox);
 
-  // -----------------------------------------------------------------------
-  // Form 1: a single expression — `(ctx) => …`, `function (ctx) { … }`, or a
-  // bare literal. Evaluated as `(<code>)` and, if a function, CALLED with
-  // ctx — all inside ONE timed runInContext so an infinite loop in the body
-  // is interrupted, not just the parse. A SyntaxError means the body is not a
-  // single expression → fall through to the module form. Any other error
-  // (runtime throw, timeout) is a node failure.
-  // -----------------------------------------------------------------------
-  {
-    const wrapped = `(() => { const __v = (${code}); return typeof __v === "function" ? __v(ctx) : __v; })()`;
-    let produced: unknown;
-    let ran = false;
-    try {
-      const expr = new vm.Script(wrapped, {
-        filename: "workflow-code-node.js",
-      });
-      produced = expr.runInContext(context, { timeout: effTimeout });
-      ran = true;
-    } catch (err) {
-      if (err instanceof SyntaxError) {
-        // Not a valid expression — fall through to the module form below.
-      } else {
-        return { ok: false, error: errMessage(err) };
+    // -----------------------------------------------------------------------
+    // Form 1: a single expression — `(ctx) => …`, `function (ctx) { … }`, or a
+    // bare literal. Evaluated as `(<code>)` and, if a function, CALLED with
+    // ctx — all inside ONE timed runInContext so an infinite loop in the body
+    // is interrupted, not just the parse. A SyntaxError means the body is not a
+    // single expression → fall through to the module form. Any other error
+    // (runtime throw, timeout) is a node failure.
+    // -----------------------------------------------------------------------
+    {
+      const wrapped = `(() => { const __v = (${code}); return typeof __v === "function" ? __v(ctx) : __v; })()`;
+      let produced: unknown;
+      let ran = false;
+      try {
+        const expr = new vm.Script(wrapped, {
+          filename: "workflow-code-node.js",
+        });
+        produced = expr.runInContext(context, { timeout: effTimeout });
+        ran = true;
+      } catch (err) {
+        if (err instanceof SyntaxError) {
+          // Not a valid expression — fall through to the module form below.
+        } else {
+          return { ok: false, error: errMessage(err) };
+        }
+      }
+      if (ran) {
+        return finishCoerced(coerceOutput(produced));
       }
     }
-    if (ran) {
-      return finishCoerced(coerceOutput(produced));
-    }
-  }
 
-  // -----------------------------------------------------------------------
-  // Form 2: a module script — a statement block that assigns
-  // `module.exports` (a function or a value). Executed and resolved inside
-  // ONE timed runInContext; if exports is a function it is called with ctx.
-  // -----------------------------------------------------------------------
-  {
-    const wrapped = `(() => { ${code}
+    // -----------------------------------------------------------------------
+    // Form 2: a module script — a statement block that assigns
+    // `module.exports` (a function or a value). Executed and resolved inside
+    // ONE timed runInContext; if exports is a function it is called with ctx.
+    // -----------------------------------------------------------------------
+    {
+      const wrapped = `(() => { ${code}
       const __e = module.exports;
       if (typeof __e === "function") return __e(ctx);
       if (__e !== null && typeof __e === "object" && typeof __e.default === "function") return __e.default(ctx);
       return __e;
     })()`;
-    let produced: unknown;
-    try {
-      const script = new vm.Script(wrapped, {
-        filename: "workflow-code-node.js",
-      });
-      produced = script.runInContext(context, { timeout: effTimeout });
-    } catch (err) {
-      return { ok: false, error: errMessage(err) };
+      let produced: unknown;
+      try {
+        const script = new vm.Script(wrapped, {
+          filename: "workflow-code-node.js",
+        });
+        produced = script.runInContext(context, { timeout: effTimeout });
+      } catch (err) {
+        return { ok: false, error: errMessage(err) };
+      }
+      // "No value": the script ran but left the default exports object empty
+      // (or never assigned it) — a code node that yields nothing is an error
+      // rather than a silent "" (it almost always means a missing return).
+      if (
+        produced === module.exports &&
+        produced !== null &&
+        typeof produced === "object" &&
+        Object.keys(produced).length === 0
+      ) {
+        return {
+          ok: false,
+          error:
+            "code node produced no value (expected a function expression or a module.exports assignment)",
+        };
+      }
+      return finishCoerced(coerceOutput(produced));
     }
-    // "No value": the script ran but left the default exports object empty
-    // (or never assigned it) — a code node that yields nothing is an error
-    // rather than a silent "" (it almost always means a missing return).
-    if (
-      produced === module.exports &&
-      Object.keys(produced as object).length === 0
-    ) {
-      return {
-        ok: false,
-        error:
-          "code node produced no value (expected a function expression or a module.exports assignment)",
-      };
-    }
-    return finishCoerced(coerceOutput(produced));
+  } catch (err) {
+    return { ok: false, error: errMessage(err) };
   }
 }

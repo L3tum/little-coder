@@ -17,6 +17,7 @@ import {
   pendingPromptStatePath,
   PENDING_PROMPT_STATE_FILE,
   PENDING_PROMPT_TTL_MS,
+  PENDING_PROMPT_PREVIEW_CHARS,
 } from "./pending-prompt-outbox.mjs";
 
 const tmpRoots: string[] = [];
@@ -80,14 +81,14 @@ describe("recordPendingPrompt", () => {
       prompt: "fix the build",
       sessionFile: "/tmp/sess.jsonl",
     });
-    expect(entries[0].id).toBe((res as { id: string }).id);
-    expect(typeof entries[0].submittedAt).toBe("string");
+    expect((entries[0] as any).id).toBe((res as { id: string }).id);
+    expect(typeof (entries[0] as any).submittedAt).toBe("string");
   });
 
   it("stores null sessionFile for in-memory sessions", async () => {
     const res = await recordPendingPrompt({ prompt: "hi", sessionFile: null });
     expect(res.ok).toBe(true);
-    expect(readRaw().entries[0].sessionFile).toBeNull();
+    expect((readRaw().entries[0] as any).sessionFile).toBeNull();
   });
 
   it("a re-record for the same pid REPLACES the stale entry", async () => {
@@ -97,8 +98,8 @@ describe("recordPendingPrompt", () => {
     expect(b.ok).toBe(true);
     const entries = readRaw().entries;
     expect(entries).toHaveLength(1);
-    expect(entries[0].prompt).toBe("second");
-    expect(entries[0].id).toBe((b as { id: string }).id);
+    expect((entries[0] as any).prompt).toBe("second");
+    expect((entries[0] as any).id).toBe((b as { id: string }).id);
   });
 
   it("returns {ok:false} WITHOUT clobbering a malformed state file", async () => {
@@ -118,7 +119,7 @@ describe("clearPendingPrompt", () => {
     await clearPendingPrompt((a as { id: string }).id);
     const remaining = readRaw().entries;
     expect(remaining).toHaveLength(1);
-    expect(remaining[0].prompt).toBe("b");
+    expect((remaining[0] as any).prompt).toBe("b");
     // unknown id: no throw, file untouched
     await clearPendingPrompt((b as { id: string }).id);
     await clearPendingPrompt("no-such-id");
@@ -281,7 +282,7 @@ describe("async twins (non-blocking verdict)", () => {
     const res = await recordPendingPrompt({ prompt: "new" });
     expect(res.ok).toBe(true);
     const ids = readRaw()
-      .entries.map((e) => e.id)
+      .entries.map((e) => (e as any).id)
       .sort();
     expect(ids).toEqual(["dead-fresh", (res as { id: string }).id].sort());
   });
@@ -447,10 +448,53 @@ describe("reapPendingPrompts (TTL + liveness)", () => {
     expect(res.ok).toBe(true);
     const entries = readRaw().entries;
     expect(entries).toHaveLength(1);
-    expect(entries[0].prompt).toBe("new");
+    expect((entries[0] as any).prompt).toBe("new");
   });
 
   it("exposes the state file name", () => {
     expect(PENDING_PROMPT_STATE_FILE).toBe("little-coder-pending-prompts.json");
+  });
+});
+
+describe("fleet prompt previews and outbox parse cache", () => {
+  it("bounds an 8 MiB prompt and reuses the parsed preview", async () => {
+    const huge = "x".repeat(8 * 1024 * 1024);
+    writeFileSync(
+      pendingPromptStatePath(),
+      JSON.stringify({ entries: [recycledEntry({ prompt: huge })] }),
+    );
+
+    const first = await lostPendingPromptsAsync();
+    expect(first).toHaveLength(1);
+    expect(first[0].prompt).toHaveLength(PENDING_PROMPT_PREVIEW_CHARS);
+    expect(JSON.stringify(first).length).toBeLessThan(16 * 1024);
+
+    const syncHit = lostPendingPrompts();
+    expect(syncHit[0]).toBe(first[0]); // sync/async instances share the cache
+    const second = await lostPendingPromptsAsync();
+    // A cache hit reuses the parsed entry object; JSON.parse would create a
+    // fresh object graph on every call.
+    expect(second[0]).toBe(first[0]);
+
+    // TUI recovery opts into the complete durable payload.
+    const full = await lostPendingPromptsAsync({ full: true });
+    expect(full[0].prompt).toBe(huge);
+  });
+
+  it("invalidates the parsed cache after an external outbox rewrite", async () => {
+    const path = pendingPromptStatePath();
+    writeFileSync(
+      path,
+      JSON.stringify({ entries: [recycledEntry({ id: "before" })] }),
+    );
+    expect((await lostPendingPromptsAsync({ full: true }))[0].id).toBe(
+      "before",
+    );
+    writeFileSync(
+      path,
+      JSON.stringify({ entries: [recycledEntry({ id: "after" })] }),
+    );
+    const after = await lostPendingPromptsAsync({ full: true });
+    expect(after.map((e) => e.id)).toEqual(["after"]);
   });
 });

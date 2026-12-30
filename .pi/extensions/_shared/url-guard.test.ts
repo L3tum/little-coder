@@ -1,9 +1,7 @@
 // Tests for the shared SSRF address guard leaf (_shared/url-guard.ts).
-// The browser-policy function is tested here for the classes MOVED OUT of
-// browser/index.ts (browser/index.test.ts keeps exercising it through the
-// browser's re-export — both must stay green, the point of the move was
-// zero behavior change). The fetch-policy function is tested for its
-// one deliberate extra class (CGNAT) and the DNS seam contract.
+// The browser-policy function is tested here and through the browser's
+// re-export. ULA is part of that shared local/private policy; the fetch-policy
+// function additionally tests its deliberate CGNAT class and the DNS contract.
 import { afterEach, describe, expect, it } from "vitest";
 import {
   __setDnsLookupForTests,
@@ -16,7 +14,7 @@ import {
 
 afterEach(() => __setDnsLookupForTests(null));
 
-describe("isRestrictedLocalAddress (browser policy, moved verbatim)", () => {
+describe("isRestrictedLocalAddress (shared browser/fetch policy)", () => {
   it("blocks loopback v4, 0.0.0.0/8, localhost and *.localhost", () => {
     expect(isRestrictedLocalAddress("127.0.0.1")).toBe(true);
     expect(isRestrictedLocalAddress("127.255.255.254")).toBe(true);
@@ -51,8 +49,32 @@ describe("isRestrictedLocalAddress (browser policy, moved verbatim)", () => {
     expect(isRestrictedLocalAddress("::")).toBe(true);
     expect(isRestrictedLocalAddress("::ffff:127.0.0.1")).toBe(true);
     expect(isRestrictedLocalAddress("::ffff:7f00:1")).toBe(true); // URL-normalized
+    expect(isRestrictedLocalAddress("::ffff:10.0.0.1")).toBe(true);
+    expect(isRestrictedLocalAddress("::ffff:a00:1")).toBe(true);
+    expect(isRestrictedLocalAddress("::ffff:192.168.1.1")).toBe(true);
     expect(isRestrictedLocalAddress("::127.0.0.1")).toBe(true);
     expect(isRestrictedLocalAddress("::ffff:8.8.8.8")).toBe(false);
+  });
+
+  it("blocks IPv6 ULA fc00::/7 with exact boundaries", () => {
+    expect(isRestrictedLocalAddress("fc00::")).toBe(true);
+    expect(
+      isRestrictedLocalAddress("fc00:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+    ).toBe(true);
+    expect(isRestrictedLocalAddress("fd00::1")).toBe(true);
+    expect(
+      isRestrictedLocalAddress("fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+    ).toBe(true);
+    // Adjacent ranges are not ULA: fbff::/8 is below the /7 and fe00::/8 is above it.
+    expect(
+      isRestrictedLocalAddress("fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+    ).toBe(false);
+    expect(isRestrictedLocalAddress("fe00::1")).toBe(false);
+    // URL.hostname retains brackets, and zone ids do not change the prefix.
+    expect(
+      isRestrictedLocalAddress(urlHostname("http://[fd12:3456:789a::1]/")),
+    ).toBe(true);
+    expect(isRestrictedLocalAddress("fc00::1%eth0")).toBe(true);
   });
 
   it("allows public addresses and hostnames", () => {
@@ -76,6 +98,8 @@ describe("isRestrictedFetchAddress (fetch policy = browser policy + CGNAT)", () 
       "169.254.169.254",
       "::1",
       "fe80::2",
+      "fc00::1",
+      "fdff:ffff::1",
     ]) {
       expect(isRestrictedFetchAddress(h)).toBe(true);
     }
@@ -138,6 +162,28 @@ describe("resolvedRestrictedIp (DNS seam, fail-closed)", () => {
     expect(
       await resolvedRestrictedIp("cg.example", isRestrictedFetchAddress),
     ).toBe("100.64.1.2");
+  });
+
+  it("checks ULA and IPv4-mapped DNS answers", async () => {
+    __setDnsLookupForTests(async () => ["2001:4860:4860::8888", "fc00::1"]);
+    expect(await resolvedRestrictedIp("ula.example")).toBe("fc00::1");
+    __setDnsLookupForTests(async () => ["::ffff:127.0.0.1"]);
+    expect(await resolvedRestrictedIp("mapped.example")).toBe(
+      "::ffff:127.0.0.1",
+    );
+    __setDnsLookupForTests(async () => ["::ffff:7f00:1"]);
+    expect(await resolvedRestrictedIp("mapped-hex.example")).toBe(
+      "::ffff:7f00:1",
+    );
+    __setDnsLookupForTests(async () => ["::ffff:100.64.0.1"]);
+    expect(await resolvedRestrictedIp("cg-mapped.example")).toBe("");
+    expect(
+      await resolvedRestrictedIp("cg-mapped.example", isRestrictedFetchAddress),
+    ).toBe("::ffff:100.64.0.1");
+    __setDnsLookupForTests(async () => ["fdff:ffff::1"]);
+    expect(
+      await resolvedRestrictedIp("ula-fetch.example", isRestrictedFetchAddress),
+    ).toBe("fdff:ffff::1");
   });
 
   it("propagates resolver errors so callers fail closed", async () => {

@@ -96,6 +96,7 @@ describe("pruneMessages", () => {
     const out = pruneMessages(msgs, 2, []);
     expect(out.prunedCount).toBe(0);
     expect(out.messages).toEqual(msgs);
+    expect(out.messages).toBe(msgs); // no-op does not copy the transcript
   });
 
   it("retains the 2 most recent BrowserExtract raw; prunes older", () => {
@@ -109,11 +110,17 @@ describe("pruneMessages", () => {
       assistantExtract(4096),
       extractResult("chunk C"), // rank 0 (newest) — keep raw
     ];
-    const out = pruneMessages(msgs, 2, []);
+    const out = pruneMessages(msgs as any, 2, []);
     expect(out.prunedCount).toBe(1);
-    expect(out.messages[3].content[0].text).toContain("pruned");
-    expect(out.messages[5].content[0].text).toContain("chunk B"); // retained
-    expect(out.messages[7].content[0].text).toContain("chunk C"); // retained
+    expect((out.messages[3].content![0] as any).text as any).toContain(
+      "pruned",
+    );
+    expect((out.messages[5].content![0] as any).text as any).toContain(
+      "chunk B",
+    ); // retained
+    expect((out.messages[7].content![0] as any).text as any).toContain(
+      "chunk C",
+    ); // retained
   });
 
   it("pruned placeholder cites the correct URL via walk-back to BrowserNavigate", () => {
@@ -128,11 +135,13 @@ describe("pruneMessages", () => {
       assistantExtract(2048),
       extractResult("b-content-2"), // keep raw
     ];
-    const out = pruneMessages(msgs, 2, []);
-    expect(out.messages[3].content[0].text).toContain(
+    const out = pruneMessages(msgs as any, 2, []);
+    expect((out.messages[3].content![0] as any).text as any).toContain(
       "URL: https://site-a.com",
     );
-    expect(out.messages[3].content[0].text).not.toContain("site-b");
+    expect((out.messages[3].content![0] as any).text as any).not.toContain(
+      "site-b",
+    );
   });
 
   it("matching evidence by source substring", () => {
@@ -166,8 +175,8 @@ describe("pruneMessages", () => {
       assistantExtract(4096),
       extractResult("page-3"),
     ];
-    const out = pruneMessages(msgs, 2, evidence);
-    const pruned = out.messages[3].content[0].text;
+    const out = pruneMessages(msgs as any, 2, evidence);
+    const pruned = (out.messages[3].content![0] as any).text as any;
     expect(pruned).toContain("e1 (founded in 1847)");
     expect(pruned).toContain("e2 (population 100k)");
     expect(pruned).not.toContain("e3");
@@ -184,7 +193,7 @@ describe("pruneMessages", () => {
       assistantExtract(4096),
       extractResult("keep-raw-2"),
     ];
-    const out1 = pruneMessages(msgs, 2, []);
+    const out1 = pruneMessages(msgs as any, 2, []);
     expect(out1.prunedCount).toBe(1);
     const out2 = pruneMessages(out1.messages, 2, []);
     expect(out2.prunedCount).toBe(0); // second pass is no-op
@@ -209,7 +218,7 @@ describe("pruneMessages", () => {
       assistantExtract(2048),
       extractResult("c2"),
     ];
-    const out = pruneMessages(msgs, 0, []);
+    const out = pruneMessages(msgs as any, 0, []);
     expect(out.prunedCount).toBe(2);
   });
 
@@ -232,9 +241,27 @@ describe("pruneMessages", () => {
       assistantExtract(4096),
       extractResult("newest"),
     ];
-    const out = pruneMessages(msgs, 2, []);
+    const out = pruneMessages(msgs as any, 2, []);
     expect(out.prunedCount).toBe(1);
     // BrowserNavigate toolResult untouched
-    expect(out.messages[1].content[0].text).toBe("navigated");
+    expect((out.messages[1].content![0] as any).text as any).toBe("navigated");
+  });
+
+  it("handles 4000 extracts with linear scans and one copy-on-write", () => {
+    const msgs: any[] = [userMsg("t"), assistantNavigate("https://x.com")];
+    for (let i = 0; i < 4000; i++) {
+      msgs.push(assistantExtract(i * 2048));
+      msgs.push(extractResult(`chunk ${i}`));
+    }
+    const out = pruneMessages(msgs, 2, []);
+    expect(out.prunedCount).toBe(3998);
+    expect(out.messages).not.toBe(msgs);
+    expect(msgs[3].content[0].text).toContain("chunk 0"); // input untouched
+
+    // The second pass has only the two retained raw extracts and is a true
+    // no-op, including array identity.
+    const second = pruneMessages(out.messages, 2, []);
+    expect(second.prunedCount).toBe(0);
+    expect(second.messages).toBe(out.messages);
   });
 });

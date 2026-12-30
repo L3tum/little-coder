@@ -40,7 +40,7 @@ describe("checkpoint extension", () => {
     const mock = createMockPi();
     mockPi = mock.pi;
     handlers = mock.handlers;
-    checkpoint(mockPi);
+    checkpoint(mockPi as any);
     __checkpointTest.resetTracked();
   });
 

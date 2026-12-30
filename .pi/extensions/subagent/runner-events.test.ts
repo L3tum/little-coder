@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   getResultSummaryText,
   processPiAbortJsonLine,
@@ -116,6 +116,29 @@ describe("assistant message dedupe (raw-JSON signature)", () => {
     expect(result.usage.output).toBe(7);
   });
 
+  it("reuses signatures for reused large finalization payloads", () => {
+    const result = runningResult();
+    const message = {
+      role: "assistant",
+      content: [{ type: "text", text: "payload" }],
+      usage: { input: 1, output: 1 },
+    };
+    const stringify = vi.spyOn(JSON, "stringify");
+    try {
+      processPiEvent({ type: "message_end", message }, result);
+      processPiEvent({ type: "turn_end", message }, result);
+      processPiEvent({ type: "agent_end", messages: [message] }, result);
+      const messageSerializations = stringify.mock.calls.filter(
+        ([value]) => value === message,
+      );
+      expect(messageSerializations).toHaveLength(1);
+      expect(result.messages).toHaveLength(1);
+      expect(result.usage.turns).toBe(1);
+    } finally {
+      stringify.mockRestore();
+    }
+  });
+
   it("counts distinct messages separately (same text, different content)", () => {
     const result = runningResult();
     const m1 = {
@@ -151,7 +174,10 @@ describe("getResultSummaryText", () => {
       ...runningResult(),
       exitCode: 0,
       messages: [
-        { role: "assistant", content: [{ type: "text", text: "all good" }] },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "all good" }],
+        } as any,
       ],
     };
     expect(getResultSummaryText(r)).toBe("all good");
@@ -176,7 +202,7 @@ describe("getResultSummaryText", () => {
               text: "The bash tool isn't available in this environment",
             },
           ],
-        },
+        } as any,
       ],
     };
     const summary = getResultSummaryText(r);

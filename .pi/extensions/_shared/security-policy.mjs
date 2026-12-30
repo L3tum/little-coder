@@ -47,10 +47,11 @@
 // several targets in one decision batch should call loadSecurityViews
 // ONCE and reuse the result (bounds hot-path I/O).
 
-import { lstatSync, readFileSync, readlinkSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { canonicalizeAbsolutePath } from "./atomic-write.mjs";
 import { resolveLittleCoderSettings } from "./little-coder-settings.mjs";
 import {
   canonicalRepoKey,
@@ -58,11 +59,15 @@ import {
 } from "./project-trust.mjs";
 import { readSecuritySessionOverrides } from "./security-session.mjs";
 
+/** @typedef {"allow" | "deny" | "ask"} SecurityPolicy */
+/** @typedef {{prefix: string, policy: SecurityPolicy}} PrefixPolicyMatch */
+/** @typedef {{policy: SecurityPolicy | null, prefix: string | null, source: "session" | "project" | "repo" | "global" | "env" | null, exact?: boolean}} PrefixPolicyResult */
+
 /**
  * Parse one policy value. Returns "allow" | "deny" | "ask" or null for
  * anything else (non-strings, wrong case, unknown words). Never throws.
  * @param {unknown} value
- * @returns {"allow"|"deny"|"ask"|null}
+ * @returns {SecurityPolicy | null}
  */
 export function parseSecurityPolicy(value) {
   return value === "allow" || value === "deny" || value === "ask"
@@ -101,7 +106,7 @@ function isPlainObject(value) {
  * Parse the SESSION-scope form of the paths / prefixes overrides (the
  * /insecure-session store values): EITHER a blanket policy string
  * → {blanket, entries: empty} OR a plain object of string keys to
- * policies → per-entry map (invalid values dropped, keys trimStart-
+ * policies → per-entry map (invalid values become deny, keys trimStart-
  * sanitized the same way settings prefix keys are — a trailing space is
  * the word boundary and is deliberately preserved). The store itself can
  * hold only ONE value per key (the per-entry object replaces a blanket
@@ -113,18 +118,41 @@ function isPlainObject(value) {
  */
 export function parseSessionScope(value) {
   const out = { blanket: null, entries: new Map() };
-  if (typeof value === "string") {
-    out.blanket = parseSecurityPolicy(value);
+  try {
+    // null/undefined are the absent hand-built source form. The file reader
+    // converts explicit malformed nulls to deny before they reach this parser.
+    if (value === null || value === undefined) return out;
+    if (typeof value === "string") {
+      out.blanket = parseSecurityPolicy(value) ?? "deny";
+      return out;
+    }
+    if (isPlainObject(value)) {
+      const entries = Object.entries(value);
+      if (entries.length === 0) {
+        out.blanket = "deny";
+        out.entries.set("", "deny");
+        return out;
+      }
+      for (const [k, v] of entries) {
+        const key = (typeof k === "string" ? k : "").trimStart();
+        if (key.length === 0) {
+          out.blanket = "deny";
+          out.entries.set("", "deny");
+          continue;
+        }
+        out.entries.set(key, parseSecurityPolicy(v) ?? "deny");
+      }
+      return out;
+    }
+    // Arrays, numbers, and other wrong shapes deny the whole session scope.
+    out.blanket = "deny";
+    return out;
+  } catch {
+    out.blanket = "deny";
+    out.entries.clear();
+    out.entries.set("", "deny");
     return out;
   }
-  if (isPlainObject(value))
-    for (const [k, v] of Object.entries(value)) {
-      const key = (typeof k === "string" ? k : "").trimStart();
-      if (key.length === 0) continue;
-      const p = parseSecurityPolicy(v);
-      if (p) out.entries.set(key, p);
-    }
-  return out;
 }
 
 /**
@@ -136,26 +164,43 @@ export function parseSessionScope(value) {
  *   null when there is no session scope at all.
  */
 function normalizeSessionSources(value) {
+  if (value === null || value === undefined) return null;
   if (typeof value === "string") {
-    const p = parseSecurityPolicy(value);
-    return p ? { blanket: p, entries: new Map() } : null;
+    return {
+      blanket: parseSecurityPolicy(value) ?? "deny",
+      entries: new Map(),
+    };
   }
   if (isPlainObject(value)) {
-    const blanket = parseSecurityPolicy(value.blanket);
+    const rawBlanket = value.blanket;
+    let blanket =
+      rawBlanket === null || rawBlanket === undefined
+        ? null
+        : (parseSecurityPolicy(rawBlanket) ?? "deny");
     const entries = new Map();
     const raw = value.entries;
     const accept = (k, v) => {
       const key = (typeof k === "string" ? k : "").trimStart();
-      if (key.length === 0) return;
-      const p = parseSecurityPolicy(v);
-      if (p) entries.set(key, p);
+      if (key.length === 0) {
+        entries.set("", "deny");
+        return;
+      }
+      entries.set(key, parseSecurityPolicy(v) ?? "deny");
     };
-    if (raw instanceof Map) for (const [k, v] of raw.entries()) accept(k, v);
-    else if (isPlainObject(raw))
-      for (const [k, v] of Object.entries(raw)) accept(k, v);
+    try {
+      if (raw instanceof Map) for (const [k, v] of raw.entries()) accept(k, v);
+      else if (isPlainObject(raw)) {
+        const rawEntries = Object.entries(raw);
+        if (rawEntries.length === 0) entries.set("", "deny");
+        for (const [k, v] of rawEntries) accept(k, v);
+      } else if (raw !== null && raw !== undefined) entries.set("", "deny");
+    } catch {
+      entries.set("", "deny");
+    }
+    if (entries.has("")) blanket = "deny";
     return blanket || entries.size > 0 ? { blanket, entries } : null;
   }
-  return null;
+  return { blanket: "deny", entries: new Map() };
 }
 
 /**
@@ -270,8 +315,6 @@ export function serializePrefixDoc(doc) {
   return out;
 }
 
-const MAX_SYMLINK_EXPANSIONS = 40;
-
 /** Resolve one ~username home without importing the shell scanner. */
 function homeForUser(username) {
   try {
@@ -290,84 +333,6 @@ function homeForUser(username) {
   throw new Error(`unknown home directory for ~${username}`);
 }
 
-/** Split an absolute (or symlink-target) path without path.resolve's
- * lexical collapsing of `..`.  The caller supplies the root separately so
- * a symlink target can change roots (notably on Windows). */
-function pathParts(pathname) {
-  const root = path.parse(pathname).root;
-  const separator = path.sep === "\\" ? /[\\/]+/ : "/";
-  return {
-    root,
-    components: pathname
-      .slice(root.length)
-      .split(separator)
-      .filter((component) => component.length > 0),
-  };
-}
-
-/**
- * Canonicalize an absolute path one component at a time.  In particular,
- * do not call path.resolve on the raw input: `link/..` must first resolve
- * `link`, then apply `..` to the link target.  Missing components are kept
- * lexically so a not-yet-created final destination can still be checked.
- */
-function canonicalizeAbsolute(pathname) {
-  const initial = pathParts(pathname);
-  let root = initial.root;
-  let current = root;
-  let pending = initial.components;
-  let expansions = 0;
-
-  while (pending.length > 0) {
-    const component = pending.shift();
-    if (component.length === 0 || component === ".") continue;
-    if (component === "..") {
-      current = current === root ? root : path.dirname(current);
-      continue;
-    }
-
-    const candidate = path.join(current, component);
-    let stats;
-    try {
-      stats = lstatSync(candidate);
-    } catch (error) {
-      // A missing suffix is normal for write targets and policy keys.  Keep
-      // processing the remaining components rather than requiring the whole
-      // destination to exist.
-      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
-        current = candidate;
-        continue;
-      }
-      throw error;
-    }
-
-    if (!stats.isSymbolicLink()) {
-      current = candidate;
-      continue;
-    }
-
-    expansions += 1;
-    if (expansions > MAX_SYMLINK_EXPANSIONS) {
-      throw Object.assign(
-        new Error(`Too many symlink expansions: ${pathname}`),
-        { code: "ELOOP" },
-      );
-    }
-
-    const target = readlinkSync(candidate);
-    const targetParts = pathParts(target);
-    if (path.isAbsolute(target)) {
-      root = targetParts.root;
-      current = root;
-    }
-    // For a relative target, current is already the directory containing
-    // the link, which is exactly the base required for target/.. processing.
-    pending = [...targetParts.components, ...pending];
-  }
-
-  return current;
-}
-
 /**
  * Resolve a raw path against cwd using the same component-wise rules for
  * policy keys and workspace checks.  Leading `~`, `~/`, `~+`, `~-`, and
@@ -377,7 +342,7 @@ function canonicalizeAbsolute(pathname) {
  * @throws when the path cannot be canonicalized (the policy-key wrapper
  *   below turns that into null; workspace callers have a lexical fallback).
  */
-export function canonicalizePath(cwd, rawPath) {
+function canonicalizePolicyPath(cwd, rawPath, rejectDangling) {
   if (typeof rawPath !== "string") throw new TypeError("path must be a string");
   const base = typeof cwd === "string" && cwd.length > 0 ? cwd : process.cwd();
   const absoluteBase = path.isAbsolute(base)
@@ -400,11 +365,30 @@ export function canonicalizePath(cwd, rawPath) {
     }
   }
 
-  // Preserve the raw spelling until canonicalizeAbsolute has seen every
-  // component.  path.resolve(base, p) would incorrectly erase link/.. before
-  // the link can be resolved.
+  // Preserve the raw spelling until the shared component-wise canonicalizer
+  // has seen every component. path.resolve(base, p) would incorrectly erase
+  // link/.. before the link can be resolved.
   const raw = path.isAbsolute(p) ? p : `${absoluteBase}${path.sep}${p}`;
-  return canonicalizeAbsolute(raw);
+  const canonical = canonicalizeAbsolutePath(raw);
+  if (
+    (canonical.invalid && (rejectDangling || !canonical.nonDirectory)) ||
+    (rejectDangling && canonical.dangling)
+  ) {
+    throw new Error(`cannot canonicalize policy path: ${rawPath}`);
+  }
+  // A regular-file/child shape retains the historical string result for
+  // workspace callers; policy-key normalization rejects it as well as
+  // dangling links.
+  return canonical.path;
+}
+
+/**
+ * Public path canonicalization retains the historical missing/dangling-path
+ * result for workspace callers. Policy-key normalization below opts into the
+ * stricter dangling-symlink rejection.
+ */
+export function canonicalizePath(cwd, rawPath) {
+  return canonicalizePolicyPath(cwd, rawPath, false);
 }
 
 /**
@@ -418,7 +402,7 @@ export function canonicalizePath(cwd, rawPath) {
 export function normalizePathPolicyKey(cwd, rawPath) {
   if (typeof rawPath !== "string" || rawPath.length === 0) return null;
   try {
-    return canonicalizePath(cwd, rawPath);
+    return canonicalizePolicyPath(cwd, rawPath, true);
   } catch {
     return null;
   }
@@ -487,7 +471,14 @@ export function loadSecurityViews(cwd, sessionId) {
   try {
     session = readSecuritySessionOverrides(sessionId ?? null);
   } catch {
-    /* no overrides */
+    // A reader failure is malformed session state, not a missing store.
+    session = {
+      python: "deny",
+      typescript: "deny",
+      dangerous: "deny",
+      paths: "deny",
+      prefixes: "deny",
+    };
   }
 
   const env = (
@@ -511,13 +502,27 @@ export function loadSecurityViews(cwd, sessionId) {
   // marker separate from user-configured prefixes, which retain their
   // normal word-boundary matching.
   const exactPrefixes = new Set();
+  const denyExactPrefixes = new Set();
+  let denyAllSessionPrefixes = false;
+  if (
+    session &&
+    Object.prototype.hasOwnProperty.call(session, "exactPrefixes") &&
+    !isPlainObject(session.exactPrefixes)
+  ) {
+    denyAllSessionPrefixes = true;
+  }
   if (isPlainObject(session?.exactPrefixes)) {
     for (const [command, exact] of Object.entries(session.exactPrefixes)) {
       const key = normalizeExactCommand(command);
-      if (exact === true && key.length > 0) exactPrefixes.add(key);
+      if (key.length === 0) {
+        denyAllSessionPrefixes = true;
+      } else if (exact === true) exactPrefixes.add(key);
+      else denyExactPrefixes.add(key);
     }
   }
   if (exactPrefixes.size > 0) prefixSources.exactPrefixes = exactPrefixes;
+  if (denyExactPrefixes.size > 0)
+    prefixSources.denyExactPrefixes = denyExactPrefixes;
   // True when a settings doc still carries the legacy `bash_allow` key
   // with NO usable `security.prefixes` — the gate keeps serving that doc's
   // allowlist from the legacy key (per-document fallback), so the status
@@ -534,6 +539,10 @@ export function loadSecurityViews(cwd, sessionId) {
     // string OR a per-entry object. Parse both forms; the RESOLUTION walk
     // gets the combined {blanket, entries} shape (per-entry beats blanket).
     const prefixSession = parseSessionScope(session?.prefixes);
+    if (denyAllSessionPrefixes) {
+      prefixSession.blanket = "deny";
+      prefixSession.entries.set("", "deny");
+    }
     if (prefixSession.blanket || prefixSession.entries.size > 0)
       prefixSources.session = prefixSession;
     const pathSession = parseSessionScope(session?.paths);
@@ -543,6 +552,14 @@ export function loadSecurityViews(cwd, sessionId) {
     for (const [rawKey, policy] of pathSession.entries.entries()) {
       const key = normalizePathPolicyKey(cwd, rawKey);
       if (key) pathView.sessionEntries.set(key, policy);
+      else pathView.session = "deny";
+    }
+    if (pathSession.entries.has("")) {
+      // The malformed empty key denies the blanket; valid allow entries must
+      // not re-open individual paths through the per-entry-first walk.
+      for (const [key, policy] of pathView.sessionEntries) {
+        if (policy === "allow") pathView.sessionEntries.delete(key);
+      }
     }
 
     if (resolved) {
@@ -607,37 +624,68 @@ export function loadSecurityViews(cwd, sessionId) {
  * matches are identified with `exact: true` so the permission gate can
  * distinguish an off-allowlist dangerous_tool approval from an ordinary
  * built-in safe prefix.
- * @returns {{policy: "allow"|"deny"|"ask"|null, prefix: string|null,
- *            source: "session"|"project"|"repo"|"global"|"env"|null,
- *            exact?: boolean}}
+ * @returns {PrefixPolicyResult}
  */
-export function effectivePrefixPolicyForSources(segment, sources) {
+function effectivePrefixPolicyForSourcesUnsafe(segment, sources) {
   if (!isPlainObject(sources))
     return { policy: null, prefix: null, source: null };
   const normalizedSegment =
     typeof segment === "string" ? segment.trimStart() : segment;
   const exactSessionPrefixes = new Set();
-  const rawExactPrefixes = sources.exactPrefixes;
-  if (
-    rawExactPrefixes &&
-    (typeof rawExactPrefixes === "object" ||
-      typeof rawExactPrefixes === "function")
-  ) {
-    if (typeof rawExactPrefixes[Symbol.iterator] === "function") {
-      for (const command of rawExactPrefixes) {
-        const key = normalizeExactCommand(command);
-        if (key.length > 0) exactSessionPrefixes.add(key);
-      }
-    } else if (typeof rawExactPrefixes.has === "function") {
-      // Retain compatibility with minimal hand-built ReadonlySet-like
-      // objects. Loaded sources are real Sets and take the branch above.
-      for (const command of [normalizedSegment, segment]) {
-        if (typeof command === "string" && rawExactPrefixes.has(command)) {
+  const denyExactSessionPrefixes = new Set();
+  const collectExact = (raw, target) => {
+    if (!raw || (typeof raw !== "object" && typeof raw !== "function")) return;
+    try {
+      if (typeof raw[Symbol.iterator] === "function") {
+        for (const command of raw) {
           const key = normalizeExactCommand(command);
-          if (key.length > 0) exactSessionPrefixes.add(key);
+          if (key.length === 0) denyExactSessionPrefixes.add("");
+          else target.add(key);
+        }
+      } else if (typeof raw.has === "function") {
+        // Compatibility with minimal hand-built ReadonlySet-like objects.
+        for (const command of [normalizedSegment, segment]) {
+          if (typeof command === "string" && raw.has(command)) {
+            const key = normalizeExactCommand(command);
+            if (key.length === 0) denyExactSessionPrefixes.add("");
+            else target.add(key);
+          }
         }
       }
+    } catch {
+      denyExactSessionPrefixes.add("");
     }
+  };
+  collectExact(sources.exactPrefixes, exactSessionPrefixes);
+  collectExact(sources.denyExactPrefixes, denyExactSessionPrefixes);
+  // Also accept hand-built object maps, not just the loaded Sets.
+  if (isPlainObject(sources.exactPrefixes)) {
+    const exactEntries = Object.entries(sources.exactPrefixes);
+    const isCollection =
+      typeof sources.exactPrefixes[Symbol.iterator] === "function" ||
+      typeof sources.exactPrefixes.has === "function";
+    if (!isCollection && exactEntries.length === 0)
+      denyExactSessionPrefixes.add("");
+    for (const [command, exact] of exactEntries) {
+      const key = normalizeExactCommand(command);
+      if (key.length === 0 || exact !== true) denyExactSessionPrefixes.add(key);
+      else exactSessionPrefixes.add(key);
+    }
+  }
+  if (isPlainObject(sources.denyExactPrefixes)) {
+    for (const command of Object.keys(sources.denyExactPrefixes)) {
+      denyExactSessionPrefixes.add(normalizeExactCommand(command));
+    }
+  }
+  if (
+    denyExactSessionPrefixes.has("") ||
+    (typeof normalizedSegment === "string" &&
+      normalizedSegment.length > 0 &&
+      denyExactSessionPrefixes.has(normalizedSegment))
+  ) {
+    // A corrupt exact marker is a deny, never an invitation to fall through
+    // to an ordinary session/settings allow for the same command.
+    return { policy: "deny", prefix: null, source: "session" };
   }
   if (
     typeof normalizedSegment === "string" &&
@@ -651,10 +699,23 @@ export function effectivePrefixPolicyForSources(segment, sources) {
       exact: true,
     };
 
+  /** @returns {PrefixPolicyMatch | null} */
   const inScope = (map, exactCommands = null) => {
+    if (!map) return null;
+    /** @type {PrefixPolicyMatch | null} */
     let best = null;
-    if (map)
-      for (const [prefix, policy] of map.entries()) {
+    try {
+      const entries =
+        typeof map.entries === "function"
+          ? map.entries()
+          : isPlainObject(map)
+            ? Object.entries(map)[Symbol.iterator]()
+            : null;
+      if (!entries) return { prefix: "", policy: "deny" };
+      for (const [rawPrefix, rawPolicy] of entries) {
+        const prefix = typeof rawPrefix === "string" ? rawPrefix : "";
+        const policy = parseSecurityPolicy(rawPolicy) ?? "deny";
+        if (prefix.length === 0) return { prefix: "", policy: "deny" };
         // The exact overlay above handles the one approved command. Skip a
         // marked ALLOW entry for every sibling; ask/deny entries must still
         // participate in ordinary longest-prefix matching.
@@ -665,39 +726,61 @@ export function effectivePrefixPolicyForSources(segment, sources) {
         )
           best = { prefix, policy };
       }
+    } catch {
+      return { prefix: "", policy: "deny" };
+    }
     return best;
   };
   // Session scope: the per-entry set first (same within-scope rule —
   // longest match wins), then the blanket. Both report source "session".
   const sessionScope = normalizeSessionSources(sources.session);
   if (sessionScope) {
+    if (sessionScope.entries.has(""))
+      return { policy: "deny", prefix: null, source: "session" };
     const perEntry = inScope(sessionScope.entries, exactSessionPrefixes);
-    if (perEntry)
+    if (perEntry && perEntry.prefix !== "")
       return {
         policy: perEntry.policy,
         prefix: perEntry.prefix,
         source: "session",
       };
+    if (perEntry) return { policy: "deny", prefix: null, source: "session" };
     if (sessionScope.blanket)
       return { policy: sessionScope.blanket, prefix: null, source: "session" };
   }
   const project = inScope(sources.project);
-  if (project)
+  if (project && project.prefix !== "")
     return {
       policy: project.policy,
       prefix: project.prefix,
       source: "project",
     };
+  if (project) return { policy: "deny", prefix: null, source: "project" };
   const repo = inScope(sources.repo);
-  if (repo) return { policy: repo.policy, prefix: repo.prefix, source: "repo" };
+  if (repo && repo.prefix !== "")
+    return { policy: repo.policy, prefix: repo.prefix, source: "repo" };
+  if (repo) return { policy: "deny", prefix: null, source: "repo" };
   const global = inScope(sources.global);
-  if (global)
+  if (global && global.prefix !== "")
     return { policy: global.policy, prefix: global.prefix, source: "global" };
+  if (global) return { policy: "deny", prefix: null, source: "global" };
   if (Array.isArray(sources.env))
     for (const prefix of sources.env)
       if (matchPolicyPrefix(normalizedSegment, prefix))
         return { policy: "allow", prefix, source: "env" };
   return { policy: null, prefix: null, source: null };
+}
+
+/**
+ * Never-throws boundary for malformed hand-built/source objects.
+ * @returns {PrefixPolicyResult}
+ */
+export function effectivePrefixPolicyForSources(segment, sources) {
+  try {
+    return effectivePrefixPolicyForSourcesUnsafe(segment, sources);
+  } catch {
+    return { policy: "deny", prefix: null, source: "session" };
+  }
 }
 
 /**

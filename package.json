@@ -48,8 +48,10 @@
     "postinstall": "node scripts/patch-node-modules.mjs",
     "pi": "pi",
     "test": "vitest run",
-    "test:coverage": "vitest run .pi/extensions/ --coverage",
-    "test:all": "npm test && npm run typecheck && npm run typecheck:checkjs && npm run webui:e2e",
+    "test:plannotator": "npx --yes bun@1.3.3 test --preload ./scripts/coverage-plannotator-preload.mjs vendor/plannotator",
+    "test:coverage": "vitest run --coverage",
+    "test:all": "npm test && npm run test:plannotator && npm run typecheck && npm run typecheck:checkjs && npm run lint && npm run lint:python && npm run format:check && npm run test:py && npm run test:coverage && node scripts/coverage-ratchet.mjs && npm run test:e2e",
+    "test:e2e": "npm run webui:e2e && npm run workflows:e2e && npm run test:concurrency-race && npm run test:concurrency-preflight-cancel && npm run test:concurrency-cross-process && npm run test:concurrency-queued-crash && npm run test:session-delete-blocked-write && npm run test:e2e:tool-timeout && npm run test:e2e:session-affinity && npm run webui:browser && npm run webui:failover -- --failover",
     "test:py": "python3 -m pytest benchmarks -q",
     "test:concurrency-race": "node scripts/concurrency-race-e2e.mjs",
     "test:concurrency-preflight-cancel": "node scripts/concurrency-preflight-cancel-e2e.mjs",
@@ -62,8 +64,8 @@
     "typecheck:checkjs": "tsc -p tsconfig.checkjs.json",
     "lint": "eslint . --max-warnings=0",
     "lint:python": "python3 -m ruff check .",
-    "format": "prettier --write .",
-    "format:check": "prettier --check .",
+    "format": "prettier --write . && python3 -m ruff format .",
+    "format:check": "prettier --check . && python3 -m ruff format --check .",
     "webui:e2e": "node scripts/webui-child-e2e.mjs",
     "webui:failover": "node scripts/webui-failover.mjs",
     "webui:browser": "node scripts/webui-browser-smoke.mjs",
@@ -103,6 +105,8 @@
     "@tobilu/qmd": "^2.5.2"
   },
   "overrides": {
+    "minimatch": ">=11.0.8",
+    "glob": "14.0.9",
     "parse5": "^8.1.1",
     "@earendil-works/pi-coding-agent": {
       "undici": "8.14.1",

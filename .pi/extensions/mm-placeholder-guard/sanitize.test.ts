@@ -90,19 +90,19 @@ describe("hasImageContent", () => {
   it("is false for text-only messages", () => {
     expect(
       hasImageContent([
-        { role: "user", content: "hi" },
-        { role: "user", content: [textBlock("hi")] },
+        { role: "user", content: "hi" } as any,
+        { role: "user", content: [textBlock("hi")] } as any,
       ]),
     ).toBe(false);
   });
 
   it("is true for a user or toolResult image block", () => {
-    expect(hasImageContent([{ role: "user", content: [imageBlock()] }])).toBe(
-      true,
-    );
+    expect(
+      hasImageContent([{ role: "user", content: [imageBlock()] } as any]),
+    ).toBe(true);
     expect(
       hasImageContent([
-        { role: "toolResult", content: [textBlock("x"), imageBlock()] },
+        { role: "toolResult", content: [textBlock("x"), imageBlock()] } as any,
       ]),
     ).toBe(true);
   });
@@ -111,7 +111,7 @@ describe("hasImageContent", () => {
 describe("sanitizeMessages", () => {
   it("leaves text-only message lists untouched (count 0, same refs)", () => {
     const m = { role: "user", content: "talk about the <image> token" };
-    const r = sanitizeMessages([m]);
+    const r = sanitizeMessages([m as any]);
     expect(r.count).toBe(0);
     expect(r.messages[0]).toBe(m);
   });
@@ -122,7 +122,7 @@ describe("sanitizeMessages", () => {
       role: "toolResult",
       content: [textBlock("Attached image(s) from tool result:"), imageBlock()],
     };
-    const r = sanitizeMessages([history, withImage]);
+    const r = sanitizeMessages([history as any, withImage as any]);
     expect(r.count).toBe(1);
     expect(r.messages[0]).not.toBe(history);
     expect((r.messages[0] as { content: string }).content).toBe(
@@ -147,7 +147,7 @@ describe("sanitizeMessages", () => {
       role: "user",
       content: [textBlock("Attached image:"), imageBlock("DATA")],
     };
-    const r = sanitizeMessages([assistant, userWithImage]);
+    const r = sanitizeMessages([assistant as any, userWithImage as any]);
     expect(r.count).toBe(2);
     const content = (r.messages[0] as { content: unknown[] }).content;
     expect(content[0]).toEqual({
@@ -180,7 +180,7 @@ describe("sanitizeMessages", () => {
       ],
     };
     const withImage = { role: "user", content: [imageBlock()] };
-    const r = sanitizeMessages([assistant, withImage]);
+    const r = sanitizeMessages([assistant as any, withImage as any]);
     expect(r.count).toBe(2);
     const args = (
       r.messages[0] as {
@@ -198,7 +198,7 @@ describe("sanitizeMessages", () => {
 
   it("handles unknown/custom message shapes defensively", () => {
     const weird = { role: "custom", content: 42 };
-    const r = sanitizeMessages([weird, "not-an-object"]);
+    const r = sanitizeMessages([weird as any, "not-an-object" as any]);
     expect(r.count).toBe(0);
     expect(r.messages[0]).toBe(weird);
   });

@@ -47,6 +47,13 @@ import {
   collectSymbols,
   type SeverityFilter,
 } from "./lsp-core.js";
+import {
+  authorizeLspCall,
+  clearLspCallApproval,
+  consumeLspCallApproval,
+  markLspCallApproved,
+  type LspAuthorizationContext,
+} from "./lsp-authorization.js";
 
 const PREVIEW_LINES = 10;
 export const MAX_SYMBOL_LINES = 100;
@@ -377,6 +384,28 @@ function formatCodeActions(actions: CodeActionLike[]): string[] {
 }
 
 export default function (pi: ExtensionAPI) {
+  // Register the gate in the tool module itself, not only in the combined
+  // index extension. This keeps standalone `pi --extension ./lsp-tool.ts`
+  // usage subject to the same authorization and workspace-boundary checks.
+  pi.on?.("tool_call", async (event, ctx) => {
+    if (event.toolName !== "lsp") return undefined;
+    const manager = getOrCreateManager(ctx.cwd);
+    const rawEvent = event as typeof event & {
+      args?: Record<string, unknown>;
+    };
+    const result = await authorizeLspCall(
+      manager,
+      (rawEvent.input ?? rawEvent.args ?? {}) as Record<string, unknown>,
+      ctx as LspAuthorizationContext,
+      event.toolCallId,
+    );
+    if (event.toolCallId) {
+      if (result) clearLspCallApproval(event.toolCallId);
+      else markLspCallApproved(event.toolCallId);
+    }
+    return result;
+  });
+
   pi.registerTool({
     name: "lsp",
     label: "LSP",
@@ -386,7 +415,7 @@ Actions: definition, references, hover, signature, rename (require file + line/c
 Use bash to find files: find src -name "*.ts" -type f`,
     parameters: LspParams,
 
-    async execute(_toolCallId, params, signalArg, onUpdateArg, ctxArg) {
+    async execute(toolCallId, params, signalArg, onUpdateArg, ctxArg) {
       const {
         signal,
         onUpdate: _onUpdate,
@@ -394,6 +423,20 @@ Use bash to find files: find src -name "*.ts" -type f`,
       } = normalizeExecuteArgs(onUpdateArg, ctxArg, signalArg);
       if (signal?.aborted) return cancelledToolResult();
       const manager = getOrCreateManager(ctx.cwd);
+      // Normally the tool_call hook above has already approved this exact
+      // call. Keep an execution-time fail-closed fallback for direct tool
+      // invocation and for embedders that invoke registered tools directly.
+      const hookApproved =
+        typeof toolCallId === "string" && consumeLspCallApproval(toolCallId);
+      if (!hookApproved) {
+        const denied = await authorizeLspCall(
+          manager,
+          params as Record<string, unknown>,
+          ctx as LspAuthorizationContext,
+          toolCallId,
+        );
+        if (denied) throw new Error(denied.reason);
+      }
       const {
         action,
         file,

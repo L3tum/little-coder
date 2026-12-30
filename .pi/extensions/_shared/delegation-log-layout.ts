@@ -10,9 +10,12 @@ import {
   canonicalizePath,
   isPathWithin,
   withDirectoryAnchor,
-  // @ts-expect-error atomic-write.mjs is the shared plain-JS implementation.
+  type AtomicWriteGuardPaths,
+  type AtomicWriteOptions,
 } from "./atomic-write.mjs";
 import { atomicWriteJson, atomicWriteText } from "./settings-write.mjs";
+
+export type { AtomicWriteGuardPaths, AtomicWriteOptions };
 
 // ---------------------------------------------------------------------------
 // Sidecar layout
@@ -155,22 +158,6 @@ export function sessionDelegationDir(
 // Alias-safe atomic writes and directory pinning
 // ---------------------------------------------------------------------------
 
-export interface AtomicWriteGuardPaths {
-  destination: string;
-  tmp: string;
-  parent: string;
-}
-
-/** Options understood by atomic-write.mjs (re-exported by settings-write). */
-export interface AtomicWriteOptions {
-  directoryMode?: number;
-  expectedParent?: string;
-  expectedParentPath?: string;
-  expectedParentExisted?: boolean;
-  expectedParentIdentity?: Stats;
-  guard?: (paths: AtomicWriteGuardPaths) => boolean | void;
-}
-
 export interface WriteParentPin {
   /** The path as supplied by the caller, retained for replacement checks. */
   alias: string;
@@ -180,21 +167,8 @@ export interface WriteParentPin {
   existed: boolean;
 }
 
-type AtomicWriteJsonWithOptions = (
-  path: string,
-  value: unknown,
-  options?: AtomicWriteOptions,
-) => void;
-type AtomicWriteTextWithOptions = (
-  path: string,
-  text: string | Buffer,
-  options?: AtomicWriteOptions,
-) => void;
-
-const writeJsonAtomic =
-  atomicWriteJson as unknown as AtomicWriteJsonWithOptions;
-const writeTextAtomic =
-  atomicWriteText as unknown as AtomicWriteTextWithOptions;
+const writeJsonAtomic = atomicWriteJson;
+const writeTextAtomic = atomicWriteText;
 
 /** Typed wrappers for the lock-free writer's parent-pinning options. */
 export function writeAtomicJson(

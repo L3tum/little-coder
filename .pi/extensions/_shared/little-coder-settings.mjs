@@ -65,10 +65,31 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { canonicalizePath } from "./atomic-write.mjs";
 import { fileFreshnessKey } from "./freshness.mjs";
 import { updateSettingsFile } from "./settings-write.mjs";
+
+/** Absolute spelling which retains raw symlink/.. ordering. */
+function absoluteRaw(value) {
+  const text = String(value);
+  return isAbsolute(text) ? text : `${process.cwd()}${sep}${text}`;
+}
+
+/** Append fixed path components without path.join collapsing a raw `..`. */
+function appendRaw(base, ...parts) {
+  let out = String(base);
+  if (out.length === 0) out = process.cwd();
+  for (const part of parts) out = `${out}${sep}${part}`;
+  return out;
+}
+
+/** Canonical settings filename, or null for an unsafe/dangling alias. */
+function canonicalSettingsFile(value) {
+  const canonical = canonicalizePath(value);
+  return canonical.invalid || canonical.dangling ? null : canonical.path;
+}
 
 /**
  * pi's agent dir: $PI_CODING_AGENT_DIR (with `~` / `~/x` expansion, same
@@ -80,7 +101,9 @@ export function getAgentDir() {
   if (env && env.trim().length > 0) {
     if (env === "~") return homedir();
     if (env.startsWith("~/")) return homedir() + env.slice(1);
-    return resolve(env);
+    // Keep `..` intact until the settings reader has followed symlinks in
+    // kernel order; resolve() here would erase a preceding link/.. alias.
+    return absoluteRaw(env);
   }
   return join(homedir(), ".pi", "agent");
 }
@@ -93,7 +116,7 @@ export function getAgentDir() {
  */
 export function pkgSettingsRoot() {
   const override = process.env.LITTLE_CODER_PKG_ROOT;
-  if (override && override.trim().length > 0) return resolve(override);
+  if (override && override.trim().length > 0) return absoluteRaw(override);
   const here = dirname(fileURLToPath(import.meta.url));
   return join(here, "..", "..", "..");
 }
@@ -128,12 +151,14 @@ export function pkgSettingsRoot() {
  * @returns {{namespace: Record<string, unknown> | null, defaultProjectTrust: string | null} | null}
  */
 export function readLittleCoderScope(path) {
-  const key = fileFreshnessKey(path);
+  const file = canonicalSettingsFile(path);
+  if (file === null) return null; // unsafe/dangling alias: fail closed
+  const key = fileFreshnessKey(file);
   if (key === null) return null; // missing / unstatable: null, not cached
-  const hit = littleCoderScopeCache.get(path);
+  const hit = littleCoderScopeCache.get(file);
   if (hit && hit.key === key) return hit.result;
-  const result = readLittleCoderScopeUncached(path);
-  if (result !== null) littleCoderScopeCache.set(path, { key, result });
+  const result = readLittleCoderScopeUncached(file);
+  if (result !== null) littleCoderScopeCache.set(file, { key, result });
   return result;
 }
 
@@ -165,6 +190,7 @@ function readLittleCoderScopeUncached(path) {
       ? /** @type {Record<string, unknown>} */ (ns)
       : null;
   const dpt = raw.defaultProjectTrust;
+  if (namespace) installSettingAliases(namespace);
   return {
     namespace,
     defaultProjectTrust: typeof dpt === "string" && dpt.length > 0 ? dpt : null,
@@ -181,6 +207,357 @@ export function clearLittleCoderScopeCache() {
   littleCoderScopeCache.clear();
 }
 
+// ── camelCase/snake_case key compatibility ───────────────────────────────
+// Settings are persisted in snake_case, while a few consumers use camelCase
+// runtime shapes (notably workflows). Keep the persisted spelling canonical,
+// but install non-enumerable aliases so either spelling has identical reads
+// and writes. The aliases do not change JSON, Object.keys, or deep equality.
+
+const generatedAliases = new WeakMap();
+
+function isPlainRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Convert a fixed settings key to its canonical snake_case spelling. */
+function canonicalSettingsKey(key) {
+  return String(key)
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase();
+}
+
+function camelSettingsKey(key) {
+  return String(key).replace(/_([a-z0-9])/g, (_, letter) =>
+    letter.toUpperCase(),
+  );
+}
+
+function hasOwn(value, key) {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+function defineOwn(value, key, descriptor) {
+  Object.defineProperty(value, key, {
+    configurable: true,
+    ...descriptor,
+  });
+}
+
+/** @typedef {false | "map" | "all"} SettingsAliasMode */
+/**
+ * Generated alias getters carry a private marker so cleanup never removes a
+ * user-defined accessor which happens to use the same property name.
+ * @typedef {(() => unknown) & {__littleCoderSettingsAlias?: boolean}} SettingsAliasGetter
+ */
+
+/**
+ * @param {(() => unknown) | undefined} getter
+ * @returns {boolean}
+ */
+function isSettingsAliasGetter(getter) {
+  const aliasGetter = /** @type {SettingsAliasGetter | undefined} */ (getter);
+  return aliasGetter?.__littleCoderSettingsAlias === true;
+}
+
+function clearSettingAliases(value) {
+  const aliases = generatedAliases.get(value);
+  if (!aliases) return;
+  for (const alias of aliases) {
+    if (!hasOwn(value, alias)) continue;
+    const descriptor = Object.getOwnPropertyDescriptor(value, alias);
+    // Only remove properties installed by this module; never remove a real
+    // user key which happens to collide with an alias.
+    if (isSettingsAliasGetter(descriptor?.get)) {
+      delete value[alias];
+    }
+  }
+  generatedAliases.delete(value);
+}
+
+/**
+ * Install non-enumerable camel/snake aliases recursively. Exact keys always
+ * win over aliases; aliases are accessors, so assigning through either spelling
+ * updates the same underlying property.
+ */
+// Dynamic maps must keep their user-defined keys. "map" preserves only the
+// immediate map keys; "all" also preserves nested prefix/path/scope keys.
+const DYNAMIC_MAP_KEYS = new Set([
+  "model_profiles",
+  "projects",
+  "subagent_models",
+  "subagent_thinking",
+  "session_id_headers",
+]);
+const PRESERVE_ALL_KEYS = new Set(["bash_allow", "paths", "prefixes"]);
+
+/** @param {SettingsAliasMode} [mode=false] */
+function installSettingAliases(value, seen = new WeakSet(), mode = false) {
+  if (!isPlainRecord(value) && !Array.isArray(value)) return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const childMode = mode === "all" ? "all" : false;
+    for (const entry of value) installSettingAliases(entry, seen, childMode);
+    return value;
+  }
+
+  clearSettingAliases(value);
+  if (mode !== false) {
+    // Dynamic map/path keys are user data, not setting names. Never collapse
+    // or alias them; only normalize fixed objects nested inside a map entry.
+    for (const key of Object.keys(value)) {
+      installSettingAliases(value[key], seen, mode === "all" ? "all" : false);
+    }
+    return value;
+  }
+
+  // If a hand-built/legacy object contains both spellings, canonicalize the
+  // collision before installing aliases so both property names read one value.
+  for (const key of Object.keys(value)) {
+    const canonical = canonicalSettingsKey(key);
+    if (key !== canonical && hasOwn(value, canonical)) delete value[key];
+  }
+  for (const key of Object.keys(value)) {
+    /** @type {SettingsAliasMode} */
+    let childMode = false;
+    if (PRESERVE_ALL_KEYS.has(canonicalSettingsKey(key))) childMode = "all";
+    else if (DYNAMIC_MAP_KEYS.has(canonicalSettingsKey(key))) childMode = "map";
+    installSettingAliases(value[key], seen, childMode);
+  }
+  const aliases = new Set();
+  for (const key of Object.keys(value)) {
+    for (const alias of [canonicalSettingsKey(key), camelSettingsKey(key)]) {
+      if (alias === key || hasOwn(value, alias)) continue;
+      /** @type {SettingsAliasGetter} */
+      const get = function () {
+        return value[key];
+      };
+      get.__littleCoderSettingsAlias = true;
+      const set = function (next) {
+        const normalized = canonicalizeSettingsKeys(next);
+        installSettingAliases(normalized);
+        defineOwn(value, key, {
+          value: normalized,
+          writable: true,
+          enumerable: true,
+        });
+      };
+      defineOwn(value, alias, {
+        get,
+        set,
+        enumerable: false,
+      });
+      aliases.add(alias);
+    }
+  }
+  if (aliases.size > 0) generatedAliases.set(value, aliases);
+  return value;
+}
+
+/** Canonicalize fixed keys in place, preserving dynamic map/path keys. */
+/** @param {SettingsAliasMode} [mode=false] */
+function canonicalizeSettingsKeys(value, mode = false, seen = new WeakSet()) {
+  if (!isPlainRecord(value) && !Array.isArray(value)) return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const childMode = mode === "all" ? "all" : false;
+    for (const entry of value) canonicalizeSettingsKeys(entry, childMode, seen);
+    return value;
+  }
+
+  clearSettingAliases(value);
+  const preserve = mode === "map" || mode === "all";
+  const entries = Object.keys(value).map((key) => ({
+    oldKey: key,
+    key: preserve ? key : canonicalSettingsKey(key),
+    value: value[key],
+  }));
+  // If both spellings are present, the already-canonical key wins. Normal
+  // writes go through the alias setter and therefore do not create this
+  // ambiguous state in the first place.
+  const unique = new Map();
+  for (const pass of ["canonical", "alias"]) {
+    for (const entry of entries) {
+      const isCanonical = entry.oldKey === entry.key;
+      if ((pass === "canonical") !== isCanonical) continue;
+      if (!unique.has(entry.key)) unique.set(entry.key, entry);
+    }
+  }
+  for (const key of Object.keys(value)) delete value[key];
+  for (const [key, entry] of unique) {
+    defineOwn(value, key, {
+      value: entry.value,
+      writable: true,
+      enumerable: true,
+    });
+    /** @type {SettingsAliasMode} */
+    let childMode = false;
+    if (mode === "all") childMode = "all";
+    else if (PRESERVE_ALL_KEYS.has(key)) childMode = "all";
+    else if (DYNAMIC_MAP_KEYS.has(key)) childMode = "map";
+    canonicalizeSettingsKeys(entry.value, childMode, seen);
+  }
+  return value;
+}
+
+/** Find an own key by exact spelling first, then camel/snake equivalence. */
+function findSettingKey(record, key) {
+  if (!isPlainRecord(record) || typeof key !== "string") return null;
+  const canonical = canonicalSettingsKey(key);
+  // The persisted/canonical spelling wins if a legacy object contains both.
+  if (key !== canonical && hasOwn(record, canonical)) return canonical;
+  if (hasOwn(record, key)) return key;
+  if (hasOwn(record, canonical)) return canonical;
+  for (const candidate of Object.keys(record)) {
+    if (canonicalSettingsKey(candidate) === canonical) return candidate;
+  }
+  return null;
+}
+
+function readSettingPath(record, key) {
+  if (!isPlainRecord(record) || typeof key !== "string") {
+    return { found: false, value: undefined };
+  }
+  // An exact dotted key is a legitimate dynamic key and takes precedence over
+  // treating the same string as a path.
+  const exact = findSettingKey(record, key);
+  if (exact !== null) return { found: true, value: record[exact] };
+  const segments = key.split(".");
+  let current = record;
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index];
+    const actual = findSettingKey(current, segment);
+    if (actual === null) return { found: false, value: undefined };
+    current = current[actual];
+    if (index < segments.length - 1 && !isPlainRecord(current)) {
+      return { found: false, value: undefined };
+    }
+  }
+  return { found: true, value: current };
+}
+
+function prepareSettingsDocumentForWrite(doc) {
+  if (!isPlainRecord(doc) || !isPlainRecord(doc.little_coder)) return;
+  canonicalizeSettingsKeys(doc.little_coder);
+  installSettingAliases(doc.little_coder);
+}
+
+// A mutation callback can REPLACE a nested object and then write through a
+// legacy alias in the same callback. Install aliases lazily through a deep
+// proxy as well as before/after the callback, so that replacement objects
+// cannot strand a new value under a parallel camelCase key. Dynamic map keys
+// retain their mode and are never normalized as fixed setting names.
+const settingsProxyCache = new WeakMap();
+const settingsProxyRaw = new WeakMap();
+
+function settingsChildMode(key) {
+  const canonical = canonicalSettingsKey(String(key));
+  if (PRESERVE_ALL_KEYS.has(canonical)) return "all";
+  if (DYNAMIC_MAP_KEYS.has(canonical)) return "map";
+  return "fixed";
+}
+
+function rawSettingsProxy(value) {
+  return settingsProxyRaw.get(value) ?? value;
+}
+
+function prepareSettingsProxyTarget(target, mode) {
+  if (mode === "fixed") installSettingAliases(target);
+  else if (mode === "map" || mode === "all")
+    installSettingAliases(target, new WeakSet(), mode);
+}
+
+function wrapSettingsProxy(value, mode) {
+  if (!isPlainRecord(value) && !Array.isArray(value)) return value;
+  const target = rawSettingsProxy(value);
+  if (mode === "raw") return target;
+  let modes = settingsProxyCache.get(target);
+  if (!modes) {
+    modes = new Map();
+    settingsProxyCache.set(target, modes);
+  }
+  const cached = modes.get(mode);
+  if (cached) return cached;
+
+  const prepareValue = (child, childMode) => {
+    const raw = rawSettingsProxy(child);
+    if (childMode === "raw") return raw;
+    prepareSettingsProxyTarget(raw, childMode);
+    return raw;
+  };
+  const childModeFor = (key) => {
+    if (mode === "root") return key === "little_coder" ? "fixed" : "raw";
+    if (mode === "all") return "all";
+    if (mode === "map") return "fixed";
+    return settingsChildMode(key);
+  };
+  const handler = {
+    get(targetObject, property, receiver) {
+      prepareSettingsProxyTarget(targetObject, mode);
+      const value = Reflect.get(targetObject, property, receiver);
+      return wrapSettingsProxy(value, childModeFor(property));
+    },
+    set(targetObject, property, value, receiver) {
+      prepareSettingsProxyTarget(targetObject, mode);
+      const raw = prepareValue(value, childModeFor(property));
+      const actualProperty =
+        mode === "fixed" && typeof property === "string"
+          ? canonicalSettingsKey(property)
+          : property;
+      return Reflect.set(targetObject, actualProperty, raw, receiver);
+    },
+    defineProperty(targetObject, property, descriptor) {
+      prepareSettingsProxyTarget(targetObject, mode);
+      let actualProperty = property;
+      if (
+        mode === "fixed" &&
+        typeof property === "string" &&
+        ("value" in descriptor || "writable" in descriptor)
+      ) {
+        const canonical = canonicalSettingsKey(property);
+        const current = Reflect.getOwnPropertyDescriptor(
+          targetObject,
+          property,
+        );
+        if (
+          property !== canonical &&
+          hasOwn(targetObject, canonical) &&
+          isSettingsAliasGetter(current?.get)
+        )
+          actualProperty = canonical;
+      }
+      const next = { ...descriptor };
+      if ("value" in next)
+        next.value = prepareValue(next.value, childModeFor(property));
+      return Reflect.defineProperty(targetObject, actualProperty, next);
+    },
+    deleteProperty(targetObject, property) {
+      prepareSettingsProxyTarget(targetObject, mode);
+      let actualProperty = property;
+      if (mode === "fixed" && typeof property === "string") {
+        const canonical = canonicalSettingsKey(property);
+        const current = Reflect.getOwnPropertyDescriptor(
+          targetObject,
+          property,
+        );
+        if (
+          property !== canonical &&
+          hasOwn(targetObject, canonical) &&
+          isSettingsAliasGetter(current?.get)
+        )
+          actualProperty = canonical;
+      }
+      return Reflect.deleteProperty(targetObject, actualProperty);
+    },
+  };
+  const proxy = new Proxy(target, handler);
+  modes.set(mode, proxy);
+  settingsProxyRaw.set(proxy, target);
+  return proxy;
+}
+
 /**
  * Per-key merge: for each top-level key of `little_coder`, the first scope
  * (project → global → pkg) that HAS the key wins. No deep merge.
@@ -190,19 +567,61 @@ export function clearLittleCoderScopeCache() {
  * @returns {Record<string, unknown>}
  */
 export function mergeNamespaces(project, global, pkg) {
-  const scopes = [project, global, pkg].filter((s) => s !== null);
+  const scopes = [project, global, pkg].filter(isPlainRecord);
   /** @type {Record<string, unknown>} */
   const merged = Object.create(null);
-  const keys = new Set();
-  for (const scope of scopes) for (const k of Object.keys(scope)) keys.add(k);
-  for (const key of keys) {
-    for (const scope of scopes) {
-      if (Object.prototype.hasOwnProperty.call(scope, key)) {
-        merged[key] = scope[key];
-        break;
+  const winners = new Map();
+  for (const scope of scopes) {
+    const keys = Object.keys(scope).sort((a, b) => {
+      const aExact = a === canonicalSettingsKey(a);
+      const bExact = b === canonicalSettingsKey(b);
+      return aExact === bExact ? 0 : aExact ? -1 : 1;
+    });
+    for (const key of keys) {
+      const logical = canonicalSettingsKey(key);
+      const previous = winners.get(logical);
+      if (!previous) {
+        winners.set(logical, { scope, key });
+      } else if (
+        previous.scope === scope &&
+        key === logical &&
+        previous.key !== logical
+      ) {
+        // An exact canonical spelling beats an alias in the same scope.
+        winners.set(logical, { scope, key });
       }
     }
   }
+  const mergedAliases = new Set();
+  for (const [logical, winner] of winners) {
+    const value = winner.scope[winner.key];
+    try {
+      installSettingAliases(value);
+    } catch {
+      // Keep the merged value readable even for frozen hand-built scopes.
+    }
+    defineOwn(merged, winner.key, {
+      value,
+      writable: true,
+      enumerable: true,
+    });
+    const aliases = new Set();
+    for (const alias of [logical, camelSettingsKey(logical)]) {
+      if (alias === winner.key || hasOwn(merged, alias)) continue;
+      /** @type {SettingsAliasGetter} */
+      const get = function () {
+        return merged[winner.key];
+      };
+      get.__littleCoderSettingsAlias = true;
+      const set = function (next) {
+        merged[winner.key] = next;
+      };
+      defineOwn(merged, alias, { get, set, enumerable: false });
+      aliases.add(alias);
+      mergedAliases.add(alias);
+    }
+  }
+  if (mergedAliases.size > 0) generatedAliases.set(merged, mergedAliases);
   return merged;
 }
 
@@ -219,12 +638,16 @@ export function mergeNamespaces(project, global, pkg) {
  */
 export function resolveLittleCoderSettings(cwd) {
   const effectiveCwd = cwd ?? process.cwd();
+  // appendRaw is intentional: join(effectiveCwd, ...) would lexically turn
+  // repo/link/.. into repo before readLittleCoderScope can follow link.
   const project =
-    readLittleCoderScope(join(effectiveCwd, ".pi", "settings.json"))
+    readLittleCoderScope(appendRaw(effectiveCwd, ".pi", "settings.json"))
       ?.namespace ?? null;
-  const globalRead = readLittleCoderScope(join(getAgentDir(), "settings.json"));
+  const globalRead = readLittleCoderScope(
+    appendRaw(getAgentDir(), "settings.json"),
+  );
   const pkg =
-    readLittleCoderScope(join(pkgSettingsRoot(), ".pi", "settings.json"))
+    readLittleCoderScope(appendRaw(pkgSettingsRoot(), ".pi", "settings.json"))
       ?.namespace ?? null;
 
   return {
@@ -256,13 +679,23 @@ export function resolveLittleCoderSettings(cwd) {
  * @param {boolean} trusted
  * @returns {unknown} undefined when no in-scope scope has the key.
  */ export function resolveKey(resolved, key, trusted) {
-  if (trusted) {
-    const v = resolved.project ? resolved.project[key] : undefined;
-    if (v !== undefined) return v;
+  if (!isPlainRecord(resolved) || typeof key !== "string") return undefined;
+  const scopes = trusted
+    ? [resolved.project, resolved.global, resolved.pkg]
+    : [resolved.global, resolved.pkg];
+  for (const scope of scopes) {
+    const result = readSettingPath(scope, key);
+    if (!result.found || result.value === undefined) continue;
+    // Hand-built resolution objects (and older callers) may not have gone
+    // through the JSON reader, so install aliases at the read boundary too.
+    try {
+      installSettingAliases(result.value);
+    } catch {
+      // Frozen/hand-built objects still retain exact-key lookup behavior.
+    }
+    return result.value;
   }
-  const g = resolved.global ? resolved.global[key] : undefined;
-  if (g !== undefined) return g;
-  return resolved.pkg ? resolved.pkg[key] : undefined;
+  return undefined;
 }
 
 // ── GLOBAL settings document: the single freshness-cached reader ───────────
@@ -302,7 +735,8 @@ const globalSettingsDocCache = new Map();
  *   cached).
  */
 export function readGlobalSettingsDoc() {
-  const path = join(getAgentDir(), "settings.json");
+  const path = canonicalSettingsFile(appendRaw(getAgentDir(), "settings.json"));
+  if (path === null) return null;
   const key = fileFreshnessKey(path);
   if (key !== null) {
     const hit = globalSettingsDocCache.get(path);
@@ -310,6 +744,9 @@ export function readGlobalSettingsDoc() {
   }
   try {
     const doc = JSON.parse(readFileSync(path, "utf-8"));
+    if (isPlainRecord(doc) && isPlainRecord(doc.little_coder)) {
+      installSettingAliases(doc.little_coder);
+    }
     if (key !== null) globalSettingsDocCache.set(path, { key, doc });
     return doc;
   } catch {
@@ -519,9 +956,25 @@ function settingsErrMsg(err) {
  * @returns {Promise<{ok: boolean, path: string, error?: string}>}
  */
 export async function updateGlobalSettings(mutate) {
-  const path = join(getAgentDir(), "settings.json");
+  const rawPath = appendRaw(getAgentDir(), "settings.json");
+  const path = canonicalSettingsFile(rawPath);
+  if (path === null) {
+    return {
+      ok: false,
+      path: rawPath,
+      error: "unsafe or dangling global settings path",
+    };
+  }
   try {
-    const result = await updateSettingsFile(path, mutate);
+    const result = await updateSettingsFile(path, async (doc) => {
+      // Normalize existing aliases before the callback so assigning through a
+      // camelCase alias updates the canonical snake_case property.
+      prepareSettingsDocumentForWrite(doc);
+      const mutation = await mutate(wrapSettingsProxy(doc, "root"));
+      // Also cover replacement objects and direct defineProperty writes.
+      prepareSettingsDocumentForWrite(doc);
+      return mutation;
+    });
     if (result.ok) return { ok: true, path };
     return { ok: false, path, error: result.error };
   } catch (err) {
@@ -554,11 +1007,13 @@ export function readShellSettings(cwd) {
   const effectiveCwd = cwd ?? process.cwd();
   // Highest precedence first (project beats global, like pi's merge).
   const scopes = [
-    join(effectiveCwd, ".pi", "settings.json"),
-    join(getAgentDir(), "settings.json"),
+    appendRaw(effectiveCwd, ".pi", "settings.json"),
+    appendRaw(getAgentDir(), "settings.json"),
   ];
   for (const key of ["shellPath", "shellCommandPrefix"]) {
-    for (const path of scopes) {
+    for (const candidate of scopes) {
+      const path = canonicalSettingsFile(candidate);
+      if (path === null) continue;
       try {
         if (!existsSync(path)) continue;
         const raw = JSON.parse(readFileSync(path, "utf-8"));

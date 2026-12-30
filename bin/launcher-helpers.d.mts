@@ -1,8 +1,10 @@
 // Type declarations for launcher-helpers.mjs (testable launcher primitives
-// used by bin/little-coder.mjs). The shared spawn/AGENTS.md policy (heap
-// cap + AGENTS.md dedupe guard) moved to
+// used by bin/little-coder.mjs and bin/little-coder-bolt.mjs). The shared
+// spawn/AGENTS.md policy (heap cap + AGENTS.md dedupe guard) moved to
 // .pi/extensions/_shared/process-policy.mjs — re-exported below so the
 // launcher's import surface is unchanged.
+
+import type { ChildProcess } from "node:child_process";
 
 /**
  * Renders the LITTLE_CODER_TIMING=1 launcher phase line.
@@ -20,17 +22,24 @@ export {
  * @deprecated Renamed to `shouldAppendAgentsMd` (the identical function,
  * same import). Kept only as a back-compat seam so out-of-tree importers
  * of the shipped `bin/` helpers keep working across the rename — the
- * launcher itself uses the new name.
+ * launchers themselves use the new name.
  */
 export { shouldAppendAgentsMd as shouldAppendSystemPrompt } from "../.pi/extensions/_shared/process-policy.mjs";
 
-/**
- * Sets the quiet/offline subagent environment variables on `env` (mutates and
- * returns it).
- */
-export function applySubAgentEnv(
-  env: Record<string, string | undefined>,
-): Record<string, string | undefined>;
+/** Compose the shared Node/Pi-Bolt pi argument vector. */
+export function composeLauncherArgv(options: {
+  pkgRoot: string;
+  rawUserArgs: string[];
+  extArgs: string[];
+  packageArgs: string[];
+  cwd?: string;
+}): string[];
+
+/** Forward parent signals and mirror the child's exit status or signal. */
+export function wireLauncherChild(
+  child: ChildProcess,
+  options: { label: string; childName: string },
+): void;
 
 /** True when `path` is a bundled branding extension entry point. */
 export function isBrandingExtensionPath(path: string): boolean;

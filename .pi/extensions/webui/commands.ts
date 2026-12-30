@@ -154,7 +154,14 @@ export function registerWebUiCommands(
           // HERE (and in the server's readPasswordHash), not in the reader —
           // a present-but-malformed hash means the dashboard is FAIL-CLOSED
           // LOCKED, not "protected".
-          const storedHash = readWebUiPasswordHash();
+          let storedHash: unknown;
+          try {
+            storedHash = readWebUiPasswordHash();
+          } catch {
+            // An unexpected reader failure is unknown credential state, not
+            // an absent password. Keep the dashboard locked below.
+            storedHash = undefined;
+          }
           const passwordValid = isCredentialRecord(storedHash);
           say(
             `web UI enabled — ${getWebUiUrl()} (starts on the next tick if this terminal owns it)${

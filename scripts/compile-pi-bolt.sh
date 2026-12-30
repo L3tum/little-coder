@@ -287,8 +287,9 @@ cache_checksums_ok() {
   ( cd "$dir" && "${SHA_CHECK[@]}" EXTRACTED-SHA256SUMS ) >/dev/null 2>&1
 }
 
-# Post-extract symlink containment: a symlink whose resolved target leaves
-# DIR is refused (the compile COPIES and EXECUTES what it finds, so an
+# Symlink containment, used on the link-only staging pass and cache HITs: a
+# symlink whose resolved target leaves DIR is refused (the compile COPIES and
+# EXECUTES what it finds, so an
 # escaping link is a read/write path outside the tree — e.g. a `.pibolt-plugins`
 # link aimed at ~/.pi/agent/extensions would run code next startup). Links
 # whose target stays inside DIR are ACCEPTED even when they are dangling or
@@ -358,6 +359,125 @@ else
   realpath_has_relbase=""
 fi
 
+# A cache entry is executable only when its regular-file checksums match and
+# every link stays inside the entry and its individual kit/runtime roots.
+# Check links before checksums so a tampered link cannot redirect a read
+# through the cache record.
+cache_usable() {
+  cache_ready "$1" &&
+    ! escaping_symlinks "$1" &&
+    ! escaping_symlinks "$1/kit" &&
+    ! escaping_symlinks "$1/runtime" &&
+    cache_checksums_ok "$1"
+}
+
+# Pair the names-only and verbose tar listings by member order. Names come
+# from the names-only listing (so spaces and tar's link-target formatting do
+# not matter); the verbose listing supplies only member types. Mismatched or
+# malformed listings are refused rather than risking an unvetted extraction.
+archive_symlink_names() {
+  local label="$1" name_count="$2"
+  LC_ALL=C awk -v label="$label" -v name_count="$name_count" '
+    function clean_name(path,    n, parts, stack, top, i, seg, out) {
+      n = split(path, parts, "/")
+      top = 0
+      for (i = 1; i <= n; i++) {
+        seg = parts[i]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") {
+          if (top == 0) return "../"
+          top--
+        } else {
+          top++
+          stack[top] = seg
+        }
+      }
+      out = ""
+      for (i = 1; i <= top; i++)
+        out = out (out == "" ? "" : "/") stack[i]
+      return out
+    }
+    NR <= name_count {
+      original[NR] = $0
+      name = clean_name($0)
+      if (name == "" || name == "../") {
+        printf "%s: invalid member name: %s\n", label, $0 > "/dev/stderr"
+        bad = 1
+      }
+      members[NR] = name
+      next
+    }
+    {
+      member = NR - name_count
+      type = substr($0, 1, 1)
+      name = members[member]
+      original_name = original[member]
+      if (name == "" || name == "../") next
+      if (name in seen && (type == "l" || seen[name] == "l")) {
+        printf "%s: duplicate member involving a symlink: %s\n", label, name > "/dev/stderr"
+        bad = 1
+        next
+      }
+      seen[name] = type
+      if (type == "l") {
+        if (index($0, " -> ") == 0) {
+          printf "%s: malformed symlink listing: %s\n", label, $0 > "/dev/stderr"
+          bad = 1
+          next
+        }
+        if (original_name ~ /\/$/) {
+          printf "%s: invalid symlink member: %s\n", label, original_name > "/dev/stderr"
+          bad = 1
+          next
+        }
+        symlinks[name] = 1
+        link_names[++link_count] = original_name
+      }
+    }
+    END {
+      if (NR != 2 * name_count) {
+        printf "%s: names and verbose tar listings differ in length\n", label > "/dev/stderr"
+        bad = 1
+      }
+      for (i = 1; i <= name_count; i++) {
+        name = members[i]
+        if (name == "" || name == "../") continue
+        rest = name
+        while ((pos = index(rest, "/")) > 0) {
+          ancestor = substr(rest, 1, pos - 1)
+          if (ancestor in symlinks) {
+            printf "%s: member beneath symlink: %s (through %s)\n", label, name, ancestor > "/dev/stderr"
+            bad = 1
+          }
+          rest = substr(rest, pos + 1)
+        }
+      }
+      if (bad) exit 1
+      for (i = 1; i <= link_count; i++) print link_names[i]
+    }
+  '
+}
+
+# Extract only links into an empty archive destination. Since no member below
+# a symlink was accepted, this pass cannot follow a link to write a child.
+extract_archive_symlinks() {
+  local archive="$1" dest="$2" names_list vlist names name name_count
+  names_list="$(LC_ALL=C tar -tzf "$archive")" || return 1
+  vlist="$(LC_ALL=C tar -tzvf "$archive")" || return 1
+  name_count="$(printf '%s\n' "$names_list" | wc -l)" || return 1
+  names="$(
+    {
+      printf '%s\n' "$names_list"
+      printf '%s\n' "$vlist"
+    } | archive_symlink_names "$archive" "$name_count"
+  )" || return 1
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    tar -xzf "$archive" -C "$dest" -- "$name" || return 1
+  done <<<"$names"
+  return 0
+}
+
 # Download kit + runtime for TAG/PLATFORM, verify both against the release's
 # SHA256SUMS, and publish CACHE_DIR atomically. Returns non-zero (after a
 # warning) whenever that fails, so the caller falls back to a plain compile.
@@ -403,11 +523,10 @@ populate_cache() {
   # pattern, section 4): refuse archives with absolute or ".." MEMBER NAMES
   # and hardlink members. Symlink members are NOT blanket-refused: real
   # pi-bolt kits ship npm-workspace in-tree links
-  # (node_modules/@scope/pkg -> ../../packages/x), so symlinks are vetted
-  # POST-extraction by CONTAINMENT (see has_escaping_symlink) — a link whose
-  # resolved target leaves the unpacked tree is what the compile would write
-  # or read through, and that shape is refused; in-tree links are the
-  # archive's own business.
+  # (node_modules/@scope/pkg -> ../../packages/x), so symlinks are extracted
+  # alone into staging and vetted by CONTAINMENT before the complete archives
+  # are unpacked. Members beneath symlinks are refused; in-tree links without
+  # such children remain the archive's own business.
   # NO PIPE into grep here: `tar ... | grep -q` under pipefail let grep's
   # early exit SIGPIPE tar (rc 141) as soon as the listing exceeded the ~64 KB
   # pipe buffer — REAL kit listings are ~660 KB — and `if ! pipeline` read
@@ -418,8 +537,8 @@ populate_cache() {
   # targets would trip the '..'-segment rule on the NAME guard otherwise.
   local t names vlist
   for t in "$KIT_ASSET" "$RT_ASSET"; do
-    if ! names="$(tar -tzf "$DL_TMP/$t")" ||
-      ! vlist="$(tar -tzvf "$DL_TMP/$t")" ||
+    if ! names="$(LC_ALL=C tar -tzf "$DL_TMP/$t")" ||
+      ! vlist="$(LC_ALL=C tar -tzvf "$DL_TMP/$t")" ||
       grep -qE '^/|(^|/)\.\.(/|$)' <<<"$names" ||
       grep -qE '^h' <<<"$vlist"; then
       echo "warning: refusing $t: unreadable, or it has an absolute path / '..' entry / hardlink member; falling back to the plain compile" >&2
@@ -441,8 +560,27 @@ populate_cache() {
   # manual tampering: we publish atomically) is removed so it cannot block
   # the rename.
   local stage="$CACHE_DIR.tmp-$$" dest topdir
-  rm -rf "$CACHE_DIR" "$stage"
+  if ! rm -rf "$CACHE_DIR" "$stage"; then
+    echo "warning: could not clear the kit cache staging paths; falling back to the plain compile" >&2
+    return 1
+  fi
   mkdir -p "$stage/kit" "$stage/runtime" || { echo "warning: cannot create $stage; falling back to the plain compile" >&2; return 1; }
+  # Extract links alone first. The member validator rejects every child below
+  # a symlink, so this pass cannot write through an escaping link. Validate
+  # the resulting targets before unpacking either complete archive.
+  for dest in kit runtime; do
+    if [ "$dest" = "kit" ]; then t="$KIT_ASSET"; else t="$RT_ASSET"; fi
+    if ! extract_archive_symlinks "$DL_TMP/$t" "$stage/$dest"; then
+      echo "warning: refusing $t: invalid symlink/member layout; falling back to the plain compile" >&2
+      rm -rf "$stage"
+      return 1
+    fi
+  done
+  if escaping_symlinks "$stage" || escaping_symlinks "$stage/kit" || escaping_symlinks "$stage/runtime"; then
+    echo "warning: refusing the kit/runtime archives: an unpacked symlink resolves outside the unpacked tree; falling back to the plain compile" >&2
+    rm -rf "$stage"
+    return 1
+  fi
   if ! tar -xzf "$DL_TMP/$KIT_ASSET" -C "$stage/kit" ||
     ! tar -xzf "$DL_TMP/$RT_ASSET" -C "$stage/runtime" ||
     ! cp "$DL_TMP/SHA256SUMS" "$stage/SHA256SUMS"; then
@@ -461,7 +599,7 @@ populate_cache() {
       fi
     fi
   done
-  if escaping_symlinks "$stage"; then
+  if escaping_symlinks "$stage" || escaping_symlinks "$stage/kit" || escaping_symlinks "$stage/runtime"; then
     echo "warning: refusing the kit/runtime archives: an unpacked symlink resolves outside the unpacked tree; falling back to the plain compile" >&2
     rm -rf "$stage"
     return 1
@@ -479,7 +617,7 @@ populate_cache() {
   if ! mv "$stage" "$CACHE_DIR" 2>/dev/null; then
     # A concurrent compile published its copy first: use it when valid.
     rm -rf "$stage"
-    if ! cache_ready "$CACHE_DIR"; then
+    if ! cache_usable "$CACHE_DIR"; then
       echo "warning: could not publish the kit cache at $CACHE_DIR; falling back to the plain compile" >&2
       return 1
     fi
@@ -513,30 +651,38 @@ else
     CACHE_DIR="$CACHE_ROOT/$TAG/$PLATFORM"
     KIT_ASSET="pi-bolt-kit-${PLATFORM}.tar.gz"
     RT_ASSET="pi-bolt-runtime-${PLATFORM}.tar.gz"
-    if cache_ready "$CACHE_DIR" && cache_checksums_ok "$CACHE_DIR"; then
+    if cache_usable "$CACHE_DIR"; then
       echo "==> compile kit + runtime for $TAG/$PLATFORM: from cache ($CACHE_DIR) - no network this compile"
     else
       if cache_ready "$CACHE_DIR"; then
         echo "warning: the cached kit/runtime at $CACHE_DIR no longer matches its published EXTRACTED-SHA256SUMS (tampered, corrupt, or an older entry without one); treating it as a cache MISS and re-verifying by re-download" >&2
       fi
-      if populate_cache && cache_ready "$CACHE_DIR"; then
+      if populate_cache && cache_usable "$CACHE_DIR"; then
         echo "==> compile kit + runtime for $TAG/$PLATFORM: downloaded once, verified, now cached"
       fi
     fi
     # Consume the cache only when it is complete AND its published checksums
     # still match (the compile EXECUTES the cached bun; a tampered entry that
     # could not be repopulated offline must not be executed either).
-    if cache_ready "$CACHE_DIR" && cache_checksums_ok "$CACHE_DIR"; then
+    if cache_usable "$CACHE_DIR"; then
       RT_DIR="$CACHE_DIR/runtime"
       # The compile stages .pibolt-plugins INSIDE the kit folder (it mutates
       # it), so compile from a per-build copy: the cached kit stays pristine.
       # (Concurrent compiles are still NOT serialized — the shared scratch
       # farm can make one of them fail loudly into the plain fallback.)
-      mkdir -p "$BUILD_OUT/kit"
-      if (cd "$CACHE_DIR/kit" && tar cf - .) | tar xf - -C "$BUILD_OUT/kit"; then
+      if ! rm -rf "$BUILD_OUT/kit" || ! mkdir -p "$BUILD_OUT/kit"; then
+        echo "warning: could not create a fresh kit copy destination; falling back to the plain compile" >&2
+        RT_DIR=""
+      elif (cd "$CACHE_DIR/kit" && tar cf - .) | tar xf - -C "$BUILD_OUT/kit"; then
         KIT_DIR="$BUILD_OUT/kit"
       else
         echo "warning: could not copy the cached kit into $BUILD_OUT; falling back to the plain compile" >&2
+        RT_DIR=""
+        rm -rf "$BUILD_OUT/kit"
+      fi
+      if [ -n "$KIT_DIR" ] && escaping_symlinks "$KIT_DIR"; then
+        echo "warning: refusing the copied kit: a symlink resolves outside the copied kit; falling back to the plain compile" >&2
+        KIT_DIR=""
         RT_DIR=""
         rm -rf "$BUILD_OUT/kit"
       fi

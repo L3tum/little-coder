@@ -21,9 +21,9 @@
 //      Stored at <agentDir>/security-session/<sanitized-session-id>.json as
 //      a flat object with any subset of those five policy keys plus an
 //      `exactPrefixes` marker map. String values are always one of
-//      "allow" | "deny" | "ask", and a per-entry object is a non-empty
-//      plain object of string keys to those policy values. `exactPrefixes`
-//      marks commands approved by dangerous_tool's "For this Session"
+//      "allow" | "deny" | "ask", and a per-entry object maps string keys
+//      to those policy values (invalid entries normalize to deny).
+//      `exactPrefixes` marks commands approved by dangerous_tool's "For this Session"
 //      option; those entries require exact command equality, while ordinary
 //      user-configured prefixes retain word-boundary prefix matching.
 //      Backward-compatible: files written before per-entry support (string
@@ -42,9 +42,9 @@
 //      on session_shutdown so leftovers die with the session.
 //
 // DESIGN NOTES
-//   - Every exported function is fail-safe (never throws; failures are
-//     returned / treated as "absent" so a security prompt can never be
-//     skipped or a write can never crash a tool call).
+//   - Every exported function is fail-safe (never throws). A missing session
+//     file is the sole no-override case; corrupt or invalid session state
+//     produces explicit deny entries instead of falling back to base allow.
 //   - Files are small flat JSON written via atomicWriteJson (0o600 temp +
 //     rename, O_EXCL|O_NOFOLLOW temp) — a reader never sees a torn file.
 //     Every read-modify-write (and clear/consume) runs under a per-file
@@ -64,7 +64,7 @@ import * as path from "node:path";
 import lockfile from "proper-lockfile";
 
 import { getAgentDir } from "./little-coder-settings.mjs";
-import { atomicWriteJson } from "./atomic-write.mjs";
+import { atomicWriteJson, canonicalizePath } from "./atomic-write.mjs";
 
 const POLICIES = new Set(["allow", "deny", "ask"]);
 const OVERRIDE_KEYS = [
@@ -78,6 +78,7 @@ const OVERRIDE_KEYS = [
 // The two keys that may ALSO hold a per-entry object (string → policy);
 // the three sandbox scopes stay string-only.
 const PER_ENTRY_KEYS = new Set(["paths", "prefixes"]);
+const SANDBOX_OVERRIDE_KEYS = new Set(["python", "typescript", "dangerous"]);
 
 const SECURITY_LOCK_STALE_MS = 30_000;
 const SECURITY_LOCK_TIMEOUT_MS = 10_000;
@@ -90,40 +91,61 @@ function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function errorCode(error) {
+  return typeof error === "object" && error !== null && "code" in error
+    ? String(error.code)
+    : undefined;
+}
+
+function denyAllOverrides() {
+  return {
+    python: "deny",
+    typescript: "deny",
+    dangerous: "deny",
+    paths: "deny",
+    prefixes: "deny",
+  };
+}
+
 /**
- * Filter one per-entry override value down to the valid entries
- * (non-empty string key → one of the three policy words). Invalid entries
- * are dropped individually — a bad value never poisons the rest of the
- * object (mirrors the doc-level rule: malformed → the key is dropped, not
- * the whole doc). @returns a plain object (possibly empty) or null when
- * `value` is not a plain object at all.
+ * Normalize one per-entry override map. Valid entries survive verbatim; an
+ * invalid entry becomes an explicit deny instead of disappearing and letting
+ * a lower-precedence allow win. @returns null only for a non-object shape.
  */
-function parsePerEntryObject(value) {
+function parsePerEntryObject(value, forWrite = false) {
   if (!isPlainObject(value)) return null;
   const out = Object.create(null);
   for (const [k, v] of Object.entries(value)) {
-    if (typeof k !== "string" || k.length === 0) continue;
-    if (typeof v === "string" && POLICIES.has(v)) out[k] = v;
+    if (forWrite && (v === null || v === undefined)) continue;
+    if (typeof k !== "string" || k.length === 0) {
+      out[""] = "deny";
+      continue;
+    }
+    out[k] = typeof v === "string" && POLICIES.has(v) ? v : "deny";
   }
   return out;
 }
 
-/** Parse the dangerous_tool exact-command marker map. Only true values are
- * retained; malformed entries are dropped individually, like policy entries. */
+/** Parse exact-command markers, retaining invalid commands as explicit denies. */
 function parseExactPrefixObject(value) {
   if (!isPlainObject(value)) return null;
   const out = Object.create(null);
   for (const [command, exact] of Object.entries(value)) {
-    if (command.length > 0 && exact === true) out[command] = true;
+    out[command] = exact === true ? true : false;
   }
   return out;
 }
 
+function rawJoin(...parts) {
+  return parts.join(path.sep);
+}
+
 function sessionDir() {
-  return path.join(getAgentDir(), "security-session");
+  // rawJoin, not path.join: getAgentDir() may itself be a symlink/.. alias.
+  return rawJoin(getAgentDir(), "security-session");
 }
 function approvalDir() {
-  return path.join(getAgentDir(), "security-approval");
+  return rawJoin(getAgentDir(), "security-approval");
 }
 
 /**
@@ -154,16 +176,27 @@ export function sanitizeSecurityId(id) {
   return s;
 }
 
-function overrideFile(sessionId) {
+function overrideFileInfo(sessionId) {
   const name = sanitizeSecurityId(sessionId);
-  if (!name) return null;
-  return path.join(sessionDir(), `${name}.json`);
+  if (!name) return { file: null, unsafe: false };
+  const raw = rawJoin(sessionDir(), `${name}.json`);
+  const canonical = canonicalizePath(raw);
+  return {
+    file: canonical.path,
+    unsafe: canonical.invalid || canonical.dangling,
+  };
+}
+
+function overrideFile(sessionId) {
+  const info = overrideFileInfo(sessionId);
+  return info.unsafe ? null : info.file;
 }
 
 function approvalFile(toolCallId) {
   const name = sanitizeSecurityId(toolCallId);
   if (!name) return null;
-  return path.join(approvalDir(), `${name}.json`);
+  const canonical = canonicalizePath(rawJoin(approvalDir(), `${name}.json`));
+  return canonical.invalid || canonical.dangling ? null : canonical.path;
 }
 
 /**
@@ -211,48 +244,77 @@ function withSecurityFileLock(file, operation) {
  *   where the sandbox scopes are "allow" | "deny" | "ask" strings and
  *   paths/prefixes are EITHER a blanket policy string OR a non-empty plain
  *   object of string keys to policy values (per-entry). `exactPrefixes` is
- *   a map of command strings to `true` for dangerous_tool approvals — or
- *   null when the session has no overrides (missing/unreadable/malformed
- *   file, unknown id — never throws). Structurally broken docs (not a JSON
- *   object) → null;
- *   an individual bad VALUE only drops that key (a per-entry object with
- *   every value invalid, or an empty object, is treated as absent).
+ *   a map of command strings to `true` for dangerous_tool approvals (false
+ *   denotes a corrupt marker normalized to deny) — or null only when the
+ *   session file is missing/unknown id. Corrupt JSON, unreadable files,
+ *   wrong root shapes, and invalid values return explicit deny overrides;
+ *   valid sibling entries are preserved. Never throws.
  */
 export function readSecuritySessionOverrides(sessionId) {
   try {
-    const file = overrideFile(sessionId);
-    if (!file) return null;
+    const info = overrideFileInfo(sessionId);
+    if (!info.file) return null;
+    if (info.unsafe) return denyAllOverrides();
+    const file = info.file;
     let raw;
     try {
       raw = readFileSync(file, "utf-8");
-    } catch {
-      return null; // no file → no overrides
+    } catch (error) {
+      const code = errorCode(error);
+      // A genuinely absent store is the one no-override case. Permission,
+      // directory, and other read failures are malformed state and deny.
+      if (code === "ENOENT" || code === "ENOTDIR") return null;
+      return denyAllOverrides();
     }
-    const doc = JSON.parse(raw);
-    if (typeof doc !== "object" || doc === null || Array.isArray(doc))
-      return null;
+    let doc;
+    try {
+      doc = JSON.parse(raw);
+    } catch {
+      return denyAllOverrides();
+    }
+    if (!isPlainObject(doc)) return denyAllOverrides();
     const out = {};
     for (const key of OVERRIDE_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(doc, key)) continue;
       const v = doc[key];
       if (key === "exactPrefixes") {
         const entries = parseExactPrefixObject(v);
-        if (entries && Object.keys(entries).length > 0) out[key] = entries;
+        if (entries && Object.keys(entries).length > 0) {
+          out[key] = entries;
+        } else {
+          // Keep valid per-entry policies behind an explicit empty-key deny,
+          // and use an invalid empty command marker as the deny-all signal.
+          // The marker also lets exactPrefixes:null heal map-based state.
+          out.prefixes = isPlainObject(out.prefixes)
+            ? { ...out.prefixes, "": "deny" }
+            : "deny";
+          out[key] = Object.assign(Object.create(null), { "": false });
+        }
+        continue;
+      }
+      if (SANDBOX_OVERRIDE_KEYS.has(key)) {
+        out[key] = typeof v === "string" && POLICIES.has(v) ? v : "deny";
         continue;
       }
       if (typeof v === "string") {
-        if (POLICIES.has(v)) out[key] = v;
+        out[key] = POLICIES.has(v) ? v : "deny";
         continue;
       }
-      if (PER_ENTRY_KEYS.has(key)) {
+      if (PER_ENTRY_KEYS.has(key) && isPlainObject(v)) {
         const entries = parsePerEntryObject(v);
-        // Empty object (or everything invalid) → treated as absent.
-        if (entries && Object.keys(entries).length > 0) out[key] = entries;
+        out[key] =
+          entries && Object.keys(entries).length > 0 ? entries : "deny";
+        continue;
       }
-      // Any other shape for this key → the key is dropped, not the doc.
+      // Wrong shapes (including arrays, numbers, and null) deny this scope.
+      out[key] = "deny";
     }
-    return Object.keys(out).length > 0 ? out : null;
+    if (Object.keys(out).length > 0) return out;
+    // An unknown-only object is corrupt override state, not a missing file.
+    // An empty object remains the legacy empty-store representation.
+    return Object.keys(doc).length > 0 ? denyAllOverrides() : null;
   } catch {
-    return null;
+    return denyAllOverrides();
   }
 }
 
@@ -268,10 +330,11 @@ export function readSecuritySessionOverrides(sessionId) {
  *   - for `paths`/`prefixes` only, a plain object of string keys to policy
  *     values (or `null`/`undefined`) is merged PER ENTRY: listed keys are
  *     set/updated, `null`/`undefined` removes that one entry, invalid values
- *     are skipped. An object written where a blanket string sits REPLACES
+ *     become explicit deny entries. An object written where a blanket string sits REPLACES
  *     the blanket (and vice versa — a string wipes the entry map); when the
  *     merged object becomes empty the field is removed.
- * When the result is empty the file is deleted.
+ * Invalid supplied values are persisted as deny overrides. When the result
+ * is empty the file is deleted.
  * @returns {boolean} true when the store is now consistent with the request
  *   (including no-ops); false on any failure (bad session id, IO error).
  *   Never throws.
@@ -287,6 +350,15 @@ export function writeSecuritySessionOverrides(sessionId, partial) {
       /** @type {Record<string, any>} */
       const next = { ...current };
       const input = isPlainObject(partial) ? partial : {};
+      if (
+        partial !== null &&
+        partial !== undefined &&
+        !isPlainObject(partial)
+      ) {
+        // A malformed write cannot be allowed to heal an absent store into
+        // the base allow. Persist a conservative deny state.
+        Object.assign(next, denyAllOverrides());
+      }
       const removeExact = (command) => {
         if (!isPlainObject(next.exactPrefixes)) return;
         const exact = Object.assign(Object.create(null), next.exactPrefixes);
@@ -305,8 +377,8 @@ export function writeSecuritySessionOverrides(sessionId, partial) {
           continue;
         }
         if (typeof value === "string") {
+          next[key] = POLICIES.has(value) ? value : "deny";
           if (POLICIES.has(value)) {
-            next[key] = value;
             // Blanket prefix policies and exact-command overlays are
             // orthogonal. In particular, do not discard approvals here.
           }
@@ -321,8 +393,10 @@ export function writeSecuritySessionOverrides(sessionId, partial) {
             // below can also set or clear it explicitly in the same call.
             const merged = Object.assign(Object.create(null), existing);
             for (const [entryKey, entryValue] of Object.entries(value)) {
-              if (typeof entryKey !== "string" || entryKey.length === 0)
+              if (typeof entryKey !== "string" || entryKey.length === 0) {
+                merged[""] = "deny";
                 continue;
+              }
               if (entryValue === null || entryValue === undefined) {
                 delete merged[entryKey];
                 if (key === "prefixes") removeExact(entryKey);
@@ -333,14 +407,17 @@ export function writeSecuritySessionOverrides(sessionId, partial) {
                 merged[entryKey] = entryValue;
                 if (key === "prefixes" && entryValue === "allow")
                   removeExact(entryKey);
+              } else {
+                // Corrupt input is persisted as a restrictive override rather
+                // than disappearing and re-enabling a base allow.
+                merged[entryKey] = "deny";
               }
-              // invalid values are skipped (never persisted)
             }
             if (Object.keys(merged).length > 0) next[key] = merged;
             else delete next[key]; // emptied by removals → field gone
           } else {
             // Blanket string (or absent) → the per-entry object takes over.
-            const incoming = parsePerEntryObject(value);
+            const incoming = parsePerEntryObject(value, true);
             if (incoming && Object.keys(incoming).length > 0) {
               // Replacing a blanket/absent map does not erase unrelated
               // overlays. Ordinary allows clear only their own old marker;
@@ -354,27 +431,66 @@ export function writeSecuritySessionOverrides(sessionId, partial) {
             }
           }
         }
-        // anything else (wrong key type, bad object for a string-only key)
-        // is skipped — never persisted
+        if (
+          (SANDBOX_OVERRIDE_KEYS.has(key) &&
+            !(typeof value === "string" && POLICIES.has(value))) ||
+          (PER_ENTRY_KEYS.has(key) &&
+            typeof value !== "string" &&
+            !isPlainObject(value))
+        ) {
+          next[key] = "deny";
+        }
       }
 
       if (Object.prototype.hasOwnProperty.call(input, "exactPrefixes")) {
         const value = input.exactPrefixes;
         if (value === null || value === undefined) {
+          const malformedExact =
+            isPlainObject(next.exactPrefixes) &&
+            next.exactPrefixes[""] === false;
           delete next.exactPrefixes;
-        } else if (isPlainObject(value)) {
-          const existing = isPlainObject(next.exactPrefixes)
-            ? Object.assign(Object.create(null), next.exactPrefixes)
-            : Object.create(null);
-          for (const [command, exact] of Object.entries(value)) {
-            if (command.length === 0) continue;
-            if (exact === true) existing[command] = true;
-            else if (exact === false || exact === null || exact === undefined)
-              delete existing[command];
-            // invalid values are skipped (never persisted)
+          if (malformedExact && isPlainObject(next.prefixes)) {
+            const cleaned = { ...next.prefixes };
+            delete cleaned[""];
+            if (Object.keys(cleaned).length > 0) next.prefixes = cleaned;
+            else delete next.prefixes;
           }
-          if (Object.keys(existing).length > 0) next.exactPrefixes = existing;
-          else delete next.exactPrefixes;
+        } else if (isPlainObject(value)) {
+          if (
+            Object.keys(value).length === 0 &&
+            !isPlainObject(next.exactPrefixes)
+          ) {
+            next.prefixes = isPlainObject(next.prefixes)
+              ? { ...next.prefixes, "": "deny" }
+              : "deny";
+            next.exactPrefixes = Object.assign(Object.create(null), {
+              "": false,
+            });
+          } else {
+            const existing = isPlainObject(next.exactPrefixes)
+              ? Object.assign(Object.create(null), next.exactPrefixes)
+              : Object.create(null);
+            for (const [command, exact] of Object.entries(value)) {
+              if (command.length === 0) {
+                existing[command] = false;
+              } else if (exact === true) existing[command] = true;
+              else if (exact === false || exact === null || exact === undefined)
+                delete existing[command];
+              else existing[command] = false;
+            }
+            if (Object.keys(existing).length > 0) next.exactPrefixes = existing;
+            else delete next.exactPrefixes;
+          }
+        } else {
+          // A malformed marker map denies the whole prefix family through an
+          // invalid empty command marker, while preserving valid per-entry
+          // policies behind an explicit empty-key deny.
+          next.prefixes = isPlainObject(next.prefixes)
+            ? { ...next.prefixes, "": "deny" }
+            : "deny";
+          next.exactPrefixes = Object.assign(Object.create(null), {
+            "": false,
+          });
         }
       }
 
@@ -382,7 +498,9 @@ export function writeSecuritySessionOverrides(sessionId, partial) {
         rmSync(file, { force: true });
         return true;
       }
-      mkdirSync(sessionDir(), { recursive: true });
+      // The lock/file paths are already canonical; do not mkdir the raw
+      // alias with path.join semantics (which could collapse link/.. early).
+      mkdirSync(path.dirname(file), { recursive: true });
       atomicWriteJson(file, next);
       return true;
     });
@@ -468,11 +586,13 @@ export function consumeGateApproval(toolCallId) {
  */
 export function sweepSecurityApprovalDir() {
   try {
-    const dir = approvalDir();
+    const canonicalDir = canonicalizePath(approvalDir());
+    if (canonicalDir.invalid || canonicalDir.dangling) return;
+    const dir = canonicalDir.path;
     for (const entry of readdirSync(dir)) {
       if (entry.endsWith(".json")) {
         try {
-          rmSync(path.join(dir, entry), { force: true });
+          rmSync(rawJoin(dir, entry), { force: true });
         } catch {
           /* best-effort */
         }

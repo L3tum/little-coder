@@ -23,10 +23,15 @@ export const DANGEROUS_CALL_TTL_MS: number;
  * its lastSeen before being reaped.
  */
 export const DANGEROUS_DEAD_GRACE_MS: number;
-/** lastCommand / recent[].command truncation length. */
+/**
+ * lastCommand / recent[].command truncation length. The raw display prefix is
+ * capped before the expensive redaction pass; the result is capped again.
+ */
 export const DANGEROUS_COMMAND_MAX_CHARS: number;
 /** Per-record ring cap for remembered calls. */
 export const DANGEROUS_RECENT_MAX: number;
+/** Marker substituted for secret-looking values by the bounded redactor. */
+export const DANGEROUS_SECRET_REDACTION: string;
 /** The decision vocabulary written by the permission gate. */
 export const DANGEROUS_DECISIONS: readonly [
   "approved",
@@ -145,3 +150,6 @@ export function listDangerousCallsAsync(): Promise<DangerousCallRecord[]>;
 export function readDangerousCall(
   sessionId: string | null | undefined,
 ): DangerousCallRecord | null;
+
+/** Redact credentials from a command without retaining the raw payload. */
+export function redactDangerousCommand(text: unknown): string;

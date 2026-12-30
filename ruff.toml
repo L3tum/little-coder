@@ -1,7 +1,8 @@
 # Ruff config for the repo's Python (benchmarks/, skills/, docs/figures/).
 #
-# Minimal gate: pyflakes (F) + import sorting (I). No formatter is run —
-# the repo has no Python formatting gate, so only lint rules are selected.
+# Gate: pyflakes (F), import sorting (I), module-import placement (E402),
+# and unused-noqa detection (RUF100). `npm run format:check` also enforces
+# Ruff formatting; `npm run format` applies it locally.
 #
 # Gated via `npm run lint:python` (see package.json) and the CI "Lint
 # Python" step in .github/workflows/test.yml.
@@ -20,16 +21,13 @@ line-length = 100 # repo norm: most lines sit at/under ~100 chars
 # .github/workflows/test.yml). Locally: `python -m pip install ruff==0.16.1`
 # or `uv tool install ruff==0.16.1`. Bump this line AND that step together.
 #
-# Why CI does not call `npm run lint:python`: that script runs
-# `npx ruff@latest check .`, and npm's `ruff` is an UNRELATED 2017 package
-# (an ES6-generator library, latest 1.5.4, no executable), so the command
-# dies with "npm error could not determine executable to run" and the Python
-# gate has been running nothing. The pin for package.json (owner's file) is
-# `"lint:python": "ruff check ."`, which uses this pinned install.
+# CI and local npm scripts invoke `python3 -m ruff`, so they use this pinned
+# installation rather than npm's unrelated `ruff` package. Keep the pip pin
+# in both workflow files synchronized with `required-version`.
 required-version = "0.16.1"
 
 # .venv-test is a local pytest venv; it is NOT in ruff's default exclude list.
 extend-exclude = [".venv-test"]
 
 [lint]
-select = ["F", "I"]
+select = ["E402", "F", "I", "RUF100"]

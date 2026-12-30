@@ -29,6 +29,11 @@ jobs:
           node-version: "22.19.0"
           cache: npm
 
+      # The vendored Plannotator tests use Bun's native test runner.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.3"
+
       # Dependency-vulnerability gates. Production deps are a HARD gate:
       # any high/critical advisory in the --omit=dev tree fails the build.
       # Runs before `npm ci` (npm audit resolves from package-lock.json, no
@@ -68,22 +73,22 @@ jobs:
       - name: Run Vitest suite
         run: npm test
 
-      # Coverage + rise-only ratchet, scoped to .pi/extensions: that is the
-      # tree scripts/coverage-baseline.json was measured against, so widening
-      # the path would move every total and require a re-baselined floor. (Not
-      # a safety scope: the bolt/launcher suites used to rmSync the real
-      # ./pi-bolt-runtime/ and were kept out for that reason; they are hermetic
-      # now and run in the npm test job above.)
+      - name: Run Plannotator Bun suite
+        run: npm run test:plannotator
+
+      # Coverage + rise-only ratchet over the full hermetic Vitest suite. The
+      # bolt/launcher suites use temporary copies of bin/ and are safe to
+      # include; declaration-only .d.mts files are excluded in vitest.config.ts.
       # The json-summary reporter (vitest.config.ts) feeds the ratchet, and
       # scripts/coverage-baseline.json is the committed floor: the gate
       # fails only on DROPS, never on "not high enough yet".
-      - name: Run coverage (.pi/extensions only)
-        run: npx vitest run .pi/extensions/ --coverage
+      - name: Run coverage (extensions, bin, and scripts)
+        run: npm run test:coverage
 
       - name: Coverage ratchet (fails only on drops)
         run: node scripts/coverage-ratchet.mjs
 
-      - name: Prettier (format check)
+      - name: Format (Prettier + Ruff check)
         run: npm run format:check
 
       # Gate hard errors AND all warnings: the historical 203-warning debt
@@ -114,6 +119,12 @@ jobs:
       # race leaves the state file clean. ~25 s.
       - name: Run concurrency slot-race E2E
         run: node scripts/concurrency-race-e2e.mjs
+
+      # Hermetic (dead localhost endpoint, no external network): a prompt
+      # queued in PREFLIGHT is visible and abort cancels it without persisting
+      # a message or leaving a phantom concurrency slot. ~40 s.
+      - name: Run concurrency preflight-cancel E2E
+        run: npm run test:concurrency-preflight-cancel
 
       # Hermetic (dead localhost endpoint, no external network): drives three
       # real pi processes against ONE shared slot state file (cap 2) and

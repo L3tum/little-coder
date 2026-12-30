@@ -486,7 +486,7 @@ describe("applyHttpIdleTimeoutMs internals", () => {
       [kHeaders]: 300000,
       [kBody]: 300000,
       dispatch() {},
-    };
+    } as any;
     const innerAgent: Record<symbol, unknown> = {
       [kOptions]: {
         headersTimeout: 300000,
@@ -495,11 +495,11 @@ describe("applyHttpIdleTimeoutMs internals", () => {
       },
       [kClients]: new Map([["http://x#http1-only", client]]),
       dispatch() {},
-    };
+    } as any;
     const root: Record<symbol, unknown> = {
       [kNoProxy]: innerAgent,
       dispatch() {},
-    };
+    } as any;
 
     const res = applyHttpIdleTimeoutMs(900000, root as never);
     expect(res.ok).toBe(true);
@@ -522,7 +522,7 @@ describe("applyHttpIdleTimeoutMs internals", () => {
         dispatch() {},
         [kOptions]: { headersTimeout: 5000, bodyTimeout: 5000 },
       },
-    };
+    } as any;
     expect(applyHttpIdleTimeoutMs(5000, root as never).ok).toBe(true);
     const second = applyHttpIdleTimeoutMs(5000, root as never);
     expect(second.ok).toBe(true); // already at the value — that IS success
@@ -546,7 +546,7 @@ describe("applyHttpIdleTimeoutMs internals", () => {
 
   it("survives a cyclic dispatcher graph (bounded walk)", () => {
     const kOptions = Symbol("options");
-    const a = {
+    const a: any = {
       dispatch() {},
       [kOptions]: { headersTimeout: 1, bodyTimeout: 1 },
     };
@@ -589,14 +589,14 @@ describe("applyHttpIdleTimeoutMs internals", () => {
   it("does not scribble on class instances the walk happens to reach", () => {
     class Socketish {
       constructor() {
-        this.dispatch = () => {};
-        this.headersTimeout = 5; // a dispatcher's own field: in scope
+        (this as any).dispatch = () => {};
+        (this as any).headersTimeout = 5; // a dispatcher's own field: in scope
       }
     }
     class NotAnOptionsBag {
       constructor() {
-        this.headersTimeout = 5;
-        this.bodyTimeout = 6;
+        (this as any).headersTimeout = 5;
+        (this as any).bodyTimeout = 6;
       }
     }
     const dispatcher: { dispatch: () => void; [key: symbol]: unknown } = {
@@ -618,7 +618,7 @@ describe("applyHttpIdleTimeoutMs internals", () => {
     applyHttpIdleTimeoutMs(900, dispatcher);
     expect((dispatcher[kSocket] as Bag).headersTimeout).toBe(5); // untouched
     expect((dispatcher[kSocket] as Bag).bodyTimeout).toBe(6); // untouched
-    expect(socketish.headersTimeout).toBe(900); // a dispatcher's field is in scope
+    expect((socketish as any).headersTimeout as any).toBe(900); // a dispatcher's field is in scope
   });
 });
 
@@ -814,7 +814,7 @@ describe("http-idle-timeout extension", () => {
     expect(readTimeoutsFrom(dispatcher).every((v) => v === 900000)).toBe(true);
     const doc = JSON.parse(readFileSync(join(home, "settings.json"), "utf-8"));
     expect(doc.little_coder.http_idle_timeout_ms).toBe(900000);
-    expect(String(ctx.ui.notify.mock.calls.at(-1)[0])).toMatch(
+    expect(String(ctx.ui.notify.mock.calls.at(-1)![0])).toMatch(
       /900000|15 min/u,
     );
   });

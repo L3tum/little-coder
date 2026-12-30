@@ -57,16 +57,48 @@ export function effectiveSandbox(
   cwd: string,
   sessionId: string | null,
 ): SandboxPolicyResolution {
-  const base = resolveSandboxPoliciesDetailedCached(cwd);
-  // Session overrides are a FRESH store read per call (unmemoized).
-  const o = sessionId ? readSecuritySessionOverrides(sessionId) : null;
+  let base: SandboxPolicyResolution;
+  try {
+    base = resolveSandboxPoliciesDetailedCached(cwd);
+  } catch {
+    // An unavailable base policy must not turn a broken session into an
+    // implicit allow. Keep the source labels shape intact for status callers.
+    base = {
+      policies: { python: "deny", typescript: "deny", dangerous: "deny" },
+      sources: {
+        python: "default",
+        typescript: "default",
+        dangerous: "default",
+      },
+    };
+  }
+  let o: ReturnType<typeof readSecuritySessionOverrides> = null;
+  try {
+    // Session overrides are a FRESH store read per call (unmemoized).
+    o = sessionId ? readSecuritySessionOverrides(sessionId) : null;
+  } catch {
+    o = {
+      python: "deny",
+      typescript: "deny",
+      dangerous: "deny",
+      paths: "deny",
+      prefixes: "deny",
+    };
+  }
+  // null is the explicit missing-file/no-override case. A present but
+  // malformed store is represented by deny entries and must not return base.
   if (!o) return base;
   const policies = { ...base.policies };
   const sources = { ...base.sources };
   for (const scope of SANDBOX_SCOPES) {
-    const v = parseSecurityPolicy(o[scope]);
+    const raw = o[scope];
+    const v = parseSecurityPolicy(raw);
     if (v) {
       policies[scope] = v;
+      sources[scope] = "session";
+    } else if (raw !== undefined) {
+      // Defensive for hand-built/mocked readers as well as the file parser.
+      policies[scope] = "deny";
       sources[scope] = "session";
     }
   }

@@ -101,7 +101,7 @@ describe("session-delete extension", () => {
         input: { path: file, content: "x" },
         isError: false,
       });
-      expect(tracked().has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
+      expect(tracked()!.has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
         true,
       );
     });
@@ -160,7 +160,7 @@ describe("session-delete extension", () => {
         input: { file_path: file, content: "x" },
         isError: false,
       });
-      expect(tracked().has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
+      expect(tracked()!.has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
         true,
       );
     });
@@ -202,7 +202,7 @@ describe("session-delete extension", () => {
       });
       expect(tracked()?.size).toBe(1);
       expect(
-        tracked().has(__sessionDeleteTest.canonicalPath("foo.md", dir)),
+        tracked()!.has(__sessionDeleteTest.canonicalPath("foo.md", dir)),
       ).toBe(true);
     });
 
@@ -258,7 +258,7 @@ describe("session-delete extension", () => {
       expect(result.isError).toBeFalsy();
       expect(result.content[0].text).toContain("Successfully deleted");
       expect(existsSync(file)).toBe(false);
-      expect(tracked().has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
+      expect(tracked()!.has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
         false,
       );
     });
@@ -286,7 +286,7 @@ describe("session-delete extension", () => {
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("Already deleted");
       // the stale set entry is dropped with it
-      expect(tracked().has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
+      expect(tracked()!.has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
         false,
       );
     });
@@ -335,7 +335,7 @@ describe("session-delete extension", () => {
         true,
       );
       expect(existsSync(file)).toBe(false);
-      expect(tracked().has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
+      expect(tracked()!.has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
         false,
       );
     });
@@ -372,7 +372,7 @@ describe("session-delete extension", () => {
           // retry (unlike the ENOENT class, which is terminal).
           expect(existsSync(file)).toBe(true);
           expect(
-            tracked().has(__sessionDeleteTest.canonicalPath(file, dir)),
+            tracked()!.has(__sessionDeleteTest.canonicalPath(file, dir)),
           ).toBe(true);
         } finally {
           chmodSync(dir, 0o755);

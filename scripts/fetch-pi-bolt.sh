@@ -65,6 +65,10 @@ API_REPO="https://api.github.com/repos/opensec-git/Pi-Bolt"
 VERSION="${PI_BOLT_VERSION:-bolt-v1.4.9}"
 VARIANT="${PI_BOLT_VARIANT:-auto}"
 DEST="$(cd "$(dirname "$0")/.." && pwd)/pi-bolt-runtime"
+if [ -L "$DEST" ]; then
+  echo "refusing to use ${DEST}: extraction destination is a symlink" >&2
+  exit 1
+fi
 mkdir -p "$DEST"
 
 echo "==> Pi-Bolt fetch: version=${VERSION} variant=${VARIANT} -> ${DEST}"
@@ -215,18 +219,275 @@ if [ -n "$PIN_VALUE" ] && [ "$PIN_VALUE" != "$ACTUAL" ]; then
   exit 1
 fi
 
-# --- 4. Extract into DEST/ ----------------------------------------------------
+# --- 4. Validate, stage, and publish into DEST/ -------------------------------
+# Return success when any symlink below DIR resolves outside DIR. GNU
+# realpath -m also handles dangling links; the BSD fallback folds the target
+# lexically so a same-tree '..' hop is still accepted.
+escaping_symlinks() {
+  local dir="$1" link target resolved
+  dir="$(cd "$dir" 2>/dev/null && pwd -P)" || return 0
+  if [ -n "$realpath_has_relbase" ]; then
+    dir="$(realpath -- "$dir" 2>/dev/null || printf '%s' "$dir")"
+  fi
+  while IFS= read -r -d '' link; do
+    target="$(readlink "$link" 2>/dev/null)" || continue
+    resolved="$(realpath -m --relative-base="$dir" -- "$link" 2>/dev/null)" || resolved=""
+    if [ -n "$realpath_has_relbase" ]; then
+      # GNU realpath prints a relative path for a contained target and an
+      # absolute path for an escaping one. Refuse anything we cannot vet.
+      case "$resolved" in
+        /* | "") return 0 ;;
+        *) continue ;;
+      esac
+    fi
+    # Fallback for BSD realpath/readlink: resolve against the link's physical
+    # parent and fold '.', '..', and repeated separators without requiring the
+    # target to exist.
+    local base seg
+    base="$(cd "$(dirname "$link")" 2>/dev/null && pwd -P)" || return 0
+    case "$target" in /*) resolved="$target" ;; *) resolved="$base/$target" ;; esac
+    local -a _segs=() _out=()
+    IFS=/ read -r -a _segs <<<"$resolved"
+    for seg in "${_segs[@]}"; do
+      case "$seg" in
+        "" | .) ;;
+        ..)
+          if [ "${#_out[@]}" -gt 0 ]; then
+            _out=("${_out[@]:0:${#_out[@]} - 1}")
+          fi
+          ;;
+        *) _out+=("$seg") ;;
+      esac
+    done
+    if [ "${#_out[@]}" -gt 0 ]; then
+      resolved="$(IFS=/; printf '%s\n' "${_out[*]}")"
+      resolved="/$resolved"
+    else
+      resolved="/"
+    fi
+    case "$resolved" in
+      "$dir" | "$dir"/*) continue ;;
+      *) return 0 ;;
+    esac
+  done < <(find "$dir" -type l -print0 2>/dev/null)
+  return 1
+}
+
+# Canonicalize an existing path. The fallback is sufficient for the final pi
+# check because pi has already been required to be a non-symlink regular file.
+canonical_path() {
+  local path="$1" parent
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$path"
+  elif command -v readlink >/dev/null 2>&1 && readlink -f "$path" >/dev/null 2>&1; then
+    readlink -f "$path"
+  else
+    parent="$(cd "$(dirname "$path")" 2>/dev/null && pwd -P)" || return 1
+    printf '%s/%s\n' "$parent" "$(basename "$path")"
+  fi
+}
+
+# Does this realpath support the containment flags? BSD realpath does not.
+if realpath -m --relative-base=. -- . >/dev/null 2>&1; then
+  realpath_has_relbase=1
+else
+  realpath_has_relbase=""
+fi
+
+# Pair the names-only and verbose tar listings by member order. Names come
+# from the names-only listing (so spaces and tar's link-target formatting do
+# not matter); the verbose listing supplies only member types. Mismatched or
+# malformed listings are refused rather than risking an unvetted extraction.
+archive_symlink_names() {
+  local label="$1" name_count="$2"
+  LC_ALL=C awk -v label="$label" -v name_count="$name_count" '
+    function clean_name(path,    n, parts, stack, top, i, seg, out) {
+      n = split(path, parts, "/")
+      top = 0
+      for (i = 1; i <= n; i++) {
+        seg = parts[i]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") {
+          if (top == 0) return "../"
+          top--
+        } else {
+          top++
+          stack[top] = seg
+        }
+      }
+      out = ""
+      for (i = 1; i <= top; i++)
+        out = out (out == "" ? "" : "/") stack[i]
+      return out
+    }
+    NR <= name_count {
+      original[NR] = $0
+      name = clean_name($0)
+      if (name == "" || name == "../") {
+        printf "%s: invalid member name: %s\n", label, $0 > "/dev/stderr"
+        bad = 1
+      }
+      members[NR] = name
+      next
+    }
+    {
+      member = NR - name_count
+      type = substr($0, 1, 1)
+      name = members[member]
+      original_name = original[member]
+      if (name == "" || name == "../") next
+      if (name in seen && (type == "l" || seen[name] == "l")) {
+        printf "%s: duplicate member involving a symlink: %s\n", label, name > "/dev/stderr"
+        bad = 1
+        next
+      }
+      seen[name] = type
+      if (type == "l") {
+        if (index($0, " -> ") == 0) {
+          printf "%s: malformed symlink listing: %s\n", label, $0 > "/dev/stderr"
+          bad = 1
+          next
+        }
+        if (original_name ~ /\/$/) {
+          printf "%s: invalid symlink member: %s\n", label, original_name > "/dev/stderr"
+          bad = 1
+          next
+        }
+        symlinks[name] = 1
+        link_names[++link_count] = original_name
+      }
+    }
+    END {
+      if (NR != 2 * name_count) {
+        printf "%s: names and verbose tar listings differ in length\n", label > "/dev/stderr"
+        bad = 1
+      }
+      # Check after reading the whole archive: a child may precede its link.
+      for (i = 1; i <= name_count; i++) {
+        name = members[i]
+        if (name == "" || name == "../") continue
+        rest = name
+        while ((pos = index(rest, "/")) > 0) {
+          ancestor = substr(rest, 1, pos - 1)
+          if (ancestor in symlinks) {
+            printf "%s: member beneath symlink: %s (through %s)\n", label, name, ancestor > "/dev/stderr"
+            bad = 1
+          }
+          rest = substr(rest, pos + 1)
+        }
+      }
+      if (bad) exit 1
+      for (i = 1; i <= link_count; i++) print link_names[i]
+    }
+  '
+}
+
+# Extract only symlink members into an empty staging directory. No child
+# member is extracted in this pass, and archive_symlink_names has rejected
+# every member below a symlink. Thus even an escaping link cannot redirect a
+# subsequent write outside the staging directory.
+extract_archive_symlinks() {
+  local archive="$1" dest="$2" names_list vlist names name name_count
+  names_list="$(LC_ALL=C tar -tzf "$archive")" || return 1
+  vlist="$(LC_ALL=C tar -tzvf "$archive")" || return 1
+  name_count="$(printf '%s\n' "$names_list" | wc -l)" || return 1
+  names="$(
+    {
+      printf '%s\n' "$names_list"
+      printf '%s\n' "$vlist"
+    } | archive_symlink_names "$archive" "$name_count"
+  )" || return 1
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    tar -xzf "$archive" -C "$dest" -- "$name" || return 1
+  done <<<"$names"
+  return 0
+}
+
+# A pre-existing link in DEST must not be an ancestor of either the original
+# or flattened member path. Exact link members are allowed: tar replaces the
+# link itself, while strict descendants are the ones that follow it.
+destination_symlink_collision() {
+  local dest="$1" entries="$2" link rel entry
+  while IFS= read -r -d '' link; do
+    rel="${link#"$dest"/}"
+    [ "$rel" != "$link" ] || continue
+    while IFS= read -r entry; do
+      case "$entry" in
+        "$rel"/*)
+          printf 'pre-existing symlink ancestor: %s\n' "$rel" >&2
+          return 0
+          ;;
+      esac
+    done < "$entries"
+  done < <(find "$dest" -type l -print0 2>/dev/null)
+  return 1
+}
+
 # Traversal guard: refuse tarballs whose entry list contains absolute paths
 # or ".." path components (tar would happily write outside DEST otherwise).
-ENTRIES="$(tar -tzf "$TMP/$TARBALL")"
+ENTRIES="$(LC_ALL=C tar -tzf "$TMP/$TARBALL")"
 if printf '%s\n' "$ENTRIES" | grep -E '^/|(^|/)\.\.(/|$)'; then
   echo "refusing to extract ${TARBALL}: entry with absolute path or '..' component:" >&2
   printf '%s\n' "$ENTRIES" | grep -E '^/|(^|/)\.\.(/|$)' >&2 || true
   exit 1
 fi
 
-echo "==> extracting into ${DEST}"
-tar -xzf "$TMP/$TARBALL" -C "$DEST"
+# Member names alone say nothing about link types. Hardlinks are not needed
+# by the release payload and are refused rather than trusting tar's target
+# normalization; symlinks are extracted alone into staging and vetted before
+# the complete archive is unpacked.
+VLIST="$(LC_ALL=C tar -tzvf "$TMP/$TARBALL")"
+if grep -q '^h' <<<"$VLIST"; then
+  echo "refusing to extract ${TARBALL}: hardlink member:" >&2
+  grep '^h' <<<"$VLIST" >&2 || true
+  exit 1
+fi
+
+# Refuse escaping links already in DEST before any archive write. The
+# collision check also covers links which would only be followed during the
+# later flattening pass.
+if [ -L "$DEST" ] || escaping_symlinks "$DEST"; then
+  echo "refusing to extract ${TARBALL}: a pre-existing symlink target escapes DEST" >&2
+  exit 1
+fi
+CHECK_ENTRIES="$TMP/destination-entries"
+: > "$CHECK_ENTRIES"
+while IFS= read -r entry; do
+  entry="${entry#./}"
+  [ -n "$entry" ] || continue
+  printf '%s\n' "$entry" >> "$CHECK_ENTRIES"
+  case "$entry" in
+    */*)
+      flat="${entry#*/}"
+      [ -z "$flat" ] || printf '%s\n' "$flat" >> "$CHECK_ENTRIES"
+      ;;
+  esac
+done <<<"$ENTRIES"
+if destination_symlink_collision "$DEST" "$CHECK_ENTRIES"; then
+  echo "refusing to extract ${TARBALL}: an archive member is beneath a pre-existing symlink in DEST" >&2
+  exit 1
+fi
+
+# Unpack first into a fresh, symlink-free staging directory. Extract links
+# alone, validate their targets, and only then unpack the complete archive.
+# No archive member below a symlink reaches either pass.
+EXTRACT="$TMP/extract"
+mkdir -p "$EXTRACT"
+if ! extract_archive_symlinks "$TMP/$TARBALL" "$EXTRACT"; then
+  echo "refusing to extract ${TARBALL}: invalid symlink/member layout" >&2
+  exit 1
+fi
+if escaping_symlinks "$EXTRACT"; then
+  echo "refusing to extract ${TARBALL}: a symlink target escapes DEST (extraction staging directory)" >&2
+  exit 1
+fi
+echo "==> extracting into ${EXTRACT}"
+tar -xzf "$TMP/$TARBALL" -C "$EXTRACT"
+if escaping_symlinks "$EXTRACT"; then
+  echo "refusing to extract ${TARBALL}: a symlink target escapes DEST (extraction staging directory)" >&2
+  exit 1
+fi
 # The tarball contains a single top-level dir named after the asset base
 # (e.g. pi-bolt-linux-x64/ or pi-bolt-linux-x64-baseline/) holding "pi" plus
 # the runtime assets the binary needs next to it (theme/, assets/
@@ -235,18 +496,48 @@ tar -xzf "$TMP/$TARBALL" -C "$DEST"
 # binary finds its sibling assets. (Copying only pi/pi-bolt.txt/package.json
 # is not enough: with a settings.json theme, the binary loads
 # <exeDir>/theme/dark.json at startup and fails loudly without it.)
-SRC_DIR="$DEST/${ASSET_BASE}"
-if [ ! -f "$SRC_DIR/pi" ]; then
+SRC_DIR="$EXTRACT/${ASSET_BASE}"
+if [ ! -e "$SRC_DIR/pi" ] && [ ! -L "$SRC_DIR/pi" ]; then
   # Fallback for unexpected layouts: the default plat dir name.
-  SRC_DIR="$DEST/pi-bolt-${PLAT}"
+  SRC_DIR="$EXTRACT/pi-bolt-${PLAT}"
 fi
-if [ -f "$SRC_DIR/pi" ]; then
-  # Move everything (binary, manifests, theme/, assets/, ...) to DEST,
+if [ -e "$SRC_DIR/pi" ] || [ -L "$SRC_DIR/pi" ]; then
+  if [ ! -d "$SRC_DIR" ] || [ -L "$SRC_DIR" ]; then
+    echo "refusing to extract ${TARBALL}: top-level payload path is not a real directory" >&2
+    exit 1
+  fi
+  # Copy everything (binary, manifests, theme/, assets/, ...) to DEST,
   # overwriting stale files from a previous fetch.
   (cd "$SRC_DIR" && tar cf - .) | (cd "$DEST" && tar xf -)
   rm -rf "$SRC_DIR"
 else
-  echo "expected top-level dir ${DEST}/${ASSET_BASE}/ containing 'pi' (fallback: ${DEST}/pi-bolt-${PLAT}/), but found neither - tarball layout may have changed" >&2
+  echo "expected top-level dir ${EXTRACT}/${ASSET_BASE}/ containing 'pi' (fallback: ${EXTRACT}/pi-bolt-${PLAT}/), but found neither - tarball layout may have changed" >&2
+  exit 1
+fi
+
+# Flattening changes the meaning of relative symlink targets. Check both the
+# executable itself and every link now that the payload is under DEST.
+if [ ! -f "$DEST/pi" ] || [ -L "$DEST/pi" ]; then
+  echo "refusing to install ${TARBALL}: DEST/pi is not a regular file (symlinks and other file types are forbidden)" >&2
+  exit 1
+fi
+DEST_REAL="$(canonical_path "$DEST")" || {
+  echo "refusing to install ${TARBALL}: could not canonicalize DEST" >&2
+  exit 1
+}
+PI_REAL="$(canonical_path "$DEST/pi")" || {
+  echo "refusing to install ${TARBALL}: could not canonicalize DEST/pi" >&2
+  exit 1
+}
+case "$PI_REAL" in
+  "$DEST_REAL"/*) ;;
+  *)
+    echo "refusing to install ${TARBALL}: DEST/pi real path escapes DEST: ${PI_REAL}" >&2
+    exit 1
+    ;;
+esac
+if escaping_symlinks "$DEST"; then
+  echo "refusing to install ${TARBALL}: a flattened symlink target escapes DEST" >&2
   exit 1
 fi
 chmod +x "$DEST/pi"

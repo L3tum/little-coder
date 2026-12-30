@@ -5,7 +5,12 @@
  */
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { isCredentialRecord, readWebUiPasswordHash } from "./webui-state.mjs";
+import { mkdirSync, symlinkSync } from "node:fs";
+import {
+  isCredentialRecord,
+  readWebUiPasswordHash,
+  readWebUiPasswordHashCached,
+} from "./webui-state.mjs";
 import {
   installWebUiStateTestHooks,
   writeRaw,
@@ -24,6 +29,35 @@ describe("readWebUiPasswordHash", () => {
 
   it("is null when the settings file is missing", () => {
     expect(readWebUiPasswordHash()).toBeNull();
+  });
+
+  it("distinguishes corrupt settings from a missing password", () => {
+    writeRaw(settingsPath(), "{not json");
+    expect(readWebUiPasswordHash()).toBeUndefined();
+    expect(readWebUiPasswordHashCached()).toBeUndefined();
+
+    // Unknown state is not memoized: repairing the document immediately
+    // restores the legitimate passwordless state.
+    writeRaw(settingsPath(), JSON.stringify({ little_coder: {} }));
+    expect(readWebUiPasswordHashCached()).toBeNull();
+
+    writeRaw(settingsPath(), JSON.stringify({ little_coder: [] }));
+    expect(readWebUiPasswordHash()).toBeUndefined();
+    expect(readWebUiPasswordHashCached()).toBeUndefined();
+  });
+
+  it("does not reuse a missing-file cache entry for a dangling settings symlink", () => {
+    expect(readWebUiPasswordHashCached()).toBeNull();
+    symlinkSync("missing-target", settingsPath());
+    expect(readWebUiPasswordHashCached()).toBeUndefined();
+  });
+
+  it("treats an unreadable settings path as unknown, not passwordless", () => {
+    // A directory at settings.json is unreadable as a JSON document on the
+    // supported Linux test platform; it is not a missing settings file.
+    mkdirSync(settingsPath());
+    expect(readWebUiPasswordHash()).toBeUndefined();
+    expect(readWebUiPasswordHashCached()).toBeUndefined();
   });
 
   it("returns invalid stored values AS-IS (the server owns validation + fail-closed)", () => {

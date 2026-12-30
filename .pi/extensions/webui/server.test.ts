@@ -33,7 +33,10 @@ import {
   AUTH_FAIL_WINDOW_MS,
   DEFAULT_FLEET_POLL_MS,
 } from "./server.mjs";
-import { webUiStatePath } from "../_shared/webui-state.mjs";
+import {
+  readWebUiPasswordHashCached,
+  webUiStatePath,
+} from "../_shared/webui-state.mjs";
 import {
   _clearTrustCacheForTests,
   canonicalRepoKey,
@@ -102,21 +105,21 @@ function sseRead(
       () => reject(new Error(`SSE timeout; got: ${data.slice(0, 200)}`)),
       timeoutMs,
     );
-    req.on("data", (chunk: Buffer) => {
+    req.on("data", ((chunk: Buffer) => {
       data += chunk;
       if (data.includes("event: ") && data.includes("\n\n")) {
         clearTimeout(timer);
         resolve(data);
       }
-    });
+    }) as any);
     req.on("end", () => {
       clearTimeout(timer);
       resolve(data);
     });
-    req.on("error", (err: Error) => {
+    req.on("error", ((err: Error) => {
       clearTimeout(timer);
       reject(err);
-    });
+    }) as any);
   });
 }
 
@@ -135,22 +138,22 @@ function sseReadEvent(
         ),
       timeoutMs,
     );
-    req.on("data", (chunk: Buffer) => {
+    req.on("data", ((chunk: Buffer) => {
       data += chunk;
       const idx = data.indexOf(`event: ${eventName}`);
       if (idx >= 0 && data.slice(idx).includes("\n\n")) {
         clearTimeout(timer);
         resolve(data.slice(idx));
       }
-    });
+    }) as any);
     req.on("end", () => {
       clearTimeout(timer);
       resolve(data);
     });
-    req.on("error", (err: Error) => {
+    req.on("error", ((err: Error) => {
       clearTimeout(timer);
       reject(err);
-    });
+    }) as any);
   });
 }
 
@@ -165,9 +168,9 @@ function sseReadTimeout(
       clearTimeout(timer);
       resolve(data);
     }, timeoutMs);
-    req.on("data", (chunk: Buffer) => {
+    req.on("data", ((chunk: Buffer) => {
       data += chunk;
-    });
+    }) as any);
     req.on("end", () => {
       clearTimeout(timer);
       resolve(data);
@@ -397,7 +400,7 @@ describe("startWebUiServer", () => {
       // Revalidate unchanged: 304 with NO body, same ETag.
       const res2 = await fetch(`${base}/`, {
         headers: { "If-None-Match": etag },
-      });
+      } as any);
       expect(res2.status).toBe(304);
       expect(res2.headers.get("etag")).toBe(etag);
       expect(res2.headers.get("cache-control")).toBe("no-cache");
@@ -445,7 +448,7 @@ describe("startWebUiServer", () => {
 
       const second = await fetch(`${base}/`, {
         headers: { "If-None-Match": etag },
-      });
+      } as any);
       expect(second.status).toBe(200);
       expect(second.headers.get("etag")).not.toBe(etag);
       expect(await second.text()).toBe(rewritten);
@@ -1026,7 +1029,7 @@ describe("startWebUiServer", () => {
     // the caller (index.ts) must treat this as "not claiming".
     const fake = (_handler: (req: unknown, res: unknown) => void) => {
       const ee = new EventEmitter();
-      ee.listen = (_port: unknown, _host: unknown, _cb: unknown) => {
+      (ee as any).listen = (_port: unknown, _host: unknown, _cb: unknown) => {
         setImmediate(() => {
           const err = Object.assign(new Error("listen EADDRINUSE"), {
             code: "EADDRINUSE",
@@ -1034,7 +1037,7 @@ describe("startWebUiServer", () => {
           ee.emit("error", err);
         });
       };
-      ee.close = () => {};
+      (ee as any).close = () => {};
       return ee as unknown as ReturnType<typeof createServer>;
     };
     await expect(
@@ -1077,8 +1080,8 @@ describe("startWebUiServer", () => {
     });
     let snap = await buildFleetSnapshot();
     expect(snap.members[0].slotHeld).toBe(false);
-    const sub = snap.members.find((m) => m.subagent === true);
-    expect(sub?.subagent).toBe(true);
+    const sub = snap.members.find((m) => (m as any).subagent === true);
+    expect((sub as any)?.subagent as any).toBe(true);
     expect(sub?.parentPid).toBe(process.pid);
     expect(sub?.mode).toBe("print");
     writeFileSync(
@@ -1114,7 +1117,7 @@ describe("startWebUiServer", () => {
     );
     snap = await buildFleetSnapshot();
     expect(snap.members[0].slotHeld).toBe(false);
-    expect(snap.members[0].slotDegraded).toBe(true);
+    expect((snap.members[0] as any).slotDegraded as any).toBe(true);
     // …but a DEAD degraded pid is not (degradedPids filters by liveness).
     writeFileSync(
       concPath,
@@ -1124,7 +1127,7 @@ describe("startWebUiServer", () => {
       }),
     );
     snap = await buildFleetSnapshot();
-    expect(snap.members[0].slotDegraded).toBe(false);
+    expect((snap.members[0] as any).slotDegraded as any).toBe(false);
     // Independence of the two flags: a member can hold a slot AND be
     // degraded at the same time (the subagent-degrade-while-parent-holds-
     // a-slot case) — both must be true, so the UI can show running PLUS
@@ -1138,7 +1141,7 @@ describe("startWebUiServer", () => {
     );
     snap = await buildFleetSnapshot();
     expect(snap.members[0].slotHeld).toBe(true);
-    expect(snap.members[0].slotDegraded).toBe(true);
+    expect((snap.members[0] as any).slotDegraded as any).toBe(true);
   });
 
   it("buildFleetSnapshot carries the dangerous-scope flags from the shared store", async () => {
@@ -1147,7 +1150,7 @@ describe("startWebUiServer", () => {
       "little-coder-dangerous-calls.json",
     );
     // Missing store → empty list (never throws).
-    expect((await buildFleetSnapshot()).dangerous).toEqual([]);
+    expect(((await buildFleetSnapshot()) as any).dangerous as any).toEqual([]);
     const iso = new Date().toISOString();
     writeFileSync(
       dangerPath,
@@ -1182,7 +1185,7 @@ describe("startWebUiServer", () => {
     });
     // A corrupt store degrades to "no flags" (the snapshot never rejects).
     writeFileSync(dangerPath, "{not json");
-    expect((await buildFleetSnapshot()).dangerous).toEqual([]);
+    expect(((await buildFleetSnapshot()) as any).dangerous as any).toEqual([]);
   });
 });
 
@@ -1292,7 +1295,7 @@ describe("same-origin guard (CSRF) + hardening", () => {
       while (!data.includes("event: fleet.update")) {
         const chunk = await reader.read();
         expect(chunk.done).toBe(false);
-        data += Buffer.from(chunk.value).toString("utf-8");
+        data += Buffer.from(chunk.value as any).toString("utf-8");
       }
       ctrl.abort();
       await reader.cancel().catch(() => {});
@@ -1582,7 +1585,7 @@ describe("same-origin guard (CSRF) + hardening", () => {
       while (!data.includes("event: fleet.update")) {
         const chunk = await reader.read();
         expect(chunk.done).toBe(false);
-        data += Buffer.from(chunk.value).toString("utf-8");
+        data += Buffer.from(chunk.value as any).toString("utf-8");
       }
       ctrl.abort();
       await reader.cancel().catch(() => {});
@@ -1757,6 +1760,53 @@ describe("password auth (getPasswordHash)", () => {
     }
   });
 
+  it("corrupt global settings fail closed instead of opening passwordless ops", async () => {
+    writeState({ owner: null, members: [] });
+    writeFileSync(
+      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+      "{not json",
+    );
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      getPasswordHash: () => readWebUiPasswordHashCached(),
+    });
+    try {
+      const ops = await postOpsRaw(handle.port, { op: "untail", pid: 123 });
+      expect(ops.status).toBe(401);
+      expect(ops.body).toEqual({ ok: false, error: "password required" });
+
+      // The ticket probe is auth-gated too; it must not turn unknown
+      // settings into a passwordSet:false / open-API response.
+      const ticket = await postOpsRaw(handle.port, { op: "stream_ticket" });
+      expect(ticket.status).toBe(401);
+      expect((ticket.body as { passwordSet?: unknown }).passwordSet).not.toBe(
+        false,
+      );
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("stream_ticket does not report false when credential state becomes unknown", async () => {
+    writeState({ owner: null, members: [] });
+    let reads = 0;
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      // Startup bind + request auth legitimately see an open state. The
+      // handler's second read observes an unknown state before it replies.
+      getPasswordHash: () => (++reads <= 2 ? null : undefined),
+    });
+    try {
+      const r = await postOpsRaw(handle.port, { op: "stream_ticket" });
+      expect(r.status).toBe(200);
+      expect(r.body).toMatchObject({ ok: true, passwordSet: true });
+    } finally {
+      handle.close();
+    }
+  });
+
   it("stream tickets: mint via op, one-shot /events exchange (B3)", async () => {
     writeState({ owner: null, members: [] });
     const handle = await startWebUiServer({
@@ -1808,7 +1858,7 @@ describe("password auth (getPasswordHash)", () => {
       while (!data.includes("event: fleet.update")) {
         const chunk = await reader.read();
         expect(chunk.done).toBe(false);
-        data += Buffer.from(chunk.value).toString("utf-8");
+        data += Buffer.from(chunk.value as any).toString("utf-8");
       }
       ctrl.abort();
       await reader.cancel().catch(() => {});
@@ -2808,7 +2858,7 @@ describe("bind host (password-gated LAN exposure)", () => {
       handle.close();
       // …and now the re-listen callback fires (it would restart the
       // socket without the closed-flag guard)
-      relistenCb!();
+      (relistenCb as unknown as () => void)();
       await new Promise((r) => setTimeout(r, 50));
       // the "closed" handle must not be behind a live server
       const outcome = await fetch(`http://127.0.0.1:${port}/health`)
@@ -5320,7 +5370,14 @@ describe("sanitizeErrorMessage (S11)", () => {
     // that drops the spawn path's 2000 (or the default 300) changes the
     // length here or in the child_spawn failure test above.
     expect(sanitizeErrorMessage("z".repeat(500))).toHaveLength(300);
-    expect(sanitizeErrorMessage("z".repeat(500), 2000)).toHaveLength(500);
+    expect(
+      (
+        sanitizeErrorMessage as unknown as (
+          msg: string,
+          maxLen?: number,
+        ) => string
+      )("z".repeat(500), 2000),
+    ).toHaveLength(500);
   });
 
   it("L5: masks a spaced path as one unit (no fragment leaks)", () => {

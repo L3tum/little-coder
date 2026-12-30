@@ -30,6 +30,7 @@ Usage:
     # Full test (no scoring — produces submission.jsonl for upload)
     python benchmarks/gaia.py --split test --all
 """
+
 from __future__ import annotations
 
 import argparse
@@ -43,8 +44,9 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gaia_scorer import extract_final_answer, score  # noqa: E402
-from rpc_client import PiRpc  # noqa: E402
+from gaia_paths import ensure_contained, resolve_contained
+from gaia_scorer import LOCAL_SCORER_COMPARABLE, extract_final_answer, score
+from rpc_client import PiRpc, atomic_write_json, atomic_write_text
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUNS_ROOT = Path(__file__).parent / "gaia_runs"
@@ -56,27 +58,42 @@ DEFAULT_MODEL = "llamacpp/qwen3.6-35b-a3b"
 # different extensions register slightly different casings.
 ALLOWED_TOOLS = [
     # File reads (no Write/Edit — GAIA doesn't ask the agent to author code)
-    "read", "Read",
-    "glob", "Glob",
-    "grep", "Grep",
+    "read",
+    "Read",
+    "glob",
+    "Glob",
+    "grep",
+    "Grep",
     # Shell — used for processing attachments (PDF, audio, image -> python)
-    "bash", "Bash",
+    "bash",
+    "Bash",
     # Web research surface
-    "webfetch", "WebFetch",
-    "websearch", "WebSearch",
+    "webfetch",
+    "WebFetch",
+    "websearch",
+    "WebSearch",
     # Browser surface (Playwright extension)
-    "BrowserNavigate", "BrowserClick", "BrowserType",
-    "BrowserScroll", "BrowserExtract", "BrowserBack", "BrowserHistory",
+    "BrowserNavigate",
+    "BrowserClick",
+    "BrowserType",
+    "BrowserScroll",
+    "BrowserExtract",
+    "BrowserBack",
+    "BrowserHistory",
     # Evidence surface
-    "EvidenceAdd", "EvidenceGet", "EvidenceList",
+    "EvidenceAdd",
+    "EvidenceGet",
+    "EvidenceList",
 ]
 
 
 # ── Dataset loading ────────────────────────────────────────────────────────
 
+
 def _hf_cached_path(repo_id: str = "gaia-benchmark/GAIA") -> Path:
     """Return the local snapshot path. Triggers download on first call."""
     from huggingface_hub import snapshot_download
+
     return Path(snapshot_download(repo_id=repo_id, repo_type="dataset"))
 
 
@@ -87,14 +104,17 @@ def _load_split(year: str, level_or_all: str | None, split: str) -> tuple[list[d
     Layout: <root>/<year>/<split>/metadata{,.level1,.level2,.level3}.parquet
     """
     import pyarrow.parquet as pq
-    root = _hf_cached_path()
-    base = root / year / split
+
+    root = _hf_cached_path().resolve()
+    year_dir = resolve_contained(root, year, field="year")
+    base = resolve_contained(year_dir, split, field="split")
 
     if level_or_all is None:
-        candidate = base / "metadata.parquet"
+        metadata_name = "metadata.parquet"
     else:
         # "level1" -> "metadata.level1.parquet"
-        candidate = base / f"metadata.{level_or_all}.parquet"
+        metadata_name = f"metadata.{level_or_all}.parquet"
+    candidate = resolve_contained(base, metadata_name, field="metadata")
     if not candidate.exists():
         raise FileNotFoundError(f"GAIA metadata not found at {candidate}")
     table = pq.read_table(candidate)
@@ -105,6 +125,12 @@ def _load_split(year: str, level_or_all: str | None, split: str) -> tuple[list[d
 
 # ── Per-task execution ─────────────────────────────────────────────────────
 
+
+def _artifact(root: Path, name: str) -> Path:
+    """Return a fixed artifact path without following a root escape."""
+    return ensure_contained(root, root / name, field=name)
+
+
 def _build_prompt(task: dict, attachment_dir: Path | None) -> str:
     question = task.get("Question") or task.get("question") or ""
     file_name = task.get("file_name") or ""
@@ -114,11 +140,13 @@ def _build_prompt(task: dict, attachment_dir: Path | None) -> str:
         f"Question:\n{question}",
     ]
     if file_name and attachment_dir is not None:
-        attach = attachment_dir / file_name
+        attach = resolve_contained(attachment_dir, file_name, field="file_name")
         if attach.exists():
             parts.append("")
             parts.append(f"Attachment available at: {attach}")
-            parts.append("Use Bash + standard libs (pandas, openpyxl, pypdf, ffmpeg, etc.) to read it.")
+            parts.append(
+                "Use Bash + standard libs (pandas, openpyxl, pypdf, ffmpeg, etc.) to read it."
+            )
     parts += [
         "",
         "Process:",
@@ -141,15 +169,18 @@ def _stage_attachment(task: dict, dataset_root: Path, work: Path) -> Path | None
     file_name = task.get("file_name") or ""
     if not file_path or not file_name:
         return None
-    src = dataset_root / file_path
+    # Absolute dataset paths are accepted only when they remain inside the
+    # canonical dataset snapshot; relative paths may never traverse out.
+    src = resolve_contained(dataset_root, file_path, field="file_path", allow_absolute=True)
+    dst = resolve_contained(work, file_name, field="file_name")
     if not src.exists():
-        # Some metadata uses absolute paths under the dataset root
-        alt = dataset_root / Path(file_path).name
+        # Some metadata uses a basename after an absolute dataset path.  Keep
+        # that compatibility fallback, but resolve it through the same guard.
+        alt = resolve_contained(dataset_root, Path(file_path).name, field="file_path")
         if alt.exists():
             src = alt
         else:
             return None
-    dst = work / file_name
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
     return work
@@ -164,14 +195,14 @@ def _run_task(
     score_against_gold: bool,
 ) -> dict:
     task_id = task["task_id"]
-    task_dir = out_dir / task_id
+    task_dir = resolve_contained(out_dir, task_id, field="task_id")
     task_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix=f"gaia-{task_id[:8]}-") as tmp:
         work = Path(tmp)
         _stage_attachment(task, dataset_root, work)
         prompt = _build_prompt(task, work)
-        (task_dir / "prompt.txt").write_text(prompt)
+        atomic_write_text(_artifact(task_dir, "prompt.txt"), prompt)
 
         t0 = time.time()
         text_out = ""
@@ -207,20 +238,22 @@ def _run_task(
         model_answer = extract_final_answer(text_out)
 
         # Persist trajectory artifacts
-        (task_dir / "transcript.txt").write_text(text_out)
-        with (task_dir / "tool_calls.jsonl").open("w") as f:
-            for tc in tool_calls:
-                # Truncate result_text so we don't get megabytes of HTML
-                row = dict(tc)
-                rt = row.get("result_text") or ""
-                row["result_text_len"] = len(rt)
-                row["result_text"] = rt[:2000]
-                f.write(json.dumps(row) + "\n")
-        with (task_dir / "notifications.txt").open("w") as f:
-            for n in notifications:
-                f.write(f"[{n.get('notifyType', 'info')}] {n.get('message', '')}\n")
+        atomic_write_text(_artifact(task_dir, "transcript.txt"), text_out)
+        tool_call_lines = []
+        for tc in tool_calls:
+            # Truncate result_text so we don't get megabytes of HTML
+            row = dict(tc)
+            rt = row.get("result_text") or ""
+            row["result_text_len"] = len(rt)
+            row["result_text"] = rt[:2000]
+            tool_call_lines.append(json.dumps(row) + "\n")
+        atomic_write_text(_artifact(task_dir, "tool_calls.jsonl"), "".join(tool_call_lines))
+        notification_lines = [
+            f"[{n.get('notifyType', 'info')}] {n.get('message', '')}\n" for n in notifications
+        ]
+        atomic_write_text(_artifact(task_dir, "notifications.txt"), "".join(notification_lines))
         if stderr:
-            (task_dir / "stderr.log").write_text(stderr)
+            atomic_write_text(_artifact(task_dir, "stderr.log"), stderr)
 
         result = {
             "task_id": task_id,
@@ -240,20 +273,22 @@ def _run_task(
             result["gold"] = gold
             result["correct"] = ok
             result["score_reason"] = reason
-        (task_dir / "result.json").write_text(json.dumps(result, indent=2))
+        atomic_write_json(_artifact(task_dir, "result.json"), result)
         return result
 
 
 def _load_transcript(out_dir: Path, task_id: str) -> str | None:
     """Read a task's saved assistant transcript if present (for reasoning_trace)."""
-    p = out_dir / task_id / "transcript.txt"
+    task_dir = resolve_contained(out_dir, task_id, field="task_id")
+    transcript = ensure_contained(task_dir, task_dir / "transcript.txt", field="transcript")
     try:
-        return p.read_text() if p.exists() else None
-    except Exception:
+        return transcript.read_text() if transcript.exists() else None
+    except OSError:
         return None
 
 
 # ── Entry point ────────────────────────────────────────────────────────────
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -261,22 +296,28 @@ def main():
     ap.add_argument("--split", choices=("validation", "test"), default="validation")
     ap.add_argument("--year", default="2023")
     ap.add_argument("--level", choices=("level1", "level2", "level3"), default=None)
-    ap.add_argument("--task-ids", nargs="*", default=None,
-                    help="Run only these task_ids (pilot mode)")
-    ap.add_argument("--all", action="store_true",
-                    help="Run the full split (ignored if --task-ids set)")
-    ap.add_argument("--timeout", type=int, default=900,
-                    help="Per-task timeout in seconds")
-    ap.add_argument("--run-name", default=None,
-                    help="Output dir name (default: <split>-<timestamp>)")
-    ap.add_argument("--limit", type=int, default=0,
-                    help="Cap on number of tasks (0 = no cap)")
-    ap.add_argument("--resume", action="store_true",
-                    help="Skip task_ids that already have result.json under --run-name")
+    ap.add_argument(
+        "--task-ids", nargs="*", default=None, help="Run only these task_ids (pilot mode)"
+    )
+    ap.add_argument(
+        "--all", action="store_true", help="Run the full split (ignored if --task-ids set)"
+    )
+    ap.add_argument("--timeout", type=int, default=900, help="Per-task timeout in seconds")
+    ap.add_argument(
+        "--run-name", default=None, help="Output dir name (default: <split>-<timestamp>)"
+    )
+    ap.add_argument("--limit", type=int, default=0, help="Cap on number of tasks (0 = no cap)")
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip task_ids that already have result.json under --run-name",
+    )
     args = ap.parse_args()
 
-    print(f"loading dataset (split={args.split}, level={args.level or 'all'}, year={args.year})…",
-          flush=True)
+    print(
+        f"loading dataset (split={args.split}, level={args.level or 'all'}, year={args.year})…",
+        flush=True,
+    )
     records, dataset_root = _load_split(args.year, args.level, args.split)
     print(f"loaded {len(records)} tasks from {dataset_root}", flush=True)
 
@@ -288,10 +329,12 @@ def main():
         sys.exit("error: pass either --task-ids OR --all")
 
     if args.limit:
-        records = records[:args.limit]
+        records = records[: args.limit]
 
-    run_name = args.run_name or f"{args.split}-{datetime.datetime.now().strftime('%Y-%m-%d__%H-%M-%S')}"
-    out_dir = RUNS_ROOT / run_name
+    run_name = (
+        args.run_name or f"{args.split}-{datetime.datetime.now().strftime('%Y-%m-%d__%H-%M-%S')}"
+    )
+    out_dir = resolve_contained(RUNS_ROOT, run_name, field="run_name")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     manifest = {
@@ -306,7 +349,7 @@ def main():
     }
     # Don't overwrite a manifest from an earlier resume run — append a
     # restart entry instead so we have full provenance.
-    manifest_path = out_dir / "manifest.json"
+    manifest_path = _artifact(out_dir, "manifest.json")
     if manifest_path.exists():
         try:
             existing = json.loads(manifest_path.read_text())
@@ -315,9 +358,9 @@ def main():
         restarts = existing.get("restarts", [])
         restarts.append({"at": manifest["started_at"], "n_tasks": manifest["n_tasks"]})
         existing["restarts"] = restarts
-        manifest_path.write_text(json.dumps(existing, indent=2))
+        atomic_write_json(manifest_path, existing)
     else:
-        manifest_path.write_text(json.dumps(manifest, indent=2))
+        atomic_write_json(manifest_path, manifest)
 
     score_against_gold = args.split == "validation"
     results: list[dict] = []
@@ -329,7 +372,8 @@ def main():
         for tdir in out_dir.iterdir():
             if not tdir.is_dir():
                 continue
-            rfile = tdir / "result.json"
+            tdir = ensure_contained(out_dir, tdir, field="task_id")
+            rfile = ensure_contained(tdir, tdir / "result.json", field="result")
             if not rfile.exists():
                 continue
             try:
@@ -341,38 +385,53 @@ def main():
         if already_done:
             print(f"resume: {len(already_done)} task(s) already complete, will skip", flush=True)
 
+    # Both aggregate files are rebuilt before the task loop.  In particular,
+    # an all-resumed run must still refresh results.json from the per-task
+    # artifacts instead of leaving a stale or missing aggregate behind.
+    def _rewrite_results():
+        atomic_write_json(_artifact(out_dir, "results.json"), results)
+
     # submission.jsonl is rebuilt from per-task result.json each pass so resume
     # always converges on the canonical answer set.
     def _rewrite_submission():
-        with (out_dir / "submission.jsonl").open("w") as f:
-            for r in results:
-                trace = (_load_transcript(out_dir, r["task_id"]) or "")[-2000:]
-                f.write(json.dumps({
-                    "task_id": r["task_id"],
-                    "model_answer": r.get("model_answer", ""),
-                    "reasoning_trace": trace,
-                }) + "\n")
+        lines = []
+        for r in results:
+            trace = (_load_transcript(out_dir, r["task_id"]) or "")[-2000:]
+            lines.append(
+                json.dumps(
+                    {
+                        "task_id": r["task_id"],
+                        "model_answer": r.get("model_answer", ""),
+                        "reasoning_trace": trace,
+                    }
+                )
+                + "\n"
+            )
+        atomic_write_text(_artifact(out_dir, "submission.jsonl"), "".join(lines))
 
+    _rewrite_results()
     _rewrite_submission()
 
     for i, task in enumerate(records, 1):
         tid = task["task_id"]
         if tid in already_done:
             continue
-        print(f"\n[{i}/{len(records)}] {tid}  L{task.get('Level','?')} — running…",
-              flush=True)
-        r = _run_task(task, args.model, out_dir, dataset_root, args.timeout,
-                      score_against_gold)
+        print(f"\n[{i}/{len(records)}] {tid}  L{task.get('Level', '?')} — running…", flush=True)
+        r = _run_task(task, args.model, out_dir, dataset_root, args.timeout, score_against_gold)
         results.append(r)
         # Persist results.json + submission.jsonl incrementally so a Ctrl-C
         # at any point leaves a usable, leaderboard-shaped artifact.
-        (out_dir / "results.json").write_text(json.dumps(results, indent=2))
+        _rewrite_results()
         _rewrite_submission()
         marker = "PASS" if r.get("correct") else ("FAIL" if score_against_gold else "DONE")
-        print(f"    {marker}  ans={r['model_answer']!r}  in {r['elapsed_s']}s  ({r['turn_count']} turns, {r['n_tool_calls']} tool calls)")
+        print(
+            f"    {marker}  ans={r['model_answer']!r}  in {r['elapsed_s']}s  ({r['turn_count']} turns, {r['n_tool_calls']} tool calls)"
+        )
 
     # Summary
     if score_against_gold:
+        if not LOCAL_SCORER_COMPARABLE:
+            print("local scores are NON-COMPARABLE with the official leaderboard")
         n_correct = sum(1 for r in results if r.get("correct"))
         n_total = len(results)
         pct = (n_correct / n_total * 100) if n_total else 0.0

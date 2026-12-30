@@ -1,5 +1,6 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { shouldAppendAgentsMd } from "../.pi/extensions/_shared/process-policy.mjs";
 
 // ---------------------------------------------------------------------------
 // Shared spawn/AGENTS.md policy
@@ -21,7 +22,7 @@ export {
  * @deprecated Renamed to `shouldAppendAgentsMd` (the identical function,
  * same import). Kept only as a back-compat seam so out-of-tree importers
  * of the shipped `bin/` helpers keep working across the rename — the
- * launcher itself uses the new name.
+ * launchers themselves use the new name.
  */
 export { shouldAppendAgentsMd as shouldAppendSystemPrompt } from "../.pi/extensions/_shared/process-policy.mjs";
 
@@ -45,19 +46,97 @@ export function formatLaunchTiming(marks) {
   );
 }
 
-export function applySubAgentEnv(env) {
-  env.LITTLE_CODER_NO_UPDATE_CHECK = "1";
-  env.PI_OFFLINE = "1";
-  env.PI_SKIP_VERSION_CHECK = "1";
-  env.CI = "1";
-  env.LITTLE_CODER_SUBAGENT = "1";
-  return env;
+/**
+ * Compose the pi argv shared by the Node and Pi-Bolt launchers.
+ *
+ * --no-update-check is a little-coder-only flag. Both launchers strip it before
+ * forwarding: bolt has no update-check phase, but deliberately retains this
+ * filter as its documented DEAD filter so the two argv shapes stay identical.
+ */
+export function composeLauncherArgv({
+  pkgRoot,
+  rawUserArgs,
+  extArgs,
+  packageArgs,
+  cwd = process.cwd(),
+}) {
+  const agentsMd = join(pkgRoot, "AGENTS.md");
+  const cwdAgentsMd = join(cwd, "AGENTS.md");
+  const appendCwdAgents = shouldAppendAgentsMd(agentsMd, cwdAgentsMd);
+
+  return [
+    "--no-context-files",
+    "--no-extensions",
+    ...(existsSync(agentsMd) ? ["--system-prompt", agentsMd] : []),
+    ...(appendCwdAgents ? ["--append-system-prompt", cwdAgentsMd] : []),
+    ...extArgs,
+    ...packageArgs,
+    ...rawUserArgs.filter((arg) => arg !== "--no-update-check"),
+  ];
+}
+
+/**
+ * Forward the parent's terminal signals to a launcher child and mirror the
+ * child's exit status/signal back to the parent. The close handler removes the
+ * forwarders before re-raising a signal; otherwise the still-registered handler
+ * would swallow the re-raised signal and the launcher would exit 0.
+ */
+export function wireLauncherChild(child, { label, childName }) {
+  const forwarders = new Map();
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    const forward = () => {
+      try {
+        child.kill(signal);
+      } catch {
+        // The child is already gone.
+      }
+    };
+    forwarders.set(signal, forward);
+    process.on(signal, forward);
+  }
+
+  const removeForwarders = () => {
+    for (const [signal, forward] of forwarders) {
+      process.removeListener(signal, forward);
+    }
+  };
+
+  child.on("error", (err) => {
+    console.error(`${label}: failed to start ${childName}:`, err.message);
+    process.exit(1);
+  });
+
+  child.on("close", (code, signal) => {
+    if (signal) {
+      removeForwarders();
+      process.kill(process.pid, signal);
+    } else {
+      process.exit(code ?? 0);
+    }
+  });
 }
 
 export function isBrandingExtensionPath(path) {
   return /(?:^|[/\\])\.pi[/\\]extensions[/\\]branding[/\\]index\.ts$/.test(
     path,
   );
+}
+
+function canonicalInside(root, candidate) {
+  try {
+    const rootReal = realpathSync(root);
+    const candidateReal = realpathSync(candidate);
+    const rel = relative(rootReal, candidateReal);
+    if (
+      rel !== "" &&
+      (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel))
+    ) {
+      return null;
+    }
+    return candidateReal;
+  } catch {
+    return null;
+  }
 }
 
 export function discoverBundledExtensionArgs(
@@ -72,13 +151,18 @@ export function discoverBundledExtensionArgs(
     // code, not top-level extensions (auto-discovery skips them upstream too).
     if (name.startsWith("_")) continue;
     const subdir = join(extDir, name);
-    const idx = join(subdir, "index.ts");
     try {
-      if (statSync(subdir).isDirectory() && existsSync(idx)) {
-        const resolved = resolveExtensionEntry(idx);
-        if (subagentMode && isBrandingExtensionPath(resolved)) continue;
-        extArgs.push("--extension", resolved);
-      }
+      const subdirReal = canonicalInside(extDir, subdir);
+      if (!subdirReal || !statSync(subdirReal).isDirectory()) continue;
+      const idx = canonicalInside(subdirReal, join(subdirReal, "index.ts"));
+      if (!idx) continue;
+      const resolved = resolveExtensionEntry(idx, subdirReal);
+      const resolvedReal = resolved
+        ? canonicalInside(subdirReal, resolved)
+        : null;
+      if (!resolvedReal) continue;
+      if (subagentMode && isBrandingExtensionPath(resolvedReal)) continue;
+      extArgs.push("--extension", resolvedReal);
     } catch {
       // skip unreadable entries
     }

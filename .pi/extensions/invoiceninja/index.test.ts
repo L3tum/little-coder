@@ -749,7 +749,7 @@ describe("event flow", () => {
           const desc = body.description ?? "AI";
           const existing = tasks.find(
             (t) =>
-              (t.description ?? "").trim().toLowerCase() ===
+              (((t.description ?? "") as any).trim as any)().toLowerCase() ===
               desc.trim().toLowerCase(),
           );
           if (existing) return json({ id: existing.id });
@@ -851,7 +851,7 @@ describe("event flow", () => {
 
   it("starts the task on agent_start, stops on agent_settled, shows the total", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -921,7 +921,7 @@ describe("event flow", () => {
     process.on("unhandledRejection", onRejection);
     try {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
 
       // A ctx that goes STALE on demand — mirroring pi's real ctx
       // getters, which call assertActive() and throw "stale after
@@ -971,7 +971,7 @@ describe("event flow", () => {
 
   it("a transiently failing start is retried and eventually opens the entry", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     // The FIRST bulk start fails (5xx → transient → retried), the second
@@ -1002,7 +1002,7 @@ describe("event flow", () => {
 
   it("a transiently failing stop is retried and eventually closes the entry", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1034,7 +1034,7 @@ describe("event flow", () => {
 
   it("a rate-limited (429) start is retried and eventually opens the entry", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     // 429 is transient (the server says "try again") — the first bulk
@@ -1064,7 +1064,7 @@ describe("event flow", () => {
 
   it("a deterministic 4xx start is NOT retried — it surfaces immediately", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     // 403 is deterministic (auth/permission) — retrying will not heal it,
@@ -1104,7 +1104,7 @@ describe("event flow", () => {
     process.on("unhandledRejection", onRejection);
     try {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
 
       let stale = false;
       const staleErr = () =>
@@ -1160,7 +1160,7 @@ describe("event flow", () => {
     process.env.IN_AI_SYNC_NUDGE_MS = "1500";
     try {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       // The bulk start NEVER recovers.
@@ -1217,7 +1217,7 @@ describe("event flow", () => {
       }),
     );
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1243,7 +1243,7 @@ describe("event flow", () => {
     };
 
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1264,7 +1264,7 @@ describe("event flow", () => {
   it("live display ticks from an empty time_log (cost from the rate alone)", async () => {
     tasks = [baseTask({ time_log: "[]" })];
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1289,7 +1289,7 @@ describe("event flow", () => {
   it("closes a dangling running entry before starting", async () => {
     taskRunning = true;
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "agent_start", ctx);
@@ -1300,7 +1300,7 @@ describe("event flow", () => {
 
   it("stops on session_shutdown when the agent never settled", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "agent_start", ctx);
@@ -1322,7 +1322,7 @@ describe("event flow", () => {
     process.env.LITTLE_CODER_SUBAGENT = "1";
 
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1344,7 +1344,7 @@ describe("event flow", () => {
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
 
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1357,7 +1357,7 @@ describe("event flow", () => {
   it("heals a dangling running entry on session_start (crash recovery)", async () => {
     taskRunning = true;
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1386,7 +1386,7 @@ describe("event flow", () => {
     utimesSync(sessFile, estMs / 1000, estMs / 1000);
 
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1400,8 +1400,8 @@ describe("event flow", () => {
 
   it("add maps this cwd to an API-verified project and writes settings", async () => {
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
 
     const repo2Cwd = mkdtempSync(join(tmpdir(), "in-ai-repo2-"));
     try {
@@ -1435,8 +1435,8 @@ describe("event flow", () => {
 
   it("add reports a not-found project and leaves settings untouched", async () => {
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
 
     const ctx = makeMockCtx(projCwd);
     await handler("add Nope", ctx);
@@ -1448,7 +1448,7 @@ describe("event flow", () => {
     const doc = JSON.parse(
       readFileSync(join(agentDir, "settings.json"), "utf8"),
     ) as { little_coder: { invoiceninja: Record<string, unknown> } };
-    expect(Object.keys(doc.little_coder.invoiceninja.projects)).toEqual([
+    expect(Object.keys(doc.little_coder.invoiceninja.projects as any)).toEqual([
       projCwd,
     ]);
   });
@@ -1469,8 +1469,8 @@ describe("event flow", () => {
     mkdirSync(soloCwd, { recursive: true });
 
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(soloCwd);
 
     await handler("add", ctx);
@@ -1514,8 +1514,8 @@ describe("event flow", () => {
     mkdirSync(soloCwd, { recursive: true });
 
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(soloCwd);
 
     await handler("add", ctx);
@@ -1529,7 +1529,7 @@ describe("event flow", () => {
     const doc = JSON.parse(
       readFileSync(join(agentDir, "settings.json"), "utf8"),
     ) as { little_coder: { invoiceninja: Record<string, unknown> } };
-    expect(Object.keys(doc.little_coder.invoiceninja.projects)).toEqual([
+    expect(Object.keys(doc.little_coder.invoiceninja.projects as any)).toEqual([
       projCwd,
     ]);
   });
@@ -1538,8 +1538,8 @@ describe("event flow", () => {
     const repo2Cwd = mkdtempSync(join(tmpdir(), "in-ai-repo3-"));
     try {
       const { pi } = createMockPi();
-      invoiceninjaExtension(pi);
-      const handler = commandHandler(pi);
+      invoiceninjaExtension(pi as any);
+      const handler = commandHandler(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await handler(`add ${repo2Cwd} Client One Proj One`, ctx);
@@ -1567,8 +1567,8 @@ describe("event flow", () => {
     const repo2Cwd = mkdtempSync(join(tmpdir(), "in-ai-repo4-"));
     try {
       const { pi } = createMockPi();
-      invoiceninjaExtension(pi);
-      const handler = commandHandler(pi);
+      invoiceninjaExtension(pi as any);
+      const handler = commandHandler(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await handler(`add ${repo2Cwd} No Such Client Proj One`, ctx);
@@ -1580,9 +1580,9 @@ describe("event flow", () => {
       const doc = JSON.parse(
         readFileSync(join(agentDir, "settings.json"), "utf8"),
       ) as { little_coder: { invoiceninja: Record<string, unknown> } };
-      expect(Object.keys(doc.little_coder.invoiceninja.projects)).toEqual([
-        projCwd,
-      ]);
+      expect(
+        Object.keys(doc.little_coder.invoiceninja.projects as any),
+      ).toEqual([projCwd]);
     } finally {
       rmSync(repo2Cwd, { recursive: true, force: true });
     }
@@ -1621,7 +1621,7 @@ describe("event flow", () => {
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
 
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(soloCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1668,7 +1668,7 @@ describe("event flow", () => {
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
 
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(ambCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1693,8 +1693,8 @@ describe("event flow", () => {
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc0));
 
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await handler("token abcdef1234567890", ctx);
@@ -1725,8 +1725,8 @@ describe("event flow", () => {
     const before = readFileSync(join(agentDir, "settings.json"), "utf8");
 
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await handler("token", ctx);
@@ -1739,8 +1739,8 @@ describe("event flow", () => {
 
   it("test checks the live API end-to-end (read-only, no task creation)", async () => {
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await handler("test", ctx);
@@ -1761,8 +1761,8 @@ describe("event flow", () => {
     clientsDown = true;
 
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await handler("test", ctx);
@@ -1781,8 +1781,8 @@ describe("event flow", () => {
 
   it("test runs the API checks even when no mapping exists", async () => {
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx("/elsewhere/no-mapping");
 
     await handler("test", ctx);
@@ -1808,8 +1808,8 @@ describe("event flow", () => {
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify(doc));
 
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await handler("test", ctx);
@@ -1826,8 +1826,8 @@ describe("event flow", () => {
   it("test reports rejected credentials", async () => {
     authFail = true;
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await handler("test", ctx);
@@ -1848,8 +1848,8 @@ describe("event flow", () => {
     delete process.env.IN_AI_API_KEY;
 
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await handler("test", ctx);
@@ -1871,8 +1871,8 @@ describe("event flow", () => {
     delete process.env.IN_API_BASE;
 
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await handler("test", ctx);
@@ -1887,8 +1887,8 @@ describe("event flow", () => {
 
   it("base writes api_base to the user scope and reports active", async () => {
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await handler("base https://in.example.com///", ctx);
@@ -1909,8 +1909,8 @@ describe("event flow", () => {
 
   it("base keeps a subpath and rejects invalid/non-http URLs", async () => {
     const { pi } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await handler("base not-a-url", ctx);
@@ -1941,7 +1941,7 @@ describe("event flow", () => {
     delete process.env.IN_API_BASE;
 
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1956,7 +1956,7 @@ describe("event flow", () => {
       baseTask({ id: "T0", description: "Manual work", time_log: "[]" }),
     ];
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -1989,8 +1989,8 @@ describe("event flow", () => {
 
   it("status/on/off subcommands via the registered command", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
-    const handler = commandHandler(pi);
+    invoiceninjaExtension(pi as any);
+    const handler = commandHandler(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await handler("status", ctx);
@@ -2032,7 +2032,7 @@ describe("event flow", () => {
 
   it("pauses the timer while the agent blocks on a user-wait tool", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -2084,7 +2084,7 @@ describe("event flow", () => {
 
   it("the live display pauses while the timer pauses (user-wait)", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -2145,7 +2145,7 @@ describe("event flow", () => {
 
   it("does not bill the human-wait window when the first action is a user-wait tool (cold resolve)", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -2178,7 +2178,7 @@ describe("event flow", () => {
 
   it("parallel user-wait calls pause once and resume on the LAST end", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -2219,7 +2219,7 @@ describe("event flow", () => {
 
   it("a settle while waiting wins — no resume after agent_settled", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -2247,7 +2247,7 @@ describe("event flow", () => {
   it("network failure shows an error footer and does not throw", async () => {
     networkDown = true;
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -2261,7 +2261,7 @@ describe("event flow", () => {
   it("non-2xx responses surface as an api error footer", async () => {
     authFail = true;
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -2274,7 +2274,7 @@ describe("event flow", () => {
     // green (the "working" color).
     {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await fire(handlers, "session_start", ctx);
@@ -2296,7 +2296,7 @@ describe("event flow", () => {
     authFail = true;
     {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await fire(handlers, "session_start", ctx);
@@ -2314,7 +2314,7 @@ describe("event flow", () => {
 
   it("404 on the task GET evicts the cache and re-resolves (re-creates)", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     // Full run — populates the resolution cache with T1.
@@ -2338,7 +2338,7 @@ describe("event flow", () => {
   it("billed task shows the billed form unless include_billed is true", async () => {
     tasks = [baseTask({ invoice_id: "INV1" })];
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "session_start", ctx);
@@ -2370,7 +2370,7 @@ describe("event flow", () => {
       baseTask(),
     ];
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "agent_start", ctx);
@@ -2387,7 +2387,7 @@ describe("event flow", () => {
     // paginator must append &per_page, not a second ? (a double ? is an
     // invalid URL that the lenient mock would otherwise mask).
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "agent_start", ctx);
@@ -2425,7 +2425,7 @@ describe("event flow", () => {
     );
 
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     // Untrusted repo: the whole project scope is ignored — no key, no calls.
@@ -2469,7 +2469,7 @@ describe("event flow", () => {
     );
 
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "agent_start", ctx);
@@ -2481,7 +2481,7 @@ describe("event flow", () => {
 
   it("disabling mid-run does a best-effort stop (remembered target)", async () => {
     const { pi, handlers } = createMockPi();
-    invoiceninjaExtension(pi);
+    invoiceninjaExtension(pi as any);
     const ctx = makeMockCtx(projCwd);
 
     await fire(handlers, "agent_start", ctx);
@@ -2519,7 +2519,7 @@ describe("event flow", () => {
 
     it("a workflow run tracks the task timer without any agent run", async () => {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await fire(handlers, "session_start", ctx);
@@ -2534,7 +2534,7 @@ describe("event flow", () => {
       await waitFor(() => bulkActions().some((b) => b?.action === "start"));
 
       // The status command reports the active delegated run.
-      const handler = commandHandler(pi);
+      const handler = commandHandler(pi as any);
       await handler("status", ctx);
       expect(
         notifyMessages(ctx).some((m) =>
@@ -2549,7 +2549,7 @@ describe("event flow", () => {
 
     it("a pipeline run during an active agent run does not double-start or double-stop", async () => {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await fire(handlers, "session_start", ctx);
@@ -2583,7 +2583,7 @@ describe("event flow", () => {
 
     it("a fast-failing run (end before the start op commits) opens no entry", async () => {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await fire(handlers, "session_start", ctx);
@@ -2600,7 +2600,7 @@ describe("event flow", () => {
 
     it("a workflow gate pauses the timer and approval resumes it", async () => {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await fire(handlers, "session_start", ctx);
@@ -2643,7 +2643,7 @@ describe("event flow", () => {
 
     it("a user-wait pause does not stop the timer while a delegation is working", async () => {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await fire(handlers, "session_start", ctx);
@@ -2679,7 +2679,7 @@ describe("event flow", () => {
 
     it("concurrent delegations: the timer stays on until the LAST run ends", async () => {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await fire(handlers, "session_start", ctx);
@@ -2703,7 +2703,7 @@ describe("event flow", () => {
     it("a subagent child ignores delegation events", async () => {
       process.env.LITTLE_CODER_SUBAGENT = "1";
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await fire(handlers, "session_start", ctx);
@@ -2716,7 +2716,7 @@ describe("event flow", () => {
 
     it("malformed timing events are ignored without desyncing the state", async () => {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await fire(handlers, "session_start", ctx);
@@ -2752,7 +2752,7 @@ describe("event flow", () => {
 
     it("session_shutdown clears the delegated-run set", async () => {
       const { pi, handlers } = createMockPi();
-      invoiceninjaExtension(pi);
+      invoiceninjaExtension(pi as any);
       const ctx = makeMockCtx(projCwd);
 
       await fire(handlers, "session_start", ctx);
@@ -2760,7 +2760,7 @@ describe("event flow", () => {
       fireTiming(pi, { kind: "start", runId: "r-8", source: "workflow" });
       await waitFor(() => bulkActions().some((b) => b?.action === "start"));
 
-      const handler = commandHandler(pi);
+      const handler = commandHandler(pi as any);
       await handler("status", ctx);
       expect(notifyMessages(ctx).some((m) => m.includes("delegated"))).toBe(
         true,

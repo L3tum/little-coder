@@ -1,4 +1,4 @@
-import { matchesKey } from "@earendil-works/pi-tui";
+import { matchesKey, type KeyId } from "@earendil-works/pi-tui";
 
 const SUPER_SHORTCUT_PATTERNS = new Map<string, RegExp>([
   [
@@ -67,7 +67,7 @@ export function matchesConfiguredShortcut(
     return SUPER_SHORTCUT_PATTERNS.get(normalizedShortcut)?.test(data) ?? false;
   }
 
-  // string shortcut kept until pi-tui exports a Shortcut type
-  // @ts-expect-error shortcut string is runtime-compatible with matchesKey
-  return matchesKey(data, shortcut);
+  // Configured shortcuts are strings at runtime; matchesKey's KeyId is the
+  // precise type for the runtime-compatible key identifier accepted here.
+  return matchesKey(data, shortcut as KeyId);
 }

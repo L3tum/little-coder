@@ -55,11 +55,7 @@ import {
   writeAtomicText,
   writeDelegationRunText,
 } from "../_shared/delegation-log-layout.ts";
-import {
-  canonicalizePath,
-  isPathWithin,
-  // @ts-expect-error atomic-write.mjs is the shared plain-JS implementation.
-} from "../_shared/atomic-write.mjs";
+import { canonicalizePath, isPathWithin } from "../_shared/atomic-write.mjs";
 import { getAgentDir } from "../_shared/little-coder-settings.mjs";
 import {
   truncateForThreading,
@@ -306,9 +302,90 @@ export function stopWorkflowRun(runKey: string): number {
 // Small helpers
 // ---------------------------------------------------------------------------
 
-function errMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+function safeString(value: unknown, fallback = ""): string {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return fallback;
+  try {
+    return String(value);
+  } catch {
+    return fallback;
+  }
 }
+
+function errMessage(err: unknown): string {
+  try {
+    if (err instanceof Error) return err.message;
+  } catch {
+    // Fall through to guarded conversion for hostile thrown values.
+  }
+  try {
+    const message = (err as { message?: unknown } | null)?.message;
+    if (typeof message === "string") return message;
+  } catch {
+    // A hostile getter must not escape the never-rejects boundary.
+  }
+  return safeString(err, "unknown error");
+}
+
+function hasOwn(dictionary: unknown, key: string): boolean {
+  if (dictionary === null || dictionary === undefined) return false;
+  try {
+    return Object.prototype.hasOwnProperty.call(dictionary, key);
+  } catch {
+    return false;
+  }
+}
+
+function ownValue(dictionary: unknown, key: string): unknown {
+  if (!hasOwn(dictionary, key)) return undefined;
+  try {
+    return (dictionary as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function readProperty(value: unknown, key: string): unknown {
+  if (value === null || value === undefined) return undefined;
+  try {
+    return (value as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function joinNodeValue(value: NodeValue): string {
+  try {
+    if (!Array.isArray(value)) return safeString(value);
+    const joined = Array.prototype.map.call(value, (item: unknown) =>
+      item === null || item === undefined ? "" : safeString(item),
+    );
+    return Array.prototype.join.call(joined, "\n");
+  } catch {
+    return "";
+  }
+}
+
+function prunedHas(
+  pruned: string[] | Set<string> | null | undefined,
+  ref: string,
+): boolean {
+  if (pruned === null || pruned === undefined) return false;
+  try {
+    if (Array.isArray(pruned))
+      return Array.prototype.includes.call(pruned, ref);
+  } catch {
+    // Fall through to the Set intrinsic for hostile array proxies.
+  }
+  try {
+    return Set.prototype.has.call(pruned, ref);
+  } catch {
+    return false;
+  }
+}
+
+/** New workflow artifacts have a deterministic, non-private-credential mode. */
+const WORKFLOW_WRITE_FILE_MODE = 0o644;
 
 /** Root controller derived from an optional external abort signal. */
 function createRootController(external?: AbortSignal): AbortController {
@@ -409,7 +486,7 @@ function buildOutgoing(edges: Edge[], nodeIds: string[]): Map<string, Edge[]> {
 
 /** Render a node's string | string[] output for the result file / display. */
 function renderValue(v: NodeValue): string {
-  return Array.isArray(v) ? v.join("\n") : v;
+  return joinNodeValue(v);
 }
 
 // ---------------------------------------------------------------------------
@@ -450,11 +527,7 @@ function renderFencedTask(
   // runner passes its live Set — topological order guarantees every
   // predecessor, ran or pruned, is settled before this render, so it is
   // complete here).
-  const pruned = p.pruned
-    ? p.pruned instanceof Set
-      ? p.pruned
-      : new Set(p.pruned)
-    : null;
+  const pruned = p.pruned;
   let out = "";
   let last = 0;
   let m: RegExpExecArray | null;
@@ -479,21 +552,23 @@ function renderFencedTask(
       const aname = ref.slice("args.".length);
       if (!Object.prototype.hasOwnProperty.call(p.args, aname))
         return { ok: false, error: `unknown argument {{args.${aname}}}` };
-      substituted = p.args[aname];
+      substituted = safeString(ownValue(p.args, aname));
     } else {
       if (!Object.prototype.hasOwnProperty.call(p.inputs, ref)) {
         // A ref naming a node pruned by an upstream switch renders as an
         // empty string (the node exists in the doc but has no output this
         // run); a ref naming nothing at all still errors.
-        if (pruned !== null && pruned.has(ref)) {
+        if (prunedHas(pruned, ref)) {
           substituted = "";
         } else {
           return { ok: false, error: `unknown input reference {{${ref}}}` };
         }
       } else {
-        const v = p.inputs[ref];
-        const joined = Array.isArray(v) ? v.join("\n") : v;
-        substituted = untrustedDataFresh(ref, truncateForThreading(joined));
+        const v = ownValue(p.inputs, ref) as NodeValue;
+        substituted = untrustedDataFresh(
+          ref,
+          truncateForThreading(joinNodeValue(v)),
+        );
       }
     }
     out += substituted;
@@ -721,8 +796,11 @@ function execSplit(
   def: NodeDef,
   inputs: Record<string, NodeValue>,
 ): NodeExecResult {
-  const src = def.input ? inputs[def.input] : undefined;
-  const text = Array.isArray(src) ? src.join("\n") : (src ?? "");
+  const src =
+    def.input && hasOwn(inputs, def.input)
+      ? (ownValue(inputs, def.input) as NodeValue)
+      : undefined;
+  const text = joinNodeValue(src ?? "");
   return {
     ok: true,
     value: splitValue(
@@ -738,8 +816,14 @@ function execJoin(
   def: NodeDef,
   inputs: Record<string, NodeValue>,
 ): NodeExecResult {
-  const src = def.input ? inputs[def.input] : undefined;
-  return { ok: true, value: joinValue(src ?? "", def.delimiter ?? "") };
+  const src =
+    def.input && hasOwn(inputs, def.input)
+      ? (ownValue(inputs, def.input) as NodeValue)
+      : undefined;
+  return {
+    ok: true,
+    value: joinValue(src ?? "", safeString(def.delimiter ?? "")),
+  };
 }
 
 async function execGate(
@@ -753,9 +837,11 @@ async function execGate(
   const inEdges = exec.incoming.get(nodeId) ?? [];
   const activeSrc = inEdges
     .filter((e) => e.kind !== "map")
-    .find((e) => e.from in inputs)?.from;
+    .find((e) => hasOwn(inputs, e.from))?.from;
   const src: NodeValue =
-    activeSrc !== undefined ? (inputs[activeSrc] ?? "") : "";
+    activeSrc !== undefined
+      ? ((ownValue(inputs, activeSrc) as NodeValue) ?? "")
+      : "";
   const valueText = renderValue(src);
 
   const select = exec.ctx.ui?.select;
@@ -879,7 +965,7 @@ function execSwitch(
   def: NodeDef,
   inputs: Record<string, NodeValue>,
 ): NodeExecResult {
-  const rendered = renderTemplate(String(def.input ?? ""), {
+  const rendered = renderTemplate(safeString(def.input ?? ""), {
     args: exec.args,
     inputs,
     // Topological order guarantees every pruned predecessor is recorded in
@@ -978,7 +1064,7 @@ function resolveWorkflowFileTarget(
   cwd: string,
   rawPath: string,
 ): WorkflowFileTarget | undefined {
-  const raw = String(rawPath ?? "").trim();
+  const raw = safeString(rawPath ?? "").trim();
   if (!raw) return undefined;
   const home = homedir();
   const tildeExpanded =
@@ -1063,7 +1149,7 @@ async function execAction(
   const kind = def.action;
 
   if (kind === "notify") {
-    const r = render(String(def.message ?? ""));
+    const r = render(safeString(def.message ?? ""));
     if (!r.ok) return { ok: false, error: `action node ${nodeId}: ${r.error}` };
     // The run's own notify path: ctx.ui.notify when present, else the pi
     // events channel (same channel _shared/pipeline-progress.ts pushes to —
@@ -1079,10 +1165,13 @@ async function execAction(
   }
 
   if (kind === "write_file") {
-    const content = render(String(def.content ?? ""));
+    const content = render(safeString(def.content ?? ""));
     if (!content.ok)
       return { ok: false, error: `action node ${nodeId}: ${content.error}` };
-    const target = resolveWorkflowFileTarget(exec.cwd, String(def.path ?? ""));
+    const target = resolveWorkflowFileTarget(
+      exec.cwd,
+      safeString(def.path ?? ""),
+    );
     if (!target)
       return {
         ok: false,
@@ -1103,8 +1192,10 @@ async function execAction(
           "write_file destination is a protected global agent-control file or settings lock sidecar",
         );
       }
-      const defaultMode = 0o666 & ~process.umask();
-      let outputMode = defaultMode;
+      // Never query or mutate the process-wide umask here. New workflow
+      // artifacts use an explicit public-but-not-world-writable mode; an
+      // existing regular file keeps its current permissions.
+      let outputMode = WORKFLOW_WRITE_FILE_MODE;
       try {
         const previous = lstatSync(destination);
         if (
@@ -1115,7 +1206,8 @@ async function execAction(
           outputMode = previous.mode & 0o777;
         }
       } catch {
-        // A missing destination uses writeFileSync's default creation mode.
+        // A missing destination uses the explicit WORKFLOW_WRITE_FILE_MODE
+        // policy below, independently of the process umask.
       }
       const options = pinnedWriteOptions(
         parent,
@@ -1148,8 +1240,8 @@ async function execAction(
             ) {
               throw new Error("write_file destination changed after rename");
             }
-            // Preserve writeFileSync's default mode for new artifacts while
-            // retaining the atomic writer's rename and alias checks.
+            // Apply the explicit mode only after the atomic writer has
+            // validated the destination; existing files retain their mode.
             chmodSync(paths.destination, outputMode);
           }
           return true;
@@ -1246,7 +1338,21 @@ async function executeMappedNode(
       error: `map edge ${mapEdge.from} -> ${nodeId}: map source must be an array (got ${actual})`,
     };
   }
-  let items: string[] = sourceVal.map((x) => String(x));
+  let items: string[];
+  try {
+    items = new Array(sourceVal.length);
+    for (let i = 0; i < sourceVal.length; i += 1) {
+      if (!(i in sourceVal)) continue;
+      const x: unknown = sourceVal[i];
+      items[i] =
+        x === null ? "null" : x === undefined ? "undefined" : safeString(x);
+    }
+  } catch {
+    return {
+      ok: false,
+      error: `map edge ${mapEdge.from} -> ${nodeId}: map items cannot be converted to strings`,
+    };
+  }
   const hardCap = exec.settings.maxFanOut;
   const edgeLimit =
     typeof mapEdge.limit === "number" && mapEdge.limit >= 1
@@ -1307,34 +1413,65 @@ function setOwnDictionaryEntry<T>(
   });
 }
 
+/** Copy supplied args through a getter-safe, null-prototype dictionary. */
+function normalizeProvidedArgs(
+  provided: Record<string, string> | null | undefined,
+): Record<string, string> {
+  const out = Object.create(null) as Record<string, string>;
+  if (provided === null || typeof provided !== "object") return out;
+  try {
+    for (const key of Object.keys(provided)) {
+      const value = ownValue(provided, key);
+      if (value !== undefined)
+        setOwnDictionaryEntry(out, key, safeString(value));
+    }
+  } catch {
+    // A hostile ownKeys hook still produces a usable empty argument map.
+  }
+  return out;
+}
+
 function resolveArgs(
   declared: Record<string, ArgDecl> | undefined,
   provided: Record<string, string>,
 ): { ok: true; args: Record<string, string> } | { ok: false; error: string } {
   const out = Object.create(null) as Record<string, string>;
-  if (declared) {
-    for (const [name, decl] of Object.entries(declared)) {
-      const raw = Object.prototype.hasOwnProperty.call(provided, name)
-        ? provided[name]
-        : undefined;
-      // An empty string is ABSENT (not a value): the declared default
-      // applies, and a required arg without one is the missing-required
-      // error — identical handling for `""`, `undefined`, and a missing
-      // key. Optional args still resolve to "".
-      if (raw === undefined || raw === "") {
-        if (decl?.default !== undefined && typeof decl.default === "string") {
-          setOwnDictionaryEntry(out, name, decl.default);
-        } else if (decl?.required) {
-          return { ok: false, error: `missing required argument: ${name}` };
+  try {
+    if (declared && typeof declared === "object") {
+      for (const [name, decl] of Object.entries(declared)) {
+        const supplied = hasOwn(provided, name)
+          ? ownValue(provided, name)
+          : undefined;
+        // Null-prototype and other non-string values are converted through a
+        // guarded boundary. Unconvertible values have the same absent meaning
+        // as undefined/empty input instead of throwing during preflight.
+        const raw =
+          supplied === undefined || supplied === null
+            ? undefined
+            : safeString(supplied);
+        const defaultValue = readProperty(decl, "default");
+        const required = readProperty(decl, "required") === true;
+        // An empty string is ABSENT (not a value): the declared default
+        // applies, and a required arg without one is the missing-required
+        // error — identical handling for `""`, `undefined`, and a missing
+        // key. Optional args still resolve to "".
+        if (raw === undefined || raw === "") {
+          if (typeof defaultValue === "string") {
+            setOwnDictionaryEntry(out, name, defaultValue);
+          } else if (required) {
+            return { ok: false, error: `missing required argument: ${name}` };
+          } else {
+            setOwnDictionaryEntry(out, name, "");
+          }
         } else {
-          setOwnDictionaryEntry(out, name, "");
+          setOwnDictionaryEntry(out, name, raw);
         }
-      } else {
-        setOwnDictionaryEntry(out, name, raw);
       }
     }
+    return { ok: true, args: out };
+  } catch (err) {
+    return { ok: false, error: errMessage(err) };
   }
-  return { ok: true, args: out };
 }
 
 // ---------------------------------------------------------------------------
@@ -1348,7 +1485,8 @@ function resolveArgs(
 export async function executeWorkflow(
   opts: ExecuteWorkflowOptions,
 ): Promise<WorkflowRunResult> {
-  const { pi, ctx, name, doc, args, settings } = opts;
+  const { pi, ctx, name, doc, settings } = opts;
+  const args = normalizeProvidedArgs(opts.args);
   const cwd = ctx.cwd ?? process.cwd();
   const notify = (m: string, l: "info" | "warning" | "error" = "info") => {
     try {

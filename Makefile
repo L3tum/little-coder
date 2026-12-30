@@ -4,9 +4,11 @@
 # "scripts" block in package.json — if a target drifts, fix the npm
 # script, not this file).
 
-# Default target: run the full check pipeline
+# Default target: run the complete validation matrix through npm's single
+# source of truth (unit + Bun tests, both typecheck tiers, lint/format,
+# Python, coverage/ratchet, and every hermetic E2E).
 .PHONY: all
-all: format lint typecheck typecheck-checkjs test
+all: test-all
 
 # ── Formatting ──────────────────────────────────────────────────────────────
 
@@ -49,7 +51,27 @@ typecheck-checkjs:
 test:
 	npm run test
 
-# Python benchmark tests (optional — needs pytest + the benchmark deps).
+.PHONY: test-all
+test-all:
+	npm run test:all
+
+.PHONY: test-plannotator
+test-plannotator:
+	npm run test:plannotator
+
+.PHONY: test-coverage
+test-coverage:
+	npm run test:coverage
+
+.PHONY: coverage-ratchet
+coverage-ratchet:
+	node scripts/coverage-ratchet.mjs
+
+.PHONY: test-e2e
+test-e2e:
+	npm run test:e2e
+
+# Python benchmark tests (needs pytest + the benchmark deps).
 # (Named test-py, not test:py: a colon in a make target name is parsed
 # as target "test" with prerequisite "py".)
 .PHONY: test-py
@@ -73,14 +95,19 @@ install:
 .PHONY: help
 help:
 	@echo "Targets:"
-	@echo "  all          Run format, lint, typecheck, typecheck-checkjs, test"
-	@echo "  format/fmt   Format code with Prettier"
-	@echo "  format-check Check formatting without writing (the CI gate)"
+	@echo "  all          Run the complete validation matrix (npm run test:all)"
+	@echo "  format/fmt   Format JS with Prettier and Python with Ruff"
+	@echo "  format-check Check JS/Python formatting without writing (the CI gate)"
 	@echo "  lint         Lint with ESLint (npm run lint; zero-warning gate)"
 	@echo "  lint-py      Lint Python with Ruff (ruff.toml)"
 	@echo "  typecheck    TypeScript type checking (npm run typecheck)"
 	@echo "  typecheck-checkjs  checkJs gate over _shared/webui .mjs (npm run typecheck:checkjs)"
 	@echo "  test         Run vitest tests"
-	@echo "  test-py      Run Python benchmark tests (optional)"
+	@echo "  test-all     Run the complete validation matrix"
+	@echo "  test-plannotator  Run the vendored Plannotator Bun test files"
+	@echo "  test-coverage  Run the full Vitest coverage suite"
+	@echo "  coverage-ratchet  Check the coverage floor"
+	@echo "  test-e2e     Run all hermetic E2E tests"
+	@echo "  test-py      Run Python benchmark tests"
 	@echo "  clean        Remove node_modules"
 	@echo "  install      Install dependencies"

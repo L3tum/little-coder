@@ -46,9 +46,10 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  composeLauncherArgv,
   discoverBundledExtensionArgs,
   formatLaunchTiming,
-  shouldAppendAgentsMd,
+  wireLauncherChild,
 } from "./launcher-helpers.mjs";
 import {
   bundledPackageArgs,
@@ -258,24 +259,14 @@ const packageArgs = bundledPackageArgs(rootPkgJson, { subagentMode });
 
 // ---- 4. Compose pi argv (identical to the Node launcher, MINUS the Node-only
 //        --import preload and --max-old-space-size heap cap) ----
-// `--no-update-check` stripping: a DEAD filter in this launcher (there is no
-// update-check phase here to suppress), but kept so the forwarded argv shape
-// stays identical to the Node launcher's in case the phase is ever ported —
-// and so bolt's pi never sees an unknown flag.
-const userArgs = rawUserArgs.filter((a) => a !== "--no-update-check");
-const agentsMd = join(pkgRoot, "AGENTS.md");
-const cwdAgentsMd = join(process.cwd(), "AGENTS.md");
-const appendCwdAgents = shouldAppendAgentsMd(agentsMd, cwdAgentsMd);
-
-const piArgs = [
-  "--no-context-files",
-  "--no-extensions",
-  ...(existsSync(agentsMd) ? ["--system-prompt", agentsMd] : []),
-  ...(appendCwdAgents ? ["--append-system-prompt", cwdAgentsMd] : []),
-  ...extArgs,
-  ...packageArgs,
-  ...userArgs,
-];
+// The shared composer also retains bolt's documented DEAD --no-update-check
+// filter so both launchers forward the same argv shape.
+const piArgs = composeLauncherArgv({
+  pkgRoot,
+  rawUserArgs,
+  extArgs,
+  packageArgs,
+});
 recordPhase("discovery");
 
 // ---- 5. Suppress pi's own version banner (same as the Node launcher) ----
@@ -465,32 +456,7 @@ if (subagentMode) {
   child.stderr?.on("data", (chunk) => process.stderr.write(chunk));
 }
 
-const forward = (sig) => () => {
-  try {
-    child.kill(sig);
-  } catch {
-    // child already gone
-  }
-};
-const forwardInt = forward("SIGINT");
-const forwardTerm = forward("SIGTERM");
-const forwardHup = forward("SIGHUP");
-process.on("SIGINT", forwardInt);
-process.on("SIGTERM", forwardTerm);
-process.on("SIGHUP", forwardHup);
-
-child.on("error", (err) => {
-  console.error("little-coder-bolt: failed to start pi-bolt:", err.message);
-  process.exit(1);
-});
-
-child.on("close", (code, signal) => {
-  if (signal) {
-    process.removeListener("SIGINT", forwardInt);
-    process.removeListener("SIGTERM", forwardTerm);
-    process.removeListener("SIGHUP", forwardHup);
-    process.kill(process.pid, signal);
-  } else {
-    process.exit(code ?? 0);
-  }
+wireLauncherChild(child, {
+  label: "little-coder-bolt",
+  childName: "pi-bolt",
 });

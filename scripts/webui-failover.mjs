@@ -207,18 +207,22 @@ const { terminals, spawnTerminal, killAll } = makeTerminals({
 });
 
 async function typeInto(t, text, typescript) {
-  // Pi can open an extension selector while extensions finish starting.
-  // Cancel it with the selector's Escape binding, then wait for the editor
-  // to be ready before typing. The retry is bounded so a genuinely broken
-  // TUI still fails the gate instead of hanging forever.
+  // Membership/ownership can become ready before the TUI has finished
+  // loading extensions. Wait for the footer's interrupt hint (rendered by
+  // the ready editor), rather than sending the command into the startup
+  // selector. The bounded retry still fails a genuinely broken TUI.
+  const terminalOutput = () => t.handle.getStdout() || readFileText(typescript);
+  await waitFor(() => /esc interrupt/.test(terminalOutput()), {
+    timeoutMs: 45_000,
+  });
   for (let attempt = 0; attempt < 3; attempt++) {
     t.handle.proc.stdin.write("\x1b");
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
     t.handle.proc.stdin.write(text);
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
     t.handle.proc.stdin.write("\r");
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
-    if (/web UI enabled/.test(readFileText(typescript))) return;
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    if (/web UI enabled/.test(terminalOutput())) return;
   }
 }
 
@@ -289,7 +293,8 @@ async function main() {
   // /web-ui status typed into the PTY → notification in the typescript.
   await typeInto(a, "/web-ui status", tsA);
   const statusShown = await until(
-    async () => /web UI enabled/.test(readFileText(tsA)),
+    async () =>
+      /web UI enabled/.test(a.handle.getStdout() || readFileText(tsA)),
     15_000,
   );
   if (!statusShown) fail("/web-ui status did not report in the TUI");

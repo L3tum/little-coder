@@ -17,7 +17,8 @@ Subagent runs are detected with `LITTLE_CODER_SUBAGENT` or `PI_SUBAGENT_DEPTH`. 
 
 `bin/launcher-helpers.mjs` contains the testable launcher primitives:
 
-- `applySubAgentEnv(env)` sets quiet/offline subagent environment variables.
+- `composeLauncherArgv(...)` builds the shared Node/Pi-Bolt argv and strips the launcher-only `--no-update-check` flag.
+- `wireLauncherChild(...)` forwards parent SIGINT/SIGTERM/SIGHUP and mirrors child close status/signal.
 - `discoverBundledExtensionArgs(extDir, options)` enumerates bundled extensions and skips branding in subagent mode.
 - `shouldAppendAgentsMd(base, append)` avoids loading the same prompt twice, including symlink-equivalent paths.
 

@@ -21,8 +21,7 @@ import {
   modePrompt,
   README_REVIEWER_PROMPT,
   README_WRITER_PROMPT,
-  themedReviewPrompts,
-  themedProjectReviewPrompts,
+  THEMED_REVIEW_THEMES,
 } from "../mode-prompts.js";
 
 export type AgentScope = "user" | "project" | "both";
@@ -421,76 +420,15 @@ Anything that helps the themed reviewers avoid false positives or find real prob
       source: "user",
       filePath,
     },
-    {
-      name: "REVIEW-SECURITY",
-      description:
-        "Security-focused code review: vulnerabilities, injection, auth, data exposure, secrets.",
+    ...THEMED_REVIEW_THEMES.map((theme) => ({
+      name: theme.name,
+      description: theme.description,
       tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedReviewPrompts.security,
-      source: "user",
+      thinking: "medium" as const,
+      systemPrompt: theme.prompt,
+      source: "user" as const,
       filePath,
-    },
-    {
-      name: "REVIEW-ARCHITECTURE",
-      description:
-        "Architecture review: patterns, coupling, separation of concerns, scalability.",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedReviewPrompts.architecture,
-      source: "user",
-      filePath,
-    },
-    {
-      name: "REVIEW-TESTS",
-      description:
-        "Test review: coverage gaps, flaky tests, test quality, missing scenarios.",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedReviewPrompts.tests,
-      source: "user",
-      filePath,
-    },
-    {
-      name: "REVIEW-BUGS",
-      description:
-        "Adversarial bug hunting: assume the code is broken and prove it works — concrete failure modes (hostile input, logic errors, misuse, partial failures, races, environment issues).",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedReviewPrompts.bugs,
-      source: "user",
-      filePath,
-    },
-    {
-      name: "REVIEW-PERFORMANCE",
-      description:
-        "Performance review: bottlenecks, inefficient algorithms, memory usage.",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedReviewPrompts.performance,
-      source: "user",
-      filePath,
-    },
-    {
-      name: "REVIEW-LINTING",
-      description:
-        "Linting & style review: code quality, formatting, type safety, documentation.",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedReviewPrompts.linting,
-      source: "user",
-      filePath,
-    },
-    {
-      name: "REVIEW-PONYTAIL",
-      description:
-        "Lazy engineering review: over-engineering, boilerplate, unnecessary complexity, simpler alternatives.",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedReviewPrompts.ponytail,
-      source: "user",
-      filePath,
-    },
+    })),
     {
       name: "REVIEW-SLOP",
       description:
@@ -663,76 +601,15 @@ work with what you have and mention the gap.
     },
     // Themed project-wide review agents — specialized subagents for focused
     // code review across the entire codebase (not just the latest diff).
-    {
-      name: "REVIEW-PROJECT-SECURITY",
-      description:
-        "Security-focused project audit: vulnerabilities across the entire codebase.",
+    ...THEMED_REVIEW_THEMES.map((theme) => ({
+      name: theme.projectName,
+      description: theme.projectDescription,
       tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedProjectReviewPrompts.security,
-      source: "user",
+      thinking: "medium" as const,
+      systemPrompt: theme.projectPrompt,
+      source: "user" as const,
       filePath,
-    },
-    {
-      name: "REVIEW-PROJECT-ARCHITECTURE",
-      description:
-        "Architecture project audit: patterns, coupling, separation of concerns, scalability across the full codebase.",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedProjectReviewPrompts.architecture,
-      source: "user",
-      filePath,
-    },
-    {
-      name: "REVIEW-PROJECT-TESTS",
-      description:
-        "Test project audit: coverage gaps, flaky tests, test quality, missing scenarios across the full codebase.",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedProjectReviewPrompts.tests,
-      source: "user",
-      filePath,
-    },
-    {
-      name: "REVIEW-PROJECT-BUGS",
-      description:
-        "Bug hunting project audit: logic errors, edge cases, race conditions, null handling across the full codebase.",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedProjectReviewPrompts.bugs,
-      source: "user",
-      filePath,
-    },
-    {
-      name: "REVIEW-PROJECT-PERFORMANCE",
-      description:
-        "Performance project audit: bottlenecks, inefficient algorithms, memory usage across the full codebase.",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedProjectReviewPrompts.performance,
-      source: "user",
-      filePath,
-    },
-    {
-      name: "REVIEW-PROJECT-LINTING",
-      description:
-        "Linting & style project audit: code quality, formatting, type safety, documentation across the full codebase.",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedProjectReviewPrompts.linting,
-      source: "user",
-      filePath,
-    },
-    {
-      name: "REVIEW-PROJECT-PONYTAIL",
-      description:
-        "Lazy engineering project audit: over-engineering, boilerplate, unnecessary complexity across the full codebase.",
-      tools: REVIEW_TOOLS,
-      thinking: "medium",
-      systemPrompt: themedProjectReviewPrompts.ponytail,
-      source: "user",
-      filePath,
-    },
+    })),
     // Ralph loop verdict agents (the ralph-loop extension spawns these).
     // Both are READ-ONLY on purpose: the loop's implementation work happens
     // in the main session (or an EXECUTION child in --fresh mode); the judge

@@ -20,7 +20,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { atomicWriteJson, atomicWriteText } from "./atomic-write.mjs";
+import {
+  atomicWriteJson,
+  atomicWriteText,
+  canonicalizePath,
+} from "./atomic-write.mjs";
 
 function mkTmp(name) {
   return mkdtempSync(join(tmpdir(), `aw-${name}-`));
@@ -264,6 +268,55 @@ describe("atomic-write.mjs (lock-free atomic writer)", () => {
       expect(lstatSync(tmp).isSymbolicLink()).toBe(true);
       expect(readFileSync(target, "utf-8")).toBe("precious");
       expect(existsSync(path)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("canonicalizes raw link/.. in kernel order and writes to the target parent", () => {
+    const root = mkTmp("kernel-order");
+    try {
+      const repo = join(root, "repo");
+      const outside = join(root, "outside");
+      const nested = join(outside, "nested");
+      mkdirSync(repo);
+      mkdirSync(nested, { recursive: true });
+      symlinkSync(nested, join(repo, "link"), "dir");
+      const raw = `${repo}/link/..`;
+      expect(canonicalizePath(raw)).toMatchObject({
+        path: outside,
+        invalid: false,
+        dangling: false,
+      });
+      const destination = `${repo}/link/../doc.json`;
+      atomicWriteJson(destination, { ok: true });
+      expect(readFileSync(join(outside, "doc.json"), "utf-8")).toContain(
+        '"ok": true',
+      );
+      expect(existsSync(join(repo, "doc.json"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("retains missing paths but marks dangling links and file/.. invalid", () => {
+    const root = mkTmp("canonical-status");
+    try {
+      const repo = join(root, "repo");
+      mkdirSync(repo);
+      symlinkSync(join(root, "missing-target"), join(repo, "dangling"), "dir");
+      writeFileSync(join(repo, "file"), "x");
+      expect(canonicalizePath(join(repo, "new", "child"))).toMatchObject({
+        exists: false,
+        dangling: false,
+        invalid: false,
+      });
+      expect(canonicalizePath(`${repo}/dangling/..`)).toMatchObject({
+        dangling: true,
+      });
+      expect(canonicalizePath(`${repo}/file/..`)).toMatchObject({
+        invalid: true,
+      });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

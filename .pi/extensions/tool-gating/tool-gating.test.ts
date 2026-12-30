@@ -31,7 +31,7 @@ describe("tool-gating extension", () => {
   });
 
   it("allows all tools when LITTLE_CODER_ALLOWED_TOOLS is not set", async () => {
-    toolGating(mockPi);
+    toolGating(mockPi as any);
     const handler = handlers.tool_call[0];
     const result = await handler({ toolName: "bash" });
     expect(result).toBeUndefined();
@@ -39,7 +39,7 @@ describe("tool-gating extension", () => {
 
   it("blocks tools not in the allowed list", async () => {
     process.env.LITTLE_CODER_ALLOWED_TOOLS = "read,write";
-    toolGating(mockPi);
+    toolGating(mockPi as any);
     const handler = handlers.tool_call[0];
     const result = await handler({ toolName: "bash" });
     expect(result).toEqual({
@@ -50,7 +50,7 @@ describe("tool-gating extension", () => {
 
   it("allows tools in the allowed list", async () => {
     process.env.LITTLE_CODER_ALLOWED_TOOLS = "read,bash,write";
-    toolGating(mockPi);
+    toolGating(mockPi as any);
     const handler = handlers.tool_call[0];
     const result = await handler({ toolName: "bash" });
     expect(result).toBeUndefined();
@@ -58,7 +58,7 @@ describe("tool-gating extension", () => {
 
   it("publishes allowed tools on systemPromptOptions", async () => {
     process.env.LITTLE_CODER_ALLOWED_TOOLS = "read,write";
-    toolGating(mockPi);
+    toolGating(mockPi as any);
     const event: TestBeforeAgentStartEvent = { systemPromptOptions: {} };
     await handlers.before_agent_start[0](event);
     const lc = event.systemPromptOptions?.littleCoder as

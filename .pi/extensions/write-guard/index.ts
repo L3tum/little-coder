@@ -1,8 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
+import { isAbsolute, sep } from "node:path";
 import { harnessIntervention } from "../_shared/intervention.ts";
 
 import { normalizeWritePath } from "../_shared/normalize-write-path.ts";
+import { canonicalizePath } from "../_shared/security-policy.mjs";
 
 // pathKey (NOT _shared/get-tool-path.ts): unlike the gate sites, this
 // caller needs the KEY NAME as well as the value — it mutates the key the
@@ -16,6 +18,33 @@ function pathKey(
   if (typeof input.path === "string") return "path";
   if (typeof input.file_path === "string") return "file_path";
   return undefined;
+}
+
+/** Normalize a write path without losing symlink/.. kernel ordering. The
+ * shared normalizeWritePath helper is intentionally lexical; permission-gate
+ * and this interceptor both need the raw relative spelling until the shared
+ * component-wise canonicalizer has seen it. */
+function resolveWritePath(inputPath: string, cwd: string): string {
+  const normalized = normalizeWritePath(inputPath, cwd);
+  let raw = normalized.path;
+  if (normalized.rewrittenFrom === undefined && !isAbsolute(inputPath)) {
+    raw =
+      inputPath === "~" || inputPath.startsWith("~/")
+        ? inputPath
+        : cwd
+          ? `${cwd}${sep}${inputPath}`
+          : inputPath;
+  }
+  try {
+    // raw is either absolute or already prefixed with cwd, so resolve it
+    // from the process cwd (also correct when ctx.cwd itself is relative).
+    return canonicalizePath(process.cwd(), raw);
+  } catch {
+    // Preserve the raw spelling on the error path. The permission gate fails
+    // closed on canonicalization errors; existsSync below still uses kernel
+    // ordering rather than a lexical collapse.
+    return raw;
+  }
 }
 
 function editRecipe(resolved: string): string {
@@ -48,7 +77,7 @@ export default function (pi: ExtensionAPI) {
     const key = pathKey(input);
     if (!key) return;
 
-    const { path: resolved } = normalizeWritePath(String(input[key]), ctx.cwd);
+    const resolved = resolveWritePath(String(input[key]), ctx.cwd);
     input[key] = resolved;
 
     if (!existsSync(resolved)) return;

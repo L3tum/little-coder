@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Rise-only coverage ratchet for the .pi/extensions tree.
+// Rise-only coverage ratchet for the full Vitest suite (.pi/extensions,
+// bin/, and scripts/, with declaration-only files excluded).
 //
 // Reads the istanbul-style summary vitest's `json-summary` coverage reporter
 // writes (coverage/coverage-summary.json — configured in vitest.config.ts)
@@ -8,13 +9,9 @@
 // the floor; measuring and never enforcing let the number drift silently,
 // while an aspirational target would just stay red and get ignored.
 //
-// SCOPE: the summary must come from the scoped run
-//     npx vitest run .pi/extensions/ --coverage
-// because this baseline was measured over that tree; a full-repo run reports
-// different totals and would need re-measuring (see the --update note below on
-// floors vs raw measurements). It is NOT a safety scope any more — the bolt and
-// launcher suites used to rmSync the real ./pi-bolt-runtime/ and were excluded
-// for that reason, but they now run against a copy of bin/ in a temp root.
+// SCOPE: generate the summary with `npm run test:coverage` (the full
+// Vitest suite). The bolt/launcher suites run against temporary copies of
+// bin/, so including them does not mutate the real runtime tree.
 //
 // Usage:
 //   node scripts/coverage-ratchet.mjs                 # gate: exit 1 on drops
@@ -62,7 +59,7 @@ function readJson(path, label) {
     fail(
       `coverage-ratchet: cannot read ${label} at ${path}\n` +
         `  Run coverage first:\n` +
-        `    npx vitest run .pi/extensions/ --coverage`,
+        `    npm run test:coverage`,
     );
   }
   return JSON.parse(raw);
@@ -141,7 +138,7 @@ fail(
     `${regressions.join(", ")}\n${table}\n\n` +
     `Coverage must never fall below scripts/coverage-baseline.json.\n` +
     `How to raise it (the usual fix — add tests for the new/changed code):\n` +
-    `  1. npx vitest run .pi/extensions/ --coverage\n` +
+    `  1. npm run test:coverage\n` +
     `  2. node scripts/coverage-ratchet.mjs --update\n` +
     `  3. commit the raised scripts/coverage-baseline.json with your change\n\n` +
     `If a drop is genuinely intentional (covered code was deleted or moved\n` +

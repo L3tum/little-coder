@@ -50,7 +50,8 @@ ranges**: `@pierre/diffs@1.3.6`, `@plannotator/webtui@0.1.0` (→ `node-pty`,
 `@xterm/*`, `ws`, `lucide-react` stay its transitives — npm rebuilds `node-pty`
 per platform, which vendoring it would NOT do), `chokidar@^5.0.0`,
 `diff@^8.0.4`, `parse5@^7.3.0`. `turndown` + `@joplin/turndown-plugin-gfm`
-were dropped: their only importer is stubbed (below).
+were dropped: their upstream importer is replaced by the bounded parse5
+fallback below.
 
 parse5 resolves from the REPO-ROOT `node_modules` (the promoted
 `parse5@^7.3.0` dependency): on every `npm install` npm hoists/dedupes any
@@ -63,8 +64,9 @@ and everything else.
 
 ## Local edits baked into this copy
 
-Ten text patches + two behavioral file replacements converted from the old
-postinstall series, plus three compile-time stubs. The `DEEP_PLAN_APPROVAL_TRIGGERS`
+The old postinstall patch series was converted into direct vendor edits. Two
+optional-provider SDKs remain compile-time stubs; the HTML converter uses the
+bounded parse5 fallback described below. The `DEEP_PLAN_APPROVAL_TRIGGERS`
 contract test (`.pi/extensions/mode-commands/index.test.ts`) reads
 `generated/prompts.ts` through the link, so upstream prompt rewording trips
 our tests instead of silently breaking the plan→approve handoff.
@@ -80,10 +82,14 @@ our tests instead of silently breaking the plan→approve handoff.
 | `index.ts` | remove the bottom task-list widget |
 | `generated/ai/providers/claude-agent-sdk.ts` | stub — upstream ships source importing `@anthropic-ai/claude-agent-sdk`, which we don't install; stub keeps `npm run typecheck` green (provider unused) |
 | `generated/ai/providers/opencode-sdk.ts` | stub — same reason (`@opencode-ai/sdk`) |
-| `generated/html-to-markdown.ts` | stub — same reason (`turndown`); this is why turndown was dropped from deps |
+| `generated/html-to-markdown.ts` | bounded parse5 fallback replacing the Turndown importer; returns the original HTML verbatim when conversion exceeds its safety budget so content is not lost |
+| `generated/html-to-markdown.test.ts` | local-only Bun regression tests for conversion, malformed/deep input, size bounds, and the URL caller |
 
 Anything NOT in this table is byte-identical to the upstream tarball —
-`UPSTREAM-SHA256SUMS` is the mechanical record of that claim.
+`UPSTREAM-SHA256SUMS` is the mechanical record of that claim. The manifest
+records pristine upstream files only; it is deliberately not rewritten for
+these local edits. The new test file is local-only and therefore has no
+upstream checksum entry.
 
 ## Updating to a new upstream version
 

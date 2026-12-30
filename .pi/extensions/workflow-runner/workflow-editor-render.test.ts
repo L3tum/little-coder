@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { rowText, sanitizeRender, type Row } from "./workflow-editor-render.js";
+import { rowText, sanitizeRender } from "./workflow-editor-render.js";
+import type { Row } from "./workflow-editor-rows.js";
 
 describe("workflow-editor-render: sanitizeRender (Security-M1)", () => {
   it("strips C0 control chars", () => {

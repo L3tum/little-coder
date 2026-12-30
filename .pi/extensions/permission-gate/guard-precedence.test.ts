@@ -120,8 +120,8 @@ describe("tool_call guard precedence (host load order + first-block-wins)", () =
     const sec = makePi();
     const gateMod = await import("./index.ts");
     const secMod = await import("../security/index.ts");
-    gateMod.default(gate.pi);
-    secMod.default(sec.pi);
+    gateMod.default(gate.pi as any);
+    secMod.default(sec.pi as any);
 
     const event = {
       toolName: "bash",
@@ -253,8 +253,8 @@ describe("recursive delete always confirms, even with dangerous=allow", () => {
     vi.resetModules();
     const gate = makePi();
     const sec = makePi();
-    (await import("./index.ts")).default(gate.pi);
-    (await import("../security/index.ts")).default(sec.pi);
+    (await import("./index.ts")).default(gate.pi as any);
+    (await import("../security/index.ts")).default(sec.pi as any);
     // hasUI:false makes any would-be confirm surface as a block, so "asks"
     // and "auto-runs" are unambiguous (allow returns undefined, a confirm
     // without UI blocks with the guard's own wording).
@@ -376,8 +376,8 @@ describe("provably /tmp: the destructive backstop stands down for ask/allow", ()
     process.env.LITTLE_CODER_SANDBOX_DANGEROUS = dangerous;
     const gate = makePi();
     const sec = makePi();
-    (await import("./index.ts")).default(gate.pi);
-    (await import("../security/index.ts")).default(sec.pi);
+    (await import("./index.ts")).default(gate.pi as any);
+    (await import("../security/index.ts")).default(sec.pi as any);
     const ctx = {
       hasUI: false,
       cwd: projectCwd,

@@ -42,7 +42,7 @@ Notes / caveats:
 
 ## Reuse
 
-- `scripts/patch-extension-notifications.mjs` — `PATCHES`/`FILE_STUBS`/`isPatchApplied` (the single source of truth for installed-package patching; postinstall re-applies on every `npm install`).
+- `scripts/patch-extension-notifications.mjs` — `PATCHES`/`isPatchApplied` (the single source of truth for installed-package patching; postinstall re-applies on every `npm install`).
 - `node_modules/@plannotator/pi-extension/tool-scope.ts` — `isPlanWritePathAllowed`, phase tool add/release.
 - `.pi/extensions/plan-mode/index.test.ts` — existing plan-mode integration tests (assert prompt content, /plan shim, pi-vcc patch application).
 

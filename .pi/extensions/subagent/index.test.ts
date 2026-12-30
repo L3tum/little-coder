@@ -73,7 +73,7 @@ vi.mock("node:os", async (importOriginal) => {
 // `calls` records every runAgent invocation so the /subagent command tests
 // can assert the launch contract (agent, task, mode) without spawning.
 const mockRunAgentState: {
-  behavior?: (opts: any) => Promise<SingleResult>;
+  behavior?: (opts: any) => Promise<any>;
   calls: any[];
 } = { calls: [] };
 vi.mock("../_shared/delegation/runner.js", async (importOriginal) => {
@@ -401,7 +401,7 @@ describe("subagent tool trust gate (confirmProjectAgents cannot bypass)", () => 
       undefined, // onUpdate
       { cwd: tmp, hasUI: false },
     );
-    expect(out.isError).toBe(true);
+    expect((out as any).isError).toBe(true);
     expect(text(out)).toContain("trust is not persisted");
     expect(mockRunAgentState.calls).toHaveLength(0); // never spawned
   });
@@ -415,7 +415,7 @@ describe("subagent tool trust gate (confirmProjectAgents cannot bypass)", () => 
       undefined,
       { cwd: tmp, hasUI: false },
     );
-    expect(out.isError).toBe(true);
+    expect((out as any).isError).toBe(true);
     expect(text(out)).toContain("confirmation is required in non-UI mode");
     expect(mockRunAgentState.calls).toHaveLength(0);
   });
@@ -435,7 +435,7 @@ describe("subagent tool trust gate (confirmProjectAgents cannot bypass)", () => 
       ctx,
     );
     expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
-    expect(out.isError).not.toBe(true); // success (absent, not false)
+    expect((out as any).isError).not.toBe(true); // success (absent, not false)
     expect(mockRunAgentState.calls).toHaveLength(1);
     // The grant landed in the (temp) user settings — a persisted human
     // decision, not a per-call model choice.
@@ -465,7 +465,7 @@ describe("subagent tool trust gate (confirmProjectAgents cannot bypass)", () => 
       ctx,
     );
     expect(ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(out.isError).toBe(true);
+    expect((out as any).isError).toBe(true);
     expect(text(out)).toContain("/away");
     expect(mockRunAgentState.calls).toHaveLength(0);
     expect(
@@ -528,7 +528,7 @@ describe("subagent tool trust gate (confirmProjectAgents cannot bypass)", () => 
       ctx,
     );
     expect(ctx.ui.confirm).not.toHaveBeenCalled();
-    expect(out.isError).not.toBe(true); // success (absent, not false)
+    expect((out as any).isError).not.toBe(true); // success (absent, not false)
     expect(mockRunAgentState.calls).toHaveLength(1);
   });
 });
@@ -819,7 +819,7 @@ describe("settings read/write", () => {
       { name: "RESEARCH", model: "default-model", thinking: "medium" as const },
       { name: "COMPOSE", model: "default-model", thinking: "medium" as const },
     ];
-    const out = __subagentTest.applySubagentOverrides(agents);
+    const out = __subagentTest.applySubagentOverrides(agents as any);
     expect(out.find((a) => a.name === "RESEARCH")?.model).toBe("named-model");
     expect(out.find((a) => a.name === "COMPOSE")?.model).toBe("all-model");
     expect(out.find((a) => a.name === "RESEARCH")?.thinking).toBe("high");
@@ -1644,7 +1644,7 @@ describe("subagent parallel progress throttling", () => {
       return result(opts.agentName, 0);
     };
 
-    const out = await tool.execute(
+    const out = await tool!.execute(
       "call-1",
       {
         tasks: [
@@ -1667,7 +1667,7 @@ describe("subagent parallel progress throttling", () => {
     expect(updates.length).toBeGreaterThanOrEqual(3);
     expect(updates.length).toBeLessThanOrEqual(4);
     expect(updates[updates.length - 1]).toContain("Parallel: 2/2 done");
-    expect(out.details.results).toHaveLength(2);
+    expect((out as any).details.results).toHaveLength(2);
 
     // The trailing emit is cleared in the finally — no stale progress
     // update fires after the tool result is returned.
@@ -1768,7 +1768,7 @@ describe("subagent delegation ledger entries", () => {
         getBranch: () => [],
       },
     };
-    await tool.execute(
+    await tool!.execute(
       "c1",
       { agent: "RESEARCH", task: "task one" },
       undefined,

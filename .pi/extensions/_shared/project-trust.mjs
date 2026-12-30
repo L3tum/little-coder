@@ -35,7 +35,7 @@
 // launcher can import it natively, exactly like settings-write.mjs.
 
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { getAgentDir } from "./little-coder-settings.mjs";
 import { canonicalizePath, isPathWithin } from "./atomic-write.mjs";
 
@@ -49,12 +49,27 @@ import { canonicalizePath, isPathWithin } from "./atomic-write.mjs";
 export function canonicalRepoKey(cwd) {
   try {
     const canonical = canonicalizePath(cwd);
-    // Keep the historical string fallback for an unreadable/looping path. The
-    // trust resolver separately marks that case invalid and fails closed.
-    return canonical.invalid ? resolve(cwd) : canonical.path;
+    // Never lexically collapse an invalid raw alias back to its repo: doing
+    // so could make a looped link/.. inherit the repo's settings. The trust
+    // resolver separately marks the case invalid and fails closed.
+    return canonical.path || resolve(cwd);
   } catch {
     return resolve(cwd);
   }
+}
+
+/** Absolute spelling which deliberately retains raw `..` components. */
+function absoluteRaw(cwd) {
+  if (typeof cwd !== "string") return resolve(String(cwd ?? ""));
+  return isAbsolute(cwd) ? cwd : `${process.cwd()}${sep}${cwd}`;
+}
+
+function trustFile(agentDir) {
+  // getAgentDir() may contain a symlink/.. alias. Canonicalize the directory
+  // before appending the fixed filename so join cannot erase that ordering.
+  const canonical = canonicalizePath(agentDir);
+  if (canonical.invalid || canonical.dangling) return null;
+  return join(canonical.path, "trust.json");
 }
 
 /**
@@ -142,7 +157,7 @@ function readAndValidateTrustMap(file) {
  * even when the content path itself is a symlink (or is below one).
  */
 function markerRepositoryRoot(path) {
-  const absolute = resolve(path);
+  const absolute = absoluteRaw(path);
   let best = null;
   for (const marker of [".little-coder", ".pi"]) {
     const withTail = `${sep}${marker}${sep}`;
@@ -159,7 +174,7 @@ function markerRepositoryRoot(path) {
 }
 
 function contentRepositoryRoot(path) {
-  const absolute = resolve(path);
+  const absolute = absoluteRaw(path);
   const markerRoot = markerRepositoryRoot(absolute);
   if (markerRoot !== null) return markerRoot;
 
@@ -198,10 +213,12 @@ function contentRepositoryRoot(path) {
 function trustContext(cwd) {
   let absolute;
   try {
-    absolute = resolve(cwd);
+    absolute = absoluteRaw(cwd);
   } catch {
     return { valid: false, key: "" };
   }
+  // Do not resolve() the raw alias here: doing so would turn link/.. into
+  // the lexical repo before the component-wise canonicalizer can follow link.
   const canonical = canonicalizePath(absolute);
   if (canonical.invalid || canonical.dangling) {
     return { valid: false, key: canonical.path };
@@ -227,7 +244,16 @@ function trustContext(cwd) {
 }
 
 function readTrustDecisionDetailed(agentDir, cwd) {
-  const file = join(agentDir, "trust.json");
+  const file = trustFile(agentDir);
+  if (file === null) {
+    return {
+      map: new Map(),
+      path: "",
+      found: false,
+      valid: false,
+      decision: null,
+    };
+  }
   let mtimeMs;
   let ctimeMs;
   let size;

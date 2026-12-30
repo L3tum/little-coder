@@ -145,7 +145,7 @@ describe("loop-guard extension behavior", () => {
 
   it("tier 1: a confirmed p=1 loop (paraphrased thinking) steers, does not abort", async () => {
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     expect(sendUserMessage).not.toHaveBeenCalled();
@@ -165,7 +165,7 @@ describe("loop-guard extension behavior", () => {
 
   it("falls back to an exact call rhythm when thinking is completely reworded", async () => {
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
     const repeatedCall = (thinking: string) =>
       stepEvent({
         thinking,
@@ -193,7 +193,7 @@ describe("loop-guard extension behavior", () => {
   it("detects repeated same-offset reads in a child and preserves them across compaction", async () => {
     process.env.LITTLE_CODER_SUBAGENT = "1";
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
     const readAt = (limit: number) =>
       stepEvent({
         thinking: `inspect the same chunk with limit ${limit}`,
@@ -206,7 +206,7 @@ describe("loop-guard extension behavior", () => {
     expect(sendUserMessage).not.toHaveBeenCalled();
 
     // Child compaction must not erase the three-read evidence window.
-    await handlers.get("session_compact")[0]({ type: "session_compact" });
+    await handlers.get("session_compact")![0]({ type: "session_compact" });
     const ctx = await fire(turnEnd, readAt(190));
     expect(sendUserMessage).toHaveBeenCalledTimes(1);
     expect(sendUserMessage.mock.calls[0][0]).toContain(
@@ -235,7 +235,7 @@ describe("loop-guard extension behavior", () => {
 
   it("parent compaction clears repeated-read evidence", async () => {
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
     const readAt = (limit: number) =>
       stepEvent({
         thinking: `inspect the same chunk with limit ${limit}`,
@@ -244,7 +244,7 @@ describe("loop-guard extension behavior", () => {
     for (const limit of [100, 130, 160]) {
       await fire(turnEnd, readAt(limit));
     }
-    await handlers.get("session_compact")[0]({ type: "session_compact" });
+    await handlers.get("session_compact")![0]({ type: "session_compact" });
     await fire(turnEnd, readAt(190));
     expect(sendUserMessage).not.toHaveBeenCalled();
   });
@@ -252,7 +252,7 @@ describe("loop-guard extension behavior", () => {
   it("does not fire for ordinary forward read pagination", async () => {
     process.env.LITTLE_CODER_SUBAGENT = "1";
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
     for (const offset of [1, 101, 201, 301]) {
       await fire(
         turnEnd,
@@ -276,7 +276,7 @@ describe("loop-guard extension behavior", () => {
       });
 
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     await fire(turnEnd, stepA(true)); // confirmation 1 → steer
@@ -311,7 +311,7 @@ describe("loop-guard extension behavior", () => {
 
   it("p=2: an A-B-A-B rhythm escalates steer → abort", async () => {
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     await fire(turnEnd, stepB());
@@ -329,7 +329,7 @@ describe("loop-guard extension behavior", () => {
 
   it("different arguments never fire, even with similar thinking", async () => {
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     // Same thinking, different arguments — a legit retry, not a loop.
@@ -352,7 +352,7 @@ describe("loop-guard extension behavior", () => {
 
   it("a nudge the model obeys resets confirmations — a later repeat steers again, no false abort", async () => {
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     await fire(turnEnd, stepA(true)); // confirmation 1 → steer (nudge)
@@ -392,7 +392,7 @@ describe("loop-guard extension behavior", () => {
       };
       const mod = await import("./index.js");
       (mod.default as (pi: any) => void)(pi);
-      const turnEnd = handlers.get("turn_end")[0];
+      const turnEnd = handlers.get("turn_end")![0];
 
       await fire(turnEnd, stepA());
       await fire(turnEnd, stepA(true)); // confirmation 1 → steer
@@ -429,7 +429,7 @@ describe("loop-guard extension behavior", () => {
       };
       const mod = await import("./index.js");
       (mod.default as (pi: any) => void)(pi);
-      const turnEndHandler = handlers.get("turn_end")[0];
+      const turnEndHandler = handlers.get("turn_end")![0];
 
       await fire(turnEndHandler, stepA());
       await fire(turnEndHandler, stepA(true)); // confirmation 1 → steer
@@ -437,7 +437,7 @@ describe("loop-guard extension behavior", () => {
 
       // The reset point wipes window + confirmations → the loop re-detects
       // from scratch instead of instantly re-aborting.
-      await handlers.get(resetEvent)[0]({ type: resetEvent });
+      await handlers.get(resetEvent)![0]({ type: resetEvent });
       await fire(turnEndHandler, stepA());
       await fire(turnEndHandler, stepA(true)); // fresh confirmation 1 → steer
       expect(sendUserMessage).toHaveBeenCalledTimes(2);
@@ -453,7 +453,7 @@ describe("loop-guard extension behavior", () => {
     });
 
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     const ctx = await fire(turnEnd, stepA(true)); // steer attempt throws
@@ -473,7 +473,7 @@ describe("loop-guard extension behavior", () => {
     );
 
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     const ctx = await fire(turnEnd, stepA(true));
@@ -489,7 +489,7 @@ describe("loop-guard extension behavior", () => {
     );
 
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     await fire(turnEnd, stepA(true));
@@ -505,7 +505,7 @@ describe("loop-guard extension behavior", () => {
     // No trust.json in agentDir → untrusted → the project scope is ignored.
 
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     await fire(turnEnd, stepA(true));
@@ -525,7 +525,7 @@ describe("loop-guard extension behavior", () => {
     );
 
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     const ctx = await fire(turnEnd, stepA(true));
@@ -551,7 +551,7 @@ describe("loop-guard extension behavior", () => {
     };
     const mod = await import("./index.js");
     (mod.default as (pi: any) => void)(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     const consoleError = vi
       .spyOn(console, "error")
@@ -570,7 +570,7 @@ describe("loop-guard extension behavior", () => {
 
   it("a turn_end without a message is a no-op (no throw, no state reset)", async () => {
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     await fire(turnEnd, stepA(true)); // 1st confirmation → tier 1 steer
@@ -599,7 +599,7 @@ describe("loop-guard extension behavior", () => {
     );
 
     extension(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
     const bareCtx = { ui: { notify: vi.fn() }, abort: vi.fn() };
 
     await turnEnd(stepA(), bareCtx);
@@ -614,7 +614,7 @@ describe("loop-guard extension behavior", () => {
         .spyOn(process.stdout, "write")
         .mockImplementation(() => true);
       extension(pi);
-      const turnEnd = handlers.get("turn_end")[0];
+      const turnEnd = handlers.get("turn_end")![0];
 
       await fire(turnEnd, stepA());
       await fire(turnEnd, stepA(true));
@@ -641,7 +641,7 @@ describe("loop-guard extension behavior", () => {
     };
     const mod = await import("./index.js");
     (mod.default as (pi: any) => void)(pi);
-    const turnEnd = handlers.get("turn_end")[0];
+    const turnEnd = handlers.get("turn_end")![0];
 
     await fire(turnEnd, stepA());
     await fire(turnEnd, stepA(true));

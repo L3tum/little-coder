@@ -14,6 +14,7 @@ import {
   readDangerousCall,
   redactDangerousCommand,
 } from "../_shared/dangerous-calls.mjs";
+
 import {
   readSecuritySessionOverrides,
   writeSecuritySessionOverrides,
@@ -415,15 +416,21 @@ describe("coverage-focused policy and session helpers", () => {
       source: "session" as const,
       exact: true,
     };
-    expect(isExactSessionApproval(exact)).toBe(true);
-    expect(isExactSessionApproval({ ...exact, exact: false })).toBe(false);
-    expect(recallCoversSegment("rm -rf /", () => exact)).toBe(true);
+    expect(isExactSessionApproval(exact as any)).toBe(true);
+    expect(isExactSessionApproval({ ...exact, exact: false } as any)).toBe(
+      false,
+    );
+    expect(recallCoversSegment("rm -rf /", () => exact as any)).toBe(true);
     expect(recallCoversSegment("rm -rf /", () => null)).toBe(false);
     expect(
-      recallCoversSegment("rm -rf /", () => ({
-        policy: "ask",
-        source: "session",
-      })),
+      recallCoversSegment(
+        "rm -rf /",
+        () =>
+          ({
+            policy: "ask",
+            source: "session",
+          }) as any,
+      ),
     ).toBe(false);
 
     expect(stripSafeStderrRedirects("printf ok 2>&1")).toBe("printf ok");
@@ -434,7 +441,7 @@ describe("coverage-focused policy and session helpers", () => {
         [],
         CLASSIC_GATE_POLICIES,
         cwd,
-        (segment) => (segment === "rm -rf /" ? exact : null),
+        (segment) => (segment === "rm -rf /" ? exact : null) as any,
       ),
     ).toMatchObject({ kind: "allow", dangerousAutoAllow: true });
     expect(
@@ -443,7 +450,7 @@ describe("coverage-focused policy and session helpers", () => {
         ["printf "],
         CLASSIC_GATE_POLICIES,
         cwd,
-        (segment) => (segment === "rm -rf /" ? exact : null),
+        (segment) => (segment === "rm -rf /" ? exact : null) as any,
       ),
     ).toMatchObject({ kind: "allow", dangerousAutoAllow: true });
     expect(
@@ -964,92 +971,97 @@ describe("coverage-focused production loader graph", () => {
     const mod = await jiti.import("./index.ts");
     const allowlist = await jiti.import("./allowlist.ts");
 
-    expect(allowlist.formatPrefixList(["make ", "echo "])).toBe(
+    expect((allowlist as any).formatPrefixList(["make ", "echo "])).toBe(
       '"make ", "echo "',
     );
-    expect(mod.parseExtraPrefixes("make, docker compose ps")).toEqual([
+    expect((mod as any).parseExtraPrefixes("make, docker compose ps")).toEqual([
       "make",
       "docker compose ps",
     ]);
-    expect(mod.sanitizeBashAllowEntries([" make ", 1, "echo "])).toEqual([
-      "make ",
-      "echo ",
-    ]);
-    expect(mod.normalizeAllowPrefix(' "make   test" ')).toBe("make test ");
-    expect(mod.splitGlobalFlag("make test --global")).toEqual({
+    expect(
+      (mod as any).sanitizeBashAllowEntries([" make ", 1, "echo "]),
+    ).toEqual(["make ", "echo "]);
+    expect((mod as any).normalizeAllowPrefix(' "make   test" ')).toBe(
+      "make test ",
+    );
+    expect((mod as any).splitGlobalFlag("make test --global")).toEqual({
       command: "make test",
       global: true,
     });
-    const parsed = mod.parseBashAllow({ "/repo": [" cargo test "] });
+    const parsed = (mod as any).parseBashAllow({ "/repo": [" cargo test "] });
     expect(parsed.repos.get("/repo")).toEqual(["cargo test "]);
-    expect(mod.buildBashAllow(parsed)["/repo"]).toEqual(["cargo test "]);
-    expect(mod.getSafePrefixes(["custom "])).toContain("custom ");
-    mod.ensureBashAllowLoaded(cwd);
-    await allowlist._whenBashAllowMigrationSettledForTests();
-    expect(mod._getLoadedBashAllowPrefixesForTests()).toBeDefined();
-    expect(mod._getLoadedSafePrefixesForTests()).toBeDefined();
-    expect(mod._getLoadedBashAllowRepoPrefixCountForTests()).toBe(0);
-    mod.clearBashAllowCache();
+    expect((mod as any).buildBashAllow(parsed)["/repo"]).toEqual([
+      "cargo test ",
+    ]);
+    expect((mod as any).getSafePrefixes(["custom "])).toContain("custom ");
+    (mod as any).ensureBashAllowLoaded(cwd);
+    await (allowlist as any)._whenBashAllowMigrationSettledForTests();
+    expect((mod as any)._getLoadedBashAllowPrefixesForTests()).toBeDefined();
+    expect((mod as any)._getLoadedSafePrefixesForTests()).toBeDefined();
+    expect((mod as any)._getLoadedBashAllowRepoPrefixCountForTests()).toBe(0);
+    (mod as any).clearBashAllowCache();
 
-    expect(mod.parseSandboxPolicy("allow")).toBe("allow");
-    expect(mod.safePrefixBoundaryNote("cat .env", cwd)).toContain(
+    expect((mod as any).parseSandboxPolicy("allow")).toBe("allow");
+    expect((mod as any).safePrefixBoundaryNote("cat .env", cwd)).toContain(
       "write-guarded path",
     );
-    expect(mod.safePrefixBoundaryNote("sed -e 1r notes.txt", cwd)).toContain(
-      "sed",
-    );
     expect(
-      mod.safePrefixBoundaryNote("find . -exec cat .env \\;", cwd),
+      (mod as any).safePrefixBoundaryNote("sed -e 1r notes.txt", cwd),
+    ).toContain("sed");
+    expect(
+      (mod as any).safePrefixBoundaryNote("find . -exec cat .env \\;", cwd),
     ).toContain("write-guarded path");
-    expect(mod.isSafeBash("cd subdir && printf ok", ["printf "], cwd)).toBe(
-      true,
-    );
-    expect(mod.resolveSandboxPolicies(cwd).python).toBe("ask");
-    mod.resetSandboxPolicyMemo();
-    expect(mod.isSafeBash("printf ok")).toBe(true);
     expect(
-      mod.evaluateBashGated(
+      (mod as any).isSafeBash("cd subdir && printf ok", ["printf "], cwd),
+    ).toBe(true);
+    expect((mod as any).resolveSandboxPolicies(cwd).python).toBe("ask");
+    (mod as any).resetSandboxPolicyMemo();
+    expect((mod as any).isSafeBash("printf ok")).toBe(true);
+    expect(
+      (mod as any).evaluateBashGated(
         "printf ok",
         ["printf "],
-        mod.CLASSIC_GATE_POLICIES,
+        (mod as any).CLASSIC_GATE_POLICIES,
         cwd,
       ).kind,
     ).toBe("allow");
 
-    expect(mod.isGuardedSecretPath(join(cwd, ".env"))).toBe(true);
-    expect(mod.hasParentTraversal("src/../outside")).toBe(true);
-    expect(mod.isNoopCd("cd subdir && printf ok", cwd)).toBe(true);
-    expect(mod.isWithinWorkspace(cwd, join(cwd, "file"))).toBe(true);
-    expect(mod.resolveWorkspacePath("file", cwd)).toContain("file");
+    expect((mod as any).isGuardedSecretPath(join(cwd, ".env"))).toBe(true);
+    expect((mod as any).hasParentTraversal("src/../outside")).toBe(true);
+    expect((mod as any).isNoopCd("cd subdir && printf ok", cwd)).toBe(true);
+    expect((mod as any).isWithinWorkspace(cwd, join(cwd, "file"))).toBe(true);
+    expect((mod as any).resolveWorkspacePath("file", cwd)).toContain("file");
     expect(
-      mod.getExternalWorkspaceAccess("read", { path: cwd }, cwd),
+      (mod as any).getExternalWorkspaceAccess("read", { path: cwd }, cwd),
     ).toBeNull();
     const workspace = await jiti.import("./workspace.ts");
-    expect(workspace.isTrustedToolTempGlob(tmpdir(), "pi-bash-*.log")).toBe(
-      true,
-    );
-    expect(workspace.isTrustedToolTempGlob(tmpdir(), "other-*.log")).toBe(
-      false,
-    );
+    expect(
+      (workspace as any).isTrustedToolTempGlob(tmpdir(), "pi-bash-*.log"),
+    ).toBe(true);
+    expect(
+      (workspace as any).isTrustedToolTempGlob(tmpdir(), "other-*.log"),
+    ).toBe(false);
 
     const session = await jiti.import("./session.ts");
-    expect(session.sessionIdOf(makeCtx())).toBe("focused-session");
-    expect(session.sandboxStatusLine(cwd, "focused-session")).toContain(
-      "python=",
-    );
+    expect((session as any).sessionIdOf(makeCtx())).toBe("focused-session");
     expect(
-      session.saveExactSessionApproval("jiti-session", "printf jiti"),
+      (session as any).sandboxStatusLine(cwd, "focused-session"),
+    ).toContain("python=");
+    expect(
+      (session as any).saveExactSessionApproval("jiti-session", "printf jiti"),
     ).toEqual({ saved: true, exact: true });
 
-    await workspace.saveConfig({ externalFilePolicy: "deny" });
-    await expect(workspace.loadConfig()).resolves.toEqual({
+    await (workspace as any).saveConfig({ externalFilePolicy: "deny" });
+    await expect((workspace as any).loadConfig()).resolves.toEqual({
       externalFilePolicy: "deny",
     });
 
-    const { commands, tools, handlers } = makeExtensionHarness(mod.default);
+    const { commands, tools, handlers } = makeExtensionHarness(
+      (mod as any).default,
+    );
     const ctx = makeCtx({ hasUI: false });
     await commands.get("workspace-permissions")!.handler("accept", ctx);
-    await expect(workspace.loadConfig()).resolves.toEqual({
+    await expect((workspace as any).loadConfig()).resolves.toEqual({
       externalFilePolicy: "accept",
     });
 
@@ -1098,7 +1110,7 @@ describe("coverage-focused production loader graph", () => {
     settings.little_coder.bash_allow = ["legacy-jiti "];
     writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
     await expect(
-      allowlist.migrateBashAllowToSecurityPrefixes(cwd),
+      (allowlist as any).migrateBashAllowToSecurityPrefixes(cwd),
     ).resolves.toEqual({ migrated: ["global"], failed: [] });
     await commands.get("workspace-permissions")!.handler("--reload", ctx);
     await handlers.get("session_start")?.[0]?.({}, ctx);
@@ -1225,56 +1237,66 @@ describe("coverage-focused shared permission-gate dependencies", () => {
       ],
     ];
     for (const [input, expected] of cases) {
-      expect(calls.redactDangerousCommand(input)).toBe(expected);
+      expect((calls as any).redactDangerousCommand(input)).toBe(expected);
       expect(redactDangerousCommand(input)).toBe(expected);
     }
     const malformed = '-Hpassword "|" :password123' + " ".repeat(5000);
-    const malformedOnce = calls.redactDangerousCommand(malformed);
+    const malformedOnce = (calls as any).redactDangerousCommand(malformed);
     expect(malformedOnce).not.toContain("password123");
-    expect(calls.redactDangerousCommand(malformedOnce)).toBe(malformedOnce);
+    expect((calls as any).redactDangerousCommand(malformedOnce)).toBe(
+      malformedOnce,
+    );
     const repeatedQuotes = '""'.repeat(10000);
-    expect(calls.redactDangerousCommand(repeatedQuotes)).toBe(repeatedQuotes);
+    expect((calls as any).redactDangerousCommand(repeatedQuotes)).toBe(
+      repeatedQuotes,
+    );
     let nested = 'echo "x"';
     for (let i = 0; i < 40; i++) nested = `$(${nested})`;
-    const nestedOnce = calls.redactDangerousCommand(nested);
+    const nestedOnce = (calls as any).redactDangerousCommand(nested);
     expect(nestedOnce.length).toBeLessThan(1000);
-    expect(calls.redactDangerousCommand(nestedOnce)).toBe(nestedOnce);
-    expect(calls.redactDangerousCommand(undefined)).toBe("");
-    const once = calls.redactDangerousCommand(cases[0][0]);
-    expect(calls.redactDangerousCommand(once)).toBe(once);
+    expect((calls as any).redactDangerousCommand(nestedOnce)).toBe(nestedOnce);
+    expect((calls as any).redactDangerousCommand(undefined)).toBe("");
+    const once = (calls as any).redactDangerousCommand(cases[0][0]);
+    expect((calls as any).redactDangerousCommand(once)).toBe(once);
 
-    await calls.recordDangerousCall({
+    await (calls as any).recordDangerousCall({
       sessionId: "jiti-shared",
       command: 'curl -H "Authorization: bearer sk-secretvalue" https://api/x',
       decision: "approved",
     });
-    const record = calls.readDangerousCall("jiti-shared");
+    const record = (calls as any).readDangerousCall("jiti-shared");
     expect(record).toMatchObject({
       sessionId: "jiti-shared",
       lastCommand: 'curl -H "Authorization: [redacted]" https://api/x',
     });
-    expect(calls.listDangerousCalls().map((r: any) => r.sessionId)).toEqual([
-      "jiti-shared",
-    ]);
-    await expect(calls.listDangerousCallsAsync()).resolves.toHaveLength(1);
-    expect(calls.isDangerousCallOwnerGone(record)).toBe(false);
-    await expect(calls.isDangerousCallOwnerGoneAsync(record)).resolves.toBe(
-      false,
-    );
+    expect(
+      (calls as any).listDangerousCalls().map((r: any) => r.sessionId),
+    ).toEqual(["jiti-shared"]);
+    await expect(
+      (calls as any).listDangerousCallsAsync(),
+    ).resolves.toHaveLength(1);
+    expect((calls as any).isDangerousCallOwnerGone(record)).toBe(false);
+    await expect(
+      (calls as any).isDangerousCallOwnerGoneAsync(record),
+    ).resolves.toBe(false);
     const expired = {
       ...record,
       firstSeen: new Date(Date.now() - 8 * 86_400_000).toISOString(),
       lastSeen: new Date(Date.now() - 8 * 86_400_000).toISOString(),
     };
-    expect(calls.reapDangerousCalls([expired], Date.now())).toEqual([]);
+    expect((calls as any).reapDangerousCalls([expired], Date.now())).toEqual(
+      [],
+    );
     await expect(
-      calls.reapDangerousCallsAsync([expired], Date.now()),
+      (calls as any).reapDangerousCallsAsync([expired], Date.now()),
     ).resolves.toEqual([]);
-    expect(calls.reapDangerousCalls([record], Date.now())).toHaveLength(1);
+    expect(
+      (calls as any).reapDangerousCalls([record], Date.now()),
+    ).toHaveLength(1);
     await expect(
-      calls.reapDangerousCallsAsync([record], Date.now()),
+      (calls as any).reapDangerousCallsAsync([record], Date.now()),
     ).resolves.toHaveLength(1);
-    await calls.drainDangerousCallWrites();
+    await (calls as any).drainDangerousCallWrites();
   });
 
   it("exercises concurrency settings, pid probes, and slot loans through jiti", async () => {
@@ -1285,57 +1307,72 @@ describe("coverage-focused shared permission-gate dependencies", () => {
       join(agentDir, "settings.json"),
       JSON.stringify({ little_coder: { max_concurrency: 3 } }),
     );
-    expect(concurrency.readMaxConcurrency()).toBe(3);
-    expect(concurrency.readQueueMaxWaitMs()).toBeGreaterThan(0);
-    expect(concurrency.readUserWaitTools()).toEqual(expect.any(Array));
-    expect(concurrency.effectiveMaxConcurrency(8)).toBeGreaterThanOrEqual(2);
-    expect(concurrency.effectiveMaxConcurrency(8)).toBeLessThanOrEqual(8);
-    expect(concurrency.parseEtimeSeconds("02:05:11")).toBe(7511);
-    expect(concurrency.parseEtimeSeconds("1-02:05:11")).toBe(93911);
-    expect(concurrency.parseEtimeSeconds("abc")).toBeNull();
-    expect(concurrency.pidAlive(process.pid)).toBe(true);
-    expect(concurrency.pidStartedAfter(process.pid, Date.now() + 60_000)).toBe(
-      false,
+    expect((concurrency as any).readMaxConcurrency()).toBe(3);
+    expect((concurrency as any).readQueueMaxWaitMs()).toBeGreaterThan(0);
+    expect((concurrency as any).readUserWaitTools()).toEqual(expect.any(Array));
+    expect(
+      (concurrency as any).effectiveMaxConcurrency(8),
+    ).toBeGreaterThanOrEqual(2);
+    expect((concurrency as any).effectiveMaxConcurrency(8)).toBeLessThanOrEqual(
+      8,
     );
+    expect((concurrency as any).parseEtimeSeconds("02:05:11")).toBe(7511);
+    expect((concurrency as any).parseEtimeSeconds("1-02:05:11")).toBe(93911);
+    expect((concurrency as any).parseEtimeSeconds("abc")).toBeNull();
+    expect((concurrency as any).pidAlive(process.pid)).toBe(true);
+    expect(
+      (concurrency as any).pidStartedAfter(process.pid, Date.now() + 60_000),
+    ).toBe(false);
     await expect(
-      concurrency.pidStartedAfterAsync(process.pid, Date.now() + 60_000),
+      (concurrency as any).pidStartedAfterAsync(
+        process.pid,
+        Date.now() + 60_000,
+      ),
     ).resolves.toBe(false);
     expect(
-      concurrency.pidStartedAfter(process.pid, Date.now() - 86_400_000),
+      (concurrency as any).pidStartedAfter(
+        process.pid,
+        Date.now() - 86_400_000,
+      ),
     ).toBe(true);
     await expect(
-      concurrency.pidStartedAfterAsync(process.pid, Date.now() - 86_400_000),
+      (concurrency as any).pidStartedAfterAsync(
+        process.pid,
+        Date.now() - 86_400_000,
+      ),
     ).resolves.toBe(true);
-    concurrency.__resetPidStartMemo();
+    (concurrency as any).__resetPidStartMemo();
 
-    concurrency.setProcessSlotId("jiti-process-slot");
-    expect(concurrency.getProcessSlotId()).toBe("jiti-process-slot");
-    concurrency.setProcessSlotId(null);
-    expect(concurrency.getProcessSlotId()).toBeNull();
+    (concurrency as any).setProcessSlotId("jiti-process-slot");
+    expect((concurrency as any).getProcessSlotId()).toBe("jiti-process-slot");
+    (concurrency as any).setProcessSlotId(null);
+    expect((concurrency as any).getProcessSlotId()).toBeNull();
     writeFileSync(
-      concurrency.concurrencyStatePath(),
+      (concurrency as any).concurrencyStatePath(),
       JSON.stringify({ slots: [] }),
     );
-    expect(concurrency.isSlotBorrowed("missing-slot")).toBe(false);
-    expect(concurrency.isSlotLendable("missing-slot")).toBe(false);
+    expect((concurrency as any).isSlotBorrowed("missing-slot")).toBe(false);
+    expect((concurrency as any).isSlotLendable("missing-slot")).toBe(false);
 
-    const acquired = await concurrency.acquireSlot({ waitMs: 0 });
+    const acquired = await (concurrency as any).acquireSlot({ waitMs: 0 });
     expect(acquired.ok).toBe(true);
     expect(acquired.slotId).toBeTruthy();
-    expect(concurrency.isSlotBorrowed(acquired.slotId)).toBe(false);
-    expect(concurrency.isSlotLendable(acquired.slotId)).toBe(true);
-    expect(concurrency.peekPoolFull()).toEqual(expect.any(Boolean));
+    expect((concurrency as any).isSlotBorrowed(acquired.slotId)).toBe(false);
+    expect((concurrency as any).isSlotLendable(acquired.slotId)).toBe(true);
+    expect((concurrency as any).peekPoolFull()).toEqual(expect.any(Boolean));
     await expect(
-      concurrency.borrowSlot(acquired.slotId, process.pid),
+      (concurrency as any).borrowSlot(acquired.slotId, process.pid),
     ).resolves.toEqual({ ok: true, borrowed: true });
-    expect(concurrency.isSlotBorrowed(acquired.slotId)).toBe(true);
-    expect(concurrency.isSlotLendable(acquired.slotId)).toBe(false);
-    await concurrency.unborrowSlot(acquired.slotId, process.pid);
-    expect(concurrency.isSlotBorrowed(acquired.slotId)).toBe(false);
-    await concurrency.recordDegradedRun("focused-test");
-    expect(concurrency.degradedPids()).toContain(process.pid);
-    await expect(concurrency.releaseSlot(acquired.slotId)).resolves.toBe(true);
-    await expect(concurrency.releaseSlot(null)).resolves.toBe(true);
+    expect((concurrency as any).isSlotBorrowed(acquired.slotId)).toBe(true);
+    expect((concurrency as any).isSlotLendable(acquired.slotId)).toBe(false);
+    await (concurrency as any).unborrowSlot(acquired.slotId, process.pid);
+    expect((concurrency as any).isSlotBorrowed(acquired.slotId)).toBe(false);
+    await (concurrency as any).recordDegradedRun("focused-test");
+    expect((concurrency as any).degradedPids()).toContain(process.pid);
+    await expect(
+      (concurrency as any).releaseSlot(acquired.slotId),
+    ).resolves.toBe(true);
+    await expect((concurrency as any).releaseSlot(null)).resolves.toBe(true);
   });
 
   it("resolves security policies and exact session approval markers through jiti", async () => {
@@ -1344,41 +1381,54 @@ describe("coverage-focused shared permission-gate dependencies", () => {
     const policies = await jiti.import("../_shared/security-policy.mjs");
     const sessions = await jiti.import("../_shared/security-session.mjs");
 
-    expect(policies.parseSecurityPolicy("allow")).toBe("allow");
-    expect(policies.parseSecurityPolicy("deny")).toBe("deny");
-    expect(policies.parseSecurityPolicy("ask")).toBe("ask");
-    expect(policies.parseSecurityPolicy("ALLOW")).toBeNull();
-    expect(policies.parseSecurityPolicy(null)).toBeNull();
-    expect(policies.normalizePathPolicyKey(cwd, "a/../b")).toBe(join(cwd, "b"));
-    expect(policies.normalizePathPolicyKey(cwd, "")).toBeNull();
-    expect(policies.normalizePathPolicyKey(cwd, null)).toBeNull();
+    expect((policies as any).parseSecurityPolicy("allow")).toBe("allow");
+    expect((policies as any).parseSecurityPolicy("deny")).toBe("deny");
+    expect((policies as any).parseSecurityPolicy("ask")).toBe("ask");
+    expect((policies as any).parseSecurityPolicy("ALLOW")).toBeNull();
+    expect((policies as any).parseSecurityPolicy(null)).toBeNull();
+    expect((policies as any).normalizePathPolicyKey(cwd, "a/../b")).toBe(
+      join(cwd, "b"),
+    );
+    expect((policies as any).normalizePathPolicyKey(cwd, "")).toBeNull();
+    expect((policies as any).normalizePathPolicyKey(cwd, null)).toBeNull();
     expect(
-      policies.effectivePrefixPolicy("printf ok", cwd, "missing-session"),
+      (policies as any).effectivePrefixPolicy(
+        "printf ok",
+        cwd,
+        "missing-session",
+      ),
     ).toEqual({ policy: null, prefix: null, source: null });
-    const paths = policies.effectivePathPolicies(cwd, "missing-session");
+    const paths = (policies as any).effectivePathPolicies(
+      cwd,
+      "missing-session",
+    );
     expect(paths.session).toBeNull();
     expect(paths.sessionEntries).toEqual(new Map());
 
-    expect(sessions.markGateApproval("tc-jiti")).toBe(true);
-    expect(sessions.consumeGateApproval("tc-jiti")).toBe(true);
-    expect(sessions.consumeGateApproval("tc-jiti")).toBe(false);
-    expect(sessions.markGateApproval("")).toBe(false);
+    expect((sessions as any).markGateApproval("tc-jiti")).toBe(true);
+    expect((sessions as any).consumeGateApproval("tc-jiti")).toBe(true);
+    expect((sessions as any).consumeGateApproval("tc-jiti")).toBe(false);
+    expect((sessions as any).markGateApproval("")).toBe(false);
     expect(
-      sessions.writeSecuritySessionOverrides("jiti-session", {
+      (sessions as any).writeSecuritySessionOverrides("jiti-session", {
         prefixes: { "printf ok": "allow" },
         exactPrefixes: { "printf ok": true },
       }),
     ).toBe(true);
-    expect(sessions.readSecuritySessionOverrides("jiti-session")).toMatchObject(
-      { exactPrefixes: { "printf ok": true } },
-    );
     expect(
-      sessions.writeSecuritySessionOverrides("jiti-session", {
+      (sessions as any).readSecuritySessionOverrides("jiti-session"),
+    ).toMatchObject({ exactPrefixes: { "printf ok": true } });
+    expect(
+      (sessions as any).writeSecuritySessionOverrides("jiti-session", {
         prefixes: { "printf ok": null },
       }),
     ).toBe(true);
-    expect(sessions.readSecuritySessionOverrides("jiti-session")).toBeNull();
-    expect(sessions.clearSecuritySessionOverrides("jiti-session")).toBe(true);
+    expect(
+      (sessions as any).readSecuritySessionOverrides("jiti-session"),
+    ).toBeNull();
+    expect(
+      (sessions as any).clearSecuritySessionOverrides("jiti-session"),
+    ).toBe(true);
   });
 });
 
@@ -1397,7 +1447,7 @@ describe("coverage-focused fail-closed branches", () => {
       python: "invalid",
       typescript: "ask",
       dangerous: "allow",
-    });
+    } as any);
     const overridden = effectiveSandbox(cwd, "override-session");
     expect(overridden.policies.typescript).toBe("ask");
     expect(overridden.policies.dangerous).toBe("allow");
@@ -1415,6 +1465,25 @@ describe("coverage-focused fail-closed branches", () => {
     expect(saveExactSessionApproval("already-exact", "printf exact")).toEqual({
       saved: true,
       exact: true,
+    });
+    expect(overridden.policies.python).toBe("deny");
+    expect(overridden.sources.python).toBe("session");
+  });
+
+  it("session deny beats base allow and corrupt state denies every sandbox", () => {
+    process.env.LITTLE_CODER_SANDBOX_PYTHON = "allow";
+    resetSandboxPolicyMemo();
+    expect(resolveSandboxPolicies(cwd).python).toBe("allow");
+    writeSecuritySessionOverrides("deny-session", { python: "deny" });
+    expect(effectiveSandbox(cwd, "deny-session").policies.python).toBe("deny");
+
+    mkdirSync(join(agentDir, "security-session"), { recursive: true });
+    writeFileSync(join(agentDir, "security-session", "corrupt.json"), "{");
+    const corrupt = effectiveSandbox(cwd, "corrupt");
+    expect(corrupt.policies).toEqual({
+      python: "deny",
+      typescript: "deny",
+      dangerous: "deny",
     });
   });
 
@@ -1443,8 +1512,10 @@ describe("coverage-focused fail-closed branches", () => {
       "glob",
     ]) {
       expect(getExternalWorkspaceAccess(toolName, undefined, cwd)).toBeNull();
-      expect(getExternalWorkspaceAccess(toolName, null, cwd)).toBeNull();
-      expect(getExternalWorkspaceAccess(toolName, "bad", cwd)).toBeNull();
+      expect(getExternalWorkspaceAccess(toolName, null as any, cwd)).toBeNull();
+      expect(
+        getExternalWorkspaceAccess(toolName, "bad" as any, cwd),
+      ).toBeNull();
       expect(getExternalWorkspaceAccess(toolName, {}, cwd)).toBeNull();
     }
     expect(
@@ -1457,22 +1528,34 @@ describe("coverage-focused fail-closed branches", () => {
 
   it("covers strict prefix and sandbox policy combinations", () => {
     expect(
-      recallCoversSegment("printf ok", () => ({
-        policy: "deny",
-        source: "session",
-      })),
+      recallCoversSegment(
+        "printf ok",
+        () =>
+          ({
+            policy: "deny",
+            source: "session",
+          }) as any,
+      ),
     ).toBe(false);
     expect(
-      recallCoversSegment("printf ok", () => ({
-        policy: "allow",
-        source: "global",
-      })),
+      recallCoversSegment(
+        "printf ok",
+        () =>
+          ({
+            policy: "allow",
+            source: "global",
+          }) as any,
+      ),
     ).toBe(false);
     expect(
-      recallCoversSegment("printf ok", () => ({
-        policy: null,
-        source: null,
-      })),
+      recallCoversSegment(
+        "printf ok",
+        () =>
+          ({
+            policy: null,
+            source: null,
+          }) as any,
+      ),
     ).toBe(false);
 
     const policies = {
@@ -1492,16 +1575,30 @@ describe("coverage-focused fail-closed branches", () => {
         .kind,
     ).toBe("block");
     expect(
-      evaluateBashGated("printf ok", ["printf "], policies, cwd, () => ({
-        policy: "ask",
-        source: "global",
-      })).reason,
+      evaluateBashGated(
+        "printf ok",
+        ["printf "],
+        policies,
+        cwd,
+        () =>
+          ({
+            policy: "ask",
+            source: "global",
+          }) as any,
+      ).reason,
     ).toContain('prefix ""');
     expect(
-      evaluateBashGated("printf ok", ["printf "], policies, cwd, () => ({
-        policy: "deny",
-        source: "global",
-      })).kind,
+      evaluateBashGated(
+        "printf ok",
+        ["printf "],
+        policies,
+        cwd,
+        () =>
+          ({
+            policy: "deny",
+            source: "global",
+          }) as any,
+      ).kind,
     ).toBe("block");
 
     expect(isSafeBash("printf ok", ["printf "], cwd)).toBe(true);

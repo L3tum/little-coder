@@ -12,13 +12,15 @@ export type SecurityPolicy = "allow" | "deny" | "ask";
 
 /**
  * A per-entry override map (paths / prefixes only): normalized path key or
- * prefix → policy. Every value is a valid policy (invalid entries are
- * dropped on read and write; an empty map is treated as absent).
+ * prefix → policy. Valid entries are preserved; malformed entries are
+ * normalized to an explicit deny on read and write (an empty map denies).
  */
 export type SecuritySessionEntryMap = Record<string, SecurityPolicy>;
 
 /** Commands approved by dangerous_tool's "For this Session" option. */
-export type SecuritySessionExactPrefixMap = Record<string, true>;
+export type SecuritySessionExactPrefixMap = Record<string, boolean>;
+// true is a valid exact approval; false is a corrupt marker normalized to a
+// deny so it cannot fall through to an ordinary allow.
 
 /**
  * The per-session security overrides. python/typescript/dangerous are
@@ -74,8 +76,8 @@ export type SecuritySessionOverrideWrite = {
  * Read this session's security overrides.
  * @returns a partial override object (any subset of the security keys; see
  *   SecuritySessionOverrides for the blanket/per-entry value shapes) or
- *   null when the session has no overrides (missing/unreadable/malformed
- *   file, unknown id). Never throws.
+ *   null only for a missing file/unknown id. Corrupt JSON, wrong shapes, and
+ *   invalid values return explicit deny overrides. Never throws.
  */
 export function readSecuritySessionOverrides(
   sessionId: string | null | undefined,
@@ -85,10 +87,11 @@ export function readSecuritySessionOverrides(
  * Merge `partial` into this session's overrides. The authoritative
  * read-modify-write runs under a per-session file lock shared by worker
  * threads and processes, so disjoint concurrent entries are not lost.
- * Non-listed keys are skipped; `null`/`undefined` values REMOVE that key;
- * invalid values are skipped. Empty result deletes the file.
+ * Non-listed keys are skipped; `null`/`undefined` values REMOVE that key.
+ * Empty result deletes the file.
  * @returns true when the store is now consistent with the request (no-op
- *   included); false on lock/IO failure. Never throws.
+ *   included); false on lock/IO failure. Invalid supplied values are stored
+ *   as deny overrides rather than being silently dropped. Never throws.
  */
 export function writeSecuritySessionOverrides(
   sessionId: string | null | undefined,

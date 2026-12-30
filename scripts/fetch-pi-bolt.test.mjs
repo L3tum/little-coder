@@ -25,12 +25,15 @@ import {
   rmSync,
   readFileSync,
   readdirSync,
+  lstatSync,
+  symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 
 const repoRoot = join(fileURLToPath(new URL("..", import.meta.url)));
 const REAL_SCRIPT = join(repoRoot, "scripts", "fetch-pi-bolt.sh");
@@ -200,6 +203,59 @@ function buildTraversalFixture(
     throw new Error(`tar failed building traversal fixture: ${r.stderr}`);
 }
 
+/**
+ * Build a deterministic gzipped USTAR archive with exact member types and
+ * link targets. GNU tar normalizes some hardlink targets while storing a
+ * fixture, so adversarial link cases need this small hand-built archive.
+ * members: {name, body?, type? ("0" regular, "1" hardlink, "2" symlink,
+ * "5" directory), linkname?, mode?}
+ */
+function buildTarGz(members) {
+  const octal = (n, len) => n.toString(8).padStart(len - 1, "0") + "\0";
+  const blocks = [];
+  for (const m of members) {
+    if (m.name.length > 99) throw new Error("fixture member name too long");
+    const data = Buffer.from(m.body ?? "");
+    const h = Buffer.alloc(512, 0);
+    h.write(m.name, 0, "utf8");
+    h.write(octal(m.mode ?? (m.type === "2" ? 0o777 : 0o644), 8), 100);
+    h.write(octal(0, 8), 108);
+    h.write(octal(0, 8), 116);
+    h.write(octal(data.length, 12), 124);
+    h.write(octal(1700000000, 12), 136);
+    h.write("        ", 148); // checksum placeholder: 8 spaces
+    h.write(m.type ?? "0", 156);
+    if (m.linkname) h.write(m.linkname, 157, "utf8");
+    h.write("ustar\0", 257);
+    h.write("00", 263);
+    let sum = 0;
+    for (const b of h) sum += b;
+    h.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+    blocks.push(h);
+    if (data.length > 0) {
+      const pad = Buffer.alloc(Math.ceil(data.length / 512) * 512, 0);
+      data.copy(pad);
+      blocks.push(pad);
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0)); // two zero end-blocks
+  return gzipSync(Buffer.concat(blocks));
+}
+
+/** Minimal release payload, with a caller-supplied pi member for link tests. */
+function payloadMembers(topLevel, piMember) {
+  return [
+    { name: `${topLevel}/`, type: "5", mode: 0o755 },
+    piMember ?? {
+      name: `${topLevel}/pi`,
+      body: FAKE_PI,
+      mode: 0o755,
+    },
+    { name: `${topLevel}/pi-bolt.txt`, body: MANIFEST + "\n" },
+    { name: `${topLevel}/package.json`, body: PKG_JSON },
+  ];
+}
+
 class Harness {
   constructor() {
     this.tmp = mkdtempSync(join(tmpdir(), "fetch-pi-bolt-test-"));
@@ -231,6 +287,13 @@ class Harness {
 
   traversalFixture(topLevel = "pi-bolt-linux-x64") {
     buildTraversalFixture(this.fixturesDir, this.stageDir, topLevel);
+  }
+
+  /** Write an exact-type USTAR fixture and return its path. */
+  archiveFixture(topLevel, members) {
+    const path = join(this.fixturesDir, `${topLevel}.tar.gz`);
+    writeFileSync(path, buildTarGz(members));
+    return path;
   }
 
   /** Write SHA256SUMS for the fixture tarballs (or use explicit content). */
@@ -643,6 +706,205 @@ describe.skipIf(!isLinuxX64)("fetch-pi-bolt.sh", () => {
       // "../evil.txt" relative to DEST would land at <tmp>/evil.txt.
       expect(existsSync(join(h.tmp, "evil.txt"))).toBe(false);
       expect(existsSync(join(h.dest, "pi"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("refuses an escaping pi symlink without executing its target", () => {
+    const h = new Harness();
+    try {
+      const topLevel = "pi-bolt-linux-x64";
+      const outside = join(h.tmp, "outside-pi");
+      const marker = join(h.tmp, "outside-pi-executed");
+      writeFileSync(outside, `#!/bin/sh\nprintf executed > "${marker}"\n`);
+      chmodSync(outside, 0o755);
+      const archive = h.archiveFixture(
+        topLevel,
+        payloadMembers(topLevel, {
+          name: `${topLevel}/pi`,
+          type: "2",
+          linkname: outside,
+          mode: 0o777,
+        }),
+      );
+      h.sums();
+      const r = h.run({ PI_BOLT_EXPECTED_SHA256: sha256Hex(archive) });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("symlink target escapes");
+      expect(existsSync(marker)).toBe(false);
+      expect(existsSync(join(h.dest, "pi"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("refuses an escaping symlink plus a child before writing through it", () => {
+    const h = new Harness();
+    try {
+      const topLevel = "pi-bolt-linux-x64";
+      const outside = join(h.tmp, "outside-link-target");
+      mkdirSync(outside);
+      const archive = h.archiveFixture(topLevel, [
+        ...payloadMembers(topLevel),
+        {
+          name: `${topLevel}/escape`,
+          type: "2",
+          linkname: outside,
+        },
+        { name: `${topLevel}/escape/pwn`, body: "must not escape\n" },
+      ]);
+      h.sums();
+      const r = h.run({ PI_BOLT_EXPECTED_SHA256: sha256Hex(archive) });
+      expect(r.status).not.toBe(0);
+      expect(existsSync(join(outside, "pwn"))).toBe(false);
+      expect(r.stderr).toMatch(/symlink/i);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("does not write through a pre-existing destination symlink", () => {
+    const h = new Harness();
+    try {
+      const topLevel = "pi-bolt-linux-x64";
+      const outside = join(h.tmp, "outside-destination-target");
+      mkdirSync(outside);
+      const payloadDir = join(h.dest, topLevel);
+      mkdirSync(payloadDir, { recursive: true });
+      symlinkSync(outside, join(payloadDir, "escape"), "dir");
+      const archive = h.archiveFixture(topLevel, [
+        ...payloadMembers(topLevel),
+        { name: `${topLevel}/escape/pwn`, body: "must not escape\n" },
+      ]);
+      h.sums();
+      const r = h.run({ PI_BOLT_EXPECTED_SHA256: sha256Hex(archive) });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/symlink/i);
+      expect(existsSync(join(outside, "pwn"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("rejects a member beneath an in-tree pre-existing destination symlink", () => {
+    const h = new Harness();
+    try {
+      const topLevel = "pi-bolt-linux-x64";
+      const inside = join(h.dest, "inside-target");
+      mkdirSync(inside, { recursive: true });
+      const payloadDir = join(h.dest, topLevel);
+      mkdirSync(payloadDir, { recursive: true });
+      symlinkSync(inside, join(payloadDir, "escape"), "dir");
+      const archive = h.archiveFixture(topLevel, [
+        ...payloadMembers(topLevel),
+        { name: `${topLevel}/escape/pwn`, body: "must not escape\n" },
+      ]);
+      h.sums();
+      const r = h.run({ PI_BOLT_EXPECTED_SHA256: sha256Hex(archive) });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/pre-existing symlink|symlink/i);
+      expect(existsSync(join(inside, "pwn"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("refuses a hardlink whose target escapes the payload", () => {
+    const h = new Harness();
+    try {
+      const topLevel = "pi-bolt-linux-x64";
+      const archive = h.archiveFixture(topLevel, [
+        // Keep the target as a real archive member so the old extraction and
+        // flatten path succeeds; the hardlink TYPE guard is what must reject
+        // this otherwise valid-looking payload.
+        { name: "outside-pi", body: FAKE_PI, mode: 0o755 },
+        ...payloadMembers(topLevel, {
+          name: `${topLevel}/pi`,
+          type: "1",
+          linkname: "../../outside-pi",
+        }),
+      ]);
+      h.sums();
+      const r = h.run({ PI_BOLT_EXPECTED_SHA256: sha256Hex(archive) });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("hardlink member");
+      expect(existsSync(join(h.dest, "pi"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("rejects a directory named pi as a non-regular executable", () => {
+    const h = new Harness();
+    try {
+      const topLevel = "pi-bolt-linux-x64";
+      const archive = h.archiveFixture(
+        topLevel,
+        payloadMembers(topLevel, {
+          name: `${topLevel}/pi/`,
+          type: "5",
+          mode: 0o755,
+        }),
+      );
+      h.sums();
+      const r = h.run({ PI_BOLT_EXPECTED_SHA256: sha256Hex(archive) });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("DEST/pi is not a regular file");
+      expect(lstatSync(join(h.dest, "pi")).isDirectory()).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("keeps an in-tree archive link usable on a re-fetch", () => {
+    const h = new Harness();
+    try {
+      const topLevel = "pi-bolt-linux-x64";
+      const archive = h.archiveFixture(topLevel, [
+        ...payloadMembers(topLevel),
+        { name: `${topLevel}/theme/real.json`, body: '{"ok":true}\n' },
+        {
+          name: `${topLevel}/theme/link.json`,
+          type: "2",
+          linkname: "real.json",
+        },
+      ]);
+      h.sums();
+      const env = { PI_BOLT_EXPECTED_SHA256: sha256Hex(archive) };
+      expect(h.run(env).status).toBe(0);
+      expect(h.run(env).status).toBe(0);
+      const link = join(h.dest, "theme", "link.json");
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      expect(readFileSync(link, "utf8")).toBe('{"ok":true}\n');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("preserves a symlink whose target stays inside the payload", () => {
+    const h = new Harness();
+    try {
+      const topLevel = "pi-bolt-linux-x64";
+      const members = payloadMembers(topLevel);
+      members.push(
+        {
+          name: `${topLevel}/theme/real.json`,
+          body: '{"ok":true}\n',
+        },
+        {
+          name: `${topLevel}/theme/link.json`,
+          type: "2",
+          linkname: "real.json",
+        },
+      );
+      const archive = h.archiveFixture(topLevel, members);
+      h.sums();
+      const r = h.run({ PI_BOLT_EXPECTED_SHA256: sha256Hex(archive) });
+      expect(r.status).toBe(0);
+      const link = join(h.dest, "theme", "link.json");
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      expect(readFileSync(link, "utf8")).toBe('{"ok":true}\n');
     } finally {
       h.cleanup();
     }

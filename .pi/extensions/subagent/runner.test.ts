@@ -15,7 +15,9 @@ import {
   sleepAbortable,
   spawnTranscriptStartAttempt,
   SUBAGENT_MAX_ATTEMPTS,
+  SUBAGENT_STDERR_MAX_BYTES,
   SUBAGENT_STDERR_MAX_CHARS,
+  SUBAGENT_STDOUT_MAX_BYTES,
   SUBAGENT_RETRY_BASE_BACKOFF_MS,
   SUBAGENT_RETRY_JITTER,
   TASK_INLINE_MAX_BYTES,
@@ -159,6 +161,15 @@ const borrowSlotMock = vi.mocked(borrowSlot);
 const unborrowSlotMock = vi.mocked(unborrowSlot);
 const getProcessSlotIdMock = vi.mocked(getProcessSlotId);
 const isSlotLendableMock = vi.mocked(isSlotLendable);
+
+/** Decode the same UTF-8 suffix window used by the runner's stderr ring. */
+function utf8Tail(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, "utf8");
+  const tail = bytes.subarray(Math.max(0, bytes.length - maxBytes));
+  let start = 0;
+  while (start < tail.length && (tail[start] & 0xc0) === 0x80) start++;
+  return tail.toString("utf8", start);
+}
 
 // ---------------------------------------------------------------------------
 // resolveTaskArg — the inline vs @file routing decision
@@ -446,7 +457,7 @@ describe("runAgent global concurrency gate", () => {
     acquireSlotMock.mockReset();
     acquireSlotMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
     releaseSlotMock.mockReset();
-    releaseSlotMock.mockResolvedValue(undefined);
+    releaseSlotMock.mockResolvedValue(undefined as any);
     // Borrowing off by default: no session slot held, env unset, a borrow
     // attempt loses (falls through to acquireSlot).
     getProcessSlotIdMock.mockReset();
@@ -959,7 +970,7 @@ describe("runAgent child system-prompt composition", () => {
     acquireSlotMock.mockReset();
     acquireSlotMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
     releaseSlotMock.mockReset();
-    releaseSlotMock.mockResolvedValue(undefined);
+    releaseSlotMock.mockResolvedValue(undefined as any);
     getProcessSlotIdMock.mockReset();
     getProcessSlotIdMock.mockReturnValue(null);
     borrowSlotMock.mockReset();
@@ -1225,7 +1236,7 @@ describe("withTransientRetry", () => {
       errorMessage: undefined,
       sawAgentEnd: true,
       messages: [
-        { role: "assistant", content: [{ type: "text", text: "done" }] },
+        { role: "assistant", content: [{ type: "text", text: "done" }] } as any,
       ],
     });
 
@@ -1399,7 +1410,7 @@ describe("runAgent streaming update coalescing", () => {
     acquireSlotMock.mockReset();
     acquireSlotMock.mockResolvedValue({ ok: true, slotId: "coalesce-slot" });
     releaseSlotMock.mockReset();
-    releaseSlotMock.mockResolvedValue(undefined);
+    releaseSlotMock.mockResolvedValue(undefined as any);
     startedSubprocesses.length = 0;
     spawnMockState.behavior = undefined;
   });
@@ -1553,11 +1564,13 @@ describe("runAgent streaming update coalescing", () => {
       task: "short task",
     });
     expect(result.exitCode).toBe(1);
-    expect(result.stderr).toBe(fullStream.slice(-SUBAGENT_STDERR_MAX_CHARS));
+    expect(result.stderr).toBe(utf8Tail(fullStream, SUBAGENT_STDERR_MAX_BYTES));
     expect(result.stderr).not.toContain("old-diagnostic");
     expect(result.stderr).toContain("recent-one");
     expect(result.stderr.endsWith(recentTwo)).toBe(true);
-    expect(result.stderr.length).toBeLessThanOrEqual(SUBAGENT_STDERR_MAX_CHARS);
+    expect(Buffer.byteLength(result.stderr, "utf8")).toBeLessThanOrEqual(
+      SUBAGENT_STDERR_MAX_BYTES,
+    );
   });
 
   it("wraps the stderr ring without losing the newest diagnostics", async () => {
@@ -1654,6 +1667,162 @@ describe("runAgent streaming update coalescing", () => {
     });
     expect(result.exitCode).toBe(143);
     expect(result.stderr).toBe("Process killed by signal SIGTERM.");
+  });
+
+  it("assembles stdout JSONL across chunks and split UTF-8 sequences", async () => {
+    const text = "before 🙂 and € after";
+    const bytes = Buffer.from(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text }],
+        },
+      }) + "\n",
+      "utf8",
+    );
+    const emojiAt = bytes.indexOf(Buffer.from("🙂", "utf8"));
+    const euroAt = bytes.indexOf(Buffer.from("€", "utf8"));
+    expect(emojiAt).toBeGreaterThan(0);
+    expect(euroAt).toBeGreaterThan(emojiAt);
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        // Cut inside both multibyte sequences and at JSON token boundaries.
+        child.stdout.emit("data", bytes.subarray(0, emojiAt + 1));
+        child.stdout.emit("data", bytes.subarray(emojiAt + 1, euroAt + 1));
+        child.stdout.emit("data", bytes.subarray(euroAt + 1));
+        child.emit("close", 0, null);
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.messages).toHaveLength(1);
+    expect((result.messages[0].content as any[])[0].text).toBe(text);
+  });
+
+  it("bounds an oversized unterminated stdout line and resumes at the next line", async () => {
+    const oversized = Buffer.from(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "x".repeat(SUBAGENT_STDOUT_MAX_BYTES) },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    const firstCut = SUBAGENT_STDOUT_MAX_BYTES + 1;
+    expect(oversized.length).toBeGreaterThan(firstCut);
+    const following = `${JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "after overflow" }],
+      },
+    })}\n`;
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        child.stdout.emit("data", oversized.subarray(0, firstCut));
+        child.stdout.emit(
+          "data",
+          Buffer.concat([
+            oversized.subarray(firstCut),
+            Buffer.from(`\n${following}`, "utf8"),
+          ]),
+        );
+        child.emit("close", 0, null);
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.messages).toHaveLength(1);
+    expect((result.messages[0].content as any[])[0].text).toBe(
+      "after overflow",
+    );
+  });
+
+  it("preserves UTF-8 sequences split across stderr chunks", async () => {
+    const text = "left 🙂 and € right";
+    const bytes = Buffer.from(text, "utf8");
+    const emojiAt = bytes.indexOf(Buffer.from("🙂", "utf8"));
+    const euroAt = bytes.indexOf(Buffer.from("€", "utf8"));
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        child.stderr.emit("data", bytes.subarray(0, emojiAt + 1));
+        child.stderr.emit("data", bytes.subarray(emojiAt + 1, euroAt + 1));
+        child.stderr.emit("data", bytes.subarray(euroAt + 1));
+        child.emit("close", 1, null);
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.stderr).toBe(text);
+  });
+
+  it("caps unterminated stderr by UTF-8 bytes", async () => {
+    const old = "x".repeat(SUBAGENT_STDERR_MAX_BYTES + 32);
+    const recent = "recent-🙂\n";
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        child.stderr.emit("data", Buffer.from(old, "utf8"));
+        child.stderr.emit("data", Buffer.from(`\n${recent}`, "utf8"));
+        child.emit("close", 1, null);
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(Buffer.byteLength(result.stderr, "utf8")).toBeLessThanOrEqual(
+      SUBAGENT_STDERR_MAX_BYTES,
+    );
+    expect(result.stderr.endsWith(recent)).toBe(true);
+  });
+
+  it("preserves a complete oversized stderr abort record across chunks", async () => {
+    const reason = "r".repeat(SUBAGENT_STDERR_MAX_BYTES + 128);
+    const record = Buffer.from(
+      `${JSON.stringify({
+        type: "tool_timeout_abort",
+        reason,
+      })}\n`,
+      "utf8",
+    );
+    const cut = SUBAGENT_STDERR_MAX_BYTES + 1;
+    expect(record.length).toBeGreaterThan(cut);
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        child.stderr.emit("data", record.subarray(0, cut));
+        child.stderr.emit("data", record.subarray(cut));
+        child.emit("close", 0, null);
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.toolTimeoutAbortReason).toBe(reason);
+    expect(Buffer.byteLength(result.stderr, "utf8")).toBeLessThanOrEqual(
+      SUBAGENT_STDERR_MAX_BYTES,
+    );
   });
 });
 
@@ -2039,7 +2208,7 @@ describe("runAgent transcript sidecar (spawn mode)", () => {
     acquireSlotMock.mockReset();
     acquireSlotMock.mockResolvedValue({ ok: true, slotId: "sidecar-slot" });
     releaseSlotMock.mockReset();
-    releaseSlotMock.mockResolvedValue(undefined);
+    releaseSlotMock.mockResolvedValue(undefined as any);
     startedSubprocesses.length = 0;
   });
 
@@ -2361,7 +2530,7 @@ describe("runAgent loop-guard abort line (loop_guard_abort)", () => {
     acquireSlotMock.mockReset();
     acquireSlotMock.mockResolvedValue({ ok: true, slotId: "loop-slot" });
     releaseSlotMock.mockReset();
-    releaseSlotMock.mockResolvedValue(undefined);
+    releaseSlotMock.mockResolvedValue(undefined as any);
     startedSubprocesses.length = 0;
     spawnMockState.behavior = undefined;
   });
@@ -2566,7 +2735,7 @@ describe("runAgent tool-timeout abort line (tool_timeout_abort)", () => {
     acquireSlotMock.mockReset();
     acquireSlotMock.mockResolvedValue({ ok: true, slotId: "timeout-slot" });
     releaseSlotMock.mockReset();
-    releaseSlotMock.mockResolvedValue(undefined);
+    releaseSlotMock.mockResolvedValue(undefined as any);
     startedSubprocesses.length = 0;
     spawnMockState.behavior = undefined;
   });
@@ -2863,7 +3032,7 @@ describe("runAgent per-process heap cap (LITTLE_CODER_MAX_OLD_SPACE_MB)", () => 
     acquireSlotMock.mockReset();
     acquireSlotMock.mockResolvedValue({ ok: true, slotId: "heapcap-slot" });
     releaseSlotMock.mockReset();
-    releaseSlotMock.mockResolvedValue(undefined);
+    releaseSlotMock.mockResolvedValue(undefined as any);
     getProcessSlotIdMock.mockReset();
     getProcessSlotIdMock.mockReturnValue(null);
     borrowSlotMock.mockReset();

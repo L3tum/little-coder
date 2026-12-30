@@ -4,6 +4,7 @@ import {
   resetSessionStore,
   SNIPPET_CAP,
 } from "../_shared/evidence-store.ts";
+import type { MockPi } from "../_shared/test-mock.ts";
 
 // ---------------------------------------------------------------------------
 // Integration regression for the silent-feature-loss bug:

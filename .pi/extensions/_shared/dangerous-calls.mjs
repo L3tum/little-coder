@@ -136,6 +136,11 @@ const MAX_NESTED_RECURSION_DEPTH = 32;
 const MAX_REDACTION_WORK_CHARS = 2_000_000;
 const createRedactionBudget = () => ({
   remaining: MAX_REDACTION_WORK_CHARS,
+  // Memoize recursive inner commands by depth and exact text. Repeated
+  // substitutions are common in generated shell commands; rescanning the same
+  // inner command for every occurrence wastes most of the fixed-point budget.
+  innerCache: new Map(),
+  cachedChars: 0,
 });
 const nestedRedactionOverflow = () => ({
   text: DANGEROUS_SECRET_REDACTION,
@@ -217,8 +222,12 @@ const SECRET_FLAG_VALUE = new RegExp(
 // rescanning the whole command for every regex match. Each event describes
 // the quote state immediately after that character; closing events have a
 // null quote. Opening events are updated with their matching close offset.
-let quoteContextSource = null;
-let quoteContextEvents = [];
+// Nested redaction temporarily switches to an inner command string.  A
+// single source/events slot would therefore rebuild the outer command's
+// events after every substitution (quadratic on many substitutions).  Keep
+// the small per-command event lists in a map for the duration of one pass;
+// the top-level pass clears them before starting and in `finally`.
+const quoteContextCache = new Map();
 
 const buildQuoteEvents = (text) => {
   const events = [];
@@ -335,11 +344,11 @@ const isProseCommandPrefix = (before) => {
 
 /** Shell quote context at an offset, including the enclosing close quote. */
 const shellQuoteContextAt = (text, index) => {
-  if (quoteContextSource !== text) {
-    quoteContextSource = text;
-    quoteContextEvents = buildQuoteEvents(text);
+  let events = quoteContextCache.get(text);
+  if (!events) {
+    events = buildQuoteEvents(text);
+    quoteContextCache.set(text, events);
   }
-  const events = quoteContextEvents;
   let lo = 0;
   let hi = events.length;
   // The current character is not part of the prefix, so only events before
@@ -352,16 +361,34 @@ const shellQuoteContextAt = (text, index) => {
   if (lo === 0) return null;
   const event = events[lo - 1];
   if (!event.quote) return null;
-  const before =
-    text.length > 4096
-      ? nestedPrefixBefore(text, event.index)
-      : text.slice(0, event.index);
-  if (event.prose === undefined) event.prose = isProseCommandPrefix(before);
+  // Computing the prefix and both classifications eagerly is expensive for
+  // commands with thousands of quote events. Most callers only need to know
+  // whether a quote exists, so defer the slices/regex work until a caller
+  // actually asks for `nested` or `prose`. The event caches the result for
+  // subsequent lookups at the same source offset.
+  let before;
+  const getBefore = () => {
+    if (before === undefined) {
+      before =
+        text.length > 4096
+          ? nestedPrefixBefore(text, event.index)
+          : text.slice(0, event.index);
+    }
+    return before;
+  };
   return {
     quote: event.quote,
     quoteStart: event.index,
-    nested: isNestedShellPrefix(before),
-    prose: event.prose,
+    get nested() {
+      if (event.nested === undefined)
+        event.nested = isNestedShellPrefix(getBefore());
+      return event.nested;
+    },
+    get prose() {
+      if (event.prose === undefined)
+        event.prose = isProseCommandPrefix(getBefore());
+      return event.prose;
+    },
     closeIndex: event.closeIndex,
   };
 };
@@ -442,6 +469,12 @@ const SECRET_PATTERNS = [
     rep: (run) => `${run.slice(0, 4)}…${DANGEROUS_SECRET_REDACTION}`,
   },
 ];
+
+// Cheap trigger checks avoid running the expensive keyword regexes over a
+// large command that contains no possible secret at all. The long-token pass
+// has its own trigger because it does not require a secret key name.
+const SECRET_KEYWORD_TEST = new RegExp(SECRET_KEYWORD, "i");
+const LONG_TOKEN_TEST = /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}(?![A-Za-z0-9_-])/;
 
 // curl's -u/--user option is user:password, not a SECRET_KEY assignment.
 // Restrict this pass to actual curl command segments so an unrelated -u
@@ -783,12 +816,47 @@ const backtickSubstitutionEnd = (text, start) => {
   return -1;
 };
 
+const redactNestedInner = (text, depth, budget) => {
+  const charge = text.length * 4;
+  if (budget.remaining < charge) return DANGEROUS_SECRET_REDACTION;
+  let cache = budget.innerCache.get(depth);
+  if (!cache) {
+    cache = new Map();
+    budget.innerCache.set(depth, cache);
+  }
+  if (cache.has(text)) {
+    // Charge the same nominal work as an uncached recursive call, while
+    // avoiding its regex and nested-scanner work.
+    budget.remaining -= charge;
+    return cache.get(text);
+  }
+  const redacted = redactDangerousCommandInner(text, depth, budget);
+  // Do not reuse an overflow result: a later call may have more budget left.
+  // Bound the memo itself as well as the regex work; large unique nested
+  // inputs must not turn the cache into another unbounded allocation.
+  if (
+    redacted !== DANGEROUS_SECRET_REDACTION &&
+    budget.cachedChars + text.length + redacted.length <=
+      MAX_REDACTION_WORK_CHARS
+  ) {
+    cache.set(text, redacted);
+    budget.cachedChars += text.length + redacted.length;
+  }
+  return redacted;
+};
+
 /** Redact command strings passed to sh -c/eval before scanning the outer text. */
 const redactNestedShellCommands = (text, depth, budget) => {
   if (depth >= MAX_NESTED_RECURSION_DEPTH)
     return { text, restore: (value) => value };
   const replacements = [];
-  let out = "";
+  const outChunks = [];
+  let outLength = 0;
+  const appendOut = (value) => {
+    if (value.length === 0) return;
+    outChunks.push(value);
+    outLength += value.length;
+  };
   let cursor = 0;
   let i = 0;
   while (i < text.length) {
@@ -815,7 +883,7 @@ const redactNestedShellCommands = (text, depth, budget) => {
           context?.quote === '"'
             ? decodeDoubleQuotedFragment(rawInner)
             : rawInner;
-        const redacted = redactDangerousCommandInner(inner, depth + 1, budget);
+        const redacted = redactNestedInner(inner, depth + 1, budget);
         const raw = text.slice(i, close + 1);
         const encoded =
           redacted === inner
@@ -828,7 +896,8 @@ const redactNestedShellCommands = (text, depth, budget) => {
         // otherwise restore the exact executable command afterwards.
         const token = `\u0002${replacements.length}\u0003`;
         replacements.push({ token, value: encoded });
-        out += text.slice(cursor, i) + token;
+        appendOut(text.slice(cursor, i));
+        appendOut(token);
         cursor = close + 1;
         i = close + 1;
         continue;
@@ -857,7 +926,7 @@ const redactNestedShellCommands = (text, depth, budget) => {
     const raw = text.slice(i, wordEnd);
     const decoded = decodeShellWord(raw).value;
     if (budget.remaining < decoded.length * 4) return nestedRedactionOverflow();
-    const redacted = redactDangerousCommandInner(decoded, depth + 1, budget);
+    const redacted = redactNestedInner(decoded, depth + 1, budget);
     const simpleSingle = isSingleQuotedShellWord(raw);
     const encoded = simpleSingle
       ? `'${encodeSingleQuotedShell(redacted)}'`
@@ -867,29 +936,75 @@ const redactNestedShellCommands = (text, depth, budget) => {
       token,
       value: redacted === decoded ? raw : encoded,
     });
-    out += text.slice(cursor, i) + token;
+    appendOut(text.slice(cursor, i));
+    appendOut(token);
     cursor = wordEnd;
     i = wordEnd;
   }
+  const replacementByToken = new Map(
+    replacements.map(({ token, value }) => [token, value]),
+  );
   const restore = (value) => {
-    for (const { token, value: replacement } of replacements) {
-      if (value.includes(token)) {
-        const occurrences = value.split(token).length - 1;
-        if (
-          value.length + occurrences * replacement.length >
-          MAX_REDACTION_WORK_CHARS
-        )
-          return DANGEROUS_SECRET_REDACTION;
+    // Replacement values can themselves contain placeholders in malformed
+    // nested input. Preserve the old sequential semantics for that rare case;
+    // the common path below restores all placeholders in one linear scan.
+    if (replacements.some(({ value }) => value.includes("\u0002"))) {
+      // The sequential fallback is only for placeholders embedded in malformed
+      // replacement text. Bound its quadratic worst case before entering it.
+      if (value.length * replacements.length > MAX_REDACTION_WORK_CHARS)
+        return DANGEROUS_SECRET_REDACTION;
+      for (const { token, value: replacement } of replacements) {
+        if (value.includes(token)) {
+          const occurrences = value.split(token).length - 1;
+          if (
+            value.length + occurrences * replacement.length >
+            MAX_REDACTION_WORK_CHARS
+          )
+            return DANGEROUS_SECRET_REDACTION;
+        }
+        value = value.replaceAll(token, replacement);
       }
-      value = value.replaceAll(token, replacement);
+      return value.length <= MAX_REDACTION_WORK_CHARS
+        ? value
+        : DANGEROUS_SECRET_REDACTION;
     }
-    return value.length <= MAX_REDACTION_WORK_CHARS
-      ? value
-      : DANGEROUS_SECRET_REDACTION;
+
+    const chunks = [];
+    let outputLength = 0;
+    let cursor = 0;
+    const append = (part) => {
+      if (part.length === 0) return true;
+      chunks.push(part);
+      outputLength += part.length;
+      return outputLength <= MAX_REDACTION_WORK_CHARS;
+    };
+    // Scan placeholders directly instead of allocating a control-character
+    // regular expression (and instead of replacing one token at a time).
+    let searchFrom = 0;
+    while (searchFrom < value.length) {
+      const start = value.indexOf("\u0002", searchFrom);
+      if (start < 0) break;
+      let end = start + 1;
+      while (end < value.length && value[end] >= "0" && value[end] <= "9")
+        end++;
+      if (end === start + 1 || value[end] !== "\u0003") {
+        searchFrom = start + 1;
+        continue;
+      }
+      const token = value.slice(start, end + 1);
+      const replacement = replacementByToken.get(token);
+      searchFrom = end + 1;
+      if (replacement === undefined) continue;
+      if (!append(value.slice(cursor, start)) || !append(replacement))
+        return DANGEROUS_SECRET_REDACTION;
+      cursor = end + 1;
+    }
+    if (!append(value.slice(cursor))) return DANGEROUS_SECRET_REDACTION;
+    return chunks.join("");
   };
-  if (out.length + text.length - cursor > MAX_REDACTION_WORK_CHARS)
-    return nestedRedactionOverflow();
-  return { text: out + text.slice(cursor), restore };
+  appendOut(text.slice(cursor));
+  if (outLength > MAX_REDACTION_WORK_CHARS) return nestedRedactionOverflow();
+  return { text: outChunks.join(""), restore };
 };
 
 // Shell quote removal also applies to option names, including concatenated
@@ -1008,7 +1123,15 @@ export function redactDangerousCommand(text) {
     let out = redactDangerousCommandInner(text, 0, budget);
     // A few malformed shell strings can expose another quoted fragment after
     // the first replacement. Iterate to a fixed point so callers can safely
-    // redact an already-redacted command without changing it again.
+    // redact an already-redacted command without changing it again. Avoid the
+    // old unconditional second scan when the first pass was already a fixed
+    // point (the common, unchanged-command case), while retaining the original
+    // eight-pass bound for genuinely malformed input.
+    // If nested work consumed most of the budget, retain the old second-pass
+    // behavior so an already-unchanged but large input still observes the
+    // work cap instead of bypassing it through this fast path.
+    if (out === text && budget.remaining > MAX_REDACTION_WORK_CHARS / 2)
+      return out;
     for (let pass = 0; pass < 8; pass++) {
       const next = redactDangerousCommandInner(out, 0, budget);
       if (next === out) return out;
@@ -1016,8 +1139,7 @@ export function redactDangerousCommand(text) {
     }
     return out;
   } finally {
-    quoteContextSource = null;
-    quoteContextEvents = [];
+    quoteContextCache.clear();
   }
 }
 
@@ -1026,6 +1148,7 @@ function redactDangerousCommandInner(
   depth,
   budget = createRedactionBudget(),
 ) {
+  if (depth === 0) quoteContextCache.clear();
   if (typeof text !== "string" || text === "") return "";
   if (depth > 0) {
     const charge = text.length * 4;
@@ -1150,7 +1273,18 @@ function redactDangerousCommandInner(
       },
     );
   }
-  for (const { re, rep } of SECRET_PATTERNS) out = out.replace(re, rep);
+  if (SECRET_KEYWORD_TEST.test(out)) {
+    // The final pattern is the generic long-token heuristic, which has a
+    // different trigger and is handled below.
+    for (let i = 0; i < SECRET_PATTERNS.length - 1; i++) {
+      const { re, rep } = SECRET_PATTERNS[i];
+      out = out.replace(re, rep);
+    }
+  }
+  if (LONG_TOKEN_TEST.test(out)) {
+    const { re, rep } = SECRET_PATTERNS[SECRET_PATTERNS.length - 1];
+    out = out.replace(re, rep);
+  }
   return nested.restore(out);
 }
 
@@ -1334,6 +1468,60 @@ export async function reapDangerousCallsAsync(records, now = Date.now()) {
 }
 
 /**
+ * Return synthetic closers for constructs cut off by the display cap. The
+ * redactor already handles unterminated quotes, but a nested substitution needs
+ * a closing delimiter before its inner command can be scanned. Any real
+ * lookahead is bounded separately; these closers let the visible fragment be
+ * classified without scanning the unbounded remainder of the command.
+ * @param {string} text
+ * @returns {string}
+ */
+function displayClosureSuffix(text) {
+  let dollarClosers = 0;
+  for (let i = 0; i < text.length - 1; i++) {
+    if (text[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (
+      text[i] === "$" &&
+      text[i + 1] === "(" &&
+      shellQuoteContextAt(text, i)?.quote !== "'" &&
+      commandSubstitutionEnd(text, i + 1) < 0
+    )
+      dollarClosers++;
+  }
+  let backtickOpen = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (text[i] === "`" && shellQuoteContextAt(text, i)?.quote !== "'")
+      backtickOpen = !backtickOpen;
+  }
+  return ")".repeat(dollarClosers) + (backtickOpen ? "`" : "");
+}
+
+/**
+ * Redact only a bounded display window. The raw command is capped before the
+ * expensive pass; 32 lookahead characters preserve the context of a token or
+ * substitution cut by that cap. Synthetic closers handle constructs whose
+ * delimiter lies beyond the lookahead, so the rest of the command is never
+ * scanned. The final slice still bounds redaction expansion.
+ * @param {string} rawCommand
+ * @returns {string}
+ */
+function redactDangerousDisplayCommand(rawCommand) {
+  const cap = DANGEROUS_COMMAND_MAX_CHARS;
+  if (rawCommand.length <= cap)
+    return redactDangerousCommand(rawCommand).slice(0, cap);
+  let redactionInput = rawCommand.slice(0, cap + 32);
+  redactionInput += displayClosureSuffix(redactionInput);
+  return redactDangerousCommand(redactionInput).slice(0, cap);
+}
+
+/**
  * Flag one dangerous-scope bash invocation for THIS session. Fire-and-
  * forget at every call site: `void recordDangerousCall({...})` — the
  * command path never awaits it, so the locked write can never slow a
@@ -1355,16 +1543,16 @@ export async function recordDangerousCall({ sessionId, command, decision }) {
     // REDACT BEFORE STORING (the belt): the store is read by the footer AND
     // by the 1 Hz fleet snapshot, so a raw `curl -H "Authorization: bearer
     // sk-…"` would land in $PI_CODING_AGENT_DIR state and stream to the web
-    // UI verbatim. REDACT THE WHOLE COMMAND BEFORE CAPPING: if the cap
-    // cuts through a quoted value or URL userinfo, cap-first would persist
-    // a raw secret fragment with no closing quote/@ left for a regex to
-    // recognize. A second pass after the cap handles a truncation boundary;
-    // the final slice still bounds the stored display payload even when
-    // redaction expands a short value into `[redacted]`.
+    // UI verbatim. The display cap is applied BEFORE the expensive redactor:
+    // only the 240-character display prefix and 32 bounded lookahead chars
+    // need to be scanned. Synthetic closers handle a substitution whose
+    // delimiter is farther away. The redactor deliberately handles unterminated
+    // quotes, URL userinfo and substitutions at that boundary, so truncation
+    // cannot expose a raw credential fragment. A final slice bounds expansion.
+    // Dangerous-scope classification has already happened in the permission
+    // gate; it does not depend on the display-only redaction result.
     const rawCommand = typeof command === "string" ? command : "";
-    const cmd = redactDangerousCommand(
-      redactDangerousCommand(rawCommand).slice(0, DANGEROUS_COMMAND_MAX_CHARS),
-    ).slice(0, DANGEROUS_COMMAND_MAX_CHARS);
+    const cmd = redactDangerousDisplayCommand(rawCommand);
     const dec = typeof decision === "string" ? decision.slice(0, 40) : "";
     const res = await updateSettingsFile(
       dangerousCallsStatePath(),

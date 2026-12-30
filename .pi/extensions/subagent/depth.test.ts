@@ -31,7 +31,9 @@ describe("resolveDelegationDepthConfig", () => {
   });
 
   it("defaults: depth 0, max 3, tool usable, cycles prevented", () => {
-    const cfg = resolveDelegationDepthConfig({ getFlag: () => undefined });
+    const cfg = resolveDelegationDepthConfig({
+      getFlag: () => undefined,
+    } as any);
     expect(cfg).toEqual({
       currentDepth: 0,
       maxDepth: 3,
@@ -44,12 +46,12 @@ describe("resolveDelegationDepthConfig", () => {
   it("currentDepth === maxDepth closes the gate (the boundary the pipelines rely on)", () => {
     process.env.PI_SUBAGENT_DEPTH = "3";
     expect(
-      resolveDelegationDepthConfig({ getFlag: () => undefined })
+      resolveDelegationDepthConfig({ getFlag: () => undefined } as any)
         .canUseSubagentTool,
     ).toBe(false);
     process.env.PI_SUBAGENT_DEPTH = "2";
     expect(
-      resolveDelegationDepthConfig({ getFlag: () => undefined })
+      resolveDelegationDepthConfig({ getFlag: () => undefined } as any)
         .canUseSubagentTool,
     ).toBe(true);
   });
@@ -57,14 +59,15 @@ describe("resolveDelegationDepthConfig", () => {
   it("maxDepth precedence: argv > runtime flag > env > default", () => {
     process.env.PI_SUBAGENT_MAX_DEPTH = "5";
     expect(
-      resolveDelegationDepthConfig({ getFlag: () => undefined }).maxDepth,
+      resolveDelegationDepthConfig({ getFlag: () => undefined } as any)
+        .maxDepth,
     ).toBe(5);
 
     // Runtime flag beats env.
     expect(
       resolveDelegationDepthConfig({
-        getFlag: (f) => (f === "subagent-max-depth" ? "7" : undefined),
-      }).maxDepth,
+        getFlag: (f: string) => (f === "subagent-max-depth" ? "7" : undefined),
+      } as any).maxDepth,
     ).toBe(7);
 
     // An argv flag beats the runtime flag.
@@ -72,8 +75,9 @@ describe("resolveDelegationDepthConfig", () => {
     try {
       expect(
         resolveDelegationDepthConfig({
-          getFlag: (f) => (f === "subagent-max-depth" ? "7" : undefined),
-        }).maxDepth,
+          getFlag: (f: string) =>
+            f === "subagent-max-depth" ? "7" : undefined,
+        } as any).maxDepth,
       ).toBe(9);
     } finally {
       process.argv.pop();
@@ -84,7 +88,9 @@ describe("resolveDelegationDepthConfig", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       process.env.PI_SUBAGENT_DEPTH = "   ";
-      const cfg = resolveDelegationDepthConfig({ getFlag: () => undefined });
+      const cfg = resolveDelegationDepthConfig({
+        getFlag: () => undefined,
+      } as any);
       expect(cfg.currentDepth).toBe(0);
       expect(warn).not.toHaveBeenCalled();
     } finally {
@@ -97,7 +103,9 @@ describe("resolveDelegationDepthConfig", () => {
     try {
       process.env.PI_SUBAGENT_MAX_DEPTH = "lots";
       process.env.PI_SUBAGENT_PREVENT_CYCLES = "false";
-      const cfg = resolveDelegationDepthConfig({ getFlag: () => undefined });
+      const cfg = resolveDelegationDepthConfig({
+        getFlag: () => undefined,
+      } as any);
       expect(cfg.maxDepth).toBe(3); // invalid -> default
       expect(cfg.preventCycles).toBe(false);
       expect(warn).toHaveBeenCalled();

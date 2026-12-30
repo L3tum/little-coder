@@ -1,5 +1,5 @@
-import { readdirSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { opendir } from "node:fs/promises";
+import { spawn } from "node:child_process";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type {
   AutocompleteItem,
@@ -8,8 +8,8 @@ import type {
 } from "@earendil-works/pi-tui";
 import {
   matchHistoryEntries,
-  readGlobalShellHistory,
-  readProjectHistory,
+  readGlobalShellHistoryAsync,
+  readProjectHistoryAsync,
 } from "./history.ts";
 import type { ExtendedCompletionItem, GhostSuggestion } from "./types.ts";
 
@@ -61,6 +61,75 @@ const GIT_SUBCOMMANDS = [
   "tag",
   "worktree",
 ];
+
+const GIT_REFS_TTL_MS = 3000;
+const PATH_SUGGESTION_TTL_MS = 1000;
+const PATH_CACHE_MAX_ENTRIES = 5000;
+const COMPLETION_CACHE_MAX_CWDS = 8;
+const GIT_OUTPUT_MAX_CHARS = 256 * 1024;
+const GIT_TIMEOUT_MS = 250;
+
+interface GitRefsCacheEntry {
+  refs: string[];
+  timestamp: number;
+}
+interface PendingGitRefs {
+  promise: Promise<string[] | null>;
+  controller: AbortController;
+  consumers: number;
+  settled: boolean;
+}
+interface PathEntry {
+  name: string;
+  directory: boolean;
+}
+interface PathCacheEntry {
+  entries: PathEntry[];
+  timestamp: number;
+  truncated?: boolean;
+}
+interface PendingPathRead {
+  promise: Promise<PathEntry[]>;
+  consumers: number;
+  settled: boolean;
+  cancelled: boolean;
+}
+const gitRefsCache = new Map<string, GitRefsCacheEntry>();
+const gitRefsPending = new Map<string, PendingGitRefs>();
+const pathSuggestionCache = new Map<string, PathCacheEntry>();
+const pathPrefixCache = new Map<string, PathCacheEntry>();
+const pathReadsPending = new Map<string, PendingPathRead>();
+
+function setBoundedCache<V>(
+  cache: Map<string, V>,
+  key: string,
+  value: V,
+): void {
+  cache.set(key, value);
+  while (cache.size > COMPLETION_CACHE_MAX_CWDS) {
+    const oldest = cache.keys().next().value as string | undefined;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+}
+
+function awaitWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T | null> {
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const finish = (value: T | null): void => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    const onAbort = (): void => finish(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => finish(value),
+      () => finish(null),
+    );
+  });
+}
 
 function tokenizeBeforeCursor(text: string): string[] {
   const tokens: string[] = [];
@@ -236,62 +305,378 @@ function escapeShellPath(value: string): string {
   return value.replace(/([\\\s"'`$&|;<>()[\]{}?!*])/g, "\\$1");
 }
 
-function getPathSuggestions(
+function setPendingPathRead(dir: string, pending: PendingPathRead): void {
+  pathReadsPending.set(dir, pending);
+  while (pathReadsPending.size > COMPLETION_CACHE_MAX_CWDS) {
+    const oldestKey = pathReadsPending.keys().next().value as
+      string | undefined;
+    if (oldestKey === undefined) break;
+    const oldest = pathReadsPending.get(oldestKey);
+    if (oldest) oldest.cancelled = true;
+    pathReadsPending.delete(oldestKey);
+  }
+}
+
+function abandonPathRead(dir: string, pending: PendingPathRead): void {
+  pending.cancelled = true;
+  if (pathReadsPending.get(dir) === pending) pathReadsPending.delete(dir);
+}
+
+async function consumePathRead(
+  dir: string,
+  pending: PendingPathRead,
+  signal: AbortSignal,
+): Promise<PathEntry[] | null> {
+  if (pending.cancelled) {
+    abandonPathRead(dir, pending);
+    return null;
+  }
+  if (signal.aborted) {
+    if (pending.consumers === 0 && !pending.settled)
+      abandonPathRead(dir, pending);
+    return null;
+  }
+  pending.consumers++;
+  try {
+    return await awaitWithAbort(pending.promise, signal);
+  } finally {
+    pending.consumers--;
+    if (pending.consumers === 0 && !pending.settled) {
+      abandonPathRead(dir, pending);
+    }
+  }
+}
+
+function comparePathEntries(a: PathEntry, b: PathEntry): number {
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+/** Keep the lexicographically smallest `limit` entries with a max-heap. */
+function offerPathEntry(
+  heap: PathEntry[],
+  entry: PathEntry,
+  limit: number,
+): void {
+  if (heap.length < limit) {
+    heap.push(entry);
+    let index = heap.length - 1;
+    while (index > 0) {
+      const parent = (index - 1) >> 1;
+      if (comparePathEntries(heap[parent]!, entry) >= 0) break;
+      heap[index] = heap[parent]!;
+      index = parent;
+    }
+    heap[index] = entry;
+    return;
+  }
+  if (comparePathEntries(entry, heap[0]!) >= 0) return;
+  heap[0] = entry;
+  let index = 0;
+  for (;;) {
+    const left = index * 2 + 1;
+    if (left >= heap.length) break;
+    const right = left + 1;
+    const child =
+      right < heap.length && comparePathEntries(heap[right]!, heap[left]!) > 0
+        ? right
+        : left;
+    if (comparePathEntries(heap[child]!, entry) <= 0) break;
+    heap[index] = heap[child]!;
+    index = child;
+  }
+  heap[index] = entry;
+}
+
+function sortedPathHeap(heap: PathEntry[]): PathEntry[] {
+  return heap.slice().sort(comparePathEntries);
+}
+
+async function readPathEntries(
+  dir: string,
+  prefix: string,
+  signal: AbortSignal,
+): Promise<PathEntry[] | null> {
+  const pendingKey = `${dir}\0prefix:${prefix}`;
+  const prefixCached = pathPrefixCache.get(pendingKey);
+  if (
+    prefixCached &&
+    Date.now() - prefixCached.timestamp < PATH_SUGGESTION_TTL_MS
+  ) {
+    return prefixCached.entries;
+  }
+
+  const cached = pathSuggestionCache.get(dir);
+  if (cached && Date.now() - cached.timestamp < PATH_SUGGESTION_TTL_MS) {
+    const matches = cached.entries
+      .filter((entry) => entry.name.startsWith(prefix))
+      .slice(0, 100);
+    // A complete raw index is authoritative. For a truncated top-5000 index,
+    // 100 matches are sufficient; sparse prefixes need the exact scan below.
+    if (!cached.truncated || matches.length >= 100) {
+      setBoundedCache(pathPrefixCache, pendingKey, {
+        entries: matches,
+        timestamp: Date.now(),
+      });
+      return matches;
+    }
+  }
+
+  const existing = pathReadsPending.get(pendingKey);
+  if (existing) return consumePathRead(pendingKey, existing, signal);
+
+  const record: PendingPathRead = {
+    promise: Promise.resolve([]),
+    consumers: 0,
+    settled: false,
+    cancelled: false,
+  };
+  record.promise = (async (): Promise<PathEntry[]> => {
+    const directory = await opendir(dir);
+    const bounded: PathEntry[] = [];
+    const matches: PathEntry[] = [];
+    let rawCount = 0;
+    try {
+      for await (const entry of directory) {
+        if (record.cancelled) return [];
+        rawCount++;
+        const mapped = {
+          name: entry.name,
+          directory: entry.isDirectory(),
+        };
+        offerPathEntry(bounded, mapped, PATH_CACHE_MAX_ENTRIES);
+        if (entry.name.startsWith(prefix)) {
+          offerPathEntry(matches, mapped, 100);
+        }
+      }
+      const sortedBounded = sortedPathHeap(bounded);
+      const sortedMatches = sortedPathHeap(matches);
+      if (!record.cancelled && pathReadsPending.get(pendingKey) === record) {
+        setBoundedCache(pathSuggestionCache, dir, {
+          entries: sortedBounded,
+          timestamp: Date.now(),
+          truncated: rawCount > PATH_CACHE_MAX_ENTRIES,
+        });
+        setBoundedCache(pathPrefixCache, pendingKey, {
+          entries: sortedMatches,
+          timestamp: Date.now(),
+        });
+      }
+      return sortedMatches;
+    } finally {
+      await directory.close().catch(() => {});
+    }
+  })();
+  setPendingPathRead(pendingKey, record);
+  const cleanup = (): void => {
+    record.settled = true;
+    if (pathReadsPending.get(pendingKey) === record) {
+      pathReadsPending.delete(pendingKey);
+    }
+  };
+  record.promise.then(cleanup, cleanup);
+  return consumePathRead(pendingKey, record, signal);
+}
+
+function pathLowerBound(entries: PathEntry[], prefix: string): number {
+  let low = 0;
+  let high = entries.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (entries[middle]!.name < prefix) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+async function getPathSuggestions(
   token: string,
   cwd: string,
-): ExtendedCompletionItem[] {
-  if (!token) return [];
+  signal: AbortSignal,
+): Promise<ExtendedCompletionItem[]> {
+  if (!token || signal.aborted) return [];
   const { dir, prefix, displayPrefix } = pathBase(token, cwd);
+  const entries = await readPathEntries(dir, prefix, signal);
+  if (!entries || signal.aborted) return [];
 
-  try {
-    const entries = readdirSync(dir, { withFileTypes: true })
-      .filter((entry) => prefix.length === 0 || entry.name.startsWith(prefix))
-      .slice(0, 100);
-
-    return entries.map((entry) => {
-      const suffix = entry.isDirectory() ? "/" : "";
-      const label = `${displayPrefix}${entry.name}${suffix}`;
-      const replacement = `${displayPrefix}${escapeShellPath(entry.name)}${suffix}`;
-      return {
-        value: replacement,
-        label,
-        replacement,
-        startCol: 0,
-        endCol: 0,
-        source: "path",
-        score: 40 + (entry.isDirectory() ? 4 : 0),
-      } satisfies ExtendedCompletionItem;
+  const items: ExtendedCompletionItem[] = [];
+  const start = prefix ? pathLowerBound(entries, prefix) : 0;
+  for (
+    let index = start;
+    index < entries.length && items.length < 100;
+    index++
+  ) {
+    const entry = entries[index]!;
+    if (prefix && !entry.name.startsWith(prefix)) break;
+    const suffix = entry.directory ? "/" : "";
+    const label = `${displayPrefix}${entry.name}${suffix}`;
+    const replacement = `${displayPrefix}${escapeShellPath(entry.name)}${suffix}`;
+    items.push({
+      value: replacement,
+      label,
+      replacement,
+      startCol: 0,
+      endCol: 0,
+      source: "path",
+      score: 40 + (entry.directory ? 4 : 0),
     });
-  } catch {
-    // Missing or unreadable directories should only remove this completion source.
-    return [];
+  }
+  return items;
+}
+
+function runGitAsync(
+  args: string[],
+  cwd: string,
+  signal: AbortSignal,
+): Promise<string[] | null> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve(null);
+      return;
+    }
+    let proc: ReturnType<typeof spawn>;
+    try {
+      proc = spawn("git", args, {
+        cwd,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      resolve(null);
+      return;
+    }
+
+    let stdout = "";
+    let outputTruncated = false;
+    let settled = false;
+    const finish = (entries: string[] | null): void => {
+      if (settled) return;
+      settled = true;
+      if (timeoutId) clearTimeout(timeoutId);
+      signal.removeEventListener("abort", onAbort);
+      resolve(entries);
+    };
+    const kill = (): void => {
+      try {
+        proc.kill();
+      } catch {
+        // The process may have exited between the event and kill().
+      }
+    };
+    const onAbort = (): void => {
+      kill();
+      finish(null);
+    };
+
+    proc.stdout?.on("data", (data: Buffer | string) => {
+      if (outputTruncated) return;
+      const chunk = String(data);
+      const remaining = GIT_OUTPUT_MAX_CHARS - stdout.length;
+      if (chunk.length > remaining) {
+        outputTruncated = true;
+        stdout += chunk.slice(0, Math.max(0, remaining));
+      } else {
+        stdout += chunk;
+      }
+    });
+    proc.on("close", (code) => {
+      if (code !== 0) {
+        finish(null);
+        return;
+      }
+      const lines = stdout.split("\n");
+      if (outputTruncated && !stdout.endsWith("\n")) lines.pop();
+      finish(lines.map((line) => line.trim()).filter(Boolean));
+    });
+    proc.on("error", () => finish(null));
+    signal.addEventListener("abort", onAbort, { once: true });
+    const timeoutId = setTimeout(() => {
+      kill();
+      finish(null);
+    }, GIT_TIMEOUT_MS);
+    if (signal.aborted) onAbort();
+  });
+}
+
+async function getGitRefs(
+  cwd: string,
+  signal: AbortSignal,
+): Promise<string[] | null> {
+  if (signal.aborted) return null;
+  const cached = gitRefsCache.get(cwd);
+  if (cached && Date.now() - cached.timestamp < GIT_REFS_TTL_MS) {
+    return cached.refs;
+  }
+
+  let pending = gitRefsPending.get(cwd);
+  if (
+    pending &&
+    (pending.settled ||
+      (pending.controller.signal.aborted && pending.consumers === 0))
+  ) {
+    gitRefsPending.delete(cwd);
+    pending = undefined;
+  }
+  if (!pending) {
+    const controller = new AbortController();
+    const record: PendingGitRefs = {
+      promise: Promise.resolve([]),
+      controller,
+      consumers: 0,
+      settled: false,
+    };
+    const promise = (async (): Promise<string[] | null> => {
+      const [branches, tags] = await Promise.all([
+        runGitAsync(
+          ["branch", "--format=%(refname:short)"],
+          cwd,
+          controller.signal,
+        ),
+        runGitAsync(["tag", "--list"], cwd, controller.signal),
+      ]);
+      if (!branches || !tags || controller.signal.aborted) return null;
+      return [...new Set([...branches, ...tags])].slice(0, 500);
+    })();
+    record.promise = promise;
+    pending = record;
+    gitRefsPending.set(cwd, record);
+    promise.then(
+      () => {
+        record.settled = true;
+        if (gitRefsPending.get(cwd) === record) gitRefsPending.delete(cwd);
+      },
+      () => {
+        record.settled = true;
+        if (gitRefsPending.get(cwd) === record) gitRefsPending.delete(cwd);
+      },
+    );
+  }
+
+  const active = pending;
+  active.consumers++;
+  try {
+    const refs = await awaitWithAbort(active.promise, signal);
+    if (active.controller.signal.aborted) return null;
+    if (refs && !signal.aborted) {
+      setBoundedCache(gitRefsCache, cwd, {
+        refs,
+        timestamp: Date.now(),
+      });
+    }
+    return refs;
+  } finally {
+    active.consumers--;
+    if (active.consumers === 0 && !active.settled) {
+      active.controller.abort();
+    }
   }
 }
 
-function runGit(args: string[], cwd: string): string[] {
-  try {
-    const result = spawnSync("git", args, {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    if (result.status !== 0 || !result.stdout) return [];
-    return result.stdout
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean);
-  } catch {
-    // Git-aware completions are optional and should not break the main completion flow.
-    return [];
-  }
-}
-
-function getGitSuggestions(
+async function getGitSuggestions(
   ctx: TokenContext,
   cwd: string,
-): ExtendedCompletionItem[] {
+  signal: AbortSignal,
+): Promise<ExtendedCompletionItem[]> {
   const tokens = ctx.previousTokens;
-  if (tokens[0] !== "git") return [];
+  if (tokens[0] !== "git" || signal.aborted) return [];
 
   if (ctx.tokenIndex <= 1) {
     return GIT_SUBCOMMANDS.filter((command) =>
@@ -322,12 +707,9 @@ function getGitSuggestions(
     return [];
   }
 
-  const refs = [
-    ...runGit(["branch", "--format=%(refname:short)"], cwd),
-    ...runGit(["tag", "--list"], cwd),
-  ];
-
-  return [...new Set(refs)]
+  const refs = await getGitRefs(cwd, signal);
+  if (!refs || signal.aborted) return [];
+  return refs
     .filter((ref) => ref.startsWith(ctx.token))
     .slice(0, 100)
     .map((ref) => ({
@@ -427,8 +809,9 @@ export class BashCompletionEngine {
     shellPath: string,
     signal: AbortSignal,
   ): Promise<GhostSuggestion | null> {
-    void signal;
-    const projectHistoryEntries = readProjectHistory(cwd);
+    if (signal.aborted) return null;
+    const projectHistoryEntries = await readProjectHistoryAsync(cwd, signal);
+    if (signal.aborted) return null;
 
     if (line.trim().length === 0) {
       const prefix = line;
@@ -460,18 +843,20 @@ export class BashCompletionEngine {
     }
 
     if (ctx.tokenIndex === 0) {
-      return this.getCommandPositionGhostSuggestion(
-        line,
-        readGlobalShellHistory(shellPath),
+      const globalEntries = await readGlobalShellHistoryAsync(
+        shellPath,
+        signal,
       );
+      if (signal.aborted) return null;
+      return this.getCommandPositionGhostSuggestion(line, globalEntries);
     }
 
-    const deterministic = this.getDeterministicInlineSuggestions(ctx, cwd);
-    const globalHistory = matchHistoryEntries(
-      readGlobalShellHistory(shellPath),
-      line,
-      5,
-    );
+    const [deterministic, globalEntries] = await Promise.all([
+      this.getDeterministicInlineSuggestions(ctx, cwd, signal),
+      readGlobalShellHistoryAsync(shellPath, signal),
+    ]);
+    if (signal.aborted) return null;
+    const globalHistory = matchHistoryEntries(globalEntries, line, 5);
     const ranked = boostValidatedItemsFromGlobalHistory(
       line,
       uniqueByReplacement(deterministic),
@@ -506,23 +891,20 @@ export class BashCompletionEngine {
     return getCuratedCommandFallback(line);
   }
 
-  private getDeterministicInlineSuggestions(
+  private async getDeterministicInlineSuggestions(
     ctx: TokenContext,
     cwd: string,
-  ): ExtendedCompletionItem[] {
-    const items: ExtendedCompletionItem[] = [];
-    items.push(
-      ...withRange(getGitSuggestions(ctx, cwd), ctx.tokenStart, ctx.tokenEnd),
-    );
-    items.push(
-      ...withRange(
-        getPathSuggestions(ctx.token, cwd),
-        ctx.tokenStart,
-        ctx.tokenEnd,
-      ),
-    );
-
-    return uniqueByReplacement(items);
+    signal: AbortSignal,
+  ): Promise<ExtendedCompletionItem[]> {
+    const [gitItems, pathItems] = await Promise.all([
+      getGitSuggestions(ctx, cwd, signal),
+      getPathSuggestions(ctx.token, cwd, signal),
+    ]);
+    if (signal.aborted) return [];
+    return uniqueByReplacement([
+      ...withRange(gitItems, ctx.tokenStart, ctx.tokenEnd),
+      ...withRange(pathItems, ctx.tokenStart, ctx.tokenEnd),
+    ]);
   }
 
   private buildInlineSuggestionValue(

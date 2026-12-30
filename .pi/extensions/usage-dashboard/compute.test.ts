@@ -1,4 +1,10 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -462,6 +468,25 @@ describe("computeInsights", () => {
     expect(computeInsights(raw, new Set()).insights).toEqual([]);
   });
 
+  it("falls back to sampled category weights when exact counters are absent", () => {
+    const raw: PeriodRawData = {
+      messages: [
+        rawMessage({
+          sessionId: "a",
+          cost: 1,
+          input: 200_000,
+          cacheRead: 200_000,
+        }),
+      ],
+      sessionCosts: new Map([["a", 1]]),
+      totalCost: 1,
+      messageCount: 1,
+    };
+    const insights = computeInsights(raw, new Set()).insights;
+    expect(insights).toHaveLength(2);
+    expect(insights.every((insight) => insight.percent === 100)).toBe(true);
+  });
+
   it("reports long-running sessions from the global classification", () => {
     const raw: PeriodRawData = {
       messages: [
@@ -612,7 +637,7 @@ describe("parseSessionFile", () => {
           timestamp: 9,
         },
       },
-    ]);
+    ] as any);
     const parsed = await parseSessionFile(path, new Set());
     expect(parsed!.messages).toHaveLength(1);
     expect(parsed!.messages[0]!.cost).toBe(0.02);
@@ -696,6 +721,147 @@ describe("parseSessionFile", () => {
     expect(parsed!.messages[0]!.timestamp).toBe(
       Date.parse("2024-01-02T03:04:05Z"),
     );
+  });
+
+  it("streams past oversized records and yields between JSONL records", async () => {
+    const session = JSON.stringify({ type: "session", id: "streamed" });
+    const message = (timestamp: number) =>
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "p",
+          model: "m",
+          usage: { input: 1, output: 2, cost: { total: 0.01 } },
+          timestamp,
+        },
+      });
+    const path = writeFile(
+      "streamed.jsonl",
+      [session, "x".repeat(5000), message(100), message(101)].join("\n"),
+    );
+
+    const parsed = await parseSessionFile(path, new Set(), undefined, {
+      maxLineChars: 1024,
+      yieldEvery: 1,
+    });
+    expect(parsed!.sessionId).toBe("streamed");
+    expect(parsed!.messages.map((message) => message.timestamp)).toEqual([
+      100, 101,
+    ]);
+  });
+
+  it("parses valid records beyond the soft line buffer cap", async () => {
+    const path = writeFile("large-valid.jsonl", [
+      { type: "session", id: "large-valid" },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "p",
+          model: "m",
+          content: [{ type: "text", text: "x".repeat(300_000) }],
+          usage: { input: 7, output: 2, cost: { total: 0.25 } },
+          timestamp: 123,
+        },
+      },
+    ]);
+    const parsed = await parseSessionFile(path, new Set(), undefined, {
+      maxLineChars: 1024,
+    });
+    expect(parsed!.messages).toHaveLength(1);
+    expect(parsed!.messages[0]).toMatchObject({ cost: 0.25, input: 7 });
+  });
+
+  it("caps materialized messages without dropping dedup commits", async () => {
+    const header = JSON.stringify({ type: "session", id: "capped" });
+    const message = (timestamp: number) =>
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "p",
+          model: "m",
+          usage: { input: 1, cost: { total: 1 } },
+          timestamp,
+        },
+      });
+    const path = writeFile(
+      "materialized-cap.jsonl",
+      [header, message(1), message(2), message(3)].join("\n"),
+    );
+    const seen = new Set<string>();
+    const parsed = await parseSessionFile(path, seen, undefined, {
+      maxMessages: 1,
+    });
+    expect(parsed!.messages).toHaveLength(1);
+    const duplicate = await parseSessionFile(path, seen);
+    expect(duplicate!.messages).toHaveLength(0);
+  });
+
+  it("deduplicates hashes evicted from the in-memory LRU", async () => {
+    const header = { type: "session", id: "overflow" };
+    const message = (timestamp: number) => ({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "p",
+        model: "m",
+        usage: { input: 1, cost: { total: 1 } },
+        timestamp,
+      },
+    });
+    const first = writeFile("overflow-first.jsonl", [
+      header,
+      message(1),
+      message(2),
+      message(3),
+    ]);
+    const seen = new Set<string>();
+    await parseSessionFile(first, seen, undefined, {
+      maxDedupHashes: 2,
+      maxMessages: 0,
+    });
+    const duplicate = writeFile("overflow-duplicate.jsonl", [
+      header,
+      message(1),
+    ]);
+    const parsed = await parseSessionFile(duplicate, seen, undefined, {
+      maxDedupHashes: 2,
+    });
+    expect(parsed!.messages).toHaveLength(0);
+  });
+
+  it("does not poison global dedup hashes when a file is rejected", async () => {
+    const message = (timestamp: number) => ({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "p",
+        model: "m",
+        usage: { input: 1, output: 2, cost: { total: 0.01 } },
+        timestamp,
+      },
+    });
+    const rejected = writeFile("rejected.jsonl", [
+      message(100),
+      message(101),
+      { type: "session", id: "late" },
+    ]);
+    const accepted = writeFile("accepted.jsonl", [
+      { type: "session", id: "accepted" },
+      message(100),
+      message(101),
+    ]);
+    const seen = new Set<string>();
+
+    expect(
+      await parseSessionFile(rejected, seen, undefined, {
+        maxPendingMessages: 1,
+      }),
+    ).toBeNull();
+    const parsed = await parseSessionFile(accepted, seen);
+    expect(parsed!.messages).toHaveLength(2);
   });
 });
 
@@ -794,5 +960,301 @@ describe("collectUsageData", () => {
     expect(data!.allTime.totals.cost).toBeCloseTo(0.15);
     expect(data!.lastWeek.providers.has("openai")).toBe(true);
     expect(data!.today.providers.has("anthropic")).toBe(true);
+  });
+
+  it("keeps exact aggregates while capping insight messages and yielding", async () => {
+    const count = 505;
+    const now = Date.now();
+    const lines: object[] = [{ type: "session", id: "bulk" }];
+    for (let i = 0; i < count; i++) {
+      lines.push({
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "p",
+          model: "m",
+          usage: {
+            input: 1,
+            output: 2,
+            cacheRead: 4,
+            cacheWrite: 3,
+            cost: { total: 0.01 },
+          },
+          timestamp: now + i,
+        },
+      });
+    }
+    writeSession("bulk.jsonl", lines);
+
+    const data = await collectUsageData(undefined, {
+      rawMessageCapPerPeriod: 2,
+      yieldEvery: 1,
+    });
+    expect(data).not.toBeNull();
+    expect(data!.allTime.totals.messages).toBe(count);
+    expect(data!.allTime.totals.sessions).toBe(1);
+    expect(data!.allTime.totals.cost).toBeCloseTo(count * 0.01);
+    expect(data!.allTime.totals.tokens).toEqual({
+      total: count * 6,
+      input: count,
+      output: count * 2,
+      cacheRead: count * 4,
+      cacheWrite: count * 3,
+    });
+    expect(data!.allTime.providers.get("p")!.models.get("m")!.messages).toBe(
+      count,
+    );
+  });
+
+  it("accepts late session headers independently of the insight cap", async () => {
+    const now = Date.now();
+    const message = (index: number) => ({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "p",
+        model: "m",
+        usage: { input: 1, output: 1, cost: { total: 0.1 } },
+        timestamp: now + index,
+      },
+    });
+    writeSession("late-header.jsonl", [
+      message(0),
+      message(1),
+      message(2),
+      { type: "session", id: "late" },
+    ]);
+
+    const data = await collectUsageData(undefined, {
+      rawMessageCapPerPeriod: 2,
+    });
+    expect(data!.allTime.totals.messages).toBe(3);
+    expect(data!.allTime.totals.sessions).toBe(1);
+    expect(data!.allTime.totals.cost).toBeCloseTo(0.3);
+  });
+
+  it("uses exact category weights when the insight sample is capped", async () => {
+    const now = Date.now();
+    writeSession("exact-categories.jsonl", [
+      { type: "session", id: "exact" },
+      ...[1, 100].map((cost, index) => ({
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "p",
+          model: "m",
+          usage: {
+            input: 200_000,
+            cost: { total: cost },
+          },
+          timestamp: now + index,
+        },
+      })),
+    ]);
+
+    const data = await collectUsageData(undefined, {
+      rawMessageCapPerPeriod: 1,
+    });
+    const insights = data!.allTime.insights.insights;
+    expect(
+      insights.find((insight) => insight.headline.includes("150k context"))
+        ?.percent,
+    ).toBeCloseTo(100);
+    expect(
+      insights.find((insight) => insight.headline.includes("100k-token"))
+        ?.percent,
+    ).toBeCloseTo(100);
+  });
+
+  it("uses exact long-session cost with capped insight samples", async () => {
+    const now = Date.now();
+    writeSession("long-exact.jsonl", [
+      { type: "session", id: "long-exact" },
+      ...[1, 100].map((cost, index) => ({
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "p",
+          model: "m",
+          usage: { input: 1, cost: { total: cost } },
+          timestamp: now + index * (8 * 60 * 60 * 1000 + 1),
+        },
+      })),
+    ]);
+
+    const data = await collectUsageData(undefined, {
+      rawMessageCapPerPeriod: 1,
+    });
+    expect(
+      data!.allTime.insights.insights.find((insight) =>
+        insight.headline.includes("8+ hours"),
+      )?.percent,
+    ).toBeCloseTo(100);
+  });
+
+  it("counts each session in a multi-header JSONL file", async () => {
+    const message = (id: string, cost: number) => ({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "p",
+        model: "m",
+        usage: { input: 1, cost: { total: cost } },
+        timestamp: Date.now() + (id === "A" ? 0 : 1),
+      },
+      sessionId: id,
+    });
+    writeSession("multi-header.jsonl", [
+      { type: "session", id: "A" },
+      message("A", 1),
+      { type: "session", id: "B" },
+      message("B", 2),
+    ]);
+    const data = await collectUsageData();
+    expect(data!.allTime.totals.sessions).toBe(2);
+    expect(data!.allTime.totals.messages).toBe(2);
+    expect(data!.allTime.totals.cost).toBe(3);
+  });
+
+  it("closes file-local dedup overflow stores after collection", async () => {
+    const overflowDirs = () =>
+      readdirSync(tmpdir()).filter((name) =>
+        name.startsWith("little-coder-usage-hashes-"),
+      );
+    const before = new Set(overflowDirs());
+    const header = { type: "session", id: "overflow-cleanup" };
+    const message = (timestamp: number) => ({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "p",
+        model: "m",
+        usage: { input: 1, cost: { total: 1 } },
+        timestamp,
+      },
+    });
+    writeSession("overflow-a.jsonl", [
+      header,
+      message(1),
+      message(2),
+      message(3),
+    ]);
+    writeSession("overflow-b.jsonl", [
+      header,
+      message(4),
+      message(5),
+      message(6),
+    ]);
+    await collectUsageData(undefined, { maxDedupHashes: 2 });
+    expect(overflowDirs().filter((name) => !before.has(name))).toEqual([]);
+  });
+
+  it("returns null when aborted during collection", async () => {
+    writeSession("abort-final.jsonl", [
+      { type: "session", id: "abort-final" },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "p",
+          model: "m",
+          usage: { input: 1, cost: { total: 1 } },
+          timestamp: Date.now(),
+        },
+      },
+    ]);
+    const controller = new AbortController();
+    const pending = collectUsageData(controller.signal, { yieldEvery: 1 });
+    controller.abort();
+    expect(await pending).toBeNull();
+  });
+
+  it("rejects late-header files that exceed the pending byte budget", async () => {
+    const header = JSON.stringify({ type: "session", id: "late-bytes" });
+    const message = JSON.stringify({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "p",
+        model: "m",
+        usage: { input: 1, cost: { total: 1 } },
+        timestamp: Date.now(),
+      },
+    });
+    mkdirSync(join(dir, "sessions"), { recursive: true });
+    writeFileSync(
+      join(dir, "sessions", "late-bytes.jsonl"),
+      `${message}\n${header}\n`,
+    );
+    const data = await collectUsageData(undefined, { maxPendingBytes: 1 });
+    expect(data!.allTime.totals.messages).toBe(0);
+  });
+
+  it("forwards the pending cap and normalizes non-finite stream options", async () => {
+    const now = Date.now();
+    const message = (timestamp: number) => ({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "p",
+        model: "m",
+        usage: { input: 1, cost: { total: 1 } },
+        timestamp,
+      },
+    });
+    writeSession("pending-cap.jsonl", [
+      message(now),
+      message(now + 1),
+      { type: "session", id: "pending" },
+    ]);
+    const limited = await collectUsageData(undefined, {
+      maxPendingMessages: 1,
+    });
+    expect(limited!.allTime.totals.messages).toBe(0);
+    rmSync(join(dir, "sessions", "pending-cap.jsonl"));
+
+    writeSession("non-finite.jsonl", [
+      { type: "session", id: "finite" },
+      message(now + 2),
+    ]);
+    const normalized = await collectUsageData(undefined, {
+      maxLineChars: Number.POSITIVE_INFINITY,
+      yieldEvery: Number.NaN,
+      maxPendingMessages: Number.POSITIVE_INFINITY,
+    });
+    expect(normalized!.allTime.totals.messages).toBe(1);
+  });
+
+  it("uses exact cost denominators with capped insight samples", async () => {
+    const now = Date.now();
+    const costs = [1, 100, 100, 100, 100, 100];
+    for (const [index, cost] of costs.entries()) {
+      writeSession(`concentration-${index}.jsonl`, [
+        { type: "session", id: `session-${index}` },
+        {
+          type: "message",
+          message: {
+            role: "assistant",
+            provider: "p",
+            model: "m",
+            usage: { input: 1, cost: { total: cost } },
+            timestamp: now + index,
+          },
+        },
+      ]);
+    }
+
+    const data = await collectUsageData(undefined, {
+      rawMessageCapPerPeriod: 1,
+    });
+    expect(data!.allTime.totals.cost).toBeCloseTo(501);
+    const top = data!.allTime.insights.insights.find((insight) =>
+      insight.headline.includes("top 5 sessions"),
+    );
+    expect(top).toBeDefined();
+    expect(top!.percent).toBeCloseTo((500 / 501) * 100, 5);
+    for (const insight of data!.allTime.insights.insights) {
+      expect(insight.percent).toBeLessThanOrEqual(100);
+    }
   });
 });

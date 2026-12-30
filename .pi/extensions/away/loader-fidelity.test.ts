@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+// @ts-expect-error -- untyped JavaScript test fixture
 import { discoverAndLoadExtensions } from "../../../node_modules/@earendil-works/pi-coding-agent/dist/bundle/index.js";
 import {
   readDangerousCall,
@@ -82,13 +83,13 @@ describe("/away through the real pi loader", () => {
       agentDir,
     );
     expect(loaded.errors).toEqual([]);
-    const awayExtension = loaded.extensions.find((extension) =>
+    const awayExtension = loaded.extensions.find((extension: any) =>
       extension.path.split(/[\\/]/).includes("away"),
     );
-    const gateExtension = loaded.extensions.find((extension) =>
+    const gateExtension = loaded.extensions.find((extension: any) =>
       extension.path.split(/[\\/]/).includes("permission-gate"),
     );
-    const securityExtension = loaded.extensions.find((extension) =>
+    const securityExtension = loaded.extensions.find((extension: any) =>
       extension.path.split(/[\\/]/).includes("security"),
     );
     expect(awayExtension).toBeDefined();

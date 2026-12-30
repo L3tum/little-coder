@@ -15,16 +15,205 @@ function looksLikeExplicitRelativePath(value) {
   );
 }
 
+function hasParentSegment(value) {
+  return value.split(/[\\/]/).includes("..");
+}
+
+function isInside(root, candidate) {
+  const rel = path.relative(root, candidate);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
+}
+
+function findPackageRoot(filePath) {
+  let current;
+  try {
+    current =
+      fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()
+        ? filePath
+        : path.dirname(filePath);
+  } catch {
+    current = path.dirname(filePath);
+  }
+  for (;;) {
+    try {
+      if (fs.existsSync(path.join(current, "package.json"))) return current;
+    } catch {
+      return null;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function isAbsoluteResource(value) {
+  return (
+    path.isAbsolute(value) ||
+    path.win32.isAbsolute(value) ||
+    value.startsWith("/") ||
+    value.startsWith("\\")
+  );
+}
+
+function containedExistingResourcePath(candidate, root) {
+  try {
+    if (!fs.existsSync(candidate)) return null;
+    const rootReal = fs.realpathSync(root);
+    const candidateReal = fs.realpathSync(candidate);
+    return isInside(rootReal, candidateReal) ? candidateReal : null;
+  } catch {
+    return null;
+  }
+}
+
+function readJsonResource(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve an extension file or directory entry without allowing a manifest
+ * or symlink to escape its declaring package. When packageRoot is omitted,
+ * a directory is its own boundary and a file uses its parent.
+ */
+export function resolveExtensionEntry(resourcePath, packageRoot) {
+  let resourceDir = null;
+  try {
+    if (!fs.existsSync(resourcePath)) return null;
+    const root =
+      packageRoot ??
+      (fs.statSync(resourcePath).isDirectory()
+        ? resourcePath
+        : path.dirname(resourcePath));
+    const rootReal = fs.realpathSync(root);
+    const resourceReal = containedExistingResourcePath(resourcePath, rootReal);
+    if (!resourceReal) return null;
+    if (!fs.statSync(resourceReal).isDirectory()) return resourceReal;
+
+    resourceDir = resourceReal;
+    let rejectedEntry = false;
+    for (const name of ["index.ts", "index.js", "index.mjs", "index.cjs"]) {
+      const candidate = path.join(resourceDir, name);
+      if (!fs.existsSync(candidate)) continue;
+      const canonical = containedExistingResourcePath(candidate, rootReal);
+      if (canonical && fs.statSync(canonical).isFile()) return canonical;
+      rejectedEntry = true;
+    }
+
+    const pkgPath = path.join(resourceDir, "package.json");
+    if (fs.existsSync(pkgPath)) {
+      const canonicalPkg = containedExistingResourcePath(pkgPath, rootReal);
+      if (!canonicalPkg) {
+        rejectedEntry = true;
+      } else {
+        const pkg = readJsonResource(canonicalPkg);
+        if (typeof pkg?.main === "string") {
+          if (
+            pkg.main.length === 0 ||
+            isAbsoluteResource(pkg.main) ||
+            hasParentSegment(pkg.main)
+          ) {
+            return null;
+          }
+          const mainPath = path.resolve(resourceDir, pkg.main);
+          if (fs.existsSync(mainPath)) {
+            const canonicalMain = containedExistingResourcePath(
+              mainPath,
+              rootReal,
+            );
+            if (!canonicalMain || !fs.statSync(canonicalMain).isFile()) {
+              return null;
+            }
+            return canonicalMain;
+          }
+        }
+      }
+    }
+
+    const codeFiles = fs
+      .readdirSync(resourceDir)
+      .filter((name) => /\.(?:[cm]?js|ts)$/.test(name))
+      .filter((name) => !name.endsWith(".d.ts"))
+      .sort();
+    const safeCodeFiles = [];
+    for (const name of codeFiles) {
+      const candidate = path.join(resourceDir, name);
+      const canonical = containedExistingResourcePath(candidate, rootReal);
+      if (canonical && fs.statSync(canonical).isFile()) {
+        safeCodeFiles.push(canonical);
+      } else {
+        rejectedEntry = true;
+      }
+    }
+    if (safeCodeFiles.length === 1) return safeCodeFiles[0];
+    if (rejectedEntry) return null;
+    return resourceDir;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Canonicalize an inherited extension path without changing package-source
+ * specifiers. Absolute paths remain supported for launcher-generated argv;
+ * relative parent escapes are refused when the cwd declares a package.
+ */
+function canonicalExtensionPath(requestedPath, originalValue) {
+  const absolute = path.resolve(requestedPath);
+  let canonical;
+  try {
+    canonical = fs.realpathSync(absolute);
+  } catch {
+    canonical = absolute;
+  }
+
+  if (!path.isAbsolute(originalValue) && hasParentSegment(originalValue)) {
+    // A relative parent segment is never a contained package resource, even
+    // when normalization would happen to land back inside the package.
+    if (findPackageRoot(process.cwd())) return null;
+  }
+
+  const declaringRoot = findPackageRoot(absolute);
+  if (declaringRoot) {
+    try {
+      if (!isInside(fs.realpathSync(declaringRoot), canonical)) return null;
+    } catch {
+      return null;
+    }
+  }
+  if (fs.existsSync(absolute)) {
+    // The root fallback is intentionally permissive only when no declaring
+    // package can be identified; explicit package roots remain strict.
+    return resolveExtensionEntry(
+      absolute,
+      declaringRoot ?? path.parse(absolute).root,
+    );
+  }
+  return canonical;
+}
+
 function resolvePathArg(value, options = {}) {
-  const { allowPackageSource = false, alwaysResolveRelative = false } = options;
+  const {
+    allowPackageSource = false,
+    alwaysResolveRelative = false,
+    extensionResource = false,
+  } = options;
   if (!value) return value;
   if (
     allowPackageSource &&
     (value.startsWith("npm:") || value.startsWith("git:"))
   )
     return value;
-  if (value.startsWith("~/")) return path.join(os.homedir(), value.slice(2));
-  if (path.isAbsolute(value)) return value;
+  if (value.startsWith("~/")) value = path.join(os.homedir(), value.slice(2));
+  const finishResolved = (resolved) =>
+    extensionResource ? canonicalExtensionPath(resolved, value) : resolved;
+  if (path.isAbsolute(value)) return finishResolved(value);
 
   const resolved = path.resolve(process.cwd(), value);
   if (
@@ -33,7 +222,7 @@ function resolvePathArg(value, options = {}) {
     path.extname(value) !== "" ||
     fs.existsSync(resolved)
   ) {
-    return resolved;
+    return finishResolved(resolved);
   }
   return value;
 }
@@ -131,10 +320,11 @@ export function parseInheritedCliArgs(argv) {
     if (flagName === "--extension" || flagName === "-e") {
       const [value, skip] = getValue();
       if (value !== undefined) {
-        extensionArgs.push(
-          flagName,
-          resolvePathArg(value, { allowPackageSource: true }),
-        );
+        const resolved = resolvePathArg(value, {
+          allowPackageSource: true,
+          extensionResource: true,
+        });
+        if (resolved !== null) extensionArgs.push(flagName, resolved);
       }
       i += skip;
       continue;

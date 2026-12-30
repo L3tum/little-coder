@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -40,14 +41,16 @@ function getCloseExitCode(
 function getShellInitScript(shellName: string): string {
   if (shellName.includes("fish")) {
     return `
+function __pi_source
+  source $argv[1]
+end
 function __pi_eval
-  set -l __pi_id $argv[1]
   set -l __pi_file $argv[2]
-  echo "${COMMAND_START_SENTINEL}:$__pi_id:$PWD"
-  source $__pi_file
+  echo "${COMMAND_START_SENTINEL}:$argv[1]:$PWD"
+  __pi_source $__pi_file
   set -l __pi_status $status
   rm -f $__pi_file
-  echo "${COMMAND_DONE_SENTINEL}:$__pi_id:$__pi_status:$PWD"
+  echo "${COMMAND_DONE_SENTINEL}:$argv[1]:$__pi_status:$PWD:$argv[3]"
 end
 echo "${READY_SENTINEL}:$PWD"
 `;
@@ -55,28 +58,32 @@ echo "${READY_SENTINEL}:$PWD"
 
   if (shellName.includes("bash")) {
     return `
+__pi_source() {
+  source "$1"
+}
 __pi_eval() {
-  local __pi_id="$1"
   local __pi_file="$2"
-  printf '%s:%s:%s\n' '${COMMAND_START_SENTINEL}' "$__pi_id" "$PWD"
-  source "$__pi_file"
+  printf '%s:%s:%s\n' '${COMMAND_START_SENTINEL}' "$1" "$PWD"
+  __pi_source "$__pi_file"
   local __pi_status=$?
   rm -f "$__pi_file"
-  printf '%s:%s:%s:%s\n' '${COMMAND_DONE_SENTINEL}' "$__pi_id" "$__pi_status" "$PWD"
+  printf '%s:%s:%s:%s:%s\n' '${COMMAND_DONE_SENTINEL}' "$1" "$__pi_status" "$PWD" "$3"
 }
 printf '%s:%s\n' '${READY_SENTINEL}' "$PWD"
 `;
   }
 
   return `
+function __pi_source() {
+  builtin source "$1"
+}
 function __pi_eval() {
-  local __pi_id="$1"
   local __pi_file="$2"
-  print -r -- "${COMMAND_START_SENTINEL}:$__pi_id:$PWD"
-  builtin source "$__pi_file"
+  print -r -- "${COMMAND_START_SENTINEL}:$1:$PWD"
+  __pi_source "$__pi_file"
   local __pi_status=$?
   rm -f "$__pi_file"
-  print -r -- "${COMMAND_DONE_SENTINEL}:$__pi_id:$__pi_status:$PWD"
+  print -r -- "${COMMAND_DONE_SENTINEL}:$1:$__pi_status:$PWD:$3"
 }
 print -r -- "${READY_SENTINEL}:$PWD"
 `;
@@ -94,9 +101,12 @@ export class ManagedBashSession {
   private buffer = "";
   private commandCounter = 0;
   private currentCommandId: string | null = null;
+  private currentCommandNonce: string | null = null;
   private readyPromise: Promise<void> | null = null;
   private readyResolve: (() => void) | null = null;
   private readyReject: ((error: Error) => void) | null = null;
+  private commandDoneResolve: (() => void) | null = null;
+  private commandDoneReject: ((error: Error) => void) | null = null;
   private disposed = false;
   readonly state: BashSessionState;
 
@@ -147,10 +157,14 @@ export class ManagedBashSession {
     this.process.stdout.on("data", (chunk) => this.handleChunk(String(chunk)));
     this.process.stderr.on("data", (chunk) => this.handleChunk(String(chunk)));
     this.process.on("error", (error) => {
-      if (!this.state.ready) {
-        this.readyReject?.(
-          error instanceof Error ? error : new Error(String(error)),
-        );
+      const normalized =
+        error instanceof Error ? error : new Error(String(error));
+      if (!this.state.ready) this.readyReject?.(normalized);
+      if (this.currentCommandId) {
+        this.commandDoneReject?.(normalized);
+        this.commandDoneResolve = null;
+        this.commandDoneReject = null;
+        this.currentCommandNonce = null;
       }
     });
     this.process.on("close", (code, signal) => {
@@ -162,6 +176,14 @@ export class ManagedBashSession {
       }
 
       if (this.currentCommandId) {
+        this.commandDoneReject?.(
+          new Error(
+            `Shell exited before command completion (exit ${exitCode})`,
+          ),
+        );
+        this.commandDoneResolve = null;
+        this.commandDoneReject = null;
+        this.currentCommandNonce = null;
         this.transcript.finishCommand(this.currentCommandId, exitCode);
         this.state.lastExitCode = exitCode;
         this.currentCommandId = null;
@@ -200,10 +222,26 @@ export class ManagedBashSession {
     );
 
     this.currentCommandId = id;
+    const nonce = randomBytes(16).toString("hex");
+    this.currentCommandNonce = nonce;
     this.state.running = true;
     this.transcript.startCommand(id, command, this.state.cwd);
     this.onStateChange();
-    this.sendRaw(`__pi_eval ${quoteShellArg(id)} ${quoteShellArg(filePath)}\n`);
+    const done = new Promise<void>((resolve, reject) => {
+      this.commandDoneResolve = resolve;
+      this.commandDoneReject = reject;
+    });
+    try {
+      this.sendRaw(
+        `__pi_eval ${quoteShellArg(id)} ${quoteShellArg(filePath)} ${quoteShellArg(nonce)}\n`,
+      );
+    } catch (error) {
+      this.commandDoneResolve = null;
+      this.commandDoneReject = null;
+      this.currentCommandNonce = null;
+      throw error;
+    }
+    await done;
   }
 
   interrupt(): void {
@@ -218,6 +256,10 @@ export class ManagedBashSession {
 
   dispose(): void {
     this.disposed = true;
+    this.commandDoneReject?.(new Error("Shell session disposed"));
+    this.commandDoneResolve = null;
+    this.commandDoneReject = null;
+    this.currentCommandNonce = null;
     this.readyPromise = null;
     this.readyResolve = null;
     this.readyReject = null;
@@ -261,6 +303,7 @@ export class ManagedBashSession {
 
       if (line.startsWith(`${COMMAND_START_SENTINEL}:`)) {
         const [, id, cwd] = line.split(":");
+        if (!id || id !== this.currentCommandId) continue;
         if (cwd) this.state.cwd = cwd;
         this.currentCommandId = id ?? this.currentCommandId;
         this.onStateChange();
@@ -268,7 +311,17 @@ export class ManagedBashSession {
       }
 
       if (line.startsWith(`${COMMAND_DONE_SENTINEL}:`)) {
-        const [, id, exitCodeText, cwd] = line.split(":");
+        const match = line.match(
+          /^__PI_CMD_DONE__:([^:]+):(\d+):(.*):([a-f0-9]+)$/,
+        );
+        if (!match) continue;
+        const [, id, exitCodeText, cwd, nonce] = match;
+        if (
+          id !== this.currentCommandId ||
+          nonce !== this.currentCommandNonce
+        ) {
+          continue;
+        }
         const exitCode = Number.parseInt(exitCodeText ?? "1", 10);
         this.state.running = false;
         this.state.lastExitCode = Number.isFinite(exitCode) ? exitCode : 1;
@@ -278,10 +331,22 @@ export class ManagedBashSession {
           const snapshot = this.transcript.getSnapshot();
           const command = snapshot.commands.find((entry) => entry.id === id);
           if (command && this.state.lastExitCode === 0) {
-            this.onCommandSuccess(command.command, this.state.cwd);
+            try {
+              this.onCommandSuccess(command.command, this.state.cwd);
+            } catch (error) {
+              console.debug(
+                "[powerline-footer] Bash success callback failed:",
+                error,
+              );
+            }
           }
         }
         this.currentCommandId = null;
+        this.currentCommandNonce = null;
+        const resolve = this.commandDoneResolve;
+        this.commandDoneResolve = null;
+        this.commandDoneReject = null;
+        resolve?.();
         this.onStateChange();
         continue;
       }

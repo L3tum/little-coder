@@ -45,12 +45,43 @@ export const RALPH_THREAD_TAIL_CHARS = 8000;
 export function tailText(
   text: string,
   chars = RALPH_THREAD_TAIL_CHARS,
+  omittedChars = 0,
+  omittedUnit: "chars" | "bytes" = "chars",
 ): string {
   const trimmed = text.trimEnd();
-  if (trimmed.length <= chars) return trimmed;
-  return `…[truncated ${trimmed.length - chars} chars]…\n${trimmed.slice(
-    -chars,
-  )}`;
+  if (chars <= 0) {
+    const omitted =
+      omittedChars +
+      (omittedUnit === "bytes"
+        ? Buffer.byteLength(trimmed, "utf8")
+        : trimmed.length);
+    if (omitted <= 0) return "";
+    return `…[truncated ${omitted} ${omittedUnit}]…`;
+  }
+  let suffixStart = Math.max(0, trimmed.length - chars);
+  const first = trimmed.charCodeAt(suffixStart);
+  const previous = trimmed.charCodeAt(suffixStart - 1);
+  if (
+    suffixStart > 0 &&
+    first >= 0xdc00 &&
+    first <= 0xdfff &&
+    previous >= 0xd800 &&
+    previous <= 0xdbff
+  ) {
+    suffixStart++;
+  }
+  const suffix = trimmed.slice(suffixStart);
+  if (omittedUnit === "bytes") {
+    const omitted =
+      omittedChars +
+      Buffer.byteLength(trimmed, "utf8") -
+      Buffer.byteLength(suffix, "utf8");
+    if (omitted <= 0) return trimmed;
+    return `…[truncated ${omitted} bytes]…\n${suffix}`;
+  }
+  const omitted = omittedChars + suffixStart;
+  if (omitted <= 0) return trimmed;
+  return `…[truncated ${omitted} chars]…\n${suffix}`;
 }
 
 export type RalphCommand = "ralph-research" | "ralph-implement";

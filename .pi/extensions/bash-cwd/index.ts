@@ -39,6 +39,7 @@ import {
   updateGlobalSettings,
 } from "../_shared/little-coder-settings.mjs";
 import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
+import { canonicalizePath } from "../_shared/security-policy.mjs";
 
 const BASH_UPDATE_THROTTLE_MS = 100;
 
@@ -51,17 +52,47 @@ interface BashArgs {
 }
 
 export function isWithinDirectory(root: string, target: string): boolean {
-  const rel = relative(resolve(root), resolve(target));
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  try {
+    // canonicalizePath resolves symlinks component-by-component. In
+    // particular, `link/..` must not be collapsed lexically before the link
+    // is followed.
+    const canonicalRoot = canonicalizePath(process.cwd(), root);
+    const canonicalTarget = canonicalizePath(process.cwd(), target);
+    const rel = relative(canonicalRoot, canonicalTarget);
+    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  } catch {
+    return false;
+  }
 }
 
 export function resolveWorkspaceCwd(
   requested: string,
   cwd: string,
 ): { ok: true; path: string } | { ok: false; reason: string } {
+  if (typeof requested !== "string") {
+    return {
+      ok: false,
+      reason:
+        "Error: bash.cwd must be the current working directory or one of its subdirectories. Rejected: invalid cwd",
+    };
+  }
   const trimmed = requested.trim();
   if (!trimmed) return { ok: true, path: cwd };
-  const resolved = resolve(cwd, trimmed);
+  let resolved: string;
+  try {
+    // Do not use path.resolve for the decision: it erases link/.. before the
+    // symlink can be resolved. The shared helper also handles missing final
+    // components, so a not-yet-created subdirectory remains checkable.
+    resolved = canonicalizePath(cwd, trimmed);
+  } catch {
+    // Fail closed on symlink loops and other resolution errors. The fallback
+    // is only for the diagnostic, never for an allow decision.
+    const rejected = resolve(cwd, trimmed);
+    return {
+      ok: false,
+      reason: `Error: bash.cwd must be the current working directory or one of its subdirectories. Rejected: ${rejected}`,
+    };
+  }
   if (!isWithinDirectory(cwd, resolved)) {
     return {
       ok: false,

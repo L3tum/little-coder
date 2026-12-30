@@ -441,7 +441,7 @@ describe("ctx probe cache", () => {
   it("whitespace-only HOME falls back to the real homedir()", () => {
     const p = ctxProbeCachePath(
       "http://localhost:8080/v1",
-      env({ XDG_CACHE_HOME: undefined, HOME: "   " }),
+      env({ XDG_CACHE_HOME: undefined, HOME: "   " } as any),
     );
     expect(p).toBe(
       join(
@@ -511,7 +511,7 @@ describe("ctx probe cache", () => {
     try {
       const p = ctxProbeCachePath(
         "http://localhost:8080/v1",
-        env({ XDG_CACHE_HOME: undefined, HOME: "relative/home" }),
+        env({ XDG_CACHE_HOME: undefined, HOME: "relative/home" } as any),
       );
       expect(p).toBe(
         join(

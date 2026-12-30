@@ -7,6 +7,7 @@ import {
   readFileSync,
   existsSync,
   statSync,
+  symlinkSync,
   utimesSync,
 } from "node:fs";
 // Pass-through node:fs counters (repo idiom: _shared/webui-parent-pid.test.ts)
@@ -803,5 +804,117 @@ describe("resolveKey", () => {
     expect(
       resolveKey({ project: null, global: null, pkg: null }, "a", false),
     ).toBeUndefined();
+  });
+
+  it("normalizes nested camelCase/snake_case lookups and writes", async () => {
+    const nestedResolved = {
+      project: {
+        workflows: { max_fan_out: 2, nested: { someKey: 3 } },
+      },
+      global: {
+        workflows: { maxFanOut: 4, nested: { some_key: 5 } },
+      },
+      pkg: null,
+    };
+    expect(resolveKey(nestedResolved, "workflows.maxFanOut", true)).toBe(2);
+    expect(resolveKey(nestedResolved, "workflows.max_fan_out", true)).toBe(2);
+    expect(resolveKey(nestedResolved, "workflows.nested.some_key", true)).toBe(
+      3,
+    );
+    expect(resolveKey(nestedResolved, "workflows.nested.someKey", false)).toBe(
+      5,
+    );
+    const workflows = resolveKey(nestedResolved, "workflows", true) as Record<
+      string,
+      unknown
+    >;
+    expect(workflows.maxFanOut).toBe(2);
+    workflows.maxFanOut = 6;
+    expect(workflows.max_fan_out).toBe(6);
+
+    await updateGlobalSettings((doc) => {
+      doc.little_coder = {
+        workflows: { maxFanOut: 7, nested: { someKey: 8 } },
+        maxConcurrency: 3,
+      };
+    });
+    const raw = JSON.parse(
+      readFileSync(join(getAgentDir(), "settings.json"), "utf-8"),
+    );
+    expect(raw.little_coder.workflows).toEqual({
+      max_fan_out: 7,
+      nested: { some_key: 8 },
+    });
+    expect(raw.little_coder.max_concurrency).toBe(3);
+    const global = readGlobalSettingsDoc();
+    expect((global!.little_coder as any).workflows.maxFanOut).toBe(7);
+    expect((global!.little_coder as any).workflows.max_fan_out).toBe(7);
+    expect(getMaxConcurrency()).toBe(3);
+
+    // Replacement during the callback must still route a later legacy-alias
+    // write to the canonical key instead of leaving a second camelCase key.
+    await updateGlobalSettings((doc) => {
+      (doc.little_coder as any).workflows = { max_fan_out: 2 };
+      (doc.little_coder as any).workflows.maxFanOut = 9;
+    });
+    const replaced = JSON.parse(
+      readFileSync(join(getAgentDir(), "settings.json"), "utf-8"),
+    );
+    expect(replaced.little_coder.workflows).toEqual({ max_fan_out: 9 });
+
+    await updateGlobalSettings((doc) => {
+      (doc.little_coder as any).model_profiles = {
+        myProfile: { maxTokens: 10 },
+        my_profile: { maxTokens: 20 },
+      };
+    });
+    const withProfiles = JSON.parse(
+      readFileSync(join(getAgentDir(), "settings.json"), "utf-8"),
+    );
+    // Profile IDs are dynamic keys and must survive normalization.
+    expect(withProfiles.little_coder.model_profiles).toEqual({
+      myProfile: { max_tokens: 10 },
+      my_profile: { max_tokens: 20 },
+    });
+  });
+
+  it("resolves project/global/pkg scopes through raw link/.. aliases", () => {
+    const repo = mkTmp("repo");
+    const outside = mkTmp("outside");
+    const nested = join(outside, "nested");
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(join(outside, "agent", "nested"), { recursive: true });
+    mkdirSync(join(outside, "pkg", "nested"), { recursive: true });
+    symlinkSync(nested, join(repo, "link"), "dir");
+    symlinkSync(
+      join(outside, "agent", "nested"),
+      join(repo, "agent-link"),
+      "dir",
+    );
+    symlinkSync(join(outside, "pkg", "nested"), join(repo, "pkg-link"), "dir");
+    writeJson(join(repo, ".pi", "settings.json"), {
+      little_coder: { fromProject: "repo" },
+    });
+    writeJson(join(outside, ".pi", "settings.json"), {
+      little_coder: { fromProject: "outside" },
+    });
+    writeJson(join(outside, "agent", "settings.json"), {
+      little_coder: { fromGlobal: "outside-agent" },
+    });
+    writeJson(join(outside, "pkg", ".pi", "settings.json"), {
+      little_coder: { fromPkg: "outside-pkg" },
+    });
+    const rawCwd = `${repo}/link/..`;
+    process.env.PI_CODING_AGENT_DIR = `${repo}/agent-link/..`;
+    process.env.LITTLE_CODER_PKG_ROOT = `${repo}/pkg-link/..`;
+    clearLittleCoderScopeCache();
+    clearGlobalSettingsDocCache();
+    const resolved = resolveLittleCoderSettings(rawCwd);
+    expect(resolved.project?.fromProject).toBe("outside");
+    expect(resolved.global?.fromGlobal).toBe("outside-agent");
+    expect(resolved.pkg?.fromPkg).toBe("outside-pkg");
+    expect((readGlobalSettingsDoc()!.little_coder as any).fromGlobal).toBe(
+      "outside-agent",
+    );
   });
 });

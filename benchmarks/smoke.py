@@ -5,6 +5,7 @@ Usage:
     python benchmarks/smoke.py "list the files in this directory"
     python benchmarks/smoke.py --model llamacpp/qwen3.5-9b "hello"
 """
+
 from __future__ import annotations
 
 import argparse
@@ -13,7 +14,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from rpc_client import PiRpc  # noqa: E402
+from rpc_client import PiRpc
 
 
 def main():
@@ -42,7 +43,9 @@ def main():
             print(f"{err} {tc['name']}({tc.get('args', {})})")
             print(f"    -> {preview}")
         print()
-        print(f"=== meta: turns={r.turn_count}, compactions={r.compaction_events}, ended={r.agent_ended}")
+        print(
+            f"=== meta: turns={r.turn_count}, compactions={r.compaction_events}, ended={r.agent_ended}"
+        )
 
 
 if __name__ == "__main__":

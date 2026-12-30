@@ -49,8 +49,8 @@ describe("quality-monitor extension behavior", () => {
   it("corrects a plain empty response with a steer", async () => {
     extension(pi);
 
-    const sessionStart = handlers.get("session_start")[0];
-    const turnEnd = handlers.get("turn_end")[0];
+    const sessionStart = handlers.get("session_start")![0];
+    const turnEnd = handlers.get("turn_end")![0];
     await sessionStart();
 
     const ctx = { ui: { notify: vi.fn() } };
@@ -66,9 +66,9 @@ describe("quality-monitor extension behavior", () => {
   it("suppresses the first empty response after a compaction", async () => {
     extension(pi);
 
-    const sessionStart = handlers.get("session_start")[0];
-    const sessionCompact = handlers.get("session_compact")[0];
-    const turnEnd = handlers.get("turn_end")[0];
+    const sessionStart = handlers.get("session_start")![0];
+    const sessionCompact = handlers.get("session_compact")![0];
+    const turnEnd = handlers.get("turn_end")![0];
     await sessionStart();
 
     const ctx = { ui: { notify: vi.fn() } };
@@ -89,9 +89,9 @@ describe("quality-monitor extension behavior", () => {
   it("only suppresses empty responses, not other corrections, after compaction", async () => {
     extension(pi);
 
-    const sessionStart = handlers.get("session_start")[0];
-    const sessionCompact = handlers.get("session_compact")[0];
-    const turnEnd = handlers.get("turn_end")[0];
+    const sessionStart = handlers.get("session_start")![0];
+    const sessionCompact = handlers.get("session_compact")![0];
+    const turnEnd = handlers.get("turn_end")![0];
     await sessionStart();
 
     const ctx = { ui: { notify: vi.fn() } };
@@ -118,8 +118,8 @@ describe("quality-monitor extension behavior", () => {
   it("never corrects an aborted turn", async () => {
     extension(pi);
 
-    const sessionStart = handlers.get("session_start")[0];
-    const turnEnd = handlers.get("turn_end")[0];
+    const sessionStart = handlers.get("session_start")![0];
+    const turnEnd = handlers.get("turn_end")![0];
     await sessionStart();
 
     const ctx = { ui: { notify: vi.fn() } };
@@ -130,8 +130,8 @@ describe("quality-monitor extension behavior", () => {
   it("never corrects a length-stopped turn (max output tokens)", async () => {
     extension(pi);
 
-    const sessionStart = handlers.get("session_start")[0];
-    const turnEnd = handlers.get("turn_end")[0];
+    const sessionStart = handlers.get("session_start")![0];
+    const turnEnd = handlers.get("turn_end")![0];
     await sessionStart();
 
     const ctx = { ui: { notify: vi.fn() } };

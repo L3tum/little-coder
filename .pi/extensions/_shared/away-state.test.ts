@@ -30,7 +30,7 @@ describe("away-state (shared /away stance)", () => {
     expect(getAwayMode("b")).toBe("pass");
     // An unknown sessionId is simply interactive.
     expect(getAwayMode("c")).toBeNull();
-    setAwayMode("a", "off"); // "off" is NOT a mode → clears
+    setAwayMode("a", "off" as any); // "off" is NOT a mode → clears
     expect(getAwayMode("a")).toBeNull();
     setAwayMode("a", "disable");
     setAwayMode("a", null);

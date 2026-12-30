@@ -241,7 +241,7 @@ describe("rpc child manager", () => {
           .filter((line) => line.type === "get_state").length;
       expect(getStateCalls()).toBe(1); // spawn handshake
 
-      mgr.invalidateSessionId(child.id);
+      mgr.invalidateSessionId!(child.id);
       const [a, b] = await Promise.all([
         mgr.getSessionId(child.id),
         mgr.getSessionId(child.id),
@@ -752,7 +752,7 @@ describe("rpc child manager", () => {
       // it externally. The exit handler must reach the orphaned grandchild.
       process.kill(pid, "SIGKILL");
       await until(() => grandExit !== null, 5000, "grandchild SIGTERM");
-      expect(grandExit?.signal).toBe("SIGTERM");
+      expect((grandExit as any)?.signal as any).toBe("SIGTERM");
       // The crashed launcher is RETAINED as a dead record (the exit
       // diagnostics survive the exit — the `children` op surfaces them).
       await untilDead(mgr, id);
@@ -1070,7 +1070,7 @@ describe("rpc child manager", () => {
       // Five children, all killed: five dead records would exceed the
       // cap of 4 — the OLDEST dead is evicted first (on each exit and on
       // each new spawn), so the store never grows past the cap.
-      const kids = [];
+      const kids: any[] = [];
       for (let i = 0; i < 5; i++) {
         const k = await mgr.spawnChild({ cwd });
         kids.push(k);
@@ -1205,7 +1205,7 @@ describe("rpc child manager", () => {
     // (no real process needed). A well-behaved child emits newline-delimited
     // JSONL so outBuf only holds a partial line; a runaway / broken-protocol
     // child spewing non-newline bytes must be killed, not buffered forever.
-    const kill = vi.fn(() => true);
+    const kill = vi.fn((_sig?: number | NodeJS.Signals) => true);
     const resolve = vi.fn();
     const reject = vi.fn();
     const timer = setTimeout(() => {}, 60_000);
@@ -1241,7 +1241,7 @@ describe("rpc child manager", () => {
     // Behavior-preservation: newline-delimited lines are consumed and outBuf
     // stays bounded (only the partial line is retained), so a long clean
     // stream never trips the cap.
-    const kill = vi.fn(() => true);
+    const kill = vi.fn((_sig?: number | NodeJS.Signals) => true);
     const c: import("./rpc-children.ts").ChildStdoutState = {
       outBuf: Buffer.alloc(0),
       pending: new Map(),
@@ -1262,7 +1262,7 @@ describe("rpc child manager", () => {
     // the line was silently dropped (a dropped extension_ui_request blocks
     // the child's agent turn forever). Decode now happens ONLY at line
     // boundaries, so the assembled line must parse intact.
-    const kill = vi.fn(() => true);
+    const kill = vi.fn((_sig?: number | NodeJS.Signals) => true);
     const c: import("./rpc-children.ts").ChildStdoutState = {
       outBuf: Buffer.alloc(0),
       pending: new Map(),
@@ -1306,7 +1306,7 @@ describe("rpc child manager", () => {
     // string-based length check (which would have let 524_288 such chars
     // through), over the 1 MB byte cap. The SIGKILL path must trigger on
     // REAL bytes.
-    const kill = vi.fn(() => true);
+    const kill = vi.fn((_sig?: number | NodeJS.Signals) => true);
     const reject = vi.fn();
     const timer = setTimeout(() => {}, 60_000);
     timer.unref?.();
@@ -1329,6 +1329,50 @@ describe("rpc child manager", () => {
     expect(c.outBuf.length).toBe(1_200_000);
     expect(kill).toHaveBeenCalledWith("SIGKILL");
     expect(reject).toHaveBeenCalledTimes(1);
+  });
+
+  it("kills on a huge complete JSONL line before parsing it", () => {
+    const kill = vi.fn((_sig?: number | NodeJS.Signals) => true);
+    const resolve = vi.fn();
+    const reject = vi.fn();
+    const timer = setTimeout(() => {}, 60_000);
+    timer.unref?.();
+    const c: import("./rpc-children.ts").ChildStdoutState = {
+      outBuf: Buffer.alloc(0),
+      pending: new Map([["1", { resolve, reject, timer }]]),
+      extRequests: new Map(),
+      proc: { kill },
+    };
+    const line = JSON.stringify({
+      type: "response",
+      id: "1",
+      success: true,
+      data: "x".repeat(STDOUT_BUF_MAX),
+    });
+    expect(Buffer.byteLength(line)).toBeGreaterThan(STDOUT_BUF_MAX);
+
+    feedStdout(c, Buffer.from(`${line}\n`, "utf8"));
+
+    expect(kill).toHaveBeenCalledWith("SIGKILL");
+    expect(resolve).not.toHaveBeenCalled();
+    expect(reject).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces the byte cap across chunks before a complete line", () => {
+    const kill = vi.fn((_sig?: number | NodeJS.Signals) => true);
+    const c: import("./rpc-children.ts").ChildStdoutState = {
+      outBuf: Buffer.alloc(0),
+      pending: new Map(),
+      extRequests: new Map(),
+      proc: { kill },
+    };
+
+    feedStdout(c, Buffer.alloc(STDOUT_BUF_MAX, 0x78));
+    expect(kill).not.toHaveBeenCalled();
+    feedStdout(c, Buffer.from("x\n"));
+
+    expect(kill).toHaveBeenCalledWith("SIGKILL");
+    expect(c.stdoutOverflow).toBe(true);
   });
 });
 

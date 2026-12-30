@@ -18,6 +18,11 @@ import {
   StreamMessageReader,
   StreamMessageWriter,
 } from "vscode-languageserver-protocol/node.js";
+import {
+  SymbolTag,
+  type SymbolInformation,
+  type SymbolTag as SymbolTagType,
+} from "vscode-languageserver-protocol";
 import { forgetClosedFile, LSPManager } from "./lsp-core.ts";
 
 const A = "/tmp/fake/a.ts";
@@ -52,7 +57,7 @@ function fakeClient(paths: string[]) {
 describe("forgetClosedFile", () => {
   it("removes openFiles, diagnostics, and sync-cache entries for a known path", () => {
     const client = fakeClient([A, B]);
-    forgetClosedFile(client, A);
+    forgetClosedFile(client as any, A);
     expect(client.openFiles.has(A)).toBe(false);
     expect(client.diagnostics.has(A)).toBe(false);
     expect(client.synced.has(A)).toBe(false);
@@ -64,7 +69,7 @@ describe("forgetClosedFile", () => {
 
   it("is a no-op for an unknown path", () => {
     const client = fakeClient([A]);
-    forgetClosedFile(client, "/tmp/fake/does-not-exist.ts");
+    forgetClosedFile(client as any, "/tmp/fake/does-not-exist.ts");
     expect(client.openFiles.has(A)).toBe(true);
     expect(client.diagnostics.has(A)).toBe(true);
     expect(client.openFiles.size).toBe(1);
@@ -73,18 +78,56 @@ describe("forgetClosedFile", () => {
 
   it("is safe on an empty client", () => {
     const client = fakeClient([]);
-    forgetClosedFile(client, A);
+    forgetClosedFile(client as any, A);
     expect(client.openFiles.size).toBe(0);
     expect(client.diagnostics.size).toBe(0);
   });
 
   it("is idempotent when called twice for the same path", () => {
     const client = fakeClient([A]);
-    forgetClosedFile(client, A);
-    forgetClosedFile(client, A);
+    forgetClosedFile(client as any, A);
+    forgetClosedFile(client as any, A);
     expect(client.openFiles.size).toBe(0);
     expect(client.diagnostics.size).toBe(0);
     expect(client.synced.size).toBe(0);
+  });
+});
+
+describe("LSP SymbolInformation normalization", () => {
+  it("converts deprecated-only metadata and preserves existing tags", async () => {
+    const manager = new LSPManager("/tmp/fake");
+    const range = {
+      start: { line: 0, character: 0 },
+      end: { line: 0, character: 1 },
+    };
+    const location = { uri: "file:///tmp/fake/a.ts", range };
+    const futureTag = 2 as SymbolTagType;
+    const input: SymbolInformation[] = [
+      {
+        name: "legacy",
+        kind: 13,
+        location,
+        deprecated: true,
+      },
+      {
+        name: "tagged",
+        kind: 13,
+        location,
+        deprecated: true,
+        tags: [futureTag],
+      },
+    ];
+
+    try {
+      const symbols = (manager as any).normalizeSymbols(input);
+
+      expect(symbols[0].tags).toEqual([SymbolTag.Deprecated]);
+      expect(symbols[0]).not.toHaveProperty("deprecated");
+      expect(symbols[1].tags).toEqual([futureTag, SymbolTag.Deprecated]);
+      expect(symbols[1]).not.toHaveProperty("deprecated");
+    } finally {
+      await manager.shutdown();
+    }
   });
 });
 

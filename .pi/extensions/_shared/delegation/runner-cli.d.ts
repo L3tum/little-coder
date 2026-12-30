@@ -13,3 +13,9 @@ export interface InheritedCliArgs {
   fallbackSystemPrompt?: string;
 }
 export function parseInheritedCliArgs(argv: string[]): InheritedCliArgs;
+
+/** Resolve a contained extension file/directory entry, or null on escape. */
+export function resolveExtensionEntry(
+  resourcePath: string,
+  packageRoot?: string,
+): string | null;

@@ -44,7 +44,7 @@ describe("owner controls", () => {
     const { pi, ctx } = fakePi();
     const oc = createOwnerControls(
       () => pi as never,
-      () => ctx,
+      () => ctx as any,
     );
     const { models, current } = await oc.listModels();
     expect(models).toHaveLength(2);
@@ -55,7 +55,7 @@ describe("owner controls", () => {
     const { pi, ctx } = fakePi();
     const oc = createOwnerControls(
       () => pi as never,
-      () => ctx,
+      () => ctx as any,
     );
     await expect(oc.setModel("llamacpp", "Qwen-Fast")).resolves.toMatchObject({
       ok: true,
@@ -69,7 +69,7 @@ describe("owner controls", () => {
     const { pi, ctx } = fakePi();
     const oc = createOwnerControls(
       () => pi as never,
-      () => ctx,
+      () => ctx as any,
     );
     expect(oc.getThinking()).toMatchObject({ level: "medium" });
     expect(oc.getThinking().levels).toEqual([...THINKING_LEVELS]);
@@ -83,7 +83,7 @@ describe("owner controls", () => {
     const { pi, ctx } = fakePi();
     const oc = createOwnerControls(
       () => pi as never,
-      () => ctx,
+      () => ctx as any,
     );
     expect(oc.getTools()).toMatchObject({ active: ["read", "bash"] });
     expect(oc.setTools(["read", "edit"])).toMatchObject({
@@ -96,7 +96,7 @@ describe("owner controls", () => {
     const { pi, ctx } = fakePi();
     const oc = createOwnerControls(
       () => pi as never,
-      () => ctx,
+      () => ctx as any,
     );
     expect(oc.rename("my session")).toEqual({ ok: true });
     expect(pi._name).toBe("my session");
@@ -110,7 +110,7 @@ describe("owner controls", () => {
     const { pi, ctx } = fakePi();
     const oc = createOwnerControls(
       () => pi as never,
-      () => ctx,
+      () => ctx as any,
     );
     const palette = oc.commands();
     const names = new Set(palette.map((p) => p.name));
@@ -137,7 +137,7 @@ describe("owner controls", () => {
     const { ctx } = fakePi();
     const oc = createOwnerControls(
       () => null,
-      () => ctx,
+      () => ctx as any,
     );
     await expect(oc.setModel("llamacpp", "Qwen-Alt")).rejects.toThrow(
       /session not ready/,

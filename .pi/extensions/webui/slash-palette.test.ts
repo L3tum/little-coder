@@ -19,13 +19,13 @@ const { BUILTIN_SLASH_COMMANDS } = await import(
   new URL(
     "../../../node_modules/@earendil-works/pi-coding-agent/dist/core/slash-commands.js",
     import.meta.url,
-  )
+  ).href
 );
 const { getDefaultSessionDir } = await import(
   new URL(
     "../../../node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js",
     import.meta.url,
-  )
+  ).href
 );
 
 describe("BUILTIN_SLASH shape", () => {
@@ -96,7 +96,7 @@ describe("buildPalette semantics", () => {
 
 describe("drift vs pi's builtin slash commands", () => {
   it("BUILTIN_SLASH names are set-equal to pi's BUILTIN_SLASH_COMMANDS", () => {
-    const piNames = BUILTIN_SLASH_COMMANDS.map((c) => c.name).sort();
+    const piNames = BUILTIN_SLASH_COMMANDS.map((c: any) => c.name).sort();
     const ours = BUILTIN_SLASH.map((e) => e.name).sort();
     expect(
       ours,

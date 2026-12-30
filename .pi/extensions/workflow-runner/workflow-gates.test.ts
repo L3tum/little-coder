@@ -143,13 +143,18 @@ beforeEach(() => {
 });
 
 /** Write a minimal valid workflow def (the same shape index.test.ts uses). */
-function writeWorkflow(wfDir: string, name: string): void {
+function writeWorkflow(
+  wfDir: string,
+  name: string,
+  overrides: Record<string, unknown> = {},
+): void {
   const doc = {
     name,
     version: 1,
     args: { msg: { type: "string", required: true } },
     nodes: { a: { type: "code", code: "(ctx) => 1" } },
     edges: [],
+    ...overrides,
   };
   writeFileSync(join(wfDir, `${name}.json`), JSON.stringify(doc));
 }

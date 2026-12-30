@@ -141,6 +141,87 @@ function setDictionaryEntry(dict, key, value) {
   });
 }
 
+/** Own-property-safe dictionary access, including null-prototype objects. */
+function hasOwn(obj, key) {
+  if (obj === null || obj === undefined) return false;
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  } catch {
+    return false;
+  }
+}
+
+/** Read an own value without allowing a hostile getter to escape. */
+function ownValue(obj, key) {
+  if (!hasOwn(obj, key)) return undefined;
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Read a possibly inherited property without allowing getter failures to escape. */
+function readValue(obj, key) {
+  if (obj === null || obj === undefined) return undefined;
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+/** String conversion for caller-controlled values; malformed objects become fallback. */
+function safeString(value, fallback = "") {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return fallback;
+  try {
+    return String(value);
+  } catch {
+    return fallback;
+  }
+}
+
+/** Human-readable error text even when the thrown value is null-prototype. */
+function safeErrorMessage(err) {
+  try {
+    if (err instanceof Error) return err.message;
+  } catch {
+    // Fall through to guarded property/string conversion.
+  }
+  const message = readValue(err, "message");
+  if (typeof message === "string") return message;
+  return safeString(err, "unknown error");
+}
+
+/** Array#includes without relying on an array's (possibly null) prototype. */
+function arrayIncludes(array, value) {
+  try {
+    return Array.prototype.includes.call(array, value);
+  } catch {
+    return false;
+  }
+}
+
+/** Set#has without relying on a Set's (possibly null) prototype. */
+function setHas(set, key) {
+  try {
+    return Set.prototype.has.call(set, key);
+  } catch {
+    try {
+      return typeof set.has === "function" && set.has(key);
+    } catch {
+      return false;
+    }
+  }
+}
+
+/** Membership in either supported pruned-node collection. */
+function prunedHas(pruned, ref) {
+  if (Array.isArray(pruned)) return arrayIncludes(pruned, ref);
+  return setHas(pruned, ref);
+}
+
 // ---------------------------------------------------------------------------
 // Name sanitization
 // ---------------------------------------------------------------------------
@@ -193,35 +274,42 @@ export function sanitizeWorkflowName(raw) {
  * @returns {{ok: true, text: string} | {ok: false, error: string}}
  */
 export function renderTemplate(template, ctx = {}) {
-  if (typeof template !== "string") {
-    return { ok: false, error: "template must be a string" };
-  }
-  const resolved = resolveTemplateCtx(ctx);
+  try {
+    if (typeof template !== "string") {
+      return { ok: false, error: "template must be a string" };
+    }
+    const resolved = resolveTemplateCtx(ctx);
 
-  let out = "";
-  let i = 0;
-  while (i < template.length) {
-    const open = template.indexOf("{{", i);
-    if (open === -1) {
-      out += template.slice(i);
-      break;
+    let out = "";
+    let i = 0;
+    while (i < template.length) {
+      const open = template.indexOf("{{", i);
+      if (open === -1) {
+        out += template.slice(i);
+        break;
+      }
+      out += template.slice(i, open);
+      const close = template.indexOf("}}", open + 2);
+      if (close === -1) {
+        // Unterminated `{{` — keep it literally (no surprise eval, no throw).
+        out += template.slice(open);
+        break;
+      }
+      const ref = template.slice(open + 2, close).trim();
+      const value = resolveRef(ref, resolved);
+      if (value === REF_UNKNOWN) {
+        return { ok: false, error: `unknown template reference: {{${ref}}}` };
+      }
+      out += value;
+      i = close + 2;
     }
-    out += template.slice(i, open);
-    const close = template.indexOf("}}", open + 2);
-    if (close === -1) {
-      // Unterminated `{{` — keep it literally (no surprise eval, no throw).
-      out += template.slice(open);
-      break;
-    }
-    const ref = template.slice(open + 2, close).trim();
-    const value = resolveRef(ref, resolved);
-    if (value === REF_UNKNOWN) {
-      return { ok: false, error: `unknown template reference: {{${ref}}}` };
-    }
-    out += value;
-    i = close + 2;
+    return { ok: true, text: out };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `template rendering failed: ${safeErrorMessage(err)}`,
+    };
   }
-  return { ok: true, text: out };
 }
 
 // Sentinel (never a real value) for "unknown ref".
@@ -229,19 +317,25 @@ const REF_UNKNOWN = Symbol("ref-unknown");
 
 /** Normalize a raw template ctx into the shape the resolver expects. */
 function resolveTemplateCtx(ctx) {
-  const args = ctx.args && typeof ctx.args === "object" ? ctx.args : {};
-  const inputs = ctx.inputs && typeof ctx.inputs === "object" ? ctx.inputs : {};
-  const mapMode = ctx.mapMode === true;
-  const item =
-    typeof ctx.item === "string" ? ctx.item : mapMode ? "" : undefined;
-  const index = typeof ctx.index === "number" ? ctx.index : 0;
-  const count = typeof ctx.count === "number" ? ctx.count : 0;
-  // Pruned node ids (unchosen switch branches): a ref naming one renders as
-  // an empty string. Accepts an array or a Set (the runner passes its live
-  // Set); absent => [].
-  let pruned = [];
-  if (Array.isArray(ctx.pruned)) pruned = ctx.pruned;
-  else if (ctx.pruned instanceof Set) pruned = [...ctx.pruned];
+  const source =
+    ctx !== null && (typeof ctx === "object" || typeof ctx === "function")
+      ? ctx
+      : {};
+  const rawArgs = readValue(source, "args");
+  const rawInputs = readValue(source, "inputs");
+  const args = rawArgs !== null && typeof rawArgs === "object" ? rawArgs : {};
+  const inputs =
+    rawInputs !== null && typeof rawInputs === "object" ? rawInputs : {};
+  const mapMode = readValue(source, "mapMode") === true;
+  const rawItem = readValue(source, "item");
+  const rawIndex = readValue(source, "index");
+  const rawCount = readValue(source, "count");
+  const item = typeof rawItem === "string" ? rawItem : mapMode ? "" : undefined;
+  const index = typeof rawIndex === "number" ? rawIndex : 0;
+  const count = typeof rawCount === "number" ? rawCount : 0;
+  // Keep the original collection: intrinsic Array/Set operations below also
+  // work when an array or Set has had its prototype set to null.
+  const pruned = readValue(source, "pruned") ?? [];
   return { args, inputs, mapMode, item, index, count, pruned };
 }
 
@@ -260,37 +354,38 @@ function resolveRef(
   if (ref === "item") {
     return mapMode ? (item ?? "") : REF_UNKNOWN;
   }
-  if (ref === "index") return mapMode ? String(index) : REF_UNKNOWN;
-  if (ref === "count") return mapMode ? String(count) : REF_UNKNOWN;
+  if (ref === "index") return mapMode ? safeString(index) : REF_UNKNOWN;
+  if (ref === "count") return mapMode ? safeString(count) : REF_UNKNOWN;
   if (ref.startsWith("args.")) {
     const name = ref.slice("args.".length);
-    if (
-      name.length === 0 ||
-      !Object.prototype.hasOwnProperty.call(args, name)
-    ) {
-      return REF_UNKNOWN;
-    }
-    return coerceValue(args[name]);
+    if (name.length === 0 || !hasOwn(args, name)) return REF_UNKNOWN;
+    return coerceValue(ownValue(args, name));
   }
   // A bare node id → that node's output (must be a wired input, checked by
   // the validator; the renderer is permissive and the validator is strict).
-  if (Object.prototype.hasOwnProperty.call(inputs, ref)) {
-    return coerceValue(inputs[ref]);
-  }
+  if (hasOwn(inputs, ref)) return coerceValue(ownValue(inputs, ref));
   // A ref naming a node PRUNED this run (an unchosen switch branch) renders
   // as an empty string — the node is real, it just has no output this run.
   // A ref naming nothing in the doc (a typo) still falls through to the
   // unknown-ref error below.
-  if (pruned.includes(ref)) return "";
+  if (prunedHas(pruned, ref)) return "";
   return REF_UNKNOWN;
 }
 
 /** Coerce a stored value (string | string[]) to its rendered string form. */
 function coerceValue(v) {
   if (typeof v === "string") return v;
-  if (Array.isArray(v)) return v.map((x) => String(x)).join("\n");
-  if (v === null || v === undefined) return "";
-  return String(v);
+  if (Array.isArray(v)) {
+    try {
+      const mapped = Array.prototype.map.call(v, (x) =>
+        x === null || x === undefined ? String(x) : safeString(x),
+      );
+      return Array.prototype.join.call(mapped, "\n");
+    } catch {
+      return "";
+    }
+  }
+  return safeString(v);
 }
 
 /**
@@ -307,25 +402,29 @@ function coerceValue(v) {
  * @returns {string[]} the unknown refs (each as written, without braces)
  */
 export function unknownTemplateRefs(template, args, inputs, mapMode) {
-  if (typeof template !== "string") return [];
-  const unknown = [];
-  // Per-call local: the /g flag makes a regex stateful (lastIndex), so it
-  // is rebuilt on each call rather than shared with a lastIndex reset.
-  const re = /\{\{\s*([^{}]+?)\s*\}\}/g;
-  let m;
-  while ((m = re.exec(template)) !== null) {
-    const ref = m[1];
-    let known;
-    if (ref === "item" || ref === "index" || ref === "count") {
-      known = mapMode;
-    } else if (ref.startsWith("args.")) {
-      known = args.has(ref.slice("args.".length));
-    } else {
-      known = inputs.has(ref);
+  try {
+    if (typeof template !== "string") return [];
+    const unknown = [];
+    // Per-call local: the /g flag makes a regex stateful (lastIndex), so it
+    // is rebuilt on each call rather than shared with a lastIndex reset.
+    const re = /\{\{\s*([^{}]+?)\s*\}\}/g;
+    let m;
+    while ((m = re.exec(template)) !== null) {
+      const ref = m[1];
+      let known;
+      if (ref === "item" || ref === "index" || ref === "count") {
+        known = mapMode;
+      } else if (ref.startsWith("args.")) {
+        known = setHas(args, ref.slice("args.".length));
+      } else {
+        known = setHas(inputs, ref);
+      }
+      if (!known) unknown.push(ref);
     }
-    if (!known) unknown.push(ref);
+    return unknown;
+  } catch {
+    return [];
   }
-  return unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -356,13 +455,21 @@ export function unknownTemplateRefs(template, args, inputs, mapMode) {
  *   deep-copies unnecessarily), else a shallow copy with `nodes` replaced.
  */
 export function desugarIf(doc) {
+  try {
+    return desugarIfImpl(doc);
+  } catch {
+    return doc;
+  }
+}
+
+function desugarIfImpl(doc) {
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) return doc;
   const nodes = doc.nodes;
   if (!nodes || typeof nodes !== "object" || Array.isArray(nodes)) return doc;
   let touched = false;
   /** @type {Record<string, any>} */
   const outNodes = newDictionary(
-    Object.prototype.hasOwnProperty.call(nodes, "__proto__") ||
+    hasOwn(nodes, "__proto__") ||
       (nodes !== null &&
         typeof nodes === "object" &&
         Object.getPrototypeOf(nodes) === null),
@@ -505,9 +612,29 @@ function ifShapeErrors(doc) {
  * @returns {{ok: true, workflow: object} | {ok: false, errors: string[]}}
  */
 export function validateWorkflow(doc, limits = {}) {
+  try {
+    return /** @type {any} */ (validateWorkflowImpl(doc, limits));
+  } catch (err) {
+    // The runner deliberately uses a throwing document proxy to carry an
+    // outer preflight failure through validation. Do not swallow that
+    // control-flow error; ordinary malformed values still become errors.
+    try {
+      Object.keys(doc);
+    } catch {
+      throw err;
+    }
+    return {
+      ok: false,
+      errors: [`invalid workflow: ${safeErrorMessage(err)}`],
+    };
+  }
+}
+
+function validateWorkflowImpl(doc, limits = {}) {
+  const requestedMaxFanOut = readValue(limits, "maxFanOut");
   const maxFanOut =
-    typeof limits.maxFanOut === "number" && limits.maxFanOut > 0
-      ? limits.maxFanOut
+    typeof requestedMaxFanOut === "number" && requestedMaxFanOut > 0
+      ? requestedMaxFanOut
       : DEFAULT_MAX_FAN_OUT;
 
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
@@ -1142,24 +1269,32 @@ function findCycle(ids, successors) {
  * @returns {string[]}
  */
 export function splitValue(text, delimiter, trim = false, dropEmpty = false) {
-  const s = typeof text === "string" ? text : "";
-  let parts;
-  if (/^[ \t\r\n]*$/.test(delimiter ?? "")) {
-    parts = s.split(/\s+/);
-  } else {
-    // Try a regex source first (e.g. "-|,"); fall back to a literal split
-    // when it is not a valid pattern.
-    let re = null;
-    try {
-      re = new RegExp(delimiter);
-    } catch {
-      re = null;
+  try {
+    const s = typeof text === "string" ? text : "";
+    const d =
+      delimiter === null || delimiter === undefined
+        ? ""
+        : safeString(delimiter);
+    let parts;
+    if (/^[ \t\r\n]*$/.test(d)) {
+      parts = s.split(/\s+/);
+    } else {
+      // Try a regex source first (e.g. "-|,"); fall back to a literal split
+      // when it is not a valid pattern.
+      let re = null;
+      try {
+        re = new RegExp(d);
+      } catch {
+        re = null;
+      }
+      parts = re ? s.split(re) : s.split(d);
     }
-    parts = re ? s.split(re) : s.split(delimiter);
+    if (trim) parts = parts.map((p) => p.trim());
+    if (dropEmpty) parts = parts.filter((p) => p.length > 0);
+    return parts;
+  } catch {
+    return [];
   }
-  if (trim) parts = parts.map((p) => p.trim());
-  if (dropEmpty) parts = parts.filter((p) => p.length > 0);
-  return parts;
 }
 
 /**
@@ -1171,11 +1306,18 @@ export function splitValue(text, delimiter, trim = false, dropEmpty = false) {
  * @returns {string}
  */
 export function joinValue(value, delimiter) {
-  const d = typeof delimiter === "string" ? delimiter : "";
-  if (Array.isArray(value)) return value.map((x) => String(x)).join(d);
-  if (typeof value === "string") return value;
-  if (value === null || value === undefined) return "";
-  return String(value);
+  try {
+    const d = typeof delimiter === "string" ? delimiter : "";
+    if (Array.isArray(value)) {
+      const mapped = Array.prototype.map.call(value, (x) =>
+        x === null || x === undefined ? String(x) : safeString(x),
+      );
+      return Array.prototype.join.call(mapped, d);
+    }
+    return safeString(value);
+  } catch {
+    return "";
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,9 +1473,25 @@ function readWorkflowDoc(dir, name) {
  * @returns {{args: Record<string, string>, error?: string}}
  */
 export function parseWorkflowArgs(rawArgs, argNames = []) {
-  const names = (Array.isArray(argNames) ? argNames : []).filter(
-    (n) => typeof n === "string",
-  );
+  try {
+    return parseWorkflowArgsImpl(rawArgs, argNames);
+  } catch (err) {
+    return {
+      args: newDictionary(false),
+      error: `invalid arguments: ${safeErrorMessage(err)}`,
+    };
+  }
+}
+
+function parseWorkflowArgsImpl(rawArgs, argNames = []) {
+  // Do not rely on Array.prototype methods being present on the input array:
+  // callers can supply an array whose prototype is null.
+  const source = Array.isArray(argNames) ? argNames : [];
+  const names = [];
+  for (let i = 0; i < source.length; i += 1) {
+    const name = source[i];
+    if (typeof name === "string") names.push(name);
+  }
   const raw = typeof rawArgs === "string" ? rawArgs.trim() : "";
   if (raw === "") {
     return { args: newDictionary(names.includes("__proto__")) };
@@ -1345,9 +1503,7 @@ export function parseWorkflowArgs(rawArgs, argNames = []) {
     } catch (err) {
       return {
         args: newDictionary(names.includes("__proto__")),
-        error: `invalid JSON: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
+        error: `invalid JSON: ${safeErrorMessage(err)}`,
       };
     }
     if (
@@ -1362,11 +1518,18 @@ export function parseWorkflowArgs(rawArgs, argNames = []) {
     }
     /** @type {Record<string, string>} */
     const args = newDictionary(
-      names.includes("__proto__") ||
-        Object.prototype.hasOwnProperty.call(parsed, "__proto__"),
+      names.includes("__proto__") || hasOwn(parsed, "__proto__"),
     );
     for (const [k, v] of Object.entries(parsed)) {
-      setDictionaryEntry(args, k, typeof v === "string" ? v : String(v));
+      const value =
+        typeof v === "string"
+          ? v
+          : v === null
+            ? "null"
+            : v === undefined
+              ? "undefined"
+              : safeString(v);
+      setDictionaryEntry(args, k, value);
     }
     return { args };
   }

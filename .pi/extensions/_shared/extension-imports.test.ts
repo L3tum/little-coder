@@ -17,6 +17,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, posix, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RuleTester } from "eslint";
+// @ts-expect-error -- untyped JavaScript test fixture
 import extensionImportsPlugin from "./eslint-plugin-extension-imports.mjs";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));

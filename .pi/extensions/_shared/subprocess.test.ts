@@ -60,7 +60,7 @@ describe("subprocess", () => {
     it("registers a child process and returns a ManagedSubprocess", () => {
       const child = makeMockChild(5678);
 
-      const entry = registerChildProcess(child, "node", ["--version"]);
+      const entry = registerChildProcess(child as any, "node", ["--version"]);
       expect(entry.id).toBeGreaterThan(0);
       expect(entry.name).toBe("node");
       expect(entry.command).toBe("node");
@@ -72,8 +72,8 @@ describe("subprocess", () => {
     it("deduplicates registration for the same child process", () => {
       const child = makeMockChild(9999);
 
-      const first = registerChildProcess(child, "echo", ["hello"]);
-      const second = registerChildProcess(child, "echo", ["world"]);
+      const first = registerChildProcess(child as any, "echo", ["hello"]);
+      const second = registerChildProcess(child as any, "echo", ["world"]);
 
       expect(first.id).toBe(second.id);
       expect(second.args).toEqual(["world"]);
@@ -83,7 +83,7 @@ describe("subprocess", () => {
       const child = makeMockChild(42);
       const initialLen = listSubprocesses().length;
 
-      registerChildProcess(child, "test", ["arg"]);
+      registerChildProcess(child as any, "test", ["arg"]);
       expect(listSubprocesses().length).toBe(initialLen + 1);
 
       // Trigger the close handler
@@ -97,7 +97,7 @@ describe("subprocess", () => {
       const child = makeMockChild(42);
       const initialLen = listSubprocesses().length;
 
-      registerChildProcess(child, "test", ["arg"]);
+      registerChildProcess(child as any, "test", ["arg"]);
       expect(listSubprocesses().length).toBe(initialLen + 1);
 
       const errorHandler = (child._onceHandlers?.error || [])[0];
@@ -108,7 +108,7 @@ describe("subprocess", () => {
 
     it("re-registering an already-closed child returns a terminal entry, not a phantom 'running'", () => {
       const child = makeMockChild(77);
-      const first = registerChildProcess(child, "test", ["arg"]);
+      const first = registerChildProcess(child as any, "test", ["arg"]);
       const closeHandler = (child._onceHandlers?.close || [])[0];
       child.exitCode = 0; // a real ChildProcess records this on close
       closeHandler(0, null); // child exits -> entry self-removes
@@ -117,7 +117,7 @@ describe("subprocess", () => {
       // Same child registered again (a late duplicate bookkeeping call):
       // "close" will never fire again, so the registry must not
       // resurrect a "running" entry no exit event will ever clear.
-      const again = registerChildProcess(child, "test", ["arg"]);
+      const again = registerChildProcess(child as any, "test", ["arg"]);
       expect(again.status).toBe("exited");
       expect(again.exitCode).toBe(0);
       expect(again.id).toBe(1); // stable id for the same child
@@ -127,12 +127,12 @@ describe("subprocess", () => {
 
     it("re-registering an error-exited child reports 'error'", () => {
       const child = makeMockChild(78);
-      registerChildProcess(child, "test", []);
+      registerChildProcess(child as any, "test", []);
       const errorHandler = (child._onceHandlers?.error || [])[0];
       errorHandler(new Error("spawn ENOENT")); // never started: no exit code
       expect(listSubprocesses()).toHaveLength(0);
 
-      const again = registerChildProcess(child, "test", []);
+      const again = registerChildProcess(child as any, "test", []);
       expect(again.status).toBe("error");
       expect(listSubprocesses()).toHaveLength(0);
     });
@@ -145,7 +145,7 @@ describe("subprocess", () => {
   describe("startSubprocess", () => {
     it("delegates to spawn and registers the child", () => {
       const child = makeMockChild(1111);
-      vi.mocked(childProcess.spawn).mockReturnValueOnce(child);
+      vi.mocked(childProcess.spawn).mockReturnValueOnce(child as any);
 
       const entry = startSubprocess("node", ["--version"], {
         name: "version-check",
@@ -162,7 +162,7 @@ describe("subprocess", () => {
 
     it("uses command as name when name not provided", () => {
       const child = makeMockChild(2222);
-      vi.mocked(childProcess.spawn).mockReturnValueOnce(child);
+      vi.mocked(childProcess.spawn).mockReturnValueOnce(child as any);
 
       const entry = startSubprocess("echo", ["hello"]);
 
@@ -184,9 +184,9 @@ describe("subprocess", () => {
       const child2 = makeMockChild(200);
       const child3 = makeMockChild(300);
 
-      registerChildProcess(child3, "c", []);
-      registerChildProcess(child1, "a", []);
-      registerChildProcess(child2, "b", []);
+      registerChildProcess(child3 as any, "c", []);
+      registerChildProcess(child1 as any, "a", []);
+      registerChildProcess(child2 as any, "b", []);
 
       const list = listSubprocesses();
       // Should be sorted by id (registration order)
@@ -203,7 +203,7 @@ describe("subprocess", () => {
   describe("stopSubprocess", () => {
     it("sends SIGTERM to the process", () => {
       const child = makeMockChild(42);
-      const entry = registerChildProcess(child, "test", []);
+      const entry = registerChildProcess(child as any, "test", []);
       const id = entry.id;
 
       const result = stopSubprocess(id);
@@ -220,7 +220,7 @@ describe("subprocess", () => {
       (child.kill as ReturnType<typeof vi.fn>).mockImplementation(() => {
         throw new Error("EPERM");
       });
-      const entry = registerChildProcess(child, "test", []);
+      const entry = registerChildProcess(child as any, "test", []);
 
       const result = stopSubprocess(entry.id);
       expect(result).toBe(false);
@@ -236,8 +236,8 @@ describe("subprocess", () => {
       const child1 = makeMockChild(100);
       const child2 = makeMockChild(200);
 
-      registerChildProcess(child1, "a", []);
-      registerChildProcess(child2, "b", []);
+      registerChildProcess(child1 as any, "a", []);
+      registerChildProcess(child2 as any, "b", []);
 
       stopAllSubprocesses();
 
@@ -280,7 +280,7 @@ describe("subprocess registry: globalThis cross-instance dedup", () => {
 
   it("a child registered via registerChildProcess is visible to listSubprocesses() AND the shared globalThis store", () => {
     const child = makeMockChild(4321);
-    const entry = registerChildProcess(child, "dedup-probe", ["x"]);
+    const entry = registerChildProcess(child as any, "dedup-probe", ["x"]);
 
     // Visible to the listing accessor (what /subprocess and /memory read).
     expect(listSubprocesses()).toContain(entry);
