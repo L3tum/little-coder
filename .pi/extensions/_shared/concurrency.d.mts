@@ -19,6 +19,10 @@ export const CONCURRENCY_STATE_FILE: string;
  * memo to the cap without knowing the internal size.
  */
 export const PID_START_MEMO_MAX: number;
+/** Maximum distinct PIDs requested from one platform probe child. */
+export const PID_START_BATCH_MAX: number;
+/** Maximum simultaneous probe children in one async batch pass. */
+export const PID_START_BATCH_CONCURRENCY: number;
 /**
  * Bounded queue wait (ms) — the DEFAULT when the optional
  * `little_coder.concurrency_queue_max_wait_ms` setting is missing/invalid.
@@ -147,9 +151,9 @@ export function sleepAbortable(
  * effort, never throws; any probe failure returns false (degrades to
  * plain pidAlive liveness). This SYNC variant (a synchronous spawn) is for
  * non-async callers (scripts, one-shot checks); the hot consumers — the 1
- * Hz fleet path and the settings-LOCKED outbox reaper (via
- * updateSettingsFile's async mutate) — use the non-BLOCKING twin
- * pidStartedAfterAsync. The verdict is memoized per (pid, sinceMs) for ~1 s
+ * Hz fleet path and the pre-lock outbox/slot reapers — use the non-BLOCKING
+ * batch twin pidStartedAfterBatchAsync. No probe fan-out runs under the
+ * settings lock. The verdict is memoized per (pid, sinceMs) for ~1 s
  * (SHARED by both variants — a verdict one consumer just paid for is free
  * for the other), in a memo capped at PID_START_MEMO_MAX with oldest-first
  * (LRU) eviction. `sinceMs` is typed `unknown` on purpose: callers pass
@@ -175,9 +179,29 @@ export function pidStartedAfterAsync(
   sinceMs: unknown,
 ): Promise<boolean>;
 
+/** One recycled-PID probe request; tuples are accepted at runtime too. */
+export interface PidStartRequest {
+  pid: unknown;
+  sinceMs: unknown;
+}
+
 /**
- * Test helper: drop the pidStartedAfter probe memo (forces re-probing on
- * the next call) AND the in-flight async probe registry.
+ * Bounded, deduplicated async probe pass. Results align with the input;
+ * invalid/dead/tolerance-window requests are false. Raw probes are shared
+ * by PID and multi-PID batches have a hard child-concurrency bound.
+ */
+export function pidStartedAfterBatchAsync(
+  requests: Array<PidStartRequest | [unknown, unknown]>,
+): Promise<boolean[]>;
+
+/** Synchronous lock-free batch twin of pidStartedAfterBatchAsync. */
+export function pidStartedAfterBatch(
+  requests: Array<PidStartRequest | [unknown, unknown]>,
+): boolean[];
+
+/**
+ * Test helper: drop the pidStartedAfter probe/raw memos (forces re-probing
+ * on the next call) AND the in-flight async probe registries.
  */
 export function __resetPidStartMemo(): void;
 
@@ -202,8 +226,9 @@ export function getProcessSlotId(): string | null;
  * first subagent borrows, siblings fall back to acquireSlot). If
  * `previousBorrowerPid` is supplied and matches the current loan holder,
  * atomically hand the loan off to borrowerPid instead. The slot stays in
- * the pool and is still reaped by the OWNER's liveness. Never rejects — any
- * failure (missing/unknown/released slot, malformed state, lock exhaustion)
+ * the pool and is still reaped by the OWNER's liveness, including a
+ * recycled pid whose current holder started after `startedAt`. Never
+ * rejects — any failure (missing/unknown/released slot, malformed state, lock exhaustion)
  * → `{ ok: true, borrowed: false }`.
  */
 export function borrowSlot(
@@ -214,7 +239,8 @@ export function borrowSlot(
 
 /**
  * Lock-free pre-check: is `slotId` currently lendable — its slot entry
- * exists, is NOT already borrowed, and is owned by a live pid? Used to skip
+ * exists, is NOT already borrowed, and is owned by a live, non-recycled
+ * pid? Used to skip
  * the borrowSlot round-trip in a parallel fan-out where a sibling will win
  * the race anyway. Reads the state file WITHOUT the shared lock; a `false`
  * here is advisory only (caller falls through to acquireSlot, the safe
@@ -310,8 +336,9 @@ export type AcquireSlotResult =
 
 /**
  * Acquire one global slot, waiting (poll + retry under the shared settings
- * lock) while the pool is full. `max` is re-read on every attempt as the
- * RAM-aware effective cap (effectiveMaxConcurrency). The queue wait is
+ * lock) while the pool is full. Dead and recycled-owner leases are reaped
+ * inside the locked RMW. `max` is re-read on every attempt as the RAM-aware
+ * effective cap (effectiveMaxConcurrency). The queue wait is
  * bounded (default DEFAULT_MAX_WAIT_MS): on timeout it degrades to
  * `{ ok: true, slotId: null, degraded: true }` (run anyway), or — with
  * `onTimeout: "fail"` — refuses with `{ ok: true, slotId: null,
@@ -329,10 +356,10 @@ export function acquireSlot(
  * NEVER throws; failures are REPORTED, not swallowed: `true` = the state
  * file is in the released state (entry removed or already absent),
  * `false` = the locked RMW failed and the entry may still be on disk.
- * A false entry is owned by THIS live pid, so the dead-pid reaper can
- * never reclaim it — slot-tracking callers must retry (the concurrency
- * extension parks failed releases and sweeps); callers that ignore the
- * result rely on process-death reaping as the backstop.
+ * A false entry is owned by THIS live pid, so the dead/recycled-owner
+ * reaper can never reclaim it — slot-tracking callers must retry (the
+ * concurrency extension parks failed releases and sweeps); callers that
+ * ignore the result rely on process-death reaping as the backstop.
  */
 export function releaseSlot(
   slotId: string | null | undefined,
@@ -340,8 +367,8 @@ export function releaseSlot(
 
 /**
  * Cheap LOCK-FREE peek at whether the pool looks full right now (plain
- * unlocked read + dead-pid filter, no reaping write, no lock). Approximate
- * by design — see the .mjs docstring. ANY read/parse failure reports false
+ * unlocked read + dead/recycled-owner filter, no reaping write, no lock).
+ * Approximate by design — see the .mjs docstring. ANY read/parse failure reports false
  * (fail open to the legacy preflight queue).
  */
 export function peekPoolFull(): boolean;

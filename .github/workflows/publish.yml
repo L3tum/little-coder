@@ -47,7 +47,7 @@ jobs:
 
       - name: Install Python test and lint tools
         run: |
-          python -m pip install --upgrade pip pytest
+          python -m pip install --upgrade pip pytest pytest-cov
           python -m pip install ruff==0.16.1
 
       # Playwright is a runtime dep (browser-extract retention test runs a real
@@ -58,10 +58,14 @@ jobs:
 
       # Keep tag publishing on the same complete gate as push/PR CI: Vitest,
       # all Plannotator Bun files, TS + CheckJS, ESLint/Ruff and formatting,
-      # Python tests, coverage/ratchet, and every hermetic E2E (including
-      # preflight cancellation).
+      # Python tests and their coverage floor, coverage/ratchet, and every
+      # hermetic E2E (including preflight cancellation).
       - name: Run complete validation matrix
         run: npm run test:all
+        env:
+          # Instrument the single Python invocation inside test:all; do not
+          # run the benchmark suite a second time just for coverage.
+          PYTEST_ADDOPTS: "--cov=benchmarks --cov-report=term-missing --cov-fail-under=75"
 
       - name: Publish to npm with provenance
         run: npm publish --provenance --access public

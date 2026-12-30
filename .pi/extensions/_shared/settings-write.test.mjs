@@ -240,6 +240,47 @@ describe("settings-write.mjs (shared locked atomic writer)", () => {
     }
   });
 
+  it("repair: retains complete live records from a truncated document", async () => {
+    const root = mkTmp("r2-live");
+    try {
+      const path = join(root, "state.json");
+      const live = {
+        slotId: "live",
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+      };
+      const raw = JSON.stringify(
+        {
+          slots: [
+            live,
+            { slotId: "cut", pid: process.pid, startedAt: "2020-01-01" },
+          ],
+          degraded: [],
+        },
+        null,
+        2,
+      );
+      const cutAt = raw.indexOf('"slotId": "cut"') + '"slotId": "cut"'.length;
+      expect(cutAt).toBeGreaterThan(0);
+      // Keep the first complete lease and truncate the second one after its
+      // id; the incomplete record must not be resurrected as a partial slot.
+      writeFileSync(path, raw.slice(0, cutAt));
+      const res = await updateSettingsFile(
+        path,
+        (doc) => {
+          doc.slots.push({ slotId: "new", pid: process.pid });
+        },
+        { repair: true },
+      );
+      expect(res.ok).toBe(true);
+      expect(res.repaired).toMatch(/malformed JSON/);
+      const saved = JSON.parse(readFileSync(path, "utf-8"));
+      expect(saved.slots.map((slot) => slot.slotId)).toEqual(["live", "new"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("repair: non-object root also self-heals", async () => {
     const root = mkTmp("r3");
     try {

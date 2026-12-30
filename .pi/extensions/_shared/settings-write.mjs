@@ -47,9 +47,11 @@
 //      a crashed writer (pid reuse / crash between create and rename) is
 //      unlinked and retried once, and a planted symlink is never followed
 //      (the protocol itself lives in atomic-write.mjs);
-//   4. fail-safe: a malformed existing file is REFUSED (never clobbered) —
-//      updateSettingsFile reports it as {ok:false} with one reconciled
-//      message (the TS wording), which the launcher wrapper re-throws.
+//   4. fail-safe: by default a malformed existing file is REFUSED (never
+//      clobbered) — updateSettingsFile reports it as {ok:false} with one
+//      reconciled message (the TS wording), which the launcher wrapper
+//      re-throws. Machine-state callers may opt into repair:true, which
+//      salvages complete records before writing.
 //
 // ASYNC ONLY, on purpose: a sync entry point could only retry ELOCKED by
 // spinning the CPU (proper-lockfile's sync API never retries itself), and
@@ -92,6 +94,154 @@ const DEFAULT_LOCK_OPTS = {
 };
 
 const errMsg = (err) => (err instanceof Error ? err.message : String(err));
+
+// Machine-state files are small accounting documents, but a damaged file can
+// still contain a large prompt graph. Bound the salvage work so a corrupt
+// file cannot spend an unbounded amount of time under the settings lock.
+const MACHINE_RECOVERY_MAX_SOURCE_CHARS = 8 * 1024 * 1024;
+const MACHINE_RECOVERY_MAX_ATTEMPTS = 64;
+
+function machineRecoveryClosers(stack) {
+  let closers = "";
+  for (let i = stack.length - 1; i >= 0; i--) {
+    closers += stack[i] === "{" ? "}" : "]";
+  }
+  return closers;
+}
+
+/**
+ * Salvage the longest complete JSON-object prefix of a damaged machine-state
+ * document. The scanner ignores braces inside strings and records candidate
+ * cut points at commas and closing brackets. At each cut we close the still
+ * open containers and let JSON.parse validate the result; an incomplete final
+ * record is therefore dropped while earlier complete records survive.
+ *
+ * This is deliberately a best-effort recovery policy, not a JSON5 parser:
+ * arbitrary garbage still becomes a fresh document, and non-object roots are
+ * never resurrected. The bounded candidate/attempt limits keep recovery
+ * fail-safe for hostile or very large files.
+ *
+ * @param {string} raw
+ * @returns {Record<string, unknown> | null}
+ */
+function recoverMachineDocument(raw) {
+  if (
+    typeof raw !== "string" ||
+    raw.length === 0 ||
+    raw.length > MACHINE_RECOVERY_MAX_SOURCE_CHARS
+  ) {
+    return null;
+  }
+
+  const cuts = [];
+  const stack = [];
+  let inString = false;
+  let escaped = false;
+  const recordCut = (index) => {
+    cuts.push({ index, stack: stack.slice() });
+  };
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      stack.push(ch);
+      continue;
+    }
+    if (ch === "}" || ch === "]") {
+      const open = ch === "}" ? "{" : "[";
+      if (stack[stack.length - 1] === open) {
+        stack.pop();
+        const parent = stack[stack.length - 1];
+        // A close is useful only when it completes the root, a top-level
+        // field, or a top-level array element. Nested closes are handled by
+        // the enclosing record's boundary instead.
+        if (
+          stack.length === 0 ||
+          (stack.length === 1 && parent === "{") ||
+          (stack.length === 2 && parent === "[" && stack[0] === "{")
+        ) {
+          recordCut(i + 1);
+        }
+      }
+      continue;
+    }
+    if (ch === ",") {
+      const top = stack[stack.length - 1];
+      // Only commas at a top-level field or top-level array-element
+      // boundary are recovery cuts. A comma inside a partially written
+      // record must not make that record look complete.
+      if (
+        (top === "{" && stack.length === 1) ||
+        (top === "[" && stack.length === 2)
+      ) {
+        recordCut(i);
+        recordCut(i + 1);
+      }
+    }
+  }
+  const finalCut = { index: raw.length, stack: stack.slice() };
+
+  // Cuts were recorded in source order. Try the longest prefixes first so a
+  // recoverable document retains as many live records as possible. While a
+  // nested record is unfinished, try its boundary cuts before the raw-end
+  // candidate so the partial record is dropped rather than closed as `{}`.
+  cuts.reverse();
+  if (stack.length <= 1) cuts.unshift(finalCut);
+  else cuts.push(finalCut);
+  const seen = new Set();
+  let attempts = 0;
+  let examined = 0;
+  for (const cut of cuts) {
+    if (attempts >= MACHINE_RECOVERY_MAX_ATTEMPTS) break;
+    if (examined++ >= MACHINE_RECOVERY_MAX_ATTEMPTS * 4) break;
+    let prefix = raw.slice(0, cut.index).trimEnd();
+    // A cut immediately after a comma leaves a trailing separator. Removing
+    // it makes the preceding complete value/array element parseable.
+    while (prefix.endsWith(",")) prefix = prefix.slice(0, -1).trimEnd();
+    if (!prefix) continue;
+    // Do not turn a just-opened container (or a key awaiting its value) into
+    // an empty/partial record merely because we closed the containers.
+    const last = prefix[prefix.length - 1];
+    if (last === "{" || last === "[" || last === ":") continue;
+    const candidate = prefix + machineRecoveryClosers(cut.stack);
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    attempts++;
+    try {
+      const doc = JSON.parse(candidate);
+      if (doc && typeof doc === "object" && !Array.isArray(doc)) return doc;
+    } catch {
+      // This cut is inside a token/string or has malformed syntax; try the
+      // next shorter complete prefix.
+    }
+  }
+
+  // If even the object prefix is unusable, preserve a leading schema version
+  // when it is still readable. In particular, WebUI's future-version guard
+  // must not mistake a damaged v:2 document for an empty v:1 document.
+  const versionMatch =
+    /^\s*\{\s*"v"\s*:\s*("(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?|true|false|null)/.exec(
+      raw,
+    );
+  if (versionMatch) {
+    try {
+      return { v: JSON.parse(versionMatch[1]) };
+    } catch {
+      // fall through to the fresh-document policy
+    }
+  }
+  return null;
+}
 
 /**
  * Acquire the settings lock ASYNC (resource = the settings FILE PATH, sidecar
@@ -188,7 +338,9 @@ export async function acquireSettingsLock(settingsPath, opts = {}) {
  * `opts` (optional) = `{ staleMs?, maxRetries?, retryDelayMs?, repair? }`
  * tunes the lock retry budget (production defaults in DEFAULT_LOCK_OPTS);
  * `repair: true` changes the malformed-source policy (see below) and is
- * meant for MACHINE-WRITTEN state files, not human settings.
+ * meant for MACHINE-WRITTEN state files, not human settings. Repair first
+ * salvages complete records from the damaged document where possible; it
+ * only falls back to a fresh `{}` when no object prefix can be recovered.
  *
  * NEVER rejects: every failure (lock exhaustion, unreadable file,
  * malformed JSON, non-object root, write error) is returned as
@@ -202,14 +354,16 @@ export async function acquireSettingsLock(settingsPath, opts = {}) {
  * Malformed-source policy: by default an existing file that fails to
  * parse (or is not a JSON object) REFUSES the write — a human-edited
  * settings file is never silently clobbered. With `repair: true` such a
- * document (including a zero-length one) is instead replaced by a fresh
- * `{}` under the lock, the mutate runs against it, and the result carries
- * `repaired: <why>`. This is deliberate for machine state (e.g. the
- * concurrency slot file): a corrupted accounting file must self-heal at
- * the next write — permanently refusing every update would brick the
- * feature over a one-off truncated file, and losing a slot table costs
- * only an under-count until the dead-pid reaper converges. The next
- * successful write restores valid JSON, so the repair is one-shot.
+ * document (including a zero-length one) is instead repaired under the
+ * lock: the mutate runs against a recovered object prefix, and
+ * the result carries `repaired: <why>`. Complete records in the damaged
+ * prefix are retained; if no object prefix can be salvaged, the base is a
+ * fresh `{}`. This is deliberate for machine state (e.g. the concurrency
+ * slot file): a corrupted accounting file must self-heal at the next write —
+ * permanently refusing every update would brick the feature over a one-off
+ * truncated file, while retaining recoverable live records avoids turning
+ * that repair into an over-admission. The next successful write restores
+ * valid JSON, so the repair is one-shot.
  */
 export async function updateSettingsFile(settingsPath, mutate, opts = {}) {
   let release;
@@ -258,8 +412,11 @@ export async function updateSettingsFile(settingsPath, mutate, opts = {}) {
                 : `existing ${basename(settingsPath)} is ${bad}`,
           };
         }
-        // Machine state: start from a fresh document under the same lock;
-        // the mutate below writes valid JSON, healing the file one-shot.
+        // Machine state: retain every complete record we can salvage from the
+        // damaged source. Only when that is impossible start from a fresh
+        // document under the same lock; the mutate below writes valid JSON,
+        // healing the file one-shot.
+        doc = recoverMachineDocument(raw) ?? {};
         repaired = badError ? `${bad}: ${errMsg(badError)}` : bad;
       } else {
         doc = parsed;

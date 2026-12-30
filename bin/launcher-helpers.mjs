@@ -1,6 +1,12 @@
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { shouldAppendAgentsMd } from "../.pi/extensions/_shared/process-policy.mjs";
+import {
+  checkForUpdate,
+  isValidSemver,
+  readCacheAllowStale,
+  refreshUpdateCache,
+} from "./update-check.mjs";
 
 // ---------------------------------------------------------------------------
 // Shared spawn/AGENTS.md policy
@@ -47,11 +53,47 @@ export function formatLaunchTiming(marks) {
 }
 
 /**
+ * Run the little-coder update phase shared by the Node and Pi-Bolt launchers.
+ *
+ * The check is cache-only on the launch critical path. A stale cache is
+ * refreshed in the background for the next launch; an invalid/missing package
+ * version skips the check rather than comparing against a bogus version.
+ * `recordPhase` receives the same phase names as the launcher timing line.
+ *
+ * @param {{ pkgJson: { version?: unknown }, recordPhase: (phase: string) => void }} options
+ * @returns {Promise<boolean>} true when an update completed and the launcher
+ *   should exit instead of spawning pi.
+ */
+export async function runLauncherUpdateCheck({ pkgJson, recordPhase }) {
+  if (!isValidSemver(pkgJson?.version)) {
+    recordPhase("updateprompt");
+    return false;
+  }
+
+  // Read once so the foreground comparison and background refresh see the
+  // same snapshot. Both APIs are best-effort; a corrupt cache simply means no
+  // notice for this launch.
+  let cachedUpdate = null;
+  try {
+    cachedUpdate = readCacheAllowStale();
+  } catch {
+    cachedUpdate = null;
+  }
+  void refreshUpdateCache({ cache: cachedUpdate }); // never rejects
+  const exitAfterCheck = await checkForUpdate(pkgJson.version, {
+    cache: cachedUpdate,
+    onDecide: () => recordPhase("updatecheck"),
+  });
+  if (exitAfterCheck) return true;
+  recordPhase("updateprompt");
+  return false;
+}
+
+/**
  * Compose the pi argv shared by the Node and Pi-Bolt launchers.
  *
  * --no-update-check is a little-coder-only flag. Both launchers strip it before
- * forwarding: bolt has no update-check phase, but deliberately retains this
- * filter as its documented DEAD filter so the two argv shapes stay identical.
+ * forwarding so pi never receives the launcher-only option.
  */
 export function composeLauncherArgv({
   pkgRoot,

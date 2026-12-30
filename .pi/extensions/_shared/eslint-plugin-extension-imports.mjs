@@ -3,47 +3,47 @@
 //
 //   1. `no-cross-extension-import` — a production file inside one extension
 //      must not import from another extension's directory. Shared code
-//      lives in _shared/ leaves (which import nothing from extensions);
-//      a genuinely needed service gets exported through a documented
-//      service barrel (today: subagent/api.ts, allowed via `allow`).
-//      Test files (*.test.ts / *.test.mjs) are exempt so tests can
-//      white-box or vi.mock neighbouring extensions.
+//      lives in _shared/ leaves (which import nothing from extensions).
+//      Test files (*.test.* / __tests__/) are exempt so tests can white-box
+//      or vi.mock neighbouring extensions.
 //
 //   2. `shared-no-extension-import` — a file in _shared/ must not import
-//      from any extension (the direction the whole boundary exists to
-//      forbid). Shipped as a separate rule so the existing upward edges
-//      can be phased out without weakening rule 1; wire as "warn" until
-//      they're gone, then "error".
+//      from any other extension. This rule is an error: there are no
+//      grandfathered upward edges.
 //
-// Wiring (one-time, in eslint.config.mjs — currently off-limits to this
-// agent as user WIP, so the boundary is enforced meanwhile by
-// _shared/extension-imports.test.ts, which runs under `npm test`):
-//
-//   import extensionImports from "./.pi/extensions/_shared/eslint-plugin-extension-imports.mjs";
-//   ...
-//   {
-//     files: [".pi/extensions/**/*.ts", ".pi/extensions/**/*.mts", ".pi/extensions/**/*.mjs"],
-//     plugins: { "extension-imports": extensionImports },
-//     rules: {
-//       "extension-imports/no-cross-extension-import": ["error", { allow: ["subagent/api"] }],
-//       "extension-imports/shared-no-extension-import": "warn",
-//     },
-//   }
-//
-// The rules are pure (filename + specifier only — no filesystem access),
-// so they behave identically wherever eslint runs.
+// SOURCE_EXTENSIONS and ALLOWED_EDGES are the canonical metadata consumed by
+// eslint.config.mjs and extension-imports.test.ts. ALLOWED_EDGES contains
+// exact "<importer-relative-path>|<specifier>" pairs, so an exception cannot
+// silently broaden to another importer or import form. The rules themselves
+// are pure (filename + specifier only — no filesystem access).
 
-import path from "node:path";
+export const SOURCE_EXTENSIONS = ["ts", "mts", "cts", "js", "mjs", "cjs"];
+
+export const ALLOWED_EDGES = [
+  // The vendored footer fork's welcome header is the sole sanctioned
+  // cross-extension production edge (branding -> powerline-footer-unified).
+  "branding/index.ts|../powerline-footer-unified/welcome.ts",
+];
 
 const EXT_ROOT = ".pi/extensions/";
 
-/** Extension name owning `filename` ("_shared" counts as an owner), or null. */
-function ownerOf(filename) {
+function normalizeFilename(filename) {
+  return filename.replace(/\\/g, "/");
+}
+
+/** Path relative to .pi/extensions/, or null outside that root. */
+function extensionRelativePath(filename) {
   if (!filename) return null;
-  const norm = filename.split(path.sep).join("/");
+  const norm = normalizeFilename(filename);
   const idx = norm.lastIndexOf(EXT_ROOT);
   if (idx === -1) return null;
-  const rest = norm.slice(idx + EXT_ROOT.length);
+  return norm.slice(idx + EXT_ROOT.length);
+}
+
+/** Extension name owning `filename` ("_shared" counts as an owner), or null. */
+function ownerOf(filename) {
+  const rest = extensionRelativePath(filename);
+  if (rest === null) return null;
   const slash = rest.indexOf("/");
   // A bare file directly under .pi/extensions/ is not inside any extension.
   return slash === -1 ? null : rest.slice(0, slash);
@@ -51,7 +51,7 @@ function ownerOf(filename) {
 
 /** Lexical (no fs) resolution of a relative specifier to a repo-relative path. */
 function resolveSpec(filename, spec) {
-  const norm = filename.split(path.sep).join("/");
+  const norm = normalizeFilename(filename);
   const base = norm.slice(0, norm.lastIndexOf("/") + 1);
   let joined = base + spec;
   // Collapse "../" / "./" segments lexically.
@@ -69,7 +69,7 @@ function resolveSpec(filename, spec) {
 function targetOf(filename, spec) {
   if (!spec.startsWith("./") && !spec.startsWith("../")) return null;
   const { joined } = resolveSpec(filename, spec);
-  const idx = joined.indexOf(EXT_ROOT);
+  const idx = joined.lastIndexOf(EXT_ROOT);
   if (idx === -1) return null;
   const rest = joined.slice(idx + EXT_ROOT.length);
   const slash = rest.indexOf("/");
@@ -78,13 +78,20 @@ function targetOf(filename, spec) {
 
 /** True for test sources, which may reach across the boundary on purpose. */
 function isTestFile(filename) {
-  const norm = filename.split(path.sep).join("/");
+  const norm = normalizeFilename(filename);
   return /\.test\.[cm]?[jt]sx?$/.test(norm) || norm.includes("/__tests__/");
 }
 
-/** True when `joined` (repo-relative target) is covered by an `allow` entry. */
-function isAllowed(joined, allow) {
+/**
+ * True when this exact importer/specifier pair is allowed. Canonical
+ * ALLOWED_EDGES entries use the exact edge form; path fragments remain
+ * supported for callers of the standalone rule's legacy `allow` option.
+ */
+function isAllowed(filename, spec, joined, allow) {
+  const relative = extensionRelativePath(filename);
+  const edge = relative === null ? null : `${relative}|${spec}`;
   return (allow ?? []).some((entry) => {
+    if (entry.includes("|")) return entry === edge;
     const needle = entry.endsWith("/")
       ? entry
       : entry.replace(/\.[cm]?[jt]sx?$/, "");
@@ -106,7 +113,7 @@ function makeRule(direction, optsSchema) {
               type: "array",
               items: { type: "string" },
               description:
-                'Path fragments (extension-relative, e.g. "subagent/api") allowed to cross the boundary.',
+                'Exact "importer|specifier" edges (or legacy extension-relative path fragments) allowed to cross the boundary.',
             },
           },
           additionalProperties: false,
@@ -124,6 +131,7 @@ function makeRule(direction, optsSchema) {
       const filename = context.filename ?? context.getFilename();
       const owner = ownerOf(filename);
       if (owner === null || isTestFile(filename)) return {};
+      const allow = options.allow ?? ALLOWED_EDGES;
 
       const check = (node, source) => {
         if (typeof source !== "string") return;
@@ -149,7 +157,7 @@ function makeRule(direction, optsSchema) {
           owner !== "_shared" &&
           target !== owner &&
           target !== "_shared" &&
-          !isAllowed(joined, options.allow)
+          !isAllowed(filename, source, joined, allow)
         ) {
           context.report({
             node,

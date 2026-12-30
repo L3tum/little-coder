@@ -188,8 +188,12 @@ async function startMockModel(turns) {
       res.end();
     });
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  return { server, port: server.address().port };
+  await new Promise((r) => server.listen(0, "127.0.0.1", () => r()));
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("mock model server did not bind a TCP port");
+  }
+  return { server, port: address.port };
 }
 
 // ── RPC client (newline-delimited JSON, same protocol as the other
@@ -271,6 +275,7 @@ async function runScenario(opts) {
   // callIds of ops[0..k-1], so "body contains ops[i].callId" ⇒ answer with
   // ops[i+1]; a body containing nothing (request 0) ⇒ ops[0].
   const ops = opts.ops;
+  /** @type {Array<{ match: string | null, chunks: object[] }>} */
   const turns = [
     { match: ops[ops.length - 1].callId, chunks: textTurn("cmpl-e2e", "done") },
   ];

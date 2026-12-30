@@ -28,6 +28,13 @@ import { forgetClosedFile, LSPManager } from "./lsp-core.ts";
 const A = "/tmp/fake/a.ts";
 const B = "/tmp/fake/b.ts";
 
+async function drainUnhandledRejection(): Promise<void> {
+  // Node emits unhandledRejection after the current event-loop turn. Drain
+  // two immediate checkpoints instead of relying on a wall-clock sleep.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 function fakeClient(paths: string[]) {
   return {
     openFiles: new Map(
@@ -317,6 +324,9 @@ describe("lsp-core sync cache", () => {
       },
     ]);
 
+    // Isolate the sync-cache assertion from the real diagnostics debounce;
+    // the fake client has no push event to wait for.
+    (manager as any).waitForDiagnostics = () => Promise.resolve(true);
     const first = await manager.touchFileAndWait(file, 100);
     expect(first.receivedResponse).toBe(true);
     const readsAfterFirst = countReads(readSpy, file);
@@ -382,10 +392,14 @@ describe("lsp-core initClient: server death after initialize", () => {
       );
       expect(client).toBeDefined();
 
-      // Let the dead-pipe write and the child exit event settle. Without the
-      // fix, the `initialized` notification's promise rejects here with no
-      // handler, and vitest fails the run with an unhandled rejection.
-      await new Promise((r) => setTimeout(r, 300));
+      // Wait for the actual close transition, then drain the dead-pipe
+      // rejection checkpoint. Without the fix, vitest fails on the
+      // unhandled rejection.
+      await vi.waitFor(() => expect(client.closed).toBe(true), {
+        timeout: 2_000,
+        interval: 10,
+      });
+      await drainUnhandledRejection();
       expect(client.closed).toBe(true);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -449,7 +463,7 @@ describe("vscode-jsonrpc sendRequest on a dead pipe (postinstall patch)", () => 
       // Without the patch, vscode-jsonrpc 8.2.0 leaks exactly one floating
       // rejection from the async Promise executor in sendRequest (stack
       // through vscode-jsonrpc/lib/node/ril.js) after this await.
-      await new Promise((r) => setTimeout(r, 100));
+      await drainUnhandledRejection();
       expect(rejections).toHaveLength(0);
     } finally {
       process.off("unhandledRejection", onRejection);
@@ -493,8 +507,9 @@ describe("lsp-core shutdown (/new): dead client pipe", () => {
       await expect(manager.shutdown()).resolves.toBeUndefined();
       expect(client.closed).toBe(true);
 
-      // Give any leaked promise time to surface as an unhandled rejection.
-      await new Promise((r) => setTimeout(r, 100));
+      // Drain the checkpoint where a leaked promise surfaces as an
+      // unhandled rejection.
+      await drainUnhandledRejection();
       expect(rejections).toHaveLength(0);
     } finally {
       process.off("unhandledRejection", onRejection);

@@ -85,6 +85,36 @@ describe("bounded shell history", () => {
       await readGlobalShellHistoryAsync("/bin/bash", controller.signal),
     ).toEqual([]);
   });
+
+  it("handles missing files when the signal is already aborted", async () => {
+    rmSync(histfile);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const globalController = new AbortController();
+      globalController.abort();
+      expect(
+        await readGlobalShellHistoryAsync("/bin/bash", globalController.signal),
+      ).toEqual([]);
+
+      const projectController = new AbortController();
+      projectController.abort();
+      expect(
+        await readProjectHistoryAsync(
+          join(home, "missing-project"),
+          projectController.signal,
+        ),
+      ).toEqual([]);
+
+      // Let the already-created stat promises reject so Node can report any
+      // rejection that withAbort failed to observe.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
 
 describe("project history async cache", () => {

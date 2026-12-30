@@ -111,6 +111,65 @@ describe("runCodeNode — failures", () => {
     expect(r.ok).toBe(false);
     expect(typeof r.error).toBe("string");
   }, 5000);
+
+  it("rejects a Promise result instead of serializing it as {}", () => {
+    const r = runCodeNode("(async () => 'eventual')", base);
+    expect(r.ok).toBe(false);
+    expect(r.error).toMatch(/Promise/i);
+    expect(r.error).toMatch(/async/i);
+    expect(r).not.toHaveProperty("value");
+  });
+
+  it("rejects Promise-returning module exports", () => {
+    const r = runCodeNode(
+      "module.exports = async () => 'eventual-module';",
+      base,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.error).toMatch(/Promise/i);
+    expect(r).not.toHaveProperty("value");
+  });
+
+  it("rejects a directly assigned Promise module value", () => {
+    const r = runCodeNode(
+      "module.exports = Promise.resolve('eventual-module-value');",
+      base,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.error).toMatch(/Promise/i);
+    expect(r).not.toHaveProperty("value");
+  });
+
+  it("rejects thenables instead of treating them as JSON objects", () => {
+    const r = runCodeNode(
+      "(ctx) => ({ then(resolve) { resolve('eventual'); } })",
+      base,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.error).toMatch(/Promise/i);
+    expect(r).not.toHaveProperty("value");
+  });
+
+  it("times out a CPU-bound infinite loop after an await", () => {
+    const r = runCodeNode(
+      "(async () => { await Promise.resolve(); while (true) {} })",
+      base,
+      50,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.error).toMatch(/timed out|Promise|async/i);
+  }, 5000);
+
+  it("handles a rejected Promise result without leaking it", async () => {
+    const r = runCodeNode(
+      "(async () => { await Promise.resolve(); throw new Error('async boom'); })",
+      base,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.error).toMatch(/Promise/i);
+    // Let the host microtask queue drain; the rejection must already be handled.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
 });
 
 describe("runCodeNode — host isolation", () => {

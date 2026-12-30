@@ -37,8 +37,19 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import * as serverMod from "./server.mjs";
+import * as serverAuthMod from "./server-auth.mjs";
+import * as serverFleetMod from "./server-fleet.mjs";
+import * as serverSseMod from "./server-sse.mjs";
+import * as serverOpsMod from "./server-ops.mjs";
+import * as serverStaticMod from "./server-static.mjs";
+import * as serverTailMod from "./server-tail.mjs";
 import * as fleetMod from "./fleet-bridge.mjs";
 import * as stateMod from "../_shared/webui-state.mjs";
+import * as workflowDefMod from "../_shared/workflow-def.mjs";
+import * as workflowCoreMod from "../_shared/workflow-core.mjs";
+import * as workflowValidationMod from "../_shared/workflow-validation.mjs";
+import * as workflowStorageMod from "../_shared/workflow-storage.mjs";
+import * as workflowStartersMod from "../_shared/workflow-starters.mjs";
 
 const NAME = String.raw`[A-Za-z_$][A-Za-z0-9_$]*`;
 
@@ -144,6 +155,30 @@ describe("d.mts declaration parity", () => {
     expectParity(serverMod as Record<string, unknown>, "./server.d.mts");
   });
 
+  it("server auth/SSE/fleet leaves match their declarations", () => {
+    expectParity(
+      serverAuthMod as Record<string, unknown>,
+      "./server-auth.d.mts",
+    );
+    expectParity(serverSseMod as Record<string, unknown>, "./server-sse.d.mts");
+    expectParity(
+      serverFleetMod as Record<string, unknown>,
+      "./server-fleet.d.mts",
+    );
+  });
+
+  it("server RPC/static/tail leaves match their declarations", () => {
+    expectParity(serverOpsMod as Record<string, unknown>, "./server-ops.d.mts");
+    expectParity(
+      serverStaticMod as Record<string, unknown>,
+      "./server-static.d.mts",
+    );
+    expectParity(
+      serverTailMod as Record<string, unknown>,
+      "./server-tail.d.mts",
+    );
+  });
+
   it("fleet-bridge.mjs value exports match fleet-bridge.d.mts value declarations", () => {
     expectParity(fleetMod as Record<string, unknown>, "./fleet-bridge.d.mts");
   });
@@ -152,6 +187,29 @@ describe("d.mts declaration parity", () => {
     expectParity(
       stateMod as Record<string, unknown>,
       "../_shared/webui-state.d.mts",
+    );
+  });
+
+  it("workflow-def barrel and leaves match their declarations", () => {
+    expectParity(
+      workflowDefMod as Record<string, unknown>,
+      "../_shared/workflow-def.d.mts",
+    );
+    expectParity(
+      workflowCoreMod as Record<string, unknown>,
+      "../_shared/workflow-core.d.mts",
+    );
+    expectParity(
+      workflowValidationMod as Record<string, unknown>,
+      "../_shared/workflow-validation.d.mts",
+    );
+    expectParity(
+      workflowStorageMod as Record<string, unknown>,
+      "../_shared/workflow-storage.d.mts",
+    );
+    expectParity(
+      workflowStartersMod as Record<string, unknown>,
+      "../_shared/workflow-starters.d.mts",
     );
   });
 
@@ -164,7 +222,7 @@ describe("d.mts declaration parity", () => {
     // Direction A: drop createSseRegistry from the declaration text → the
     // live runtime export is now undeclared and the check must fail.
     const undeclared = serverDecls.replace(
-      /export function createSseRegistry/g,
+      /export \{ createSseRegistry \} from "\.\/server-sse\.mjs";/,
       "",
     );
     expect(() =>

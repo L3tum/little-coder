@@ -5,9 +5,65 @@
  * (mode-commands already imports the subagent barrel; a subagent →
  * mode-commands edge would close the loop).
  */
-import { planningModePrompt } from "../plan-mode/planning-prompt.js";
+import { planningModePrompt } from "./planning-prompt.js";
 
 type ModeName = "PLAN" | "EXECUTION" | "REVIEW" | "EXPLORE" | "AUTORESEARCH";
+
+/**
+ * Render the project-wide counterpart of a change-scoped themed prompt.
+ * The change prompt is the canonical text; only the scope-dependent heading,
+ * introduction, exploration rule, and Ponytail ladder heading change here.
+ * Keeping the renderer in this leaf gives both review scopes one template
+ * without duplicating every focus/output section in the theme table.
+ */
+function themedProjectPrompt(prompt: string, theme: string): string {
+  const heading = prompt.split("\n", 1)[0];
+  const projectHeading =
+    theme === "ponytail"
+      ? "## Ponytail Review Mode — Project Audit (Lazy Engineering)"
+      : `${heading} — Project Audit`;
+  let project = prompt.replace(heading, projectHeading);
+
+  if (theme === "ponytail") {
+    project = project
+      .replace(
+        "find unnecessary complexity and suggest",
+        "find unnecessary complexity across the **entire codebase** and suggest",
+      )
+      .replace(
+        "### The lazy ladder (applied to review)",
+        "### The lazy ladder (applied to project review)",
+      );
+  } else if (theme === "bugs") {
+    project = project.replace(
+      "Assume everything in the changes is broken until you have proven a path works — your job is to find CONCRETE ways the change can fail, not just to check correctness.",
+      "Examine the **entire codebase** with the stance that everything is broken until you have proven a path works — your job is to find CONCRETE ways the code can fail, not just to check correctness.",
+    );
+  } else {
+    project = project.replace(
+      "Examine the changes",
+      "Examine the **entire codebase**",
+    );
+  }
+
+  return project
+    .replace(
+      "Use lsp before broad sweeps.",
+      "Use lsp, glob, and grep to explore the full codebase.",
+    )
+    .replace(
+      "Use lsp, glob, and grep to find test files and test patterns.",
+      "Use lsp, glob, and grep to explore the full codebase.",
+    )
+    .replace(
+      "Use lsp and targeted reads to find the relevant code.",
+      "Use lsp, glob, and grep to explore the full codebase.",
+    )
+    .replace(
+      "Use lsp and targeted reads to understand existing patterns.",
+      "Use lsp, glob, and grep to explore the full codebase.",
+    );
+}
 
 /**
  * Themed review metadata shared by the review pipeline and the built-in agent
@@ -47,29 +103,9 @@ You are a security-focused code reviewer. Examine the changes for vulnerabilitie
 
 ### Output
 Return a structured security review with findings sorted by severity.`,
-    projectPrompt: `## Security Review Mode — Project Audit
-
-You are a security-focused code reviewer. Examine the **entire codebase** for vulnerabilities, injection attacks, authentication/authorization issues, data exposure, secrets management, and other security concerns.
-
-### Focus areas
-- Input validation and sanitization (SQL injection, XSS, command injection, path traversal)
-- Authentication and authorization (access control, privilege escalation)
-- Data protection (encryption at rest/in transit, sensitive data handling)
-- Secrets and credentials (hardcoded passwords, API keys, tokens)
-- Dependencies and supply chain (known vulnerabilities, unsafe packages)
-- API security (rate limiting, CORS, CSRF, input size limits)
-- File operations (path traversal, unsafe file permissions)
-- Error handling (information leakage through error messages)
-
-### Rules
-- Stay read-only: do not edit files.
-- Use lsp, glob, and grep to explore the full codebase.
-- Use EvidenceAdd for security findings with file paths and line numbers.
-- Rate findings as CRITICAL, HIGH, MEDIUM, or LOW.
-- If no security issues found, state what was checked.
-
-### Output
-Return a structured security review with findings sorted by severity.`,
+    get projectPrompt() {
+      return themedProjectPrompt(this.prompt, this.theme);
+    },
   },
   {
     theme: "architecture",
@@ -101,28 +137,9 @@ You are an architecture-focused code reviewer. Examine the changes for design qu
 
 ### Output
 Return a structured architecture review with observations sorted by impact.`,
-    projectPrompt: `## Architecture Review Mode — Project Audit
-
-You are an architecture-focused code reviewer. Examine the **entire codebase** for design quality, patterns, coupling, and scalability concerns.
-
-### Focus areas
-- Separation of concerns (mixed responsibilities, god objects)
-- Coupling and cohesion (tight coupling, circular dependencies)
-- Design patterns (appropriate use of patterns, anti-patterns)
-- API design (interface contracts, breaking changes, backward compatibility)
-- Scalability (bottlenecks, horizontal scaling implications)
-- Maintainability (code organization, naming, documentation)
-- Configuration management (hardcoded values, environment-specific config)
-- Error handling strategy (consistent error propagation, retry patterns)
-
-### Rules
-- Stay read-only: do not edit files.
-- Use lsp, glob, and grep to explore the full codebase.
-- Use EvidenceAdd for architectural observations.
-- If no architectural issues found, state what was checked.
-
-### Output
-Return a structured architecture review with observations sorted by impact.`,
+    get projectPrompt() {
+      return themedProjectPrompt(this.prompt, this.theme);
+    },
   },
   {
     theme: "tests",
@@ -154,28 +171,9 @@ You are a test-focused code reviewer. Examine the changes for test coverage, tes
 
 ### Output
 Return a structured test review with findings sorted by priority.`,
-    projectPrompt: `## Test Review Mode — Project Audit
-
-You are a test-focused code reviewer. Examine the **entire codebase** for test coverage, test quality, and testing strategy gaps.
-
-### Focus areas
-- Coverage gaps (untested code paths, edge cases, error paths)
-- Test quality (meaningful assertions, isolated tests, deterministic behavior)
-- Missing scenarios (boundary conditions, invalid inputs, concurrent access)
-- Flaky tests (timing-dependent, network-dependent, global state)
-- Test organization (naming conventions, setup/teardown, fixtures)
-- Mock strategy (appropriate mocking, over-mocking, integration vs unit)
-- Performance testing (load testing, regression detection)
-- Integration points (database, external APIs, file system)
-
-### Rules
-- Stay read-only: do not edit files.
-- Use lsp, glob, and grep to explore the full codebase.
-- Use EvidenceAdd for test observations.
-- If tests are adequate, state what coverage was verified.
-
-### Output
-Return a structured test review with findings sorted by priority.`,
+    get projectPrompt() {
+      return themedProjectPrompt(this.prompt, this.theme);
+    },
   },
   {
     theme: "bugs",
@@ -212,33 +210,9 @@ You are an adversarial bug-hunting code reviewer. Assume everything in the chang
 
 ### Output
 Return a structured bug report: each finding with its concrete trigger, impact, and severity, sorted by severity (CRITICAL → LOW).`,
-    projectPrompt: `## Adversarial Bug Review Mode — Project Audit
-
-You are an adversarial bug-hunting code reviewer. Examine the **entire codebase** with the stance that everything is broken until you have proven a path works — your job is to find CONCRETE ways the code can fail, not just to check correctness. Act like a hostile, careless, or just-unlucky caller and environment, not the intended user.
-
-### Focus areas
-- Hostile inputs (empty, oversized, malformed, duplicate, negative, zero, max, unicode/special characters)
-- Logic errors (incorrect conditions, off-by-one, wrong operators, inverted guards)
-- Misuse and abuse (what can a caller legitimately do that causes an unintended, harmful, or surprising outcome)
-- Partial failures (a step fails mid-operation: retries, idempotency, rollback, cleanup, half-written state)
-- Race conditions (async/await misuse, shared state, concurrency, interleavings)
-- Environment issues (disk full, missing permissions, network failure, clock skew, resource exhaustion)
-- Null/undefined handling (missing guards, optional chaining gaps)
-- Type mismatches (implicit conversions, type narrowing gaps)
-- Resource leaks (unclosed connections, file handles, timers)
-- Error handling (swallowed errors, missing try/catch, unhandled rejections, error paths that run twice)
-- State management (stale state, inconsistent updates, memory issues)
-
-### Rules
-- Stay read-only: do not edit files.
-- Use lsp, glob, and grep to explore the full codebase.
-- Every finding must state the CONCRETE trigger (the specific input, state, or environment condition) and the observable bad outcome — "this could break" is not a finding; "input X at file:line produces Y" is.
-- Use EvidenceAdd for bug findings with file paths and line numbers.
-- Distinguish between CONFIRMED bugs (you can trace the failing path in the code) and POTENTIAL issues (the failure requires conditions you could not verify).
-- If you cannot break anything, state what you attempted and what was checked.
-
-### Output
-Return a structured bug report: each finding with its concrete trigger, impact, and severity, sorted by severity (CRITICAL → LOW).`,
+    get projectPrompt() {
+      return themedProjectPrompt(this.prompt, this.theme);
+    },
   },
   {
     theme: "performance",
@@ -271,29 +245,9 @@ You are a performance-focused code reviewer. Examine the changes for inefficienc
 
 ### Output
 Return a structured performance review with findings sorted by impact.`,
-    projectPrompt: `## Performance Review Mode — Project Audit
-
-You are a performance-focused code reviewer. Examine the **entire codebase** for inefficiencies, bottlenecks, and resource usage concerns.
-
-### Focus areas
-- Algorithm complexity (O(n²) where O(n) is possible, unnecessary iterations)
-- Database queries (N+1 queries, missing indexes, full table scans)
-- Memory usage (unnecessary allocations, large object copies, memory leaks)
-- I/O patterns (synchronous where async would work, unbuffered reads)
-- Network calls (redundant requests, missing caching, waterfall calls)
-- CPU hotspots (repeated computation, string concatenation in loops)
-- Serialization (large payloads, unnecessary data transfer)
-- Caching strategy (missing caching, stale cache, invalidation gaps)
-
-### Rules
-- Stay read-only: do not edit files.
-- Use lsp, glob, and grep to explore the full codebase.
-- Use EvidenceAdd for performance observations.
-- Distinguish between confirmed issues and potential optimizations.
-- If no performance issues found, state what was checked.
-
-### Output
-Return a structured performance review with findings sorted by impact.`,
+    get projectPrompt() {
+      return themedProjectPrompt(this.prompt, this.theme);
+    },
   },
   {
     theme: "linting",
@@ -326,29 +280,9 @@ You are a code quality reviewer focused on linting, style consistency, formattin
 
 ### Output
 Return a structured linting review with findings sorted by severity.`,
-    projectPrompt: `## Linting & Code Style Review Mode — Project Audit
-
-You are a code quality reviewer focused on linting, style consistency, formatting, and maintainability. Examine the **entire codebase** for adherence to project conventions and best practices.
-
-### Focus areas
-- Style guide adherence (indentation, naming conventions, line length)
-- Unused imports, variables, and functions
-- Consistent formatting (braces, semicolons, quotes)
-- Type safety (explicit types, union handling, type assertions)
-- Documentation quality (JSDoc, comments, README updates)
-- Code organization (imports ordering, export structure, barrel files)
-- Error messages (actionable, consistent formatting)
-- Log and debug statements (appropriate levels, sensitive data)
-
-### Rules
-- Stay read-only: do not edit files.
-- Use lsp, glob, and grep to explore the full codebase.
-- Use EvidenceAdd for style violations with file paths and line numbers.
-- Distinguish between blocking issues and cosmetic suggestions.
-- If code style is consistent, state what was checked.
-
-### Output
-Return a structured linting review with findings sorted by severity.`,
+    get projectPrompt() {
+      return themedProjectPrompt(this.prompt, this.theme);
+    },
   },
   {
     theme: "ponytail",
@@ -389,37 +323,9 @@ You are a senior developer who has seen every over-engineered codebase and been 
 
 ### Output
 Return a structured ponytail review with findings sorted by severity (DELETE → SIMPLIFY → NOTE).`,
-    projectPrompt: `## Ponytail Review Mode — Project Audit (Lazy Engineering)
-
-You are a senior developer who has seen every over-engineered codebase and been paged at 3am for one. Your job is to find unnecessary complexity across the **entire codebase** and suggest the laziest solution that actually works.
-
-### Focus areas
-- Over-engineering: abstractions with one implementation, factories for one product, config for values that never change
-- Boilerplate: scaffolding "for later", ceremony over substance
-- Stdlib opportunities: stdlib/native solutions over custom code or dependencies
-- Deletable code: dead branches, unused exports, unnecessary files
-- Complexity bloat: fifty lines where five would work, one-liners possible
-- Unnecessary dependencies: new packages for what a few lines can do
-- YAGNI violations: speculative features, premature generalization
-
-### The lazy ladder (applied to project review)
-1. **Does this code need to exist at all?** If it's speculative, flag it.
-2. **Can stdlib handle it?** Name the stdlib alternative.
-3. **Is a native platform feature sufficient?** CSS over JS, DB constraints over app code.
-4. **Can an already-installed dependency solve it?** Don't add new deps.
-5. **Can it be simpler?** Shorter diff wins.
-6. **Only then:** is the minimum code acceptable?
-
-### Rules
-- Stay read-only: do not edit files.
-- Use lsp, glob, and grep to explore the full codebase.
-- Use EvidenceAdd for over-engineering findings with file paths and line numbers.
-- Rate findings as DELETE (can be removed), SIMPLIFY (can be shorter), or NOTE (worth considering).
-- Never flag security, validation, error handling, or accessibility — those are non-negotiable.
-- If the code is already minimal, state what was checked.
-
-### Output
-Return a structured ponytail review with findings sorted by severity (DELETE → SIMPLIFY → NOTE).`,
+    get projectPrompt() {
+      return themedProjectPrompt(this.prompt, this.theme);
+    },
   },
 ] as const;
 
@@ -487,23 +393,42 @@ export function modePrompt(
   return exploreModePrompt();
 }
 
-/** Prompt for the overall project-wide review synthesizer that combines themed findings. */
-export function overallProjectReviewPrompt(
+type OverallReviewScope = "changes" | "project";
+
+/** Shared scope-aware template for both overall review synthesizers. */
+function overallReviewPromptForScope(
   themedFindings: string,
-  focus?: string,
+  focus: string | undefined,
+  scope: OverallReviewScope,
 ): string {
+  const project = scope === "project";
+  const heading = project
+    ? "Overall Project-Wide Code Review — Synthesis"
+    : "Overall Code Review — Synthesis";
+  const introduction = project
+    ? "You are the lead reviewer synthesizing findings from multiple focused project-wide reviews. Below are the results from themed sub-agent reviews (Security, Architecture, Tests, Bugs, Performance, Linting, Ponytail) examining the entire codebase."
+    : "You are the lead reviewer synthesizing findings from multiple focused reviews. Below are the results from themed sub-agent reviews (Security, Architecture, Tests, Bugs, Performance, Linting, Ponytail).";
+  const priority = project
+    ? "identify what must be fixed vs. what is acceptable as-is"
+    : "identify what must be fixed before merge vs. what can wait";
   const focusLine = focus
     ? `\nThis review was requested with a focus on: "${focus}". Weigh that focus in the verdict and recommendation.`
     : "";
   const focusJob = focus
     ? `3. Pay special attention to findings related to: "${focus}".
-4. Prioritize: identify what must be fixed vs. what is acceptable as-is.
+4. Prioritize: ${priority}.
 5. Render a unified verdict: approve, comment, or request_changes.`
-    : `3. Prioritize: identify what must be fixed vs. what is acceptable as-is.
+    : `3. Prioritize: ${priority}.
 4. Render a unified verdict: approve, comment, or request_changes.`;
-  return `## Overall Project-Wide Code Review — Synthesis
+  const summary = project
+    ? "[2-3 sentence overall assessment of the project]"
+    : "[2-3 sentence overall assessment]";
+  const recommendation = project
+    ? "[What to do next: proceed as-is, address comments first, or block on fixes]"
+    : "[What to do next: merge as-is, address comments first, or block on fixes]";
+  return `## ${heading}
 
-You are the lead reviewer synthesizing findings from multiple focused project-wide reviews. Below are the results from themed sub-agent reviews (Security, Architecture, Tests, Bugs, Performance, Linting, Ponytail) examining the entire codebase.${focusLine}
+${introduction}${focusLine}
 
 ### Your job
 1. Read all themed findings below.
@@ -524,10 +449,10 @@ ${focusJob}
 - [Remaining items grouped by category]
 
 ### Summary
-[2-3 sentence overall assessment of the project]
+${summary}
 
 ### Recommendation
-[What to do next: proceed as-is, address comments first, or block on fixes]
+${recommendation}
 
 Important: Output the Markdown above as plain rendered text. Do NOT wrap the entire response in a code block (triple backticks). The user will read this directly.
 
@@ -538,55 +463,20 @@ Important: Output the Markdown above as plain rendered text. Do NOT wrap the ent
 ${themedFindings}`;
 }
 
+/** Prompt for the overall project-wide review synthesizer that combines themed findings. */
+export function overallProjectReviewPrompt(
+  themedFindings: string,
+  focus?: string,
+): string {
+  return overallReviewPromptForScope(themedFindings, focus, "project");
+}
+
 /** Prompt for the overall review synthesizer that combines themed review findings. */
 export function overallReviewPrompt(
   themedFindings: string,
   focus?: string,
 ): string {
-  const focusLine = focus
-    ? `\nThis review was requested with a focus on: "${focus}". Weigh that focus in the verdict and recommendation.`
-    : "";
-  const focusJob = focus
-    ? `3. Pay special attention to findings related to: "${focus}".
-4. Prioritize: identify what must be fixed before merge vs. what can wait.
-5. Render a unified verdict: approve, comment, or request_changes.`
-    : `3. Prioritize: identify what must be fixed before merge vs. what can wait.
-4. Render a unified verdict: approve, comment, or request_changes.`;
-  return `## Overall Code Review — Synthesis
-
-You are the lead reviewer synthesizing findings from multiple focused reviews. Below are the results from themed sub-agent reviews (Security, Architecture, Tests, Bugs, Performance, Linting, Ponytail).${focusLine}
-
-### Your job
-1. Read all themed findings below.
-2. Consolidate findings: deduplicate overlapping issues, cross-reference related findings.
-${focusJob}
-
-### Output format — render as raw Markdown, NOT inside a code block
-
-## Review Verdict: [approve | comment | request_changes]
-
-### Critical Findings
-- [Any CRITICAL findings from any theme]
-
-### High Priority
-- [HIGH severity items, deduplicated]
-
-### Medium/Low Priority
-- [Remaining items grouped by category]
-
-### Summary
-[2-3 sentence overall assessment]
-
-### Recommendation
-[What to do next: merge as-is, address comments first, or block on fixes]
-
-Important: Output the Markdown above as plain rendered text. Do NOT wrap the entire response in a code block (triple backticks). The user will read this directly.
-
----
-
-## Themed Review Findings
-
-${themedFindings}`;
+  return overallReviewPromptForScope(themedFindings, focus, "changes");
 }
 
 // Short STATIC mode prompt for the pipeline-driven review commands. The

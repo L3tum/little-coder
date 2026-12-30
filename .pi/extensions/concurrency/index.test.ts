@@ -97,6 +97,7 @@ import {
   type AcquireSlotResult,
 } from "../_shared/concurrency.mjs";
 import { createMockPi } from "../_shared/test-mock.ts";
+import { until } from "../../../scripts/_lib/test-helpers.ts";
 
 const acquireMock = vi.mocked(acquireSlot);
 const releaseMock = vi.mocked(releaseSlot);
@@ -1600,13 +1601,21 @@ describe("concurrency slot-wait loop: tick I/O (real acquireSlot)", () => {
     >("../_shared/concurrency.mjs");
     writeSettings(2);
     writeFullPool(2);
+    let observedFullPool = false;
     const pending = acquireSlot({
       waitMs: 5,
       maxWaitMs: 5000,
       notifyThrottleMs: 0,
+      onWait: () => {
+        observedFullPool = true;
+      },
     });
-    // Let a few GATED ticks pass (no RMW — the file is unchanged).
-    await new Promise((r) => setTimeout(r, 50));
+    // Wait for the first full-pool tick; the next tick must observe the
+    // external writer's changed freshness key.
+    await until(
+      "the real slot waiter to observe the full pool",
+      () => observedFullPool,
+    );
     // An external writer frees one slot (a sibling's releaseSlot).
     writeFullPool(1);
     const result = await pending;
@@ -1627,12 +1636,19 @@ describe("concurrency slot-wait loop: tick I/O (real acquireSlot)", () => {
     >("../_shared/concurrency.mjs");
     writeSettings(2);
     writeFullPool(2);
+    let observedFullPool = false;
     const pending = acquireSlot({
       waitMs: 5,
       maxWaitMs: 5000,
       notifyThrottleMs: 0,
+      onWait: () => {
+        observedFullPool = true;
+      },
     });
-    await new Promise((r) => setTimeout(r, 50));
+    await until(
+      "the real slot waiter to observe the full pool",
+      () => observedFullPool,
+    );
     // Bump the cap WITHOUT touching the state file: the freshness-cached
     // settings read must see the new mtime/size (cache miss) and re-parse,
     // so the gated tick falls through to the locked RMW and acquires.

@@ -9,6 +9,7 @@ import {
   readDangerousCall,
   type DangerousCallRecord,
 } from "../_shared/dangerous-calls.mjs";
+import { until } from "../../../scripts/_lib/test-helpers.ts";
 
 const AWAY_ENTRY = fileURLToPath(new URL("./index.ts", import.meta.url));
 const PERMISSION_GATE_ENTRY = fileURLToPath(
@@ -20,15 +21,21 @@ const SECURITY_ENTRY = fileURLToPath(
 const SESSION = "away-loader-fidelity-session";
 
 async function expectDecision(command: string) {
-  const deadline = Date.now() + 5000;
-  for (;;) {
-    const record = readDangerousCall(SESSION) as DangerousCallRecord | null;
-    if (record?.lastDecision === "denied" && record.lastCommand === command)
-      return;
-    if (Date.now() > deadline)
-      throw new Error(`dangerous-call denial for ${command} was not recorded`);
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
+  await until(
+    "dangerous-call denial was recorded",
+    () => {
+      const record = readDangerousCall(SESSION) as DangerousCallRecord | null;
+      return (
+        record?.lastDecision === "denied" && record.lastCommand === command
+      );
+    },
+    {
+      timeoutMs: 5000,
+      intervalMs: 25,
+      timeoutMessage: () =>
+        `dangerous-call denial for ${command} was not recorded`,
+    },
+  );
 }
 
 // Exercise the actual bundled pi loader, rather than a hand-built extension

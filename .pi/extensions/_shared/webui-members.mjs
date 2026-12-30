@@ -27,6 +27,7 @@ import {
   reapChanged,
   commitState,
   readWebUiState,
+  WEBUI_MEMBER_MAX,
 } from "./webui-state-core.mjs";
 import { memberTokenMatches, sanitizeToken } from "./webui-tokens.mjs";
 
@@ -119,6 +120,7 @@ function sanitizeMemberFields(fields) {
 export async function registerMember(fields, opts) {
   const san = sanitizeMemberFields(fields);
   if (san.ok === false) return { ok: false, error: san.error };
+  let memberCapReached = false;
   const res = await updateWebUiState((doc) => {
     const state = normalizeState(doc) ?? { owner: null, members: [] };
     const existing = state.members.find((m) => m.pid === fields.pid);
@@ -187,12 +189,21 @@ export async function registerMember(fields, opts) {
         existing.token = san.entry.token;
       }
       if (!Array.isArray(existing.ops)) existing.ops = [];
+    } else if (state.members.length >= WEBUI_MEMBER_MAX) {
+      // Refuse overflow instead of evicting a live member and dropping its
+      // pending ops. Persist the normalized/reaped/capped document so a
+      // legacy oversized file is still healed by this pass.
+      memberCapReached = true;
+      commitState(doc, state);
+      return;
     } else {
       state.members.push(san.entry);
     }
     commitState(doc, state);
   }, opts);
-  return res.ok ? { ok: true } : { ok: false, error: res.error };
+  if (!res.ok) return { ok: false, error: res.error };
+  if (memberCapReached) return { ok: false, error: "fleet member cap reached" };
+  return { ok: true };
 }
 
 /**

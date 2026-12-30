@@ -276,12 +276,13 @@ describe("token-limit-guard extension behavior (auto-continue OFF — pre-change
     expect(ctx2.abort).toHaveBeenCalled();
   });
 
-  it("handles ctx.abort throwing gracefully", async () => {
+  it("handles and logs ctx.abort throwing gracefully", async () => {
     // Compaction explicitly disabled → the abort path is the one under test.
     mod._setCompactionCheckerForTests(() => false);
     extension(pi);
 
     const turnEndHandler = handlers.get("turn_end")![0];
+    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     const ctx = {
       abort: vi.fn(() => {
@@ -296,8 +297,15 @@ describe("token-limit-guard extension behavior (auto-continue OFF — pre-change
       },
     };
 
-    // Should not throw even if abort fails
-    await expect(turnEndHandler(event, ctx)).resolves.not.toThrow();
+    try {
+      // Should not throw even if abort fails, and the failure stays visible.
+      await expect(turnEndHandler(event, ctx)).resolves.not.toThrow();
+      expect(consoleWarn).toHaveBeenCalledWith(
+        expect.stringContaining("abort failed (best effort): stale context"),
+      );
+    } finally {
+      consoleWarn.mockRestore();
+    }
   });
 
   it("treats a length stop as a token limit turn (local openai-completions)", async () => {

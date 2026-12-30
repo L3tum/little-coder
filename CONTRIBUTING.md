@@ -3,21 +3,26 @@
 Everything CI runs for a push/PR, in the order the gates fail fastest. One
 command per gate, runnable from a clean checkout of the branch:
 
-| Gate                         | Local command                                  | CI step (`test.yml`)               |
-| ---------------------------- | ---------------------------------------------- | ---------------------------------- |
-| Lint (JS/TS)                 | `npm run lint`                                 | Lint                               |
-| Lint (Python)                | `npm run lint:python`                          | Install ruff + Lint Python         |
-| Format                       | `npm run format:check` (fix: `npm run format`) | Prettier (format check)            |
-| Types (TS)                   | `npm run typecheck`                            | Run typecheck                      |
-| Types (JSDoc-checked `.mjs`) | `npm run typecheck:checkjs`                    | Run checkJs typecheck              |
-| Tests                        | `npm test`                                     | Run Vitest suite                   |
-| Coverage ratchet             | `npm run test:coverage`                        | Run coverage (.pi/extensions only) |
-| Python tests                 | `npm run test:py`                              | Run Python tests                   |
+| Gate                         | Local command                                  | CI step (`test.yml`)                              |
+| ---------------------------- | ---------------------------------------------- | ------------------------------------------------- |
+| Lint (JS/TS)                 | `npm run lint`                                 | Lint                                              |
+| Lint (Python)                | `npm run lint:python`                          | Install ruff + Lint Python                        |
+| Format                       | `npm run format:check` (fix: `npm run format`) | Prettier (format check)                           |
+| Types (TS)                   | `npm run typecheck`                            | Run typecheck                                     |
+| Types (JSDoc-checked `.mjs`) | `npm run typecheck:checkjs`                    | Run checkJs typecheck                             |
+| Tests                        | `npm test`                                     | Run Vitest suite                                  |
+| Coverage ratchet             | `npm run test:coverage`                        | Run coverage (.pi/extensions, bin/, and scripts/) |
+| Python tests                 | `npm run test:py`                              | Run Python tests                                  |
 
-`npm run test:all` chains test + both typechecks + the web-UI E2E. The E2E and
-concurrency scripts (`npm run webui:e2e`, `webui:failover`, `webui:browser`,
-`workflows:e2e`, `test:concurrency-*`) are separate commands because they spawn
-real children and take minutes.
+`npm run test:all` runs the complete push gate: Vitest, the Plannotator Bun
+suite, both typecheck tiers, ESLint and Ruff, Prettier and Ruff format checks,
+Python tests, coverage plus the rise-only ratchet, and `npm run test:e2e`.
+The E2E aggregate includes the web-UI child, workflows, concurrency,
+session-delete, tool-timeout, session-affinity, browser-smoke, and failover
+scripts. Individual E2E commands (`npm run webui:e2e`, `webui:failover`,
+`webui:browser`, `workflows:e2e`, `test:concurrency-*`, and the other E2E
+scripts) remain available for focused runs; they spawn real children and take
+minutes.
 
 ## Lint
 
@@ -82,10 +87,11 @@ npx vitest run .pi/extensions/subagent/runner-events.test.ts
 > `pi-bolt-runtime.test-aside-*` left by an older run gets adopted back, and only
 > when `pi-bolt-runtime/` is genuinely missing.
 >
-> Coverage stays scoped to `.pi/extensions` in CI, but for a quieter reason: that
-> is the tree `scripts/coverage-baseline.json` was measured against, and widening
-> the scope moves every total and would need a re-baselined floor. It is not
-> there for protection.
+> Coverage is measured by `vitest.config.ts` across `.pi/extensions`, `bin/`,
+> and `scripts/` (with declaration-only files excluded). The rise-only floor
+> in `scripts/coverage-baseline.json` is measured against that full scope;
+> changing the scope requires re-baselining it. Coverage is not limited to
+> `.pi/extensions`.
 
 ## Line endings (read this before chasing a red `format:check`)
 

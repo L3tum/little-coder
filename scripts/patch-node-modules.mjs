@@ -42,13 +42,19 @@ import {
   readdirSync,
   readlinkSync,
   realpathSync,
+  statSync,
   symlinkSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  atomicWriteJson,
+  atomicWriteText,
+  canonicalizePath,
+  isPathWithin,
+} from "../.pi/extensions/_shared/atomic-write.mjs";
 
 const PI_VENDOR_CHUNK_NAME = "chunk-JVUZSMYM.js";
 const PI_VENDOR_PATCH_NAME = "pi bundle: vendored runtime chunk";
@@ -112,6 +118,62 @@ function sha256Text(text) {
   return createHash("sha256").update(text).digest("hex");
 }
 
+function isMissingFsError(error) {
+  return error?.code === "ENOENT" || error?.code === "ENOTDIR";
+}
+
+/**
+ * Pin a patch/link parent to its literal path. A symlinked ancestor resolves
+ * to a different canonical path and is rejected before mkdir or unlink.
+ */
+function assertSafePatchParent(root, file) {
+  const absolute = resolve(file);
+  const parent = dirname(absolute);
+  const canonicalRoot = canonicalizePath(root);
+  const canonicalParent = canonicalizePath(parent);
+  if (
+    canonicalRoot.invalid ||
+    canonicalRoot.dangling ||
+    canonicalParent.invalid ||
+    canonicalParent.dangling ||
+    canonicalParent.path !== parent ||
+    !isPathWithin(canonicalRoot.path, canonicalParent.path)
+  ) {
+    throw new Error(`unsafe symlinked patch parent: ${parent}`);
+  }
+  return absolute;
+}
+
+/** Return a regular patch target, or null when it does not exist. */
+function assertPatchTarget(root, file) {
+  const absolute = assertSafePatchParent(root, file);
+  let st;
+  try {
+    st = lstatSync(absolute);
+  } catch (error) {
+    if (isMissingFsError(error)) return null;
+    throw error;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`refusing to patch symlinked target: ${file}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`refusing to patch non-regular target: ${file}`);
+  }
+  const canonicalRoot = canonicalizePath(root);
+  const canonicalTarget = canonicalizePath(absolute);
+  if (
+    canonicalRoot.invalid ||
+    canonicalRoot.dangling ||
+    canonicalTarget.invalid ||
+    canonicalTarget.dangling ||
+    !isPathWithin(canonicalRoot.path, canonicalTarget.path)
+  ) {
+    throw new Error(`patch target is outside project root: ${file}`);
+  }
+  return absolute;
+}
+
 /**
  * Copy the authoritative vendored pi runtime chunk into node_modules.
  *
@@ -142,9 +204,10 @@ export function syncPiBundleChunk(root = process.cwd(), options = {}) {
   const vendorFile =
     options.vendorFile ??
     join(vendorDir, "dist", "bundle", "chunks", PI_VENDOR_CHUNK_NAME);
+  /** @param {string} message */
   const fail = (message) => ({
     name: PI_VENDOR_PATCH_NAME,
-    state: "failed",
+    state: /** @type {"failed"} */ ("failed"),
     error: message,
   });
 
@@ -168,6 +231,7 @@ export function syncPiBundleChunk(root = process.cwd(), options = {}) {
   let current;
   let vendored;
   try {
+    assertPatchTarget(root, target);
     current = readFileSync(target, "utf8");
     vendored = readFileSync(vendorFile, "utf8");
   } catch (e) {
@@ -201,7 +265,11 @@ export function syncPiBundleChunk(root = process.cwd(), options = {}) {
         `${PI_VENDOR_PATCH_NAME}: refusing to overwrite a symlinked chunk (${target})`,
       );
     }
-    writeFileSync(target, vendored);
+    assertPatchTarget(root, target);
+    atomicWriteText(target, vendored, {
+      rejectSymlinkedParents: true,
+      mode: statSync(target).mode & 0o777,
+    });
   } catch (e) {
     return fail(
       `${PI_VENDOR_PATCH_NAME}: could not write chunk: ${e.message ?? e}`,
@@ -210,6 +278,7 @@ export function syncPiBundleChunk(root = process.cwd(), options = {}) {
   return { name: PI_VENDOR_PATCH_NAME, state: "applied", file: target };
 }
 
+/** @type {Array<{name: string, path: string[], oldText: string, newText: string, alreadyAppliedText?: string[], resolvePath?: (root: string) => string | null, required?: boolean}>} */
 export const PATCHES = [
   {
     name: "pi-inspect clearer group labels",
@@ -1010,10 +1079,17 @@ export function applyPostinstallPatches(
       }
       continue;
     }
-    if (!existsSync(file)) {
+    const requestedFile = file;
+    try {
+      file = assertPatchTarget(root, file);
+    } catch (e) {
+      failPatch(patch.name, e);
+      continue;
+    }
+    if (file === null) {
       if (patch.required) {
         const error = new Error(
-          `${patch.name}: required target file not found: ${file}`,
+          `${patch.name}: required target file not found: ${requestedFile}`,
         );
         console.warn(`[postinstall] patch failed: ${error.message}`);
         failPatch(patch.name, error);
@@ -1022,7 +1098,13 @@ export function applyPostinstallPatches(
       }
       continue;
     }
-    const current = readFileSync(file, "utf8");
+    let current;
+    try {
+      current = readFileSync(file, "utf8");
+    } catch (e) {
+      failPatch(patch.name, e);
+      continue;
+    }
     let next;
     try {
       next = applyTextPatch(current, patch);
@@ -1046,7 +1128,10 @@ export function applyPostinstallPatches(
     }
     if (next !== current) {
       try {
-        writeFileSync(file, next);
+        atomicWriteText(file, next, {
+          rejectSymlinkedParents: true,
+          mode: statSync(file).mode & 0o777,
+        });
       } catch (e) {
         failed.push({ name: patch.name, error: e });
         entries.push({
@@ -1064,6 +1149,7 @@ export function applyPostinstallPatches(
     });
   }
 
+  /** @type {Record<string, number>} */
   const summary = {};
   for (const entry of entries) {
     summary[entry.state] = (summary[entry.state] ?? 0) + 1;
@@ -1145,7 +1231,9 @@ export function ensurePlannotatorLink(root = process.cwd()) {
   }
   try {
     if (!st) {
+      assertSafePatchParent(root, linkPath);
       mkdirSync(dirname(linkPath), { recursive: true });
+      assertSafePatchParent(root, linkPath);
       symlinkSync(relative(dirname(linkPath), vendorDir), linkPath);
       console.log(
         `[postinstall] linked node_modules/@plannotator/pi-extension -> ${relative(root, vendorDir)} (vendored planner)`,
@@ -1170,7 +1258,9 @@ export function ensurePlannotatorLink(root = process.cwd()) {
       warn(
         `node_modules/@plannotator/pi-extension links to ${target} (dangling or not the vendor copy) — re-pointing it to ${relative(root, vendorDir)}`,
       );
+      assertSafePatchParent(root, linkPath);
       unlinkSync(linkPath);
+      assertSafePatchParent(root, linkPath);
       symlinkSync(relative(dirname(linkPath), vendorDir), linkPath);
       return { state: "relinked" };
     }
@@ -1208,7 +1298,6 @@ export function ensurePlannotatorLink(root = process.cwd()) {
 export function recordPatchStatus(result, root = process.cwd()) {
   try {
     const agentDir = resolveAgentDir();
-    mkdirSync(agentDir, { recursive: true });
     const status = {
       version: 1,
       generatedAt: new Date().toISOString(),
@@ -1219,7 +1308,7 @@ export function recordPatchStatus(result, root = process.cwd()) {
       patches: result.entries,
     };
     const file = join(agentDir, "little-coder-patch-status.json");
-    writeFileSync(file, JSON.stringify(status, null, 2) + "\n");
+    atomicWriteJson(file, status, { rejectSymlinkedParents: true });
     const skipped =
       (result.summary["skipped-target"] ?? 0) +
       (result.summary["target-missing"] ?? 0);

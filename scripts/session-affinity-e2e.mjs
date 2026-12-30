@@ -193,8 +193,12 @@ async function runSession({ label, extraEnv = {}, prompts }) {
   mkdirSync(projectCwd, { recursive: true });
 
   const mock = await startMockModel();
-  await new Promise((r) => mock.server.listen(0, "127.0.0.1", r));
-  const port = mock.server.address().port;
+  await new Promise((r) => mock.server.listen(0, "127.0.0.1", () => r()));
+  const address = mock.server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("mock model server did not bind a TCP port");
+  }
+  const port = address.port;
 
   // Self-contained provider catalog → llama-cpp-provider registers
   // llamacpp/Qwen pointed at the mock (never touches the developer's file).

@@ -6,7 +6,7 @@ Run after accepting the gated dataset terms on huggingface.co.
     python benchmarks/gaia_inspect.py
         → prints L1/L2/L3 counts, picks 4 pilot tasks (2 easy, 2 hard),
           favors web-research tasks (no file_name), writes
-          benchmarks/gaia_runs/_pilot_picks.json
+          benchmarks/gaia_runs/_pilot_picks.json for gaia_pilot.sh
 
 Heuristic: prefer tasks where the question contains an obvious web-research
 hook (Wikipedia, arxiv, search, year, name) and no attachment. We want the
@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from gaia import _load_split
+from gaia import _load_split, _record_task_id
 
 WEB_HOOKS = re.compile(
     r"\b(wikipedia|arxiv|paper|published|article|website|google scholar|youtube|"
@@ -40,6 +40,13 @@ def _looks_web(task: dict) -> bool:
 
 def main():
     records, root = _load_split("2023", None, "validation")
+    valid_records = []
+    for record in records:
+        if not isinstance(record, dict) or _record_task_id(record) is None:
+            print(f"skipping malformed task record: {record!r}", file=sys.stderr)
+            continue
+        valid_records.append(record)
+    records = valid_records
     by_level: dict[int, list[dict]] = {1: [], 2: [], 3: []}
     for r in records:
         lvl = int(r.get("Level") or 0)
@@ -83,7 +90,8 @@ def main():
                 for p in picks
             ],
             indent=2,
-        )
+        ),
+        encoding="utf-8",
     )
     print(f"\nwrote {out / '_pilot_picks.json'}")
     print("\nrun pilot:")

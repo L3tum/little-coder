@@ -20,11 +20,15 @@
  *      the body is a statement block rather than a single expression.
  *
  * Never throws: every failure (syntax error, runtime throw, timeout, or a
- * non-coercible output) is reported as `{ ok: false, error }`. A code node is
- * user-authored data — a bad body must fail the NODE, not crash the process.
+ * non-coercible output) is reported as `{ ok: false, error }`. Promise and
+ * thenable results are rejected explicitly: this synchronous API cannot await
+ * them, and serializing a Promise directly would incorrectly produce `{}`.
+ * A code node is user-authored data — a bad body must fail the NODE, not crash
+ * the process.
  */
 
 import vm from "node:vm";
+import { types as utilTypes } from "node:util";
 import { DEFAULT_CODE_NODE_TIMEOUT_MS } from "../_shared/workflow-def.mjs";
 
 /** Human-readable message for an unknown thrown value. */
@@ -54,6 +58,47 @@ function readProperty(value: unknown, key: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+const ASYNC_CODE_NODE_ERROR =
+  "code node returned a Promise; async code nodes are not supported";
+
+/**
+ * Recognize native Promises across VM realms and thenables without allowing a
+ * hostile property access to escape. Native Promise rejections are observed
+ * with no-op handlers before the node result is rejected, so they cannot become
+ * unhandled rejections later.
+ */
+function isPromiseResult(value: unknown): boolean {
+  if (
+    value === null ||
+    (typeof value !== "object" && typeof value !== "function")
+  )
+    return false;
+  try {
+    if (utilTypes.isPromise(value)) {
+      try {
+        Promise.prototype.then.call(
+          value,
+          () => undefined,
+          () => undefined,
+        );
+      } catch {
+        // A hostile Promise species constructor can reject the direct call.
+        // Promise.resolve provides a guarded rejection hook in that case.
+        try {
+          void Promise.resolve(value).catch(() => undefined);
+        } catch {
+          // Observation must never break the never-throws boundary.
+        }
+      }
+      return true;
+    }
+  } catch {
+    // A revoked proxy can fail the brand check. Fall through to guarded
+    // thenable detection; coerceOutput still protects serialization.
+  }
+  return typeof readProperty(value, "then") === "function";
 }
 
 /** Copy only own enumerable keys into a __proto__/constructor-safe dictionary. */
@@ -127,11 +172,12 @@ export interface CodeNodeResult {
 /**
  * Coerce an arbitrary returned value into a legal code-node output
  * (string | string[]). Objects are JSON-stringified deterministically;
- * null/undefined → "". Returns a `{ error }` marker only for values that
- * cannot be represented (circular JSON).
+ * null/undefined → "". Promise/thenable results and values that cannot be
+ * represented (circular JSON) return a `{ error }` marker.
  */
 function coerceOutput(v: unknown): string | string[] | { error: string } {
   try {
+    if (isPromiseResult(v)) return { error: ASYNC_CODE_NODE_ERROR };
     if (typeof v === "string") return v;
     if (Array.isArray(v)) {
       // Use the intrinsic method so null-prototype arrays still work. A
@@ -213,7 +259,11 @@ export function runCodeNode(
       exports: module.exports,
       ctx: safeCtx,
     };
-    const context = vm.createContext(sandbox);
+    const context = vm.createContext(sandbox, {
+      // Drain Promise microtasks while runInContext's timeout is active. Without
+      // afterEvaluate, a post-await CPU loop runs after the timeout has ended.
+      microtaskMode: "afterEvaluate",
+    });
 
     // -----------------------------------------------------------------------
     // Form 1: a single expression — `(ctx) => …`, `function (ctx) { … }`, or a
@@ -265,6 +315,11 @@ export function runCodeNode(
         produced = script.runInContext(context, { timeout: effTimeout });
       } catch (err) {
         return { ok: false, error: errMessage(err) };
+      }
+      // A directly assigned Promise has no enumerable keys and would
+      // otherwise be mistaken for the default empty exports object.
+      if (isPromiseResult(produced)) {
+        return { ok: false, error: ASYNC_CODE_NODE_ERROR };
       }
       // "No value": the script ran but left the default exports object empty
       // (or never assigned it) — a code node that yields nothing is an error

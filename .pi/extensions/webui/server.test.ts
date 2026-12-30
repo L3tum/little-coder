@@ -49,6 +49,7 @@ import {
   readSettings,
   redactProjectAgents,
 } from "../_shared/delegation/api.ts";
+import { until } from "../../../scripts/_lib/test-helpers.ts";
 
 const tmpRoots: string[] = [];
 const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -92,6 +93,21 @@ async function spawnLiveDummy(): Promise<number> {
     }
   });
   return child.pid as number;
+}
+
+async function waitForMemberReaped(memberPid: number): Promise<void> {
+  await until(
+    "member not reaped",
+    async () => {
+      const snapshot = await buildFleetSnapshot();
+      return !snapshot.members.some((member) => member.pid === memberPid);
+    },
+    {
+      timeoutMs: 5000,
+      intervalMs: 25,
+      timeoutMessage: () => "member not reaped",
+    },
+  );
 }
 
 function sseRead(
@@ -754,13 +770,7 @@ describe("startWebUiServer", () => {
       // the next ops request rebuilds a FRESH snapshot (a stale one would
       // still show the member as live and take the live-tail path).
       process.kill(memberPid, "SIGKILL");
-      const start = Date.now();
-      while (
-        (await buildFleetSnapshot()).members.some((m) => m.pid === memberPid)
-      ) {
-        if (Date.now() - start > 5000) throw new Error("member not reaped");
-        await new Promise((r) => setTimeout(r, 25));
-      }
+      await waitForMemberReaped(memberPid);
       await new Promise((r) => setTimeout(r, 300));
       // Late re-attach: 200 with the transcript REPLAYED from the frozen
       // file (bounded to the last ≤512 KB window / last 200 entries) —
@@ -834,13 +844,7 @@ describe("startWebUiServer", () => {
       // the server's snapshot freshness cache expire (same flow as the
       // 2-line replay test).
       process.kill(memberPid, "SIGKILL");
-      const start = Date.now();
-      while (
-        (await buildFleetSnapshot()).members.some((m) => m.pid === memberPid)
-      ) {
-        if (Date.now() - start > 5000) throw new Error("member not reaped");
-        await new Promise((r) => setTimeout(r, 25));
-      }
+      await waitForMemberReaped(memberPid);
       await new Promise((r) => setTimeout(r, 300));
       // Late re-attach: the replay reads only the last ≤512 KB, so for a
       // 600 KB file the window STARTS WELL AFTER line 1 — the oldest ids
@@ -2731,15 +2735,12 @@ describe("bind host (password-gated LAN exposure)", () => {
     want: string,
     timeoutMs = 5000,
   ): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (handle.host !== want) {
-      if (Date.now() > deadline) {
-        throw new Error(
-          `timed out waiting for bind host ${want} (current: ${handle.host})`,
-        );
-      }
-      await new Promise((r) => setTimeout(r, 25));
-    }
+    await until(`bind host ${want}`, () => handle.host === want, {
+      timeoutMs,
+      intervalMs: 25,
+      timeoutMessage: () =>
+        `timed out waiting for bind host ${want} (current: ${handle.host})`,
+    });
   }
 
   it("no password → bound 127.0.0.1 (loopback only)", async () => {
@@ -2846,13 +2847,15 @@ describe("bind host (password-gated LAN exposure)", () => {
       const port = handle.port;
       // set → the poll tick runs rebindTo → server.close(re-listen cb)
       record = RECORD2;
-      const deadline = Date.now() + 3000;
-      while (relistenCb === null) {
-        if (Date.now() > deadline) {
-          throw new Error("rebind's close callback was never captured");
-        }
-        await new Promise((r) => setTimeout(r, 5));
-      }
+      await until(
+        "rebind's close callback was never captured",
+        () => relistenCb !== null,
+        {
+          timeoutMs: 3000,
+          intervalMs: 5,
+          timeoutMessage: () => "rebind's close callback was never captured",
+        },
+      );
       // the race: the handle is closed while the rebind's re-listen is
       // still pending
       handle.close();

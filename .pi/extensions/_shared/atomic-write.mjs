@@ -424,9 +424,9 @@ function assertTempIdentity(tmp, expected) {
  * the first open fail EEXIST — unlink it once and retry; a second failure
  * (e.g. a racing writer recreated it in between) is rethrown raw.
  */
-function openTmpExclusive(tmp) {
+function openTmpExclusive(tmp, mode = 0o600) {
   try {
-    return openSync(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600);
+    return openSync(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
   } catch (err) {
     if (errorCode(err) === "EEXIST") {
       const st = lstatOrNull(tmp);
@@ -449,7 +449,7 @@ function openTmpExclusive(tmp) {
       } catch {
         /* already gone */
       }
-      return openSync(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600);
+      return openSync(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
     }
     throw err;
   }
@@ -615,7 +615,12 @@ function rollbackAtomicDestination(
 }
 
 function atomicWrite(path, buf, options) {
-  const opts = options && typeof options === "object" ? options : {};
+  const opts =
+    options && typeof options === "object"
+      ? options.rejectSymlinkedParents
+        ? { ...options }
+        : options
+      : {};
   // Keep raw .. components until ensureParent/canonicalizePath has followed
   // every preceding symlink. resolve(path) here would collapse link/.. too
   // early and write into the lexical repo instead of the link target's parent.
@@ -623,6 +628,40 @@ function atomicWrite(path, buf, options) {
   const base = basename(abs);
   if (!base || base === "." || base === "..") {
     throw new Error(`invalid atomic write destination: ${path}`);
+  }
+
+  if (opts.rejectSymlinkedParents) {
+    if (
+      opts.expectedParent !== undefined ||
+      opts.expectedParentPath !== undefined ||
+      opts.expectedParentIdentity !== undefined
+    ) {
+      throw new Error(
+        "rejectSymlinkedParents cannot be combined with expectedParent options",
+      );
+    }
+    const literalParent = dirname(abs);
+    const parentEntry = lstatOrNull(literalParent);
+    if (parentEntry?.isSymbolicLink()) {
+      throw new Error(
+        `refusing to write through symlinked parent: ${literalParent}`,
+      );
+    }
+
+    // Pin the literal parent, not its canonical target. ensureParent compares
+    // the canonical result with this literal path, so any symlinked ancestor
+    // (including one introduced while creating missing parents) is rejected.
+    let parentExisted = false;
+    let parentIdentity;
+    try {
+      parentIdentity = statSync(literalParent);
+      parentExisted = true;
+    } catch (err) {
+      if (!isMissingError(err)) throw err;
+    }
+    opts.expectedParentPath = literalParent;
+    opts.expectedParentExisted = parentExisted;
+    if (parentIdentity) opts.expectedParentIdentity = parentIdentity;
   }
 
   // Capture the expected root before mkdir/realpath can follow a replaced
@@ -688,7 +727,7 @@ function atomicWrite(path, buf, options) {
   };
   try {
     assertWriteDestination(destination);
-    fd = openTmpExclusive(tmp);
+    fd = openTmpExclusive(tmp, opts.mode);
     tmpStat = fstatSync(fd);
     writeAll(fd, buf);
     try {

@@ -165,8 +165,16 @@ function makeTerminals({ agentDir, log, captureStdout = false }) {
  */
 function makeLifecycle({ tmp, harness, killAll, watchdogMs, onWatchdog }) {
   const { log, fail, isFailed } = harness;
+  let finished = false;
+  let watchdog = null;
   const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (watchdog) clearTimeout(watchdog);
     const failed = isFailed();
+    // Set this immediately as well as exiting explicitly below: an early
+    // return must never fall off the end of main() with a zero exit status.
+    process.exitCode = failed ? 1 : 0;
     log(failed ? "RESULT: FAIL" : "RESULT: PASS");
     killAll();
     setTimeout(() => {
@@ -181,16 +189,22 @@ function makeLifecycle({ tmp, harness, killAll, watchdogMs, onWatchdog }) {
     process.exit(130);
   });
   // Overall watchdog: never hang the gate forever (unref'd alarm — see
-  // armAlarm).
-  armAlarm(watchdogMs, () => {
+  // armAlarm). finish() is idempotent, so a later main() finally is harmless.
+  watchdog = armAlarm(watchdogMs, () => {
     fail(`overall watchdog (${Math.round(watchdogMs / 1000)} s) expired`);
-    if (onWatchdog) onWatchdog();
-    finish();
+    try {
+      if (onWatchdog) onWatchdog();
+    } finally {
+      finish();
+    }
   });
   return { finish };
 }
 
 const mode = process.argv.includes("--failover") ? "failover" : "smoke";
+// Test-only outcomes let the spawned-process regression exercise the same
+// early-return lifecycle without starting interactive TUIs.
+const testMode = process.env.WEBUI_FAILOVER_TEST_MODE;
 
 const harness = makeHarness("[webui-e2e]");
 const { log, fail, pass, isFailed } = harness;
@@ -234,6 +248,15 @@ function memberPidForCwd(cwd) {
 }
 
 async function main() {
+  if (testMode === "failure") {
+    fail("forced failure (test mode)");
+    return;
+  }
+  if (testMode === "success") {
+    pass("forced success (test mode)");
+    return;
+  }
+
   PORT = await pickFreeLoopbackPort();
   BASE = `http://127.0.0.1:${PORT}`;
   log(`mode=${mode} port=${PORT} tmp=${tmp}`);
@@ -246,7 +269,7 @@ async function main() {
   );
   if (!aReady) {
     fail("terminal A never registered as a member");
-    dump((t) => t);
+    dump();
     return;
   }
   pass("terminal A registered as a member");
@@ -300,10 +323,7 @@ async function main() {
   if (!statusShown) fail("/web-ui status did not report in the TUI");
   else pass("/web-ui status reports in the TUI");
 
-  if (mode === "smoke") {
-    finish();
-    return;
-  }
+  if (mode === "smoke") return;
 
   // ── failover mode ────────────────────────────────────────────────────────
   const b = spawnTerminal("B", projB, tsB);
@@ -363,8 +383,6 @@ async function main() {
   } else {
     pass("dashboard served after failover");
   }
-
-  finish();
 }
 
 function dump() {
@@ -388,9 +406,9 @@ const { finish } = makeLifecycle({
   },
 });
 
-main().catch((err) => {
-  log("unexpected error:", err);
-  killAll();
-  rmSync(tmp, { recursive: true, force: true });
-  process.exit(1);
-});
+main()
+  .catch((err) => {
+    log("unexpected error:", err);
+    fail("unexpected error");
+  })
+  .finally(() => finish());

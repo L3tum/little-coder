@@ -34,12 +34,12 @@
 //     @earendil-works/pi-coding-agent (^0.85.1 vs Pi-Bolt's Pi 1.10.0 as of
 //     bolt-v1.4.9), so upstream pi behavior may differ from the Node build.
 //
-// Everything else — AGENTS.md base prompt, cwd AGENTS.md append, the full
-// extension set, the quietStartup/lastChangelogVersion settings stamps, and
-// signal forwarding — is replicated from bin/little-coder.mjs so the only
-// RUNTIME-level variable between the two launchers is the runtime (remaining
-// launcher-level divergences are listed in docs/pi-bolt-experimental.md
-// "Known gaps").
+// AGENTS.md composition, the little-coder update phase, the
+// quietStartup/lastChangelogVersion settings stamps, and signal forwarding
+// use the same launcher policy as bin/little-coder.mjs. Bolt defaults to the
+// same agent directory as regular Pi; an explicit PI_CODING_AGENT_DIR is honored.
+// Native-only child tracking, heap-cap, and bundled-pi-version differences
+// remain documented in docs/pi-bolt-experimental.md "Known gaps".
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -49,6 +49,7 @@ import {
   composeLauncherArgv,
   discoverBundledExtensionArgs,
   formatLaunchTiming,
+  runLauncherUpdateCheck,
   wireLauncherChild,
 } from "./launcher-helpers.mjs";
 import {
@@ -64,15 +65,16 @@ import {
 // Phase marks on the launcher's critical path; one stderr line after spawn
 // (the Node launcher's recordPhase pattern). recordPhase stores ABSOLUTE
 // performance.now() marks; the emit near the end converts successive marks
-// into PER-PHASE durations (discovery-t0, settings-discovery, spawn-settings)
-// so the phases sum to ≈ total. This launcher has NO update-check phase, so
-// updatecheck/updateprompt are emitted as a flat 0 ms — a documented
-// divergence; zero keeps the line shape comparable to the Node launcher's
-// output for A/B reads.
+// into PER-PHASE durations (discovery-t0, updatecheck-discovery,
+// updateprompt-updatecheck, settings-updateprompt, spawn-settings) so the
+// phases sum to ≈ total. The update phases use the same shared helper as the
+// Node launcher.
 const LAUNCH_TIMING = process.env.LITTLE_CODER_TIMING === "1";
 const TIMING = {
   t0: performance.now(),
   discovery: 0,
+  updatecheck: 0,
+  updateprompt: 0,
   settings: 0,
   spawn: 0,
 };
@@ -251,25 +253,37 @@ const rawUserArgs = process.argv.slice(2);
 const subagentMode = Boolean(
   process.env.LITTLE_CODER_SUBAGENT || process.env.PI_SUBAGENT_DEPTH,
 );
+// Bolt has its own default state root because its bundled pi version can
+// differ from Node's. An explicit PI_CODING_AGENT_DIR still wins verbatim
+// (after the usual tilde expansion), for callers that choose isolation.
+const agentDir = resolveAgentDir({ runtime: "bolt" });
 const extArgs = discoverBundledExtensionArgs(extDir, {
   subagentMode,
   resolveExtensionEntry,
 });
 const packageArgs = bundledPackageArgs(rootPkgJson, { subagentMode });
+recordPhase("discovery");
 
-// ---- 4. Compose pi argv (identical to the Node launcher, MINUS the Node-only
+// ---- 4. Update check (same little-coder policy as the Node launcher) ----
+if (
+  await runLauncherUpdateCheck({
+    pkgJson: rootPkgJson,
+    recordPhase,
+  })
+) {
+  process.exit(0);
+}
+
+// ---- 5. Compose pi argv (identical to the Node launcher, MINUS the Node-only
 //        --import preload and --max-old-space-size heap cap) ----
-// The shared composer also retains bolt's documented DEAD --no-update-check
-// filter so both launchers forward the same argv shape.
 const piArgs = composeLauncherArgv({
   pkgRoot,
   rawUserArgs,
   extArgs,
   packageArgs,
 });
-recordPhase("discovery");
 
-// ---- 5. Suppress pi's own version banner (same as the Node launcher) ----
+// ---- 6. Suppress pi's own version banner (same as the Node launcher) ----
 if (process.env.PI_SKIP_VERSION_CHECK === undefined) {
   process.env.PI_SKIP_VERSION_CHECK = "1";
 }
@@ -281,11 +295,13 @@ if (process.env.PI_SKIP_VERSION_CHECK === undefined) {
 // "just the binary" directory) makes it print the "0.0.0" placeholder. The
 // probe returns "" on spawn failure, unparseable output, or the "0.0.0"
 // placeholder — a missing version is never stamped.
-function probeBoltPiVersion(binaryPath) {
+function probeBoltPiVersion(binaryPath, agentDir) {
   try {
     const out = spawnSync(binaryPath, ["--version"], {
       encoding: "utf-8",
       timeout: 8000,
+      // Keep even the auxiliary native process on Bolt's isolated state root.
+      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
       // The probe is a short version query: if the child hangs past the
       // timeout the default SIGTERM may be ignored by a native binary that
       // traps it — SIGKILL is uncatchable.
@@ -301,7 +317,7 @@ function probeBoltPiVersion(binaryPath) {
   }
 }
 
-// ---- 6. Force pi's global quietStartup + pin lastChangelogVersion ----
+// ---- 7. Force pi's global quietStartup + pin lastChangelogVersion ----
 // Replicated best-effort from the Node launcher, with two bolt-specific
 // twists:
 //
@@ -326,7 +342,6 @@ function probeBoltPiVersion(binaryPath) {
 // malformed-file refusal naming the full path, write failures never block
 // the spawn).
 try {
-  const agentDir = resolveAgentDir();
   const globalSettingsPath = join(agentDir, "settings.json");
 
   // Manifest-first: <boltBinary-dir>/pi-bolt.txt. realpathSync so a
@@ -386,7 +401,7 @@ try {
   //   2. !storedUsable — the stored stamp is missing or a poisoned "0.0.0"
   //      placeholder; one probe tries to fix it correctly.
   if (!boltPiVersion && (!quietOk || !storedUsable)) {
-    boltPiVersion = probeBoltPiVersion(boltBinary);
+    boltPiVersion = probeBoltPiVersion(boltBinary, agentDir);
   }
 
   // The shared stamp protocol (settings.json + extensions/
@@ -405,11 +420,14 @@ try {
 }
 recordPhase("settings");
 
-// ---- 7. Spawn the native bolt binary in the user's cwd ----
+// ---- 8. Spawn the native bolt binary in the user's cwd ----
 // No --max-old-space-size (V8 flag, N/A for the native binary) and no
 // --import preload (Node-only). The bolt binary is spawned directly with the
 // same piArgs the Node launcher would pass after its Node-only prefix.
 const childEnv = { ...process.env };
+// The native child and the settings stamp must use the same shared state root
+// as regular Pi. This also propagates it to Bolt subagent children.
+childEnv.PI_CODING_AGENT_DIR = agentDir;
 // Expose the package-shipped workflows to bolt while preserving an explicit
 // caller-supplied bundled-workflows directory.
 if (process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR === undefined) {
@@ -438,13 +456,10 @@ if (LAUNCH_TIMING) {
     formatLaunchTiming({
       // Per-phase durations (deltas between successive marks), NOT
       // cumulative elapsed — same convention as the Node launcher's emit.
-      // updatecheck/updateprompt are a flat 0 ms: this launcher has NO
-      // update-check phase (documented divergence; zero keeps the line
-      // shape comparable to the Node launcher's output for A/B reads).
       discovery: TIMING.discovery - TIMING.t0,
-      updatecheck: 0,
-      updateprompt: 0,
-      settings: TIMING.settings - TIMING.discovery,
+      updatecheck: TIMING.updatecheck - TIMING.discovery,
+      updateprompt: TIMING.updateprompt - TIMING.updatecheck,
+      settings: TIMING.settings - TIMING.updateprompt,
       spawn: TIMING.spawn - TIMING.settings,
       total: t - TIMING.t0,
     }) + "\n",

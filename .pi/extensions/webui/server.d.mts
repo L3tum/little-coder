@@ -2,62 +2,29 @@
 // Sibling `.d.mts` next to the `.mjs` (bundler moduleResolution maps
 // `.mjs` → `.d.mts`).
 
-import type { createServer, ServerResponse } from "node:http";
+import type { createServer } from "node:http";
 import type { OwnerControls } from "./owner-controls.ts";
 import type { RpcChildManager } from "./rpc-children.ts";
 
+// Focused leaf contracts are the single source of truth; these explicit
+// re-exports preserve the original server.mjs declaration API.
+export {
+  AUTH_FAIL_LIMIT,
+  AUTH_FAIL_WINDOW_MS,
+  __getWebUiAuthThrottleRegistry,
+  createAuthThrottle,
+  resetWebUiAuthThrottles,
+  sanitizeErrorMessage,
+} from "./server-auth.mjs";
+export type { AuthThrottle, AuthThrottleOpts } from "./server-auth.mjs";
+export { buildFleetSnapshot } from "./server-fleet.mjs";
+export type { FleetMember, FleetSnapshot } from "./server-fleet.mjs";
+export { createSseRegistry } from "./server-sse.mjs";
+export type { SseConn, SseRegistry } from "./server-sse.mjs";
+export { TAIL_HISTORY_LIMIT } from "./server-tail.mjs";
+
 /** Fleet snapshot polling interval (ms) — the ≤1 Hz fan-out cadence. */
 export const DEFAULT_FLEET_POLL_MS: number;
-
-/** Bounded entry history the `tail` op reply carries (plan §3.5). */
-export const TAIL_HISTORY_LIMIT: number;
-
-/**
- * Client-facing error sanitizer: absolute path-like tokens (unix `/a/b`
- * and windows `\a\b` runs) are replaced with `<path>`, whitespace
- * collapsed, length capped — local filesystem layout never leaks to the
- * browser. Path segments may contain `=`, `+`, `@` and non-ASCII chars.
- */
-export function sanitizeErrorMessage(msg: string): string;
-
-/** A member row in a `fleet.update` frame (dead pids filtered). */
-export interface FleetMember {
-  pid: number;
-  startedAt: number;
-  cwd: string;
-  sessionFile: string | null;
-  sessionName: string | null;
-  mode: "tui" | "web-rpc";
-  parentPid?: number;
-  /**
-   * Per-process instance token (pid-recycling defense). Carried in the
-   * snapshot for server-side delivery-time validation only — the browser
-   * never sends it (ops carry just the pid).
-   */
-  token?: string;
-  /** True when the member currently holds a concurrency slot (running). */
-  slotHeld: boolean;
-}
-
-/** A `fleet.update` frame payload. */
-export interface FleetSnapshot {
-  owner: { pid: number; startedAt: number; claimedAt: string } | null;
-  members: FleetMember[];
-  /**
-   * Prompts that were QUEUED for a concurrency slot when their process
-   * crashed and have not been recovered yet (gone owner pid — dead OR
-   * recycled — in the shared pending-prompt outbox,
-   * plans/pending-prompt-outbox.md). The fleet view renders this as its
-   * own section (the operator path; the TUI session_start handler owns
-   * restore-to-editor). Empty when nothing is unrecovered.
-   */
-  lostPrompts: Array<{
-    pid: number;
-    sessionFile: string | null;
-    submittedAt: string;
-    prompt: string;
-  }>;
-}
 
 /**
  * Handle returned by startWebUiServer once the port is bound.
@@ -284,109 +251,6 @@ export interface WebUiServerOpts {
     iter: number,
   ) => import("node:crypto").Buffer | Promise<import("node:crypto").Buffer>;
 }
-
-/**
- * Build the current fleet snapshot for `fleet.update` (live owner + live
- * members with `slotHeld` merged from the concurrency file, plus
- * `lostPrompts` from the pending-prompt outbox). ASYNC — the lost-prompts
- * verdict uses the non-blocking recycled-pid probe; never rejects (every
- * failure degrades — liveness-only lost set, members/owner intact).
- */
-export function buildFleetSnapshot(): Promise<FleetSnapshot>;
-
-/** One SSE connection tracked by the backpressure registry. */
-export interface SseConn {
-  res: ServerResponse;
-  /** Bytes pending in the kernel buffer since the last drain. */
-  pending: number;
-  /** True once dropped for exceeding the buffer cap. */
-  dropped: boolean;
-}
-
-/** SSE backpressure registry (one per server). */
-export interface SseRegistry {
-  add(res: ServerResponse): SseConn;
-  send(conn: SseConn, text: string): void;
-  remove(conn: SseConn): void;
-  closeAll(): void;
-  size(): number;
-  /** The set of currently-tracked connections. */
-  conns: Set<SseConn>;
-}
-
-/**
- * Create an SSE backpressure registry. Tracks per-connection pending bytes
- * and drops consumers that buffer beyond `maxBufferedBytes` (default
- * 1 MiB). Loopback-only dashboard; EventSource auto-reconnects and
- * re-fetches state, so dropping is safe.
- */
-export function createSseRegistry(opts?: {
-  maxBufferedBytes?: number;
-}): SseRegistry;
-
-/**
- * Per-peer failed-auth allowance per peer before lockout (8 free guesses
- * per window) — bounds credential brute-forcing AND the per-window KDF
- * work an attacker can force. See createAuthThrottle.
- */
-export const AUTH_FAIL_LIMIT: number;
-/** Fixed window (ms, 60 000) the failure streak is measured in. */
-export const AUTH_FAIL_WINDOW_MS: number;
-
-/** One per-peer failed-auth throttle instance (see createAuthThrottle). */
-export interface AuthThrottle {
-  /**
-   * True while `peer` is locked out: streak ≥ limit inside the fixed
-   * window (an expired streak reports false and is reaped).
-   */
-  isThrottled(peer: string): boolean;
-  /**
-   * Start/extend `peer`'s failure streak. Fixed window: the window is
-   * anchored at the streak's FIRST failure — later failures never slide
-   * an active lockout. Evicts the oldest streak past `maxPeers`.
-   */
-  recordFailure(peer: string): void;
-  /** Wipe `peer`'s streak (a successful auth). */
-  clear(peer: string): void;
-  /** Wipe ALL tracked peers (test seam — see resetWebUiAuthThrottles). */
-  reset(): void;
-}
-
-/** createAuthThrottle options (all optional; defaults: AUTH_FAIL_LIMIT /
- * AUTH_FAIL_WINDOW_MS / 4096 peers / Date.now). */
-export interface AuthThrottleOpts {
-  limit?: number;
-  windowMs?: number;
-  maxPeers?: number;
-  /** Injectable clock (keeps tests hermetic; production uses Date.now). */
-  now?: () => number;
-}
-
-/**
- * Per-peer failed-auth throttle: a fixed-window count-then-lockout keyed
- * by the SOCKET PEER address the kernel accepted (never a request header —
- * DNS-rebinding reasoning, see the server's originAllowed). On the loopback
- * bind every peer is 127.0.0.1, so the throttle degrades to per-server —
- * an accepted trade-off (short lockout: window expiry, or ANY successful
- * auth clears the streak). Instances self-register on the shared
- * `globalThis.__littleCoderWebUiAuthThrottles` side table.
- */
-export function createAuthThrottle(opts?: AuthThrottleOpts): AuthThrottle;
-
-/**
- * Test hook: the shared throttle registry — the identical Set stored on
- * `globalThis.__littleCoderWebUiAuthThrottles` (seed/assert the dedup;
- * repo convention like `__getSubprocessRegistry`).
- */
-export function __getWebUiAuthThrottleRegistry(): Set<AuthThrottle>;
-
-/**
- * Test seam: wipe the streak state of EVERY registered throttle so each
- * test starts un-throttled. The lockout itself keeps standard semantics
- * (the correct password does NOT bypass it); nothing in the request path
- * ever calls this.
- */
-export function resetWebUiAuthThrottles(): void;
 
 /**
  * Start the web-UI server. Resolves to the handle once the port is bound;

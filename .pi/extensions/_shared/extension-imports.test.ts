@@ -1,32 +1,36 @@
-// Mechanically-enforced edge policy for .pi/extensions (the stand-in for
-// the ESLint wiring in eslint-plugin-extension-imports.mjs' header — the
-// flat-config file is currently user WIP, so this test is what makes the
-// boundary real in CI):
+// Mechanically-enforced edge policy for .pi/extensions. The ESLint config
+// and this scan import SOURCE_EXTENSIONS and ALLOWED_EDGES from the plugin,
+// so file coverage and exceptions cannot drift between the two gates:
 //
 //   1. No production file in one extension may import from another
-//      extension's directory. Exceptions ONLY through documented service
-//      barrels (the `ALLOWED_EDGES` list). Test files are exempt (they may
-//      white-box / vi.mock neighbours).
-//   2. New _shared/ → extension upward edges are forbidden: the set of
-//      upward edges is snapshotted (KNOWN_UPWARD_EDGES) and must not grow.
-//
-// When an upward edge in the snapshot is removed, delete its line here too
-// (the test asserts no NEW edges, so shrinking is always green).
+//      extension's directory. Only exact ALLOWED_EDGES pairs are exempt.
+//      Test files are exempt (they may white-box / vi.mock neighbours).
+//   2. _shared/ → extension upward edges are errors, with no snapshot or
+//      grandfather list. Pure implementations belong in _shared leaves.
 import { describe, expect, it } from "vitest";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, posix, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RuleTester } from "eslint";
-// @ts-expect-error -- untyped JavaScript test fixture
+// @ts-expect-error -- untyped JavaScript policy fixture
 import extensionImportsPlugin from "./eslint-plugin-extension-imports.mjs";
+import {
+  ALLOWED_EDGES,
+  SOURCE_EXTENSIONS,
+  // @ts-expect-error -- untyped JavaScript policy fixture
+} from "./eslint-plugin-extension-imports.mjs";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 const extRoot = join(repoRoot, ".pi", "extensions");
+const sourceExtensionPattern = new RegExp(
+  `\\.(?:${SOURCE_EXTENSIONS.join("|")})$`,
+);
 
 /** import/export-from/dynamic-import/require specifiers in `src`. */
-function specifiers(src: string): string[] {
+export function specifiers(src: string): string[] {
   const out: string[] = [];
-  const re = /(?:from\s*|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;
+  const re =
+    /\b(?:from\s*|import\s*\(\s*|require\s*\(\s*|import\s+)["']([^"']+)["']/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(src))) out.push(m[1]);
   return out;
@@ -38,7 +42,7 @@ function walk(dir: string): string[] {
     if (entry === "node_modules" || entry.startsWith(".")) continue;
     const p = join(dir, entry);
     if (statSync(p).isDirectory()) files.push(...walk(p));
-    else if (/\.(?:mts|ts|mjs)$/.test(entry)) files.push(p);
+    else if (sourceExtensionPattern.test(entry)) files.push(p);
   }
   return files;
 }
@@ -65,31 +69,10 @@ function targetOf(rel: string, spec: string): string | null {
   return slash === -1 ? null : joined.slice(0, slash);
 }
 
-/**
- * Documented seams allowed to cross an extension boundary (production
- * code). Entries are "<importer-relative-path>|<specifier>" — exact
- * strings, so removing a seam's use also requires deleting its exception.
- */
-const ALLOWED_EDGES: string[] = [
-  // powerline-footer-unified/welcome.ts — the vendored footer fork's welcome
-  // header, the single sanctioned cross-extension import from branding (the
-  // npm pi-powerline-footer dependency was pruned in favor of the fork).
-  "branding/index.ts|../powerline-footer-unified/welcome.ts",
-];
-
-/**
- * KNOWN _shared → extension upward edges (importer|specifier). Must not
- * GROW; shrink by deleting lines. These are the findings of the
- * architecture review — fixing them (moving the symbols into leaves) is
- * follow-up work, tracked in the boundary report.
- */
-const KNOWN_UPWARD_EDGES: string[] = [
-  "mode-prompts.ts|../plan-mode/planning-prompt.js",
-  "skill-catalog.ts|../skill-inject/frontmatter.ts",
-];
-
 describe("extension import boundary (edge policy)", () => {
-  const files = walk(extRoot).map((p) => relative(extRoot, p));
+  const files = walk(extRoot).map((p) =>
+    relative(extRoot, p).split("\\").join("/"),
+  );
 
   it("no production cross-extension imports beyond the documented seams", () => {
     const violations: string[] = [];
@@ -110,7 +93,7 @@ describe("extension import boundary (edge policy)", () => {
     expect(violations).toEqual([]);
   });
 
-  it("no NEW _shared -> extension upward edges", () => {
+  it("no _shared -> extension upward edges", () => {
     const upward: string[] = [];
     for (const rel of files) {
       if (!rel.startsWith("_shared/")) continue;
@@ -123,20 +106,41 @@ describe("extension import boundary (edge policy)", () => {
           upward.push(`${bare}|${spec}`);
       }
     }
-    const newEdges = upward.filter((e) => !KNOWN_UPWARD_EDGES.includes(e));
-    expect(newEdges).toEqual([]);
+    expect(upward).toEqual([]);
+  });
+
+  it("scans side-effect imports and every linted source extension", () => {
+    expect(
+      specifiers(`
+        import "../beta/side-effect.js";
+        import { named } from "../beta/named.ts";
+        export * from "../beta/reexport.mjs";
+        const dynamic = await import("../beta/dynamic.cjs");
+        const required = require("../beta/required.cts");
+      `),
+    ).toEqual([
+      "../beta/side-effect.js",
+      "../beta/named.ts",
+      "../beta/reexport.mjs",
+      "../beta/dynamic.cjs",
+      "../beta/required.cts",
+    ]);
+    for (const extension of ["js", "cjs", "cts", ...SOURCE_EXTENSIONS]) {
+      expect(sourceExtensionPattern.test(`index.${extension}`)).toBe(true);
+    }
   });
 
   it("the moved symbols' leaves import nothing from extensions (pure by construction)", () => {
-    // The five leaves created by the boundary refactor must stay
-    // extension-free in BOTH directions of the regex scan above; this is a
-    // cheap belt-and-braces restatement with explicit names.
+    // Keep the extracted leaves extension-free in both directions of the
+    // regex scan above; this is a cheap belt-and-braces restatement.
     for (const leaf of [
       "_shared/parse-boolean.ts",
       "_shared/token-limit-error.ts",
       "_shared/bash-segments.ts",
       "_shared/bash-output.ts",
       "_shared/audio-cues.ts",
+      "_shared/planning-prompt.ts",
+      "_shared/skill-frontmatter.ts",
     ]) {
       const src = readFileSync(join(extRoot, leaf), "utf8");
       const upward = specifiers(src).filter(
@@ -177,6 +181,13 @@ describe("eslint-plugin-extension-imports rules", () => {
           options: [{ allow: ["beta/api"] }],
         },
         {
+          // The canonical exception is exact and also works for a
+          // side-effect-only import.
+          code: 'import "../powerline-footer-unified/welcome.ts";',
+          filename: "/repo/.pi/extensions/branding/index.ts",
+          options: [{ allow: ALLOWED_EDGES }],
+        },
+        {
           // test files may cross.
           code: 'import { w } from "../beta/index.ts";',
           filename: "/repo/.pi/extensions/alpha/index.test.ts",
@@ -200,6 +211,34 @@ describe("eslint-plugin-extension-imports rules", () => {
         {
           code: 'const m = await import("../beta/tool.js");',
           filename: "/repo/.pi/extensions/alpha/index.ts",
+          errors: [{ messageId: "cross" }],
+        },
+        {
+          // An exception for branding/index.ts does not allow another
+          // importer to reach the same target.
+          code: 'import "../powerline-footer-unified/welcome.ts";',
+          filename: "/repo/.pi/extensions/other/index.ts",
+          errors: [{ messageId: "cross" }],
+        },
+        {
+          // The retired subagent/api exception is not silently revived.
+          code: 'import "../subagent/api.js";',
+          filename: "/repo/.pi/extensions/alpha/index.ts",
+          errors: [{ messageId: "cross" }],
+        },
+        {
+          code: 'import "../beta/index.js";',
+          filename: "/repo/.pi/extensions/alpha/index.js",
+          errors: [{ messageId: "cross" }],
+        },
+        {
+          code: 'const beta = require("../beta/index.js");',
+          filename: "/repo/.pi/extensions/alpha/index.cjs",
+          errors: [{ messageId: "cross" }],
+        },
+        {
+          code: 'import "../beta/index.js";',
+          filename: "/repo/.pi/extensions/alpha/index.cts",
           errors: [{ messageId: "cross" }],
         },
       ],

@@ -102,17 +102,47 @@ describe("recordPendingPrompt", () => {
     expect((entries[0] as any).id).toBe((b as { id: string }).id);
   });
 
-  it("returns {ok:false} WITHOUT clobbering a malformed state file", async () => {
+  it("repairs a malformed state file and records the prompt", async () => {
     writeFileSync(pendingPromptStatePath(), "{not json");
     const res = await recordPendingPrompt({ prompt: "after corruption" });
-    expect(res).toEqual({ ok: false });
-    // no clobber (same fail-safe as the settings writer) — the file is
-    // left for the operator; the run proceeds without the affordance
-    expect(readFileSync(pendingPromptStatePath(), "utf-8")).toBe("{not json");
+    expect(res.ok).toBe(true);
+    const entries = readRaw().entries;
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ prompt: "after corruption" });
   });
 });
 
 describe("clearPendingPrompt", () => {
+  it("repairs a truncated outbox without losing a live prompt", async () => {
+    const now = new Date().toISOString();
+    const entries = [
+      {
+        id: "remove-me",
+        pid: process.pid,
+        prompt: "remove",
+        sessionFile: null,
+        submittedAt: now,
+      },
+      {
+        id: "keep-me",
+        pid: process.pid,
+        prompt: "keep this live prompt",
+        sessionFile: null,
+        submittedAt: now,
+      },
+    ];
+    const raw = JSON.stringify({ entries }, null, 2);
+    writeFileSync(pendingPromptStatePath(), raw.slice(0, -1));
+
+    await clearPendingPrompt("remove-me");
+    const saved = readRaw().entries;
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({
+      id: "keep-me",
+      prompt: "keep this live prompt",
+    });
+  });
+
   it("removes only the matching id (no-op write when unknown)", async () => {
     const a = await recordPendingPrompt({ prompt: "a" });
     const b = await recordPendingPrompt({ prompt: "b" });

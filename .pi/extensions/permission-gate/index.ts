@@ -38,11 +38,13 @@ export {
 } from "./command-patterns.ts";
 
 export {
+  expandCdPath,
   getExternalWorkspaceAccess,
   hasParentTraversal,
   isGuardedSecretPath,
   isNoopCd,
   isWithinWorkspace,
+  resolveCdTarget,
   resolveWorkspacePath,
 } from "./workspace.ts";
 export type { ExternalFilePolicy } from "./workspace.ts";

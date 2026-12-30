@@ -63,6 +63,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { until } from "./_lib/test-helpers.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PI_ENTRY = join(
@@ -252,23 +253,28 @@ try {
   let sawSlot = false;
   let maxSimultaneous = 0;
   let lastSig = "";
-  while (agentSettleds < 1) {
-    if (childExited) fail("pi process exited before the run settled");
-    if (Date.now() - t0 > SETTLE_TIMEOUT_MS) {
-      fail(`no agent_settled within ${SETTLE_TIMEOUT_MS / 1000}s`);
-    }
-    const sig = JSON.stringify(mySlots(child.pid));
-    if (sig !== lastSig) {
-      lastSig = sig;
-      const n = mySlots(child.pid).length;
-      if (n > 0) sawSlot = true;
-      if (n > maxSimultaneous) maxSimultaneous = n;
-      console.log(
-        `  [t+${((Date.now() - t0) / 1000).toFixed(1)}s] slots: ${sig}`,
-      );
-    }
-    await sleep(POLL_MS);
-  }
+  await until(
+    "agent run to settle",
+    () => {
+      if (agentSettleds >= 1) return true;
+      if (childExited) fail("pi process exited before the run settled");
+      if (Date.now() - t0 > SETTLE_TIMEOUT_MS) {
+        fail(`no agent_settled within ${SETTLE_TIMEOUT_MS / 1000}s`);
+      }
+      const sig = JSON.stringify(mySlots(child.pid));
+      if (sig !== lastSig) {
+        lastSig = sig;
+        const n = mySlots(child.pid).length;
+        if (n > 0) sawSlot = true;
+        if (n > maxSimultaneous) maxSimultaneous = n;
+        console.log(
+          `  [t+${((Date.now() - t0) / 1000).toFixed(1)}s] slots: ${sig}`,
+        );
+      }
+      return false;
+    },
+    { timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: POLL_MS },
+  );
   console.log(
     `run settled at t+${((Date.now() - t0) / 1000).toFixed(1)}s ` +
       `(max simultaneous slots: ${maxSimultaneous})`,
@@ -313,16 +319,20 @@ try {
 
   // ── Phase B: the regression assertion — ZERO slots left behind (S2).
   const graceDeadline = Date.now() + GRACE_MS;
-  for (;;) {
-    const mine = mySlots(child.pid);
-    if (mine.length === 0) break;
-    if (Date.now() > graceDeadline) {
-      fail(
-        `S2 FAIL (leak): ${mine.length} slot(s) still held for pid ${child.pid} after settle: ${JSON.stringify(mine)}`,
-      );
-    }
-    await sleep(POLL_MS);
-  }
+  await until(
+    "slots to be released",
+    () => {
+      const mine = mySlots(child.pid);
+      if (mine.length === 0) return true;
+      if (Date.now() > graceDeadline) {
+        fail(
+          `S2 FAIL (leak): ${mine.length} slot(s) still held for pid ${child.pid} after settle: ${JSON.stringify(mine)}`,
+        );
+      }
+      return false;
+    },
+    { timeoutMs: GRACE_MS, intervalMs: POLL_MS },
+  );
   console.log("ok S2: no leftover slots for pid after settle");
   console.log(
     "\nPASS: fire-and-forget tail serialized, both messages delivered, state file clean",

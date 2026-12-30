@@ -8,17 +8,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  checkForUpdate,
-  refreshUpdateCache,
-  readCacheAllowStale,
-  isValidSemver,
-} from "./update-check.mjs";
-import {
   composeLauncherArgv,
   discoverBundledExtensionArgs,
   formatLaunchTiming,
   heapCapArg,
   resolveMaxOldSpaceMb,
+  runLauncherUpdateCheck,
   wireLauncherChild,
 } from "./launcher-helpers.mjs";
 import {
@@ -168,43 +163,17 @@ const extArgs = discoverBundledExtensionArgs(extDir, {
 const packageArgs = bundledPackageArgs(rootPkgJson, { subagentMode });
 recordPhase("discovery");
 
-// ---- 5. Update check (cache-only on the critical path) ----
-// checkForUpdate no longer touches the network: it compares against the
-// (possibly stale) local cache, so an offline launch costs 0 ms here. The
-// fetch that keeps the cache current runs fire-and-forget and writes the
-// cache for the NEXT launch — the update notice reflects the last successful
-// online refresh (see update-check.mjs / docs/startup-performance.md).
-// The update check needs a valid semver version in the root
-// package.json. A missing/malformed version (corrupt root package.json)
-// means we skip the check, refresh, and notice entirely rather than
-// comparing against a bogus "latest".
-const hasVersion = isValidSemver(rootPkgJson?.version);
-const currentVersion = hasVersion ? rootPkgJson.version : "0.0.0";
-if (hasVersion) {
-  // Read the update cache ONCE and share the snapshot with both callers:
-  // refreshUpdateCache applies the TTL gate to it (fetch if stale) and
-  // checkForUpdate compares it (allowStale). readCacheAllowStale never throws.
-  // A single read also means both see the same snapshot (no torn read between
-  // two separate file reads).
-  let cachedUpdate = null;
-  try {
-    cachedUpdate = readCacheAllowStale();
-  } catch {
-    cachedUpdate = null;
-  }
-  void refreshUpdateCache({ cache: cachedUpdate }); // never rejects
-  const exitAfterCheck = await checkForUpdate(currentVersion, {
-    cache: cachedUpdate,
-    // Mark the end of the (fast) decision so the awaited TTY prompt below is
-    // billed to its own "updateprompt" phase, not "updatecheck".
-    onDecide: () => recordPhase("updatecheck"),
-  });
-  if (exitAfterCheck) {
-    // Successful update happened; user needs to re-run the new binary.
-    process.exit(0);
-  }
+// ---- 5. Update check (shared with the Bolt launcher) ----
+// The helper keeps the cache-only critical path and background refresh in one
+// place. A successful update exits before pi is spawned, just as before.
+if (
+  await runLauncherUpdateCheck({
+    pkgJson: rootPkgJson,
+    recordPhase,
+  })
+) {
+  process.exit(0);
 }
-recordPhase("updateprompt");
 
 // ---- 6. Compose pi argv ----
 // The shared composer disables pi's automatic context/extension discovery,

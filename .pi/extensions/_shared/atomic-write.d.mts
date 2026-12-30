@@ -31,6 +31,13 @@ export interface AtomicWriteGuardPaths {
 export interface AtomicWriteOptions {
   /** Mode for directories created while writing. */
   directoryMode?: number;
+  /** Mode for the new destination inode; defaults to 0600. */
+  mode?: number;
+  /**
+   * Reject every symlinked ancestor of the destination. The destination
+   * symlink itself is always refused, whether or not this option is set.
+   */
+  rejectSymlinkedParents?: boolean;
   /** Canonical parent captured before writing. */
   expectedParent?: string;
   /** Literal parent path captured before writing. */

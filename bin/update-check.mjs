@@ -25,6 +25,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
+import semver from "semver";
 import { littleCoderCacheDir } from "../.pi/extensions/_shared/cache-path.mjs";
 // The shared lock-FREE atomic writer (Security L2): the version-check cache
 // is a SCRATCH file (single-purpose, regenerated on every online launch),
@@ -96,7 +97,12 @@ export function readCache(now = Date.now(), allowStale = false) {
     const data = JSON.parse(readFileSync(path, "utf-8"));
     if (typeof data.checkedAt !== "number" || typeof data.latest !== "string")
       return null;
-    if (!SEMVER_RE.test(data.latest)) return null;
+    // A failed first fetch has no usable latest and writes latest: "". Accept
+    // that sentinel only when lastFailedAt identifies a failure record; all
+    // other cache entries still require a real semver value.
+    const failureRecord =
+      data.latest === "" && typeof data.lastFailedAt === "number";
+    if (!isValidSemver(data.latest) && !failureRecord) return null;
     if (!allowStale && now - data.checkedAt > CACHE_TTL_MS) return null;
     return data;
   } catch {
@@ -138,11 +144,16 @@ export function writeCache(latest, now = Date.now()) {
 // (P4) Record a failed background fetch (negative caching): preserve any
 // existing usable checkedAt/latest so the next launch reuses it, and stamp
 // lastFailedAt so launches within the TTL window skip the network instead of
-// re-hammering a known-down endpoint.
+// re-hammering a known-down endpoint. With no prior version, latest is an
+// empty failure sentinel; readCache accepts it only alongside lastFailedAt.
 function writeFailedAt(now, raw) {
   try {
     const prev =
-      raw && typeof raw.checkedAt === "number" && typeof raw.latest === "string"
+      raw &&
+      typeof raw.checkedAt === "number" &&
+      typeof raw.latest === "string" &&
+      (isValidSemver(raw.latest) ||
+        (raw.latest === "" && typeof raw.lastFailedAt === "number"))
         ? raw
         : null;
     atomicWriteJson(cachePath(), {
@@ -155,49 +166,94 @@ function writeFailedAt(now, raw) {
   }
 }
 
-// Compare semver strings. Handles X.Y.Z[-pre][+build]. Returns 1 if a > b,
-// -1 if a < b, 0 if equal. Build metadata is ignored.
-export function compareSemver(a, b) {
-  const parse = (v) => {
-    const withoutBuild = String(v).trim().replace(/^v/i, "").split("+", 1)[0];
-    const prereleaseAt = withoutBuild.indexOf("-");
-    const core =
-      prereleaseAt === -1 ? withoutBuild : withoutBuild.slice(0, prereleaseAt);
-    const pre = prereleaseAt === -1 ? "" : withoutBuild.slice(prereleaseAt + 1);
-    const parts = core.split(".").map((n) => parseInt(n, 10));
-    return {
-      major: Number.isFinite(parts[0]) ? parts[0] : 0,
-      minor: Number.isFinite(parts[1]) ? parts[1] : 0,
-      patch: Number.isFinite(parts[2]) ? parts[2] : 0,
-      pre: pre ? pre.split(".") : [],
-    };
-  };
-  const compareNumber = (x, y) => (x === y ? 0 : x > y ? 1 : -1);
-  const comparePrerelease = (pa, pb) => {
-    if (pa.length === 0 && pb.length === 0) return 0;
-    if (pa.length === 0) return 1;
-    if (pb.length === 0) return -1;
-    const len = Math.max(pa.length, pb.length);
-    for (let i = 0; i < len; i++) {
-      if (pa[i] === undefined) return -1;
-      if (pb[i] === undefined) return 1;
-      if (pa[i] === pb[i]) continue;
-      const aNum = /^\d+$/.test(pa[i]);
-      const bNum = /^\d+$/.test(pb[i]);
-      if (aNum && bNum) return compareNumber(Number(pa[i]), Number(pb[i]));
-      if (aNum) return -1;
-      if (bNum) return 1;
-      return pa[i] > pb[i] ? 1 : -1;
-    }
-    return 0;
-  };
-  const pa = parse(a);
-  const pb = parse(b);
+// Parse the historical input shape without implementing version ordering.
+// Short/extra cores, numeric prefixes, and a leading v remain accepted.
+function parseLegacySemver(value) {
+  const withoutBuild = String(value).trim().replace(/^v/i, "").split("+", 1)[0];
+  const prereleaseAt = withoutBuild.indexOf("-");
   const core =
-    compareNumber(pa.major, pb.major) ||
-    compareNumber(pa.minor, pb.minor) ||
-    compareNumber(pa.patch, pb.patch);
-  return core || comparePrerelease(pa.pre, pb.pre);
+    prereleaseAt === -1 ? withoutBuild : withoutBuild.slice(0, prereleaseAt);
+  const pre = prereleaseAt === -1 ? "" : withoutBuild.slice(prereleaseAt + 1);
+  const parts = core.split(".").map((part) => parseInt(part, 10));
+  const component = (index) =>
+    Number.isFinite(parts[index]) ? parts[index] : 0;
+  return {
+    core: [component(0), component(1), component(2)],
+    pre: pre ? pre.split(".") : [],
+  };
+}
+
+function legacyOrder(a, b) {
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+function normalizedVersion(core, pre) {
+  return `${core.join(".")}${pre.length ? `-${pre.join(".")}` : ""}`;
+}
+
+// Compare semver strings. Handles X.Y.Z[-pre][+build]. Returns 1 if a > b,
+// -1 if a < b, 0 if equal. Build metadata is ignored. The pairwise
+// normalization below preserves the old parser's early-return behavior while
+// node-semver performs the actual core and prerelease ordering.
+export function compareSemver(a, b) {
+  const left = parseLegacySemver(a);
+  const right = parseLegacySemver(b);
+  const leftCore = [0, 0, 0];
+  const rightCore = [0, 0, 0];
+  for (let i = 0; i < 3; i++) {
+    const order = legacyOrder(left.core[i], right.core[i]);
+    if (order < 0) {
+      leftCore[i] = 0;
+      rightCore[i] = 1;
+    } else if (order > 0) {
+      leftCore[i] = 1;
+      rightCore[i] = 0;
+    }
+  }
+
+  const leftPre = [];
+  const rightPre = [];
+  const preLength = Math.max(left.pre.length, right.pre.length);
+  for (let i = 0; i < preLength; i++) {
+    const x = left.pre[i];
+    const y = right.pre[i];
+    if (x === y) {
+      leftPre.push("x");
+      rightPre.push("x");
+      continue;
+    }
+    if (x === undefined || y === undefined) {
+      if (x !== undefined) leftPre.push("x");
+      if (y !== undefined) rightPre.push("x");
+      break;
+    }
+
+    const xNumeric = /^\d+$/.test(x);
+    const yNumeric = /^\d+$/.test(y);
+    if (xNumeric && yNumeric) {
+      const order = legacyOrder(Number(x), Number(y));
+      leftPre.push(order < 0 ? "0" : order > 0 ? "1" : "0");
+      rightPre.push(order < 0 ? "1" : order > 0 ? "0" : "0");
+    } else if (xNumeric) {
+      leftPre.push("0");
+      rightPre.push("x");
+    } else if (yNumeric) {
+      leftPre.push("x");
+      rightPre.push("0");
+    } else {
+      const order = legacyOrder(x, y);
+      leftPre.push(order < 0 ? "a" : "b");
+      rightPre.push(order < 0 ? "b" : "a");
+    }
+    // The legacy comparator returned at the first differing identifier.
+    break;
+  }
+
+  return semver.compare(
+    normalizedVersion(leftCore, leftPre),
+    normalizedVersion(rightCore, rightPre),
+    { loose: true },
+  );
 }
 
 export async function fetchLatest() {
@@ -279,6 +335,11 @@ export async function refreshUpdateCache(opts = {}) {
 
 // Decide whether to skip the check entirely. Errs toward NOT prompting in
 // any context that smells programmatic.
+/**
+ * @param {string[]} [argv]
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {{ isTTY?: boolean }} [stdout]
+ */
 export function shouldSkip(
   argv = process.argv.slice(2),
   env = process.env,

@@ -19,11 +19,13 @@ import threading
 import uuid
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rpc_client
 from rpc_client import REPO_ROOT, TB_SHELL_PREFIX, PiRpc, _extension_paths
 
 PI_BIN = REPO_ROOT / "node_modules" / ".bin" / "pi"
@@ -128,6 +130,16 @@ def test_rpc_tb_mode_env_propagates(tmp_path):
     assert spawn_kwargs["env"]["LITTLE_CODER_ALLOWED_TOOLS"] == "Bash"
     assert spawn_kwargs["env"]["LITTLE_CODER_TB_MODE"] == "1"
     assert spawn_kwargs["env"]["LITTLE_CODER_SESSION_ID"] == "test-tb"
+
+
+def test_rpc_preserves_explicit_empty_tools_and_zero_turn_limit(tmp_path):
+    _rpc, popen = _mock_pi_rpc(tmp_path, allowed_tools=[], max_turns=0)
+
+    argv = popen.call_args.args[0]
+    tools_index = argv.index("--tools")
+    assert argv[tools_index + 1] == ""
+    assert popen.call_args.kwargs["env"]["LITTLE_CODER_ALLOWED_TOOLS"] == ""
+    assert popen.call_args.kwargs["env"]["LITTLE_CODER_MAX_TURNS"] == "0"
 
 
 # ---- Unit tests (no live subprocess) ----
@@ -434,3 +446,96 @@ def test_notification_shallow_copy():
     # Modifying the copy shouldn't affect internal state
     result.clear()
     assert rpc.notifications() == [{"message": "test", "notifyType": "info"}]
+
+
+def test_read_loop_ignores_non_object_json_and_accepts_zero_response_id():
+    rpc = _make_mock_rpc()
+    rpc._proc = SimpleNamespace(
+        stdout=io.StringIO(
+            "null\n"
+            "[]\n"
+            "not-json\n"
+            '{"type":"response","id":0,"success":true}\n'
+            '{"type":"message_update","id":1}\n'
+        )
+    )
+
+    rpc._read_loop()
+
+    assert rpc._responses[0]["success"] is True
+    assert list(rpc._event_q) == [{"type": "message_update", "id": 1}]
+
+
+def test_prompt_and_collect_preserves_partial_stream_and_marks_timeout():
+    rpc = _make_mock_rpc_for_prompt()
+    rpc._drain_events_until.return_value = [
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "partial"},
+        }
+    ]
+
+    result = rpc.prompt_and_collect("never finishes", timeout=0.01)
+
+    assert result.assistant_text == "partial"
+    assert result.agent_ended is False
+    assert "agent_end" in result.error
+
+
+def test_prompt_and_collect_bounds_acknowledgement_by_caller_timeout():
+    rpc = _make_mock_rpc_for_prompt()
+    rpc._drain_events_until.return_value = [{"type": "agent_end"}]
+
+    rpc.prompt_and_collect("short timeout", timeout=0.25)
+
+    assert rpc._await_response.call_args.kwargs["timeout"] == 0.25
+
+
+def test_prompt_and_collect_drains_queued_output_when_ack_times_out():
+    rpc = _make_mock_rpc()
+    rpc._await_response = MagicMock(side_effect=TimeoutError("ack timeout"))
+    rpc._event_q = deque(
+        [
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": "queued"},
+            }
+        ]
+    )
+
+    result = rpc.prompt_and_collect("queued output", timeout=0.01)
+
+    assert result.assistant_text == "queued"
+    assert result.error == "ack timeout"
+    assert not rpc._event_q
+
+
+def test_prompt_and_collect_shares_deadline_with_acknowledgement(monkeypatch):
+    rpc = _make_mock_rpc_for_prompt()
+    clock = [0.0]
+    monkeypatch.setattr(rpc_client.time, "monotonic", lambda: clock[0])
+
+    def await_response(_rid, timeout):
+        assert timeout == 10
+        clock[0] = 5.0
+        return {"success": True}
+
+    def drain_events(_predicate, timeout):
+        assert timeout == 5.0
+        return [{"type": "agent_end"}]
+
+    rpc._await_response = await_response
+    rpc._drain_events_until = drain_events
+
+    result = rpc.prompt_and_collect("bounded", timeout=10)
+
+    assert result.agent_ended is True
+    assert result.error is None
+
+
+def test_new_session_rejects_unsuccessful_response():
+    rpc = _make_mock_rpc()
+    rpc._await_response = MagicMock(return_value={"success": False, "error": "bad session"})
+
+    with pytest.raises(RuntimeError, match="bad session"):
+        rpc.new_session()

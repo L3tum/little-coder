@@ -61,7 +61,18 @@ export function normalizeEditArguments(args: unknown): unknown {
     try {
       const parsed = JSON.parse(input.edits);
       if (Array.isArray(parsed)) rawEdits = parsed;
-    } catch {}
+      else {
+        console.warn(
+          "edit-custom: edits JSON must be an array; ignoring the string value",
+        );
+      }
+    } catch (error) {
+      console.warn(
+        `edit-custom: ignoring malformed edits JSON: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
   if (input.edit) rawEdits = [...rawEdits, input.edit];
 

@@ -51,6 +51,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { until } from "./_lib/test-helpers.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PI_ENTRY = join(
@@ -221,28 +222,33 @@ try {
   }
 
   // ── Watch the shared state file until all three runs settle.
-  while (children.some((c) => c.settledAt === null)) {
-    if (children.some((c) => c.exited && c.settledAt === null)) {
-      fail("a pi process exited before its run settled");
-    }
-    if (Date.now() - t0 > SETTLE_TIMEOUT_MS) {
-      fail(`not all runs settled within ${SETTLE_TIMEOUT_MS / 1000}s`);
-    }
-    const slots = readSlots();
-    if (slots.length !== lastCount) {
-      lastCount = slots.length;
-      const at = ((Date.now() - t0) / 1000).toFixed(1);
-      console.log(`  [t+${at}s] pool: ${slots.length}/${CAP} slots`);
-    }
-    if (slots.length > maxSeen) maxSeen = slots.length;
-    if (slots.length === CAP) everFull = true;
-    for (const s of slots) {
-      if (s && !firstSeen.has(s.pid)) {
-        firstSeen.set(s.pid, Date.now() - t0);
+  await until(
+    "all runs to settle",
+    () => {
+      if (children.every((c) => c.settledAt !== null)) return true;
+      if (children.some((c) => c.exited && c.settledAt === null)) {
+        fail("a pi process exited before its run settled");
       }
-    }
-    await sleep(POLL_MS);
-  }
+      if (Date.now() - t0 > SETTLE_TIMEOUT_MS) {
+        fail(`not all runs settled within ${SETTLE_TIMEOUT_MS / 1000}s`);
+      }
+      const slots = readSlots();
+      if (slots.length !== lastCount) {
+        lastCount = slots.length;
+        const at = ((Date.now() - t0) / 1000).toFixed(1);
+        console.log(`  [t+${at}s] pool: ${slots.length}/${CAP} slots`);
+      }
+      if (slots.length > maxSeen) maxSeen = slots.length;
+      if (slots.length === CAP) everFull = true;
+      for (const s of slots) {
+        if (s && !firstSeen.has(s.pid)) {
+          firstSeen.set(s.pid, Date.now() - t0);
+        }
+      }
+      return false;
+    },
+    { timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: POLL_MS },
+  );
 
   const settles = children.map((c) => c.settledAt - t0);
   const first = Math.min(...settles);
@@ -268,14 +274,18 @@ try {
 
   // A4: zero slots left behind (after the last settle's release + grace).
   const graceDeadline = Date.now() + GRACE_MS;
-  for (;;) {
-    const slots = readSlots();
-    if (slots.length === 0) break;
-    if (Date.now() > graceDeadline) {
-      fail(`LEAK: ${slots.length} slot(s) still held after all settles`);
-    }
-    await sleep(POLL_MS);
-  }
+  await until(
+    "slots to be released",
+    () => {
+      const slots = readSlots();
+      if (slots.length === 0) return true;
+      if (Date.now() > graceDeadline) {
+        fail(`LEAK: ${slots.length} slot(s) still held after all settles`);
+      }
+      return false;
+    },
+    { timeoutMs: GRACE_MS, intervalMs: POLL_MS },
+  );
 
   if (!everFull) {
     console.error(

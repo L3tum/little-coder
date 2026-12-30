@@ -29,15 +29,15 @@
 //     it falls back to acquiring its own slot. The child holds no slot of
 //     its own, so its own before_agent_start still skips (no double count).
 //     On completion the current borrower clears `borrowedBy` (unborrowSlot,
-//     guarded on borrower pid); if the owning process dies the reaper drops
-//     the whole entry and orphaned children run uncounted (under-count —
-//     the safe direction, same as today's parent-crash case).
+//     guarded on borrower pid); if the owning process dies or its pid is
+//     recycled the reaper drops the whole entry and orphaned children run
+//     uncounted (under-count — the safe direction, same as parent-crash).
 //   - DEGRADED RUNS ARE MARKED: when an acquire degrades to run-anyway
 //     (queue-wait timeout or state/lock failure) it records
 //     {pid, at, reason} in the state file's `degraded` array so the webui
 //     fleet view can flag the member as "uncounted" instead of misleadingly
-//     showing it as idle. Records are reaped by pid liveness (same rule as
-//     slots: dead pid → drop).
+//     showing it as idle. Records are reaped by pid liveness; slot leases
+//     additionally use the recycled-pid start-time probe.
 //   - State lives in `<agentDir>/little-coder-concurrency.json` as a JSON
 //     OBJECT wrapper `{ "slots": [ { slotId, pid, startedAt, borrowedBy? } ],
 //     "degraded": [ { pid, at, reason } ] }` — an
@@ -50,11 +50,13 @@
 //     the same lock protocol the settings writers use; the sidecar is
 //     <state file>.lock, independent of settings.json.lock), so two
 //     processes cannot both claim the last free slot.
-//   - Self-healing: on every acquire, under the lock, dead-pid entries are
-//     reaped (process.kill(pid, 0) — ESRCH means dead → drop, EPERM means
-//     alive-but-not-ours → keep). No heartbeat: a dead-pid check has no
-//     stale-time window and catches crashes/SIGKILL/dead parents; the only
-//     case forgoed is pid reuse within the window (astronomically rare).
+//   - Self-healing: on every locked slot mutation, dead entries are reaped
+//     (process.kill(pid, 0) — ESRCH means dead → drop, EPERM means
+//     alive-but-not-ours → keep). A stored startedAt is also checked with
+//     pidStartedAfter/pidStartedAfterAsync: if the current holder of a live
+//     pid started after the lease, the lease belongs to the dead original
+//     and is reaped. Missing/invalid timestamps and probe failures keep the
+//     lease (fail-safe).
 //   - Fail-safe: a concurrency failure (malformed state, lock exhaustion)
 //     degrades to "run anyway" — it must NEVER block a session or subagent.
 //
@@ -334,12 +336,12 @@ export function parseEtimeSeconds(s) {
 const PID_START_TOLERANCE_MS = 5_000;
 
 // Short-TTL memo shared by BOTH probe variants (pidStartedAfter sync /
-// pidStartedAfterAsync async): the pending-prompt reaper (settings-file
-// lock), the webui 1 Hz fleet-snapshot rebuild and the SSE initial frame
+// pidStartedAfterAsync async) and the batch pass: the pre-lock pending-prompt
+// reaper, the webui 1 Hz fleet-snapshot rebuild and the SSE initial frame
 // all ask about the SAME (pid, recorded-at) pair within the same second,
 // and each answer costs a `ps`/powershell spawn (a few ms). Memo the
 // verdict per pair for PID_START_MEMO_TTL_MS so each pair is probed at
-// most once per second — and a verdict the locked reaper just paid for is
+// most once per second — and a verdict the pre-lock reaper just paid for is
 // free on the next 1 Hz fleet tick (both variants read this SAME memo).
 const PID_START_MEMO_TTL_MS = 1_000;
 /**
@@ -350,10 +352,20 @@ const PID_START_MEMO_TTL_MS = 1_000;
  * tests can fill the memo to the cap without knowing the internal size.
  */
 export const PID_START_MEMO_MAX = 4_096;
+/** Maximum PIDs in one multi-PID ps/powershell probe. */
+export const PID_START_BATCH_MAX = 64;
+/** Maximum simultaneous multi-PID probe children during one batch pass. */
+export const PID_START_BATCH_CONCURRENCY = 4;
 const pidStartMemo = new Map();
+/** Raw per-PID probe results for the batch API. The pair memo above remains
+ *  the compatibility/shared verdict cache used by the single-PID APIs. */
+const pidStartRawMemo = new Map();
 /** In-flight ASYNC probes (key → Promise): dedupes CONCURRENT callers
  *  (the 1 Hz poll and an ops request in the same tick) onto ONE spawn. */
 const pidStartInflight = new Map();
+/** In-flight raw probes keyed by PID, shared by all sinceMs values in a
+ *  batch. This is what prevents N entries for one owner becoming N spawns. */
+const pidStartRawInflight = new Map();
 
 /**
  * One (pid, submittedAt) → verdict cache write shared by both probe
@@ -372,6 +384,15 @@ function memoizePidStartVerdict(key, result, at) {
   }
   pidStartMemo.delete(key);
   pidStartMemo.set(key, { at, result });
+}
+
+/** Memoize one raw per-PID probe for the batch API (bounded LRU). */
+function memoizePidStartRaw(pid, raw, at) {
+  if (pidStartRawMemo.size >= PID_START_MEMO_MAX) {
+    pidStartRawMemo.delete(pidStartRawMemo.keys().next().value);
+  }
+  pidStartRawMemo.delete(pid);
+  pidStartRawMemo.set(pid, { at, raw });
 }
 
 /**
@@ -491,25 +512,183 @@ function runPidStartProbe(pid, sinceMs) {
 }
 
 /**
+ * Multi-PID form of the platform probe. A single PID keeps the original
+ * command shape; a batch asks ps/powershell for every PID in one child.
+ * The caller always treats missing or malformed rows as unknown (false),
+ * which is the fail-safe recycled-pid direction.
+ * @param {number[]} pids
+ * @returns {{cmd: string, args: string[], timeoutMs: number} | null}
+ */
+function pidStartProbeBatchCommand(pids) {
+  if (pids.length === 1) return pidStartProbeCommand(pids[0]);
+  if (process.platform === "win32") {
+    return {
+      cmd: "powershell.exe",
+      args: [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `try { Get-Process -Id ${pids.join(",")} | ForEach-Object { "$($_.Id)|$($_.StartTime.ToUniversalTime().ToString('o'))" } } catch { exit 1 }`,
+      ],
+      timeoutMs: 5_000,
+    };
+  }
+  if (process.platform === "linux" || process.platform === "darwin") {
+    return {
+      cmd: "ps",
+      args: ["-o", "pid=,etime=", "-p", pids.join(",")],
+      timeoutMs: 2_000,
+    };
+  }
+  return null;
+}
+
+function emptyPidStartRaw(pids) {
+  const out = new Map();
+  for (const pid of pids) out.set(pid, null);
+  return out;
+}
+
+/** Parse one raw result per requested PID from a single/batch probe. */
+function parsePidStartBatchRaw(pids, raw) {
+  const out = emptyPidStartRaw(pids);
+  const text = String(raw ?? "").trim();
+  if (!text) return out;
+  if (pids.length === 1) {
+    out.set(pids[0], text);
+    return out;
+  }
+  const requested = new Set(pids);
+  for (const line of text.split(/\r?\n/)) {
+    if (process.platform === "win32") {
+      const separator = line.indexOf("|");
+      if (separator < 0) continue;
+      const pid = Number(line.slice(0, separator).trim());
+      if (requested.has(pid)) out.set(pid, line.slice(separator + 1).trim());
+      continue;
+    }
+    const match = /^\s*(\d+)\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (requested.has(pid)) out.set(pid, match[2]);
+  }
+  return out;
+}
+
+/**
+ * Spawn one bounded multi-PID probe and resolve a PID → raw-start map.
+ * Never rejects; any spawn/timeout/parse failure yields null rows.
+ * @param {number[]} pids
+ * @returns {Promise<Map<number, string | null>>}
+ */
+function runPidStartProbeBatchRaw(pids) {
+  const empty = emptyPidStartRaw(pids);
+  return new Promise((resolve) => {
+    const probe = pidStartProbeBatchCommand(pids);
+    if (!probe) return resolve(empty);
+    let child;
+    try {
+      child = spawn(probe.cmd, probe.args, {
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      return resolve(empty);
+    }
+    let settled = false;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* already gone */
+      }
+      settle(empty);
+    }, probe.timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+    let out = "";
+    child.stdout.on("data", (chunk) => {
+      out += chunk;
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      settle(empty);
+    });
+    child.on("close", () => {
+      clearTimeout(timer);
+      settle(parsePidStartBatchRaw(pids, out));
+    });
+  });
+}
+
+/** Run at most PID_START_BATCH_CONCURRENCY children over bounded batches. */
+async function runPidStartProbeBatchesAsync(pids) {
+  const raw = emptyPidStartRaw(pids);
+  let next = 0;
+  const worker = async () => {
+    while (next < pids.length) {
+      const batch = pids.slice(next, next + PID_START_BATCH_MAX);
+      next += batch.length;
+      const probed = await runPidStartProbeBatchRaw(batch);
+      for (const pid of batch) raw.set(pid, probed.get(pid) ?? null);
+    }
+  };
+  const workers = Math.min(
+    PID_START_BATCH_CONCURRENCY,
+    Math.ceil(pids.length / PID_START_BATCH_MAX),
+  );
+  await Promise.all(Array.from({ length: workers }, () => worker()));
+  return raw;
+}
+
+/** Synchronous batch twin used by the lock-free sync recovery APIs. */
+function probePidStartsSync(pids) {
+  const raw = emptyPidStartRaw(pids);
+  for (let offset = 0; offset < pids.length; offset += PID_START_BATCH_MAX) {
+    const batch = pids.slice(offset, offset + PID_START_BATCH_MAX);
+    const probe = pidStartProbeBatchCommand(batch);
+    if (!probe) continue;
+    try {
+      const result = spawnSync(probe.cmd, probe.args, {
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: probe.timeoutMs,
+      });
+      if (result?.error) continue;
+      const probed = parsePidStartBatchRaw(
+        batch,
+        result?.stdout?.toString().trim(),
+      );
+      for (const pid of batch) raw.set(pid, probed.get(pid) ?? null);
+    } catch {
+      // Keep this batch's null rows: unknown is fail-safe.
+    }
+  }
+  return raw;
+}
+
+/**
  * Test helper: drop the pidStartedAfter probe memo (forces re-probing on
  * the next call, e.g. after a mocked ps changes its answer) AND the
- * in-flight async probe registry.
+ * in-flight async probe registries.
  */
 export function __resetPidStartMemo() {
   pidStartMemo.clear();
+  pidStartRawMemo.clear();
   pidStartInflight.clear();
+  pidStartRawInflight.clear();
 }
 
 /**
  * Non-BLOCKING recycled-pid probe: same (pid, submittedAt) → "definitely
  * a different process" contract as pidStartedAfter, but resolves via
- * child_process.spawn (non-blocking) instead of spawnSync. For the hot
- * fleet path (1 Hz webui poll / SSE initial frame / ops requests) AND the
- * settings-LOCKED outbox reaper (record/clear — updateSettingsFile settles
- * an async mutate under the lock, so the reap pass probes non-blockingly,
- * in parallel per pass, bounded by ONE probe timeout instead of
- * N×timeout). A hung ps can add at most its timeout to ONE snapshot or
- * reap pass — never to the event loop.
+ * child_process.spawn (non-blocking) instead of spawnSync. The hot fleet
+ * path (1 Hz webui poll / SSE initial frame / ops requests) and the
+ * pre-lock outbox/slot reapers use pidStartedAfterBatchAsync for bounded
+ * multi-PID batches. A hung probe can add at most its timeout to one pass —
+ * never to the event loop.
  *
  * Same guards, same memo (shared with the sync variant), plus in-flight
  * dedup: two callers for the same (pid, submittedAt) in one tick share
@@ -547,12 +726,227 @@ export function pidStartedAfterAsync(pid, sinceMs) {
   const inFlight = pidStartInflight.get(key);
   if (inFlight) return inFlight;
   const pending = runPidStartProbe(pid, sinceMs).then((result) => {
-    pidStartInflight.delete(key);
+    // A reset/replacement may have installed a newer in-flight promise;
+    // never delete that newer entry when this older probe settles.
+    if (pidStartInflight.get(key) === pending) pidStartInflight.delete(key);
     memoizePidStartVerdict(key, result, now);
     return result;
   });
   pidStartInflight.set(key, pending);
   return pending;
+}
+
+/** Normalize one batch request (object or [pid, sinceMs] tuple). */
+function normalizePidStartRequest(request) {
+  if (Array.isArray(request)) {
+    return { pid: request[0], sinceMs: request[1] };
+  }
+  if (request && typeof request === "object") {
+    return { pid: request.pid, sinceMs: request.sinceMs };
+  }
+  return { pid: undefined, sinceMs: undefined };
+}
+
+function pidStartRequestKey(pid, sinceMs) {
+  return pid + ":" + sinceMs;
+}
+
+/**
+ * Resolve raw probes for a set of PIDs, sharing both the short raw memo and
+ * in-flight probes across different recorded-at timestamps. New PIDs are
+ * partitioned into bounded batches; no more than the configured number of
+ * child processes are active at once.
+ * @param {number[]} pids
+ * @returns {Map<number, Promise<string | null>>}
+ */
+function pidStartRawPromises(pids) {
+  const promises = new Map();
+  const missing = [];
+  const missingSet = new Set();
+  const now = Date.now();
+  for (const pid of pids) {
+    if (promises.has(pid) || missingSet.has(pid)) continue;
+    const hit = pidStartRawMemo.get(pid);
+    if (hit && now - hit.at <= PID_START_MEMO_TTL_MS) {
+      pidStartRawMemo.delete(pid);
+      pidStartRawMemo.set(pid, hit);
+      promises.set(pid, Promise.resolve(hit.raw));
+      continue;
+    }
+    const inFlight = pidStartRawInflight.get(pid);
+    if (inFlight) {
+      promises.set(pid, inFlight);
+      continue;
+    }
+    missing.push(pid);
+    missingSet.add(pid);
+  }
+  if (missing.length > 0) {
+    const batches = runPidStartProbeBatchesAsync(missing);
+    for (const pid of missing) {
+      const tracked = batches
+        .then((raw) => {
+          const value = raw.get(pid) ?? null;
+          memoizePidStartRaw(pid, value, Date.now());
+          return value;
+        })
+        .catch(() => null);
+      promises.set(pid, tracked);
+      pidStartRawInflight.set(pid, tracked);
+      const clear = () => {
+        if (pidStartRawInflight.get(pid) === tracked) {
+          pidStartRawInflight.delete(pid);
+        }
+      };
+      tracked.then(clear, clear);
+    }
+  }
+  return promises;
+}
+
+/**
+ * Batch recycled-pid probes without holding a settings lock. Requests are
+ * deduped by (pid, sinceMs), raw probes are deduped by pid, and distinct
+ * PIDs are fetched in bounded multi-PID batches. The result array preserves
+ * input order. Invalid, dead, and tolerance-window requests return false.
+ * @param {unknown} requests array of {pid, sinceMs} objects or tuples
+ * @returns {Promise<boolean[]>}
+ */
+export async function pidStartedAfterBatchAsync(requests) {
+  const input = Array.isArray(requests) ? requests : [];
+  const results = new Array(input.length).fill(false);
+  const records = new Map();
+  const now = Date.now();
+  for (let index = 0; index < input.length; index++) {
+    const { pid, sinceMs } = normalizePidStartRequest(input[index]);
+    if (
+      typeof pid !== "number" ||
+      !Number.isInteger(pid) ||
+      pid <= 0 ||
+      typeof sinceMs !== "number" ||
+      !Number.isFinite(sinceMs) ||
+      now - sinceMs <= PID_START_TOLERANCE_MS ||
+      !pidAlive(pid)
+    ) {
+      continue;
+    }
+    const key = pidStartRequestKey(pid, sinceMs);
+    let record = records.get(key);
+    if (!record) {
+      record = { pid, sinceMs, key, indices: [], promise: null };
+      records.set(key, record);
+    }
+    record.indices.push(index);
+  }
+  const work = [];
+  for (const record of records.values()) {
+    const hit = pidStartMemo.get(record.key);
+    if (hit && now - hit.at <= PID_START_MEMO_TTL_MS) {
+      pidStartMemo.delete(record.key);
+      pidStartMemo.set(record.key, hit);
+      record.promise = Promise.resolve(hit.result);
+      continue;
+    }
+    const inFlight = pidStartInflight.get(record.key);
+    if (inFlight) {
+      record.promise = inFlight;
+      continue;
+    }
+    work.push(record);
+  }
+  if (work.length > 0) {
+    const rawPromises = pidStartRawPromises([
+      ...new Set(work.map((record) => record.pid)),
+    ]);
+    for (const record of work) {
+      const rawPromise = rawPromises.get(record.pid) ?? Promise.resolve(null);
+      const pairPromise = rawPromise
+        .then((raw) => {
+          const result = pidStartProbeVerdict(raw, record.sinceMs);
+          memoizePidStartVerdict(record.key, result, Date.now());
+          return result;
+        })
+        .catch(() => false);
+      record.promise = pairPromise;
+      pidStartInflight.set(record.key, pairPromise);
+      const clear = () => {
+        if (pidStartInflight.get(record.key) === pairPromise) {
+          pidStartInflight.delete(record.key);
+        }
+      };
+      pairPromise.then(clear, clear);
+    }
+  }
+  await Promise.all(
+    [...records.values()].map(async (record) => {
+      let verdict = false;
+      try {
+        verdict = await record.promise;
+      } catch {
+        // A failed probe is unknown, never a recycled-pid positive.
+      }
+      for (const index of record.indices) results[index] = verdict;
+    }),
+  );
+  return results;
+}
+
+/**
+ * Synchronous batch twin for lock-free recovery callers. It shares the pair
+ * memo with pidStartedAfter and uses one spawnSync per bounded PID batch.
+ * @param {unknown} requests array of {pid, sinceMs} objects or tuples
+ * @returns {boolean[]}
+ */
+export function pidStartedAfterBatch(requests) {
+  const input = Array.isArray(requests) ? requests : [];
+  const results = new Array(input.length).fill(false);
+  const records = new Map();
+  const now = Date.now();
+  for (let index = 0; index < input.length; index++) {
+    const { pid, sinceMs } = normalizePidStartRequest(input[index]);
+    if (
+      typeof pid !== "number" ||
+      !Number.isInteger(pid) ||
+      pid <= 0 ||
+      typeof sinceMs !== "number" ||
+      !Number.isFinite(sinceMs) ||
+      now - sinceMs <= PID_START_TOLERANCE_MS ||
+      !pidAlive(pid)
+    ) {
+      continue;
+    }
+    const key = pidStartRequestKey(pid, sinceMs);
+    let record = records.get(key);
+    if (!record) {
+      record = { pid, sinceMs, key, indices: [] };
+      records.set(key, record);
+    }
+    record.indices.push(index);
+  }
+  const work = [];
+  for (const record of records.values()) {
+    const hit = pidStartMemo.get(record.key);
+    if (hit && now - hit.at <= PID_START_MEMO_TTL_MS) {
+      pidStartMemo.delete(record.key);
+      pidStartMemo.set(record.key, hit);
+      for (const index of record.indices) results[index] = hit.result;
+    } else {
+      work.push(record);
+    }
+  }
+  if (work.length === 0) return results;
+  const raw = probePidStartsSync([...new Set(work.map((r) => r.pid))]);
+  for (const record of work) {
+    let verdict = false;
+    try {
+      verdict = pidStartProbeVerdict(raw.get(record.pid), record.sinceMs);
+    } catch {
+      verdict = false;
+    }
+    memoizePidStartVerdict(record.key, verdict, Date.now());
+    for (const index of record.indices) results[index] = verdict;
+  }
+  return results;
 }
 
 /**
@@ -585,10 +979,9 @@ export function pidStartedAfterAsync(pid, sinceMs) {
  * PROBE COST: this SYNC variant is a synchronous spawn (a few ms); it
  * remains for non-async callers (scripts, one-shot checks). The hot
  * consumers — the 1 Hz fleet path (webui poll / SSE initial frame / ops
- * requests) and the settings-LOCKED outbox reaper — use the non-BLOCKING
- * twin pidStartedAfterAsync (child_process.spawn), so neither blocks the
- * event loop (the locked reap pass settles under the lock via
- * updateSettingsFile's async mutate). Hot paths ask about the same
+ * requests) and the pre-lock outbox/slot reapers — use the non-BLOCKING
+ * twin pidStartedAfterBatchAsync (child_process.spawn), so neither blocks
+ * the event loop or holds the settings lock during probe fan-out. Hot paths ask about the same
  * (pid, sinceMs) pair repeatedly — so a positive/negative verdict is
  * memoized per pair for
  * PID_START_MEMO_TTL_MS (1 s; the memo — shared by both variants — is the
@@ -645,13 +1038,107 @@ export function pidStartedAfter(pid, sinceMs) {
   return result;
 }
 
+/** Record time for a slot lease; legacy/missing timestamps stay unknown. */
+function slotStartMs(slot) {
+  const startedAt = slot?.startedAt;
+  if (typeof startedAt === "number") {
+    return Number.isFinite(startedAt) && startedAt > 0 ? startedAt : NaN;
+  }
+  if (typeof startedAt === "string") {
+    const parsed = Date.parse(startedAt);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : NaN;
+  }
+  return NaN;
+}
+
 /**
- * Drop dead/malformed slot entries. @param {unknown} slots
+ * A slot is live only while its owner pid is alive AND the current holder
+ * has not demonstrably started after the lease was recorded. The one-way
+ * probe is fail-safe: unknown timestamps and probe failures keep the slot.
+ * @param {unknown} slot
+ * @returns {boolean}
+ */
+function slotIsLive(slot) {
+  if (!slot || typeof slot !== "object" || !pidAlive(slot.pid)) return false;
+  try {
+    return !pidStartedAfter(slot.pid, slotStartMs(slot));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Drop dead, malformed, and recycled-owner slot entries.
+ * @param {unknown} slots
  * @returns {Array<{slotId: string, pid: number, startedAt: string, borrowedBy?: number}>}
  */
 function reapDeadSlots(slots) {
   if (!Array.isArray(slots)) return [];
-  return slots.filter((s) => s && typeof s === "object" && pidAlive(s.pid));
+  return slots.filter(slotIsLive);
+}
+
+/** Identity used to apply a pre-lock verdict only to the same lease. */
+function slotProbeKey(slot) {
+  return JSON.stringify([
+    slot?.slotId ?? null,
+    slot?.pid ?? null,
+    slot?.startedAt ?? null,
+  ]);
+}
+
+/** Lock-free snapshot used only to choose which leases need a probe. */
+function readSlotsForProbe(statePath) {
+  try {
+    const doc = JSON.parse(readFileSync(statePath, "utf-8"));
+    return Array.isArray(doc?.slots) ? doc.slots : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Probe a lock-free slot snapshot BEFORE taking the settings lock. The
+ * returned map contains only positive recycled-pid verdicts, keyed by the
+ * complete lease identity. The locked mutate re-reads the file and applies
+ * these verdicts only when that identity is still present; newly arrived or
+ * changed leases are retained fail-safe and cheap pidAlive is rechecked.
+ * @param {string} statePath
+ * @returns {Promise<Map<string, boolean>>}
+ */
+async function prepareSlotReap(statePath) {
+  const slots = readSlotsForProbe(statePath);
+  const requests = slots.map((slot) => ({
+    pid: slot?.pid,
+    sinceMs: slotStartMs(slot),
+  }));
+  try {
+    const recycled = await pidStartedAfterBatchAsync(requests);
+    const verdicts = new Map();
+    for (let index = 0; index < slots.length; index++) {
+      if (recycled[index]) verdicts.set(slotProbeKey(slots[index]), true);
+    }
+    return verdicts;
+  } catch {
+    return new Map();
+  }
+}
+
+/**
+ * Synchronous locked reaper. No child process is spawned here: dead owners
+ * are rechecked with pidAlive, and recycled verdicts came from the
+ * pre-lock batch. Unknown identities are kept (under-admission is safe).
+ * @param {unknown} slots
+ * @param {Map<string, boolean>} verdicts
+ * @returns {Array<{slotId: string, pid: number, startedAt: string, borrowedBy?: number}>}
+ */
+function reapDeadSlotsWithVerdicts(slots, verdicts) {
+  if (!Array.isArray(slots)) return [];
+  return slots.filter((slot) => {
+    if (!slot || typeof slot !== "object" || !pidAlive(slot.pid)) {
+      return false;
+    }
+    return verdicts.get(slotProbeKey(slot)) !== true;
+  });
 }
 
 /**
@@ -744,16 +1231,16 @@ export function getProcessSlotId() {
  *
  * The slot stays in the pool — borrowing adds nothing, so it never needs
  * pool capacity and cannot over-admit. The owner pid is unchanged (the
- * entry is still reaped by the OWNER's liveness; an orphaned borrowed
- * child runs uncounted, the safe under-count direction).
+ * entry is still reaped by the OWNER's liveness (including recycled pids);
+ * an orphaned borrowed child runs uncounted, the safe under-count direction).
  *
  * Never rejects: any failure (missing file, malformed state, lock
  * exhaustion, unknown/released slot) → `{ ok: true, borrowed: false }`.
  *
- * While holding the lock it also reaps dead-pid entries; if a borrow does
- * NOT happen (unknown/already-borrowed slot) the reap is still persisted so
- * a borrow against a dead owner clears the stale entry (no-op write, mtime
- * untouched, when nothing was reaped).
+ * While holding the lock it also reaps dead and recycled-owner entries; if
+ * a borrow does NOT happen (unknown/already-borrowed slot) the reap is still
+ * persisted so a borrow against a stale owner clears the entry (no-op write,
+ * mtime untouched, when nothing was reaped).
  *
  * @param {string} slotId
  * @param {number} borrowerPid the new borrower pid (guarded on by unborrowSlot)
@@ -776,11 +1263,15 @@ export async function borrowSlot(slotId, borrowerPid, previousBorrowerPid) {
   // concurrent call can ever set it.
   let wonLoan = false;
   try {
+    const statePath = concurrencyStatePath();
+    // Probes stay outside the lock; the locked mutate below re-reads the
+    // fresh document and applies only identity-matching verdicts.
+    const verdicts = await prepareSlotReap(statePath);
     const res = await updateSettingsFile(
-      concurrencyStatePath(),
+      statePath,
       (doc) => {
         const originalSlots = Array.isArray(doc.slots) ? doc.slots : [];
-        const slots = reapDeadSlots(originalSlots);
+        const slots = reapDeadSlotsWithVerdicts(originalSlots, verdicts);
         const slot = slots.find((s) => s && s.slotId === slotId);
         const canHandoff =
           previousBorrowerPid !== undefined &&
@@ -793,8 +1284,8 @@ export async function borrowSlot(slotId, borrowerPid, previousBorrowerPid) {
           return;
         }
         // No borrow (unknown/released/already-borrowed slot): still persist a
-        // reap of dead-pid entries so a borrow against a dead owner clears the
-        // stale entry; otherwise no-op (leave mtime untouched).
+        // reap of dead/recycled entries so a borrow against a stale owner
+        // clears the entry; otherwise no-op (leave mtime untouched).
         if (slots.length !== originalSlots.length) {
           doc.slots = slots;
           return;
@@ -829,7 +1320,7 @@ export function isSlotLendable(slotId) {
     const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
     const slots = Array.isArray(doc?.slots) ? doc.slots : [];
     const slot = slots.find((s) => s && s.slotId === slotId);
-    return Boolean(slot && !slot.borrowedBy && pidAlive(slot.pid));
+    return Boolean(slot && !slot.borrowedBy && slotIsLive(slot));
   } catch {
     return false;
   }
@@ -852,19 +1343,26 @@ export function isSlotLendable(slotId) {
 export async function unborrowSlot(slotId, borrowerPid) {
   if (typeof slotId !== "string" || !slotId) return;
   try {
+    const statePath = concurrencyStatePath();
+    const verdicts = await prepareSlotReap(statePath);
     await updateSettingsFile(
-      concurrencyStatePath(),
+      statePath,
       (doc) => {
-        const slots = Array.isArray(doc.slots) ? doc.slots : [];
+        const originalSlots = Array.isArray(doc.slots) ? doc.slots : [];
+        const slots = reapDeadSlotsWithVerdicts(originalSlots, verdicts);
         const slot = slots.find((s) => s && s.slotId === slotId);
-        if (!slot) return false;
-        const isCurrentBorrower = slot.borrowedBy === borrowerPid;
-        const ownerCleanedUpDeadHandoff =
-          borrowerPid === slot.pid && !pidAlive(slot.borrowedBy);
-        if (!isCurrentBorrower && !ownerCleanedUpDeadHandoff) return false;
-        delete slot.borrowedBy;
+        let changed = slots.length !== originalSlots.length;
+        if (slot) {
+          const isCurrentBorrower = slot.borrowedBy === borrowerPid;
+          const ownerCleanedUpDeadHandoff =
+            borrowerPid === slot.pid && !pidAlive(slot.borrowedBy);
+          if (isCurrentBorrower || ownerCleanedUpDeadHandoff) {
+            delete slot.borrowedBy;
+            changed = true;
+          }
+        }
+        if (!changed) return false;
         doc.slots = slots;
-        return;
       },
       { repair: true },
     );
@@ -878,7 +1376,7 @@ export async function unborrowSlot(slotId, borrowerPid) {
  * request: one entry per pid in the state file's `degraded` array
  * ({pid, at, reason}); a re-degrade of the same pid updates the existing
  * entry instead of appending. Dead-pid entries are reaped under the same
- * lock (pid liveness, same rule as slots). Never throws — a marking
+ * lock (slot leases additionally use the recycled-pid probe). Never throws — a marking
  * failure is acceptable (the fleet view simply misses the flag).
  * @param {string} reason e.g. "queue-timeout" | "state-error"
  * @returns {Promise<void>}
@@ -1089,13 +1587,14 @@ export async function acquireSlot(opts = {}) {
     if (rmw) {
       lastRmwAt = Date.now();
       try {
-        // The whole read-reap-check-register runs under the shared settings
-        // lock (atomic across processes). mutate returns false when the pool
-        // is full → no write, mtime untouched.
+        // Probe the lock-free snapshot first. The actual read-reap-check-
+        // register still runs under the shared settings lock; the mutate
+        // returns false when full, so a no-op leaves mtime untouched.
+        const verdicts = await prepareSlotReap(statePath);
         res = await updateSettingsFile(
           statePath,
           (doc) => {
-            const slots = reapDeadSlots(doc.slots);
+            const slots = reapDeadSlotsWithVerdicts(doc.slots, verdicts);
             max = effectiveMaxConcurrency(readMaxConcurrency());
             if (slots.length >= max) {
               count = slots.length;
@@ -1142,16 +1641,11 @@ export async function acquireSlot(opts = {}) {
         ownedSlotIds.add(slotId);
         return { ok: true, slotId };
       }
-      // Pool full (mutate was a no-op): remember the REAPED count and the
-      // post-tick freshness key for the next tick's gate. The display count
-      // comes from a REAPED view: for a full-pool no-op the returned
-      // document can still hold dead (unreaped) entries, which would inflate
-      // the "N running" notice. The admission decision inside the locked
-      // mutate already uses the reaped list and is unchanged. (A no-op write
-      // leaves mtime untouched, so the post-tick key equals the pre-tick
-      // key — the gate arms on the NEXT tick; our own successful writes
-      // change the key and re-arm it the same way.)
-      count = reapDeadSlots(slots).length;
+      // Pool full (mutate was a no-op): `count` was set from the reaped list
+      // inside the locked mutate. Remember it and the post-tick freshness
+      // key for the next tick's gate. A no-op write leaves mtime untouched,
+      // so the post-tick key equals the pre-tick key — the gate arms on the
+      // NEXT tick; our own successful writes change it and re-arm it.
       lastStateKey = fileFreshnessKey(statePath);
       lastFullCount = count;
     }
@@ -1186,8 +1680,8 @@ export async function acquireSlot(opts = {}) {
  * against an evidently-full pool get intercepted; everyone else takes the
  * unchanged preflight path).
  *
- * Deliberately approximate: a plain unlocked read + dead-pid filter, no
- * reaping write and no lock — it may briefly report "full" when a slot
+ * Deliberately approximate: a plain unlocked read + dead/recycled-owner
+ * filter, no reaping write and no lock — it may briefly report "full" when a slot
  * just freed (worst case: one extra queue hop, later resolved by the
  * normal wait loop) or "not full" when the last slot was taken a moment
  * ago (the preflight queue then covers the race exactly as before).
@@ -1214,8 +1708,8 @@ export function peekPoolFull() {
  * `true` = the state file is in the released state (entry removed, already
  * absent, or nothing to hold); `false` = the RMW failed and the entry may
  * still be on disk. A false entry left behind is owned by THIS live pid,
- * so the dead-pid reaper can never reclaim it — callers that track slots
- * (the concurrency extension) must retry. The dead-pid reaper stays the
+ * so the dead/recycled-owner reaper can never reclaim it — callers that
+ * track slots (the concurrency extension) must retry. The reaper stays the
  * backstop for callers that ignore the result.
  * @param {string | null | undefined} slotId
  * @returns {Promise<boolean>}
@@ -1224,12 +1718,20 @@ export async function releaseSlot(slotId) {
   if (slotId === null || slotId === undefined) return true;
   ownedSlotIds.delete(slotId);
   try {
+    const statePath = concurrencyStatePath();
+    const verdicts = await prepareSlotReap(statePath);
     const res = await updateSettingsFile(
-      concurrencyStatePath(),
+      statePath,
       (doc) => {
-        const slots = Array.isArray(doc.slots) ? doc.slots : [];
+        const originalSlots = Array.isArray(doc.slots) ? doc.slots : [];
+        const slots = reapDeadSlotsWithVerdicts(originalSlots, verdicts);
         const remaining = slots.filter((s) => !(s && s.slotId === slotId));
-        if (remaining.length === slots.length) return false;
+        if (
+          remaining.length === slots.length &&
+          slots.length === originalSlots.length
+        ) {
+          return false;
+        }
         doc.slots = remaining;
       },
       { repair: true },

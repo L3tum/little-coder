@@ -108,3 +108,58 @@ describe("version-skew write refusal (A3)", () => {
     expect(st.members).toHaveLength(1);
   });
 });
+
+describe("machine-state repair", () => {
+  it("repairs a truncated file while retaining its live owner and member", async () => {
+    const now = Date.now();
+    const doc = {
+      v: 1,
+      owner: {
+        pid: process.pid,
+        startedAt: now - 1000,
+        claimedAt: new Date(now).toISOString(),
+        renewedAt: now,
+      },
+      members: [
+        {
+          pid: process.pid,
+          startedAt: now - 1000,
+          cwd: "/before",
+          sessionFile: null,
+          sessionName: null,
+          mode: "tui",
+          ops: [],
+        },
+      ],
+    };
+    const raw = JSON.stringify(doc, null, 2);
+    writeRaw(webUiStatePath(), raw.slice(0, -1));
+
+    const res = await registerMember({
+      pid: process.pid,
+      startedAt: now,
+      cwd: "/after",
+      mode: "tui",
+    });
+    expect(res.ok).toBe(true);
+    const saved = readStateRaw() as any;
+    expect(saved.v).toBe(1);
+    expect(saved.owner.pid).toBe(process.pid);
+    expect(saved.members).toHaveLength(1);
+    expect(saved.members[0].cwd).toBe("/after");
+  });
+
+  it("keeps refusing a malformed future-version document", async () => {
+    const raw = '{"v":2, "owner": {';
+    writeRaw(webUiStatePath(), raw);
+    const res = await registerMember({
+      pid: process.pid,
+      startedAt: Date.now(),
+      cwd: "/x",
+      mode: "tui",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("version 2");
+    expect(readFileSync(webUiStatePath(), "utf-8")).toBe(raw);
+  });
+});

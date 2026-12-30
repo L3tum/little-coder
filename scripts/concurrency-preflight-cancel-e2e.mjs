@@ -44,6 +44,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { until } from "./_lib/test-helpers.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PI_ENTRY = join(
@@ -284,25 +285,34 @@ try {
   const t0 = Date.now();
   // B's preflight succeeds once the slot is free (its RPC response arrives).
   await waitForResponse(idB, 30000).catch(() => {});
-  while (agentSettleds < 1) {
-    if (childExited) fail("pi process exited before the run settled");
-    if (Date.now() - t0 > SETTLE_TIMEOUT_MS)
-      fail(`no agent_settled within ${SETTLE_TIMEOUT_MS / 1000}s`);
-    await sleep(POLL_MS);
-  }
+  await until(
+    "agent run to settle",
+    () => {
+      if (agentSettleds >= 1) return true;
+      if (childExited) fail("pi process exited before the run settled");
+      if (Date.now() - t0 > SETTLE_TIMEOUT_MS)
+        fail(`no agent_settled within ${SETTLE_TIMEOUT_MS / 1000}s`);
+      return false;
+    },
+    { timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: POLL_MS },
+  );
   console.log(`run settled at t+${((Date.now() - t0) / 1000).toFixed(1)}s`);
   const graceDeadline = Date.now() + 3000;
-  for (;;) {
-    if (mySlots(child.pid).length === 0) break;
-    if (Date.now() > graceDeadline) {
-      fail(
-        `A4 FAIL: ${mySlots(child.pid).length} slot(s) still held for pid ${child.pid} after settle: ` +
-          JSON.stringify(mySlots(child.pid)) +
-          " — a phantom marker from the cancelled preflight desynced the LIFO stack",
-      );
-    }
-    await sleep(POLL_MS);
-  }
+  await until(
+    "slots to be released",
+    () => {
+      if (mySlots(child.pid).length === 0) return true;
+      if (Date.now() > graceDeadline) {
+        fail(
+          `A4 FAIL: ${mySlots(child.pid).length} slot(s) still held for pid ${child.pid} after settle: ` +
+            JSON.stringify(mySlots(child.pid)) +
+            " — a phantom marker from the cancelled preflight desynced the LIFO stack",
+        );
+      }
+      return false;
+    },
+    { timeoutMs: 3000, intervalMs: POLL_MS },
+  );
   console.log("ok A4: no leftover slots after the run settled");
 
   console.log("\nPASS: preflight-queued prompt is visible and cancellable");

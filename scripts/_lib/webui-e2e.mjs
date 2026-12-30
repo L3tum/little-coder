@@ -81,7 +81,8 @@ export function pickFreeLoopbackPort() {
     srv.on("error", reject);
     srv.listen(0, "127.0.0.1", () => {
       const assigned = srv.address();
-      const port = typeof assigned?.port === "number" ? assigned.port : null;
+      const port =
+        assigned && typeof assigned !== "string" ? assigned.port : null;
       srv.close(() => {
         if (port !== null && port > 0) resolve(port);
         else reject(new Error("could not capture an assigned port"));
@@ -114,6 +115,10 @@ export function readFileText(path) {
  * swallowed (retry on the next tick — state files mid-write are normal).
  * `stopWhen` (a sync predicate, e.g. the harness's isFailed) short-circuits
  * to null so polling stops on the first logged failure.
+ * @template T
+ * @param {() => T | Promise<T>} pred
+ * @param {{ timeoutMs?: number, intervalMs?: number, stopWhen?: (() => boolean) | null }} [options]
+ * @returns {Promise<T | null>}
  */
 export async function waitFor(
   pred,
@@ -140,6 +145,16 @@ export async function waitFor(
  * and a kill() that is safe to call more than once. `onError` / `onExit`
  * are optional logging hooks (the gates log different text per process
  * kind).
+ * @param {{
+ *   cmd: string,
+ *   args?: string[],
+ *   cwd?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   stdio?: import("node:child_process").StdioOptions,
+ *   captureStdout?: boolean,
+ *   onError?: ((err: Error) => void) | null,
+ *   onExit?: ((code: number | null, signal: NodeJS.Signals | null) => void) | null,
+ * }} options
  */
 export function spawnProc({
   cmd,
@@ -157,6 +172,7 @@ export function spawnProc({
     proc,
     getStdout: () => out,
     killed: false,
+    /** @param {NodeJS.Signals} [signal] */
     kill(signal = "SIGKILL") {
       if (handle.killed) return;
       handle.killed = true;

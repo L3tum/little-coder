@@ -1,8 +1,10 @@
 import {
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -110,6 +112,46 @@ describe("applyPostinstallPatches failure handling", () => {
       readFileSync(join(root, "node_modules", "fake-pkg", "file.js"), "utf8"),
     ).toBe("const NEW = 2;\n");
   });
+
+  it("does not patch through a symlinked node_modules package directory", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const root = makeTempRoot("const OLD = 1;\n");
+    const outside = mkdtempSync(join(tmpdir(), "lc-postinstall-outside-"));
+    tempRoots.push(outside);
+    const outsideFile = join(outside, "file.js");
+    writeFileSync(outsideFile, "const OLD = 1;\n");
+    const packageDir = join(root, "node_modules", "fake-pkg");
+    rmSync(packageDir, { recursive: true });
+    symlinkSync(outside, packageDir, "dir");
+
+    const result = applyPostinstallPatches(root, [fakePatch]);
+
+    expect(result.ok).toBe(false);
+    expect(result.failed.map((f: { name: string }) => f.name)).toContain(
+      fakePatch.name,
+    );
+    expect(readFileSync(outsideFile, "utf8")).toBe("const OLD = 1;\n");
+  });
+
+  it("does not overwrite an outside file through a symlinked patch target", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const root = makeTempRoot("const OLD = 1;\n");
+    const outside = mkdtempSync(join(tmpdir(), "lc-postinstall-target-"));
+    tempRoots.push(outside);
+    const outsideFile = join(outside, "outside.js");
+    writeFileSync(outsideFile, "const OLD = 1;\n");
+    const target = join(root, "node_modules", "fake-pkg", "file.js");
+    rmSync(target);
+    symlinkSync(outsideFile, target);
+
+    const result = applyPostinstallPatches(root, [fakePatch]);
+
+    expect(result.ok).toBe(false);
+    expect(readFileSync(outsideFile, "utf8")).toBe("const OLD = 1;\n");
+    expect(lstatSync(target).isSymbolicLink()).toBe(true);
+  });
 });
 
 describe("applyPostinstallPatches transparency warnings", () => {
@@ -180,6 +222,30 @@ describe("patch status recording (the applied/skipped set visible AFTER install)
       expect(status.patches.map((p: { name: string }) => p.name)).toContain(
         "fake pkg marker",
       );
+    } finally {
+      if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prev;
+    }
+  });
+
+  it("recordPatchStatus never replaces an unrelated file through a status symlink", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const root = makeTempRoot("const OLD = 1;\n");
+    const result = applyPostinstallPatches(root, [fakePatch]);
+    const agentDir = mkdtempSync(join(tmpdir(), "lc-patch-status-agent-"));
+    tempRoots.push(agentDir);
+    const outside = mkdtempSync(join(tmpdir(), "lc-patch-status-outside-"));
+    tempRoots.push(outside);
+    const unrelated = join(outside, "unrelated.json");
+    writeFileSync(unrelated, "do not replace\n");
+    const statusPath = join(agentDir, "little-coder-patch-status.json");
+    symlinkSync(unrelated, statusPath);
+    const prev = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      expect(recordPatchStatus(result, root)).toBeNull();
+      expect(readFileSync(unrelated, "utf8")).toBe("do not replace\n");
+      expect(lstatSync(statusPath).isSymbolicLink()).toBe(true);
     } finally {
       if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prev;

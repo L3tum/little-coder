@@ -261,6 +261,55 @@ describe("refreshFromUnpacked", () => {
   });
 });
 
+describe("symlinked vendor paths", () => {
+  it("refresh refuses a symlinked vendor subdirectory and preserves the outside file", () => {
+    const h = fixture();
+    try {
+      const outside = join(h.root, "outside");
+      mkdirSync(outside, { recursive: true });
+      const outsideFile = put(outside, "config.ts", "outside must survive\n");
+      rmSync(join(h.vendor, "generated"), { recursive: true });
+      symlinkSync(outside, join(h.vendor, "generated"), "dir");
+
+      expect(() =>
+        refreshFromUnpacked(h.vendor, h.upstream, { force: true }),
+      ).toThrowError(/symlink|outside/);
+      expect(readFileSync(outsideFile, "utf8")).toBe("outside must survive\n");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("applyRefresh re-checks a planned delete through a symlinked parent", () => {
+    const h = fixture();
+    try {
+      const outside = join(h.root, "outside-delete");
+      mkdirSync(outside, { recursive: true });
+      const outsideFile = put(
+        outside,
+        "obsolete.ts",
+        "outside delete sentinel\n",
+      );
+      rmSync(join(h.vendor, "generated"), { recursive: true });
+      symlinkSync(outside, join(h.vendor, "generated"), "dir");
+
+      expect(() =>
+        applyRefresh(h.vendor, h.upstream, {
+          writes: [],
+          deletes: ["generated/obsolete.ts"],
+          conflicts: [],
+          unchanged: 0,
+        }),
+      ).toThrowError(/symlink|outside/);
+      expect(readFileSync(outsideFile, "utf8")).toBe(
+        "outside delete sentinel\n",
+      );
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
 describe("tarball + integrity", () => {
   it("unpackTarball handles the npm package/ layout", () => {
     const root = mktmp();

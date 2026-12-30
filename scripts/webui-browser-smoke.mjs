@@ -276,11 +276,10 @@ async function main() {
     pass("wrong password → inline auth error without reload");
 
     await pageB.fill(authInput, PASSWORD);
-    const reloadRight = pageB.waitForEvent(
-      "framenavigated",
-      (f) => f === pageB.mainFrame(),
-      { timeout: 15000 },
-    );
+    const reloadRight = pageB.waitForEvent("framenavigated", {
+      predicate: (f) => f === pageB.mainFrame(),
+      timeout: 15000,
+    });
     await pageB.click(authBtn);
     await reloadRight;
     const storedPw = await pageB.evaluate(() =>

@@ -17,7 +17,9 @@ import type {
  * A same-pid re-registration under a FOREIGN token (pid recycling — the
  * original process is dead) REPLACES the entry wholesale under the lock,
  * dropping its stale ops queue and restarting the startedAt tie-break key.
- * Dead-pid members reaped under the same lock. Never throws.
+ * Dead-pid members reaped under the same lock. When WEBUI_MEMBER_MAX live
+ * rows are present, a new pid is refused with `fleet member cap reached`
+ * rather than evicting a live member/ops queue. Never throws.
  */
 export function registerMember(
   fields: WebUiMemberFields,

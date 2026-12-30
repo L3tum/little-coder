@@ -504,6 +504,75 @@ describe("executeWorkflow — split/join (pure nodes, no subagents)", () => {
   });
 });
 
+describe("executeWorkflow — async code nodes", () => {
+  it("fails cleanly on a Promise result instead of passing {} downstream", async () => {
+    const { pi, entries } = makePi();
+    const doc = {
+      name: "async-code-node",
+      nodes: {
+        asyncValue: {
+          type: "code",
+          code: "(async () => 'eventual')",
+        },
+        sink: {
+          type: "code",
+          code: "(ctx) => ctx.inputs.asyncValue",
+        },
+      },
+      edges: [{ from: "asyncValue", to: "sink" }],
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: doc.name,
+      doc,
+      args: {},
+      settings: baseSettings,
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-async-code-value",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toMatch(/Promise|async/i);
+    expect(
+      readPhaseOutput(join(tmp, "delegations"), res.runId, "asyncValue"),
+    ).toBeUndefined();
+    expect(entries.some((e) => e.data?.phase === "sink")).toBe(false);
+    expectFailedSidecars(res, entries);
+  });
+
+  it("does not wedge when a code node loops after an await", async () => {
+    const { pi } = makePi();
+    const doc = {
+      name: "async-code-loop",
+      nodes: {
+        loop: {
+          type: "code",
+          code: "(async () => { await Promise.resolve(); while (true) {} })",
+        },
+      },
+      edges: [],
+    };
+    const res = await executeWorkflow({
+      pi,
+      ctx: makeCtx(),
+      name: doc.name,
+      doc,
+      args: {},
+      settings: { ...baseSettings, codeNodeTimeoutMs: 50 },
+      depthOverride: DEPTH,
+      subagentLevelOverride: "high",
+      agentCatalogOverride: [AGENT],
+      runKey: "t-async-code-loop",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("failed");
+    expect(res.error).toMatch(/timed out|Promise|async/i);
+  }, 5000);
+});
+
 describe("executeWorkflow — map fan-out with limit clamping", () => {
   it("clamps the fan-out to the edge limit and collects in item order", async () => {
     const { pi } = makePi();

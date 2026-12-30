@@ -4,10 +4,12 @@
 //
 // Reads the istanbul-style summary vitest's `json-summary` coverage reporter
 // writes (coverage/coverage-summary.json — configured in vitest.config.ts)
-// and compares the totals against the committed floor in
-// scripts/coverage-baseline.json. CI fails ONLY when a metric DROPS below
-// the floor; measuring and never enforcing let the number drift silently,
-// while an aspirational target would just stay red and get ignored.
+// and compares both aggregate totals and optional per-file floors against
+// scripts/coverage-baseline.json. The `files` map uses repo-relative source
+// paths and metric floors; a missing critical file is a failure, not a pass.
+// CI fails ONLY when a metric DROPS below a floor; measuring and never
+// enforcing let the number drift silently, while an aspirational target
+// would just stay red and get ignored.
 //
 // SCOPE: generate the summary with `npm run test:coverage` (the full
 // Vitest suite). The bolt/launcher suites run against temporary copies of
@@ -16,15 +18,17 @@
 // Usage:
 //   node scripts/coverage-ratchet.mjs                 # gate: exit 1 on drops
 //   node scripts/coverage-ratchet.mjs --update        # raise (or knowingly
-//                                                     # lower) the baseline
+//                                                     # lower) aggregate and
+//                                                     # per-file baselines
 //   node scripts/coverage-ratchet.mjs --summary P --baseline P   # alternate paths
 
 import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const DEFAULT_SUMMARY = join(HERE, "..", "coverage", "coverage-summary.json");
+const ROOT = join(HERE, "..");
+const DEFAULT_SUMMARY = join(ROOT, "coverage", "coverage-summary.json");
 const DEFAULT_BASELINE = join(HERE, "coverage-baseline.json");
 const METRICS = ["lines", "statements", "branches", "functions"];
 // Tolerance for float/rounding noise only — real movement is far larger.
@@ -78,11 +82,103 @@ function totalsFrom(summary, path) {
   return Object.fromEntries(METRICS.map((m) => [m, total[m].pct]));
 }
 
+function repoRelative(path) {
+  const normalized = String(path).split(String.fromCharCode(92)).join("/");
+  if (isAbsolute(path))
+    return relative(ROOT, path).split(String.fromCharCode(92)).join("/");
+  return normalized.startsWith("./") ? normalized.slice(2) : normalized;
+}
+
+function fileSummaryEntry(summary, file) {
+  const wanted = repoRelative(file);
+  const keys = Object.keys(summary ?? {}).filter((key) => key !== "total");
+  const exact = keys.find((key) => repoRelative(key) === wanted);
+  // Vitest normally writes absolute keys. The suffix fallback also makes the
+  // check usable with summaries produced by another checkout/root.
+  const key =
+    exact ??
+    keys.find((candidate) => repoRelative(candidate).endsWith(`/${wanted}`));
+  return key ? { key, data: summary[key] } : null;
+}
+
+function perFileFloors(baseline) {
+  const files = baseline.files ?? baseline.perFile;
+  if (files === undefined) return [];
+  if (!files || typeof files !== "object" || Array.isArray(files))
+    fail("coverage-ratchet: files/perFile baseline must be an object");
+  return Object.entries(files).map(([file, floors]) => {
+    if (!floors || typeof floors !== "object" || Array.isArray(floors))
+      fail(`coverage-ratchet: per-file floor for ${file} must be an object`);
+    const metrics = METRICS.filter((metric) => Object.hasOwn(floors, metric));
+    if (metrics.length === 0)
+      fail(
+        `coverage-ratchet: per-file floor for ${file} has no coverage metrics`,
+      );
+    for (const metric of metrics) {
+      if (typeof floors[metric] !== "number")
+        fail(
+          `coverage-ratchet: per-file ${file}.${metric} floor must be numeric`,
+        );
+    }
+    return { file, floors, metrics };
+  });
+}
+
+function perFileRegressions(summary, baseline) {
+  const failures = [];
+  for (const { file, floors, metrics } of perFileFloors(baseline)) {
+    const entry = fileSummaryEntry(summary, file);
+    if (!entry) {
+      failures.push(`${file} (missing from coverage summary)`);
+      continue;
+    }
+    for (const metric of metrics) {
+      const actual = entry.data?.[metric]?.pct;
+      if (typeof actual !== "number") {
+        failures.push(`${file}.${metric} (missing from coverage summary)`);
+        continue;
+      }
+      if (actual < floors[metric] - EPSILON)
+        failures.push(
+          `${file}.${metric}: ${actual.toFixed(2)}% < floor ${floors[metric].toFixed(2)}%`,
+        );
+    }
+  }
+  return failures;
+}
+
+function updatedPerFileBaseline(summary, baseline) {
+  const key =
+    baseline.files !== undefined
+      ? "files"
+      : baseline.perFile !== undefined
+        ? "perFile"
+        : null;
+  if (!key) return {};
+  const updates = {};
+  for (const { file, floors } of perFileFloors(baseline)) {
+    const entry = fileSummaryEntry(summary, file);
+    if (!entry)
+      fail(
+        `coverage-ratchet: cannot update ${file}; it is missing from the summary`,
+      );
+    updates[file] = {};
+    for (const metric of METRICS) {
+      if (typeof floors[metric] !== "number") continue;
+      const pct = entry.data?.[metric]?.pct;
+      if (typeof pct !== "number")
+        fail(
+          `coverage-ratchet: cannot update ${file}.${metric}; summary value is missing`,
+        );
+      updates[file][metric] = pct;
+    }
+  }
+  return { [key]: updates };
+}
+
 const args = parseArgs(process.argv.slice(2));
-const totals = totalsFrom(
-  readJson(args.summary, "coverage summary"),
-  args.summary,
-);
+const summary = readJson(args.summary, "coverage summary");
+const totals = totalsFrom(summary, args.summary);
 const baseline = readJson(args.baseline, "coverage baseline");
 
 if (args.update) {
@@ -97,6 +193,7 @@ if (args.update) {
       );
     }
   }
+  Object.assign(updates, updatedPerFileBaseline(summary, baseline));
   updates._note = baseline._note ?? updates._note;
   writeFileSync(args.baseline, JSON.stringify(updates, null, 2) + "\n");
   console.log(`coverage-ratchet: baseline rewritten at ${args.baseline}`);
@@ -128,14 +225,27 @@ const table = METRICS.map(
     }%)`,
 ).join("\n");
 
-if (regressions.length === 0) {
-  console.log(`coverage-ratchet: OK (rise-only floor held)\n${table}`);
+const fileRegressions = perFileRegressions(summary, baseline);
+const fileFloorCount = perFileFloors(baseline).length;
+if (regressions.length === 0 && fileRegressions.length === 0) {
+  console.log(
+    `coverage-ratchet: OK (rise-only floor held${
+      fileFloorCount > 0 ? `; ${fileFloorCount} per-file floors` : ""
+    })\n${table}`,
+  );
   process.exit(0);
 }
 
+const failureReasons = [
+  ...(regressions.length > 0
+    ? [`aggregate metrics: ${regressions.join(", ")}`]
+    : []),
+  ...fileRegressions.map((failure) => `per-file ${failure}`),
+];
+
 fail(
-  `coverage-ratchet: coverage DROPPED below the committed floor for: ` +
-    `${regressions.join(", ")}\n${table}\n\n` +
+  `coverage-ratchet: coverage DROPPED below the committed floor\n` +
+    `${failureReasons.join("\n")}\n${table}\n\n` +
     `Coverage must never fall below scripts/coverage-baseline.json.\n` +
     `How to raise it (the usual fix — add tests for the new/changed code):\n` +
     `  1. npm run test:coverage\n` +

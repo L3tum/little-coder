@@ -131,6 +131,14 @@ def _artifact(root: Path, name: str) -> Path:
     return ensure_contained(root, root / name, field=name)
 
 
+def _record_task_id(record: object) -> str | None:
+    """Return a usable task ID without assuming dataset rows are well formed."""
+    if not isinstance(record, dict):
+        return None
+    task_id = record.get("task_id")
+    return task_id if isinstance(task_id, str) and task_id else None
+
+
 def _build_prompt(task: dict, attachment_dir: Path | None) -> str:
     question = task.get("Question") or task.get("question") or ""
     file_name = task.get("file_name") or ""
@@ -200,11 +208,6 @@ def _run_task(
 
     with tempfile.TemporaryDirectory(prefix=f"gaia-{task_id[:8]}-") as tmp:
         work = Path(tmp)
-        _stage_attachment(task, dataset_root, work)
-        prompt = _build_prompt(task, work)
-        atomic_write_text(_artifact(task_dir, "prompt.txt"), prompt)
-
-        t0 = time.time()
         text_out = ""
         tool_calls: list[dict] = []
         notifications: list[dict] = []
@@ -213,8 +216,15 @@ def _run_task(
         agent_ended = False
         stderr = ""
         agent_error = ""
+        t0 = time.time()
 
         try:
+            # Staging and prompt construction are part of the task boundary too:
+            # a bad attachment must produce a resumable error result rather than
+            # aborting the entire benchmark run.
+            _stage_attachment(task, dataset_root, work)
+            prompt = _build_prompt(task, work)
+            atomic_write_text(_artifact(task_dir, "prompt.txt"), prompt)
             with PiRpc(
                 model=model,
                 cwd=str(work),
@@ -229,8 +239,11 @@ def _run_task(
                 turn_count = result.turn_count
                 compactions = result.compaction_events
                 agent_ended = result.agent_ended
-                notifications = rpc.notifications()
-                stderr = rpc.stderr()
+                notifications = rpc.notifications() if hasattr(rpc, "notifications") else []
+                stderr = rpc.stderr() if hasattr(rpc, "stderr") else ""
+                rpc_error = getattr(result, "error", None)
+                if rpc_error:
+                    agent_error = str(rpc_error)
         except Exception as e:
             agent_error = f"{type(e).__name__}: {e}"
 
@@ -282,8 +295,10 @@ def _load_transcript(out_dir: Path, task_id: str) -> str | None:
     task_dir = resolve_contained(out_dir, task_id, field="task_id")
     transcript = ensure_contained(task_dir, task_dir / "transcript.txt", field="transcript")
     try:
-        return transcript.read_text() if transcript.exists() else None
-    except OSError:
+        return transcript.read_text(encoding="utf-8") if transcript.exists() else None
+    except (OSError, UnicodeError):
+        # A damaged transcript must not prevent the canonical submission from
+        # being rebuilt with an empty reasoning trace.
         return None
 
 
@@ -313,6 +328,8 @@ def main():
         help="Skip task_ids that already have result.json under --run-name",
     )
     args = ap.parse_args()
+    if args.limit < 0:
+        sys.exit("error: --limit must be non-negative")
 
     print(
         f"loading dataset (split={args.split}, level={args.level or 'all'}, year={args.year})…",
@@ -323,7 +340,11 @@ def main():
 
     if args.task_ids:
         wanted = set(args.task_ids)
-        records = [r for r in records if r["task_id"] in wanted]
+        available = {_record_task_id(r) for r in records}
+        unknown = wanted - available
+        if unknown:
+            sys.exit(f"error: unknown task_id(s): {', '.join(sorted(unknown))}")
+        records = [r for r in records if _record_task_id(r) in wanted]
         print(f"filtered to {len(records)} tasks by --task-ids", flush=True)
     elif not args.all:
         sys.exit("error: pass either --task-ids OR --all")
@@ -344,7 +365,7 @@ def main():
         "level": args.level,
         "n_tasks": len(records),
         "started_at": datetime.datetime.now().isoformat(),
-        "task_ids": [r["task_id"] for r in records],
+        "task_ids": [_record_task_id(r) for r in records],
         "allowed_tools": ALLOWED_TOOLS,
     }
     # Don't overwrite a manifest from an earlier resume run — append a
@@ -352,10 +373,17 @@ def main():
     manifest_path = _artifact(out_dir, "manifest.json")
     if manifest_path.exists():
         try:
-            existing = json.loads(manifest_path.read_text())
-        except Exception:
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
             existing = {}
+        if not isinstance(existing, dict):
+            existing = {}
+        # Retain the original manifest when it is valid, while ensuring a
+        # damaged/non-object manifest cannot abort a resume.
+        existing = {**manifest, **existing}
         restarts = existing.get("restarts", [])
+        if not isinstance(restarts, list):
+            restarts = []
         restarts.append({"at": manifest["started_at"], "n_tasks": manifest["n_tasks"]})
         existing["restarts"] = restarts
         atomic_write_json(manifest_path, existing)
@@ -369,19 +397,36 @@ def main():
     # results list so the final summary covers them too.
     already_done: set[str] = set()
     if args.resume:
+        selected_ids = {record_id for r in records if (record_id := _record_task_id(r)) is not None}
         for tdir in out_dir.iterdir():
             if not tdir.is_dir():
                 continue
-            tdir = ensure_contained(out_dir, tdir, field="task_id")
-            rfile = ensure_contained(tdir, tdir / "result.json", field="result")
-            if not rfile.exists():
-                continue
             try:
-                prior = json.loads(rfile.read_text())
-                already_done.add(prior["task_id"])
+                tdir = ensure_contained(out_dir, tdir, field="task_id")
+                rfile = ensure_contained(tdir, tdir / "result.json", field="result")
+                if not rfile.exists():
+                    continue
+                prior = json.loads(rfile.read_text(encoding="utf-8"))
+                if not isinstance(prior, dict):
+                    continue
+                prior_id = prior.get("task_id")
+                # A result file is complete only when it belongs to this
+                # directory and the current selection.  Failed/partial RPC
+                # results are deliberately retried on the next resume.
+                if (
+                    not isinstance(prior_id, str)
+                    or prior_id != tdir.name
+                    or prior_id not in selected_ids
+                    or prior.get("agent_error")
+                    or ("agent_ended" in prior and prior.get("agent_ended") is not True)
+                ):
+                    continue
+                already_done.add(prior_id)
                 results.append(prior)
-            except Exception:
-                pass
+            except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+                # Ignore malformed or escaping artifacts; the task will be
+                # rerun and its canonical result will replace the bad row.
+                continue
         if already_done:
             print(f"resume: {len(already_done)} task(s) already complete, will skip", flush=True)
 
@@ -396,11 +441,19 @@ def main():
     def _rewrite_submission():
         lines = []
         for r in results:
-            trace = (_load_transcript(out_dir, r["task_id"]) or "")[-2000:]
+            task_id = r.get("task_id") if isinstance(r, dict) else None
+            if not isinstance(task_id, str):
+                continue
+            try:
+                trace = (_load_transcript(out_dir, task_id) or "")[-2000:]
+            except (OSError, TypeError, ValueError):
+                # Invalid task IDs cannot have a contained transcript.  Keep
+                # the error in results.json but omit it from the upload JSONL.
+                continue
             lines.append(
                 json.dumps(
                     {
-                        "task_id": r["task_id"],
+                        "task_id": task_id,
                         "model_answer": r.get("model_answer", ""),
                         "reasoning_trace": trace,
                     }
@@ -413,11 +466,41 @@ def main():
     _rewrite_submission()
 
     for i, task in enumerate(records, 1):
-        tid = task["task_id"]
-        if tid in already_done:
+        tid = _record_task_id(task)
+        if tid is not None and tid in already_done:
             continue
-        print(f"\n[{i}/{len(records)}] {tid}  L{task.get('Level', '?')} — running…", flush=True)
-        r = _run_task(task, args.model, out_dir, dataset_root, args.timeout, score_against_gold)
+        level = task.get("Level", "?") if isinstance(task, dict) else "?"
+        print(f"\n[{i}/{len(records)}] {tid}  L{level} — running…", flush=True)
+        try:
+            r = _run_task(task, args.model, out_dir, dataset_root, args.timeout, score_against_gold)
+        except Exception as e:
+            # Preserve a per-task error artifact even when an unexpected
+            # runner failure escapes _run_task, then continue with the rest of
+            # the split.  The error is not considered complete on resume.
+            r = {
+                "task_id": tid,
+                "level": (
+                    (task.get("Level") or task.get("level")) if isinstance(task, dict) else None
+                ),
+                "elapsed_s": 0.0,
+                "turn_count": 0,
+                "n_tool_calls": 0,
+                "n_notifications": 0,
+                "compactions": 0,
+                "agent_ended": False,
+                "agent_error": f"{type(e).__name__}: {e}",
+                "model_answer": "",
+            }
+            if score_against_gold:
+                r["correct"] = False
+            try:
+                task_dir = resolve_contained(out_dir, tid, field="task_id")
+                task_dir.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(_artifact(task_dir, "result.json"), r)
+            except (OSError, TypeError, ValueError):
+                # The invalid ID is still represented in the aggregate error
+                # result, but cannot have a per-task artifact.
+                pass
         results.append(r)
         # Persist results.json + submission.jsonl incrementally so a Ctrl-C
         # at any point leaves a usable, leaderboard-shaped artifact.

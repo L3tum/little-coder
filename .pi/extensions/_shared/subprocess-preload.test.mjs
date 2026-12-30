@@ -9,6 +9,7 @@ vi.mock("./subprocess.ts", () => ({
 }));
 
 const originalSpawn = childProcess.spawn;
+const originalTiming = process.env.LITTLE_CODER_TIMING;
 
 describe("subprocess-preload", () => {
   let registerChildProcess;
@@ -30,6 +31,8 @@ describe("subprocess-preload", () => {
     delete globalThis.__littleCoderSubprocessPreloadInstalled;
     // Restore original spawn
     childProcess.spawn = originalSpawn;
+    if (originalTiming === undefined) delete process.env.LITTLE_CODER_TIMING;
+    else process.env.LITTLE_CODER_TIMING = originalTiming;
     vi.restoreAllMocks();
   });
 
@@ -131,6 +134,34 @@ describe("subprocess-preload", () => {
     } catch {
       expect(registerChildProcess).toHaveBeenCalled();
     }
+  });
+  it("emits timing in-process when LITTLE_CODER_TIMING=1", async () => {
+    process.env.LITTLE_CODER_TIMING = "1";
+    const write = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    await import("./subprocess-preload.mjs");
+    await new Promise((resolve) => process.nextTick(resolve));
+    expect(write).toHaveBeenCalledWith(
+      expect.stringContaining("little-coder launch timing: preload="),
+    );
+  });
+
+  it("ignores timing stderr write failures", async () => {
+    process.env.LITTLE_CODER_TIMING = "1";
+    vi.spyOn(process.stderr, "write").mockImplementation(() => {
+      throw new Error("stderr closed");
+    });
+    await import("./subprocess-preload.mjs");
+    await new Promise((resolve) => process.nextTick(resolve));
+  });
+
+  it("ignores timing clock failures without breaking startup", async () => {
+    process.env.LITTLE_CODER_TIMING = "1";
+    vi.spyOn(performance, "now").mockImplementation(() => {
+      throw new Error("clock unavailable");
+    });
+    await expect(import("./subprocess-preload.mjs")).resolves.toBeDefined();
   });
 });
 

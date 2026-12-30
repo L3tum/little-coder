@@ -302,6 +302,7 @@ export function readWebUiStatus() {
 export {
   WEBUI_STATE_FILE,
   MAX_OWNER_AGE_MS,
+  WEBUI_MEMBER_MAX,
   webUiStatePath,
   updateWebUiState,
   normalizeState,

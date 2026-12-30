@@ -21,6 +21,7 @@ from terminal_bench.terminal.tmux_session import TmuxSession
 
 # benchmarks/ isn't a package; make imports work when TB points at this file
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import shell_output
 from rpc_client import PiRpc
 
 DEFAULT_ALLOWED_TOOLS = ["bash"]
@@ -28,47 +29,14 @@ DEFAULT_MODEL = "llamacpp/qwen3.6-35b-a3b"
 
 
 # ── tmux command execution (matches shell_session.py::_exec_tmux) ──────────
-ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-MAX_LINES = 200
-
-
-def _strip_ansi(s: str) -> str:
-    return ANSI_RE.sub("", s)
+# Keep the old adapter names as compatibility aliases for benchmark imports.
+ANSI_RE = shell_output.ANSI_RE
+MAX_LINES = shell_output.MAX_LINES
+_strip_ansi = shell_output.strip_ansi
 
 
 def _format_output(raw: str, code: int, cwd: str, timed_out: bool, backend_note: str) -> str:
-    cleaned = _strip_ansi(raw).replace("\r", "")
-    lines = cleaned.split("\n")
-    # dedup
-    deduped = []
-    last, dup = None, 0
-    for ln in lines:
-        if ln == last:
-            dup += 1
-            continue
-        if dup > 0:
-            deduped.append(f"  [... {dup} duplicate line(s) collapsed ...]")
-        dup = 0
-        deduped.append(ln)
-        last = ln
-    if dup > 0:
-        deduped.append(f"  [... {dup} duplicate line(s) collapsed ...]")
-    # truncate
-    truncated = False
-    if len(deduped) > MAX_LINES:
-        head = MAX_LINES // 2
-        tail = MAX_LINES // 4
-        skipped = len(deduped) - head - tail
-        deduped = deduped[:head] + [f"  [... {skipped} lines truncated ...]"] + deduped[-tail:]
-        truncated = True
-    body = "\n".join(deduped)
-    bits = [f"exit={code}", f"cwd={cwd}", f"timed_out={'true' if timed_out else 'false'}"]
-    if truncated:
-        bits.append("output_truncated=true")
-    if backend_note:
-        bits.append(backend_note)
-    footer = "[" + " ".join(bits) + "]"
-    return f"{body}\n{footer}" if body else footer
+    return shell_output.format_output(raw, code, cwd, timed_out, backend_note)
 
 
 class _TmuxShellProxy:
@@ -134,12 +102,24 @@ class _TmuxShellProxy:
                 block=True,
                 max_timeout_sec=float(timeout),
             )
-        except Exception:
-            pass
+        except Exception as e:
+            return _format_output(
+                f"Error: could not send command to tmux: {e}",
+                -1,
+                "?",
+                True,
+                "backend=tmux-proxy",
+            )
         try:
             pane = self.tmux.capture_pane(capture_entire=True)
-        except Exception:
-            pane = ""
+        except Exception as e:
+            return _format_output(
+                f"Error: could not capture tmux pane: {e}",
+                -1,
+                "?",
+                True,
+                "backend=tmux-proxy",
+            )
 
         prev_cursor = self._cursor
         marker = pane.rfind(sentinel + ":")
@@ -210,7 +190,9 @@ class LittleCoderAgent(BaseAgent):
     ):
         super().__init__(**kwargs)
         self._model = model_name or os.environ.get("TB_LITTLE_CODER_MODEL") or DEFAULT_MODEL
-        self._allowed_tools = allowed_tools or DEFAULT_ALLOWED_TOOLS
+        self._allowed_tools = (
+            list(allowed_tools) if allowed_tools is not None else list(DEFAULT_ALLOWED_TOOLS)
+        )
         self._max_turns = max_turns
         self._verbose = verbose
 
@@ -238,7 +220,7 @@ class LittleCoderAgent(BaseAgent):
         log_fh = None
         if logging_dir is not None:
             logging_dir.mkdir(parents=True, exist_ok=True)
-            log_fh = (logging_dir / "little_coder.log").open("w")
+            log_fh = (logging_dir / "little_coder.log").open("w", encoding="utf-8")
 
         prompt = (
             "You are solving a Terminal-Bench task inside a Linux container.\n"
@@ -280,9 +262,12 @@ class LittleCoderAgent(BaseAgent):
                             log_fh.write(
                                 f"[{n.get('notifyType', 'info')}] {n.get('message', '')}\n"
                             )
-                    stderr = rpc.stderr()
+                    stderr = rpc.stderr() if hasattr(rpc, "stderr") else ""
                     if stderr:
                         log_fh.write(f"\n=== pi stderr ===\n{stderr}\n")
+                rpc_error = getattr(result, "error", None)
+                if rpc_error:
+                    raise TimeoutError(rpc_error)
         except Exception as e:
             failure = FailureMode.UNKNOWN_AGENT_ERROR
             if log_fh:

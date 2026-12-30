@@ -26,6 +26,12 @@ export {
  */
 export { shouldAppendAgentsMd as shouldAppendSystemPrompt } from "../.pi/extensions/_shared/process-policy.mjs";
 
+/** Run the shared little-coder update phase. */
+export function runLauncherUpdateCheck(options: {
+  pkgJson: { version?: string };
+  recordPhase: (phase: string) => void;
+}): Promise<boolean>;
+
 /** Compose the shared Node/Pi-Bolt pi argument vector. */
 export function composeLauncherArgv(options: {
   pkgRoot: string;
@@ -53,6 +59,9 @@ export function discoverBundledExtensionArgs(
   extDir: string,
   options?: {
     subagentMode?: boolean;
-    resolveExtensionEntry?: (path: string) => string;
+    resolveExtensionEntry?: (
+      path: string,
+      packageRoot: string,
+    ) => string | null;
   },
 ): string[];

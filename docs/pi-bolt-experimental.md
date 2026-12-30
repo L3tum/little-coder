@@ -1,10 +1,30 @@
 # Experimental: running little-coder on Pi-Bolt (native runtime)
 
-> **Status: EXPERIMENTAL.** This branch is a proof-of-concept for running
-> little-coder's agent stack on [Pi-Bolt](https://github.com/opensec-git/Pi-Bolt)
-> — Pi compiled ahead-of-time to a single native executable — instead of the
-> bundled Node + `@earendil-works/pi-coding-agent` JS runtime. Do **not** merge
-> to `main` without resolving the open gaps below.
+> **Status: EXPERIMENTAL and UNSUPPORTED for production.** This branch is a
+> proof-of-concept for running little-coder's agent stack on
+> [Pi-Bolt](https://github.com/opensec-git/Pi-Bolt) — Pi compiled ahead-of-time
+> to a single native executable — instead of the bundled Node +
+> `@earendil-works/pi-coding-agent` JS runtime. Bolt remains unsupported until
+> the native child-tracking, heap-cap, and bundled-pi-version gaps below are
+> closed. The shared default agent directory and the shared little-coder update phase are
+> implemented; do not treat Bolt as a drop-in Node replacement yet.
+
+## Architecture #5: runtime isolation and contract
+
+The Node launcher and Bolt both default to `~/.pi/agent`, and the Bolt launcher
+exports that resolved path as `PI_CODING_AGENT_DIR` to the native child. Settings
+and sessions are therefore shared by default, matching regular Pi behavior.
+An explicitly supplied `PI_CODING_AGENT_DIR` always wins (including its `~`
+expansion); callers that want isolation must provide a Bolt-specific path.
+
+Both launchers honor an explicit `PI_CODING_AGENT_DIR`; both export their
+resolved shared default to their native children. Both launchers use `runLauncherUpdateCheck` for the
+little-coder update phase, including cache-only launch timing and
+`--no-update-check` handling. The
+cross-runtime contract suite (`bin/pi-bolt-runtime-contract.test.mjs`) pins the
+remaining native boundaries: Node preloads child tracking and applies the V8
+heap cap, Bolt does not; Node and Bolt stamp their own pi versions; update
+notices match; and default/explicit state-directory behavior is enforced.
 
 ## Why this exists
 
@@ -29,14 +49,15 @@ path.
 
 | File                           | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bin/little-coder-bolt.mjs`    | New launcher that spawns the **native** Pi-Bolt binary instead of `node <piEntry>`. Replicates the Node launcher's AGENTS.md base prompt, cwd AGENTS.md append, full extension set, `quietStartup`/`lastChangelogVersion` settings stamps (now manifest-first — Known gap 7), the `footer.mode` stamp into `<agentDir>/extensions/pi-better-openai.json`, and signal forwarding — so the only _runtime-level_ variable vs the Node build is the runtime itself; the remaining launcher-level divergences are enumerated under Known gaps. Also: `LITTLE_CODER_BOLT_BINARY` is dev-gated behind `LITTLE_CODER_DEV=1` (mirroring `LITTLE_CODER_PI_ENTRY` in the Node launcher — same threat class: it points the launcher at an arbitrary executable that becomes the long-lived child), with fail-closed validation when honored (a missing path or a non-regular file is a hard error, never a silent fall-through to another binary); emits the `little-coder launch timing:` stderr line under `LITTLE_CODER_TIMING=1`; deliberately does not export `LITTLE_CODER_MAX_OLD_SPACE_MB` (no V8 — Known gap 8). Prefers `pi-bolt-runtime/pi-compiled/pi` (the AOT build from `scripts/compile-pi-bolt.sh`) over the stock binary when both release versions match — see “Compiled build” below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `bin/little-coder-bolt.mjs`    | New launcher that spawns the **native** Pi-Bolt binary instead of `node <piEntry>`. Replicates the Node launcher's AGENTS.md base prompt, cwd AGENTS.md append, full extension set, `quietStartup`/`lastChangelogVersion` settings stamps (now manifest-first — Known gap 7), the `footer.mode` stamp into `<agentDir>/extensions/pi-better-openai.json`, and signal forwarding, plus the shared little-coder update phase. Bolt defaults to the same `~/.pi/agent` state directory as Node while honoring an explicit `PI_CODING_AGENT_DIR`; the remaining native divergences are enumerated under Known gaps. Also: `LITTLE_CODER_BOLT_BINARY` is dev-gated behind `LITTLE_CODER_DEV=1` (mirroring `LITTLE_CODER_PI_ENTRY` in the Node launcher — same threat class: it points the launcher at an arbitrary executable that becomes the long-lived child), with fail-closed validation when honored (a missing path or a non-regular file is a hard error, never a silent fall-through to another binary); emits the `little-coder launch timing:` stderr line under `LITTLE_CODER_TIMING=1`; deliberately does not export `LITTLE_CODER_MAX_OLD_SPACE_MB` (no V8 — Known gap 8). Prefers `pi-bolt-runtime/pi-compiled/pi` (the AOT build from `scripts/compile-pi-bolt.sh`) over the stock binary when both release versions match — see “Compiled build” below.                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `scripts/compile-pi-bolt.sh`   | Optional AOT step: bakes little-coder's bundled extensions (`.pi/extensions/*` plus the npm-package extensions from `littleCoder.packages`) into a new Pi-Bolt executable at `pi-bolt-runtime/pi-compiled/`, so they run as machine code instead of being transpiled by jiti at every start. Compiles from a symlink farm over the repo (scratch dir removed on exit); a compile needs the release's runtime + compile kit (~53 MB), which pi-bolt would otherwise re-download **every run** (our vendored binary has no "installation" to keep its cache) — the script instead keeps a persistent cache at `$PI_BOLT_KIT_CACHE` (default `$PI_BOLT_BUILD_HOME/kit-cache/<release-tag>/<platform>/`): a cache MISS downloads the kit + runtime once, SHA-256-verified against the release's SHA256SUMS (same machinery as the fetch script) behind a tar member guard (absolute/`..` names AND symlink/hardlink member TYPES refused before extraction), and a HIT compiles offline by passing `--kit`/`--runtime` after re-verifying the cached tree against its published `EXTRACTED-SHA256SUMS` (mismatch ⇒ warn + re-download; a tampered entry is never executed). A version bump changes the cache key and invalidates automatically; anything that can't provide the cache (offline MISS, unknown platform/tag, SHA mismatch) or that the installed pi-bolt rejects falls back to the old plain (re-downloading) compile with a warning. `PI_BOLT_NO_CACHE=1` forces the old behavior. See “Compiled build” below.                                                                                                                                                                                                                                                                |
 | `scripts/fetch-pi-bolt.sh`     | Downloads + SHA-256-verifies the Pi-Bolt release into `./pi-bolt-runtime/`, installing the **whole release payload** (the `pi` executable plus the runtime assets the binary expects next to it: `theme/`, `assets/`, `export-html/`, `photon_rs_bg.wasm`, `native/`, `pi-start`, manifests — see the 2026-12-16 addendum under Verified). Defaults to the PINNED `bolt-v1.4.9` tag; `PI_BOLT_VERSION=latest` resolves the newest tag via the GitHub API (fallback: the `/releases/latest` redirect target); supports the `baseline`/`jit`/`musl` variant family via `PI_BOLT_VARIANT` (musl auto-detected on linux-x64) and an optional `PI_BOLT_EXPECTED_SHA256` integrity pin. Integrity model: the release's own `SHA256SUMS` is still fetched and checked first (as before), **and** the script now carries git-recorded SHA-256 anchors for the pinned `bolt-v1.4.9` assets — embedded in the script, recorded from the release's SHA256SUMS at pin time, tracked in git — so a compromised release account would have to publish a tarball whose hash differs from the values we recorded → the fetch fails. `PI_BOLT_EXPECTED_SHA256` remains an optional out-of-band override and takes precedence over the recorded anchor. The residual is accepted and documented: these recorded anchors are an initial trust anchor (bootstrap trust) — an attacker who had compromised the release account before we recorded the hashes would still pass, and `SHA256SUMS.sig`/`.sshsig` are deliberately not verified here (the official installer does). Also: the large download is retried (`curl --retry 3`), and a re-fetch re-syncs the sibling assets (incl. `pi-start`) into `pi-compiled/`. Manual/vendor step only; not part of the normal install; POSIX-only (Known gap 9). |
 | `docs/pi-bolt-experimental.md` | This document.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
-The Node build is **untouched** — `bin/little-coder.mjs` and the whole
-extension set still work exactly as before. This branch only _adds_ an
-alternative runtime path.
+The Node runtime remains the default. Its pi argv, subprocess preload, and
+heap-cap behavior are unchanged; the shared update helper and explicit agent
+directory forwarding are common launcher policy, not a change to the Node pi
+runtime itself.
 
 ## How to try it
 
@@ -340,22 +361,17 @@ a mock-curl regression test (`scripts/compile-pi-bolt.test.mjs`, now 23/23):
    interactive session with a live provider has since been run under bolt
    in a separate session, closing this gap.
 
-5. **No update-check phase in the bolt launcher.** The Node launcher's
-   pre-spawn update check (polls the fork's git tag list; in TTY mode offers
-   an `npm install -g` of the exact tag) is not ported, so users under bolt
-   get no "little-coder has a new version" notice. The `--no-update-check`
-   strip in the bolt launcher is currently a dead filter, kept only so the
-   forwarded argv shape stays identical to the Node launcher's; under
-   `LITTLE_CODER_TIMING=1` the timing line reports
-   `updatecheck=0ms updateprompt=0ms` to keep the line shape comparable.
+5. **Update checking covers little-coder, not the Pi-Bolt binary.** Both
+   launchers now run the same cache-only little-coder update phase, including
+   the TTY install prompt and `--no-update-check` handling. The launcher does
+   not check for a newer Pi-Bolt release; release fetch/compile policy remains
+   in the fetch and compile scripts. The pi upstream version/changelog
+   behavior remains runtime-specific (gap 3).
 
-6. **Shared `~/.pi/agent` across runtimes.** Both launchers default to the
-   same agent dir (honoring `PI_CODING_AGENT_DIR` when set), so
-   `settings.json`, sessions, and other state are written by pi 0.85.1 (Node
-   build) and read by Pi 1.10.0 (bolt) — and vice versa. A format or behavior
-   mismatch between the two pi versions could surface as odd startup behavior
-   when switching runtimes. Recommendation: while experimenting, give each
-   runtime a dedicated `PI_CODING_AGENT_DIR`.
+6. **Agent directories are shared by default.** Both Node and Bolt use
+   `~/.pi/agent`, matching regular Pi behavior. An explicit
+   `PI_CODING_AGENT_DIR` is honored by both launchers; use different explicit
+   paths when isolation between the runtimes is required.
 
 7. **Version-stamp semantics are bolt-specific (manifest-first, probe-only-when-needed,
    never `0.0.0`).** The stamp value comes from the `pi-bolt.txt` manifest
@@ -372,8 +388,9 @@ on/off, built <date>`; the binary path is realpath-resolved so a
    `lastChangelogVersion` and make pi's "What's New" render every launch.
    On a bare-binary first launch where the stamped version already exists
    in `settings.json`, the stamp stays (e.g. `0.85.1` from the Node build),
-   so "What's New" re-renders on every bolt launch; using a dedicated
-   `PI_CODING_AGENT_DIR` (gap 6) sidesteps it.
+   so "What's New" re-renders on every bolt launch when runtimes share a
+   directory. Bolt's dedicated default agent directory (gap 6) sidesteps this;
+   an explicitly shared `PI_CODING_AGENT_DIR` can still flap the stamp.
 
 8. **`LITTLE_CODER_MAX_OLD_SPACE_MB` is deliberately not exported.** The Node
    launcher exports the resolved heap cap into its child env; the bolt
@@ -390,16 +407,20 @@ on/off, built <date>`; the binary path is realpath-resolved so a
 
 ## Recommendation
 
-The bolt runtime is a **viable** alternative for little-coder's launch path —
-the extension stack loads and starts in well under a second. Before any real
-adoption, decide how much you need:
+The bolt runtime remains **unsupported for production** until gaps 1–3 are
+closed. Default state separation and shared little-coder update checking remove
+the launch-order/settings and update-notice divergences, but they do not make
+the native runtime equivalent to Node:
 
-- If you can live without the tracked-children visibility (gap 1) and the
-  explicit heap cap (gap 2), and are comfortable running Pi 1.10.0 instead of
-  0.85.x with a shared `~/.pi/agent` (gaps 3 & 6), bolt is a strong candidate,
-  especially where startup latency matters.
-- Otherwise, keep the Node build as the default and treat bolt as an opt-in
-  (`LITTLE_CODER_RUNTIME=bolt` style toggle) behind those caveats.
+- Keep `bin/little-coder.mjs` as the default for interactive and automated
+  use. It retains tracked children, the explicit heap cap, and the bundled pi
+  version/update behavior.
+- Bolt is an opt-in experimental path for startup-latency evaluation. Its
+  `/subprocesses` and `/memory` live-child views are unreliable, its native
+  process has no V8 heap cap, and its pi version can differ from Node's.
+  Use the dedicated default state directory or an explicitly isolated
+  `PI_CODING_AGENT_DIR`; do not share one directory between runtimes unless
+  that sharing is intentional.
 
 De-risking steps (all completed in a separate verification session):
 

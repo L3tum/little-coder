@@ -113,8 +113,9 @@ export function reapDangerousCallsAsync(
 /**
  * Flag one dangerous-scope bash invocation for THIS session (upsert by
  * sessionId; count++, ring append). Call sites fire-and-forget — the
- * command path never awaits. Never rejects: failure is swallowed
- * (flagging is an affordance, never a gate).
+ * command path never awaits. Malformed machine state is repaired from its
+ * recoverable JSON prefix, retaining live records where possible. Never
+ * rejects: failure is swallowed (flagging is an affordance, never a gate).
  */
 export function recordDangerousCall(opts: {
   sessionId: string | null | undefined;
@@ -133,8 +134,8 @@ export function trackDangerousCallWrite(write: Promise<unknown>): void;
 export function drainDangerousCallWrites(): Promise<void>;
 /**
  * Lock-free snapshot read of all live records (atomic rename-based writes
- * guarantee a consistent read). Malformed / missing file → []. Never
- * throws.
+ * guarantee a consistent read). Malformed / missing file → [] until a
+ * machine-state writer repairs the file. Never throws.
  */
 export function listDangerousCalls(): DangerousCallRecord[];
 /**

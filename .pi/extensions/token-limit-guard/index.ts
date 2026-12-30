@@ -15,21 +15,76 @@ import {
 } from "../_shared/little-coder-settings.mjs";
 import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
 import { fileFreshnessKey } from "../_shared/freshness.mjs";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 
-// Dynamic import to check if compaction is enabled — avoids hard dependency
-// on pi-vcc. When pi-vcc is not installed, compaction is always disabled.
-let isPiCoreCompactionEnabled: ((cwd?: string) => boolean) | undefined;
+type CompactionChecker = (cwd?: string) => boolean;
+type VccSettingsModule = {
+  isPiCoreCompactionEnabled?: CompactionChecker;
+};
+
+// createRequire works in both native Node ESM and Pi's jiti loader. The
+// explicit .ts specifier also lets native Node resolve the optional module;
+// native Node cannot execute TypeScript inside node_modules, so retain a
+// settings-file fallback for that loader difference.
+const require = createRequire(import.meta.url);
+
+const readCompactionSetting = (path: string): boolean | undefined => {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const enabled = (parsed as { compaction?: { enabled?: unknown } })
+      .compaction?.enabled;
+    return typeof enabled === "boolean" ? enabled : undefined;
+  } catch {
+    // Match pi-vcc: missing, unreadable, or malformed settings contribute no
+    // override rather than preventing the guard from loading.
+    return undefined;
+  }
+};
+
+// Loader-independent equivalent of pi-vcc's isPiCoreCompactionEnabled. Project
+// settings override the global setting; the pi-core default is enabled.
+const settingsFileCompactionChecker: CompactionChecker = (cwd) => {
+  const globalEnabled = readCompactionSetting(
+    join(getAgentDir(), "settings.json"),
+  );
+  if (cwd) {
+    const projectEnabled = readCompactionSetting(
+      join(cwd, ".pi", "settings.json"),
+    );
+    if (projectEnabled !== undefined) return projectEnabled;
+  }
+  return globalEnabled ?? true;
+};
+
+// Avoid a hard dependency on pi-vcc. When it is absent, compaction remains
+// disabled as before; when it is present but native Node cannot strip its TS,
+// use the same settings-file contract directly instead of silently changing
+// the recovery decision between loaders.
+let isPiCoreCompactionEnabled: CompactionChecker | undefined;
 try {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const vccSettings = require("@monotykamary/pi-vcc/src/core/settings");
-  isPiCoreCompactionEnabled = vccSettings.isPiCoreCompactionEnabled;
+  const vccSettings =
+    require("@monotykamary/pi-vcc/src/core/settings.ts") as VccSettingsModule;
+  isPiCoreCompactionEnabled =
+    typeof vccSettings.isPiCoreCompactionEnabled === "function"
+      ? vccSettings.isPiCoreCompactionEnabled
+      : settingsFileCompactionChecker;
 } catch {
-  // pi-vcc not installed — compaction always disabled (existing behavior)
+  try {
+    require.resolve("@monotykamary/pi-vcc/src/core/settings.ts");
+    isPiCoreCompactionEnabled = settingsFileCompactionChecker;
+  } catch {
+    // pi-vcc is optional; without it retain the disabled fallback.
+    isPiCoreCompactionEnabled = undefined;
+  }
 }
 
-// Test seam: overrides the pi-vcc compaction check (which cannot be
-// require()'d under vitest). Production callers never use this.
+// Test seam: overrides the compaction check so behavior tests do not depend on
+// which loader supplied the optional pi-vcc settings module.
 let compactionCheckerOverride: ((cwd?: string) => boolean) | undefined;
 export function _setCompactionCheckerForTests(
   fn: ((cwd?: string) => boolean) | undefined,
@@ -275,9 +330,14 @@ export default function (pi: ExtensionAPI) {
     // the noisy duplicate retries and steering messages.
     try {
       ctx.abort?.();
-    } catch {
-      // Stale ctx / unsupported — the error already printed, so this is
-      // best-effort.
+    } catch (err) {
+      // Stale ctx / unsupported — keep the abort best-effort, but do not hide
+      // the reason that it could not be delivered.
+      console.warn(
+        `token-limit-guard: abort failed (best effort): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
     }
   };
 

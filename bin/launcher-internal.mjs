@@ -82,6 +82,9 @@ function containedExistingPath(candidate, root) {
 /**
  * Shared with the subagent CLI so inherited directory entries use the same
  * package-boundary and index/package.json.main rules.
+ * @param {string} resourcePath
+ * @param {string} [packageRoot]
+ * @returns {string | null}
  */
 export function resolveExtensionEntry(resourcePath, packageRoot) {
   return resolveSharedExtensionEntry(resourcePath, packageRoot);
@@ -195,10 +198,16 @@ export function bundledPackageArgs(pkgJson, opts = {}) {
 // byte-identical to the pre-extraction per-launcher strings.
 
 /**
- * Resolve pi's agent dir: PI_CODING_AGENT_DIR (with `~` / `~/...` expansion)
- * or the default ~/.pi/agent.
+ * Resolve pi's agent dir for one runtime.
+ *
+ * An explicitly supplied PI_CODING_AGENT_DIR always wins (with `~` /
+ * `~/...` expansion). Without it, Node and Bolt both use the traditional
+ * ~/.pi/agent location, so they share sessions, settings, and caches by default.
+ *
+ * @param {{ runtime?: "node" | "bolt" }} [options]
+ * @returns {string}
  */
-export function resolveAgentDir() {
+export function resolveAgentDir({ runtime = "node" } = {}) {
   const agentDirEnv = process.env.PI_CODING_AGENT_DIR;
   if (agentDirEnv && agentDirEnv.trim().length > 0) {
     return agentDirEnv === "~"
@@ -207,6 +216,9 @@ export function resolveAgentDir() {
         ? homedir() + agentDirEnv.slice(1)
         : agentDirEnv;
   }
+  // Keep the runtime option for launcher compatibility; both runtimes share
+  // the regular Pi agent directory unless the caller supplies an override.
+  void runtime;
   return join(homedir(), ".pi", "agent");
 }
 

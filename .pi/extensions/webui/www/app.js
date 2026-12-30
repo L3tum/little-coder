@@ -43,9 +43,13 @@ const detailBadges = document.getElementById("detailBadges");
 const memberNotice = document.getElementById("memberNotice");
 const controlsEl = document.getElementById("controls");
 const slashWrap = document.getElementById("slashWrap");
-const slashBtn = document.getElementById("slashBtn");
+const slashBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("slashBtn")
+);
 const slashPanel = document.getElementById("slashPanel");
-const slashSearch = document.getElementById("slashSearch");
+const slashSearch = /** @type {HTMLInputElement} */ (
+  document.getElementById("slashSearch")
+);
 const slashList = document.getElementById("slashList");
 const subagentListEl = document.getElementById("subagentList");
 const waitingNote = document.getElementById("waitingNote");
@@ -53,20 +57,36 @@ const historyNote = document.getElementById("historyNote");
 const entriesEl = document.getElementById("entries");
 const composer = document.getElementById("composer");
 const composerMode = document.getElementById("composerMode");
-const composerModeSelect = document.getElementById("composerModeSelect");
-const composerInput = document.getElementById("composerInput");
+const composerModeSelect = /** @type {HTMLSelectElement} */ (
+  document.getElementById("composerModeSelect")
+);
+const composerInput = /** @type {HTMLTextAreaElement} */ (
+  document.getElementById("composerInput")
+);
 const composerError = document.getElementById("composerError");
-const sendBtn = document.getElementById("sendBtn");
+const sendBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("sendBtn")
+);
 
 // Workflows (topbar section + run dialog + child-pane run-status strip —
 // see the "Workflows" section at the bottom of this file).
-const wfDirSel = document.getElementById("wfDir");
-const wfDirCustom = document.getElementById("wfDirCustom");
+const wfDirSel = /** @type {HTMLSelectElement} */ (
+  document.getElementById("wfDir")
+);
+const wfDirCustom = /** @type {HTMLInputElement} */ (
+  document.getElementById("wfDirCustom")
+);
 const wfListBody = document.querySelector("#wfList tbody");
 const wfRunDialog = document.getElementById("wfRunDialog");
-const wfRunName = document.getElementById("wfRunName");
-const wfRunDir = document.getElementById("wfRunDir");
-const wfRunArgs = document.getElementById("wfRunArgs");
+const wfRunName = /** @type {HTMLInputElement} */ (
+  document.getElementById("wfRunName")
+);
+const wfRunDir = /** @type {HTMLInputElement} */ (
+  document.getElementById("wfRunDir")
+);
+const wfRunArgs = /** @type {HTMLTextAreaElement} */ (
+  document.getElementById("wfRunArgs")
+);
 const wfRunArgsHint = document.getElementById("wfRunArgsHint");
 const wfRunError = document.getElementById("wfRunError");
 const workflowRunStrip = document.getElementById("workflowRunStrip");
@@ -675,7 +695,7 @@ function upsertCard(m, subs, danger) {
   if (!el) {
     el = document.createElement("article");
     el.className = "card";
-    el.dataset.pid = String(m.pid);
+    /** @type {HTMLElement} */ (el).dataset.pid = String(m.pid);
     // Re-look up the member at click time (the closure's `m` goes stale
     // on every fleet.update).
     el.addEventListener("click", () => {
@@ -905,7 +925,10 @@ function renderChildren(children) {
   const trs = childrenBody.querySelectorAll("tr");
   for (const i of openStderrIdx) {
     const d = trs[i] && trs[i].querySelector("details.stderr-tail");
-    if (d) d.open = true;
+    if (d) {
+      const details = /** @type {HTMLDetailsElement} */ (d);
+      details.open = true;
+    }
   }
   state.childrenSig = sig;
   if (
@@ -945,10 +968,11 @@ function childrenSig(children) {
 }
 
 childrenBody.addEventListener("click", (e) => {
-  const tr = e.target.closest("tr[data-child]");
+  const tr = /** @type {Element} */ (e.target).closest("tr[data-child]");
   if (!tr) return;
   const c = state.lastChildren.find(
-    (x) => Number(x.id) === Number(tr.dataset.child),
+    (x) =>
+      Number(x.id) === Number(/** @type {HTMLElement} */ (tr).dataset.child),
   );
   // Dead-child spawn guard: a dead child's runtime is gone — a pane could
   // only show a frozen transcript, and its diagnostics (exit code +
@@ -1151,7 +1175,7 @@ function renderSubagentList(m) {
   subagentListEl.querySelectorAll(".sub-row").forEach((row) => {
     row.addEventListener("click", () => {
       const s = (state.lastSnapshot?.members || []).find(
-        (x) => x.pid === Number(row.dataset.pid),
+        (x) => x.pid === Number(/** @type {HTMLElement} */ (row).dataset.pid),
       );
       if (!s) return;
       state.focusParentPid = m.pid; // back returns to THIS parent screen
@@ -1174,7 +1198,10 @@ function renderTuiControls(pid) {
   controlsEl.classList.remove("hidden");
   controlsEl.querySelectorAll("button[data-tctl]").forEach((b) =>
     b.addEventListener("click", () => {
-      const op = b.dataset.tctl === "abort" ? "abort" : "compact";
+      const op =
+        /** @type {HTMLElement} */ (b).dataset.tctl === "abort"
+          ? "abort"
+          : "compact";
       postOp({ op, pid }).then((r) =>
         r.ok ? toast(op + " sent") : toast(r.error),
       );
@@ -1251,12 +1278,16 @@ function renderOwnerControls() {
   controlsEl
     .querySelectorAll("button[data-ctl]")
     .forEach((b) =>
-      b.addEventListener("click", () => ownerAction(b.dataset.ctl)),
+      b.addEventListener("click", () =>
+        ownerAction(/** @type {HTMLElement} */ (b).dataset.ctl),
+      ),
     );
 }
 
 async function loadOwnerModel() {
-  const el = document.getElementById("oc-model");
+  const el = /** @type {HTMLSelectElement} */ (
+    document.getElementById("oc-model")
+  );
   if (!el) return;
   const res = await postOp({ op: "owner_models" });
   if (!res.ok) {
@@ -1279,7 +1310,9 @@ async function loadOwnerModel() {
     `<select id="oc-modelSel">${opts}</select>`,
   );
   document.getElementById("oc-modelSel").addEventListener("change", (e) => {
-    const [provider, id] = e.target.value.split("|");
+    const [provider, id] = /** @type {HTMLSelectElement} */ (
+      e.target
+    ).value.split("|");
     postOp({
       op: "owner_control",
       name: "set_model",
@@ -1293,7 +1326,9 @@ async function loadOwnerModel() {
 }
 
 async function loadOwnerThinking() {
-  const el = document.getElementById("oc-thinking");
+  const el = /** @type {HTMLSelectElement} */ (
+    document.getElementById("oc-thinking")
+  );
   if (!el) return;
   const res = await postOp({ op: "owner_thinking" });
   if (!res.ok) {
@@ -1313,7 +1348,7 @@ async function loadOwnerThinking() {
     postOp({
       op: "owner_control",
       name: "set_thinking",
-      level: e.target.value,
+      level: /** @type {HTMLSelectElement} */ (e.target).value,
     }).then((r) => {
       if (!r.ok) toast(r.error);
     });
@@ -1343,7 +1378,7 @@ async function loadOwnerTools() {
   document.getElementById("oc-toolsApply").addEventListener("click", () => {
     const tools = Array.from(
       el.querySelectorAll("input[type=checkbox]:checked"),
-    ).map((c) => c.value);
+    ).map((c) => /** @type {HTMLInputElement} */ (c).value);
     postOp({ op: "owner_control", name: "set_tools", tools }).then((r) => {
       if (!r.ok) toast(r.error);
       else void loadOwnerTools();
@@ -1558,12 +1593,16 @@ function renderChildControls(c) {
   controlsEl
     .querySelectorAll("button[data-cctl]")
     .forEach((b) =>
-      b.addEventListener("click", () => childAction(c.id, b.dataset.cctl)),
+      b.addEventListener("click", () =>
+        childAction(c.id, /** @type {HTMLElement} */ (b).dataset.cctl),
+      ),
     );
 }
 
 async function loadChildModel(id) {
-  const el = document.getElementById("cc-model");
+  const el = /** @type {HTMLSelectElement} */ (
+    document.getElementById("cc-model")
+  );
   if (!el) return;
   const res = await postOp({ op: "owner_models" });
   if (!res.ok) {
@@ -1581,7 +1620,9 @@ async function loadChildModel(id) {
     `<select id="cc-modelSel">${opts}</select>`,
   );
   document.getElementById("cc-modelSel").addEventListener("change", (e) => {
-    const [provider, modelId] = e.target.value.split("|");
+    const [provider, modelId] = /** @type {HTMLSelectElement} */ (
+      e.target
+    ).value.split("|");
     postOp({ op: "child_set_model", id, provider, modelId }).then((r) => {
       if (!r.ok) toast(r.error);
       else {
@@ -1593,7 +1634,9 @@ async function loadChildModel(id) {
 }
 
 async function loadChildThinking(id) {
-  const el = document.getElementById("cc-thinking");
+  const el = /** @type {HTMLSelectElement} */ (
+    document.getElementById("cc-thinking")
+  );
   if (!el) return;
   const levels = ["off", "minimal", "low", "medium", "high"];
   el.innerHTML = controlRow(
@@ -1601,16 +1644,18 @@ async function loadChildThinking(id) {
     `<select id="cc-thinkSel">${levels.map((l) => `<option>${esc(l)}</option>`).join("")}</select>`,
   );
   document.getElementById("cc-thinkSel").addEventListener("change", (e) => {
-    postOp({ op: "child_set_thinking", id, level: e.target.value }).then(
-      (r) => {
-        if (!r.ok) toast(r.error);
-        else
-          appendEntry({
-            type: "thinking_level_change",
-            thinkingLevel: e.target.value,
-          });
-      },
-    );
+    postOp({
+      op: "child_set_thinking",
+      id,
+      level: /** @type {HTMLSelectElement} */ (e.target).value,
+    }).then((r) => {
+      if (!r.ok) toast(r.error);
+      else
+        appendEntry({
+          type: "thinking_level_change",
+          thinkingLevel: /** @type {HTMLSelectElement} */ (e.target).value,
+        });
+    });
   });
 }
 
@@ -1730,20 +1775,26 @@ async function pollChildExt(id) {
     postOp({ op: "child_ext_response", id, reqId: r.id, response: { value } });
   h.querySelectorAll("[data-extopt]").forEach((b) =>
     b.addEventListener("click", () =>
-      respond(b.dataset.extopt).then((x) =>
+      respond(/** @type {HTMLElement} */ (b).dataset.extopt).then((x) =>
         x.ok ? h.remove() : toast(x.error),
       ),
     ),
   );
-  const okBtn = document.getElementById("extOk");
+  const okBtn = /** @type {HTMLButtonElement} */ (
+    document.getElementById("extOk")
+  );
   if (okBtn)
     okBtn.addEventListener("click", () => {
-      const free = document.getElementById("extFree");
+      const free = /** @type {HTMLInputElement} */ (
+        document.getElementById("extFree")
+      );
       respond(free ? free.value : undefined).then((x) =>
         x.ok ? h.remove() : toast(x.error),
       );
     });
-  const cancel = document.getElementById("extCancel");
+  const cancel = /** @type {HTMLButtonElement} */ (
+    document.getElementById("extCancel")
+  );
   if (cancel) cancel.addEventListener("click", () => h.remove());
   state.extRenderedKey = key;
   scrollIfNearBottom(true);
@@ -1797,7 +1848,7 @@ function renderSlashList() {
   // Stow the filtered list for keyboard selection.
   state.slashItems = items;
   slashList.querySelectorAll(".slash-item").forEach((el) => {
-    const i = Number(el.dataset.i);
+    const i = Number(/** @type {HTMLElement} */ (el).dataset.i);
     el.addEventListener("click", () => chooseSlash(i));
     el.addEventListener("mousemove", () => setSlashIndex(i));
   });
@@ -1809,7 +1860,12 @@ function setSlashIndex(i) {
   state.slashIndex = i;
   slashList
     .querySelectorAll(".slash-item")
-    .forEach((el) => el.classList.toggle("active", Number(el.dataset.i) === i));
+    .forEach((el) =>
+      el.classList.toggle(
+        "active",
+        Number(/** @type {HTMLElement} */ (el).dataset.i) === i,
+      ),
+    );
   const active = slashList.querySelector(".slash-item.active");
   if (active) active.scrollIntoView({ block: "nearest" });
 }
@@ -1863,7 +1919,7 @@ slashSearch.addEventListener("keydown", (e) => {
 document.addEventListener("click", (e) => {
   if (
     !slashPanel.classList.contains("hidden") &&
-    !e.target.closest("#slashWrap")
+    !(/** @type {Element} */ (e.target).closest("#slashWrap"))
   )
     closeSlashPanel();
 });
@@ -1968,15 +2024,29 @@ composerInput.addEventListener("keydown", (e) => {
 
 // ── spawn / resume dialog ──────────────────────────────────────────────────
 const spawnDialog = document.getElementById("spawnDialog");
-const spawnDir = document.getElementById("spawnDir");
-const spawnDirCustom = document.getElementById("spawnDirCustom");
-const spawnModel = document.getElementById("spawnModel");
-const spawnThinking = document.getElementById("spawnThinking");
-const spawnPrompt = document.getElementById("spawnPrompt");
+const spawnDir = /** @type {HTMLSelectElement} */ (
+  document.getElementById("spawnDir")
+);
+const spawnDirCustom = /** @type {HTMLInputElement} */ (
+  document.getElementById("spawnDirCustom")
+);
+const spawnModel = /** @type {HTMLSelectElement} */ (
+  document.getElementById("spawnModel")
+);
+const spawnThinking = /** @type {HTMLSelectElement} */ (
+  document.getElementById("spawnThinking")
+);
+const spawnPrompt = /** @type {HTMLTextAreaElement} */ (
+  document.getElementById("spawnPrompt")
+);
 const spawnResume = document.getElementById("spawnResume");
-const resumeSession = document.getElementById("resumeSession");
+const resumeSession = /** @type {HTMLSelectElement} */ (
+  document.getElementById("resumeSession")
+);
 const spawnError = document.getElementById("spawnError");
-const spawnBtn = document.getElementById("spawnBtn");
+const spawnBtn = /** @type {HTMLButtonElement} */ (
+  document.getElementById("spawnBtn")
+);
 
 document
   .getElementById("newSessionBtn")
@@ -2733,7 +2803,7 @@ function openSse() {
       es.addEventListener("fleet.update", (e) => {
         if (gen !== state.sseGen) return;
         try {
-          state.lastSnapshot = JSON.parse(e.data);
+          state.lastSnapshot = JSON.parse(/** @type {MessageEvent} */ (e).data);
           renderFleet(state.lastSnapshot);
           if (isMemberOpen()) {
             const m = (state.lastSnapshot.members || []).find(
@@ -2755,7 +2825,7 @@ function openSse() {
         if (gen !== state.sseGen) return;
         let data;
         try {
-          data = JSON.parse(e.data);
+          data = JSON.parse(/** @type {MessageEvent} */ (e).data);
         } catch {
           return;
         }
@@ -2788,10 +2858,10 @@ function openSse() {
       });
       es.onerror = (e) => {
         if (gen !== state.sseGen) return; // superseded — do nothing
-        if (e && e.data) {
+        if (e && /** @type {MessageEvent} */ (e).data) {
           // Server-sent error frame (not a disconnect)
           try {
-            const d = JSON.parse(e.data);
+            const d = JSON.parse(/** @type {MessageEvent} */ (e).data);
             if (d && d.message) composerError.textContent = d.message;
           } catch {
             /* malformed server error frame */
@@ -3014,7 +3084,9 @@ function syncWfDirs() {
 let wfRunCtx = null;
 
 function updateWfRunDialogButtons() {
-  const ok = document.getElementById("wfRunOkBtn");
+  const ok = /** @type {HTMLButtonElement} */ (
+    document.getElementById("wfRunOkBtn")
+  );
   if (ok) ok.disabled = Boolean(state.wfRunPending || state.wfRunOpenError);
 }
 
@@ -3889,20 +3961,25 @@ async function pollWfStatus(childId, pollId = state.wfPollId) {
           let paths = [];
           try {
             paths = delegationTranscriptPaths(
-              JSON.parse(row.dataset.paths || "[]"),
+              JSON.parse(
+                /** @type {HTMLElement} */ (row).dataset.paths || "[]",
+              ),
             );
           } catch {
             paths = [];
           }
           openDelegationTranscript(
             paths,
-            `${info ? info.name : "workflow"} · ${row.dataset.node} transcript`,
-            { childId, nodeId: row.dataset.node },
+            `${info ? info.name : "workflow"} · ${/** @type {HTMLElement} */ (row).dataset.node} transcript`,
+            { childId, nodeId: /** @type {HTMLElement} */ (row).dataset.node },
           );
         };
         row.addEventListener("click", openTranscript);
         row.addEventListener("keydown", (event) => {
-          if (event.key === "Enter" || event.key === " ") {
+          if (
+            /** @type {KeyboardEvent} */ (event).key === "Enter" ||
+            /** @type {KeyboardEvent} */ (event).key === " "
+          ) {
             event.preventDefault();
             openTranscript();
           }
@@ -3956,12 +4033,13 @@ document.getElementById("wfNewBtn").addEventListener("click", () => {
   window.open(wfEditorUrl(cwd), "_blank");
 });
 wfListBody.addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-wfa]");
+  const btn = /** @type {Element} */ (e.target).closest("button[data-wfa]");
   if (!btn) return;
   const cwd = wfDirValue();
   if (!cwd) return;
-  const name = btn.dataset.wf;
-  if (btn.dataset.wfa === "edit") window.open(wfEditorUrl(cwd, name), "_blank");
+  const name = /** @type {HTMLButtonElement} */ (btn).dataset.wf;
+  if (/** @type {HTMLButtonElement} */ (btn).dataset.wfa === "edit")
+    window.open(wfEditorUrl(cwd, name), "_blank");
   else openWfRunDialog(cwd, name);
 });
 document

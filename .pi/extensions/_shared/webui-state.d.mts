@@ -85,6 +85,9 @@ export function getWebUiAllowedOrigins(): string[];
  */
 export const MAX_OWNER_AGE_MS: number;
 
+/** Hard cap on normalized/persisted fleet member rows (see core module). */
+export const WEBUI_MEMBER_MAX: number;
+
 /**
  * Owner renewal write-cadence (P3): renew at most every this many owner
  * ticks. See webui-state.mjs for the derivation (K * TICK_MS).
@@ -137,7 +140,8 @@ export function updateWebUiState(
 
 /**
  * Normalize a raw parsed document into the expected shape (dead pids
- * dropped, malformed shapes coerced). null when unusable. Never throws.
+ * dropped, malformed shapes coerced, members capped at WEBUI_MEMBER_MAX).
+ * null when unusable. Never throws.
  */
 export function normalizeState(raw: unknown): WebUiState | null;
 

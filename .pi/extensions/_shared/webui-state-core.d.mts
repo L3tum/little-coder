@@ -18,6 +18,11 @@ export const WEBUI_STATE_FILE: string;
  * owner tick renews via assertOwner, so 30 s = 6 ticks of slack.
  */
 export const MAX_OWNER_AGE_MS: number;
+/**
+ * Hard cap on persisted/live member rows. Overflow registration is refused;
+ * sharding is the documented follow-up for fleets above this bound.
+ */
+export const WEBUI_MEMBER_MAX: number;
 
 /** A live owner entry (dead owners normalize to null). */
 export interface WebUiOwnerEntry {
@@ -134,9 +139,11 @@ export function webUiStatePath(): string;
 
 /**
  * Read-modify-write the web-UI state file under the shared lock (delegate
- * over updateSettingsFile). A newer-than-supported schema version is
- * refused WITHOUT writing (the file is left byte-identical). `mutate`
- * returning `false` skips the write. Never rejects.
+ * over updateSettingsFile). Malformed machine state is repaired from the
+ * recoverable JSON prefix, retaining live owner/member records where
+ * possible. A newer-than-supported schema version is still refused WITHOUT
+ * writing (the file is left byte-identical), including when repair is
+ * needed. `mutate` returning `false` skips the write. Never rejects.
  */
 export function updateWebUiState(
   mutate: (doc: Record<string, unknown>) => false | void,
@@ -150,8 +157,9 @@ export function updateWebUiState(
 
 /**
  * Normalize a raw parsed document into the expected shape (dead pids
- * dropped, malformed shapes coerced, stale owners re-claimable). null when
- * unusable. Never throws.
+ * dropped, malformed shapes coerced, stale owners re-claimable, and the
+ * member array capped at WEBUI_MEMBER_MAX). null when unusable. Never
+ * throws.
  */
 export function normalizeState(raw: unknown): WebUiState | null;
 

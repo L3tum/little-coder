@@ -52,18 +52,32 @@ import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  atomicWriteText,
+  canonicalizePath,
+  isPathWithin,
+  withDirectoryAnchor,
+} from "../.pi/extensions/_shared/atomic-write.mjs";
 
 const REGISTRY_META_URL =
   "https://registry.npmjs.org/@plannotator%2fpi-extension";
@@ -102,12 +116,22 @@ export function listFiles(dir, prefix = "") {
   return out.sort();
 }
 
+function vendorLstatOrNull(path) {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+
 /**
  * Validate one vendor-relative path (manifest key or plan entry): it must be
  * non-empty, relative, free of ".." segments, and — when a base dir is given
  * — resolve INSIDE that base. These paths are joined onto the vendor dir for
  * READS (sha256File) and, with --force, DELETES, so a crafted manifest must
  * not be able to point at ~/.ssh/authorized_keys. Throws on anything unsafe.
+ * Symlinked targets and ancestors are rejected as well as lexical escapes.
  */
 export function assertSafeVendorRelPath(
   rel,
@@ -122,12 +146,52 @@ export function assertSafeVendorRelPath(
   }
   if (baseDir) {
     const base = resolve(baseDir);
-    const relCheck = relative(base, resolve(base, rel));
+    const candidate = resolve(base, rel);
+    const relCheck = relative(base, candidate);
     if (
       relCheck === "" ||
       relCheck === ".." ||
       relCheck.startsWith(`..${sep}`) ||
       isAbsolute(relCheck)
+    ) {
+      throw new Error(
+        `unsafe ${what}: ${JSON.stringify(rel)} resolves outside ${base}`,
+      );
+    }
+
+    // lstat is intentional: existsSync follows both live and dangling links.
+    // Reject a linked target and every linked parent before any read or write
+    // can be redirected outside the vendor tree.
+    if (vendorLstatOrNull(candidate)?.isSymbolicLink()) {
+      throw new Error(
+        `unsafe ${what}: symlinked target ${JSON.stringify(rel)} in ${base}`,
+      );
+    }
+    const parent = dirname(candidate);
+    const canonicalBase = canonicalizePath(base);
+    const canonicalParent = canonicalizePath(parent);
+    const canonicalCandidate = canonicalizePath(candidate);
+    if (
+      canonicalBase.invalid ||
+      canonicalBase.dangling ||
+      canonicalParent.invalid ||
+      canonicalParent.dangling ||
+      canonicalCandidate.invalid ||
+      canonicalCandidate.dangling
+    ) {
+      throw new Error(
+        `unsafe ${what}: invalid or dangling path ${JSON.stringify(rel)} in ${base}`,
+      );
+    }
+    if (canonicalParent.path !== parent) {
+      throw new Error(
+        `unsafe ${what}: symlinked ancestor for ${JSON.stringify(rel)} in ${base}`,
+      );
+    }
+    if (
+      !isPathWithin(canonicalBase.path, canonicalParent.path) ||
+      !isPathWithin(canonicalBase.path, canonicalCandidate.path) ||
+      canonicalCandidate.path === canonicalBase.path
     ) {
       throw new Error(
         `unsafe ${what}: ${JSON.stringify(rel)} resolves outside ${base}`,
@@ -189,6 +253,8 @@ export function renderManifest(map) {
  * @returns {{writes: string[], deletes: string[], conflicts: {path: string, reason: string}[], unchanged: number}}
  */
 export function planRefresh(vendorDir, newRoot, { force = false } = {}) {
+  assertNoSymlinks(newRoot, "upstream root");
+  assertSafeVendorRelPath(MANIFEST_FILE, vendorDir, "manifest");
   const manifestPath = join(vendorDir, MANIFEST_FILE);
   if (!existsSync(manifestPath)) {
     throw new Error(
@@ -208,6 +274,7 @@ export function planRefresh(vendorDir, newRoot, { force = false } = {}) {
   let unchanged = 0;
 
   for (const rel of newFiles) {
+    assertSafeVendorRelPath(rel, vendorDir, "plan entry");
     const curPath = join(vendorDir, rel);
     const newPath = join(newRoot, rel);
     const newSha = sha256File(newPath);
@@ -254,21 +321,64 @@ export function planRefresh(vendorDir, newRoot, { force = false } = {}) {
   return { writes, deletes, conflicts, unchanged };
 }
 
+function readUpstreamFile(newRoot, rel) {
+  assertNoSymlinks(newRoot, "upstream root");
+  const source = join(newRoot, rel);
+  const st = vendorLstatOrNull(source);
+  if (st === null || !st.isFile() || st.isSymbolicLink()) {
+    throw new Error(`upstream source is not a regular file: ${source}`);
+  }
+  return { buf: readFileSync(source), mode: st.mode & 0o777 };
+}
+
+function removeVendorFile(vendorDir, rel) {
+  assertSafeVendorRelPath(rel, vendorDir, "plan entry");
+  const dest = join(vendorDir, rel);
+  const parent = dirname(dest);
+  const parentStat = vendorLstatOrNull(parent);
+  if (parentStat === null) return;
+  if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
+    throw new Error(`unsafe vendor delete parent: ${parent}`);
+  }
+  withDirectoryAnchor(parent, parentStat, (anchorParent) => {
+    // Re-check the alias after pinning the directory, then unlink only the
+    // directory entry. A final symlink is never followed by this mutation.
+    assertSafeVendorRelPath(rel, vendorDir, "plan entry");
+    const anchoredDest = join(anchorParent, basename(dest));
+    const entry = vendorLstatOrNull(anchoredDest);
+    if (entry === null) return;
+    if (entry.isSymbolicLink()) {
+      throw new Error(`refusing to delete symlinked vendor target: ${dest}`);
+    }
+    rmSync(anchoredDest, { force: true });
+  });
+}
+
 /**
  * Execute a planRefresh(). Returns counts. Re-validates every planned path
  * against the vendor dir right before the write/delete (a hand-built or
  * tampered plan cannot turn this function into an outside-the-tree rm).
  */
 export function applyRefresh(vendorDir, newRoot, plan) {
+  // Preflight the complete hand-built plan before the first mutation. Each
+  // path is checked again immediately before its own write or delete.
+  if (plan.writes.length > 0) {
+    assertNoSymlinks(newRoot, "upstream root");
+  }
+  for (const rel of [...plan.writes, ...plan.deletes]) {
+    assertSafeVendorRelPath(rel, vendorDir, "plan entry");
+  }
   for (const rel of plan.writes) {
     assertSafeVendorRelPath(rel, vendorDir, "plan entry");
     const dest = join(vendorDir, rel);
-    mkdirSync(dirname(dest), { recursive: true });
-    cpSync(join(newRoot, rel), dest);
+    const source = readUpstreamFile(newRoot, rel);
+    atomicWriteText(dest, source.buf, {
+      rejectSymlinkedParents: true,
+      mode: source.mode,
+    });
   }
   for (const rel of plan.deletes) {
-    assertSafeVendorRelPath(rel, vendorDir, "plan entry");
-    rmSync(join(vendorDir, rel), { force: true });
+    removeVendorFile(vendorDir, rel);
   }
   return { written: plan.writes.length, deleted: plan.deletes.length };
 }
@@ -292,7 +402,12 @@ export function refreshFromUnpacked(
   const manifest = new Map();
   for (const rel of listFiles(newRoot))
     manifest.set(rel, sha256File(join(newRoot, rel)));
-  writeFileSync(join(vendorDir, MANIFEST_FILE), renderManifest(manifest));
+  const manifestPath = join(vendorDir, MANIFEST_FILE);
+  assertSafeVendorRelPath(MANIFEST_FILE, vendorDir, "manifest");
+  atomicWriteText(manifestPath, renderManifest(manifest), {
+    rejectSymlinkedParents: true,
+    mode: statSync(manifestPath).mode & 0o777,
+  });
   return { plan, applied };
 }
 
@@ -340,7 +455,7 @@ export async function download(url, destPath) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`download failed: HTTP ${res.status} ${url}`);
   const buf = Buffer.from(await res.arrayBuffer());
-  writeFileSync(destPath, buf);
+  atomicWriteText(destPath, buf, { rejectSymlinkedParents: true });
   return buf.byteLength;
 }
 

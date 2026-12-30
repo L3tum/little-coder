@@ -44,15 +44,18 @@ REQUIRED_LEVEL_COUNTS = {
 
 def _load_submission(path: Path) -> list[dict]:
     rows: list[dict] = []
-    with path.open() as f:
-        for ln, line in enumerate(f, 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError as e:
-                sys.exit(f"line {ln}: invalid JSON — {e}")
+    try:
+        with path.open(encoding="utf-8") as f:
+            for ln, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    sys.exit(f"line {ln}: invalid JSON — {e}")
+    except (OSError, UnicodeError) as e:
+        sys.exit(f"could not read {path}: {e}")
     return rows
 
 
@@ -70,10 +73,14 @@ def _load_gold_with_root(
     task_root = task_root or dataset_root
     gold: dict[str, dict] = {}
     for record in records:
+        if not isinstance(record, dict):
+            raise PathEscapeError("gold record must be a JSON object")
         validate_task_paths(record, dataset_root=dataset_root, task_root=task_root)
         task_id = record.get("task_id")
         if not isinstance(task_id, str) or not task_id:
             raise PathEscapeError("gold task_id must be a non-empty string")
+        if task_id in gold:
+            raise PathEscapeError(f"duplicate gold task_id {task_id}")
         gold[task_id] = record
     return gold, dataset_root
 
@@ -134,6 +141,8 @@ def main():
         help="Root for task_id output directories (default: submission parent)",
     )
     args = ap.parse_args()
+    if args.score and args.split != "validation":
+        ap.error("--score requires --split validation")
 
     submission = args.submission.resolve()
     if not submission.exists():

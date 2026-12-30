@@ -92,6 +92,17 @@ describe("atomic-write.mjs (lock-free atomic writer)", () => {
     }
   });
 
+  it("atomicWriteText: mode option preserves source permissions", () => {
+    const root = mkTmp("mode");
+    try {
+      const path = join(root, "out.txt");
+      atomicWriteText(path, "executable", { mode: 0o755 });
+      expect(statSync(path).mode & 0o777).toBe(0o755);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("atomicWriteText: a stale <path>.tmp-<pid> from a crashed writer is unlinked and the write succeeds (EEXIST retry-once)", () => {
     const root = mkTmp("staletext");
     try {
@@ -136,6 +147,51 @@ describe("atomic-write.mjs (lock-free atomic writer)", () => {
       expect(lstatSync(jsonPath).isSymbolicLink()).toBe(true);
       expect(lstatSync(textPath).isSymbolicLink()).toBe(true);
       expect(existsSync(missing)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejectSymlinkedParents: an outside directory is never written through an ancestor symlink", () => {
+    const root = mkTmp("parent-symlink");
+    try {
+      const actual = join(root, "actual");
+      const outside = join(root, "outside");
+      const alias = join(root, "alias");
+      mkdirSync(actual);
+      mkdirSync(outside);
+      symlinkSync(outside, alias, "dir");
+      const outsideFile = join(outside, "doc.json");
+      writeFileSync(outsideFile, "precious");
+
+      expect(() =>
+        atomicWriteJson(
+          join(alias, "doc.json"),
+          { replacement: true },
+          { rejectSymlinkedParents: true },
+        ),
+      ).toThrow(/symlinked parent|write parent/);
+      expect(readFileSync(outsideFile, "utf-8")).toBe("precious");
+      expect(existsSync(join(actual, "doc.json"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejectSymlinkedParents: missing parents are not created through an ancestor symlink", () => {
+    const root = mkTmp("missing-parent-symlink");
+    try {
+      const outside = join(root, "outside");
+      const alias = join(root, "alias");
+      mkdirSync(outside);
+      symlinkSync(outside, alias, "dir");
+
+      expect(() =>
+        atomicWriteText(join(alias, "new", "out.txt"), "new", {
+          rejectSymlinkedParents: true,
+        }),
+      ).toThrow(/symlinked parent|write parent/);
+      expect(existsSync(join(outside, "new"))).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

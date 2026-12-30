@@ -401,6 +401,7 @@ describe("LSP bounded parallel workspace diagnostics", () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await manager.shutdown();
     fs.rmSync(tmpdir, { recursive: true, force: true });
   });
@@ -417,6 +418,7 @@ describe("LSP bounded parallel workspace diagnostics", () => {
     const files = writeFiles(10);
     let active = 0;
     let maximum = 0;
+    const releases: Array<() => void> = [];
     (manager as any).waitForDiagnostics = (
       _client: unknown,
       absPath: string,
@@ -424,15 +426,33 @@ describe("LSP bounded parallel workspace diagnostics", () => {
       active++;
       maximum = Math.max(maximum, active);
       return new Promise<boolean>((resolve) => {
-        setTimeout(() => {
+        releases.push(() => {
           active--;
           client.diagnostics.set(absPath, [diagnostic()]);
           resolve(true);
-        }, 20);
+        });
       });
     };
 
-    const result = await manager.getDiagnosticsForFiles(files, 500);
+    const pending = manager.getDiagnosticsForFiles(files, 5_000);
+    // Let the worker pool fill before releasing the first wave; this keeps
+    // the concurrency assertion deterministic without a timer delay.
+    await vi.waitFor(() => expect(releases.length).toBeGreaterThan(1), {
+      timeout: 1_000,
+      interval: 10,
+    });
+    let completed = 0;
+    while (completed < files.length) {
+      await vi.waitFor(() => expect(releases.length).toBeGreaterThan(0), {
+        timeout: 1_000,
+        interval: 10,
+      });
+      const batch = releases.splice(0);
+      for (const release of batch) release();
+      completed += batch.length;
+    }
+
+    const result = await pending;
     expect(result.items).toHaveLength(files.length);
     expect(result.items.every((item) => item.status === "ok")).toBe(true);
     expect(maximum).toBeGreaterThan(1);
@@ -440,30 +460,48 @@ describe("LSP bounded parallel workspace diagnostics", () => {
   });
 
   it("shares one request-level deadline across queued files", async () => {
-    const files = writeFiles(12);
-    (manager as any).waitForDiagnostics = () => new Promise(() => {});
+    vi.useFakeTimers();
+    try {
+      const files = writeFiles(12);
+      (manager as any).waitForDiagnostics = () => new Promise(() => {});
 
-    const started = Date.now();
-    const result = await manager.getDiagnosticsForFiles(files, 50);
-    // Twelve independent 50 ms waits would take about 600 ms sequentially.
-    // The shared request deadline must bound the whole batch instead.
-    expect(Date.now() - started).toBeLessThan(400);
-    expect(result.items).toHaveLength(files.length);
-    expect(result.items.every((item) => item.status === "timeout")).toBe(true);
+      const started = Date.now();
+      const pending = manager.getDiagnosticsForFiles(files, 50);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(50);
+      const result = await pending;
+      // Advancing the fake clock proves the shared deadline rather than
+      // relying on a loaded CI machine's wall-clock timing.
+      expect(Date.now() - started).toBe(50);
+      expect(result.items).toHaveLength(files.length);
+      expect(result.items.every((item) => item.status === "timeout")).toBe(
+        true,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("returns a timeout item when a diagnostics wait exceeds its deadline", async () => {
-    const [file] = writeFiles(1);
-    (manager as any).waitForDiagnostics = () => new Promise(() => {});
+    vi.useFakeTimers();
+    try {
+      const [file] = writeFiles(1);
+      (manager as any).waitForDiagnostics = () => new Promise(() => {});
 
-    const started = Date.now();
-    const result = await manager.getDiagnosticsForFiles([file], 30);
-    expect(Date.now() - started).toBeLessThan(500);
-    expect(result.items).toHaveLength(1);
-    expect(result.items[0]).toMatchObject({
-      file,
-      status: "timeout",
-      error: "LSP did not respond",
-    });
+      const started = Date.now();
+      const pending = manager.getDiagnosticsForFiles([file], 30);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(30);
+      const result = await pending;
+      expect(Date.now() - started).toBe(30);
+      expect(result.items).toHaveLength(1);
+      expect(result.items[0]).toMatchObject({
+        file,
+        status: "timeout",
+        error: "LSP did not respond",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

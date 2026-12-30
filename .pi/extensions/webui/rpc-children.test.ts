@@ -28,6 +28,7 @@ import {
   sessionDirForCwd,
   listSessionsForCwd,
 } from "../_shared/webui-state.mjs";
+import { until as sharedUntil } from "../../../scripts/_lib/test-helpers.ts";
 
 // A fake `little-coder --mode rpc` child: speaks enough of the JSONL protocol
 // to exercise the manager deterministically without real pi / an LLM.
@@ -135,11 +136,11 @@ let allowedRoot: string;
 const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 
 async function until(pred: () => boolean, timeoutMs = 5000, what = "cond") {
-  const start = Date.now();
-  while (!pred()) {
-    if (Date.now() - start > timeoutMs) throw new Error(`timeout: ${what}`);
-    await new Promise((r) => setTimeout(r, 25));
-  }
+  return sharedUntil(what, pred, {
+    timeoutMs,
+    intervalMs: 25,
+    timeoutMessage: (what) => `timeout: ${what}`,
+  });
 }
 
 /**

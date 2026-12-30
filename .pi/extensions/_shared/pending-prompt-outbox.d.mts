@@ -68,7 +68,8 @@ export function isPendingPromptOwnerGoneAsync(
 export function pendingPromptStatePath(): string;
 /**
  * Drop malformed entries + entries older than the TTL, regardless of owner
- * state. Never throws.
+ * state. Recycled-PID verdicts come from one bounded, deduplicated batch.
+ * Never throws.
  */
 export function reapPendingPrompts(
   entries: unknown,
@@ -76,7 +77,8 @@ export function reapPendingPrompts(
 ): PendingPromptEntry[];
 /**
  * Non-blocking twin of reapPendingPrompts (same kept-set semantics, async
- * verdict). Never rejects.
+ * verdict). The batch runs lock-free; bounded multi-PID probes never hold
+ * the settings lock. Never rejects.
  */
 export function reapPendingPromptsAsync(
   entries: unknown,
@@ -85,7 +87,10 @@ export function reapPendingPromptsAsync(
 /**
  * Record that THIS process's prompt is held in preflight. MUST be awaited
  * before the slot wait begins (durability). One entry per pid (a re-record
- * replaces). Never rejects: failure → { ok: false } (the caller runs on).
+ * replaces). Malformed machine state is repaired from its recoverable JSON
+ * prefix, retaining live entries where possible. Probes run before the
+ * locked RMW and are applied only to unchanged entry identities. Never
+ * rejects: failure → { ok: false } (the caller runs on).
  */
 export function recordPendingPrompt(opts: {
   prompt: string;
@@ -93,15 +98,16 @@ export function recordPendingPrompt(opts: {
 }): Promise<{ ok: true; id: string } | { ok: false }>;
 /**
  * Clear one recorded prompt (settled with the message persisted, or
- * preflight cancelled). No-op when unknown. Never throws.
+ * preflight cancelled). No-op when unknown. Uses the same pre-lock batch +
+ * identity-checked locked RMW boundary as recordPendingPrompt. Never throws.
  */
 export function clearPendingPrompt(
   id: string | null | undefined,
 ): Promise<void>;
 /**
  * Lock-free snapshot read of all entries (atomic rename-based writes
- * guarantee a consistent read). Malformed / missing file → []. Never
- * throws.
+ * guarantee a consistent read). Malformed / missing file → [] until a
+ * machine-state writer repairs the file. Never throws.
  */
 export function listPendingPrompts(opts?: {
   /** false returns the bounded fleet preview; default true preserves full text. */

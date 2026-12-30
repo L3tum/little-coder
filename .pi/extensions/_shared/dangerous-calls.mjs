@@ -1528,8 +1528,9 @@ function redactDangerousDisplayCommand(rawCommand) {
  * command execution. The stored text is REDACTED first (redactDangerousCommand
  * — what the record keeps is the SHAPE of the call, never a credential).
  *
- * Never rejects: any failure (missing dir, malformed state, lock
- * exhaustion) is swallowed (the flagging is an affordance, never a gate).
+ * Malformed machine state is repaired from its recoverable JSON prefix,
+ * retaining live records where possible. Never rejects: lock/write failure
+ * is swallowed (the flagging is an affordance, never a gate).
  * @param {{sessionId: string | null | undefined, command: string, decision: string}} what
  * @returns {Promise<{ok: boolean}>}
  */
@@ -1578,9 +1579,11 @@ export async function recordDangerousCall({ sessionId, command, decision }) {
         };
         doc.records = [...records.filter((r) => r.sessionId !== key), record];
       },
+      // Machine state heals malformed JSON while retaining recoverable live
+      // dangerous-call records.
+      { repair: true },
     );
-    // res.ok false = the writer REFUSED (malformed existing file — the
-    // no-clobber fail-safe) or the lock failed: nothing was recorded.
+    // res.ok false = the lock/write failed: nothing was recorded.
     return { ok: res.ok === true };
   } catch {
     return { ok: false };
@@ -1590,8 +1593,9 @@ export async function recordDangerousCall({ sessionId, command, decision }) {
 /**
  * Lock-free snapshot read of all live records (reaping applied; the sync
  * owner probe is memoized per (pid, lastSeen) for ~1 s — see
- * pidStartedAfter in concurrency.mjs). Malformed / missing file → [].
- * Never throws. The footer's refresh reads its own session's record from
+ * pidStartedAfter in concurrency.mjs). Malformed / missing file → [] until
+ * a machine-state writer repairs it. Never throws. The footer's refresh
+ * reads its own session's record from
  * here.
  * @returns {Array<DangerousCallRecord>}
  */

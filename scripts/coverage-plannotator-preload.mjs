@@ -22,7 +22,7 @@ export async function occupyConsecutivePorts(count) {
         const server = createServer();
         await new Promise((resolve, reject) => {
           server.once("error", reject);
-          server.listen(start + offset, "127.0.0.1", resolve);
+          server.listen(start + offset, "127.0.0.1", () => resolve(undefined));
         });
         servers.push(server);
       }

@@ -1,6 +1,7 @@
 // Permission policy: safe-prefix boundary inspection, sandbox resolution,
 // segment classification, exact-session recall, and bash gate decisions.
 
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import {
@@ -35,7 +36,7 @@ import {
 } from "./command-patterns.ts";
 import {
   isGuardedSecretPath,
-  isNoopCd,
+  resolveCdTarget,
   isTrustedToolTempFilePath,
   isWithinDefaultAllowedTmp,
   isWithinUserSkillsRoot,
@@ -251,6 +252,7 @@ function checkPathArg(
   token: string | undefined,
   cwd: string | undefined,
   role: "read" | "write",
+  workspaceCwd: string | undefined = cwd,
 ): string | null {
   if (!cwd) return null; // no anchor → path proof impossible (flags still checked)
   if (!token || token.length === 0) return null;
@@ -277,7 +279,7 @@ function checkPathArg(
     isTrustedToolTempFilePath(resolved)
   )
     return null;
-  if (!isWithinWorkspace(cwd, resolved))
+  if (!isWithinWorkspace(workspaceCwd ?? cwd, resolved))
     return `${role === "write" ? "writes" : "reads/writes"} a path outside the workspace: "${resolved}"`;
   if (role === "read" && isGuardedSecretPath(resolved))
     return `reads a write-guarded path: "${resolved}"`;
@@ -300,6 +302,7 @@ function findSegmentNote(
   words: string[],
   cwd?: string,
   depth = 0,
+  workspaceCwd: string | undefined = cwd,
 ): string | null {
   // Destructive verbs that act with NO inner command — they delete or write a
   // named report file regardless of anything else, so they always fail closed.
@@ -385,7 +388,12 @@ function findSegmentNote(
         }
         const innerStr = inner.join(" ").trim();
         if (innerStr) {
-          const innerNote = safePrefixBoundaryNote(innerStr, cwd, depth + 1);
+          const innerNote = safePrefixBoundaryNote(
+            innerStr,
+            cwd,
+            depth + 1,
+            workspaceCwd,
+          );
           if (innerNote)
             return `runs "${innerStr}" via ${t}, which ${innerNote}`;
         }
@@ -394,7 +402,7 @@ function findSegmentNote(
       }
       if (BAIL.has(t)) return `carries the destructive find verb "${t}"`;
       if (PATH_VERBS.has(t)) {
-        const note = checkPathArg(words[++i], cwd, "read");
+        const note = checkPathArg(words[++i], cwd, "read", workspaceCwd);
         if (note) return note;
         continue;
       }
@@ -405,7 +413,7 @@ function findSegmentNote(
       if (BOOLS.has(t)) continue;
       return `carries an unrecognized find verb "${t}" — pre-approval cannot prove what it does`;
     }
-    const note = checkPathArg(t, cwd, "read");
+    const note = checkPathArg(t, cwd, "read", workspaceCwd);
     if (note) return note;
   }
   return null;
@@ -417,9 +425,10 @@ function inspectPrefixedArgs(
   spec: PrefixArgSpec,
   cwd: string | undefined,
   depth = 0,
+  workspaceCwd: string | undefined = cwd,
 ): string | null {
   const cmd = words[0];
-  if (cmd === "find") return findSegmentNote(words, cwd, depth);
+  if (cmd === "find") return findSegmentNote(words, cwd, depth, workspaceCwd);
   const positionals: string[] = [];
   let patternFlagSeen = false;
   let sawTargetDir = false;
@@ -442,7 +451,12 @@ function inspectPrefixedArgs(
         continue;
       }
       if (spec.pathValueLong?.includes(name)) {
-        const note = checkPathArg(inline ?? words[++i], cwd, "read");
+        const note = checkPathArg(
+          inline ?? words[++i],
+          cwd,
+          "read",
+          workspaceCwd,
+        );
         if (note) return note;
         continue;
       }
@@ -481,6 +495,7 @@ function inspectPrefixedArgs(
             val,
             cwd,
             (cmd === "cp" || cmd === "mv") && ch === "t" ? "write" : "read",
+            workspaceCwd,
           );
           if (note) return note;
         } else if (isScript) {
@@ -504,24 +519,24 @@ function inspectPrefixedArgs(
   }
   if (spec.scriptFirst && positionals.length > 0) {
     // Interpreter: the script path is a read; the rest are opaque args.
-    return checkPathArg(positionals[0], cwd, "read");
+    return checkPathArg(positionals[0], cwd, "read", workspaceCwd);
   }
   if (spec.cpMv) {
     const sources = sawTargetDir ? positionals : positionals.slice(0, -1);
     const dests = sawTargetDir ? [] : positionals.slice(-1);
     for (const p of sources) {
-      const note = checkPathArg(p, cwd, "read");
+      const note = checkPathArg(p, cwd, "read", workspaceCwd);
       if (note) return note;
     }
     for (const p of dests) {
-      const note = checkPathArg(p, cwd, "write");
+      const note = checkPathArg(p, cwd, "write", workspaceCwd);
       if (note) return note;
     }
     return null;
   }
   const role = spec.role ?? "read";
   for (const p of positionals.slice(start)) {
-    const note = checkPathArg(p, cwd, role);
+    const note = checkPathArg(p, cwd, role, workspaceCwd);
     if (note) return note;
   }
   return null;
@@ -537,6 +552,7 @@ export function safePrefixBoundaryNote(
   segment: string,
   cwd?: string,
   depth = 0,
+  workspaceCwd: string | undefined = cwd,
 ): string | null {
   try {
     const c = segment.trim().replace(/\s+/g, " ");
@@ -544,7 +560,7 @@ export function safePrefixBoundaryNote(
     const words = c.split(" ");
     const spec = PREFIX_ARG_SPECS[words[0]];
     if (!spec) return null;
-    return inspectPrefixedArgs(words, spec, cwd, depth);
+    return inspectPrefixedArgs(words, spec, cwd, depth, workspaceCwd);
   } catch {
     return "argument inspection failed (fail closed)";
   }
@@ -561,11 +577,88 @@ export function safePrefixBoundaryNote(
  * evaluateBashGated re-scans it, so a multi-line remainder is still checked
  * segment-by-segment and nothing smuggles through.
  */
-function stripLeadingCdChain(command: string): string {
-  const m = command
-    .trim()
-    .match(/^cd(?:[ \t]+([^;&|`$<>\n]+))?(?:[ \t]*(?:&&|;|\n)[ \t]*(.*))?$/s);
-  return m?.[2] ?? "";
+interface CdChainRemainder {
+  text: string;
+  separator: "&&" | ";" | "newline" | null;
+}
+
+function stripLeadingCdChain(command: string): CdChainRemainder | null {
+  const c = command.trim();
+  const m = c.match(
+    /^cd(?:[ \t]+([^;&|`$<>\n]+))?(?:[ \t]*(&&|;|\n)[ \t]*(.*))?$/s,
+  );
+  if (m) {
+    if (m[2] === undefined) return { text: "", separator: null };
+    const text = m[3] ?? "";
+    if (text.trim() === "") return null;
+    return {
+      text,
+      separator: m[2] === "&&" ? "&&" : m[2] === ";" ? ";" : "newline",
+    };
+  }
+
+  // The plain-path regex above cannot see redirects in the cd head. Fall
+  // back to a quote-aware separator walk for those heads; null means the
+  // chain is malformed or unsupported and must not become an empty allow.
+  let quote: "'" | '"' | null = null;
+  let ansiC = false;
+  let escaped = false;
+  let comment = false;
+  const remainderAfter = (
+    index: number,
+    separator: "&&" | ";" | "newline",
+  ): CdChainRemainder | null => {
+    const text = c.slice(index).replace(/^[ \t]*/, "");
+    return text.trim() === "" ? null : { text, separator };
+  };
+  for (let i = 2; i < c.length; i++) {
+    const ch = c[i];
+    if (comment) {
+      if (ch === "\n") return remainderAfter(i + 1, "newline");
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      if (quote !== "'" || ansiC) escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+        ansiC = false;
+      }
+      continue;
+    }
+    if (ch === "$" && c[i + 1] === "'") {
+      quote = "'";
+      ansiC = true;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 2 || /[ \t;&|()]/.test(c[i - 1]))) {
+      comment = true;
+      continue;
+    }
+    if (ch === ";") return remainderAfter(i + 1, ";");
+    if (ch === "\n") return remainderAfter(i + 1, "newline");
+    if (ch === "&" && c[i + 1] === "&") return remainderAfter(i + 2, "&&");
+    if (ch === "&" && c[i + 1] === ">") continue; // &> / &>>
+    if ((ch === ">" || ch === "<") && c[i + 1] === "&") {
+      i++; // >& / <& fd duplication
+      continue;
+    }
+    if (ch === "<" && c[i + 1] === "<") return null; // heredoc/here-string
+    if (ch === "|" || ch === "&" || ch === "(" || ch === "`" || ch === "$")
+      return null;
+  }
+  return quote !== null || escaped ? null : { text: "", separator: null };
 }
 
 const ADVISORY_SUFFIX =
@@ -893,7 +986,8 @@ function matchesAllowList(
  *   entry opts the segment out, see the overlay param);
  * - otherwise it's the catch-all "dangerous" scope.
  *
- * overlay.cwd is the workspace anchor for the path checks (absent = the
+ * overlay.cwd is the current shell directory for resolving relative paths;
+ * overlay.workspaceCwd is the original workspace boundary (absent cwd = the
  * classic pure-membership view: flag checks still run, path checks skip).
  * overlay.explicitAllow = the segment carries an explicit `allow` prefix
  * POLICY (user /allow, session store, security.prefixes) — that explicit
@@ -904,7 +998,12 @@ function classifySegment(
   segment: string,
   prefixes: readonly string[],
   policies: SandboxPolicies,
-  overlay?: { cwd?: string; explicitAllow?: boolean; depth?: number },
+  overlay?: {
+    cwd?: string;
+    workspaceCwd?: string;
+    explicitAllow?: boolean;
+    depth?: number;
+  },
 ): SegmentClass {
   // Diagnostic and prefix matching retains the traditional whitespace
   // collapse. Keep a second, newline-preserving form for awk inspection:
@@ -923,7 +1022,8 @@ function classifySegment(
     // A family-wide "python may run" policy governs EXECUTION; the
     // external-file boundary still holds (`python ~/.hidden.py` prompts
     // even with python=allow).
-    return inspect && safePrefixBoundaryNote(c, overlay.cwd)
+    return inspect &&
+      safePrefixBoundaryNote(c, overlay.cwd, 0, overlay.workspaceCwd)
       ? "dangerous"
       : "safe";
   }
@@ -935,12 +1035,17 @@ function classifySegment(
   if (isAwkCommand(inspectionSegment)) {
     if (awkProgramUnsafe(inspectionSegment)) return "dangerous";
     // The program check covers the PROGRAM; file arguments are reads.
-    return inspect && safePrefixBoundaryNote(c, overlay.cwd)
+    return inspect &&
+      safePrefixBoundaryNote(c, overlay.cwd, 0, overlay.workspaceCwd)
       ? "dangerous"
       : "safe";
   }
   if (matchesAllowList(c, prefixes)) {
-    if (inspect && safePrefixBoundaryNote(c, overlay.cwd)) return "dangerous";
+    if (
+      inspect &&
+      safePrefixBoundaryNote(c, overlay.cwd, 0, overlay.workspaceCwd)
+    )
+      return "dangerous";
     // A find with -exec is only as safe as the command it runs: scope the
     // whole find segment by its INNER command (strictest wins), so a plain
     // search and `find … -exec grep …` stay safe while `find … -exec rm …` /
@@ -1292,43 +1397,172 @@ function policyDecision(
   };
 }
 
-/** Strip the safe stderr-redirect forms before a control-operator scan:
- *  "2>/dev/null" (discard stderr to a fixed safe path) and "2>&1" (merge
- *  stderr into stdout) — neither creates a file nor loses data, so neither
- *  is a control operator. Kept in one place so the bash gate and the
- *  dangerous_tool recall path can never drift on what counts as safe. */
+/** True only for an unquoted heredoc operator (not a here-string). */
+function hasHeredocOperator(command: string): boolean {
+  let quote: "'" | '"' | null = null;
+  let ansiC = false;
+  let escaped = false;
+  let comment = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (comment) {
+      if (ch === "\n") comment = false;
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      if (quote !== "'" || ansiC) escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+        ansiC = false;
+      }
+      continue;
+    }
+    if (ch === "$" && command[i + 1] === "'") {
+      quote = "'";
+      ansiC = true;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /[ \t;&|()]/.test(command[i - 1]))) {
+      comment = true;
+      continue;
+    }
+    if (ch === "<" && command[i + 1] === "<" && command[i + 2] !== "<")
+      return true;
+  }
+  // An unterminated quote is left to the native malformed-input path. Treat
+  // it as heredoc-like here so this compatibility strip cannot desync it.
+  return quote !== null || escaped;
+}
+
+/**
+ * Compatibility scanning view for callers that only need the safe stderr dup
+ * removed. Execution retains the ORIGINAL command. The native bash scanner
+ * parses every remaining redirection operator and complete target word, so
+ * this strip must never change which word is a command or a file target.
+ *
+ * Only an IO_NUMBER `2` introducing `2>&1` is removed. In particular, the
+ * `2` in `cat2>&1` belongs to the command name, and the `2` in
+ * `foo2>&1/../../OUTSIDE` belongs to the preceding argument; neither is an
+ * IO_NUMBER redirect. A following non-digit makes bash's fd-specific target
+ * ambiguous (so it creates no file); a digit continues the fd number and is
+ * left for the native scanner. ANSI-C escaped apostrophes are rewritten only
+ * in this scanning view so the ordinary quote lexer cannot hide a redirect.
+ * Heredoc bodies remain untouched; an ANSI-C/heredoc command with another
+ * redirection fails closed rather than risking body/delimiter desync.
+ */
 export function stripSafeStderrRedirects(command: string): string {
-  // Strip the safe `2>&1` stderr dup so the native scanner sees the plain
-  // command. The strip must preserve the command's line structure: a
-  // cross-line strip desynchronizes heredoc body tracking from bash — e.g.
-  // `cat <<'2>&1'` + a body line `2>&1`: bash terminates the body at that
-  // line and runs everything after it, while a `\s`-matching strip deleted
-  // the line (with its newline) AND mangled the quoted here-word to `''`,
-  // silently swallowing the following commands as inert data.
-  // Only `2>&1` is stripped, and the decision depends ONLY on the
-  // following character (a digit keeps `2>&10` for the native fd-dup
-  // handling) — never on surrounding quote state. That makes the
-  // transformation a pure function of each line's text, so a heredoc
-  // delimiter word and a body line with the same text transform
-  // identically (same text → same strip), and the scanner's and bash's
-  // body terminators always land on the same line.
-  // Stripping is sound in every position (target, quotes, heredoc
-  // bodies): `N>&<word>` with a non-numeric word either dups an fd or
-  // is a parse error ("ambiguous redirect") — bash NEVER creates a
-  // file from it (verified), so erasing the redirect cannot hide file
-  // creation; inside quotes the text is inert data either way.
-  //
-  // `2>/dev/null` is deliberately NOT stripped: stripping is only
-  // sound when `/dev/null` is a COMPLETE word, but that decision cannot
-  // be made purely from the local text — in a quoted heredoc delimiter
-  // (`<<'2>/dev/null'`) the safe string is followed by the closing
-  // quote, while in the matching body line it is followed by a newline,
-  // so any context-sensitive lookahead desynchronizes the scanner's
-  // body terminator from bash's (one direction of that desync swallows
-  // commands after the true terminator). The native redirect parser
-  // handles the target directly: `/dev/null` is allowed, and a
-  // continued word (`/dev/null-foo`, `/dev/null'x'`) is forbidden.
-  return command.replace(/[ \t]*2>&1(?![0-9])/g, "");
+  if (hasHeredocOperator(command)) {
+    // Do not rewrite heredoc bodies: their lines must retain bash's exact
+    // terminator behavior. ANSI-C quotes in a command line can otherwise
+    // hide a following redirect from the ordinary quote lexer, so fail closed
+    // when such a command also has a non-heredoc redirection.
+    const withoutHeredocOperators = command.replace(/<<(?![<])-?/g, "");
+    if (command.includes("$'") && /[<>]/.test(withoutHeredocOperators))
+      return `&& ${command}`;
+    return command;
+  }
+
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  const wordStart = (index: number): boolean => {
+    if (index === 0) return true;
+    return /[ \t\n;&|()]/.test(command[index - 1]);
+  };
+  const fdDupPrefix = (index: number): boolean => {
+    if (!command.startsWith(">&1", index + 1) || !wordStart(index))
+      return false;
+    const next = command[index + 4];
+    return next === undefined || !/[0-9]/.test(next);
+  };
+  // Bash ANSI-C quotes ($'...') let backslash escape a single quote, while
+  // the scanner's ordinary single-quote lexer does not. Rewrite escaped
+  // apostrophes to bash's ordinary quote-escape idiom ('\'') in the scanning
+  // view. This keeps quoted operators inert without changing execution text.
+  const appendAnsiCQuote = (start: number): number => {
+    out += "$'";
+    let i = start + 2;
+    while (i < command.length) {
+      const ch = command[i];
+      if (ch === "'") {
+        out += ch;
+        return i + 1;
+      }
+      if (ch === "\\") {
+        const next = command[i + 1];
+        if (next === "'") {
+          out += "'\\''";
+          i += 2;
+        } else {
+          out += ch;
+          if (next !== undefined) out += next;
+          i += next === undefined ? 1 : 2;
+        }
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+    return i;
+  };
+
+  for (let i = 0; i < command.length;) {
+    const ch = command[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      out += ch;
+      if (quote !== "'") escaped = true;
+      i += 1;
+      continue;
+    }
+    if (quote !== null) {
+      out += ch;
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "$" && command[i + 1] === "'") {
+      i = appendAnsiCQuote(i);
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "2" && fdDupPrefix(i)) {
+      // Remove the separator whitespace as well, retaining the old helper's
+      // convenient `printf ok 2>&1` -> `printf ok` behavior. If a non-digit
+      // target suffix follows, keep a word boundary so it cannot be merged
+      // into the preceding command or argument.
+      out = out.replace(/[ \t]+$/, "");
+      i += 4; // `2`, `>`, `&`, `1`
+      const next = command[i];
+      if (next !== undefined && !/[ \t\n;&|<>()]/.test(next)) out += " ";
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
 }
 
 /** Replace a legitimate find `-exec … \;` terminator with the scanner-
@@ -1453,6 +1687,9 @@ export function isExactSessionApproval(
 
 /** Scan an exact approval with the same redirect/find view as the gate. */
 export function scanExactApprovalCommand(command: string) {
+  // Redirections are parsed by the native scanner on the original command.
+  // In particular, do not erase a literal `2>&1` from a command name or from
+  // a longer redirection target before that structural parse.
   const withoutRedirects = stripSafeStderrRedirects(command);
   const normalized = command.includes("\\;")
     ? normalizeFindExecTerminators(withoutRedirects)
@@ -1511,12 +1748,66 @@ function exactSessionApprovalDecision(
   };
 }
 
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Fail closed for cd syntax that the plain-path chain parser cannot prove. */
+function unsupportedCdChainDecision(
+  cdHead: string,
+  policies: SandboxPolicies,
+): BashGateDecision {
+  return policyDecision(
+    "dangerous",
+    policies.dangerous === "allow"
+      ? { ...policies, dangerous: "ask" }
+      : policies,
+    "bash whitelist: cd chain contains quoting, expansion, or redirection syntax that cannot be resolved safely",
+    cdHead,
+  );
+}
+
+/** Combine the cd head and its remainder without dropping a stricter result. */
+function mergeCdChainDecisions(
+  cdDecision: BashGateDecision,
+  remainderDecision: BashGateDecision,
+): BashGateDecision {
+  // Prefer the remainder's more specific path/command failure when both
+  // sides reject; the cd decision still rejects a safe remainder when the
+  // target itself is outside the workspace.
+  if (remainderDecision.kind === "block") return remainderDecision;
+  if (cdDecision.kind === "block") return cdDecision;
+  if (remainderDecision.kind === "ask") return remainderDecision;
+  if (cdDecision.kind === "ask") return cdDecision;
+  return {
+    kind: "allow",
+    reason: "",
+    ...(cdDecision.dangerousAutoAllow || remainderDecision.dangerousAutoAllow
+      ? { dangerousAutoAllow: true }
+      : {}),
+    ...(cdDecision.tmpDeleteAutoAllow || remainderDecision.tmpDeleteAutoAllow
+      ? { tmpDeleteAutoAllow: true }
+      : {}),
+  };
+}
+
 export function evaluateBashGated(
   command: string,
   prefixes: readonly string[] = getSafePrefixes(),
   policies: SandboxPolicies = DEFAULT_SANDBOX_POLICIES,
   cwd?: string,
   prefixPolicy?: (segment: string) => PrefixPolicyResult | null,
+  // Internal recursion guard: the cd head itself must not be re-parsed as a
+  // leading chain while its remainder is being evaluated.
+  skipLeadingCdChain = false,
+  // Bash updates OLDPWD after each cd in a chain.
+  oldPwd: string | null = process.env.OLDPWD ?? null,
+  // Internal: the original workspace root for validating later cd targets.
+  workspaceRoot?: string,
 ): BashGateDecision {
   const c = (command ?? "").trim();
   const exactApproval = exactSessionApprovalDecision(
@@ -1537,10 +1828,22 @@ export function evaluateBashGated(
           policies,
           cwd,
           prefixPolicy,
+          skipLeadingCdChain,
+          oldPwd,
+          workspaceRoot,
         ),
       );
   }
-  return evaluateBashGatedRaw(command, prefixes, policies, cwd, prefixPolicy);
+  return evaluateBashGatedRaw(
+    command,
+    prefixes,
+    policies,
+    cwd,
+    prefixPolicy,
+    skipLeadingCdChain,
+    oldPwd,
+    workspaceRoot,
+  );
 }
 
 function evaluateBashGatedRaw(
@@ -1549,32 +1852,86 @@ function evaluateBashGatedRaw(
   policies: SandboxPolicies = DEFAULT_SANDBOX_POLICIES,
   cwd?: string,
   prefixPolicy?: (segment: string) => PrefixPolicyResult | null,
+  skipLeadingCdChain = false,
+  oldPwd: string | null = process.env.OLDPWD ?? null,
+  workspaceRoot?: string,
 ): BashGateDecision {
   const c = (command ?? "").trim();
-  // `cd <target> && …` / `cd <target> ; …` is allowed only when the cd
-  // target itself contains no shell metacharacters, resolves inside the
-  // workspace, and the chained command is itself safe. Without the chain
-  // check, any `cd subdir && …` bypasses the whitelist entirely.
-  if (cwd && /^cd(\s|$)/.test(c)) {
+  // A leading cd changes the directory used to inspect its remainder. Keep
+  // the resolved target (including symlink resolution), rather than the
+  // original cwd. A target outside the workspace still goes through the
+  // ordinary dangerous-scope decision for the cd head; its remainder is
+  // independently checked against the new directory.
+  if (!skipLeadingCdChain && cwd && /^cd(\s|$)/.test(c)) {
+    const cdWorkspaceRoot = resolveWorkspacePath(".", workspaceRoot ?? cwd);
+    const previousCwd = resolveWorkspacePath(".", cwd);
     const cdHead = c.split(/\s*(?:&&|;|\n)/)[0];
+    // The plain-path chain parser deliberately excludes these metacharacters.
+    // Do not let a failed remainder parse turn into an empty-remainder allow.
+    if (/["'\\`$()]/.test(cdHead))
+      return unsupportedCdChainDecision(cdHead, policies);
     const cdSegments = scanBashSegments(cdHead);
-    if (cdSegments !== null && cdSegments.length === 1 && isNoopCd(c, cwd)) {
-      const remainder = stripLeadingCdChain(c);
-      if (remainder.trim() === "") return { kind: "allow", reason: "" };
-      return evaluateBashGated(
-        remainder,
+    const resolvedCdTarget = resolveCdTarget(c, cwd, oldPwd);
+    if (
+      cdSegments !== null &&
+      cdSegments.length === 1 &&
+      resolvedCdTarget !== null
+    ) {
+      const chain = stripLeadingCdChain(c);
+      if (chain === null) return unsupportedCdChainDecision(cdHead, policies);
+      const remainder = chain.text;
+      // For ;/newline chains a failed cd leaves both cwd and OLDPWD
+      // unchanged. For && chains the remainder is skipped on failure, so
+      // validating against the prospective target remains conservative.
+      const cdSucceeded =
+        chain.separator === "&&" ||
+        chain.separator === null ||
+        isDirectory(resolvedCdTarget);
+      const remainderCwd = cdSucceeded ? resolvedCdTarget : previousCwd;
+      const remainderOldPwd = cdSucceeded ? previousCwd : oldPwd;
+      if (isWithinWorkspace(cdWorkspaceRoot, resolvedCdTarget)) {
+        if (remainder.trim() === "") return { kind: "allow", reason: "" };
+        return evaluateBashGated(
+          remainder,
+          prefixes,
+          policies,
+          remainderCwd,
+          prefixPolicy,
+          false,
+          remainderOldPwd,
+          cdWorkspaceRoot,
+        );
+      }
+
+      const cdDecision = evaluateBashGated(
+        cdHead,
         prefixes,
         policies,
         cwd,
         prefixPolicy,
+        true,
+        oldPwd,
+        cdWorkspaceRoot,
       );
+      if (remainder.trim() === "") return cdDecision;
+      const remainderDecision = evaluateBashGated(
+        remainder,
+        prefixes,
+        policies,
+        remainderCwd,
+        prefixPolicy,
+        false,
+        remainderOldPwd,
+        cdWorkspaceRoot,
+      );
+      return mergeCdChainDecisions(cdDecision, remainderDecision);
     }
   }
 
-  // Strip the safe stderr redirects before scanning for control operators
-  // (see stripSafeStderrRedirects — the dangerous_tool recall path reuses
-  // the SAME helper so the two can never drift on what counts as safe).
-  const withoutStderrRedirect = stripSafeStderrRedirects(c);
+  // Strip only structurally identified IO_NUMBER stderr dups. The native
+  // scanner then parses every remaining redirection and validates its actual
+  // target; embedded literals such as `cat2>&1` and `foo2>&1/...` stay intact.
+  const withoutStderrRedirect = stripSafeStderrRedirects(command ?? "");
   const scan = scanBashSegmentsDetailed(withoutStderrRedirect);
   if (scan.kind === "forbidden") {
     // Name the offending operator instead of blaming the first command
@@ -1625,6 +1982,7 @@ function evaluateBashGatedRaw(
     // policy covers the segment (see classifySegment / scopeBaseReason).
     const cls = classifySegment(segment, prefixes, policies, {
       cwd,
+      workspaceCwd: workspaceRoot ?? cwd,
       explicitAllow: pp?.policy === "allow",
     });
     // A dangerous_tool session approval is an exact, explicit escape from
@@ -1664,7 +2022,8 @@ function evaluateBashGatedRaw(
     const boundaryNote =
       pp?.policy === "allow"
         ? null
-        : (safePrefixBoundaryNote(segment, cwd) ?? null);
+        : (safePrefixBoundaryNote(segment, cwd, 0, workspaceRoot ?? cwd) ??
+          null);
     const decision = policyDecision(
       cls,
       policies,

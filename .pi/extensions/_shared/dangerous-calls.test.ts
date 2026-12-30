@@ -213,17 +213,37 @@ describe("recordDangerousCall", () => {
     );
   });
 
-  it("returns {ok:false} WITHOUT clobbering a malformed state file", async () => {
+  it("repairs a malformed state file and records the call", async () => {
     writeFileSync(dangerousCallsStatePath(), "{not json");
     const res = await recordDangerousCall({
       sessionId: "s1",
       command: "rm -rf /",
       decision: "denied",
     });
-    expect(res.ok).toBe(false);
-    // no clobber (same fail-safe as the outbox) — the file is left for the
-    // operator; the command path proceeds without the flag.
-    expect(readFileSync(dangerousCallsStatePath(), "utf-8")).toBe("{not json");
+    expect(res.ok).toBe(true);
+    expect(readRaw().records).toHaveLength(1);
+    expect(readRaw().records[0]).toMatchObject({ sessionId: "s1" });
+  });
+
+  it("repairs a truncated file without losing a live record", async () => {
+    const live = agedRecord(0, "live");
+    const raw = JSON.stringify({ records: [live] }, null, 2);
+    writeFileSync(dangerousCallsStatePath(), raw.slice(0, -1));
+
+    const res = await recordDangerousCall({
+      sessionId: "new-session",
+      command: "rm -rf /",
+      decision: "denied",
+    });
+    expect(res.ok).toBe(true);
+    const records = readRaw().records as Array<Record<string, unknown>>;
+    expect(records.map((record) => record.sessionId).sort()).toEqual([
+      "live",
+      "new-session",
+    ]);
+    expect(records.find((record) => record.sessionId === "live")?.count).toBe(
+      1,
+    );
   });
 
   it("concurrent marks for DIFFERENT sessions merge (no clobber)", async () => {

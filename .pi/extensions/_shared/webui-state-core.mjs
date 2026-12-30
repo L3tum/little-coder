@@ -33,6 +33,9 @@
 //   - Ownership is NEVER released on shutdown — death-driven reaping is the
 //     successor path (a /quit owner's entry is reaped by the next tick of
 //     any survivor, ≤ ~5-10 s).
+//   - The member array is hard-capped (WEBUI_MEMBER_MAX); see
+//     docs/fleet-state-scaling.md for the bounded single-document design
+//     and the remaining explicit shard follow-up.
 //
 // Plain dependency-light ESM (node:fs + proper-lockfile transitively via
 // settings-write.mjs): importable both from jiti-loaded TS extensions
@@ -62,6 +65,16 @@ export const WEBUI_STATE_FILE = "little-coder-webui.json";
 export const MAX_OWNER_AGE_MS = 30_000;
 
 /**
+ * Hard bound on persisted fleet member rows. The single-document format is
+ * retained for compatibility, but an unbounded registry made every 5 s
+ * registration/refresh rewrite an ever-growing JSON document and lock
+ * critical section. Overflow registrations are refused rather than silently
+ * evicting a live member (and its ops queue). A future shard follow-up can
+ * remove this ceiling without changing the member/ops wire format.
+ */
+export const WEBUI_MEMBER_MAX = 256;
+
+/**
  * Path of the shared web-UI state file:
  * `$PI_CODING_AGENT_DIR/little-coder-webui.json` or
  * `~/.pi/agent/little-coder-webui.json`.
@@ -74,8 +87,10 @@ export function webUiStatePath() {
 /**
  * Read-modify-write the web-UI state file under the shared lock. Thin
  * delegate over updateSettingsFile (see that file for the protocol).
- * `mutate` receives the parsed document ({} when missing) and may modify it
- * in place; returning `false` skips the write. Never rejects.
+ * `mutate` receives the parsed or salvaged document ({} when missing) and
+ * may modify it in place; returning `false` skips the write. Malformed
+ * machine state is repaired with complete live records retained where
+ * possible. Never rejects.
  * @param {(doc: Record<string, unknown>) => (false | void)} mutate
  * @param {{staleMs?: number, maxRetries?: number, retryDelayMs?: number}} [opts]
  * @returns {Promise<{ok: boolean, path: string, value?: Record<string, unknown>, error?: string}>}
@@ -103,7 +118,10 @@ export function updateWebUiState(mutate, opts) {
       }
       return mutate(doc);
     },
-    opts,
+    // WebUI state is machine-written: heal malformed JSON without losing
+    // recoverable owner/member records. The version guard above still runs
+    // on the recovered document and refuses every future schema version.
+    { ...opts, repair: true },
   );
   return Promise.resolve(res).then((r) =>
     versionError ? { ok: false, path: r.path, error: versionError } : r,
@@ -160,12 +178,18 @@ export function normalizeState(raw) {
   if (owner && ownerRaw && typeof ownerRaw.token === "string") {
     owner.token = ownerRaw.token;
   }
-  const members = Array.isArray(raw.members)
-    ? raw.members.filter(
-        (m) =>
-          m && typeof m === "object" && !Array.isArray(m) && pidAlive(m.pid),
-      )
+  // Bound both the persisted rows and the number of cheap liveness checks
+  // performed while the settings lock is held. The input slice also bounds
+  // work when repairing a legacy/hostile oversized document; later live
+  // rows are recovered by subsequent registration/repair passes.
+  const candidateMembers = Array.isArray(raw.members)
+    ? raw.members.slice(0, WEBUI_MEMBER_MAX)
     : [];
+  const members = candidateMembers
+    .filter(
+      (m) => m && typeof m === "object" && !Array.isArray(m) && pidAlive(m.pid),
+    )
+    .slice(0, WEBUI_MEMBER_MAX);
   return { owner, members };
 }
 
@@ -189,7 +213,7 @@ export function reapChanged(doc, state) {
 export function commitState(doc, state) {
   doc.v = 1;
   doc.owner = state.owner;
-  doc.members = state.members;
+  doc.members = state.members.slice(0, WEBUI_MEMBER_MAX);
 }
 
 /**

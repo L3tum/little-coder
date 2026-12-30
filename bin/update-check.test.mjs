@@ -24,12 +24,44 @@ import {
   formatAgeHours,
 } from "./update-check.mjs";
 
+/**
+ * Tests intentionally use partial Response fixtures. Keep the Vitest mock
+ * surface while allowing those small fixtures at this test-only boundary.
+ * @returns {import("vitest").MockedFunction<(input: any, init?: any) => Promise<any>>}
+ */
+function fetchMock() {
+  return /** @type {any} */ (vi.mocked(global.fetch));
+}
+
+describe("release pins", () => {
+  const repoRoot = new URL("../", import.meta.url);
+  const readRepo = (path) => readFileSync(new URL(path, repoRoot), "utf8");
+
+  it("keeps installer and README release refs at 1.0.0", () => {
+    const tag = "1.0.0";
+    const installer = readRepo("install.sh");
+    const readme = readRepo("README.md");
+    const installSection = readme.split("## Install")[1].split("## Run")[0];
+
+    expect(installer).toContain(`PINNED_RELEASE="${tag}"`);
+    expect(installer).toContain(`/L3tum/little-coder/${tag}/install.sh`);
+    expect(installSection).toContain(`/L3tum/little-coder/${tag}/install.sh`);
+    expect(installSection).toContain(`github:L3tum/little-coder#${tag}`);
+    expect(installSection).toContain(`release tag \`${tag}\``);
+    expect(installSection).not.toContain("v1.8.1");
+  });
+});
+
 describe("isValidSemver (gates the update check on a valid version)", () => {
   it("accepts real semver versions", () => {
     expect(isValidSemver("1.8.1")).toBe(true);
     expect(isValidSemver("0.0.0")).toBe(true);
     expect(isValidSemver("v2.3.4")).toBe(true);
     expect(isValidSemver("1.2.3-rc.1+build.5")).toBe(true);
+    // Legacy cache entries accepted before node-semver was promoted remain
+    // readable; the dependency must not tighten this compatibility surface.
+    expect(isValidSemver("01.2.3")).toBe(true);
+    expect(isValidSemver("1.2.3-01")).toBe(true);
   });
   it("rejects missing/malformed/non-string versions", () => {
     expect(isValidSemver("1.8")).toBe(false);
@@ -86,6 +118,18 @@ describe("compareSemver", () => {
   it("tolerates short version strings", () => {
     expect(compareSemver("1.0", "1.0.0")).toBe(0);
     expect(compareSemver("1", "1.0.0")).toBe(0);
+  });
+
+  it("retains legacy normalization at the node-semver boundary", () => {
+    expect(compareSemver("V1.2.3", "1.2.3")).toBe(0);
+    expect(compareSemver("1.2.3.4", "1.2.3")).toBe(0);
+    expect(compareSemver("garbage", "0.0.0")).toBe(0);
+    expect(compareSemver("1.2.3-01", "1.2.3-1")).toBe(0);
+    // Numeric-equivalent identifiers return immediately in the legacy API,
+    // even when a later identifier differs.
+    expect(compareSemver("1.2.3-01.2", "1.2.3-1.3")).toBe(0);
+    expect(compareSemver("1.2.3-a_b", "0.0.0")).toBe(1);
+    expect(compareSemver("999999999999999999999.0.0", "0.0.0")).toBe(1);
   });
 });
 
@@ -202,6 +246,20 @@ describe("read/writeCache", () => {
     expect(readCacheAllowStale()?.latest).toBe("1.2.3-beta.1");
   });
 
+  it("accepts an empty latest only on a failure record", () => {
+    mkdirSync(join(tmp, "little-coder"), { recursive: true });
+    writeFileSync(
+      cachePath(),
+      JSON.stringify({ checkedAt: 1000, latest: "", lastFailedAt: 1000 }),
+    );
+    expect(readCache(2000)?.latest).toBe("");
+    expect(readCacheAllowStale()?.lastFailedAt).toBe(1000);
+
+    writeFileSync(cachePath(), JSON.stringify({ checkedAt: 1000, latest: "" }));
+    expect(readCache(2000)).toBeNull();
+    expect(readCacheAllowStale()).toBeNull();
+  });
+
   it("S1: accepts a combined pre-release+build suffix", () => {
     writeCache("1.2.3-rc.1+build.5", Date.now());
     expect(readCache()?.latest).toBe("1.2.3-rc.1+build.5");
@@ -228,6 +286,7 @@ describe("shouldSkip", () => {
   function pipeStdout() {
     return { isTTY: false };
   }
+  /** @type {NodeJS.ProcessEnv} */
   const noEnv = {};
 
   it("returns false in plain TTY interactive mode", () => {
@@ -289,7 +348,7 @@ describe("fetchLatest", () => {
   });
 
   it("returns the highest valid-semver tag from the tag list", async () => {
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => [
         { name: "v1.8.2" },
@@ -304,12 +363,12 @@ describe("fetchLatest", () => {
   });
 
   it("returns null on non-200 response", async () => {
-    global.fetch.mockResolvedValue({ ok: false });
+    fetchMock().mockResolvedValue({ ok: false });
     expect(await fetchLatest()).toBeNull();
   });
 
   it("returns null when response is not a tag array (e.g. API error body)", async () => {
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => ({ message: "Not Found" }),
     });
@@ -317,7 +376,7 @@ describe("fetchLatest", () => {
   });
 
   it("returns null when the tag list has no valid-semver tag", async () => {
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => [{ name: "main" }, { name: "v-next" }],
     });
@@ -325,12 +384,12 @@ describe("fetchLatest", () => {
   });
 
   it("returns null on network error", async () => {
-    global.fetch.mockRejectedValue(new Error("network error"));
+    fetchMock().mockRejectedValue(new Error("network error"));
     expect(await fetchLatest()).toBeNull();
   });
 
   it("aborts when fetch times out (simulated via AbortError)", async () => {
-    global.fetch.mockRejectedValue(
+    fetchMock().mockRejectedValue(
       new DOMException("The operation was aborted", "AbortError"),
     );
     expect(await fetchLatest()).toBeNull();
@@ -455,7 +514,7 @@ describe("checkForUpdate", () => {
   });
 
   it("returns false when no version found (cache empty, fetch returns null)", async () => {
-    global.fetch.mockRejectedValue(new Error("no network"));
+    fetchMock().mockRejectedValue(new Error("no network"));
     const result = await checkForUpdate("1.0.0", { skip: false });
     expect(result).toBe(false);
     // Cache-only: the pre-spawn check never fetches, even on an empty cache.
@@ -578,7 +637,7 @@ describe("checkForUpdate", () => {
 
   it("resolves without the network even if fetch hangs forever (non-blocking)", async () => {
     writeCache("2.0.0", 0); // stale cache present
-    global.fetch.mockReturnValue(new Promise(() => {})); // hangs forever
+    fetchMock().mockReturnValue(new Promise(() => {})); // hangs forever
     const result = await Promise.race([
       checkForUpdate("1.0.0", { skip: "notice-only" }),
       new Promise((_, reject) =>
@@ -660,7 +719,7 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
 
   it("fetches and writes a fresh cache when the cache is stale", async () => {
     writeCache("1.0.0", 0); // stale
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => [{ name: "2.1.0" }],
     });
@@ -675,7 +734,7 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
   it("injected FRESH snapshot: no fetch, on-disk cache untouched", async () => {
     writeCache("1.0.0", 0); // stale on disk — must be irrelevant
     const onDisk = readFileSync(cachePath(), "utf-8");
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => [{ name: "9.9.9" }],
     });
@@ -689,7 +748,7 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
 
   it("injected STALE snapshot with a fresh on-disk cache: fetches once + writes (gate is on the snapshot, not a re-read)", async () => {
     writeCache("2.0.0", Date.now()); // fresh on disk — would short-circuit a re-read
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => [{ name: "3.0.0" }],
     });
@@ -702,7 +761,7 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
   });
 
   it("injected garbage snapshot (no checkedAt): fetches", async () => {
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => [{ name: "4.0.0" }],
     });
@@ -715,7 +774,7 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
   });
 
   it("fetches and writes a cache when none exists", async () => {
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => [{ name: "3.0.0" }],
     });
@@ -736,7 +795,7 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
 
   it("refresh reads the cache once (dedup) — one fetch, one write; a second refresh is a no-op", async () => {
     writeCache("1.0.0", 0); // stale
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => [{ name: "2.1.0" }],
     });
@@ -753,7 +812,7 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
 
   it("never throws on fetch failure and leaves the cache untouched", async () => {
     writeCache("1.0.0", 0); // stale
-    global.fetch.mockRejectedValue(new Error("offline"));
+    fetchMock().mockRejectedValue(new Error("offline"));
     await expect(refreshUpdateCache({ skip: "notice-only" })).resolves.toBe(
       undefined,
     );
@@ -764,7 +823,7 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
 
   it("does not overwrite the cache when the fetch returns no version", async () => {
     writeCache("1.0.0", 0);
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => ({}),
     });
@@ -772,9 +831,53 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
     expect(readCacheAllowStale()?.latest).toBe("1.0.0");
   });
 
+  it("P4: a failure-only cache suppresses repeated fetches", async () => {
+    fetchMock().mockRejectedValue(new Error("offline"));
+    await refreshUpdateCache({ skip: "notice-only" });
+    const first = JSON.parse(readFileSync(cachePath(), "utf8"));
+    expect(first.latest).toBe("");
+    expect(first.lastFailedAt).toBeTypeOf("number");
+
+    await refreshUpdateCache({ skip: "notice-only" });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(readCacheAllowStale()?.lastFailedAt).toBe(first.lastFailedAt);
+  });
+
+  it("P4: a failed refresh replaces an invalid injected latest", async () => {
+    fetchMock().mockRejectedValue(new Error("offline"));
+    await refreshUpdateCache({
+      skip: "notice-only",
+      cache: { checkedAt: 0, latest: "not-a-version" },
+    });
+    const cached = readCacheAllowStale();
+    expect(cached?.latest).toBe("");
+    expect(cached?.lastFailedAt).toBeTypeOf("number");
+
+    await refreshUpdateCache({ skip: "notice-only" });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("P4: a stale failure-only cache still honors lastFailedAt", async () => {
+    const now = Date.now();
+    mkdirSync(join(tmp, "little-coder"), { recursive: true });
+    writeFileSync(
+      cachePath(),
+      JSON.stringify({ checkedAt: 0, latest: "", lastFailedAt: now }),
+    );
+    fetchMock().mockResolvedValue({
+      ok: true,
+      json: async () => [{ name: "9.9.9" }],
+    });
+
+    await refreshUpdateCache({ skip: "notice-only" });
+
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(readCacheAllowStale()?.lastFailedAt).toBe(now);
+  });
+
   it("P4: a failed fetch records lastFailedAt (preserving the usable latest)", async () => {
     writeCache("1.0.0", 0); // stale but usable latest
-    global.fetch.mockRejectedValue(new Error("offline"));
+    fetchMock().mockRejectedValue(new Error("offline"));
     await refreshUpdateCache({ skip: "notice-only" });
     const c = readCacheAllowStale();
     expect(c?.latest).toBe("1.0.0"); // usable latest preserved
@@ -790,7 +893,7 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
       cachePath(),
       JSON.stringify({ checkedAt: 0, latest: "1.0.0", lastFailedAt: now }),
     );
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => [{ name: "9.9.9" }],
     });
@@ -811,7 +914,7 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
         lastFailedAt: now - 13 * 3_600_000,
       }),
     );
-    global.fetch.mockResolvedValue({
+    fetchMock().mockResolvedValue({
       ok: true,
       json: async () => [{ name: "9.9.9" }],
     });

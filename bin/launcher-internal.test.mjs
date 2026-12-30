@@ -129,6 +129,29 @@ describe("resolveAgentDir", () => {
       delete process.env.PI_CODING_AGENT_DIR;
     }
   });
+  it("uses the regular Pi agent directory for both runtimes and honors overrides", () => {
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    try {
+      delete process.env.PI_CODING_AGENT_DIR;
+      expect(resolveAgentDir({ runtime: "node" })).toBe(
+        join(homedir(), ".pi", "agent"),
+      );
+      expect(resolveAgentDir({ runtime: "bolt" })).toBe(
+        join(homedir(), ".pi", "agent"),
+      );
+
+      process.env.PI_CODING_AGENT_DIR = "/tmp/explicitly-isolated-agent";
+      expect(resolveAgentDir({ runtime: "node" })).toBe(
+        "/tmp/explicitly-isolated-agent",
+      );
+      expect(resolveAgentDir({ runtime: "bolt" })).toBe(
+        "/tmp/explicitly-isolated-agent",
+      );
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+    }
+  });
 });
 
 describe("stampGlobalSettings", () => {

@@ -264,9 +264,16 @@ function writeStubPi(
  * LITTLE_CODER_BOLT_BINARY / PI_SUBAGENT_DEPTH on the dev machine must not
  * leak into these tests.
  */
+/**
+ * @param {{ agentDir?: string, boltBinary?: string, extraEnv?: NodeJS.ProcessEnv }} [options]
+ * @returns {NodeJS.ProcessEnv}
+ */
 function boltEnv({ agentDir, boltBinary, extraEnv = {} } = {}) {
   return {
     PATH: MINIMAL_PATH,
+    // Keep the existing launcher fixtures offline; the cross-runtime contract
+    // suite opts into update checks explicitly with a seeded cache.
+    LITTLE_CODER_NO_UPDATE_CHECK: "1",
     ...(agentDir ? { PI_CODING_AGENT_DIR: agentDir } : {}),
     // The binary knob is a dev-gated test/debug hook; suites exercise it
     // with LITTLE_CODER_DEV=1, mirroring the Node launcher's
@@ -278,7 +285,10 @@ function boltEnv({ agentDir, boltBinary, extraEnv = {} } = {}) {
   };
 }
 
-/** Run the bolt launcher synchronously; returns the spawnSync result. */
+/**
+ * Run the bolt launcher synchronously; returns the spawnSync result.
+ * @param {{ agentDir?: string, boltBinary?: string, args?: string[], extraEnv?: NodeJS.ProcessEnv }} [options]
+ */
 function launchBolt({ agentDir, boltBinary, args = [], extraEnv = {} } = {}) {
   return spawnSync(process.execPath, [BOLT_LAUNCHER, ...args], {
     cwd: testPkgRoot,
@@ -996,10 +1006,10 @@ describe("bolt timing + signals", () => {
         extraEnv: { LITTLE_CODER_TIMING: "1" },
       });
       expect(result.status).toBe(0);
-      // updatecheck/updateprompt are flat 0 ms: this launcher has NO
-      // update-check phase (documented divergence from the Node launcher).
+      // The fixture disables the update check, so both update phases are zero;
+      // the shared helper still records the same phase shape as Node.
       expect(result.stderr).toMatch(
-        /little-coder launch timing: discovery=\d+ms updatecheck=0ms updateprompt=0ms settings=\d+ms spawn=\d+ms total=\d+ms/,
+        /little-coder launch timing: discovery=\d+ms updatecheck=\d+ms updateprompt=\d+ms settings=\d+ms spawn=\d+ms total=\d+ms/,
       );
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -1116,7 +1126,7 @@ describe.skipIf(!existsSync("/proc"))(
           while (Date.now() - t0 < 5_000) {
             if (launcher.exitCode !== null)
               throw new Error(
-                `launcher exited before the stub child appeared (code ${launcher.exitCode}, signal ${launcher.signal})`,
+                `launcher exited before the stub child appeared (code ${launcher.exitCode}, signal ${launcher.signalCode})`,
               );
             childPid = firstChildOf(launcher.pid);
             if (childPid) break;
@@ -1151,9 +1161,12 @@ describe.skipIf(!existsSync("/proc"))(
   },
 );
 
-// ---- two-launcher agentDir parity ------------------------------------------
+// ---- explicit two-launcher agentDir parity ---------------------------------
+// Default directory separation is covered by pi-bolt-runtime-contract.test.mjs.
+// This test pins the opposite, intentional case: an explicitly supplied
+// PI_CODING_AGENT_DIR is honored by both launchers, even when both use it.
 
-describe("two-launcher agentDir parity", () => {
+describe("two-launcher explicit agentDir parity", () => {
   it(
     "Node-launcher --help then bolt launch converge on the same agentDir stamps",
     { timeout: 60_000 },
@@ -1164,7 +1177,7 @@ describe("two-launcher agentDir parity", () => {
         // 1) The Node launcher: --help is fast and side-effect-only in this
         //    checkout (the Node suite pins it); it stamps quietStartup +
         //    lastChangelogVersion (from the bundled pi package.json) and
-        //    footer.mode=off into the SHARED agentDir.
+        //    footer.mode=off into the explicitly shared agentDir.
         const nodeResult = spawnSync(
           process.execPath,
           [NODE_LAUNCHER, "--help"],
@@ -1182,7 +1195,9 @@ describe("two-launcher agentDir parity", () => {
         expect(nodeResult.error).toBeUndefined();
         expect(nodeResult.status).toBe(0);
 
-        // 2) The bolt launcher against the SAME agentDir with a passing stub.
+        // 2) The bolt launcher against the SAME explicitly supplied agentDir
+        //    with a passing stub; the override must not be replaced by the
+        //    Bolt default.
         const stubPath = join(tmp, "stub-pi");
         writeStubPi(stubPath); // prints 1.10.0
         const result = launchBolt({

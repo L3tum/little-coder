@@ -495,6 +495,7 @@ describe("launcher integration", () => {
         'console.log(process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR ?? "<unset>");',
       );
       const agentDir = join(tmp, "agent");
+      /** @type {NodeJS.ProcessEnv} */
       const env = {
         ...process.env,
         LITTLE_CODER_NO_UPDATE_CHECK: "1",
@@ -1140,7 +1141,7 @@ describe.skipIf(!existsSync("/proc"))(
           while (Date.now() - t0 < 5_000) {
             if (launcher.exitCode !== null)
               throw new Error(
-                `launcher exited before the stub child appeared (code ${launcher.exitCode}, signal ${launcher.signal})`,
+                `launcher exited before the stub child appeared (code ${launcher.exitCode}, signal ${launcher.signalCode})`,
               );
             childPid = nodeChildOf(launcher.pid);
             if (childPid) break;

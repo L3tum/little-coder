@@ -60,8 +60,8 @@ jobs:
       - name: Install Playwright chromium
         run: npx playwright install --with-deps chromium
 
-      - name: Install pytest
-        run: python -m pip install --upgrade pip pytest
+      - name: Install pytest and pytest-cov
+        run: python -m pip install --upgrade pip pytest pytest-cov
 
       # Ruff is PINNED, and the pin is enforced by ruff itself: ruff.toml sets
       # `required-version`, so a version mismatch fails the step with a clear
@@ -175,8 +175,12 @@ jobs:
       - name: Web UI owner failover (real TUIs in PTYs)
         run: node scripts/webui-failover.mjs --failover
 
-      - name: Run Python tests
-        run: npm run test:py
+      # Hermetic Python coverage floor in the same invocation as the npm
+      # script. The coverage config omits test modules, the external smoke
+      # runner, and package marker files; adapter tests use local stubs rather
+      # than live Harbor/Terminal-Bench services.
+      - name: Run Python tests with coverage floor
+        run: npm run test:py -- --cov=benchmarks --cov-report=term-missing --cov-fail-under=75
 
       - name: Run typecheck
         run: npm run typecheck

@@ -3,5 +3,55 @@
   "statements": 65.4,
   "branches": 78.8,
   "functions": 80.3,
-  "_note": "Rise-only coverage floor for the full hermetic Vitest suite (`npm run test:coverage`), covering .pi/extensions, bin/, and scripts/ while excluding declaration-only .d.mts/.d.cts files. Fails CI only on DROPS below these numbers (scripts/coverage-ratchet.mjs). Measured 65.92/65.92/79.29/80.77 (lines/statements/branches/functions), 4,954 passed and 3 skipped; floors retain a ~0.5pt ordering-noise cushion. The branch floor moved from 80.30 to 78.80 only because the measured scope now accurately includes bin/scripts and removes declaration-only distortion; this is a scope re-baseline, not a waiver. Add focused tests to raise all metrics. Do not use --update blindly (it stores the exact measurement and leaves no cushion): rerun coverage, then edit the floors back down ~0.5pt. The earlier scoped baseline was 62.50/62.50/80.30/77.80."
+  "files": {
+    ".pi/extensions/finalize-warn/index.ts": {
+      "lines": 95,
+      "statements": 95,
+      "branches": 90,
+      "functions": 95
+    },
+    ".pi/extensions/compatibility/index.ts": {
+      "lines": 95,
+      "statements": 95,
+      "branches": 85,
+      "functions": 95
+    },
+    ".pi/extensions/output-parser/index.ts": {
+      "lines": 95,
+      "statements": 95,
+      "branches": 90,
+      "functions": 95
+    },
+    ".pi/extensions/subprocess/index.ts": {
+      "lines": 95,
+      "statements": 95,
+      "branches": 90,
+      "functions": 95
+    },
+    ".pi/extensions/_shared/subprocess.ts": {
+      "lines": 85,
+      "statements": 85,
+      "branches": 70,
+      "functions": 80
+    },
+    ".pi/extensions/_shared/subprocess-preload.mjs": {
+      "lines": 95,
+      "statements": 95,
+      "branches": 95,
+      "functions": 95
+    },
+    ".pi/extensions/pi-insights/cache.ts": {
+      "lines": 95,
+      "statements": 95,
+      "branches": 90,
+      "functions": 95
+    },
+    ".pi/extensions/pi-insights/server.ts": {
+      "lines": 95,
+      "statements": 95,
+      "branches": 95,
+      "functions": 95
+    }
+  },
+  "_note": "Rise-only aggregate and per-file coverage floor for the full hermetic Vitest suite (`npm run test:coverage`), covering .pi/extensions, bin/, and scripts/ while excluding declaration-only .d.mts/.d.cts files. Fails CI only on DROPS below these numbers (scripts/coverage-ratchet.mjs). Measured 72.76/72.76/78.95/81.75 (lines/statements/branches/functions), 5,088 passed and 3 skipped; aggregate floors are retained while the new per-file floors enforce the critical composition roots. The branch floor moved from 80.30 to 78.80 only because the measured scope now accurately includes bin/scripts and removes declaration-only distortion; this is a scope re-baseline, not a waiver. The files map enforces critical composition-root floors and rejects missing summary entries. Add focused tests to raise all metrics. Do not use --update blindly (it stores the exact measurement and leaves no cushion): rerun coverage, then edit the floors back down ~0.5pt. The earlier scoped baseline was 62.50/62.50/80.30/77.80."
 }

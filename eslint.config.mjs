@@ -8,9 +8,16 @@ import tseslint from "typescript-eslint";
 // installs it transitively) and this repo does not add dependencies to turn a
 // gate on, so the same set is derived from the installed core instead.
 import { builtinRules } from "eslint/use-at-your-own-risk";
-// Extension-import boundary rules (policy in the plugin header; the mirror
-// mechanical gate is .pi/extensions/_shared/extension-imports.test.ts).
-import extensionImports from "./.pi/extensions/_shared/eslint-plugin-extension-imports.mjs";
+// Extension-import boundary rules and canonical policy metadata. The mirror
+// mechanical gate imports the same constants from this plugin.
+import extensionImports, {
+  ALLOWED_EDGES,
+  SOURCE_EXTENSIONS,
+} from "./.pi/extensions/_shared/eslint-plugin-extension-imports.mjs";
+
+const extensionImportFiles = SOURCE_EXTENSIONS.map(
+  (extension) => `.pi/extensions/**/*.${extension}`,
+);
 
 // ---------------------------------------------------------------------------
 // Plain-JS recommended tier (review M-2): rule set + environment globals.
@@ -40,21 +47,15 @@ if (Object.keys(eslintRecommendedRules).length < 40) {
   );
 }
 
-// Two documented narrowings of the recommended set, both for repo-wide idioms
-// that the rules misread (measured, not assumed: 13 + 14 findings, every one of
-// them the idiom, in live code and in files this tier must not rewrite):
-//  • no-useless-assignment — flags the defensive `let x = <fallback>;
-//    try { x = risky(); } catch { x = <fallback>; }` shape used across the
-//    web-UI/.mjs tier and bin/ (webui-dir-policy, webui-state, server.mjs,
-//    little-coder.mjs, workflows-e2e, …). The initializer is unreachable but
-//    intentional; deleting it is 13 behaviour-free edits across other people's
-//    WIP, so the rule is off rather than the code churned.
-//  • no-empty — kept ON for blocks (an empty if/loop is a bug), relaxed for
-//    `catch {}`, the repo's "best-effort cleanup, ignore the error" idiom in
-//    the scripts/*-e2e.mjs finally-blocks.
+// Intentional narrowing: no-useless-assignment stays off for the defensive
+// `let x = <fallback>; try { x = risky(); } catch { x = <fallback>; }` shape
+// used across the web-UI/.mjs tier and bin/. The initializer is unreachable
+// but intentional; do not remove this exception while tightening diagnostics.
+// no-empty remains enabled for blocks and catches. Only the script E2E and
+// patch-recovery files get the scoped allowEmptyCatch exception below.
 const jsRecommendedRules = {
   ...eslintRecommendedRules,
-  "no-empty": ["error", { allowEmptyCatch: true }],
+  "no-empty": "error",
   "no-useless-assignment": "off",
 };
 
@@ -209,8 +210,9 @@ export default tseslint.config(
       },
     },
     rules: {
-      // Allow console (used in extensions for logging)
-      "no-console": "off",
+      // Keep warning/error diagnostics; extension logging gets a scoped debug
+      // allowance below, while log/info calls remain deliberate.
+      "no-console": ["error", { allow: ["warn", "error"] }],
       // TypeScript-specific overrides
       // no-explicit-any and ban-ts-comment are error: the historical 203-
       // warning budget (201 pre-existing anys + 2 unused vars) is fully
@@ -239,7 +241,7 @@ export default tseslint.config(
     },
     rules: {
       "no-unused-vars": "error",
-      "no-console": "off",
+      "no-console": ["error", { allow: ["warn", "error"] }],
       "prefer-const": "error",
       eqeqeq: ["error", "always"],
     },
@@ -262,6 +264,28 @@ export default tseslint.config(
       "@typescript-eslint/no-explicit-any": "off",
       "@typescript-eslint/no-unused-vars": "warn",
       "@typescript-eslint/no-require-imports": "off",
+    },
+  },
+
+  // Extensions use console.debug for optional diagnostics. Allow that method
+  // only in extension sources; the test exception below still wins for tests.
+  {
+    files: extensionImportFiles,
+    rules: {
+      "no-console": ["error", { allow: ["warn", "error", "debug"] }],
+    },
+  },
+  // Console output is intentional in launchers, scripts, and tests. Scope
+  // those exceptions instead of disabling no-console for every source file.
+  {
+    files: ["bin/**", "scripts/**", "**/*.test.*", "**/__tests__/**"],
+    rules: { "no-console": "off" },
+  },
+  {
+    // away/index.ts intentionally writes user-facing output with console.log.
+    files: [".pi/extensions/away/index.ts"],
+    rules: {
+      "no-console": ["error", { allow: ["warn", "error", "debug", "log"] }],
     },
   },
 
@@ -315,49 +339,30 @@ export default tseslint.config(
     languageOptions: { globals: browserGlobals },
     rules: jsRecommendedRules,
   },
-  // ── Extension-import boundary (one-time wiring from the plugin header) ──
-  // Same edge policy as _shared/extension-imports.test.ts, now also enforced
-  // at lint time: a production file in one extension must not import another
-  // extension's directory; shared code belongs in _shared/ leaves, services
-  // in documented barrels. Test files (*.test.*, __tests__/) match the
-  // `files` scope but are exempted INSIDE both rules, so tests may still
-  // white-box / vi.mock neighbouring extensions.
-  //
-  // `allow` mirrors the ALLOWED_EDGES seam list in that test:
-  //  - "subagent/api": the subagent service barrel;
-  //  - "powerline-footer-unified/welcome": branding/index.ts's vendored
-  //    footer-fork welcome header (the single sanctioned branding edge).
   {
-    files: [
-      ".pi/extensions/**/*.ts",
-      ".pi/extensions/**/*.mts",
-      ".pi/extensions/**/*.mjs",
-    ],
+    // The scripts' best-effort cleanup idiom intentionally uses empty catches
+    // in E2E finally-blocks and patch recovery. Keep that relaxation scoped to
+    // those scripts; extension and launcher JavaScript must not silently drop it.
+    files: ["scripts/**/*-e2e.mjs", "scripts/patch-node-modules.mjs"],
+    rules: { "no-empty": ["error", { allowEmptyCatch: true }] },
+  },
+  // ── Extension-import boundary ─────────────────────────────────────────────
+  // Same edge policy as _shared/extension-imports.test.ts. SOURCE_EXTENSIONS
+  // drives both the file globs and the scanner, including plain JS, CommonJS,
+  // and CommonJS TypeScript sources. Test files (*.test.*, __tests__/) match
+  // the scope but are exempted INSIDE both rules.
+  //
+  // ALLOWED_EDGES is the single exact exception list shared with the test;
+  // there is no separate service-barrel or upward-edge grandfather list.
+  {
+    files: extensionImportFiles,
     plugins: { "extension-imports": extensionImports },
     rules: {
       "extension-imports/no-cross-extension-import": [
         "error",
-        { allow: ["subagent/api", "powerline-footer-unified/welcome"] },
+        { allow: ALLOWED_EDGES },
       ],
-      // Per the plugin header: "warn" until the known upward edges are gone,
-      // then "error". `npm run lint` runs --max-warnings=0, so a NEW upward
-      // edge still fails the gate; the three known ones are grandfathered by
-      // the block below. Shrink that block in lockstep with
-      // KNOWN_UPWARD_EDGES in _shared/extension-imports.test.ts, then flip
-      // this to "error".
-      "extension-imports/shared-no-extension-import": "warn",
-    },
-  },
-  {
-    // Grandfathered _shared -> extension upward edges (tracked for removal;
-    // do NOT add files here — fixing an edge means deleting its line).
-    files: [
-      ".pi/extensions/_shared/mode-prompts.ts",
-      ".pi/extensions/_shared/skill-catalog.ts",
-      ".pi/extensions/_shared/pipeline-progress.ts",
-    ],
-    rules: {
-      "extension-imports/shared-no-extension-import": "off",
+      "extension-imports/shared-no-extension-import": "error",
     },
   },
 );

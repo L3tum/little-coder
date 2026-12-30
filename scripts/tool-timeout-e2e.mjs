@@ -184,8 +184,12 @@ async function startMockModel(callId) {
       res.end();
     });
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  return { server, port: server.address().port, count: () => requestCount };
+  await new Promise((r) => server.listen(0, "127.0.0.1", () => r()));
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("mock model server did not bind a TCP port");
+  }
+  return { server, port: address.port, count: () => requestCount };
 }
 
 // ── RPC client (newline-delimited JSON, same as the other E2E scripts) ───

@@ -21,5 +21,18 @@
     // Needed by .mjs files that import sibling .ts modules (subprocess-preload).
     "allowImportingTsExtensions": true
   },
-  "include": [".pi/extensions/_shared/*.mjs", ".pi/extensions/webui/*.mjs"]
+  "include": [
+    "bin/**/*.js",
+    "bin/**/*.mjs",
+    "bin/**/*.cjs",
+    "bin/**/*.d.mts",
+    "scripts/**/*.js",
+    "scripts/**/*.mjs",
+    "scripts/**/*.cjs",
+    "scripts/**/*.d.ts",
+    ".pi/extensions/**/*.js",
+    ".pi/extensions/**/*.mjs",
+    ".pi/extensions/**/*.cjs",
+    ".pi/extensions/**/*.d.mts"
+  ]
 }

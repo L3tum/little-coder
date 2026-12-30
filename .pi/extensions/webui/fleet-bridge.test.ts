@@ -13,6 +13,7 @@ import {
   createSessionTailers,
   type SessionTailerHandle,
 } from "./fleet-bridge.mjs";
+import { until as sharedUntil } from "../../../scripts/_lib/test-helpers.ts";
 
 const tmpRoots: string[] = [];
 let dir: string;
@@ -28,12 +29,11 @@ async function until(
   timeoutMs = 2000,
   what = "condition",
 ): Promise<void> {
-  const start = Date.now();
-  while (!pred()) {
-    if (Date.now() - start > timeoutMs)
-      throw new Error(`timed out waiting for ${what}`);
-    await sleep(25);
-  }
+  return sharedUntil(what, pred, {
+    timeoutMs,
+    intervalMs: 25,
+    timeoutMessage: (what) => `timed out waiting for ${what}`,
+  });
 }
 
 function entry(id: string, extra: Record<string, unknown> = {}) {

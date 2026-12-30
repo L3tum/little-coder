@@ -12,7 +12,7 @@ import {
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   PATCHES,
@@ -161,6 +161,30 @@ describe("vendored pi runtime chunk synchronization", () => {
       expect(result.state).toBe("applied");
       expect(readFileSync(h.target, "utf8")).toBe(vendored);
       expect(syncPiBundleChunk(h.dir).state).toBe("no-op");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("refuses to synchronize through a symlinked chunks directory", () => {
+    const pristine = chunk("export const upstream = true;");
+    const vendored = chunk("export const formattedVendor = true;");
+    const h = fixture(pristine, vendored);
+    try {
+      const outside = join(h.dir, "outside-chunks");
+      mkdirSync(outside, { recursive: true });
+      const outsideTarget = join(outside, chunkName);
+      writeFileSync(outsideTarget, pristine);
+      const chunksDir = dirname(h.target);
+      rmSync(chunksDir, { recursive: true });
+      symlinkSync(outside, chunksDir, "dir");
+
+      const result = syncPiBundleChunk(h.dir, {
+        upstreamSha256: hash(pristine),
+        legacyPatchedSha256: hash("different legacy input"),
+      });
+      expect(result.state).toBe("failed");
+      expect(readFileSync(outsideTarget, "utf8")).toBe(pristine);
     } finally {
       h.cleanup();
     }

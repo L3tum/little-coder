@@ -1,0 +1,12 @@
+[run]
+source = benchmarks
+data_file = coverage/.python-coverage
+omit =
+    benchmarks/test_*.py
+    benchmarks/gaia_pilot.py
+    benchmarks/smoke.py
+    benchmarks/harbor_adapter/__init__.py
+    benchmarks/tb_adapter/__init__.py
+
+[report]
+show_missing = True

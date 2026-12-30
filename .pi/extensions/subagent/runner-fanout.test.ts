@@ -20,7 +20,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { mapConcurrent, runAgent } from "../_shared/delegation/runner.js";
 import type { SingleResult } from "../_shared/delegation/types.js";
-import { until } from "../_shared/until.ts";
+import { until } from "../../../scripts/_lib/test-helpers.ts";
 import {
   acquireSlot,
   releaseSlot,

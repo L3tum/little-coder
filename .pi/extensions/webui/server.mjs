@@ -49,7 +49,7 @@ import { createServer } from "node:http";
 import { pbkdf2, randomBytes, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { dirname, join, normalize } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   expandHome,
@@ -58,20 +58,7 @@ import {
   isCredentialRecord, // shared v2 credential-record validator (webui-state.mjs; also used by commands.ts)
   queueOp,
   readWebUiState,
-  webUiStatePath,
 } from "../_shared/webui-state.mjs";
-import {
-  concurrencyStatePath,
-  degradedPids,
-  pidAlive,
-} from "../_shared/concurrency.mjs";
-import { lostPendingPromptsAsync } from "../_shared/pending-prompt-outbox.mjs";
-// Per-session dangerous-scope call flags (see _shared/dangerous-calls.mjs):
-// every dangerous-scope bash invocation — approved, auto-allowed, or
-// denied — marks its session; the fleet view renders a per-member ⚠ badge
-// from the same store the TUI footer reads. Async list = the same
-// non-blocking owner probe as the lost-prompts path below.
-import { listDangerousCallsAsync } from "../_shared/dangerous-calls.mjs";
 import { tailWindowEntries } from "../_shared/entry-stream.mjs";
 import { createSessionTailers } from "./fleet-bridge.mjs";
 import {
@@ -93,6 +80,37 @@ import {
   resolveLittleCoderSettings,
 } from "../_shared/little-coder-settings.mjs";
 import { isProjectTrustedFailClosed } from "../_shared/project-trust.mjs";
+import {
+  AUTH_FAIL_LIMIT,
+  AUTH_FAIL_WINDOW_MS,
+  __getWebUiAuthThrottleRegistry,
+  createAuthThrottle,
+  resetWebUiAuthThrottles,
+  sanitizeErrorMessage,
+} from "./server-auth.mjs";
+import { buildFleetSnapshot } from "./server-fleet.mjs";
+import { createSseRegistry } from "./server-sse.mjs";
+import { buildOpRegistry } from "./server-ops.mjs";
+import { createStaticHandler } from "./server-static.mjs";
+import {
+  deadMemberSessionFile,
+  TAIL_HISTORY_LIMIT,
+  TAIL_REPLAY_BYTES,
+} from "./server-tail.mjs";
+export { TAIL_HISTORY_LIMIT } from "./server-tail.mjs";
+
+// Preserve server.mjs as the public composition-root/barrel API while the
+// focused auth, fleet-snapshot, and SSE leaves own their implementations.
+export {
+  AUTH_FAIL_LIMIT,
+  AUTH_FAIL_WINDOW_MS,
+  __getWebUiAuthThrottleRegistry,
+  buildFleetSnapshot,
+  createAuthThrottle,
+  createSseRegistry,
+  resetWebUiAuthThrottles,
+  sanitizeErrorMessage,
+};
 
 const WWW_DIR = join(dirname(fileURLToPath(import.meta.url)), "www");
 
@@ -117,25 +135,6 @@ const pbkdf2Async = promisify(pbkdf2);
  * @returns {Extract<T, { ok: false }>}
  */
 const asFailure = (v) => /** @type {Extract<T, { ok: false }>} */ (v);
-
-const CONTENT_TYPES = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-};
-/**
- * L7: strict Content-Security-Policy for the whole static surface (index.html
- * + app.js + esc.js + style.css — all external, NO inline scripts or inline
- * event handlers; verified against www/index.html and app.js). `frame-ancestors
- * 'none'` keeps the existing B1 anti-framing posture (stronger than the
- * 'self' alternative in the review note, paired with X-Frame-Options: DENY).
- * All fetches (fetch/EventSource) are same-origin → `connect-src 'self'`.
- */
-const CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; " +
-  "connect-src 'self'; img-src 'self' data:; object-src 'none'; " +
-  "base-uri 'self'; frame-ancestors 'none'";
 
 /** Fleet snapshot polling interval (ms) — the ≤1 Hz fan-out cadence. */
 export const DEFAULT_FLEET_POLL_MS = 1000;
@@ -171,40 +170,6 @@ const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const SESSIONS_MAX = 1000;
 /** Session cookie name (Path=/; HttpOnly; SameSite=Lax — see mint). */
 const SESSION_COOKIE = "webui_session";
-
-/**
- * Client-facing error sanitizer: absolute path-like tokens are replaced by
- * a single opaque `<path>` marker, whitespace collapsed, length capped —
- * local filesystem layout never leaks to the browser.
- *
- * Contract (L5): any path-like token → `<path>`, with NO recognizable
- * fragment left behind — not a spaced directory ("My Projects") and not the
- * filename. A path is an optional Windows drive letter, then 2+ slash- OR
- * backslash-separated segments; each segment may contain INTERNAL spaces
- * (a segment is one or more word chunks joined by spaces, e.g. `My Projects`),
- * so the whole run — leading separator through the last segment, spaces
- * included — is masked as one unit. Segment chars may be `=`, `+`, `@` and
- * non-ASCII (npm scoped `@scope/pkg+dep` deps, unicode dir names). Over-
- * masking an innocuous trailing word is safe (a sanitizer that masks too
- * much never leaks); under-masking is not, hence the whole-run mask.
- *
- * @param {string} msg the raw error message
- * @param {number} [maxLen] optional length cap applied AFTER masking
- *   (default 300). The plain error paths use the default; `safeOp` callers
- *   pass 2000 for child spawn/resume (the stderr tail must fit), and the
- *   `children` op passes the tail's own length (mask without extra
- *   truncation — the manager already caps it at STDERR_TAIL_MAX).
- */
-export function sanitizeErrorMessage(msg, maxLen = 300) {
-  return msg
-    .replace(
-      /(?:[A-Za-z]:)?(?:[\\/](?:[A-Za-z0-9._=@+\u00C0-\uFFFF-]+(?:[ \t]+[A-Za-z0-9._=@+\u00C0-\uFFFF-]+)*)){2,}/g,
-      "<path>",
-    )
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxLen);
-}
 
 /**
  * Per-key usage errors for ops with missing/blank arguments. Each key gets
@@ -340,433 +305,6 @@ const CHILD_OPS = {
 };
 
 /**
- * One fleet snapshot: the live owner, live members (dead pids filtered)
- * with `slotHeld`/`slotDegraded`/instance `token` merged from the
- * concurrency file, and `lostPrompts` — the pending-prompt outbox entries
- * whose owner is gone (dead OR recycled pid).
- * @typedef {{
- *   owner: { pid: number, [k: string]: unknown } | null,
- *   members: Array<{
- *     pid: number,
- *     startedAt: unknown,
- *     cwd: unknown,
- *     sessionFile: string | null,
- *     sessionName: string | null,
- *     mode: unknown,
- *     parentPid: unknown,
- *     subagent: boolean,
- *     slotHeld: boolean,
- *     slotDegraded: boolean,
- *     token: string
- *   }>,
- *   lostPrompts: Array<{
- *     pid: number,
- *     sessionFile: string | null,
- *     submittedAt: string,
- *     prompt: string
- *   }>,
- *   dangerous: Array<{
- *     sessionId: string,
- *     pid: number,
- *     count: number,
- *     lastCommand: string,
- *     lastDecision: string,
- *     lastSeen: string
- *   }>
- * }} FleetSnapshot
- */
-
-/**
- * Build the current fleet snapshot for `fleet.update`: the live owner +
- * live members (dead pids filtered) with `slotHeld` merged in from the
- * concurrency file (running/idle display — read-only, no separate state
- * channel), plus `lostPrompts` — the pending-prompt outbox entries whose
- * owner is GONE (dead pid OR recycled pid — the non-blocking probe;
- * plans/pending-prompt-outbox.md): prompts that were queued for a
- * concurrency slot when their process crashed and have not been recovered
- * yet (the fleet view is the operator path; the TUI session_start handler
- * owns restore-to-editor). Read once per snapshot, like the other state
- * files. ASYNC (the lost-prompts verdict is the non-blocking probe); never
- * rejects (every failure degrades — liveness-only lost set, members/owner
- * intact).
- * @returns {Promise<FleetSnapshot>}
- */
-export async function buildFleetSnapshot() {
-  const state = readWebUiState();
-  const owner = state && state.owner ? { ...state.owner } : null;
-  // Read each state file ONCE per snapshot, not once per member: N members
-  // must not mean N reads+parses of the concurrency file.
-  const holding = slotsHolding();
-  const degraded = degradedPids();
-  const members = (state ? state.members : [])
-    .filter((m) => pidAlive(m.pid))
-    .map((m) => ({
-      pid: m.pid,
-      startedAt: m.startedAt,
-      cwd: m.cwd,
-      sessionFile: m.sessionFile ?? null,
-      sessionName: m.sessionName ?? null,
-      mode: m.mode,
-      parentPid: m.parentPid,
-      // Subagent flag (UI grouping under the parent's screen): pass
-      // through the stored boolean only (the store keeps it as literal
-      // true; absent for TUI/web-rpc members).
-      subagent: m.subagent === true,
-      slotHeld: holding.has(m.pid),
-      // Degraded-run marker: this process ran (or is running) at least one
-      // request WITHOUT a slot (queue-wait timeout / state failure). The
-      // fleet view flags it "uncounted" instead of showing it misleadingly
-      // idle while such a run is in flight. Reaped by pid liveness.
-      slotDegraded: degraded.has(m.pid),
-      // Per-process instance token (pid-recycling defense): carried in the
-      // snapshot so the ops/tail handlers validate against it under the
-      // shared lock at delivery time (the browser never sends it). It rides
-      // the fleet.update frame too — harmless: the browser is loopback-only
-      // and any local process can already read the state file.
-      token: m.token,
-    }));
-  // Lost-while-queued prompts (gone owner pids — dead OR recycled — the
-  // crash-recovery set). One shared read + one NON-BLOCKING verdict pass
-  // per snapshot (the probe is memoized / in-flight-deduped process-wide:
-  // at most one ps per distinct crashed owner per second); the fleet view
-  // renders it as its own section so an operator can see/re-copy a lost
-  // prompt even when no TUI reopens the crashed session. Live-owner
-  // entries are excluded (the owner is still holding them in preflight —
-  // not lost).
-  const lostPrompts = (await lostPendingPromptsAsync()).map((e) => ({
-    pid: e.pid,
-    sessionFile: e.sessionFile,
-    submittedAt: e.submittedAt,
-    prompt: e.prompt,
-  }));
-  // Dangerous-scope flags (whatever the outcome): one record per session
-  // that ran a dangerous-scope bash command this window (dead/aged ones
-  // reaped by the same async probe pass). The browser keys these to
-  // member cards by pid for the ⚠ badge.
-  const dangerous = (await listDangerousCallsAsync()).map((r) => ({
-    sessionId: r.sessionId,
-    pid: r.pid,
-    count: r.count,
-    lastCommand: r.lastCommand,
-    lastDecision: r.lastDecision,
-    lastSeen: r.lastSeen,
-  }));
-  return { owner, members, lostPrompts, dangerous };
-}
-
-/** Pids currently holding a concurrency slot (never throws). */
-function slotsHolding() {
-  const out = new Set();
-  try {
-    const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
-    if (doc && Array.isArray(doc.slots)) {
-      for (const s of doc.slots) {
-        if (s && typeof s === "object" && pidAlive(s.pid)) out.add(s.pid);
-      }
-    }
-  } catch {
-    // no concurrency file / malformed → nobody marked running
-  }
-  return out;
-}
-
-/** Bounded entry history the tail reply carries (plan §3.5). */
-export const TAIL_HISTORY_LIMIT = 200;
-/**
- * Bounded read window for the ONE-SHOT dead-member replay (a late tail
- * re-attach after the member closed) — mirrors fleet-bridge's 512 KB
- * tail window: only the LAST ≤512 KB of the (frozen) session file is
- * ever read, never the whole file.
- */
-const TAIL_REPLAY_BYTES = 512 * 1024;
-
-/**
- * The sessionFile of a RECENTLY DEAD fleet member (raw state read).
- * readWebUiState() normalizes (reaps) dead pids out of the snapshot, so a
- * late tail re-attach after child close must look at the RAW file: a
- * closed member's entry lingers there until any live member's next tick
- * reaps it. Returns null when no raw member entry with that pid carries
- * a sessionFile. Never throws.
- * @param {number} pid
- * @returns {string | null}
- */
-function deadMemberSessionFile(pid) {
-  try {
-    const raw = JSON.parse(readFileSync(webUiStatePath(), "utf-8"));
-    const members = Array.isArray(raw?.members) ? raw.members : [];
-    const m = members.find((x) => x && x.pid === pid);
-    return m && typeof m.sessionFile === "string" ? m.sessionFile : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * SSE connection tracked by the backpressure registry.
- *
- * @typedef {{
- *   res: import("node:http").ServerResponse,
- *   pending: number,
- *   dropped: boolean
- * }} SseConn
- */
-
-/**
- * SSE backpressure registry: tracks per-connection pending bytes and drops
- * consumers that buffer beyond `maxBufferedBytes`.
- *
- * Rationale: loopback-only dashboard; the browser's EventSource
- * auto-reconnects and the client re-fetches full state on reconnect, so
- * dropping a stalled consumer is safe and self-healing.
- *
- * @param {{ maxBufferedBytes?: number }} [opts]
- * @returns {{
- *   add: (res: import("node:http").ServerResponse) => SseConn,
- *   send: (conn: SseConn, text: string) => void,
- *   remove: (conn: SseConn) => void,
- *   closeAll: () => void,
- *   size: () => number,
- *   conns: Set<SseConn>
- * }}
- */
-export function createSseRegistry({ maxBufferedBytes = 1_048_576 } = {}) {
-  /** @type {Set<SseConn>} */
-  const conns = new Set();
-
-  /**
-   * @param {import("node:http").ServerResponse} res
-   * @returns {SseConn}
-   */
-  function add(res) {
-    /** @type {SseConn} */
-    const conn = { res, pending: 0, dropped: false };
-    res.on("drain", () => {
-      conn.pending = 0;
-    });
-    conns.add(conn);
-    return conn;
-  }
-
-  /**
-   * @param {SseConn} conn
-   * @param {string} text
-   */
-  function send(conn, text) {
-    if (conn.dropped) return;
-    try {
-      const ok = conn.res.write(text);
-      if (ok === false) {
-        conn.pending += Buffer.byteLength(text);
-        if (conn.pending > maxBufferedBytes) drop(conn);
-      }
-    } catch {
-      // write error (socket destroyed) — the req "close" handler cleans up
-    }
-  }
-
-  /** @param {SseConn} conn */
-  function drop(conn) {
-    conn.dropped = true;
-    remove(conn);
-    try {
-      conn.res.end();
-    } catch {
-      // already closed
-    }
-  }
-
-  /** @param {SseConn} conn */
-  function remove(conn) {
-    conns.delete(conn);
-  }
-
-  /** Drop all tracked connections. */
-  function closeAll() {
-    for (const conn of [...conns]) drop(conn);
-  }
-
-  /** @returns {number} */
-  function size() {
-    return conns.size;
-  }
-
-  return { add, send, remove, closeAll, size, conns };
-}
-
-/**
- * Failed-auth allowance per peer before lockout, and the fixed window the
- * failure streak is measured in. 8 free guesses per minute per peer is far
- * beyond a legitimate user's typo rate (the dashboard remembers the
- * password for the tab) while bounding BOTH the credential-brute-force
- * rate and — more importantly pre-async-KDF — the per-window KDF work an
- * attacker can force the server to do.
- */
-export const AUTH_FAIL_LIMIT = 8;
-export const AUTH_FAIL_WINDOW_MS = 60_000;
-/** Cap on simultaneously tracked peers: bounded memory under a flood. */
-const AUTH_THROTTLE_MAX_PEERS = 4096;
-
-/**
- * Side-table key for the SHARED throttle registry (repo idiom: see
- * `__littleCoderSubprocessRegistry` in _shared/subprocess.ts and
- * `__littleCoderSessionOutlineCache` in _shared/session-history.ts). jiti
- * gives every importing extension its OWN instance of this module, so a
- * module-scope Set would be invisible to a reset reached through a
- * different module copy — the registry lives on globalThis and every
- * instance shares it. Shape: `Set<AuthThrottleInstance>`.
- */
-const AUTH_THROTTLE_REGISTRY_KEY = "__littleCoderWebUiAuthThrottles";
-
-/**
- * The throttle instance shape returned by createAuthThrottle (also the
- * element type of the shared registry).
- * @typedef {{
- *   isThrottled: (peer: string) => boolean,
- *   recordFailure: (peer: string) => void,
- *   clear: (peer: string) => void,
- *   reset: () => void,
- * }} AuthThrottleInstance
- */
-
-/** Lazily seed + fetch the shared throttle registry (globalThis side table). */
-/** @returns {Set<AuthThrottleInstance>} */
-function authThrottleRegistry() {
-  const g = /** @type {Record<string, unknown>} */ (globalThis);
-  if (!(g[AUTH_THROTTLE_REGISTRY_KEY] instanceof Set)) {
-    g[AUTH_THROTTLE_REGISTRY_KEY] = new Set();
-  }
-  return /** @type {Set<AuthThrottleInstance>} */ (
-    g[AUTH_THROTTLE_REGISTRY_KEY]
-  );
-}
-
-/**
- * Test hook: the shared throttle registry itself — the identical Set
- * stored on `globalThis.__littleCoderWebUiAuthThrottles` (seed/assert the
- * dedup; same convention as `__getSubprocessRegistry`).
- * @returns {Set<AuthThrottleInstance>}
- */
-export function __getWebUiAuthThrottleRegistry() {
-  return authThrottleRegistry();
-}
-
-/**
- * Test seam: wipe the streak state of EVERY throttle created by ANY module
- * instance of this file, so each test starts with a fresh (un-throttled)
- * peer budget. The lockout itself keeps standard semantics — the CORRECT
- * password does NOT bypass an active lockout — so the legitimate way for
- * a test to start clean is this reset, never an auth-path bypass: nothing
- * in the request path ever calls it.
- */
-export function resetWebUiAuthThrottles() {
-  for (const t of authThrottleRegistry()) {
-    try {
-      t.reset();
-    } catch {
-      // a foreign Set member installed under our key must not break the
-      // sweep (defensive: the registry is a globalThis side table)
-    }
-  }
-}
-
-/**
- * Per-peer failed-auth throttle: a fixed-window count-then-lockout.
- *
- * Granularity + trust: keyed by the SOCKET PEER address the kernel
- * accepted, never a request header — same reasoning as originAllowed
- * (DNS rebinding): X-Forwarded-For / Host / any in-band value is
- * attacker-chosen bytes, and there is no trusted proxy in front of this
- * server; the TCP peer address is the only non-forgeable connection
- * identity (full source spoofing cannot complete a TCP handshake). On the
- * loopback bind EVERY peer is 127.0.0.1, so the throttle degrades to
- * per-server there — accepted: the loopback threat is one local user,
- * and the lockout is short (window expiry, or ANY successful auth clears
- * the streak). On the password-gated 0.0.0.0 bind the per-IP granularity
- * is what keeps one flooded address from locking out the rest of the LAN.
- *
- * Semantics: `recordFailure` starts/extends a streak; once the streak
- * reaches `limit`, `isThrottled` is true until `windowMs` after the
- * streak's FIRST failure (fixed window — an attacker who keeps trying
- * does NOT slide their own lockout). After expiry the peer gets a fresh
- * `limit`-attempt budget, so worst-case forced KDF work is
- * `limit × windowMs` — bounded. `clear` (a successful auth) wipes the
- * streak: legitimate use never accumulates lockout.
- *
- * Injectable `now` keeps tests hermetic (no real sleeps); production uses
- * Date.now.
- *
- * @param {{limit?: number, windowMs?: number, maxPeers?: number, now?: () => number}} [opts]
- */
-export function createAuthThrottle(opts = {}) {
-  const limit =
-    typeof opts.limit === "number" && opts.limit > 0
-      ? opts.limit
-      : AUTH_FAIL_LIMIT;
-  const windowMs =
-    typeof opts.windowMs === "number" && opts.windowMs > 0
-      ? opts.windowMs
-      : AUTH_FAIL_WINDOW_MS;
-  const maxPeers =
-    typeof opts.maxPeers === "number" && opts.maxPeers > 0
-      ? opts.maxPeers
-      : AUTH_THROTTLE_MAX_PEERS;
-  const now = typeof opts.now === "function" ? opts.now : () => Date.now();
-  /** @type {Map<string, {count: number, windowStart: number}>} */
-  const streaks = new Map();
-
-  function isThrottled(peer) {
-    const e = streaks.get(peer);
-    if (!e) return false;
-    if (now() - e.windowStart > windowMs) {
-      streaks.delete(peer); // stale streak: freed, and reaped on touch
-      return false;
-    }
-    return e.count >= limit;
-  }
-
-  function recordFailure(peer) {
-    const t = now();
-    const e = streaks.get(peer);
-    if (!e || t - e.windowStart > windowMs) {
-      streaks.set(peer, { count: 1, windowStart: t });
-    } else {
-      e.count += 1;
-    }
-    if (streaks.size > maxPeers) {
-      // Evict the OLDEST streak (the nearest to expiring anyway): a flood
-      // of distinct peers must not grow this Map without bound. Dropping
-      // an entry only ever frees a peer whose window was nearly over.
-      let oldestKey = null;
-      let oldest = Infinity;
-      for (const [k, v] of streaks) {
-        if (v.windowStart < oldest) {
-          oldest = v.windowStart;
-          oldestKey = k;
-        }
-      }
-      if (oldestKey !== null) streaks.delete(oldestKey);
-    }
-  }
-
-  function clear(peer) {
-    streaks.delete(peer);
-  }
-
-  /** Wipe ALL tracked peers (test seam — see resetWebUiAuthThrottles). */
-  function reset() {
-    streaks.clear();
-  }
-
-  /** @type {AuthThrottleInstance} */
-  const throttle = { isThrottled, recordFailure, clear, reset };
-  // Register on the SHARED side table so resetWebUiAuthThrottles reaches
-  // this instance even when it was created through a different module copy
-  // of this file (jiti per-extension instances — see the registry key).
-  authThrottleRegistry().add(throttle);
-  return throttle;
-}
-
-/**
  * Start the web-UI server. Resolves to the handle once the port is bound;
  * REJECTS with the listen error (EADDRINUSE included) — the caller (index.ts)
  * must treat a failed bind as "not claiming ownership". Bind host: 127.0.0.1
@@ -787,6 +325,7 @@ export function startWebUiServer(opts = {}) {
   // callback, read by originAllowed().
   let actualPort = port;
   const staticDir = opts.staticDir ?? WWW_DIR;
+  const serveStatic = createStaticHandler(staticDir);
   const pollMs =
     typeof opts.pollMs === "number" && opts.pollMs > 0
       ? opts.pollMs
@@ -1668,87 +1207,6 @@ export function startWebUiServer(opts = {}) {
     for (const conn of registry.conns) registry.send(conn, text);
   }
 
-  /**
-   * Strong-compare the request's `If-None-Match` against `etag` (P4).
-   * Handles the `*` wildcard and comma-separated lists (a client may send
-   * several candidate tags); a `W/` weak prefix is tolerated (we emit strong
-   * tags, so this only ever loosens toward a safe 304). Returns true when
-   * the entity is unchanged and a 304 (empty body) may be sent.
-   * @param {string} inm If-None-Match header value
-   * @param {string} etag the strong ETag of the current entity
-   */
-  function etagMatches(inm, etag) {
-    if (inm === "*") return true;
-    for (const raw of inm.split(",")) {
-      let t = raw.trim();
-      if (t.startsWith("W/")) t = t.slice(2);
-      if (t === etag) return true;
-    }
-    return false;
-  }
-
-  function serveStatic(res, req, pathname) {
-    const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-    // Static allow-list: only known www/ filenames, no traversal.
-    const safe = normalize(rel);
-    if (safe !== rel || safe.includes("..") || !CONTENT_TYPES[extOf(safe)]) {
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("not found");
-      return;
-    }
-    const file = join(staticDir, safe);
-    let st;
-    try {
-      st = statSync(file);
-    } catch {
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("not found");
-      return;
-    }
-    // P4: strong opaque ETag from (mtimeMs, size, ctimeMs, ino) — no hashing,
-    // no content read on a cache hit. ctime/inode also change for a same-size
-    // rewrite with a restored mtime (or a file replacement). `Cache-Control:
-    // no-cache` forces revalidation via If-None-Match: never serves a stale
-    // dashboard after an update, but an unchanged file is a 304 (no full
-    // retransfer).
-    const etag = `"${st.mtimeMs}-${st.size}-${st.ctimeMs}-${st.ino}"`;
-    const inm = req.headers["if-none-match"];
-    if (typeof inm === "string" && inm.length > 0 && etagMatches(inm, etag)) {
-      res.writeHead(304, {
-        ETag: etag,
-        "Cache-Control": "no-cache",
-        "Content-Security-Policy": CSP,
-        "X-Frame-Options": "DENY",
-      });
-      res.end();
-      return;
-    }
-    let body;
-    try {
-      body = readFileSync(file);
-    } catch {
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("not found");
-      return;
-    }
-    res.writeHead(200, {
-      "Content-Type": CONTENT_TYPES[extOf(safe)],
-      "Content-Length": body.length,
-      ETag: etag,
-      // P4: revalidate via ETag (see above).
-      "Cache-Control": "no-cache",
-      "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "no-referrer",
-      // L7 (strict, see CSP) + B1 anti-framing: a hostile local page must not
-      // be able to iframe the loopback dashboard (fake password input over
-      // #authOverlay, click-through onto real controls — the same-origin CSRF
-      // check passes for the framed page).
-      "Content-Security-Policy": CSP,
-      "X-Frame-Options": "DENY",
-    });
-    res.end(body);
-  }
-
   function handleSse(req, res) {
     // Same-origin is enforced ONCE at the router gate (S10) before this
     // handler is reached — no duplicate check here.
@@ -1837,869 +1295,56 @@ export function startWebUiServer(opts = {}) {
    * here with an explicit authorization scope; the dispatcher below
    * is the only place that applies those scopes.
    */
-  function buildOpRegistry() {
-    const registry = new Map();
-    const scopes = new Set(["public", "owner", "manager"]);
-    const add = (op, scope, handle, opts = {}) => {
-      if (!scopes.has(scope))
-        throw new Error(`op ${op}: missing or invalid authorization scope`);
-      if (typeof handle !== "function")
-        throw new Error(`op ${op}: handler must be a function`);
-      if (registry.has(op)) throw new Error(`duplicate op: ${op}`);
-      if (opts.direct && scope !== "public")
-        throw new Error(`op ${op}: direct responses require public scope`);
-      registry.set(op, {
-        scope,
-        handle,
-        direct: opts.direct === true,
-        guard: opts.guard,
-        errorMaxLen: opts.errorMaxLen,
-      });
-    };
-
-    const sessionChangingChildOps = new Set([
-      "child_resume",
-      "child_new_session",
-      "child_switch_session",
-      "child_fork",
-      "child_clone",
-      "child_close",
-    ]);
-    const childOpMayChangeSession = (op, body) => {
-      if (sessionChangingChildOps.has(op)) return true;
-      if (["child_prompt", "child_steer", "child_follow_up"].includes(op)) {
-        return /^\s*\/(?:new|resume|fork|clone|workflow|workflow-resume)(?:\s|$)/.test(
-          typeof body?.message === "string" ? body.message : "",
-        );
-      }
-      return false;
-    };
-    const beginChildSessionChange = (body) => {
-      const id = Number(body.id);
-      // Invalidate only the in-flight generation here. The session/marker
-      // cache is invalidated after a successful op below, so a validation
-      // failure does not discard the last known good session identity.
-      workflowStatusInFlight.delete(id);
-      workflowStatusGeneration.set(
-        id,
-        (workflowStatusGeneration.get(id) ?? 0) + 1,
-      );
-    };
-    const invalidateChildSession = async (body, preserveMarker = false) => {
-      beginChildSessionChange(body);
-      try {
-        if (workflowSessionChanged) {
-          await workflowSessionChanged(body.id, { preserveMarker });
-        } else {
-          rpcMgr?.invalidateSessionId?.(body.id);
-        }
-      } catch {
-        // Session invalidation is best-effort; the manager's own revision
-        // still protects the next status probe.
-      }
-    };
-
-    // RPC child operations share the same manager gate and error
-    // envelope as the hand-written operations. Spawn/resume retain
-    // their larger stderr-tail error cap.
-    for (const [op, childOp] of Object.entries(CHILD_OPS)) {
-      add(
-        op,
-        "manager",
-        async (body, snap) => {
-          const changesSession = childOpMayChangeSession(op, body);
-          if (changesSession) beginChildSessionChange(body);
-          const result = await childOp(body, rpcMgr, snap);
-          if (
-            ["child_prompt", "child_steer", "child_follow_up"].includes(op) &&
-            result &&
-            typeof result === "object" &&
-            result.sent === false
-          )
-            throw new Error("child prompt was not sent");
-          if (changesSession) {
-            await invalidateChildSession(body, op === "child_close");
-          }
-          return result;
-        },
-        {
-          errorMaxLen:
-            op === "child_spawn" || op === "child_resume" ? 2000 : undefined,
-        },
-      );
-    }
-
-    const handle_untail = async (body, snap, res) => {
-      const pid = body.pid;
-      if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
-        sendJson(res, 400, {
-          ok: false,
-          error: "pid must be a positive integer",
-        });
-        return;
-      }
-      if (body.op === "untail") {
-        tailers.untail(pid);
-        sendJson(res, 200, { ok: true, tailed: tailers.tailedPids() });
-        return;
-      }
-      // tail: the member must be live; reply with bounded history
-      // (last 200 entries) when its session file already exists.
-      const member = snap.members.find((m) => m.pid === pid);
-      if (!member) {
-        // Late re-attach after child close: a closed member's entry
-        // lingers in the RAW state file until dead-pid reaping, and its
-        // transcript is frozen — answer with a one-shot bounded file
-        // replay (last ≤512 KB window, last 200 entries) instead of a
-        // 400, so the pane shows the final transcript. NO live tailer
-        // is started (the file will not grow; sync() would stop it
-        // anyway). A pid with no raw entry at all stays a 400.
-        const deadFile = deadMemberSessionFile(pid);
-        if (deadFile) {
-          let history = [];
-          try {
-            const st = statSync(deadFile);
-            const entries = tailWindowEntries(
-              deadFile,
-              st.size,
-              TAIL_REPLAY_BYTES,
-            );
-            history = (entries ?? []).slice(-TAIL_HISTORY_LIMIT);
-          } catch {
-            // file vanished in the meantime → empty history
-          }
-          sendJson(res, 200, {
-            ok: true,
-            history,
-            ready: true,
-            historyLimit: TAIL_HISTORY_LIMIT,
-            tailed: tailers.tailedPids(),
-          });
-          return;
-        }
-        sendJson(res, 400, {
-          ok: false,
-          error: "pid is not a live fleet member",
-        });
-        return;
-      }
-      const { history, ready } = tailers.tail(
-        pid,
-        member.sessionFile,
-        member.token,
-      );
-      sendJson(res, 200, {
-        ok: true,
-        history,
-        ready,
-        historyLimit: TAIL_HISTORY_LIMIT,
-        tailed: tailers.tailedPids(),
-      });
-      return;
-    };
-
-    add("tail", "public", handle_untail, { direct: true });
-    add("untail", "public", handle_untail, { direct: true });
-    // ── P3: abort / compact an ATTACHED TUI member (via its ops queue —
-    //    index.ts pops these and applies them on that member's own retained
-    //    ctx). The owner has first-class owner_control stop/compact instead. ──
-    const handle_compact = async (body, snap, res) => {
-      const pid = body.pid;
-      if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
-        sendJson(res, 400, {
-          ok: false,
-          error: "pid must be a positive integer",
-        });
-        return;
-      }
-      const member = snap.members.find((m) => m.pid === pid);
-      if (!member) {
-        sendJson(res, 400, {
-          ok: false,
-          error: "pid is not a live fleet member",
-        });
-        return;
-      }
-      // Non-TUI members never consume the ops queue — child_* ops only
-      // (web-rpc) / no ops path (print subagents).
-      if (member.mode !== "tui") {
-        sendJson(res, 400, {
-          ok: false,
-          error:
-            "only attached TUI members can be driven via the web-UI ops queue (web-rpc children use the child_* ops; subagents have no ops path)",
-        });
-        return;
-      }
-      // Same snapshot-sourced instance-token validation as send (see
-      // there): delivery-time check under the lock, not browser trust.
-      const queued = await enqueueOp(
-        pid,
-        { op: body.op },
-        {
-          token: member.token,
-        },
-      );
-      if (!queued.ok) {
-        sendJson(res, 400, {
-          ok: false,
-          error: sanitizeErrorMessage(queued.error ?? "enqueue failed"),
-        });
-        return;
-      }
-      sendJson(res, 200, { ok: true });
-      return;
-    };
-
-    add("abort", "public", handle_compact, { direct: true });
-    add("compact", "public", handle_compact, { direct: true });
-    const handle_send = async (body, snap, res) => {
-      const pid = body.pid;
-      const text = body.text;
-      if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
-        sendJson(res, 400, {
-          ok: false,
-          error: "pid must be a positive integer",
-        });
-        return;
-      }
-      if (typeof text !== "string" || text.length === 0) {
-        sendJson(res, 400, {
-          ok: false,
-          error: "text must be a non-empty string",
-        });
-        return;
-      }
-      // Rule 6, defense-in-depth: a slash command is never silently
-      // delivered to an attached TUI member (the client pre-refuses too).
-      if (text.trimStart().startsWith("/")) {
-        sendJson(res, 400, {
-          ok: false,
-          error:
-            "slash commands can't be sent to a TUI member — run it in that terminal",
-        });
-        return;
-      }
-      // The owner's own session is prompted in its terminal (the UI hides
-      // the composer for the owner; owner controls are the owner_* ops) —
-      // never queue a send against the owner's own pid. Checked BEFORE
-      // the live-member lookup: the owner is not necessarily in the
-      // members list, and the owner refusal must not masquerade as a
-      // "not a live fleet member" error.
-      if (pid === process.pid) {
-        sendJson(res, 400, {
-          ok: false,
-          error:
-            "the owner's own session is prompted in its terminal — use the owner controls",
-        });
-        return;
-      }
-      const member = snap.members.find((m) => m.pid === pid);
-      if (!member) {
-        sendJson(res, 400, {
-          ok: false,
-          error: "pid is not a live fleet member",
-        });
-        return;
-      }
-      // Non-TUI members never consume the ops queue (web-rpc: unbounded
-      // state-file growth — drive them via the child_* ops; print/
-      // subagent: no ops path at all).
-      if (member.mode !== "tui") {
-        sendJson(res, 400, {
-          ok: false,
-          error:
-            "only attached TUI members can be driven via the web-UI ops queue (web-rpc children use the child_* ops; subagents have no ops path)",
-        });
-        return;
-      }
-      const deliverAs =
-        body.deliverAs === "steer" || body.deliverAs === "followUp"
-          ? body.deliverAs
-          : undefined;
-      // The token comes FROM THIS SNAPSHOT (the server's own state read —
-      // the browser sends only the pid) and is re-validated under the
-      // shared lock at delivery time: a recycled pid that re-registered
-      // with a new token between the snapshot and the locked write is
-      // refused ("member token mismatch"), not misdelivered.
-      const queued = await enqueueOp(
-        pid,
-        {
-          op: "send",
-          text,
-          ...(deliverAs ? { deliverAs } : {}),
-        },
-        { token: member.token },
-      );
-      if (!queued.ok) {
-        sendJson(res, 400, {
-          ok: false,
-          error: sanitizeErrorMessage(queued.error ?? "enqueue failed"),
-        });
-        return;
-      }
-      sendJson(res, 200, { ok: true });
-      return;
-    };
-
-    add("send", "public", handle_send, { direct: true });
-    // ── B3: SSE stream ticket — mint a short-lived ONE-SHOT ticket the
-    //    browser exchanges for a single /events connection (EventSource
-    //    cannot set headers; a credential must not sit in a URL).
-    //    No owner/mgr gate: any authenticated API client may mint — the
-    //    server only runs in the owner process anyway. The browser
-    //    re-mints on every (re)connect, so the ticket is consumed.
-    //    S1: sweep expired tickets here (not only in the gates — with
-    //    no password set the gate never reaches the sweep) and cap the
-    //    pending count; each live SSE connection holds at most one
-    //    pending ticket, so a 429 only fires on a mint-loop DoS. ──
-    const handle_stream_ticket = async (_body, _snap, res) => {
-      sweepStreamTickets();
-      if (streamTickets.size >= streamTicketsMax) {
-        sendJson(res, 429, {
-          ok: false,
-          error: "too many pending stream tickets",
-        });
-        return;
-      }
-      const ticket = randomBytes(32).toString("hex");
-      streamTickets.set(ticket, Date.now() + streamTicketTtlMs);
-      // `passwordSet` is the TRUST-MODEL fact the dashboard banner needs
-      // (replacing the old "did I ever type a password" guess — the
-      // client no longer stores anything to guess from). Leaking it here
-      // is nothing new: reaching this op already proves whether the
-      // password gate is open (any caller could learn it by probing for
-      // a 401). Paths readable only post-auth / post-open-gate.
-      sendJson(res, 200, {
-        ok: true,
-        ticket,
-        ttlMs: streamTicketTtlMs,
-        // undefined means credential state is unknown/malformed, not that
-        // no password is set. Never advertise the open (false) trust model
-        // for that state; a valid record and an unknown state both require
-        // authentication.
-        passwordSet: readPasswordHash() !== null,
-      });
-      return;
-    };
-
-    add("stream_ticket", "public", handle_stream_ticket, { direct: true });
-    // ── P3: owner controls (model / thinking / tools / rename / compact / stop) ──
-    const handle_owner_control = async (body) => {
-      const name = body.name;
-      switch (name) {
-        case "stop":
-          return ownerControls.stop();
-        case "compact":
-          return ownerControls.compact();
-        case "set_model":
-          return await ownerControls.setModel(body.provider, body.modelId);
-        case "set_thinking":
-          return ownerControls.setThinking(body.level);
-        case "set_tools":
-          return ownerControls.setTools(body.tools);
-        case "rename":
-          // `sessionName`, NOT `name`: `name` is the discriminator this
-          // op already consumed (the client used to send it twice and
-          // the second value won, so rename always fell through to
-          // "unknown control"). Args get their own field, exactly like
-          // set_model's provider/modelId and set_thinking's level.
-          return ownerControls.rename(body.sessionName);
-        case "quit":
-          return ownerControls.quit();
-        default:
-          throw new Error(`unknown control: ${name}`);
-      }
-    };
-
-    add("owner_control", "owner", handle_owner_control, {
-      guard: requireControls,
-    });
-    const handle_owner_models = async () => {
-      return await ownerControls.listModels();
-    };
-
-    add("owner_models", "owner", handle_owner_models, {
-      guard: requireControls,
-    });
-    const handle_owner_thinking = async () => {
-      return ownerControls.getThinking();
-    };
-
-    add("owner_thinking", "owner", handle_owner_thinking, {
-      guard: requireControls,
-    });
-    const handle_owner_tools = async () => {
-      return ownerControls.getTools();
-    };
-
-    add("owner_tools", "owner", handle_owner_tools, { guard: requireControls });
-    const handle_owner_usage = async () => {
-      return {
-        usage: ownerControls.usage(),
-        isIdle: ownerControls.isIdle(),
-      };
-    };
-
-    add("owner_usage", "owner", handle_owner_usage, { guard: requireControls });
-    const handle_owner_commands = async () => {
-      return { commands: ownerControls.commands() };
-    };
-
-    add("owner_commands", "owner", handle_owner_commands, {
-      guard: requireControls,
-    });
-    // ── P3: spawn whitelist + session resume picker ──
-    const handle_dirs = async () => {
-      return { dirs: rpcMgr.listAllowedDirs() };
-    };
-
-    add("dirs", "manager", handle_dirs);
-    const handle_add_dir = async (body) => {
-      if (!addAllowedDir) throw new Error("dir management unavailable");
-      if (typeof body.dir !== "string" || !body.dir.trim())
-        throw usageError("dir");
-      // Over-broad allow roots: with NO dashboard password the loopback
-      // API is open, so allowlisting `/` or `/home` would extend spawn
-      // access to OTHER users' home dirs — refuse those two roots
-      // unless a password is set (an explicit, authenticated owner
-      // choice authorizes the broad scope). A specific user dir
-      // (/home/<user>, ~) is unaffected: it is the owner's own space.
-      if (readPasswordHash() === null) {
-        const d = expandHome(body.dir.trim()).replace(/\/+$/, "") || "/";
-        if (d === "/" || d === "/home") {
-          throw new Error(
-            "refusing to allowlist / or /home without a dashboard password — that would subsume other users' home dirs; set one with /web-ui-password first (a specific dir like /home/<user> is fine without one)",
-          );
-        }
-      }
-      const r = await addAllowedDir(body.dir);
-      if (!r.ok) throw new Error(r.error);
-      return { ok: true };
-    };
-
-    add("add_dir", "manager", handle_add_dir);
-    const handle_remove_dir = async (body) => {
-      if (!removeAllowedDir) throw new Error("dir management unavailable");
-      if (typeof body.dir !== "string" || !body.dir.trim())
-        throw usageError("dir");
-      const r = await removeAllowedDir(body.dir);
-      if (!r.ok) throw new Error(r.error);
-      return { ok: true };
-    };
-
-    add("remove_dir", "manager", handle_remove_dir);
-    const handle_sessions = async (body) => {
-      // B5 (L1): refuse a session-file listing for a cwd outside the
-      // spawn allowlist — the browser must not be a session indexer
-      // for arbitrary local directories. listSessions receives the
-      // already-expanded cwd (its internal expandHome is a no-op on
-      // an absolute path). Awaited: the wired manager lists sessions
-      // via fs/promises, so the capped I/O never blocks the owner
-      // event loop.
-      const cwd = expandHome(body.cwd);
-      if (!isAllowedDir(cwd, rpcMgr.listAllowedDirs())) {
-        throw new Error("directory is not on the web-UI spawn allowlist");
-      }
-      return { sessions: await rpcMgr.listSessions(cwd) };
-    };
-
-    add("sessions", "manager", handle_sessions);
-    // ── Workflows (user-defined agent pipelines — docs/workflows.md) ──
-    // All owner-gated. The dir-touching ops (list/get/save/delete/
-    // agents/run) route cwd through requireWorkflowCwd (allowlist-
-    // verified). Validation without cwd stays pure; with cwd it resolves
-    // the same trust-gated workflow settings as the TUI. Status resolves
-    // the newest run-state marker for a web-UI child via the injected
-    // callback.
-    const handle_workflow_list = async (body, snap) => {
-      const cwd = requireWorkflowCwd(snap, body.cwd);
-      return {
-        workflows: await visibleWorkflowList(cwd),
-        workflowVersion: workflowTreeVersion(cwd),
-      };
-    };
-
-    add("workflow.list", "manager", handle_workflow_list);
-    const handle_workflow_get = async (body, snap) => {
-      const cwd = requireWorkflowCwd(snap, body.cwd);
-      const name = requireWorkflowName(body);
-      const resolved = loadWorkflowWithScope(cwd, name);
-      if (!resolved) {
-        // A malformed project-only file is still a real, explicitly
-        // deletable project entry. Apply the open trust gate before
-        // returning the empty document; an untrusted project must not turn
-        // that entry into a silent global/bundled fallback.
-        if (projectWorkflowFileExists(cwd, name)) {
-          const refusal = await workflowActionRefusal(
-            cwd,
-            name,
-            "project",
-            "open",
-          );
-          if (refusal) throw new Error(refusal);
-        }
-        return {
-          workflow: null,
-          scope: null,
-          workflowVersion: workflowDocVersion(cwd, name),
-        };
-      }
-      const refusal = await workflowActionRefusal(
-        cwd,
-        name,
-        resolved.scope,
-        "open",
-      );
-      if (refusal) throw new Error(refusal);
-      return {
-        workflow: resolved.doc,
-        scope: resolved.scope,
-        workflowVersion: workflowDocVersion(cwd, name),
-      };
-    };
-
-    add("workflow.get", "manager", handle_workflow_get);
-    const handle_workflow_validate = async (body, snap) => {
-      // No cwd = pure validation (the original standalone API). The web
-      // editor sends cwd, which both allowlists the project and resolves
-      // its trust-gated maxFanOut through workflow-gates.ts.
-      const cwd =
-        typeof body.cwd === "string" && body.cwd.trim()
-          ? requireWorkflowCwd(snap, body.cwd)
-          : null;
-      const v = validateWorkflow(body.doc, {
-        maxFanOut: await maxFanOutFor(cwd, body),
-      });
-      if (!v.ok) throw new Error(asFailure(v).errors.join("; "));
-      return { ok: true, workflow: v.workflow };
-    };
-
-    add("workflow.validate", "owner", handle_workflow_validate);
-    const handle_workflow_save = async (body, snap) => {
-      const cwd = requireWorkflowCwd(snap, body.cwd);
-      const name = requireWorkflowName(body);
-      // A web save always creates/updates the PROJECT override. Resolve
-      // the source scope for the trust gate (global/bundled remain visible
-      // in an untrusted project, but saving still writes project scope).
-      const existing = loadWorkflowWithScope(cwd, name);
-      const scope = existing?.scope || "project";
-      // Validate FIRST (the shared validator is the single source of
-      // truth with the runner): an invalid doc never touches disk.
-      const v = validateWorkflow(body.doc, {
-        maxFanOut: await maxFanOutFor(cwd, body),
-      });
-      if (!v.ok) throw new Error(asFailure(v).errors.join("; "));
-      const refusal = await workflowActionRefusal(cwd, name, scope, "save");
-      if (refusal) throw new Error(refusal);
-      // Explicit project scope also makes a bundled source a project
-      // override; bundled package files are never modified.
-      const saved = saveWorkflow(cwd, { ...body.doc, name }, "project");
-      if (!saved.ok) throw new Error(asFailure(saved).error);
-      return {
-        ok: true,
-        path: saved.path,
-        workflowVersion: workflowDocVersion(cwd, name),
-      };
-    };
-
-    add("workflow.save", "manager", handle_workflow_save);
-    const handle_workflow_delete = async (body, snap) => {
-      const cwd = requireWorkflowCwd(snap, body.cwd);
-      const name = requireWorkflowName(body);
-      const resolved = loadWorkflowWithScope(cwd, name);
-      const projectFileExists = projectWorkflowFileExists(cwd, name);
-      // A malformed project override still owns the name in the listing,
-      // even when a global/bundled fallback loads. Delete that override
-      // first instead of accidentally deleting the fallback document.
-      const scope =
-        projectFileExists && !projectWorkflowFileLoadable(cwd, name)
-          ? "project"
-          : (resolved?.scope ?? (projectFileExists ? "project" : null));
-      if (!scope) throw new Error("not found");
-      const refusal = await workflowActionRefusal(cwd, name, scope, "delete");
-      if (refusal) throw new Error(refusal);
-      // Delete exactly the governing file. A malformed project-only file
-      // has no loaded document but still has an explicit project target;
-      // bundled package files remain read-only.
-      const del = deleteWorkflow(cwd, name, scope);
-      if (!del.ok) throw new Error(asFailure(del).error);
-      return { ok: true, workflowVersion: workflowDocVersion(cwd, name) };
-    };
-
-    add("workflow.delete", "manager", handle_workflow_delete);
-    const handle_workflow_agents = async (body, snap) => {
-      const cwd = requireWorkflowCwd(snap, body.cwd);
-      if (!workflowAgents)
-        throw new Error("workflow agent catalog unavailable");
-      const agents = await workflowAgents(cwd);
-      return { agents: Array.isArray(agents) ? agents : [] };
-    };
-
-    add("workflow.agents", "manager", handle_workflow_agents);
-    const handle_workflow_templates = async () => {
-      // Pure: the bundled starter templates + code-snippet palette (the
-      // editor needs them without duplicating the shared core into the
-      // browser).
-      return {
-        templates: starterTemplates(),
-        snippets: codeSnippetPalette(),
-      };
-    };
-
-    add("workflow.templates", "owner", handle_workflow_templates);
-    const handle_workflow_run = async (body, snap) => {
-      const cwd = requireWorkflowCwd(snap, body.cwd);
-      const name = requireWorkflowName(body);
-      let resolved = null;
-      let preflightError = null;
-      let argsJson = "";
-      try {
-        resolved = loadWorkflowWithScope(cwd, name);
-        // Keep the canonical trust gate, but do not reject before spawn:
-        // the child carries this failure through the durable preflight
-        // wrapper and therefore gets a runId + start/end/failed marker.
-        const refusal = await workflowActionRefusal(
-          cwd,
-          name,
-          resolved?.scope || null,
-          "run",
-        );
-        if (refusal) {
-          preflightError = { error: refusal, level: "warning" };
-        } else {
-          if (!resolved) throw new Error(`workflow "${name}" not found`);
-          const valid = validateWorkflow(resolved.doc, {
-            maxFanOut: await maxFanOutFor(cwd, body),
-          });
-          if (!valid.ok) throw new Error(asFailure(valid).errors.join("; "));
-          // Args: a plain string → string object (or absent). JSON is
-          // embedded in the run prompt verbatim — no whitespace in
-          // JSON.stringify output, so the prompt's single-token JSON parse
-          // in the /workflow command stays unambiguous.
-          if (body.args !== undefined) {
-            if (
-              !body.args ||
-              typeof body.args !== "object" ||
-              Array.isArray(body.args)
-            )
-              throw new Error('args must be a JSON object, e.g. {"q":"..."}');
-            const flat = Object.create(null);
-            for (const [k, val] of Object.entries(body.args)) {
-              if (typeof val !== "string")
-                throw new Error(`arg ${k}: value must be a string`);
-              flat[k] = val;
-            }
-            argsJson = ` ${JSON.stringify(flat)}`;
-          }
-        }
-      } catch (err) {
-        preflightError = {
-          error: err instanceof Error ? err.message : String(err),
-          level: "error",
-        };
-      }
-      if (preflightError) {
-        argsJson = ` ${WORKFLOW_WEB_PREFLIGHT_PREFIX}${JSON.stringify(preflightError)}`;
-      }
-      // Spawn a web-UI child whose INITIAL PROMPT runs the workflow (or
-      // records the validation failure). The child pane shows the
-      // transcript; workflow.status reads its durable marker.
-      const child = await rpcMgr.spawnChild({
-        cwd,
-        initialPrompt: `/workflow ${name}${argsJson}`,
-      });
-      return {
-        ok: true,
-        childId: child.id,
-        pid: child.pid,
-        sessionFile: child.sessionFile ?? null,
-        workflowVersion: workflowDocVersion(cwd, name),
-        ...(preflightError ? { preflightError: preflightError.error } : {}),
-      };
-    };
-
-    add("workflow.run", "manager", handle_workflow_run);
-    const handle_workflow_status = async (body) => {
-      if (!workflowRunStatus) throw new Error("workflow status unavailable");
-      const childId = Number(body.child);
-      if (!Number.isInteger(childId) || childId <= 0)
-        throw new Error("child: a valid child id is required");
-
-      let raw;
-      let callbackFailed = false;
-      for (;;) {
-        const generation = workflowStatusGeneration.get(childId) ?? 0;
-        let pending = workflowStatusInFlight.get(childId);
-        if (!pending) {
-          pending = Promise.resolve().then(() => workflowRunStatus(childId));
-          workflowStatusInFlight.set(childId, pending);
-          // Settle-based cleanup keeps the entry alive for every waiter.
-          // Deleting it in each waiter's finally would let a third request
-          // start a duplicate probe before the other waiters resume.
-          pending
-            .finally(() => {
-              if (workflowStatusInFlight.get(childId) === pending) {
-                workflowStatusInFlight.delete(childId);
-              }
-            })
-            .catch(() => {});
-        }
-        try {
-          raw = await pending;
-          callbackFailed = false;
-        } catch {
-          // A rejected probe is transient, not proof that the child exited.
-          // Keep the response envelope successful so the browser schedules
-          // its next poll; listChildren below can still confirm closure.
-          raw = null;
-          callbackFailed = true;
-        }
-        if (generation !== (workflowStatusGeneration.get(childId) ?? 0)) {
-          // A session/run-changing child op superseded this callback. Join
-          // the new generation instead of returning the old session's marker.
-          callbackFailed = false;
-          continue;
-        }
-        break;
-      }
-
-      // Older embedders return the marker directly. The owner additionally
-      // returns {run, probe, sessionId}; accept both without changing the
-      // legacy callback contract.
-      const detailed =
-        raw &&
-        typeof raw === "object" &&
-        Object.prototype.hasOwnProperty.call(raw, "run") &&
-        (Object.prototype.hasOwnProperty.call(raw, "probe") ||
-          Object.prototype.hasOwnProperty.call(raw, "sessionId"));
-      const run = detailed ? raw.run : raw;
-      const hasDetailedSession =
-        detailed && Object.prototype.hasOwnProperty.call(raw, "sessionId");
-      let records = [];
-      try {
-        records = rpcMgr?.listChildren?.() ?? [];
-      } catch {
-        records = [];
-      }
-      const child =
-        (Array.isArray(records) ? records : []).find(
-          (c) => c && Number(c.id) === childId,
-        ) ?? null;
-      const closing = child?.status === "closing";
-      const closed = Boolean(
-        child &&
-        (child.status === "dead" ||
-          child.exited === true ||
-          (child.closed === true && !closing) ||
-          child.status === "closed"),
-      );
-      const callbackProbe = callbackFailed
-        ? "transient"
-        : detailed
-          ? ["ok", "transient", "closed"].includes(raw.probe)
-            ? raw.probe
-            : "transient"
-          : "ok";
-      // A close request is still in flight until the exit event. Do not let
-      // an older callback's closed result stop polling prematurely.
-      const probe = closed
-        ? "closed"
-        : closing && callbackProbe === "closed"
-          ? "transient"
-          : callbackProbe;
-      const sessionId = hasDetailedSession
-        ? typeof raw.sessionId === "string" && raw.sessionId
-          ? raw.sessionId
-          : null
-        : (child?.sessionId ?? null);
-      const runCwd =
-        typeof run?.cwd === "string"
-          ? run.cwd
-          : typeof child?.cwd === "string"
-            ? child.cwd
-            : null;
-      const runName = workflowRunName(run);
-      let workflowVersion = null;
-      if (runCwd) {
-        try {
-          workflowVersion = runName
-            ? workflowDocVersion(runCwd, runName)
-            : workflowTreeVersion(runCwd);
-        } catch {
-          workflowVersion = null;
-        }
-      }
-      return {
-        run: run ?? null,
-        probe,
-        ...(hasDetailedSession || sessionId || child
-          ? { sessionId: sessionId ?? null }
-          : {}),
-        ...(child
-          ? {
-              childStatus: child.status,
-              childPid: child.pid,
-              childCreatedAt: child.createdAt,
-              childSessionFile: child.sessionFile ?? null,
-              childSessionRevision:
-                typeof child.sessionRevision === "number"
-                  ? child.sessionRevision
-                  : null,
-            }
-          : {}),
-        ...(closed || (probe === "closed" && !closing) ? { exited: true } : {}),
-        ...(runCwd ? { workflowVersion } : {}),
-      };
-    };
-
-    add("workflow.status", "owner", handle_workflow_status);
-
-    // A delegation/workflow ledger entry points at a persisted subagent
-    // sidecar. The owner injects the path validator + bounded reader so the
-    // browser can open that transcript without receiving an arbitrary-file
-    // read API (and without reading a multi-GB session whole).
-    const handle_delegation_transcript = async (body) => {
-      if (!readDelegationTranscript)
-        throw new Error("delegation transcript reader unavailable");
-      const transcript = await readDelegationTranscript(body.path);
-      if (!transcript) throw new Error("delegation transcript not found");
-      return transcript;
-    };
-    add("delegation.transcript", "owner", handle_delegation_transcript);
-
-    // ── P3: web-UI child lifecycle ──
-    const handle_children = async () => {
-      // SECURITY: the rolling stderrTail is arbitrary CHILD output —
-      // run it through the SAME sanitizeErrorMessage as the error
-      // paths before it is surfaced (path-like tokens → <path>).
-      // The sanitizer's whitespace collapse turns the tail's newlines
-      // into single spaces — INTENTIONAL (the browser renders the
-      // tail as one line; pinned by the children-op test). It is
-      // already length-capped at the manager (STDERR_TAIL_MAX), so
-      // sanitize with the tail's own length as the cap: mask, don't
-      // truncate.
-      const children = rpcMgr.listChildren().map((c) =>
-        typeof c.stderrTail === "string" && c.stderrTail.length > 0
-          ? {
-              ...c,
-              stderrTail: sanitizeErrorMessage(
-                c.stderrTail,
-                c.stderrTail.length,
-              ),
-            }
-          : c,
-      );
-      return {
-        children,
-        allowedDirs: rpcMgr.listAllowedDirs(),
-      };
-    };
-
-    add("children", "manager", handle_children);
-    return registry;
-  }
-
-  const opRegistry = buildOpRegistry();
+  const opRegistry = buildOpRegistry({
+    CHILD_OPS,
+    TAIL_HISTORY_LIMIT,
+    TAIL_REPLAY_BYTES,
+    WORKFLOW_WEB_PREFLIGHT_PREFIX,
+    addAllowedDir,
+    asFailure,
+    codeSnippetPalette,
+    deadMemberSessionFile,
+    deleteWorkflow,
+    enqueueOp,
+    expandHome,
+    isAllowedDir,
+    loadWorkflowWithScope,
+    maxFanOutFor,
+    ownerControls,
+    projectWorkflowFileExists,
+    projectWorkflowFileLoadable,
+    randomBytes,
+    readDelegationTranscript,
+    readPasswordHash,
+    removeAllowedDir,
+    requireControls,
+    requireWorkflowCwd,
+    requireWorkflowName,
+    rpcMgr,
+    sanitizeErrorMessage,
+    saveWorkflow,
+    sendJson,
+    starterTemplates,
+    statSync,
+    streamTicketTtlMs,
+    streamTickets,
+    streamTicketsMax,
+    sweepStreamTickets,
+    tailWindowEntries,
+    tailers,
+    usageError,
+    validateWorkflow,
+    visibleWorkflowList,
+    workflowActionRefusal,
+    workflowAgents,
+    workflowDocVersion,
+    workflowRunName,
+    workflowRunStatus,
+    workflowSessionChanged,
+    workflowStatusGeneration,
+    workflowStatusInFlight,
+    workflowTreeVersion,
+  });
 
   /** Apply the registry scope before every guarded operation. */
   function authorizeOp(scope, snap) {
@@ -3016,8 +1661,8 @@ export function startWebUiServer(opts = {}) {
           registry.closeAll();
           tailers.close();
           // drop this server's throttle from the shared registry (bounds
-          // the side table; see authThrottleRegistry)
-          authThrottleRegistry().delete(authThrottle);
+          // the side table; see the auth leaf's registry)
+          __getWebUiAuthThrottleRegistry().delete(authThrottle);
           try {
             server.close();
           } catch {
@@ -3027,9 +1672,4 @@ export function startWebUiServer(opts = {}) {
       });
     });
   });
-}
-
-function extOf(p) {
-  const i = p.lastIndexOf(".");
-  return i >= 0 ? p.slice(i) : "";
 }

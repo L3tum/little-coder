@@ -29,7 +29,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import shlex
 import sys
 import uuid
@@ -45,7 +44,8 @@ def _read_version_from_package_json() -> str:
     """
     try:
         pkg = Path(__file__).resolve().parents[2] / "package.json"
-        return json.load(open(pkg)).get("version", "unknown")
+        with pkg.open(encoding="utf-8") as handle:
+            return json.load(handle).get("version", "unknown")
     except Exception:
         return "unknown"
 
@@ -59,52 +59,21 @@ from harbor.models.agent.context import AgentContext  # noqa: E402
 
 # benchmarks/ isn't a package — let the importer resolve by sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import shell_output  # noqa: E402
 from rpc_client import PiRpc  # noqa: E402
 
 DEFAULT_ALLOWED_TOOLS = ["bash"]
 DEFAULT_MODEL = "llamacpp/qwen3.6-35b-a3b"
 
-# Same line-dedup + ANSI-strip + truncation used by the TB 1.0 adapter so
-# output-format consistency is preserved across benchmarks.
-ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-MAX_LINES = 200
-
-
-def _strip_ansi(s: str) -> str:
-    return ANSI_RE.sub("", s or "")
+# Compatibility aliases; the implementation is shared with the TB adapter.
+ANSI_RE = shell_output.ANSI_RE
+MAX_LINES = shell_output.MAX_LINES
+_strip_ansi = shell_output.strip_ansi
 
 
 def _format_output(stdout: str, stderr: str, code: int, cwd: str, timed_out: bool) -> str:
     raw = (stdout or "") + (("\n[stderr]\n" + stderr) if stderr else "")
-    cleaned = _strip_ansi(raw).replace("\r", "")
-    lines = cleaned.split("\n")
-    # dedup
-    deduped, last, dup = [], None, 0
-    for ln in lines:
-        if ln == last:
-            dup += 1
-            continue
-        if dup > 0:
-            deduped.append(f"  [... {dup} duplicate line(s) collapsed ...]")
-        dup = 0
-        deduped.append(ln)
-        last = ln
-    if dup > 0:
-        deduped.append(f"  [... {dup} duplicate line(s) collapsed ...]")
-    # truncate
-    truncated = False
-    if len(deduped) > MAX_LINES:
-        head, tail = MAX_LINES // 2, MAX_LINES // 4
-        skipped = len(deduped) - head - tail
-        deduped = deduped[:head] + [f"  [... {skipped} lines truncated ...]"] + deduped[-tail:]
-        truncated = True
-    body = "\n".join(deduped)
-    bits = [f"exit={code}", f"cwd={cwd}", f"timed_out={'true' if timed_out else 'false'}"]
-    if truncated:
-        bits.append("output_truncated=true")
-    bits.append("backend=harbor-env")
-    footer = "[" + " ".join(bits) + "]"
-    return f"{body}\n{footer}" if body else footer
+    return shell_output.format_output(raw, code, cwd, timed_out, "backend=harbor-env")
 
 
 class _HarborShellProxy:
@@ -130,7 +99,7 @@ class _HarborShellProxy:
         wrapped = f"cd {quoted_cwd} 2>/dev/null; {{ {command} ; }} ; __rc=$? ; printf '\\n{sentinel}:%d:' $__rc ; pwd"
         try:
             result = await self.env.exec(command=wrapped, timeout_sec=timeout)
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             return _format_output("", "command timed out", -1, self.cwd, True)
         except Exception as e:
             return _format_output("", f"env.exec error: {e}", -1, self.cwd, False)
@@ -156,9 +125,14 @@ class _HarborShellProxy:
 
     def run(self, command: str, timeout: int) -> str:
         """Sync entry point called by PiRpc's reader thread."""
-        fut = asyncio.run_coroutine_threadsafe(self._exec_async(command, timeout), self.loop)
+        fut = None
         try:
+            fut = asyncio.run_coroutine_threadsafe(self._exec_async(command, timeout), self.loop)
             return fut.result(timeout=timeout + 30)
+        except (asyncio.TimeoutError, TimeoutError):
+            if fut is not None:
+                fut.cancel()
+            return _format_output("", "shell proxy timed out", -1, self.cwd, True)
         except Exception as e:
             return _format_output("", f"shell proxy error: {e}", -1, self.cwd, False)
 
@@ -214,8 +188,10 @@ class LittleCoderAgent(BaseAgent):
             "When the task is complete, stop calling tools and say 'done'."
         )
 
-        log_path = self.logs_dir / "little_coder.log"
-        log_fh = log_path.open("w") if self.logs_dir else None
+        if self.logs_dir:
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = self.logs_dir / "little_coder.log" if self.logs_dir else None
+        log_fh = log_path.open("w", encoding="utf-8") if log_path is not None else None
 
         try:
             # PiRpc spawns pi --mode rpc and wires the shell proxy. The reader
@@ -247,23 +223,35 @@ class LittleCoderAgent(BaseAgent):
                             log_fh.write(
                                 f"[{n.get('notifyType', 'info')}] {n.get('message', '')}\n"
                             )
-                    stderr = rpc.stderr()
+                    stderr = rpc.stderr() if hasattr(rpc, "stderr") else ""
                     if stderr:
                         log_fh.write(f"\n=== pi stderr ===\n{stderr}\n")
+                rpc_error = getattr(result, "error", None)
+                if rpc_error:
+                    raise TimeoutError(rpc_error)
                 # Harbor's AgentContext: populate what we can. Token usage
                 # isn't currently plumbed through pi-ai; leave None.
-                context.metadata = {
-                    "n_tool_calls": len(result.tool_calls),
-                    "n_turns": result.turn_count,
-                    "n_compactions": result.compaction_events,
-                    "n_notifications": len(rpc.notifications())
-                    if hasattr(rpc, "notifications")
-                    else 0,
-                    "little_coder_version": self.version(),
-                    "benchmark": "terminal_bench_2.0",
-                }
+                metadata = dict(context.metadata or {})
+                metadata.update(
+                    {
+                        "n_tool_calls": len(result.tool_calls),
+                        "n_turns": result.turn_count,
+                        "n_compactions": result.compaction_events,
+                        "n_notifications": len(rpc.notifications())
+                        if hasattr(rpc, "notifications")
+                        else 0,
+                        "little_coder_version": self.version(),
+                        "benchmark": "terminal_bench_2.0",
+                    }
+                )
+                context.metadata = metadata
             finally:
-                await asyncio.to_thread(rpc.close, 3)
+                try:
+                    await asyncio.to_thread(rpc.close, 3)
+                except Exception as close_error:
+                    self.logger.error(f"LittleCoderAgent RPC close failed: {close_error}")
+                    if log_fh:
+                        log_fh.write(f"\nRPC CLOSE ERROR: {close_error}\n")
         except Exception as e:
             self.logger.error(f"LittleCoderAgent run failed: {e}")
             if log_fh:

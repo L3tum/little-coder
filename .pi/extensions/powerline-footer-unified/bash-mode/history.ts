@@ -75,7 +75,12 @@ function withAbort<T>(
   signal?: AbortSignal,
 ): Promise<T | null> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.resolve(null);
+  if (signal.aborted) {
+    // The caller has already created this promise, so observe its rejection
+    // even though the aborted call returns null without awaiting it.
+    void promise.catch(() => {});
+    return Promise.resolve(null);
+  }
   return new Promise((resolve) => {
     const finish = (value: T | null): void => {
       signal.removeEventListener("abort", onAbort);

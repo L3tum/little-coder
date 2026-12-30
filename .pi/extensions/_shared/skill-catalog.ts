@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseSkillFile } from "../skill-inject/frontmatter.ts";
+import { parseSkillFile } from "./skill-frontmatter.js";
 
 interface SkillCatalogEntry {
   name: string;

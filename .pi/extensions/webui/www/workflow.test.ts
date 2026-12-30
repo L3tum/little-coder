@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluateBrowserScript } from "./browser-script-harness.js";
 import { layoutGraph as tuiLayoutGraph } from "../../workflow-runner/workflow-graph.js";
+import { until as sharedUntil } from "../../../../scripts/_lib/test-helpers.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 // esc.js is a module script in the browser; for the classic eval below the
@@ -132,11 +133,11 @@ function defaultRoute(c: FetchCall): Canned {
 
 /** Poll until `fn()` returns truthy or the timeout expires. */
 async function waitFor(fn: () => boolean, timeoutMs = 2000): Promise<void> {
-  const start = Date.now();
-  while (!fn()) {
-    if (Date.now() - start > timeoutMs) throw new Error("waitFor timeout");
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  return sharedUntil("workflow editor condition", fn, {
+    timeoutMs,
+    intervalMs: 10,
+    timeoutMessage: () => "waitFor timeout",
+  });
 }
 
 function click(el: Element | null): void {

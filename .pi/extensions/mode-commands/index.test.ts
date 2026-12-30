@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetSettingsCache } from "../_shared/delegation/settings.js";
+import { until } from "../../../scripts/_lib/test-helpers.ts";
 import {
   createPipelineController,
   createRunLedger,
@@ -714,6 +715,13 @@ describe("themed review metadata", () => {
 // Bound by makePi() to the FRESH module instance of each test (beforeEach's
 // vi.resetModules() makes a top-level static import stale — see makePi).
 let waitForPipelineRuns: () => Promise<void> = async () => {};
+
+async function waitForRunnerCall(): Promise<void> {
+  await until("pipeline runner call", () => runnerState.calls.length > 0, {
+    timeoutMs: 2000,
+    intervalMs: 10,
+  });
+}
 
 describe("mode-commands command registration", () => {
   it("does not register prompt-only /plan", async () => {
@@ -3573,9 +3581,7 @@ describe("pipeline abort", () => {
     const { ctx, notifications } = makeCtx({ signal: ac.signal });
     const _pending = handlers["deep-plan"]("some feature", ctx);
     // Wait until the hanging RESEARCH phase is in flight, then abort.
-    for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await waitForRunnerCall();
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
     ac.abort();
     await waitForPipelineRuns();
@@ -3601,9 +3607,7 @@ describe("/pipeline-stop", () => {
     const pipeline = await import("./pipeline.js");
     const { ctx, notifications } = makeCtx();
     const _pending = handlers["deep-plan"]("some feature", ctx);
-    for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await waitForRunnerCall();
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
     // The active run is listed in this process's registry while it runs.
     expect(
@@ -6525,9 +6529,7 @@ describe("/pipeline-resume marker fallback (fresh session after a crash)", () =>
     });
     const { handlers } = await makePi();
     await handlers.review("memory leaks", makeCtx({ sessionId: ACTIVE }).ctx);
-    for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await waitForRunnerCall();
     expect(runnerState.calls.length).toBeGreaterThan(0);
     try {
       await handlers["pipeline-resume"](RUN, ctx);
@@ -6714,9 +6716,7 @@ describe("/pipeline-resume marker fallback (fresh session after a crash)", () =>
     const { handlers } = await makePi();
     const { ctx, notifications } = makeCtx({ sessionId: "guard-sess" });
     await handlers["review"]("memory leaks", ctx); // returns immediately now
-    for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await waitForRunnerCall();
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["REVIEW-EXPLORE"]);
     const { ctx: secondCtx, notifications: secondNotes } = makeCtx({
       sessionId: "guard-sess-2",
@@ -6745,9 +6745,7 @@ describe("/pipeline-resume marker fallback (fresh session after a crash)", () =>
     const { handlers, beforeAgentStart } = await makePi();
     const { ctx } = makeCtx({ sessionId: "shutdown-sess-1" });
     await handlers["deep-plan"]("some feature", ctx);
-    for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await waitForRunnerCall();
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
 
     await beforeAgentStart["session_shutdown"](
@@ -6770,9 +6768,7 @@ describe("/pipeline-resume marker fallback (fresh session after a crash)", () =>
     const sessionId = "shutdown-stale-sess";
     const { ctx } = makeCtx({ sessionId });
     await handlers["deep-plan"]("some feature", ctx);
-    for (let i = 0; i < 200 && runnerState.calls.length < 1; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await waitForRunnerCall();
     expect(runnerState.calls.map((c) => c.agent)).toEqual(["RESEARCH"]);
 
     const staleCtx = {

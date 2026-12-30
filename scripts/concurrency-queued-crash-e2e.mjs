@@ -45,6 +45,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { until } from "./_lib/test-helpers.ts";
 import {
   lostPendingPrompts,
   PENDING_PROMPT_STATE_FILE,
@@ -228,23 +229,29 @@ try {
   send("prompt", { message: PROMPT });
 
   // ── Q1: the prompt is DURABLE while it waits (on disk, pre-persist) ──
+  /** @type {any} */
   let entry;
   const t0 = Date.now();
-  for (;;) {
-    entry = readOutbox().find(
-      (e) => e.pid === child.pid && e.prompt === PROMPT,
-    );
-    if (entry) break;
-    if (childExited)
-      fail("pi process exited while waiting for the outbox entry");
-    if (Date.now() - t0 > OUTBOX_TIMEOUT_MS)
-      fail(
-        `Q1 FAIL: no outbox entry for pid ${child.pid} within ` +
-          `${OUTBOX_TIMEOUT_MS / 1000}s — the queued prompt was not recorded ` +
-          `before the slot wait (durability gap)`,
+  await until(
+    "queued outbox entry",
+    () => {
+      entry = readOutbox().find(
+        (e) => e.pid === child.pid && e.prompt === PROMPT,
       );
-    await sleep(250);
-  }
+      if (entry) return true;
+      if (childExited)
+        fail("pi process exited while waiting for the outbox entry");
+      if (Date.now() - t0 > OUTBOX_TIMEOUT_MS)
+        fail(
+          `Q1 FAIL: no outbox entry for pid ${child.pid} within ` +
+            `${OUTBOX_TIMEOUT_MS / 1000}s — the queued prompt was not recorded ` +
+            `before the slot wait (durability gap)`,
+        );
+      return false;
+    },
+    { timeoutMs: OUTBOX_TIMEOUT_MS, intervalMs: 250 },
+  );
+  if (!entry) throw new Error("Q1 FAIL: outbox entry was not recorded");
   console.log(
     `  outbox entry on disk while queued: id=${entry.id} sessionFile=${entry.sessionFile ?? "(null)"}`,
   );

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { until } from "./until.ts";
+import { until } from "./test-helpers.ts";
 
 describe("until() shared settle helper", () => {
   it("resolves as soon as the predicate flips true (no fixed sleep)", async () => {
@@ -34,6 +34,15 @@ describe("until() shared settle helper", () => {
     expect((err as Error).message).toContain(
       "timed out after 60ms waiting for the thing that never happens",
     );
+  });
+
+  it("supports the legacy timeout-message adapter", async () => {
+    await expect(
+      until("legacy wait", () => false, {
+        timeoutMs: 0,
+        timeoutMessage: (what) => `timed out waiting for ${what}`,
+      }),
+    ).rejects.toThrow("timed out waiting for legacy wait");
   });
 
   it("a predicate throwing propagates (no silent swallow)", async () => {

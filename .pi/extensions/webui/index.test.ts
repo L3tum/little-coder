@@ -129,6 +129,7 @@ import {
   type AgentConfig,
 } from "../_shared/delegation/api.ts";
 import { __resetSettingsCache } from "../_shared/delegation/settings.ts";
+import { until as sharedUntil } from "../../../scripts/_lib/test-helpers.ts";
 
 const startMock = vi.mocked(startWebUiServer);
 
@@ -175,12 +176,11 @@ async function until(
   timeoutMs = 3000,
   what = "condition",
 ): Promise<void> {
-  const start = Date.now();
-  while (!pred()) {
-    if (Date.now() - start > timeoutMs)
-      throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 25));
-  }
+  return sharedUntil(what, pred, {
+    timeoutMs,
+    intervalMs: 25,
+    timeoutMessage: (what) => `timed out waiting for ${what}`,
+  });
 }
 
 /** Fixed beat for spacing/time-window assertions only (never an async-state settle). */

@@ -294,3 +294,109 @@ describe("subprocess registry: globalThis cross-instance dedup", () => {
     expect(shared.processes.get(entry.id)).toBe(entry);
   });
 });
+
+describe("subprocess defensive registry paths", () => {
+  beforeEach(() => {
+    __resetForTests();
+  });
+
+  afterEach(() => {
+    delete (globalThis as Record<string, unknown>)[
+      SUBPROCESS_REGISTRY_GLOBAL_KEY
+    ];
+    vi.restoreAllMocks();
+  });
+
+  it("repairs malformed cross-instance registry shapes", () => {
+    const shared = globalThis as Record<string, unknown>;
+    const malformed = [
+      null,
+      "not-a-registry",
+      {},
+      { processes: new Map() },
+      {
+        processes: new Map(),
+        childIds: new WeakMap(),
+        childStartedAt: new WeakMap(),
+        nextId: "not-a-number",
+      },
+    ];
+
+    for (const value of malformed) {
+      shared[SUBPROCESS_REGISTRY_GLOBAL_KEY] = value;
+      const registry = __getSubprocessRegistry();
+      expect(registry.processes).toBeInstanceOf(Map);
+      expect(registry.childIds).toBeInstanceOf(WeakMap);
+      expect(registry.childStartedAt).toBeInstanceOf(WeakMap);
+      expect(registry.nextId).toBe(1);
+    }
+  });
+
+  it("updates duplicate live metadata without losing cwd", () => {
+    const child = makeMockChild(8001);
+    const first = registerChildProcess(child as any, "echo", ["old"], {
+      name: "old-name",
+      cwd: "/old",
+    });
+    const second = registerChildProcess(child as any, "", ["new"], {
+      name: "new-name",
+      cwd: "/new",
+    });
+
+    expect(second).toBe(first);
+    expect(second.name).toBe("new-name");
+    expect(second.command).toBe("echo");
+    expect(second.args).toEqual(["new"]);
+    expect(second.cwd).toBe("/new");
+
+    const third = registerChildProcess(child as any, "", []);
+    expect(third.name).toBe("new-name");
+    expect(third.command).toBe("echo");
+    expect(third.cwd).toBe("/new");
+  });
+
+  it("preserves cwd and falls back to a real start time for terminal entries", () => {
+    const child = makeMockChild(8002);
+    registerChildProcess(child as any, "test", [], { cwd: "/tmp" });
+    const registry = __getSubprocessRegistry();
+    registry.childStartedAt.delete(child as any);
+    child.signalCode = "SIGTERM";
+    const closeHandler = child._onceHandlers.close[0];
+    closeHandler(1, "SIGTERM");
+
+    const again = registerChildProcess(child as any, "test", [], {
+      cwd: "/tmp",
+    });
+    expect(again.cwd).toBe("/tmp");
+    expect(again.status).toBe("exited");
+    expect(again.signal).toBe("SIGTERM");
+    expect(again.startedAt).toBeGreaterThan(0);
+    expect(listSubprocesses()).toHaveLength(0);
+  });
+
+  it("records non-Error kill failures", () => {
+    const child = makeMockChild(8003);
+    child.kill.mockImplementation(() => {
+      throw "EPERM";
+    });
+    const entry = registerChildProcess(child as any, "test", []);
+
+    expect(stopSubprocess(entry.id)).toBe(false);
+    expect(entry.status).toBe("error");
+    expect(entry.error).toBe("EPERM");
+    expect(entry.stoppedAt).toBeTypeOf("number");
+    expect(listSubprocesses()).toHaveLength(0);
+  });
+
+  it("does not overwrite an error finalization when close follows", () => {
+    const child = makeMockChild(8004);
+    const entry = registerChildProcess(child as any, "test", []);
+    child._onceHandlers.error[0](new Error("spawn failed"));
+    const stoppedAt = entry.stoppedAt;
+
+    child._onceHandlers.close[0](0, null);
+    expect(entry.status).toBe("error");
+    expect(entry.error).toBe("spawn failed");
+    expect(entry.stoppedAt).toBe(stoppedAt);
+  });
+});

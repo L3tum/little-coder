@@ -27,9 +27,11 @@ export interface SettingsLockOptions {
    * `updateSettingsFile` only: change the MALFORMED-SOURCE policy. By
    * default a malformed existing file fails the update (a user settings
    * file is never silently clobbered); with `repair: true` a malformed
-   * source is treated as `{}` and the successful write restores valid
-   * JSON, reported through `repaired`. Deliberate for machine state (e.g.
-   * the concurrency slot file), never for user settings.
+   * source is repaired under the lock: complete records are salvaged from
+   * the damaged JSON prefix where possible, otherwise the source is treated
+   * as `{}`. The successful write restores valid JSON, reported through
+   * `repaired`. Deliberate for machine state (e.g. the concurrency slot
+   * file), never for user settings.
    */
   repair?: boolean;
 }
@@ -100,7 +102,8 @@ export interface SettingsFileUpdateResult {
   value?: Record<string, unknown>;
   /**
    * Set when a MALFORMED source was repaired under `opts.repair` — the
-   * reason string; the write then proceeded against a `{}` base.
+   * reason string; the write proceeded against the recovered object prefix
+   * (or a fresh `{}` when no records could be salvaged).
    */
   repaired?: string;
 }

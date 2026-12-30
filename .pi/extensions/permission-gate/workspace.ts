@@ -2,6 +2,7 @@
 // component-by-component through the shared security-policy helper; keep the
 // raw relative spelling at call sites where symlink/.. ordering matters.
 
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import {
   normalize,
@@ -12,10 +13,11 @@ import {
   dirname,
   sep,
 } from "node:path";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { getAgentDir } from "../_shared/little-coder-settings.mjs";
 import { normalizeWritePath } from "../_shared/normalize-write-path.ts";
 import { getToolPath } from "../_shared/get-tool-path.ts";
+import { scanBashSegments } from "../_shared/bash-segments.ts";
 import { canonicalizePath } from "../_shared/security-policy.mjs";
 
 export type ExternalFilePolicy = "deny" | "ask" | "accept";
@@ -94,7 +96,8 @@ export function isGuardedSecretPath(absPath: string): boolean {
   return GUARDED_SECRET_PATH_RES.some((re) => re.test(absPath));
 }
 
-export function isNoopCd(command: string, cwd: string): boolean {
+/** Extract the plain path argument from a leading cd command. */
+function cdArgument(command: string): string | null {
   const trimmed = command.trim();
   // Only horizontal whitespace may separate `cd` from its target: the `s`
   // flag lets the capture span newlines (a `cd` chained to a multi-line
@@ -104,30 +107,122 @@ export function isNoopCd(command: string, cwd: string): boolean {
   // capture is split BEFORE trimming, so a leading newline keeps the target
   // empty instead of becoming the next line's first word.
   const cdMatch = trimmed.match(/^cd[ \t]+(.*)$/s) ?? trimmed.match(/^cd$/);
-  if (!cdMatch) return false;
+  if (!cdMatch) return null;
+  const rawTarget = (cdMatch[1] ?? "").split(/[ \t]*&&|;|\n/)[0].trim();
+  // Use the structural scanner to remove redirections from the cd head. The
+  // raw target is retained as a fallback for malformed/unsupported forms;
+  // the policy's own scan remains authoritative for those forms.
+  const head = trimmed.split(/\s*(?:&&|;|\n)/)[0];
+  const scanned = scanBashSegments(head);
+  if (scanned?.length === 1) {
+    const segment = scanned[0].trim();
+    const cdSegment = segment.match(/^cd(?:[ \t]+(.*))?$/s);
+    if (cdSegment) {
+      const normalizedTarget = (cdSegment[1] ?? "").trim();
+      if (!/[<>]/.test(rawTarget)) return rawTarget;
+      // Scanner normalization removes quotes. Only use it for a plain,
+      // unquoted target; complex quoted/escaped targets fail closed rather
+      // than accidentally expanding a quoted tilde or losing a raw path.
+      if (!/['"\\]/.test(rawTarget)) return normalizedTarget;
+      return null;
+    }
+  }
+  // A redirect-bearing head that did not scan as one plain cd is not a
+  // trustworthy path chain. Let the ordinary gate reject it instead of
+  // treating redirect text as a directory name.
+  if (/[<>]/.test(rawTarget)) return null;
+  return rawTarget;
+}
 
-  const arg = (cdMatch[1] ?? "").split(/[ \t]*&&|;|\n/)[0].trim();
+function absoluteCwd(cwd: string): string {
+  return isAbsolute(cwd) ? cwd : `${process.cwd()}${sep}${cwd || "."}`;
+}
+
+/** Resolve a login name without executing a shell or trusting $HOME for ~user. */
+function homeForUser(username: string): string {
   try {
-    // Keep the raw target until canonicalizePath has resolved each
-    // component; path.resolve here would erase a symlink before its `..`.
-    const target = expandCdPath(arg, cwd);
-    const normalizedTarget = normalize(canonicalizePath(process.cwd(), target));
-    const normalizedCwd = normalize(canonicalizePath(process.cwd(), cwd));
-    return isWithinWorkspace(normalizedCwd, normalizedTarget);
+    for (const line of readFileSync("/etc/passwd", "utf8").split("\n")) {
+      const fields = line.split(":");
+      if (fields[0] === username && fields[5]) return fields[5];
+    }
   } catch {
-    // A symlink loop or another resolution failure must not turn a cd chain
-    // into an allow by falling back to the old lexical spelling.
-    return false;
+    // Fall through to the current user's home below.
+  }
+  try {
+    if (userInfo().username === username) return homedir();
+  } catch {
+    // An unknown user is unresolved; the cd check fails closed.
+  }
+  throw new Error(`unknown home directory for ~${username}`);
+}
+
+/**
+ * Expand the leading tilde forms accepted by bash's cd. Keep the remainder
+ * raw so canonicalizePath can resolve symlinks before following `..`.
+ * Unknown users and an unset OLDPWD are unresolved and fail closed.
+ */
+export function expandCdPath(
+  arg: string,
+  cwd: string,
+  oldPwd: string | null = process.env.OLDPWD ?? null,
+): string {
+  if (arg === "" || arg === "~") return homedir();
+  if (arg.startsWith("~/")) return `${homedir()}${sep}${arg.slice(2)}`;
+  if (arg === "~+" || arg.startsWith("~+/")) {
+    const base = absoluteCwd(cwd);
+    return arg === "~+" ? base : `${base}${sep}${arg.slice(3)}`;
+  }
+  if (arg === "-" || arg === "~-" || arg.startsWith("~-/")) {
+    const old = oldPwd;
+    if (!old) throw new Error("OLDPWD is not available");
+    return arg === "~-" || arg === "-" ? old : `${old}${sep}${arg.slice(3)}`;
+  }
+  const namedUser = /^~([A-Za-z0-9_.-]+)(\/.*)?$/.exec(arg);
+  if (namedUser) {
+    const home = homeForUser(namedUser[1]);
+    return namedUser[2] ? `${home}${namedUser[2]}` : home;
+  }
+  if (arg.startsWith("~"))
+    throw new Error(`cannot resolve cd tilde prefix in "${arg}"`);
+  // Do not normalize here: isNoopCd/resolveCdTarget canonicalize each raw
+  // component, including symlink/.. ordering.
+  return isAbsolute(arg) ? arg : cwd ? `${absoluteCwd(cwd)}${sep}${arg}` : arg;
+}
+
+/** Resolve the target of a leading plain cd chain, or null when it is invalid. */
+export function resolveCdTarget(
+  command: string,
+  cwd: string,
+  oldPwd: string | null = process.env.OLDPWD ?? null,
+): string | null {
+  try {
+    const arg = cdArgument(command);
+    if (arg === null) return null;
+    // Keep the raw target until canonicalizePath has resolved each component;
+    // path.resolve here would erase a symlink before its `..`.
+    const target = expandCdPath(arg, cwd, oldPwd);
+    const base = isAbsolute(target) ? process.cwd() : cwd || process.cwd();
+    return normalize(canonicalizePath(base, target));
+  } catch {
+    // A symlink loop, unknown ~user, or missing OLDPWD must not turn a cd
+    // chain into an allow by falling back to the old lexical spelling.
+    return null;
   }
 }
 
-function expandCdPath(arg: string, cwd: string): string {
-  if (arg === "" || arg === "~") return homedir();
-  if (arg.startsWith("~/")) return `${homedir()}${sep}${arg.slice(2)}`;
-  if (arg.startsWith("~"))
-    return `${homedir()}${sep}${arg.slice(1).replace(/^\/?/, "./")}`;
-  // Do not path.resolve here: isNoopCd canonicalizes the raw components.
-  return isAbsolute(arg) ? arg : cwd ? `${cwd}${sep}${arg}` : arg;
+export function isNoopCd(
+  command: string,
+  cwd: string,
+  oldPwd: string | null = process.env.OLDPWD ?? null,
+): boolean {
+  const normalizedTarget = resolveCdTarget(command, cwd, oldPwd);
+  if (normalizedTarget === null) return false;
+  try {
+    const normalizedCwd = normalize(canonicalizePath(process.cwd(), cwd));
+    return isWithinWorkspace(normalizedCwd, normalizedTarget);
+  } catch {
+    return false;
+  }
 }
 
 export function resolveWorkspacePath(inputPath: string, cwd: string): string {

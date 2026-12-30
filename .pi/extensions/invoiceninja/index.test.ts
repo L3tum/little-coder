@@ -27,7 +27,7 @@ import type { ProjectMapEntry } from "./index.ts";
 import invoiceninjaExtension from "./index.ts";
 import { createMockPi, type MockPi } from "../_shared/test-mock.ts";
 import { DELEGATION_TIMING_CHANNEL } from "../_shared/delegation-timing.ts";
-import { until } from "../_shared/until.ts";
+import { until } from "../../../scripts/_lib/test-helpers.ts";
 
 // ─────────────── pure helpers: config parsing ───────────────
 

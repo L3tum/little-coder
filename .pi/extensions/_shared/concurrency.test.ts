@@ -51,6 +51,7 @@ import {
   effectiveMaxConcurrency,
 } from "./concurrency.mjs";
 import { freemem } from "node:os";
+import { until } from "./until.ts";
 
 // The concurrency module reads os.freemem() to compute the RAM-aware
 // effective cap. Mock it with the REAL implementation as the default so the
@@ -551,6 +552,38 @@ describe("acquireSlot / releaseSlot", () => {
     await releaseSlot(res.slotId);
   });
 
+  it("reaps a slot whose live pid was recycled", async () => {
+    writeRaw(
+      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+      JSON.stringify({ little_coder: { max_concurrency: 1 } }),
+    );
+    writeRaw(
+      concurrencyStatePath(),
+      JSON.stringify({
+        slots: [
+          {
+            slotId: "recycled",
+            pid: process.pid,
+            startedAt: new Date(Date.now() - 86_400_000).toISOString(),
+          },
+        ],
+      }),
+    );
+    __resetPidStartMemo();
+    const res = await acquireSlot({
+      waitMs: 5,
+      maxWaitMs: 100,
+      onTimeout: "fail",
+    });
+    expect(res.slotId).toBeTruthy();
+    if (!res.slotId) throw new Error("expected a replacement slot");
+    expect(res.slotId).not.toBe("recycled");
+    expect(readState().slots.map((slot) => (slot as any).slotId)).toEqual([
+      res.slotId,
+    ]);
+    await releaseSlot(res.slotId);
+  });
+
   it("when full, calls onWait and succeeds after a release", async () => {
     writeRaw(
       join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
@@ -565,8 +598,9 @@ describe("acquireSlot / releaseSlot", () => {
       waitMs: 0,
       notifyThrottleMs: 0,
     });
-    // Give the poll loop a couple of cycles while full.
-    await new Promise((r) => setTimeout(r, 40));
+    // Wait for the full-pool notification instead of assuming a fixed number
+    // of poll cycles will fit in a loaded machine's scheduling window.
+    await until("the first full-pool notification", () => waits.length > 0);
     expect(waits.length).toBeGreaterThan(0);
     expect(waits[0]).toEqual([1, 1]);
 
@@ -604,7 +638,7 @@ describe("acquireSlot / releaseSlot", () => {
       notifyThrottleMs: 0,
       maxWaitMs: 10_000,
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await until("the reaped full-pool notification", () => waits.length > 0);
     expect(waits.length).toBeGreaterThan(0);
     // Reaped count: only live-1 is alive (raw document had 3 slots).
     expect(waits[0]).toEqual([1, 1]);
@@ -623,9 +657,16 @@ describe("acquireSlot / releaseSlot", () => {
     );
     const first = await acquireSlot();
     expect(first.slotId).toBeTruthy();
-    const waiting = acquireSlot({ waitMs: 5 });
-    await new Promise((r) => setTimeout(r, 20));
-    // Bump the cap to 2 — the next poll must register without a release.
+    let observedFullPool = false;
+    const waiting = acquireSlot({
+      waitMs: 5,
+      onWait: () => {
+        observedFullPool = true;
+      },
+    });
+    await until("the waiter to observe the full pool", () => observedFullPool);
+    // Bump the cap after a full-pool poll — the next poll must register
+    // without a release.
     writeRaw(
       join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
       JSON.stringify({ little_coder: { max_concurrency: 2 } }),
@@ -646,6 +687,24 @@ describe("acquireSlot / releaseSlot", () => {
     expect(ids).not.toContain(a.slotId);
     expect(ids).toContain(b.slotId);
     await releaseSlot(b.slotId);
+  });
+
+  it("releaseSlot reaps recycled-pid slots even when the target is absent", async () => {
+    writeRaw(
+      concurrencyStatePath(),
+      JSON.stringify({
+        slots: [
+          {
+            slotId: "recycled",
+            pid: process.pid,
+            startedAt: new Date(Date.now() - 86_400_000).toISOString(),
+          },
+        ],
+      }),
+    );
+    __resetPidStartMemo();
+    await expect(releaseSlot("missing")).resolves.toBe(true);
+    expect(readState().slots).toEqual([]);
   });
 
   it("releaseSlot(null) is a no-op (never throws) and reports RELEASED", async () => {
@@ -691,6 +750,31 @@ describe("acquireSlot / releaseSlot", () => {
     await releaseSlot(res.slotId);
   });
 
+  it("repair retains a live lease and does not over-admit at the cap", async () => {
+    writeRaw(
+      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+      JSON.stringify({ little_coder: { max_concurrency: 1 } }),
+    );
+    const live = {
+      slotId: "live",
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+    };
+    const raw = JSON.stringify({ slots: [live] }, null, 2);
+    writeRaw(concurrencyStatePath(), raw.slice(0, -1));
+
+    const res = await acquireSlot({
+      waitMs: 5,
+      maxWaitMs: 40,
+      onTimeout: "fail",
+    });
+    expect(res).toMatchObject({ expired: true });
+    // The failed acquire was a no-op, so the damaged file is still present;
+    // release repairs it and removes the retained live lease.
+    await releaseSlot("live");
+    expect(readState().slots).toEqual([]);
+  });
+
   it("zero-length state file (the observed corruption) also self-heals on acquire", async () => {
     writeRaw(concurrencyStatePath(), "");
     const res = await acquireSlot({ waitMs: 5 });
@@ -732,7 +816,7 @@ describe("acquireSlot / releaseSlot", () => {
       waitMs: 5,
       notifyThrottleMs: 0,
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await until("the queued abort waiter to notify", () => waits.length > 0);
     expect(waits.length).toBeGreaterThan(0);
     controller.abort();
     const res = await resPromise;
@@ -769,27 +853,35 @@ describe("acquireSlot / releaseSlot", () => {
   });
 
   it("onWait is throttled while the pool stays full at the same count", async () => {
-    writeRaw(
-      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
-      JSON.stringify({ little_coder: { max_concurrency: 1 } }),
-    );
-    const held = await acquireSlot();
-    expect(held.slotId).toBeTruthy();
-    const waits: Array<[number, number]> = [];
-    // 500 ms throttle with 5 ms polls: fires once immediately, then stays
-    // throttled (count unchanged) for the 30 ms window below.
-    const resPromise = acquireSlot({
-      onWait: (count, max) => waits.push([count, max]),
-      waitMs: 5,
-      notifyThrottleMs: 500,
-      maxWaitMs: 10000,
-    });
-    await new Promise((r) => setTimeout(r, 30));
-    expect(waits.length).toBe(1);
-    expect(waits[0]).toEqual([1, 1]);
-    // no slot held yet — release the held one and let the waiter finish
-    await releaseSlot(held.slotId);
-    await resPromise;
+    vi.useFakeTimers();
+    try {
+      writeRaw(
+        join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+        JSON.stringify({ little_coder: { max_concurrency: 1 } }),
+      );
+      const held = await acquireSlot();
+      expect(held.slotId).toBeTruthy();
+      const waits: Array<[number, number]> = [];
+      // 500 ms throttle with 5 ms polls: fires once immediately, then stays
+      // throttled (count unchanged) for the 30 ms fake-timer window below.
+      const resPromise = acquireSlot({
+        onWait: (count, max) => waits.push([count, max]),
+        waitMs: 5,
+        notifyThrottleMs: 500,
+        maxWaitMs: 10000,
+      });
+      await vi.waitFor(() => expect(waits).toHaveLength(1));
+      expect(waits[0]).toEqual([1, 1]);
+      // Advance through several polls without reaching the throttle deadline.
+      await vi.advanceTimersByTimeAsync(30);
+      expect(waits).toHaveLength(1);
+      // no slot held yet — release the held one and let the waiter finish
+      await releaseSlot(held.slotId);
+      await vi.advanceTimersByTimeAsync(5);
+      await resPromise;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a queue-timeout degrade is MARKED in the state file (degraded array)", async () => {
@@ -1170,6 +1262,27 @@ describe("borrowSlot / unborrowSlot", () => {
     expect(res).toEqual({ ok: true, borrowed: false });
     const doc = JSON.parse(readFileSync(concurrencyStatePath(), "utf-8"));
     expect(doc.slots).toHaveLength(0);
+  });
+
+  it("borrowSlot refuses and reaps a slot with a recycled owner pid", async () => {
+    writeRaw(
+      concurrencyStatePath(),
+      JSON.stringify({
+        slots: [
+          {
+            slotId: "recycled",
+            pid: process.pid,
+            startedAt: new Date(Date.now() - 86_400_000).toISOString(),
+          },
+        ],
+      }),
+    );
+    __resetPidStartMemo();
+    await expect(borrowSlot("recycled", 4242)).resolves.toEqual({
+      ok: true,
+      borrowed: false,
+    });
+    expect(readState().slots).toEqual([]);
   });
 
   it("unborrowSlot clears the loan only for the matching borrower pid", async () => {
