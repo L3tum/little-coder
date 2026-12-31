@@ -2,6 +2,10 @@ import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { shouldAppendAgentsMd } from "../.pi/extensions/_shared/process-policy.mjs";
 import {
+  hasPlannotatorExtension,
+  withPlanModeToolsArgv,
+} from "../.pi/extensions/_shared/plannotator-tools.mjs";
+import {
   checkForUpdate,
   isValidSemver,
   readCacheAllowStale,
@@ -106,7 +110,7 @@ export function composeLauncherArgv({
   const cwdAgentsMd = join(cwd, "AGENTS.md");
   const appendCwdAgents = shouldAppendAgentsMd(agentsMd, cwdAgentsMd);
 
-  return [
+  const args = [
     "--no-context-files",
     "--no-extensions",
     ...(existsSync(agentsMd) ? ["--system-prompt", agentsMd] : []),
@@ -115,6 +119,12 @@ export function composeLauncherArgv({
     ...packageArgs,
     ...rawUserArgs.filter((arg) => arg !== "--no-update-check"),
   ];
+  // Pi filters extension tools against the initial allowlist. Keep the
+  // planner's phase tools in that registry whenever the planner is loaded;
+  // its idle phase still strips them from the active tool set.
+  return hasPlannotatorExtension([...extArgs, ...packageArgs, ...rawUserArgs])
+    ? withPlanModeToolsArgv(args)
+    : args;
 }
 
 /**

@@ -26,6 +26,10 @@ import { isSubagentProcess } from "../subagent-process.ts";
 // uses, so children run the parent's exact behaviour and the two spawn
 // sites can never drift — and no extension layer imports from bin/.
 import { shouldAppendAgentsMd, heapCapArg } from "../process-policy.mjs";
+import {
+  hasPlannotatorExtension,
+  includePlanModeTools,
+} from "../plannotator-tools.mjs";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -807,13 +811,29 @@ export function buildPiArgs(
   const thinking = agent.thinking ?? inheritedCliArgs.fallbackThinking;
   if (thinking) args.push("--thinking", thinking);
 
+  const childHasPlannotator = hasPlannotatorExtension(
+    inheritedCliArgs.extensionArgs,
+  );
+  const withPlannerTools = (tools: string[]) =>
+    childHasPlannotator ? includePlanModeTools(tools) : tools;
   if (agent.tools && agent.tools.length > 0) {
-    args.push("--tools", agent.tools.join(","));
+    args.push("--tools", withPlannerTools(agent.tools).join(","));
   } else if (agent.tools === undefined) {
     if (inheritedCliArgs.fallbackTools !== undefined) {
-      args.push("--tools", inheritedCliArgs.fallbackTools);
+      // Preserve the parent's allowlist, but retain the planner definitions
+      // in the child registry when plannotator was inherited.
+      const fallbackTools = withPlannerTools(
+        inheritedCliArgs.fallbackTools.split(","),
+      ).join(",");
+      args.push("--tools", fallbackTools);
     } else if (inheritedCliArgs.fallbackNoTools) {
-      args.push("--no-tools");
+      // Keep ordinary tools disabled, but retain the planner definitions so
+      // its planning phase can activate the submit tool. Idle strips both.
+      if (childHasPlannotator) {
+        args.push("--tools", includePlanModeTools([]).join(","));
+      } else {
+        args.push("--no-tools");
+      }
     }
   }
 

@@ -252,6 +252,10 @@ export function parseInheritedCliArgs(argv) {
   let i = 2; // skip executable + script name
   while (i < argv.length) {
     const raw = argv[i];
+    // Everything after -- is prompt text, not parent CLI configuration. The
+    // child supplies its own -p task, so do not proxy the delimiter or any
+    // flag-looking prompt tokens into its argv before that task.
+    if (raw === "--") break;
     if (!raw.startsWith("-")) {
       i++;
       continue;
@@ -396,14 +400,14 @@ export function parseInheritedCliArgs(argv) {
       continue;
     }
 
-    if (flagName === "--tools") {
+    if (flagName === "--tools" || flagName === "-t") {
       const [value, skip] = getValue();
       if (value !== undefined) fallbackTools = value;
       i += skip;
       continue;
     }
 
-    if (flagName === "--no-tools") {
+    if (flagName === "--no-tools" || flagName === "-nt") {
       fallbackNoTools = true;
       i++;
       continue;

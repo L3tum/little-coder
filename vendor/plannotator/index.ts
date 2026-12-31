@@ -298,20 +298,53 @@ export const PROJECT_TRUST_CAPABILITY_WARNING =
 export default function plannotator(pi: ExtensionAPI): void {
 	const currentPiSession = registerCurrentPiSession(pi);
 	let phase: Phase = "idle";
+	let idleCleanupPending = false;
+	// Pi does not await async event handlers. Serialize plan-mode transitions
+	// so an exit cannot overtake an enter that is still applying its tools.
+	let planModeTransition: Promise<void> = Promise.resolve();
+	const serializePlanMode = <T>(operation: () => Promise<T>): Promise<T> => {
+		const result = planModeTransition.then(operation);
+		planModeTransition = result.then(
+			() => undefined,
+			() => undefined,
+		);
+		return result;
+	};
 	void registerPlannotatorEventListeners(pi, {
-		handlePlanMode: async (mode, ctx) => {
-			if (mode === "status") return { phase };
-			if (mode === "enter") {
-				if (phase === "idle") await enterPlanning(ctx);
+		handlePlanMode: (mode, ctx) =>
+			serializePlanMode(async () => {
+				if (mode === "status") return { phase };
+				if (mode === "enter") {
+					// A new pipeline may start after a previous plan was approved and
+					// the session is still executing. Entering planning from that
+					// state must first release the execution phase's tools/state;
+					// otherwise the enter is a no-op and the pipeline never arms
+					// plannotator_submit_plan.
+					if (phase === "executing") await returnToIdle(ctx);
+					if (phase === "idle") await enterPlanning(ctx);
+					// If a previous enter failed after setting phase = planning,
+					// the handshake's retry must reapply the phase tools rather
+					// than treating planning as already complete.
+					else if (phase === "planning") {
+						if (!savedState) captureSavedState(ctx);
+						await applyPhaseConfig(ctx, { restoreSavedState: false });
+						// A retry can arrive after enterPlanning set the phase but
+						// before its first persist. Record planning now so a
+						// session_start resync cannot roll the armed pipeline back
+						// to idle and strip the submit tool.
+						persistState();
+						idleCleanupPending = false;
+					}
+					return { phase };
+				}
+				if (mode === "exit") {
+					if (phase !== "idle" || idleCleanupPending)
+						await exitToIdle(ctx);
+					return { phase };
+				}
+				await togglePlanMode(ctx);
 				return { phase };
-			}
-			if (mode === "exit") {
-				if (phase !== "idle") await exitToIdle(ctx);
-				return { phase };
-			}
-			await togglePlanMode(ctx);
-			return { phase };
-		},
+			}),
 	});
 	let lastSubmittedPath: string | null = null;
 	let checklistItems: ChecklistItem[] = [];
@@ -518,9 +551,20 @@ export default function plannotator(pi: ExtensionAPI): void {
 
 	function releaseAddedPhaseTools(): void {
 		const activeTools = pi.getActiveTools();
-		const nextTools = releasePhaseTools(activeTools, phaseAddedTools);
+		// Strip both planning-only tools, not just the additions recorded in
+		// this phase. This also covers --plan startup and resumed sessions
+		// where the tools were pre-active but absent from phaseAddedTools.
+		const nextTools = stripPlanningOnlyTools(
+			releasePhaseTools(activeTools, phaseAddedTools),
+		);
+		if (
+			nextTools.length !== activeTools.length ||
+			nextTools.some((tool, index) => tool !== activeTools[index])
+		)
+			pi.setActiveTools(nextTools);
+		// Keep the additions recorded until the update succeeds. If it throws,
+		// the handshake retry can remove the execution-only tools again.
 		phaseAddedTools = [];
-		if (nextTools.length !== activeTools.length) pi.setActiveTools(nextTools);
 	}
 
 	async function applyPhaseConfig(ctx: ExtensionContext, opts: { restoreSavedState?: boolean } = {}): Promise<void> {
@@ -550,17 +594,45 @@ export default function plannotator(pi: ExtensionAPI): void {
 						? [...configuredTools, PLAN_MARK_DONE_TOOL]
 						: configuredTools;
 			const selection = applyPhaseTools(
-				activeTools,
+				// Never inherit the other phase's planner tool, even when
+				// it was pre-active or a prior tool update failed.
+				stripPlanningOnlyTools(activeTools),
 				phaseAddedTools,
 				phaseTools,
 			);
-			phaseAddedTools = selection.addedTools;
 			if (
 				selection.activeTools.length !== activeTools.length ||
 				selection.activeTools.some((tool, index) => tool !== activeTools[index])
 			) {
 				pi.setActiveTools(selection.activeTools);
 			}
+			// The tool update itself succeeded, so record every configured
+			// addition now. The required-tool check below may still fail when
+			// Pi filters an excluded name; idle cleanup must be able to remove
+			// the other additions from this successful update.
+			phaseAddedTools = selection.addedTools;
+			// Pi silently ignores names excluded by --exclude-tools/-xt (or not
+			// present in its registry). Do not report a phase as armed when its
+			// required submit/mark-done tool was filtered out.
+			const requiredPhaseTool =
+				phase === "planning"
+					? PLAN_SUBMIT_TOOL
+					: phase === "executing"
+						? PLAN_MARK_DONE_TOOL
+						: null;
+			if (
+				requiredPhaseTool &&
+				!pi.getActiveTools().includes(requiredPhaseTool)
+			) {
+				// Preserve the successful tool update's addition set even though
+				// the phase cannot arm; otherwise a resume can forget configured
+				// tools that idle cleanup still needs to remove.
+				persistState();
+				throw new Error(
+					`Plannotator: required tool ${requiredPhaseTool} is not active; it may be excluded by --exclude-tools/-xt.`,
+				);
+			}
+
 		}
 
 		if (profile?.model) {
@@ -591,6 +663,7 @@ export default function plannotator(pi: ExtensionAPI): void {
 		captureSavedState(ctx);
 		await applyPhaseConfig(ctx, { restoreSavedState: false });
 		persistState();
+		idleCleanupPending = false;
 		ctx.ui.notify(
 			"Plannotator: planning mode enabled.",
 		);
@@ -607,6 +680,7 @@ export default function plannotator(pi: ExtensionAPI): void {
 	 * session entries, and events around it.
 	 */
 	async function returnToIdle(ctx: ExtensionContext): Promise<void> {
+		idleCleanupPending = true;
 		phase = "idle";
 		framingDelivered = false;
 		// Every caller reaches here FROM planning or executing, so this is the
@@ -626,6 +700,7 @@ export default function plannotator(pi: ExtensionAPI): void {
 		updateStatus(ctx);
 		updateWidget(ctx);
 		persistState();
+		idleCleanupPending = false;
 	}
 
 	async function exitToIdle(ctx: ExtensionContext): Promise<void> {
@@ -661,7 +736,7 @@ export default function plannotator(pi: ExtensionAPI): void {
 	// ── Commands & Shortcuts ─────────────────────────────────────────────
 
 	const planCommandHandler = async (_args: string, ctx: ExtensionContext): Promise<void> => {
-		await togglePlanMode(ctx);
+		await serializePlanMode(() => togglePlanMode(ctx));
 	};
 
 	pi.registerCommand("plan", {
@@ -1168,7 +1243,7 @@ export default function plannotator(pi: ExtensionAPI): void {
 	pi.registerShortcut(Key.ctrlAlt("p"), {
 		description: "Toggle plannotator",
 		handler: async (ctx) => {
-			await togglePlanMode(ctx);
+			await serializePlanMode(() => togglePlanMode(ctx));
 		},
 	});
 
@@ -1804,6 +1879,7 @@ Call ${PLAN_MARK_DONE_TOOL} immediately after each completed step and before the
 		}
 
 		if (phase === "idle") {
+			idleCleanupPending = true;
 			releaseAddedPhaseTools();
 			if (savedState) {
 				await restoreSavedState(ctx);
@@ -1819,6 +1895,7 @@ Call ${PLAN_MARK_DONE_TOOL} immediately after each completed step and before the
 		updateStatus(ctx);
 		updateWidget(ctx);
 		persistState();
+		if (phase === "idle") idleCleanupPending = false;
 	}
 
 	pi.on("session_start", async (_event, ctx) => {

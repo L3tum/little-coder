@@ -80,6 +80,7 @@ our tests instead of silently breaking the plan→approve handoff.
 | `index.ts` | skip stale model restore on phase exit (stage 1) |
 | `index.ts` | skip stale thinking-level restore on phase exit (stage 2) |
 | `index.ts` | remove the bottom task-list widget |
+| `index.ts` | re-enter planning from `executing` when a new pipeline requests plan mode |
 | `generated/ai/providers/claude-agent-sdk.ts` | stub — upstream ships source importing `@anthropic-ai/claude-agent-sdk`, which we don't install; stub keeps `npm run typecheck` green (provider unused) |
 | `generated/ai/providers/opencode-sdk.ts` | stub — same reason (`@opencode-ai/sdk`) |
 | `generated/html-to-markdown.ts` | bounded parse5 fallback replacing the Turndown importer; returns the original HTML verbatim when conversion exceeds its safety budget so content is not lost |

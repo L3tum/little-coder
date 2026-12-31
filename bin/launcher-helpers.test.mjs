@@ -255,6 +255,40 @@ describe("composeLauncherArgv", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("keeps plannotator phase tools in an explicit initial allowlist", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lc-argv-plannotator-"));
+    try {
+      const args = composeLauncherArgv({
+        pkgRoot: join(tmp, "pkg"),
+        cwd: join(tmp, "cwd"),
+        rawUserArgs: ["--tools", "read", "--print"],
+        extArgs: [],
+        packageArgs: [
+          "--extension",
+          join(tmp, "vendor", "plannotator", "index.ts"),
+        ],
+      });
+      const toolsIndex = args.indexOf("--tools");
+      expect(args[toolsIndex + 1]).toBe(
+        "read,plannotator_submit_plan,plannotator_mark_done",
+      );
+
+      const plannerPath = join(tmp, "vendor", "plannotator", "index.ts");
+      const rawExtensionArgs = composeLauncherArgv({
+        pkgRoot: join(tmp, "pkg"),
+        cwd: join(tmp, "cwd"),
+        rawUserArgs: ["--extension", plannerPath, "--tools", "read", "--print"],
+        extArgs: [],
+        packageArgs: [],
+      });
+      expect(rawExtensionArgs[rawExtensionArgs.indexOf("--tools") + 1]).toBe(
+        "read,plannotator_submit_plan,plannotator_mark_done",
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---- formatLaunchTiming (LITTLE_CODER_TIMING=1) ----
