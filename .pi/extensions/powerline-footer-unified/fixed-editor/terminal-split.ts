@@ -599,7 +599,7 @@ export class TerminalSplitCompositor {
    *
    * The TUI runs a render pass on every frame (e.g. while a spinner
    * animates), and the cluster carries stable content such as the
-   * "Dangerous Command, Execute?" prompt. Clearing and rewriting every
+   * "Command not on the allowlist — run it?" prompt. Clearing and rewriting every
    * line on every pass makes that content visibly flicker on terminals
    * that do not composite synchronized output atomically, and it sends
    * the same bytes to the pty needlessly. Only repaint lines whose

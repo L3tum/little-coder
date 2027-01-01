@@ -4428,7 +4428,7 @@ export default function (pi: ExtensionAPI) {
    *     security extension) just obtained EXPLICIT human approval for
    *     this exact tool call, consume the marker and skip the
    *     destructive-pattern confirm (the double-prompt fix — the gate's
-   *     "Dangerous Command, Execute?" already covered this exact command).
+   *     "Command not on the allowlist — run it?" already covered this exact command).
    *  2. Effective prefix policy PER SEGMENT (the gate's quote-aware
    *     segment scanner splits top-level `;`/`&&`/`||`/`|`/newline; the
    *     strictest hit wins: deny > ask > allow > none — the same rule the
@@ -4444,7 +4444,7 @@ export default function (pi: ExtensionAPI) {
    *     dangerous_tool channel has its own confirm.
    *
    * dangerous_tool channel — NO destructive confirm: the tool's own
-   *     "Dangerous Command, Execute?" prompt inside execute() is the
+   *     "Command not on the allowlist — run it?" prompt inside execute() is the
    *     single human checkpoint for that exact command. Only the prefix
    *     deny block (deny beats the escape hatch) and H1 run here.
    *

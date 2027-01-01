@@ -31,8 +31,13 @@ import {
 } from "../_shared/security-policy.mjs";
 import { awayDangerousNote, getAwayMode } from "../_shared/away-state.mjs";
 import { beginHumanWait, endHumanWait } from "../_shared/human-wait.mjs";
-import { getSafePrefixes } from "./allowlist.ts";
+import { allowBashPrefix, getSafePrefixes } from "./allowlist.ts";
 import {
+  promptPermanentApproval,
+  type PermanentApproval,
+} from "./permanent-approval.ts";
+import {
+  DANGEROUS_PROMPT_TITLE,
   evaluateBashGated,
   isExactSessionApproval,
   prefixPolicyForSources,
@@ -409,10 +414,10 @@ export function registerDangerousTool(pi: ExtensionAPI): void {
     label: "dangerous_tool",
     description:
       "Run a bash command that the sandbox gate (SAFE_PREFIXES allowlist) denied. " +
-      "Prompts the user with 'Dangerous Command, Execute?', offering 'Yes' (run once), " +
+      `Prompts the user with '${DANGEROUS_PROMPT_TITLE}', offering 'Yes' (run once), ` +
       "'For this Session' (run once AND remember the exact command for " +
-      "exact-only session recall — additional arguments prompt again for " +
-      "this approval), or 'No' (deny). If approved, executes " +
+      "exact-only session recall), 'Permanently' (edit and save a prefix for this " +
+      "project or globally), or 'No' (deny). If approved, executes " +
       "the command in the working directory (with the same shell/env semantics as the " +
       "bash tool) and returns its output (truncated like the bash tool). Execution is " +
       "capped at 30 minutes unless a shorter timeout is given. " +
@@ -650,30 +655,38 @@ export function registerDangerousTool(pi: ExtensionAPI): void {
         toolCallId !== "" ? toolCallId : `dangerous-tool-${Date.now()}`;
       beginHumanWait(waitId);
       let choice: string | undefined;
+      let permanent: PermanentApproval | null = null;
       try {
         // One approval language (same title as the gate's ask prompt, the
-        // body is the command alone), plus a third option: "For this
-        // Session" stores this exact command in the per-session store so
-        // only that identical command runs un-prompted for the rest of the
-        // session; extra arguments prompt again (a forked/
-        // resumed session has a different id and inherits none of it).
+        // body is the command alone). "For this Session" stores an exact
+        // command marker; "Permanently" opens the editable prefix/scope
+        // modal and saves through the ordinary /allow settings writer.
         choice = await ctx.ui.select(
-          `Dangerous Command, Execute?\n$ ${command}`,
-          ["Yes", "For this Session", "No"],
+          `${DANGEROUS_PROMPT_TITLE}\n$ ${command}`,
+          ["Yes", "For this Session", "Permanently", "No"],
         );
+        if (choice === "Permanently")
+          permanent = await promptPermanentApproval(ctx, command);
       } catch {
-        choice = undefined; // a cancelled/rejected select fails closed
+        choice = undefined; // a cancelled/rejected prompt fails closed
+        permanent = null;
       } finally {
         endHumanWait(waitId);
       }
-      const approved = choice === "Yes" || choice === "For this Session";
+      const approved =
+        choice === "Yes" ||
+        choice === "For this Session" ||
+        (choice === "Permanently" && permanent !== null);
       if (!approved) {
         markDangerousCall(sessionId, command, "denied");
         return {
           content: [
             {
               type: "text",
-              text: "User denied execution of this command. Do not retry the same command; choose a different approach or ask the user how to proceed.",
+              text:
+                choice === "Permanently"
+                  ? "Permanent approval was cancelled; the command was NOT executed."
+                  : "User denied execution of this command. Do not retry the same command; choose a different approach or ask the user how to proceed.",
             },
           ],
           details: {},
@@ -694,6 +707,37 @@ export function registerDangerousTool(pi: ExtensionAPI): void {
             `"For this Session" could not be saved — the command ran this once, but the next run will re-prompt`,
             "warning",
           );
+      }
+      if (choice === "Permanently" && permanent) {
+        const where = permanent.global
+          ? "globally (all projects)"
+          : "for this project";
+        try {
+          const saved = await allowBashPrefix(
+            permanent.prefix,
+            ctx.cwd,
+            permanent.global,
+          );
+          if (saved.ok) {
+            const savedTo = saved.path ? ` (saved to ${saved.path})` : "";
+            ctx.ui.notify(
+              saved.added
+                ? `Allowed "${saved.prefix.trim()}" permanently ${where}${savedTo}.`
+                : `"${saved.prefix.trim()}" is already allowed ${where}.`,
+              "info",
+            );
+          } else {
+            ctx.ui.notify(
+              `Permanent prefix could not be saved — the command ran this once, but the next run will re-prompt: ${saved.error ?? "unknown error"}`,
+              "warning",
+            );
+          }
+        } catch (err) {
+          ctx.ui.notify(
+            `Permanent prefix could not be saved — the command ran this once, but the next run will re-prompt: ${err instanceof Error ? err.message : String(err)}`,
+            "warning",
+          );
+        }
       }
       // The user sat at this prompt and chose to execute: an approval.
       markDangerousCall(sessionId, command, "approved");

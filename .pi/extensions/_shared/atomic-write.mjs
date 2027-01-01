@@ -137,11 +137,15 @@ function canonicalize(abs, state) {
   let root = initial.root;
   let current = root;
   const pending = initial.components;
+  let pendingIndex = 0;
   let missing = false;
   let dangling = false;
 
-  while (pending.length > 0) {
-    const component = pending.shift();
+  // Index the immutable component list instead of shifting it: shift()
+  // copies the remaining components on every iteration.
+  while (pendingIndex < pending.length) {
+    const component = pending[pendingIndex];
+    pendingIndex += 1;
     if (component.length === 0 || component === ".") continue;
     if (component === "..") {
       current = current === root ? root : dirname(current);
@@ -181,7 +185,7 @@ function canonicalize(abs, state) {
         // on an existing directory.
         dangling = true;
       }
-      if (pending.length > 0 && resolved.exists) {
+      if (pendingIndex < pending.length && resolved.exists) {
         try {
           if (!statSync(resolved.path).isDirectory()) {
             // A regular-file component is invalid, but not a dangling
@@ -200,7 +204,7 @@ function canonicalize(abs, state) {
 
     // A following component (including . or ..) requires this component to
     // be a directory, just as the kernel requires it.
-    if (pending.length > 0 && !st.isDirectory()) {
+    if (pendingIndex < pending.length && !st.isDirectory()) {
       return invalidCanonical(abs, true);
     }
     current = candidate;

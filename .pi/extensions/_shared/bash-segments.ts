@@ -30,8 +30,19 @@
  * - `malformed`: a segment would be empty (e.g. `ls |`) or nothing is left
  *   to run (empty input / only blank lines)
  */
+export type BashSegmentSeparator = ";" | "&&" | "||" | "|" | "\n" | null;
+
 export type BashSegmentScan =
-  | { kind: "segments"; segments: string[] }
+  | {
+      kind: "segments";
+      segments: string[];
+      /** Original, quote/escape-preserving segment text (metadata mode). */
+      rawSegments?: string[];
+      /** Separator following each segment, aligned with `segments`. */
+      separators?: BashSegmentSeparator[];
+      /** Expanding heredoc lines containing unmodelled parameter mutations. */
+      heredocMutations?: string[];
+    }
   | { kind: "forbidden"; operator: string }
   | { kind: "malformed" };
 
@@ -232,6 +243,19 @@ function scanBraced(
  * main double-quoted branch (true, true), bare word (false, false),
  * heredoc body line (false, true).
  */
+/** Whether an arithmetic expansion can assign or increment a variable. */
+export function bashArithmeticMayMutate(text: string): boolean {
+  let start = -1;
+  for (const marker of ["$((", "$["]) {
+    const index = text.indexOf(marker);
+    if (index >= 0 && (start < 0 || index < start)) start = index;
+  }
+  return (
+    start >= 0 &&
+    /(?<![=!<>])=(?!=)|(?<=<<|>>)=(?!=)|\+\+|--/.test(text.slice(start))
+  );
+}
+
 function scanDollarExpansion(
   text: string,
   start: number,
@@ -317,8 +341,15 @@ function scanDollarExpansion(
  *   On the input side, `<&word` with a non-digit word is a bash error
  *   ("ambiguous redirect"), so it is flagged malformed.
  */
-export function scanBashSegmentsDetailed(command: string): BashSegmentScan {
+export function scanBashSegmentsDetailed(
+  command: string,
+  includeMetadata = false,
+): BashSegmentScan {
   const segments: string[] = [];
+  const rawSegments: string[] = [];
+  const separators: BashSegmentSeparator[] = [];
+  const heredocMutations: string[] = [];
+  let rawStart = 0;
   let current = "";
   let quote: "'" | '"' | null = null;
   let escaped = false;
@@ -351,9 +382,18 @@ export function scanBashSegmentsDetailed(command: string): BashSegmentScan {
   // followed by the next line as valid.
   let lineComment = false;
 
-  const flush = () => {
+  const recordRawSegment = (end: number, separator: BashSegmentSeparator) => {
+    rawSegments.push(command.slice(rawStart, end));
+    separators.push(separator);
+  };
+  const flush = (
+    end: number,
+    separator: Exclude<BashSegmentSeparator, null>,
+  ) => {
     segments.push(current);
+    recordRawSegment(end, separator);
     current = "";
+    rawStart = end + separator.length;
   };
 
   // Heredoc operators (`<<DELIM` / `<<-DELIM`) are recognized inline; the
@@ -377,6 +417,10 @@ export function scanBashSegmentsDetailed(command: string): BashSegmentScan {
     expands: boolean;
   };
   const pendingHeredocs: PendingHeredoc[] = [];
+  // Consumed entries stay in place; advancing this cursor avoids the
+  // quadratic copying performed by Array.shift(). The array is reset before
+  // a later heredoc group so its memory stays bounded by the active group.
+  let pendingHeredocCursor = 0;
 
   // True when the line ends with an UNESCAPED backslash — an odd number
   // of trailing backslashes. In an EXPANDING heredoc body (unquoted
@@ -397,13 +441,13 @@ export function scanBashSegmentsDetailed(command: string): BashSegmentScan {
       }
     | { kind: "forbidden"; operator: string } => {
     let p = start;
-    while (pendingHeredocs.length > 0) {
-      const hd = pendingHeredocs[0];
+    while (pendingHeredocCursor < pendingHeredocs.length) {
+      const hd = pendingHeredocs[pendingHeredocCursor];
       for (;;) {
         if (p >= n) {
           // End-of-input before the delimiter: bash -c treats EOF as the
           // delimiter (warning only) — the remainder was the body.
-          pendingHeredocs.shift();
+          pendingHeredocCursor += 1;
           return { kind: "ok", end: n };
         }
         // Assemble the LOGICAL line before the delimiter comparison. An
@@ -432,11 +476,19 @@ export function scanBashSegmentsDetailed(command: string): BashSegmentScan {
         }
         if (hd.stripTabs) line = line.replace(/^\t+/, "");
         if (line === hd.delimiter) {
-          pendingHeredocs.shift();
+          pendingHeredocCursor += 1;
           p = eol === -1 ? n : eol + 1;
           break; // on to the next pending heredoc's body
         }
         if (hd.expands) {
+          if (
+            /\$\{[!#@*]?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?(?::=|\+?=)/.test(
+              line,
+            ) ||
+            /\[[^\]]*(?:=|\+\+|--)[^\]]*\]/.test(line) ||
+            bashArithmeticMayMutate(line)
+          )
+            heredocMutations.push(line);
           // Unquoted-delimiter body: bash expands it with double-quote
           // semantics — single quotes are plain characters and do NOT
           // inhibit command substitution. A backslash escapes the next
@@ -862,7 +914,7 @@ export function scanBashSegmentsDetailed(command: string): BashSegmentScan {
     }
     if (ch === "&") {
       if (command[i + 1] === "&") {
-        flush();
+        flush(i, "&&");
         trailingSep = true;
         i += 1;
         continue;
@@ -885,32 +937,35 @@ export function scanBashSegmentsDetailed(command: string): BashSegmentScan {
       // segment is still checked against the safe prefix list, so
       // `git status; git diff` is as safe as `git status && git diff`.
       // Trailing/doubled `;` yields an empty segment → "malformed".
-      flush();
+      flush(i, ";");
       trailingSep = true;
       continue;
     }
     if (ch === "|") {
       // Both `|` (pipeline) and `||` (short-circuit) split segments; every
       // resulting segment is still checked against the safe prefix list.
-      if (command[i + 1] === "|") i += 1;
-      flush();
+      const separator = command[i + 1] === "|" ? "||" : "|";
+      if (separator === "||") i += 1;
+      flush(i - (separator === "||" ? 1 : 0), separator);
       trailingSep = true;
       continue;
     }
     if (ch === "\n") {
-      if (pendingHeredocs.length > 0) {
+      if (pendingHeredocCursor < pendingHeredocs.length) {
         // This newline ends a heredoc-starting line: its command text
         // becomes a segment (already flushed if the line ended in
         // `;`/`&&`/`|` — `cat <<A;` is valid bash), and the heredoc
         // body/bodies begin on the next line(s).
         if (current.trim() !== "") {
           segments.push(current);
+          recordRawSegment(i, "\n");
           current = "";
         }
         trailingSep = false;
         const consumed = consumeHeredocBodies(i + 1);
         if (consumed.kind === "forbidden")
           return { kind: "forbidden", operator: consumed.operator };
+        rawStart = consumed.end;
         i = consumed.end - 1;
         continue;
       }
@@ -924,8 +979,10 @@ export function scanBashSegmentsDetailed(command: string): BashSegmentScan {
         if (trailingSep && !lineComment) return { kind: "malformed" };
       } else {
         segments.push(current);
+        recordRawSegment(i, "\n");
       }
       current = "";
+      rawStart = i + 1;
       trailingSep = false;
       lineComment = false;
       continue;
@@ -956,6 +1013,10 @@ export function scanBashSegmentsDetailed(command: string): BashSegmentScan {
           while (command[j] === " " || command[j] === "\t") j++;
           const dw = parseHeredocDelimiter(j);
           if (dw.kind !== "ok") return dw;
+          if (pendingHeredocCursor === pendingHeredocs.length) {
+            pendingHeredocs.length = 0;
+            pendingHeredocCursor = 0;
+          }
           pendingHeredocs.push({
             delimiter: dw.delimiter,
             stripTabs,
@@ -991,7 +1052,10 @@ export function scanBashSegmentsDetailed(command: string): BashSegmentScan {
   // Final segment: a dangling `;`/`&&`/`||`/`|` at end of input leaves a
   // real empty segment (→ malformed below); a trailing newline (or no
   // separator at all) does not — a trailing newline is just end-of-command.
-  if (trailingSep || current.trim() !== "") segments.push(current);
+  if (trailingSep || current.trim() !== "") {
+    segments.push(current);
+    recordRawSegment(n, null);
+  }
   // Nothing left to run (empty input, or only blank lines): malformed —
   // the same result the unconditional final flush gave before newlines
   // became separators.
@@ -999,7 +1063,20 @@ export function scanBashSegmentsDetailed(command: string): BashSegmentScan {
 
   const trimmed = segments.map((s) => s.trim());
   if (trimmed.some((s) => s.length === 0)) return { kind: "malformed" };
-  return { kind: "segments", segments: trimmed };
+  if (!includeMetadata) return { kind: "segments", segments: trimmed };
+  return {
+    kind: "segments",
+    segments: trimmed,
+    // Keep newlines in raw metadata: a backslash-newline is a line
+    // continuation, not a segment separator, and trimming it would leave a
+    // dangling backslash for the lossless word expander. Horizontal padding
+    // is still safe to remove because it cannot change word boundaries here.
+    rawSegments: rawSegments.map((s) => s.replace(/^[ \t\r]+|[ \t\r]+$/g, "")),
+    separators,
+    ...(heredocMutations.length > 0
+      ? { heredocMutations: [...heredocMutations] }
+      : {}),
+  };
 }
 
 /**

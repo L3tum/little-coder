@@ -35,6 +35,7 @@ import {
 } from "./allowlist.ts";
 import { registerDangerousTool } from "./dangerous.ts";
 import {
+  DANGEROUS_PROMPT_TITLE,
   DEFAULT_SANDBOX_POLICIES,
   SANDBOX_SCOPES,
   evaluateBashGated,
@@ -63,7 +64,7 @@ import {
 /**
  * Ring the attention bell (+ optional audio) for an interactive prompt —
  * the SAME audio-clues cue that fires for ask_user (which is on the
- * concurrency user-wait list), so a 'Dangerous Command, Execute?' prompt
+ * concurrency user-wait list), so a 'Command not on the allowlist — run it?' prompt
  * gets exactly the same notification as an ask_user question. Fails safe:
  * audio must never break the gate.
  */
@@ -242,7 +243,7 @@ export default function (pi: ExtensionAPI) {
       "python/typescript gate the whitelisted python (python/python3/pytest) and TS " +
       "(tsc/jest + TS diagnostics) commands; dangerous gates everything else the " +
       "SAFE_PREFIXES allowlist does not pre-approve. allow = pre-approved, deny = block " +
-      "with a dangerous_tool hint, ask = 'Dangerous Command, Execute?' prompt (bell).",
+      `with a dangerous_tool hint, ask = '${DANGEROUS_PROMPT_TITLE}' prompt (bell).`,
     handler: async (args, ctx) => {
       const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : process.cwd();
       const notify = (
@@ -740,7 +741,7 @@ export default function (pi: ExtensionAPI) {
               // The body is the command alone (the ask prompt's language
               // is unified with dangerous_tool's — one approval language).
               approved = await ctx.ui.confirm(
-                "Dangerous Command, Execute?",
+                DANGEROUS_PROMPT_TITLE,
                 `$ ${cmd}`,
               );
             } catch {

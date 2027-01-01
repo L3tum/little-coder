@@ -149,7 +149,7 @@ describe("human-wait re-arm (prompt up → the clock stops)", () => {
     vi.advanceTimersByTime(DEFAULT_MS - 10);
     expect(aborts).toHaveLength(0);
 
-    // the 'Dangerous Command, Execute?' prompt goes up just under the cap
+    // the 'Command not on the allowlist — run it?' prompt goes up just under the cap
     beginHumanWait("call-1");
     vi.advanceTimersByTime(10); // timer fires WHILE the human is being waited on
     expect(aborts).toHaveLength(0);

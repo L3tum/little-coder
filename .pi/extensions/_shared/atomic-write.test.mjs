@@ -12,6 +12,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -372,6 +373,21 @@ describe("atomic-write.mjs (lock-free atomic writer)", () => {
       });
       expect(canonicalizePath(`${repo}/file/..`)).toMatchObject({
         invalid: true,
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("canonicalizes a deep dot-component path without pending-list copies", () => {
+    const root = mkTmp("deep-dot-canonical");
+    try {
+      const result = canonicalizePath(root + "/.".repeat(5000));
+      expect(result).toMatchObject({
+        path: realpathSync(root),
+        exists: true,
+        dangling: false,
+        invalid: false,
       });
     } finally {
       rmSync(root, { recursive: true, force: true });

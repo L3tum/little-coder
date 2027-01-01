@@ -1084,7 +1084,7 @@ describe("bashBlockReason", () => {
       "call the tool 'dangerous_tool' with the same command",
     );
     expect(bashBlockReason("sudo rm -rf /")).toContain(
-      "Dangerous Command, Execute?",
+      "Command not on the allowlist — run it?",
     );
     expect(bashBlockReason("sudo rm -rf /")).toContain("/sandbox");
   });
@@ -1189,7 +1189,7 @@ describe("evaluateBashGated (sandbox policies)", () => {
     expect(blocked).toMatchObject({ kind: "block", scope: "dangerous" });
     expect(blocked.reason).toContain("not in SAFE_PREFIXES");
     expect(blocked.reason).toContain("dangerous_tool");
-    expect(blocked.reason).toContain("Dangerous Command, Execute?");
+    expect(blocked.reason).toContain("Command not on the allowlist — run it?");
     expect(
       evaluateBashGated("python3 x.py", undefined, CLASSIC_GATE_POLICIES).kind,
     ).toBe("allow");
@@ -3188,6 +3188,12 @@ describe("awk program inspection (the overlay that makes `awk ` safe)", () => {
   it("blocks system() and command pipes", () => {
     expect(safe(`awk 'BEGIN{system("ls")}' f`)).toBe(false);
     expect(safe(`awk 'BEGIN{system ("ls")}' f`)).toBe(false); // space before (
+    for (const whitespace of ["\t", " \t ", "\f", "\v", "\r"]) {
+      expect(
+        safe(`awk 'BEGIN{system${whitespace}("ls")}' f`),
+        JSON.stringify(whitespace),
+      ).toBe(false);
+    }
     expect(safe(`awk 'BEGIN{cmd = "ls"; system(cmd)}' f`)).toBe(false);
     expect(safe(`awk '{print a | "sort"}' f`)).toBe(false); // pipe output
     expect(safe(`awk '"ls" | getline line {print line}' f`)).toBe(false); // pipe input
@@ -3530,6 +3536,113 @@ describe("evaluateBashGated: per-segment prefix-policy matrix", () => {
     );
     expect(forbidden.kind).toBe("block");
   });
+
+  it("recalls only identical clean compound settings prefixes", () => {
+    const command = "mkdir -p compound && sleep 0";
+    const prefixes = [`${command} `];
+    const normalized = evaluateBashGated(
+      `  ${command.replace(" && ", "   &&   ")}  `,
+      prefixes,
+      CLASSIC_GATE_POLICIES,
+    );
+    expect(normalized).toMatchObject({
+      kind: "allow",
+      dangerousAutoAllow: true,
+    });
+    // The policy resolver can supply the same normalized settings prefix
+    // without the caller also including it in the prefix array.
+    expect(
+      evaluateBashGated(
+        command,
+        [],
+        CLASSIC_GATE_POLICIES,
+        undefined,
+        (segment) =>
+          segment === command
+            ? {
+                policy: "allow",
+                prefix: `${command} `,
+                source: "global",
+              }
+            : null,
+      ).kind,
+    ).toBe("allow");
+
+    // Ordinary single-segment prefix behavior is unchanged.
+    expect(
+      evaluateBashGated("sleep 0 1", ["sleep "], CLASSIC_GATE_POLICIES).kind,
+    ).toBe("allow");
+
+    // A longer chain has an unapproved sleep tail and must not inherit the
+    // exact echo/ls chain approval.
+    expect(
+      evaluateBashGated(
+        "echo ok && ls && sleep 1",
+        ["echo ok && ls ", "echo", "ls"],
+        CLASSIC_GATE_POLICIES,
+      ).kind,
+    ).toBe("block");
+
+    // A malformed compound prefix cannot bypass the structural scan failure.
+    expect(
+      evaluateBashGated("echo ok &&", ["echo ok && "], CLASSIC_GATE_POLICIES)
+        .kind,
+    ).toBe("block");
+  });
+
+  it("keeps compound settings approvals behind segment and language policies", () => {
+    const command = "mkdir -p compound && sleep 0";
+    const prefixes = [`${command} `];
+    const segmentPolicy = (policy: "deny" | "ask") => (segment: string) =>
+      segment === "sleep 0"
+        ? {
+            policy,
+            prefix: "sleep ",
+            source: "global" as const,
+          }
+        : null;
+
+    expect(
+      evaluateBashGated(
+        command,
+        prefixes,
+        CLASSIC_GATE_POLICIES,
+        undefined,
+        segmentPolicy("deny"),
+      ).kind,
+    ).toBe("block");
+    expect(
+      evaluateBashGated(
+        command,
+        prefixes,
+        { ...CLASSIC_GATE_POLICIES, dangerous: "allow" },
+        undefined,
+        segmentPolicy("ask"),
+      ).kind,
+    ).toBe("ask");
+
+    for (const [languageCommand, scope] of [
+      ["python3 x.py && ls", "python"],
+      ["npx tsc --noEmit && ls", "typescript"],
+    ] as const) {
+      for (const policy of ["deny", "ask"] as const) {
+        const policies: SandboxPolicies = {
+          ...CLASSIC_GATE_POLICIES,
+          python: scope === "python" ? policy : "allow",
+          typescript: scope === "typescript" ? policy : "allow",
+        };
+        const result = evaluateBashGated(
+          languageCommand,
+          [`${languageCommand} `, "ls"],
+          policies,
+        );
+        expect(result.kind, languageCommand).toBe(
+          policy === "deny" ? "block" : "ask",
+        );
+        expect(result.scope).toBe(scope);
+      }
+    }
+  });
 });
 
 describe("bash_allow → security.prefixes one-time startup migration", () => {
@@ -3767,5 +3880,112 @@ describe("bash_allow → security.prefixes one-time startup migration", () => {
     expect(_getLoadedBashAllowPrefixesForTests()).not.toContain(
       "other-legacy ",
     );
+  });
+});
+
+describe("GNU env wrapper classification regressions", () => {
+  it("unwraps abbreviations and clusters without losing path checks", () => {
+    const root = mkdtempSync(join(homedir(), "pg-permission-env-"));
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, "source.txt"), "source\n");
+    writeFileSync(join(workspace, "-"), "INSIDE\n");
+    const prefixes = ["cat ", "env"];
+    try {
+      for (const command of [
+        "env --s 'cat source.txt'",
+        "env --sp 'cat source.txt'",
+        "env --spl 'cat source.txt'",
+        "env --spli 'cat source.txt'",
+        "env -vS 'cat source.txt'",
+        "env -viS 'cat source.txt'",
+        "env -ivS 'cat source.txt'",
+        "env -S 'FOO=bar cat source.txt'",
+        "env -S 'cat\\_source.txt'",
+        "env 1FOO=bar cat source.txt",
+        "env FOO-BAR=bar cat source.txt",
+        "env =foo cat source.txt",
+        "env -- FOO=bar cat source.txt",
+        "env -- 'FOO=bar' cat source.txt",
+        "env LN='cat source.txt' env -S '${LN}'",
+        "env --u echo cat source.txt",
+        "env --un echo cat source.txt",
+        "env --uns echo cat source.txt",
+        "env --unse echo cat source.txt",
+        "env -iu echo cat source.txt",
+        "env -vu echo cat source.txt",
+        "env -ivu echo cat source.txt",
+        "env --a echo cat source.txt",
+        "env --ar echo cat source.txt",
+        "env --arg echo cat source.txt",
+        "env --argv echo cat source.txt",
+        "env -ia echo cat source.txt",
+        "env -iva echo cat source.txt",
+        "env --c . cat source.txt",
+        "env -iC . cat source.txt",
+        "env -iC. cat source.txt",
+        "env -i cat source.txt",
+        "env -0 cat source.txt",
+        "env -v cat source.txt",
+        "env --ignore-environment cat source.txt",
+        "env --null cat source.txt",
+        "env --debug cat source.txt",
+        "env --block-signal cat source.txt",
+        "env --default-signal=PIPE cat source.txt",
+        "env --ignore-signal cat source.txt",
+        "env --list-signal-handling cat source.txt",
+      ]) {
+        expect(isSafeBash(command, prefixes, workspace), command).toBe(true);
+      }
+      for (const command of [
+        "env -i",
+        "env -u FOO",
+        "env --split-string='FOO=bar'",
+        "env --help ln",
+      ]) {
+        expect(isSafeBash(command, prefixes, workspace), command).toBe(true);
+      }
+      for (const command of [
+        "env --s 'cat .env'",
+        "env -vS 'cat .env'",
+        "env -S 'FOO=bar cat /etc/passwd'",
+        "env -- FOO=bar cat /etc/passwd",
+        "env -- 'FOO=bar' cat .env",
+        "env LN='cat /etc/passwd' env -S '${LN}'",
+        "env --u echo cat /etc/passwd",
+        "env -iu echo cat /etc/passwd",
+        "env --a echo cat /etc/passwd",
+        "env --c . cat /etc/passwd",
+        "env -iC . cat .env",
+      ]) {
+        expect(isSafeBash(command, prefixes, workspace), command).toBe(false);
+      }
+      for (const command of [
+        "env --unknown cat source.txt",
+        "env --i cat source.txt",
+        "env -x cat source.txt",
+        "env -u",
+        "env --unset= echo cat source.txt",
+        "env -u= echo cat source.txt",
+        "env -uFOO=BAR echo cat source.txt",
+        "env --chdir= echo cat source.txt",
+        "env -C '' echo cat source.txt",
+        "env FOO=bar -i cat source.txt",
+        "env -- FOO=bar -i cat source.txt",
+      ]) {
+        expect(isSafeBash(command, prefixes, workspace), command).toBe(false);
+      }
+      for (const command of [
+        "cat ./- && env LN='ln -sf /etc/passwd -' env -S '${LN}' && cat ./-",
+        "cat ./- && LN='ln -sf /etc/passwd -' env -S '${LN}' && cat ./-",
+      ]) {
+        expect(
+          isSafeBash(command, ["cat ", "env", "ln"], workspace),
+          command,
+        ).toBe(false);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

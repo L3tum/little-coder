@@ -3,7 +3,7 @@
 // The permission gate classifies every bash segment; anything outside the
 // SAFE_PREFIXES allowlist falls into the catch-all "dangerous" scope (see
 // classifyScope in ../permission-gate/index.ts). Whatever the outcome —
-// approved at the "Dangerous Command, Execute?" prompt, auto-allowed
+// approved at the "Command not on the allowlist — run it?" prompt, auto-allowed
 // (session-recall via the dangerous_tool "For this Session" store, or the
 // `dangerous: allow` sandbox policy), or denied/blocked — the operator
 // wants the session VISIBLY marked, in the TUI footer and in the fleet

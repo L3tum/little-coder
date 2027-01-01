@@ -136,6 +136,19 @@ describe("safe-prefix boundary: the audit PoCs now require a prompt", () => {
       reason: expect.stringContaining("write-guarded path"),
     });
   });
+  it("keeps an early + inside the find -exec inner command", () => {
+    const cmd = "find match -exec cat -- + -name /etc/passwd {} +";
+    expect(gated(cmd)).toMatchObject({
+      kind: "ask",
+      reason: expect.stringContaining("/etc/passwd"),
+    });
+  });
+  it("scans outer predicates after a plus terminator", () => {
+    expect(gated("find . -exec cat {} + -delete")).toMatchObject({
+      kind: "ask",
+      reason: expect.stringContaining("-delete"),
+    });
+  });
   it("never loosens the guard for a find chained with a real operator", () => {
     // The escaped-`;` carve-out is ONLY for a lone find; a real separator or
     // chain still hits the shell-operator guard.

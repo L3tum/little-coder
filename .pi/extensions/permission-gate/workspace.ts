@@ -17,8 +17,17 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { getAgentDir } from "../_shared/little-coder-settings.mjs";
 import { normalizeWritePath } from "../_shared/normalize-write-path.ts";
 import { getToolPath } from "../_shared/get-tool-path.ts";
-import { scanBashSegments } from "../_shared/bash-segments.ts";
+import { scanBashSegmentsDetailed } from "../_shared/bash-segments.ts";
 import { canonicalizePath } from "../_shared/security-policy.mjs";
+import {
+  createShellExpansionBudget,
+  expandPathVariables,
+  expandShellSegment,
+  getShellVariable,
+  type ShellExpansionBudget,
+  type ShellVariables,
+  type ShellWord,
+} from "./path-expansion.ts";
 
 export type ExternalFilePolicy = "deny" | "ask" | "accept";
 
@@ -28,6 +37,124 @@ export interface WorkspaceBoundaryConfig {
 
 export interface ExternalAccessRequest {
   summary: string;
+}
+
+/**
+ * Decision-local path and expansion state. Nothing here is module-global:
+ * a fresh context is created for each top-level gate/tool decision and is
+ * only reused by recursive work belonging to that same decision.
+ */
+interface CanonicalizationEntry {
+  path: string | null;
+  error: unknown;
+}
+
+export interface WorkspacePathCache {
+  entries: Map<string, CanonicalizationEntry>;
+  /** A filesystem mutation may have changed a previously proven path. */
+  invalidated?: boolean;
+}
+
+export interface WorkspaceDecisionContext {
+  paths: WorkspacePathCache;
+  expansion: ShellExpansionBudget;
+  /** An ln mutation in a scope whose readers may overlap or follow it. */
+  lnMutationScope?: {
+    segment: string;
+  };
+}
+
+export function createWorkspaceDecisionContext(): WorkspaceDecisionContext {
+  return {
+    paths: { entries: new Map() },
+    expansion: createShellExpansionBudget(),
+  };
+}
+
+const MAX_CANONICALIZATION_ENTRIES = 4096;
+
+function canonicalizationKey(cwd: string, rawPath: string): string {
+  // canonicalizePath also consults the process cwd and tilde-related env
+  // values. Include them so a decision can never reuse a result computed
+  // under different resolution inputs.
+  return JSON.stringify([
+    process.cwd(),
+    cwd,
+    rawPath,
+    process.env.HOME ?? null,
+    process.env.OLDPWD ?? null,
+  ]);
+}
+
+function cacheEntry(
+  context: WorkspaceDecisionContext,
+  key: string,
+  entry: CanonicalizationEntry,
+): void {
+  if (
+    context.paths.entries.has(key) ||
+    context.paths.entries.size < MAX_CANONICALIZATION_ENTRIES
+  )
+    context.paths.entries.set(key, entry);
+}
+
+function rememberCanonicalPath(
+  context: WorkspaceDecisionContext | undefined,
+  cwd: string,
+  rawPath: string,
+  path: string,
+): void {
+  if (!context) return;
+  const entry = { path, error: null };
+  cacheEntry(context, canonicalizationKey(cwd, rawPath), entry);
+  if (isAbsolute(rawPath))
+    cacheEntry(context, canonicalizationKey(process.cwd(), rawPath), entry);
+  if (isAbsolute(path)) {
+    // Callers commonly canonicalize once through resolveWorkspacePath and
+    // then pass that absolute result to several boundary helpers. Memoize
+    // the canonical spelling too, without normalizing any raw `..` early.
+    cacheEntry(context, canonicalizationKey(process.cwd(), path), entry);
+    cacheEntry(context, canonicalizationKey(cwd, path), entry);
+  }
+}
+
+function rememberCanonicalizationFailure(
+  context: WorkspaceDecisionContext | undefined,
+  cwd: string,
+  rawPath: string,
+  error: unknown,
+): void {
+  if (!context) return;
+  cacheEntry(context, canonicalizationKey(cwd, rawPath), {
+    path: null,
+    error,
+  });
+}
+
+function canonicalizeForDecision(
+  cwd: string,
+  rawPath: string,
+  context?: WorkspaceDecisionContext,
+): string {
+  if (!context) return canonicalizePath(cwd, rawPath);
+  if (context.paths.invalidated)
+    throw new Error("filesystem changed during this decision");
+  const key = canonicalizationKey(cwd, rawPath);
+  const cached = context.paths.entries.get(key);
+  if (cached) {
+    if (cached.path !== null) return cached.path;
+    throw cached.error;
+  }
+  try {
+    const path = canonicalizePath(cwd, rawPath);
+    rememberCanonicalPath(context, cwd, rawPath, path);
+    return path;
+  } catch (error) {
+    rememberCanonicalizationFailure(context, cwd, rawPath, error);
+    if (isAbsolute(rawPath))
+      rememberCanonicalizationFailure(context, process.cwd(), rawPath, error);
+    throw error;
+  }
 }
 
 // Lazy (computed per call): getAgentDir() reads $PI_CODING_AGENT_DIR at call
@@ -96,44 +223,6 @@ export function isGuardedSecretPath(absPath: string): boolean {
   return GUARDED_SECRET_PATH_RES.some((re) => re.test(absPath));
 }
 
-/** Extract the plain path argument from a leading cd command. */
-function cdArgument(command: string): string | null {
-  const trimmed = command.trim();
-  // Only horizontal whitespace may separate `cd` from its target: the `s`
-  // flag lets the capture span newlines (a `cd` chained to a multi-line
-  // remainder), but a newline right after `cd` (or its whitespace) ends the
-  // cd parse — that is a bare `cd` (target = $HOME), and the next line is
-  // NOT the target. The target is cut at the first &&/;/newline below; the
-  // capture is split BEFORE trimming, so a leading newline keeps the target
-  // empty instead of becoming the next line's first word.
-  const cdMatch = trimmed.match(/^cd[ \t]+(.*)$/s) ?? trimmed.match(/^cd$/);
-  if (!cdMatch) return null;
-  const rawTarget = (cdMatch[1] ?? "").split(/[ \t]*&&|;|\n/)[0].trim();
-  // Use the structural scanner to remove redirections from the cd head. The
-  // raw target is retained as a fallback for malformed/unsupported forms;
-  // the policy's own scan remains authoritative for those forms.
-  const head = trimmed.split(/\s*(?:&&|;|\n)/)[0];
-  const scanned = scanBashSegments(head);
-  if (scanned?.length === 1) {
-    const segment = scanned[0].trim();
-    const cdSegment = segment.match(/^cd(?:[ \t]+(.*))?$/s);
-    if (cdSegment) {
-      const normalizedTarget = (cdSegment[1] ?? "").trim();
-      if (!/[<>]/.test(rawTarget)) return rawTarget;
-      // Scanner normalization removes quotes. Only use it for a plain,
-      // unquoted target; complex quoted/escaped targets fail closed rather
-      // than accidentally expanding a quoted tilde or losing a raw path.
-      if (!/['"\\]/.test(rawTarget)) return normalizedTarget;
-      return null;
-    }
-  }
-  // A redirect-bearing head that did not scan as one plain cd is not a
-  // trustworthy path chain. Let the ordinary gate reject it instead of
-  // treating redirect text as a directory name.
-  if (/[<>]/.test(rawTarget)) return null;
-  return rawTarget;
-}
-
 function absoluteCwd(cwd: string): string {
   return isAbsolute(cwd) ? cwd : `${process.cwd()}${sep}${cwd || "."}`;
 }
@@ -165,44 +254,201 @@ export function expandCdPath(
   arg: string,
   cwd: string,
   oldPwd: string | null = process.env.OLDPWD ?? null,
+  variables?: ShellVariables,
+  quoted = false,
+  emptyIsHome = false,
+  cdDash = true,
+  context?: WorkspaceDecisionContext,
 ): string {
-  if (arg === "" || arg === "~") return homedir();
-  if (arg.startsWith("~/")) return `${homedir()}${sep}${arg.slice(2)}`;
-  if (arg === "~+" || arg.startsWith("~+/")) {
-    const base = absoluteCwd(cwd);
-    return arg === "~+" ? base : `${base}${sep}${arg.slice(3)}`;
+  const decisionContext = context ?? createWorkspaceDecisionContext();
+  if (quoted && arg.startsWith("~"))
+    throw new Error(
+      "quoted tilde is literal and cannot be proven as a cd home",
+    );
+  if (
+    !quoted &&
+    arg.startsWith("~") &&
+    arg !== "~-" &&
+    !arg.startsWith("~-/")
+  ) {
+    const namedUser = /^~([A-Za-z0-9_.-]+)(\/.*)?$/.exec(arg);
+    if (namedUser) homeForUser(namedUser[1]);
   }
   if (arg === "-" || arg === "~-" || arg.startsWith("~-/")) {
-    const old = oldPwd;
-    if (!old) throw new Error("OLDPWD is not available");
-    return arg === "~-" || arg === "-" ? old : `${old}${sep}${arg.slice(3)}`;
+    const old = getShellVariable("OLDPWD", {
+      cwd,
+      oldPwd,
+      env: process.env,
+      variables,
+    });
+    if (!old.set) throw new Error("OLDPWD is not available");
   }
-  const namedUser = /^~([A-Za-z0-9_.-]+)(\/.*)?$/.exec(arg);
-  if (namedUser) {
-    const home = homeForUser(namedUser[1]);
-    return namedUser[2] ? `${home}${namedUser[2]}` : home;
+  // Reuse the lossless word expander through a synthetic cd command. This
+  // preserves quoted empty words and removes empty unquoted expansions before
+  // deciding whether cd has a target.
+  const scan = scanBashSegmentsDetailed(`cd ${arg}`, true);
+  if (
+    scan.kind !== "segments" ||
+    scan.segments.length !== 1 ||
+    !scan.rawSegments?.[0]
+  )
+    throw new Error(`cannot resolve cd target "${arg}"`);
+  const expanded = expandShellSegment(scan.rawSegments[0], {
+    cwd,
+    oldPwd,
+    env: process.env,
+    variables,
+    budget: decisionContext.expansion,
+  });
+  if (!expanded || expanded.redirects.length > 0) {
+    // fd-only redirects are harmless to cd's operand list; file redirects
+    // are handled by the structural scanner before this helper is called.
+    if (!expanded || expanded.redirects.some((r) => !r.fdDup))
+      throw new Error(`cannot resolve cd target "${arg}"`);
   }
-  if (arg.startsWith("~"))
-    throw new Error(`cannot resolve cd tilde prefix in "${arg}"`);
-  // Do not normalize here: isNoopCd/resolveCdTarget canonicalize each raw
-  // component, including symlink/.. ordering.
-  return isAbsolute(arg) ? arg : cwd ? `${absoluteCwd(cwd)}${sep}${arg}` : arg;
+  if (expanded.words.some((word) => /[*?\[]/.test(word.text)))
+    throw new Error("globbed cd target is ambiguous");
+  const targets = expanded.words.slice(1);
+  if (targets.length > 1)
+    throw new Error(`cd target "${arg}" expands to multiple words`);
+  if (targets.length === 0) {
+    if (arg === "" && quoted) return absoluteCwd(cwd);
+    if (arg === "" || (emptyIsHome && !quoted)) {
+      const home = cdVariable("HOME", cwd, oldPwd, variables);
+      if (home === null) throw new Error("HOME is not available");
+      return home === "" ? absoluteCwd(cwd) : home;
+    }
+    if (!cdDash && arg !== "" && !quoted)
+      throw new Error("empty unquoted expansion has no path operand");
+    return absoluteCwd(cwd);
+  }
+  if (cdDash && targets[0].text.startsWith("-") && targets[0].text !== "-")
+    throw new Error("cd options are not modeled");
+  if (
+    cdDash &&
+    targets[0].text !== "" &&
+    !isAbsolute(targets[0].text) &&
+    targets[0].text !== "-" &&
+    targets[0].text !== "." &&
+    targets[0].text !== ".." &&
+    !targets[0].text.startsWith("./") &&
+    !targets[0].text.startsWith("../")
+  ) {
+    const cdpath = expandPathVariables("$CDPATH", {
+      cwd,
+      oldPwd,
+      env: process.env,
+      variables,
+      budget: decisionContext.expansion,
+      ignoreLegacyMarkers: true,
+    });
+    if (cdpath === null || cdpath !== "")
+      throw new Error("CDPATH makes the cd target ambiguous");
+  }
+  if (!cdDash && targets[0].text === "-") return `${absoluteCwd(cwd)}${sep}-`;
+  return cdExpandedTarget(targets[0], cwd, oldPwd, variables);
 }
 
-/** Resolve the target of a leading plain cd chain, or null when it is invalid. */
+function cdVariable(
+  name: "HOME" | "OLDPWD",
+  cwd: string,
+  oldPwd: string | null,
+  variables?: ShellVariables,
+): string | null {
+  const value = getShellVariable(name, {
+    cwd,
+    oldPwd,
+    env: process.env,
+    variables,
+  });
+  return value.set ? value.value : null;
+}
+
+/** Resolve an already-expanded cd word. Parameter and tilde expansion have
+ * already happened in expandShellSegment; only cd's special bare '-' remains. */
+function cdExpandedTarget(
+  arg: ShellWord | undefined,
+  cwd: string,
+  oldPwd: string | null,
+  variables?: ShellVariables,
+): string {
+  if (!arg) {
+    const home = cdVariable("HOME", cwd, oldPwd, variables);
+    if (home === null) throw new Error("HOME is not available");
+    return home === "" ? absoluteCwd(cwd) : home;
+  }
+  if (arg.text === "") return absoluteCwd(cwd); // quoted empty cd is a no-op
+  if (arg.text === "-") {
+    const old = cdVariable("OLDPWD", cwd, oldPwd, variables);
+    if (old === null) throw new Error("OLDPWD is not available");
+    return old === "" ? absoluteCwd(cwd) : old;
+  }
+  if (arg.text.startsWith("~")) {
+    // A quoted/escaped tilde, or one produced by a parameter value, is a
+    // literal component. An original unquoted tilde was expanded by the
+    // lexer and cannot normally remain here.
+    if (arg.tildeExpanded !== true)
+      return `${absoluteCwd(cwd)}${sep}${arg.text}`;
+    throw new Error("ambiguous tilde produced by expansion");
+  }
+  return isAbsolute(arg.text)
+    ? arg.text
+    : `${absoluteCwd(cwd)}${sep}${arg.text}`;
+}
+
+/** Resolve the target of a leading cd chain, or null when it is invalid. */
 export function resolveCdTarget(
   command: string,
   cwd: string,
   oldPwd: string | null = process.env.OLDPWD ?? null,
+  variables?: ShellVariables,
+  context?: WorkspaceDecisionContext,
 ): string | null {
+  const decisionContext = context ?? createWorkspaceDecisionContext();
   try {
-    const arg = cdArgument(command);
-    if (arg === null) return null;
+    const scan = scanBashSegmentsDetailed(command, true);
+    if (scan.kind !== "segments" || !scan.rawSegments?.length) return null;
+    const expanded = expandShellSegment(scan.rawSegments[0], {
+      cwd,
+      oldPwd,
+      env: process.env,
+      variables,
+      budget: decisionContext.expansion,
+    });
+    if (!expanded || expanded.words[0]?.text !== "cd") return null;
+    if (expanded.words.some((word) => /[*?\[]/.test(word.text))) return null;
+    const targets = expanded.words.slice(1);
+    if (targets.length > 1) return null;
+    const rawTarget = targets[0];
+    if (rawTarget && rawTarget.text.startsWith("-") && rawTarget.text !== "-")
+      return null;
+    if (
+      rawTarget &&
+      rawTarget.text !== "" &&
+      !isAbsolute(rawTarget.text) &&
+      rawTarget.text !== "-" &&
+      rawTarget.text !== "." &&
+      rawTarget.text !== ".." &&
+      !rawTarget.text.startsWith("./") &&
+      !rawTarget.text.startsWith("../")
+    ) {
+      const cdpath = expandPathVariables("$CDPATH", {
+        cwd,
+        oldPwd,
+        env: process.env,
+        variables,
+        budget: decisionContext.expansion,
+        ignoreLegacyMarkers: true,
+      });
+      // CDPATH can select a different directory for a relative cd operand.
+      // Unless it is empty, the ordinary cwd/relative proof is insufficient.
+      if (cdpath === null || cdpath !== "") return null;
+    }
     // Keep the raw target until canonicalizePath has resolved each component;
     // path.resolve here would erase a symlink before its `..`.
-    const target = expandCdPath(arg, cwd, oldPwd);
+    const target = cdExpandedTarget(targets[0], cwd, oldPwd, variables);
     const base = isAbsolute(target) ? process.cwd() : cwd || process.cwd();
-    return normalize(canonicalizePath(base, target));
+    return normalize(canonicalizeForDecision(base, target, decisionContext));
   } catch {
     // A symlink loop, unknown ~user, or missing OLDPWD must not turn a cd
     // chain into an allow by falling back to the old lexical spelling.
@@ -214,30 +460,54 @@ export function isNoopCd(
   command: string,
   cwd: string,
   oldPwd: string | null = process.env.OLDPWD ?? null,
+  variables?: ShellVariables,
+  context?: WorkspaceDecisionContext,
 ): boolean {
-  const normalizedTarget = resolveCdTarget(command, cwd, oldPwd);
+  const decisionContext = context ?? createWorkspaceDecisionContext();
+  const normalizedTarget = resolveCdTarget(
+    command,
+    cwd,
+    oldPwd,
+    variables,
+    decisionContext,
+  );
   if (normalizedTarget === null) return false;
   try {
-    const normalizedCwd = normalize(canonicalizePath(process.cwd(), cwd));
-    return isWithinWorkspace(normalizedCwd, normalizedTarget);
+    const normalizedCwd = normalize(
+      canonicalizeForDecision(process.cwd(), cwd, decisionContext),
+    );
+    return isWithinWorkspace(normalizedCwd, normalizedTarget, decisionContext);
   } catch {
     return false;
   }
 }
 
-export function resolveWorkspacePath(inputPath: string, cwd: string): string {
+export function resolveWorkspacePath(
+  inputPath: string,
+  cwd: string,
+  context?: WorkspaceDecisionContext,
+): string {
   try {
-    return canonicalizePath(cwd, inputPath);
-  } catch {
+    return canonicalizeForDecision(cwd, inputPath, context);
+  } catch (error) {
     // Keep the raw spelling (including link/..) on the error path. Downstream
     // workspace checks will fail closed instead of collapsing the components
     // and accidentally approving an external target.
-    if (inputPath === "~") return homedir();
-    if (inputPath.startsWith("~/"))
-      return `${homedir()}${sep}${inputPath.slice(2)}`;
-    if (isAbsolute(inputPath)) return inputPath;
-    const base = isAbsolute(cwd) ? cwd : `${process.cwd()}${sep}${cwd}`;
-    return `${base}${sep}${inputPath}`;
+    let fallback: string;
+    if (inputPath === "~") fallback = homedir();
+    else if (inputPath.startsWith("~/"))
+      fallback = `${homedir()}${sep}${inputPath.slice(2)}`;
+    else if (isAbsolute(inputPath)) fallback = inputPath;
+    else {
+      const base = isAbsolute(cwd) ? cwd : `${process.cwd()}${sep}${cwd}`;
+      fallback = `${base}${sep}${inputPath}`;
+    }
+    // The fallback is deliberately not a canonical success. Remember the
+    // failure under that spelling too, so a later boundary check cannot
+    // accidentally canonicalize the raw fallback and turn it into an allow.
+    rememberCanonicalizationFailure(context, process.cwd(), fallback, error);
+    rememberCanonicalizationFailure(context, cwd, fallback, error);
+    return fallback;
   }
 }
 
@@ -249,15 +519,19 @@ export function resolveWorkspacePath(inputPath: string, cwd: string): string {
  * (for example a symlink loop), return false rather than collapsing the raw
  * components and accidentally allowing an external target.
  */
-export function isWithinWorkspace(root: string, target: string): boolean {
+export function isWithinWorkspace(
+  root: string,
+  target: string,
+  context?: WorkspaceDecisionContext,
+): boolean {
   const within = (r: string, t: string) => {
     const rel = relative(r, t);
     return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
   };
   try {
     return within(
-      canonicalizePath(process.cwd(), root),
-      canonicalizePath(process.cwd(), target),
+      canonicalizeForDecision(process.cwd(), root, context),
+      canonicalizeForDecision(process.cwd(), target, context),
     );
   } catch {
     // Missing leaves are handled by canonicalizePath itself. Any other
@@ -419,17 +693,32 @@ export function hasParentTraversal(value: string): boolean {
   }
 }
 
-export function isWithinDefaultAllowedTmp(target: string): boolean {
+export function isWithinDefaultAllowedTmp(
+  target: string,
+  context?: WorkspaceDecisionContext,
+): boolean {
   // Pass raw paths through: path.resolve before isWithinWorkspace would
   // collapse a symlink/.. pair before the canonical check can see it.
-  return isWithinWorkspace(tmpdir(), target);
+  return isWithinWorkspace(tmpdir(), target, context);
 }
 
-export function isTrustedToolTempFilePath(target: string): boolean {
+export function isTrustedToolTempFilePath(
+  target: string,
+  context?: WorkspaceDecisionContext,
+): boolean {
   try {
-    const canonicalTarget = canonicalizePath(process.cwd(), target);
-    const canonicalTmpDir = canonicalizePath(process.cwd(), tmpdir());
-    if (!isWithinWorkspace(canonicalTmpDir, canonicalTarget)) return false;
+    const canonicalTarget = canonicalizeForDecision(
+      process.cwd(),
+      target,
+      context,
+    );
+    const canonicalTmpDir = canonicalizeForDecision(
+      process.cwd(),
+      tmpdir(),
+      context,
+    );
+    if (!isWithinWorkspace(canonicalTmpDir, canonicalTarget, context))
+      return false;
     const fileName = basename(canonicalTarget);
     return /^pi-bash-[^.]+\.log$/i.test(fileName);
   } catch {
@@ -437,10 +726,18 @@ export function isTrustedToolTempFilePath(target: string): boolean {
   }
 }
 
-export function isTrustedToolTempGlob(base: string, pattern: string): boolean {
+export function isTrustedToolTempGlob(
+  base: string,
+  pattern: string,
+  context?: WorkspaceDecisionContext,
+): boolean {
   try {
-    const canonicalBase = canonicalizePath(process.cwd(), base);
-    const canonicalTmpDir = canonicalizePath(process.cwd(), tmpdir());
+    const canonicalBase = canonicalizeForDecision(process.cwd(), base, context);
+    const canonicalTmpDir = canonicalizeForDecision(
+      process.cwd(),
+      tmpdir(),
+      context,
+    );
     if (canonicalBase !== canonicalTmpDir) return false;
     return /^pi-bash-.*\.log$/i.test(pattern) && !hasParentTraversal(pattern);
   } catch {
@@ -448,40 +745,52 @@ export function isTrustedToolTempGlob(base: string, pattern: string): boolean {
   }
 }
 
-export function isWithinUserSkillsRoot(target: string): boolean {
+export function isWithinUserSkillsRoot(
+  target: string,
+  context?: WorkspaceDecisionContext,
+): boolean {
   const root =
     process.env.LITTLE_CODER_USER_SKILLS_DIR ||
     join(homedir(), ".pi", "skills");
-  return isWithinWorkspace(root, target);
+  return isWithinWorkspace(root, target, context);
 }
 
 export function getExternalWorkspaceAccess(
   toolName: string,
   input: Record<string, unknown> | undefined,
   cwd: string,
+  context?: WorkspaceDecisionContext,
 ): ExternalAccessRequest | null {
   if (!input || typeof input !== "object") return null;
+  const decisionContext = context ?? createWorkspaceDecisionContext();
 
   if (toolName === "read") {
     const path = getToolPath(input);
     if (!path) return null;
-    const resolved = resolveWorkspacePath(path, cwd);
+    const resolved = resolveWorkspacePath(path, cwd, decisionContext);
     if (
-      isWithinDefaultAllowedTmp(resolved) ||
-      isTrustedToolTempFilePath(resolved) ||
-      isWithinUserSkillsRoot(resolved)
+      isWithinDefaultAllowedTmp(resolved, decisionContext) ||
+      isTrustedToolTempFilePath(resolved, decisionContext) ||
+      isWithinUserSkillsRoot(resolved, decisionContext)
     )
       return null;
-    return isWithinWorkspace(cwd, resolved) ? null : { summary: resolved };
+    return isWithinWorkspace(cwd, resolved, decisionContext)
+      ? null
+      : { summary: resolved };
   }
 
   if (toolName === "edit") {
     const path = getToolPath(input);
     if (!path) return null;
-    const resolved = resolveWorkspacePath(path, cwd);
-    if (isWithinDefaultAllowedTmp(resolved) || isWithinUserSkillsRoot(resolved))
+    const resolved = resolveWorkspacePath(path, cwd, decisionContext);
+    if (
+      isWithinDefaultAllowedTmp(resolved, decisionContext) ||
+      isWithinUserSkillsRoot(resolved, decisionContext)
+    )
       return null;
-    return isWithinWorkspace(cwd, resolved) ? null : { summary: resolved };
+    return isWithinWorkspace(cwd, resolved, decisionContext)
+      ? null
+      : { summary: resolved };
   }
 
   if (toolName === "write" || toolName === "delete") {
@@ -503,25 +812,35 @@ export function getExternalWorkspaceAccess(
             ? `${cwd}${sep}${path}`
             : path
         : normalized.path;
-    const resolved = resolveWorkspacePath(rawPath, cwd);
-    if (isWithinDefaultAllowedTmp(resolved) || isWithinUserSkillsRoot(resolved))
+    const resolved = resolveWorkspacePath(rawPath, cwd, decisionContext);
+    if (
+      isWithinDefaultAllowedTmp(resolved, decisionContext) ||
+      isWithinUserSkillsRoot(resolved, decisionContext)
+    )
       return null;
-    return isWithinWorkspace(cwd, resolved) ? null : { summary: resolved };
+    return isWithinWorkspace(cwd, resolved, decisionContext)
+      ? null
+      : { summary: resolved };
   }
 
   if (toolName === "grep") {
     // Directory tools fall back to "." (cwd) when no path key is given —
     // the ?? here is that fallback, not part of the getToolPath contract.
     const baseInput = getToolPath(input) ?? ".";
-    const base = resolveWorkspacePath(baseInput, cwd);
-    if (isWithinDefaultAllowedTmp(base) || isWithinUserSkillsRoot(base))
+    const base = resolveWorkspacePath(baseInput, cwd, decisionContext);
+    if (
+      isWithinDefaultAllowedTmp(base, decisionContext) ||
+      isWithinUserSkillsRoot(base, decisionContext)
+    )
       return null;
-    return isWithinWorkspace(cwd, base) ? null : { summary: base };
+    return isWithinWorkspace(cwd, base, decisionContext)
+      ? null
+      : { summary: base };
   }
 
   if (toolName === "findRead" || toolName === "glob") {
     const baseInput = getToolPath(input) ?? ".";
-    const base = resolveWorkspacePath(baseInput, cwd);
+    const base = resolveWorkspacePath(baseInput, cwd, decisionContext);
     const pattern = typeof input.pattern === "string" ? input.pattern : "";
     // findRead/glob only LIST + READ files under base; tmp roots, the
     // bash-tool temp-output glob shapes, and the user's skills root stay
@@ -530,10 +849,10 @@ export function getExternalWorkspaceAccess(
     // checked, so `glob path=~/.ssh pattern=*` listed private keys
     // prompt-free. Same trust set now covers both tools.
     const trustedBase =
-      isWithinDefaultAllowedTmp(base) ||
-      isTrustedToolTempGlob(base, pattern) ||
-      isWithinUserSkillsRoot(base);
-    if (!trustedBase && !isWithinWorkspace(cwd, base)) {
+      isWithinDefaultAllowedTmp(base, decisionContext) ||
+      isTrustedToolTempGlob(base, pattern, decisionContext) ||
+      isWithinUserSkillsRoot(base, decisionContext);
+    if (!trustedBase && !isWithinWorkspace(cwd, base, decisionContext)) {
       return { summary: base };
     }
     // A pattern may not smuggle the match outside base: `..` traversal,

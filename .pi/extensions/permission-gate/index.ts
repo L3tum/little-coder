@@ -51,6 +51,7 @@ export type { ExternalFilePolicy } from "./workspace.ts";
 
 export {
   CLASSIC_GATE_POLICIES,
+  DANGEROUS_PROMPT_TITLE,
   DEFAULT_SANDBOX_POLICIES,
   PYTHON_SAFE_PREFIXES,
   SANDBOX_SCOPES,

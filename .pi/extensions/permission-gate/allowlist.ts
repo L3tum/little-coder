@@ -817,24 +817,202 @@ function loadSettingsAllowPrefixes(
   return { globalPrefixes, repoPrefixes, projectPrefixes };
 }
 
+// Bash word separators are space, tab, and newline. Other Unicode/ASCII
+// whitespace (notably CR, FF, and VT) can be literal word content.
+function isShellWordWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n";
+}
+
+// Remove only outer shell whitespace. Whitespace inside quotes and escaped
+// whitespace are part of a word and must survive normalization.
+function trimShellOuterWhitespace(raw: string): string {
+  const input = raw.replace(/^[ \t\n]+/, "");
+  let quote: "'" | '"' | null = null;
+  let ansiC = false;
+  let escaped = false;
+  let significantEnd = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (escaped) {
+      significantEnd = i + 1;
+      escaped = false;
+      continue;
+    }
+    if (quote !== null) {
+      significantEnd = i + 1;
+      if (ch === "\\" && (ansiC || quote === '"')) {
+        if (i + 1 < input.length) significantEnd = ++i + 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        ansiC = false;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      significantEnd = i + 1;
+      escaped = true;
+      continue;
+    }
+    if (ch === "$" && input[i + 1] === "'") {
+      quote = "'";
+      ansiC = true;
+      significantEnd = i + 2;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      significantEnd = i + 1;
+      continue;
+    }
+    if (!isShellWordWhitespace(ch)) significantEnd = i + 1;
+  }
+  return input.slice(0, significantEnd);
+}
+
+// Collapse separators between shell words, never whitespace inside quotes or
+// escaped whitespace. This keeps distinct commands such as 'a  b' and 'a b'
+// distinct in a saved whole-command approval.
+function collapseShellWhitespace(raw: string): string {
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  let ansiC = false;
+  let escaped = false;
+  let separator = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      separator = false;
+      continue;
+    }
+    if (quote !== null) {
+      out += ch;
+      if (ch === "\\" && (ansiC || quote === '"')) {
+        if (i + 1 < raw.length) out += raw[++i];
+        separator = false;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        ansiC = false;
+      }
+      separator = false;
+      continue;
+    }
+    if (ch === "\\") {
+      out += ch;
+      escaped = true;
+      separator = false;
+      continue;
+    }
+    if (ch === "$" && raw[i + 1] === "'") {
+      out += "$'";
+      quote = "'";
+      ansiC = true;
+      i++;
+      separator = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      separator = false;
+      continue;
+    }
+    if (isShellWordWhitespace(ch)) {
+      if (!separator) out += " ";
+      separator = true;
+      continue;
+    }
+    out += ch;
+    separator = false;
+  }
+  return out;
+}
+
+/** True when the first quote closes at the end of the complete string. */
+function hasSurroundingQuotePair(raw: string): boolean {
+  const quote = raw[0];
+  if (quote !== "'" && quote !== '"') return false;
+  let escaped = false;
+  for (let i = 1; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote === '"') {
+      escaped = true;
+      continue;
+    }
+    if (ch === quote) return i === raw.length - 1;
+  }
+  return false;
+}
+
+/** Shell structure that would change meaning if surrounding quotes were
+ *  removed. Quotes inside the candidate are honored, including ANSI-C quotes. */
+function hasUnquotedShellStructure(raw: string): boolean {
+  let quote: "'" | '"' | null = null;
+  let ansiC = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === "\\" && (ansiC || quote === '"')) {
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        ansiC = false;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === "$" && raw[i + 1] === "'") {
+      quote = "'";
+      ansiC = true;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/[;&|&()<>\n\r`]/.test(ch)) return true;
+  }
+  return false;
+}
+
 // Strip exactly ONE pair of matching surrounding quotes (after whitespace
 // collapse): `/allow "make test"` stores `make test `, not `"make test" `
 // (the latter would never match — quotes are consumed as quoting chars by
-// the segment scanner). Mismatched quotes are never stripped. No
-// recursion: `""x""` -> `"x"`.
+// the segment scanner). Do not strip a quoted compound/redirected string:
+// doing so would turn one quoted word into a different shell command.
 function normalizeAllowPrefixDetail(raw: string): {
   prefix: string;
   quotesStripped: boolean;
 } {
-  let s = raw.trim().replace(/\s+/g, " ");
+  let s = collapseShellWhitespace(trimShellOuterWhitespace(raw));
   let quotesStripped = false;
-  if (
-    s.length >= 2 &&
-    (s[0] === `"` || s[0] === "'") &&
-    s[s.length - 1] === s[0]
-  ) {
-    s = s.slice(1, -1).trim().replace(/\s+/g, " ");
-    quotesStripped = true;
+  if (hasSurroundingQuotePair(s)) {
+    const inner = s.slice(1, -1);
+    if (!hasUnquotedShellStructure(inner)) {
+      s = collapseShellWhitespace(trimShellOuterWhitespace(inner));
+      quotesStripped = true;
+    }
   }
   const prefix = s.endsWith(" ") ? s : `${s} `;
   return { prefix, quotesStripped };
@@ -848,22 +1026,73 @@ export function normalizeAllowPrefix(raw: string): string {
   return normalizeAllowPrefixDetail(raw).prefix;
 }
 
+/** Split on unquoted whitespace while retaining quote and escape spelling. */
+function splitShellWords(raw: string): string[] {
+  const words: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let ansiC = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote !== null) {
+      current += ch;
+      if (ch === "\\" && (ansiC || quote === '"')) {
+        if (i + 1 < raw.length) current += raw[++i];
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        ansiC = false;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "$" && raw[i + 1] === "'") {
+      current += "$'";
+      quote = "'";
+      ansiC = true;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (isShellWordWhitespace(ch)) {
+      if (current) words.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current) words.push(current);
+  return words;
+}
+
 /** Split a /allow|/deny argument string into the raw command and the
- *  --global flag. A standalone `--global` token (anywhere in the args) selects
- *  the global scope (honored in every repo) instead of the current repo's key.
- *  Remaining tokens are re-joined with single spaces — internal whitespace is
- *  collapsed the same way normalizeAllowPrefixDetail does, so re-joining here is
- *  lossless for the downstream normalization. */
+ *  --global flag. A standalone, unquoted `--global` token selects the global
+ *  scope. Quoted and escaped whitespace remain lossless for downstream
+ *  normalization. */
 export function splitGlobalFlag(args: string | undefined): {
   command: string;
   global: boolean;
 } {
   let global = false;
   const parts: string[] = [];
-  for (const t of (args ?? "").trim().split(/\s+/)) {
-    if (t === "") continue;
-    if (t === "--global") global = true;
-    else parts.push(t);
+  for (const token of splitShellWords(args ?? "")) {
+    if (token === "--global") global = true;
+    else parts.push(token);
   }
   return { command: parts.join(" "), global };
 }

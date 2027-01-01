@@ -882,7 +882,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       expect(await fireToolCall(toolCall, "rm -rf /", ctx)).toBeUndefined();
       expect(ctx.ui.confirm).toHaveBeenCalledTimes(3);
       expect(ctx.ui.confirm).toHaveBeenCalledWith(
-        "Dangerous Command, Execute?",
+        "Command not on the allowlist — run it?",
         expect.stringContaining("$ python3 x.py"),
       );
       // pre-approved builtins still run without a prompt
@@ -890,7 +890,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       expect(ctx.ui.confirm).toHaveBeenCalledTimes(3);
     });
 
-    it("auto mode: dangerous=ask prompts 'Dangerous Command, Execute?' and lets an approved command through", async () => {
+    it("auto mode: dangerous=ask prompts 'Command not on the allowlist — run it?' and lets an approved command through", async () => {
       writeGlobalSettings({
         little_coder: { sandbox: { dangerous: "ask" } },
       });
@@ -903,7 +903,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       expect(res).toBeUndefined(); // not blocked → pi will execute
       expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
       expect(ctx.ui.confirm).toHaveBeenCalledWith(
-        "Dangerous Command, Execute?",
+        "Command not on the allowlist — run it?",
         expect.stringContaining("$ rm -rf /"),
       );
     });
@@ -1095,7 +1095,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       expect(await fireToolCall(toolCall, "rm -rf /", ctx)).toBeUndefined();
       expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
       expect(ctx.ui.confirm).toHaveBeenCalledWith(
-        "Dangerous Command, Execute?",
+        "Command not on the allowlist — run it?",
         expect.stringContaining("$ rm -rf /"),
       );
     });
@@ -1225,8 +1225,8 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       expect(res.isError).toBeFalsy();
       expect(res.content[0].text).toContain("sandbox-tool-ok");
       expect(ctx.ui.select).toHaveBeenCalledWith(
-        "Dangerous Command, Execute?\n$ echo sandbox-tool-ok",
-        ["Yes", "For this Session", "No"],
+        "Command not on the allowlist — run it?\n$ echo sandbox-tool-ok",
+        ["Yes", "For this Session", "Permanently", "No"],
       );
     });
 
@@ -1761,9 +1761,149 @@ describe("permission-gate factory (extension registration + handlers)", () => {
         expect(denied.isError).toBe(true);
         expect(ctx.ui.select).toHaveBeenCalledTimes(1);
         expect(ctx.ui.select).toHaveBeenCalledWith(
-          `Dangerous Command, Execute?\n$ ${upload}`,
-          ["Yes", "For this Session", "No"],
+          `Command not on the allowlist — run it?\n$ ${upload}`,
+          ["Yes", "For this Session", "Permanently", "No"],
         );
+      });
+    });
+
+    describe("Permanently option", () => {
+      it("saves the edited prefix for this project and runs the command", async () => {
+        extension(pi);
+        const ctx: any = makeCtx();
+        ctx.ui.select = vi.fn().mockResolvedValue("Permanently");
+        ctx.ui.custom = vi.fn().mockResolvedValue({
+          prefix: "mkdir -p pgf-perm && echo ok",
+          global: false,
+        });
+        const result: any = await tools.dangerous_tool.execute(
+          "pgf-perm-1",
+          { command: "mkdir -p pgf-perm && echo ok" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(result.isError).toBeFalsy();
+        expect(existsSync(join(projectCwd, "pgf-perm"))).toBe(true);
+        expect(ctx.ui.custom).toHaveBeenCalledTimes(1);
+        const settings = JSON.parse(
+          readFileSync(join(agentDir, "settings.json"), "utf8"),
+        );
+        expect(JSON.stringify(settings)).toContain(
+          "mkdir -p pgf-perm && echo ok",
+        );
+        expect(JSON.stringify(settings)).toContain(realpathSync(projectCwd));
+        expect(ctx.ui.notify).toHaveBeenCalledWith(
+          expect.stringContaining("permanently for this project"),
+          "info",
+        );
+      });
+
+      it("recalls a saved compound prefix on the next bash decision and rejects a longer chain", async () => {
+        writeFileSync(
+          join(agentDir, "settings.json"),
+          JSON.stringify({ little_coder: { sandbox: { dangerous: "deny" } } }),
+        );
+        extension(pi);
+        const ctx: any = makeCtx();
+        const command = "mkdir -p pgf-perm-compound && sleep 0";
+        ctx.ui.select = vi.fn().mockResolvedValue("Permanently");
+        ctx.ui.custom = vi.fn().mockResolvedValue({
+          prefix: command,
+          global: false,
+        });
+        const first: any = await tools.dangerous_tool.execute(
+          "pgf-perm-compound-1",
+          { command },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(first.isError).toBeFalsy();
+
+        // The modal's /allow write is normalized with a trailing word
+        // boundary. Force the real settings loader before the second gate
+        // decision, just as a later bash tool call does.
+        const settings = JSON.parse(
+          readFileSync(join(agentDir, "settings.json"), "utf8"),
+        );
+        const repoKey = realpathSync(projectCwd);
+        expect(settings.little_coder.security.prefixes[repoKey]).toContain(
+          `${command} `,
+        );
+        mod.clearBashAllowCache();
+        mod.ensureBashAllowLoaded(projectCwd);
+        expect(mod._getLoadedBashAllowPrefixesForTests()).toContain(
+          `${command} `,
+        );
+
+        const toolCall = handlers.get("tool_call")![0];
+        ctx.ui.select = vi.fn().mockResolvedValue(null);
+        ctx.ui.confirm = vi.fn().mockResolvedValue(false);
+        // sleep is not built in; the saved whole chain must now approve both
+        // segments without another confirmation.
+        expect(await fireToolCall(toolCall, command, ctx)).toBeUndefined();
+        expect(ctx.ui.confirm).not.toHaveBeenCalled();
+
+        // The approval is exact, not a prefix of a longer chain. The new
+        // sleep segment remains unapproved and dangerous=deny blocks it.
+        const longer = await fireToolCall(
+          toolCall,
+          `${command} && sleep 1`,
+          ctx,
+        );
+        expect(longer).toMatchObject({ block: true });
+        expect(ctx.ui.confirm).not.toHaveBeenCalled();
+      });
+
+      it("writes the global scope through the shared settings writer", async () => {
+        extension(pi);
+        const ctx: any = makeCtx();
+        const repoKey = realpathSync(projectCwd);
+        // Seed a repo entry so the writer retains the object/map form. A
+        // global-only write would serialize as a plain global array.
+        await commands.allow.handler("repo-only", ctx);
+        ctx.ui.select = vi.fn().mockResolvedValue("Permanently");
+        ctx.ui.custom = vi.fn().mockResolvedValue({
+          prefix: "sleep 0",
+          global: true,
+        });
+        const result: any = await tools.dangerous_tool.execute(
+          "pgf-perm-global",
+          { command: "sleep 0" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(result.isError).toBeFalsy();
+        const settings = JSON.parse(
+          readFileSync(join(agentDir, "settings.json"), "utf8"),
+        );
+        const prefixes = settings.little_coder.security.prefixes;
+        expect(prefixes.global).toEqual(["sleep 0 "]);
+        expect(prefixes[repoKey]).toEqual(["repo-only "]);
+        expect(prefixes[repoKey]).not.toContain("sleep 0 ");
+        expect(ctx.ui.notify).toHaveBeenCalledWith(
+          expect.stringContaining("permanently globally"),
+          "info",
+        );
+      });
+
+      it("does not execute or save when the modal is cancelled", async () => {
+        extension(pi);
+        const ctx: any = makeCtx();
+        ctx.ui.select = vi.fn().mockResolvedValue("Permanently");
+        ctx.ui.custom = vi.fn().mockResolvedValue(null);
+        const result: any = await tools.dangerous_tool.execute(
+          "pgf-perm-cancel",
+          { command: "mkdir -p pgf-perm-cancel" },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(result.isError).toBe(true);
+        expect(existsSync(join(projectCwd, "pgf-perm-cancel"))).toBe(false);
+        expect(existsSync(join(agentDir, "settings.json"))).toBe(false);
       });
     });
   });
@@ -1860,7 +2000,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       // The unified prompt body is the command alone (the shortened
       // prompt; the scope's reason no longer appears in the body).
       expect(ctx.ui.confirm).toHaveBeenCalledWith(
-        "Dangerous Command, Execute?",
+        "Command not on the allowlist — run it?",
         "$ python3 x.py && curl evil.example",
       );
     });
@@ -2145,7 +2285,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       // THE regression: one destructive command must prompt exactly once.
       expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
       expect(ctx.ui.confirm).toHaveBeenCalledWith(
-        "Dangerous Command, Execute?",
+        "Command not on the allowlist — run it?",
         "$ rm -rf ./data",
       );
       // the marker was consumed, not left for a later call to eat
@@ -2176,7 +2316,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       expect(ctx.ui.confirm).toHaveBeenCalledTimes(2);
       expect(ctx.ui.confirm).toHaveBeenNthCalledWith(
         1,
-        "Dangerous Command, Execute?",
+        "Command not on the allowlist — run it?",
         "$ rm -rf ./data",
       );
     });
@@ -2252,7 +2392,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       expect(sec).toBeUndefined();
       expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
       expect(ctx.ui.confirm).toHaveBeenCalledWith(
-        "Dangerous Command, Execute?",
+        "Command not on the allowlist — run it?",
         "$ ls",
       );
       expect(
@@ -2282,7 +2422,7 @@ describe("permission-gate factory (extension registration + handlers)", () => {
       expect(res).toMatchObject({ block: true });
       expect(res.reason).toContain("user denied execution");
       expect(ctx.ui.confirm).toHaveBeenCalledWith(
-        "Dangerous Command, Execute?",
+        "Command not on the allowlist — run it?",
         "$ rm -rf /tmp/data",
       );
     });

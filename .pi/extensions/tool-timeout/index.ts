@@ -73,7 +73,7 @@ import { humanWaitActiveFor } from "../_shared/human-wait.mjs";
 // process's own tool work, so the cap would kill legitimate waits):
 //   - ask_user, plannotator_submit_plan, dangerous_tool: human feedback —
 //     unbounded BY DESIGN (the same set the concurrency user-wait release
-//     uses; dangerous_tool's 'Dangerous Command, Execute?' prompt waits for
+//     uses; dangerous_tool's 'Command not on the allowlist — run it?' prompt waits for
 //     a human before it executes anything);
 //   - subagent: a parent-side delegation span lasting the WHOLE child
 //     session. The child is a full pi process loading this SAME extension,

@@ -1014,7 +1014,7 @@ describe("concurrency extension: gate-prompt (dangerous_tool) slot release / re-
     // start: the wait is MID-call → the slot is held (the prompt is not up yet)
     expect(releaseMock).not.toHaveBeenCalled();
 
-    // the gate's 'Dangerous Command, Execute?' prompt goes up
+    // the gate's 'Command not on the allowlist — run it?' prompt goes up
     beginHumanWait("call-gate");
     await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS); // tick: marker seen
     expect(releaseMock).toHaveBeenCalledTimes(1);

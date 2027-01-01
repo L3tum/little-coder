@@ -1,5 +1,5 @@
 // /away through the PERMISSION GATE: both human-prompt paths (the bash
-// gate's `ask` confirm and dangerous_tool's "Dangerous Command, Execute?"
+// gate's `ask` confirm and dangerous_tool's "Command not on the allowlist — run it?"
 // select) must never open while the user is away. pass mode decides by
 // policy only (`dangerous: allow` executes, anything else rejects); disable
 // rejects everything. A command the user pre-approved "For this Session"

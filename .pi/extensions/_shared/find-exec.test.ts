@@ -38,6 +38,15 @@ describe("analyzeFindSegment", () => {
     expect(EXEC_TERMINATORS.has("\\;")).toBe(true);
   });
 
+  it("only terminates on + immediately after {}", () => {
+    const cmd = "find match -exec cat -- + -name /etc/passwd {} + -delete";
+    expect(inners(cmd)).toEqual(["cat -- + -name /etc/passwd {}"]);
+    expect(analyzeFindSegment(cmd).destructive).toEqual(["-delete"]);
+    expect(inners(String.raw`find . -exec cat {} \+ -print`)).toEqual([
+      "cat {}",
+    ]);
+  });
+
   it("handles several exec clauses and a bare exec verb (runs nothing)", () => {
     expect(inners("find . -exec a {} ; -exec b {} +")).toEqual([
       "a {}",
@@ -52,5 +61,40 @@ describe("analyzeFindSegment", () => {
   it("keeps predicate values (a value that looks like a verb) as inner args, not exec", () => {
     // -name's value is skipped; only the real -exec yields an inner command
     expect(inners("find . -name -weird -exec ls {} ;")).toEqual(["ls {}"]);
+  });
+
+  it("does not mistake quoted printf values for find verbs", () => {
+    expect(
+      inners(
+        `find input.txt -printf '-exec echo' -exec sh -c 'touch /tmp/pg-find-sh-pwned' {} +`,
+      ),
+    ).toEqual(["sh -c touch /tmp/pg-find-sh-pwned {}"]);
+    expect(inners("find input.txt -printf '-exec echo'")).toEqual([]);
+    expect(inners("find . -name '-exec' -printf '-delete'")).toEqual([]);
+    expect(
+      analyzeFindSegment("find . -name '-exec' -printf '-delete'").destructive,
+    ).toEqual([]);
+  });
+
+  it("retains newlines and original token objects for nested commands", () => {
+    const command = `find input.txt -exec awk 'BEGIN{#comment\n system("id")}' {} +`;
+    const analysis = analyzeFindSegment(command);
+    expect(analysis.execs[0].inner).toContain("#comment\n system");
+
+    const words = [
+      { text: "find" },
+      { text: "input.txt" },
+      { text: "-exec" },
+      { text: "awk" },
+      { text: 'BEGIN{#comment\n system("id")}' },
+      { text: "{}" },
+      { text: "+" },
+    ];
+    const expanded = analyzeFindSegment(
+      words.map((word) => word.text).join(" "),
+      words,
+    );
+    expect(expanded.execs[0].inner).toContain("#comment\n system");
+    expect(expanded.execs[0].innerWords?.[1]).toBe(words[4]);
   });
 });

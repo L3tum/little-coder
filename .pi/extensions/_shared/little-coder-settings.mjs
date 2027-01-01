@@ -815,7 +815,7 @@ export const DEFAULT_MAX_QUEUED_SUBAGENTS = 64;
 /**
  * Default "user-wait" tool names: tool calls that block until a HUMAN
  * responds (an interactive question, a plan review in the browser, or a
- * 'Dangerous Command, Execute?' sandbox prompt). While a top-level session
+ * 'Command not on the allowlist — run it?' sandbox prompt). While a top-level session
  * is blocked on such a call it does no work, so the concurrency extension
  * releases the session's slot and re-acquires it when the call returns.
  */

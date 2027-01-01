@@ -4,7 +4,9 @@ The shell gate end to end: the safe-prefix allowlist and where it may live, per-
 
 Overview and quick start: [README — Permissions](../README.md#permissions).
 
-little-coder gates `Bash` tool calls against a built-in safe-prefix whitelist (`ls`, `cat`, `head`, `tail`, `git log/status/diff`, `find`, `grep`, `cp`, `mv`, `mkdir`, `touch`, etc.) before pi's own confirmation flow ever sees them. Commands the whitelist does not pre-approve (including `rm` and `sudo`, which are intentionally not on the list) are held by the **sandbox policies**: by default every one of them prompts the user with “Dangerous Command, Execute?” — see [Sandbox policies](#sandbox-policies-sandbox-and-the-ask-prompt).
+little-coder gates `Bash` tool calls against a built-in safe-prefix whitelist (`ls`, `cat`, `head`, `tail`, `git log/status/diff`, `find`, `grep`, `cp`, `mv`, `mkdir`, `touch`, etc.) before pi's own confirmation flow ever sees them. Commands the whitelist does not pre-approve (including `rm` and `sudo`, which are intentionally not on the list) are held by the **sandbox policies**: by default every one of them prompts the user with “Command not on the allowlist — run it?” — see [Sandbox policies](#sandbox-policies-sandbox-and-the-ask-prompt).
+
+Path inspection dereferences environment variables, simple `${NAME:-word}` defaults, nested parameter references, standalone shell assignments, and quoted or unquoted `cd` targets without running shell code. Command substitution, arithmetic, arrays, and ambiguous values that could split into multiple arguments still prompt fail-closed; the literal and expanded path interpretations are both checked when quote removal makes them differ.
 
 Two env vars control the gate:
 
@@ -328,13 +330,17 @@ Use it deliberately — it relaxes the security layer, not just the gate.
 
 When the gate blocks a bash call, the block message now directs the agent: _to
 have the user execute this command, call the tool `dangerous_tool` with the
-same command — it prompts 'Dangerous Command, Execute?' and, if approved,
+same command — it prompts 'Command not on the allowlist — run it?' and, if approved,
 executes the command and returns its output._ (The old wording told agents to
 `ask_user`; that only asks, it never executes.)
 
-- `dangerous_tool { command, timeout? }` — prompts with the same **“Dangerous
-  Command, Execute?”** title and rings the same attention bell as `ask_user`;
-  on approval it runs the command via pi's standard local shell operations
+- `dangerous_tool { command, timeout? }` — prompts with the same **“Command
+  not on the allowlist — run it?”** title and rings the same attention bell as
+  `ask_user`. Its choices are **Yes** (run once), **For this Session** (remember
+  the exact command), **Permanently** (edit and save an allowlist prefix for
+  this project or globally), and **No**. The permanent modal toggles scope with
+  Tab; non-TUI dialogs use equivalent input and scope prompts. On approval it
+  runs the command via pi's standard local shell operations
   (identical shell/env semantics to the bash tool) and returns the output,
   tail-truncated exactly like the bash tool (the full output is saved to a
   file in `/tmp` and the truncation footer names it). Execution is capped at
@@ -345,7 +351,7 @@ executes the command and returns its output._ (The old wording told agents to
   `deny` still hard-blocks, and writes to protected paths (`.env`, keys,
   `.git`, …) are still blocked — the tool's own approval does not weaken
   them. Unlike `bash`, there is **no destructive-pattern confirm** on this
-  channel: the tool's own “Dangerous Command, Execute?” prompt is the single
+  channel: the tool's own “Command not on the allowlist — run it?” prompt is the single
   human checkpoint for that exact command (a prefix `ask` on the same
   command is satisfied by that same prompt, not a second confirm).
 - Headless (no UI): the tool fails with an explicit error and does NOT

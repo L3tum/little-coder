@@ -333,7 +333,7 @@ describe("security extension", () => {
       const result = await fireDangerous("rm -rf /tmp/data");
       // Re-based (security-prefix unification): the security layer no
       // longer adds a destructive-pattern confirm on this channel —
-      // dangerous_tool's OWN "Dangerous Command, Execute?" prompt inside
+      // dangerous_tool's OWN "Command not on the allowlist — run it?" prompt inside
       // execute is the single human checkpoint for this exact command.
       // (≥1 checkpoint per executed call, ≤1 confirm.)
       expect(result).toBeUndefined();
@@ -345,7 +345,7 @@ describe("security extension", () => {
       const result = await fireDangerous("echo hello && date");
       expect(result).toBeUndefined(); // no block
       // no dangerous pattern → the security layer stays silent; the
-      // dangerous_tool's OWN "Dangerous Command, Execute?" prompt (in
+      // dangerous_tool's OWN "Command not on the allowlist — run it?" prompt (in
       // permission-gate's execute) is the gate for benign-but-denied commands
       expect(ctx.ui.confirm).not.toHaveBeenCalled();
     });
