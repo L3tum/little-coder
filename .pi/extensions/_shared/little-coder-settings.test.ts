@@ -434,6 +434,39 @@ describe("updateGlobalSettings", () => {
     });
   });
 
+  it("writes __proto__ as an own key through every settings Proxy mode", async () => {
+    const res = await updateGlobalSettings((doc) => {
+      (doc as any).__proto__ = { safe: "root" };
+      doc.little_coder = {};
+      const ns = doc.little_coder as any;
+      ns.__proto__ = { safe: "namespace" };
+      ns.nested = {};
+      ns.nested.__proto__ = { safe: "nested" };
+      ns.model_profiles = { profile: {} };
+      ns.model_profiles.__proto__ = { safe: "map-mode" };
+      ns.bash_allow = {};
+      ns.bash_allow.__proto__ = { safe: "all-mode" };
+    });
+    expect(res.ok).toBe(true);
+
+    const raw = JSON.parse(readFileSync(settingsPath(), "utf-8"));
+    expect(Object.prototype.hasOwnProperty.call(raw, "__proto__")).toBe(true);
+    expect(raw.__proto__).toEqual({ safe: "root" });
+    expect(
+      Object.prototype.hasOwnProperty.call(raw.little_coder, "__proto__"),
+    ).toBe(true);
+    expect(raw.little_coder.__proto__).toEqual({ safe: "namespace" });
+    expect(raw.little_coder.nested.__proto__).toEqual({ safe: "nested" });
+    expect(raw.little_coder.model_profiles.__proto__).toEqual({
+      safe: "map-mode",
+    });
+    expect(raw.little_coder.bash_allow.__proto__).toEqual({
+      safe: "all-mode",
+    });
+    expect(Object.getPrototypeOf(raw.little_coder)).toBe(Object.prototype);
+    expect(({} as Record<string, unknown>).safe).toBeUndefined();
+  });
+
   it("refuses to overwrite a malformed existing file (fail-safe)", async () => {
     writeRaw(settingsPath(), "{not-json");
     const res = await updateGlobalSettings((doc) => {

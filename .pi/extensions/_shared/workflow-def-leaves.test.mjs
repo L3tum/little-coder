@@ -43,6 +43,7 @@ const PUBLIC_EXPORTS = [
   "workflowsDirs",
 ].sort();
 
+/** @type {string[]} */
 const temporaryRoots = [];
 const previousOverride = process.env.LITTLE_CODER_WORKFLOWS_DIR;
 
@@ -50,18 +51,26 @@ afterEach(() => {
   if (previousOverride === undefined)
     delete process.env.LITTLE_CODER_WORKFLOWS_DIR;
   else process.env.LITTLE_CODER_WORKFLOWS_DIR = previousOverride;
-  while (temporaryRoots.length > 0)
-    rmSync(temporaryRoots.pop(), { recursive: true, force: true });
+  while (temporaryRoots.length > 0) {
+    const root = temporaryRoots.pop();
+    if (root !== undefined) rmSync(root, { recursive: true, force: true });
+  }
 });
 
 describe("workflow-def leaf boundaries", () => {
   it("preserves the exact public barrel and every leaf implementation", () => {
     expect(Object.keys(barrel).sort()).toEqual(PUBLIC_EXPORTS);
-    const leaves = [core, validation, storage, starters];
+    const leaves = /** @type {Array<Record<string, unknown>>} */ ([
+      core,
+      validation,
+      storage,
+      starters,
+    ]);
+    const barrelRecord = /** @type {Record<string, unknown>} */ (barrel);
     for (const name of PUBLIC_EXPORTS) {
       const providers = leaves.filter((leaf) => name in leaf);
       expect(providers, `${name} has one implementation leaf`).toHaveLength(1);
-      expect(barrel[name]).toBe(providers[0][name]);
+      expect(barrelRecord[name]).toBe(providers[0][name]);
     }
   });
 

@@ -729,7 +729,7 @@ export default function (pi: ExtensionAPI) {
     // session key to scope the in-memory registry, even though the detached
     // launches still have their original keys. Fall back to all work in this
     // process rather than leaving a hung driver and a running marker behind.
-    let headerUsable = false;
+    let headerUsable: boolean;
     try {
       const header = shutdownCtx?.sessionManager?.getHeader?.();
       headerUsable = Boolean(

@@ -22,9 +22,10 @@
 // limit and resetting at file edits. This catches repeated same-chunk reads
 // without confusing normal forward pagination with a loop.
 //
-// State lives in the CONSUMER (loop-guard owns the rolling window + its
-// resets, matching the quality-monitor / length-stop-loop convention) —
-// _shared stays stateless so per-extension jiti instances can't diverge.
+// Rolling detection state is owned by CONSUMER-created tracker instances
+// (loop-guard owns the rolling window + its resets, matching the
+// quality-monitor / length-stop-loop convention). _shared has no module-level
+// rolling history; its WeakMap bigram caches only memoize pure computations.
 // No pi runtime imports, no node:crypto: exact repeats already fuzzy-match
 // at Jaccard 1.0, so a hash fast path buys nothing.
 //
@@ -152,6 +153,87 @@ export function buildReadPaginationStep(
   return { reads, edited };
 }
 
+interface TrackedReadStep extends ReadPaginationStep {
+  generation: number;
+}
+
+/**
+ * Incremental bounded repeated-read window used by loop-guard.
+ *
+ * The array-based detector is useful for pure tests and callers that already
+ * have a history. The extension pushes one step per turn, so this
+ * tracker maintains the same counts incrementally: pushing and evicting are
+ * O(number of reads in those two steps), rather than rescanning all 256 steps
+ * and shifting the array on every turn.
+ */
+export class ReadPaginationTracker {
+  private buffer: Array<TrackedReadStep | undefined> = [];
+  private start = 0;
+  private count = 0;
+  private generation = 0;
+  private counts = new Map<string, number>();
+
+  private decrement(step: ReadPaginationStep): void {
+    for (const key of step.reads) {
+      const count = (this.counts.get(key) ?? 0) - 1;
+      if (count > 0) this.counts.set(key, count);
+      else this.counts.delete(key);
+    }
+  }
+
+  push(step: ReadPaginationStep): void {
+    if (this.count === LOOP_READ_WINDOW) {
+      const oldest = this.buffer[this.start];
+      if (oldest && oldest.generation === this.generation && !oldest.edited) {
+        this.decrement(oldest);
+      }
+      this.start = (this.start + 1) % LOOP_READ_WINDOW;
+      this.count--;
+    }
+
+    if (step.edited) {
+      // Edits start a fresh active segment. Old ring entries remain for window
+      // expiry but belong to an older generation and are ignored on eviction.
+      this.generation += 1;
+      this.counts.clear();
+    }
+    const entry: TrackedReadStep = {
+      reads: [...step.reads],
+      edited: step.edited,
+      generation: this.generation,
+    };
+    const index = (this.start + this.count) % LOOP_READ_WINDOW;
+    this.buffer[index] = entry;
+    this.count += 1;
+    // As in detectReadPaginationLoop, an edited step starts the segment after
+    // itself; its own read identities are not counted.
+    if (!step.edited) {
+      for (const key of entry.reads) {
+        this.counts.set(key, (this.counts.get(key) ?? 0) + 1);
+      }
+    }
+  }
+
+  detect(): boolean {
+    if (this.count < LOOP_READ_REPETITIONS) return false;
+    const current =
+      this.buffer[(this.start + this.count - 1) % LOOP_READ_WINDOW];
+    if (!current || current.reads.length === 0) return false;
+    for (const key of current.reads) {
+      if ((this.counts.get(key) ?? 0) >= LOOP_READ_REPETITIONS) return true;
+    }
+    return false;
+  }
+
+  reset(): void {
+    this.buffer = [];
+    this.start = 0;
+    this.count = 0;
+    this.generation = 0;
+    this.counts.clear();
+  }
+}
+
 /**
  * Detect repeated reads of the same file at the same offset in a rolling
  * window. The current step must contain one of the repeated read identities;
@@ -162,24 +244,30 @@ export function buildReadPaginationStep(
 export function detectReadPaginationLoop(
   recent: ReadPaginationStep[],
 ): boolean {
-  const window = recent.slice(-LOOP_READ_WINDOW);
-  if (window.length < LOOP_READ_REPETITIONS) return false;
+  // Walk the bounded suffix in place instead of copying it on every turn.
+  // The consumer normally supplies one new step at a time; avoiding this
+  // temporary array keeps long-running pagination checks allocation-free.
+  const windowStart = Math.max(0, recent.length - LOOP_READ_WINDOW);
+  const windowLength = recent.length - windowStart;
+  if (windowLength < LOOP_READ_REPETITIONS) return false;
 
-  let activeStart = 0;
-  for (let i = 0; i < window.length; i++) {
-    if (window[i].edited) activeStart = i + 1;
+  let activeStart = windowStart;
+  for (let i = windowStart; i < recent.length; i++) {
+    if (recent[i].edited) activeStart = i + 1;
   }
 
-  const current = window[window.length - 1];
+  const current = recent[recent.length - 1];
   if (current.reads.length === 0) return false;
-  const currentReads = new Set(current.reads);
   const counts = new Map<string, number>();
-  for (let i = activeStart; i < window.length; i++) {
-    for (const key of window[i].reads) {
+  for (let i = activeStart; i < recent.length; i++) {
+    for (const key of recent[i].reads) {
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
   }
-  for (const key of currentReads) {
+  // Do not allocate a second Set for the current step. Duplicate reads are
+  // harmless here: the count test is idempotent and this keeps memory bounded
+  // by the rolling read-identity map rather than by the current call list.
+  for (const key of current.reads) {
     if ((counts.get(key) ?? 0) >= LOOP_READ_REPETITIONS) return true;
   }
   return false;
@@ -194,9 +282,26 @@ export function normalizeThinking(text: string): string {
   return text.toLowerCase().replace(/\s+/g, " ").trim();
 }
 
-function bigrams(s: string): Set<string> {
-  const out = new Set<string>();
-  for (let i = 0; i + 1 < s.length; i++) out.add(s.slice(i, i + 2));
+/**
+ * Encode adjacent UTF-16 code units as one exact numeric key. A code unit is
+ * 16 bits, so the pair fits in an unsigned 32-bit value (and therefore exactly
+ * in a JS number). This avoids allocating two-character strings for every
+ * position while preserving the original Set<string> semantics, including
+ * duplicate elimination and surrogate-pair handling.
+ *
+ * If maxSize is supplied, null means the set grew beyond the point where a
+ * Jaccard match is already impossible. The caller uses that as an exact early
+ * rejection, not as an approximation.
+ */
+function bigrams(
+  s: string,
+  maxSize = Number.POSITIVE_INFINITY,
+): Set<number> | null {
+  const out = new Set<number>();
+  for (let i = 0; i + 1 < s.length; i++) {
+    out.add(s.charCodeAt(i) * 0x10000 + s.charCodeAt(i + 1));
+    if (out.size > maxSize) return null;
+  }
   return out;
 }
 
@@ -206,14 +311,83 @@ function bigrams(s: string): Set<string> {
  * have no visible thinking to differ on — the exact tool-call part carries
  * the distinction); one-sided empty is 0.
  */
-export function fuzzySimilar(a: string, b: string): boolean {
-  const A = bigrams(a);
-  const B = bigrams(b);
-  if (A.size === 0 && B.size === 0) return true;
+function fuzzySetsSimilar(a: Set<number>, b: Set<number>): boolean {
+  const smaller = a.size <= b.size ? a : b;
+  const larger = a.size <= b.size ? b : a;
+  // min(A,B)/max(A,B) is an upper bound on Jaccard, so this is an exact
+  // rejection rather than a similarity approximation.
+  if (smaller.size / larger.size < LOOP_FUZZY_THRESHOLD) return false;
   let inter = 0;
-  for (const g of A) if (B.has(g)) inter++;
-  const union = A.size + B.size - inter;
+  for (const g of smaller) if (larger.has(g)) inter++;
+  const union = smaller.size + larger.size - inter;
   return union > 0 && inter / union >= LOOP_FUZZY_THRESHOLD;
+}
+
+export function fuzzySimilar(a: string, b: string): boolean {
+  // The common repeated-step path needs no bigram allocation at all. The
+  // length checks below also preserve the old empty-bigram-set behavior for
+  // zero/one-code-unit inputs.
+  if (a === b) return true;
+  const aEmpty = a.length < 2;
+  const bEmpty = b.length < 2;
+  if (aEmpty || bEmpty) return aEmpty && bEmpty;
+
+  // Build the likely-smaller set first. While building the second set, stop
+  // as soon as its cardinality proves that even a perfect intersection cannot
+  // reach the threshold: min(A,B)/max(A,B) is an upper bound on Jaccard.
+  const firstText = a.length <= b.length ? a : b;
+  const secondText = a.length <= b.length ? b : a;
+  const first = bigrams(firstText);
+  if (!first || first.size === 0) return false;
+  const second = bigrams(secondText, first.size / LOOP_FUZZY_THRESHOLD);
+  if (!second) return false;
+  return fuzzySetsSimilar(first, second);
+}
+
+type BigramCacheEntry = { source: string; bigrams: Set<number> };
+// Weak keys let the four-signature rolling window be the only long-lived
+// owner of these sets. Source checks keep hand-built/mutated signatures correct.
+const thinkingBigramCache = new WeakMap<StepSignature, BigramCacheEntry>();
+const textBigramCache = new WeakMap<StepSignature, BigramCacheEntry>();
+
+function cachedBigrams(
+  signature: StepSignature,
+  field: "thinking" | "text",
+  maxSize = Number.POSITIVE_INFINITY,
+): Set<number> | null {
+  const source = signature[field];
+  const cache = field === "thinking" ? thinkingBigramCache : textBigramCache;
+  const cached = cache.get(signature);
+  if (cached?.source === source) {
+    return cached.bigrams.size > maxSize ? null : cached.bigrams;
+  }
+  const computed = bigrams(source, maxSize);
+  if (!computed) return null;
+  cache.set(signature, { source, bigrams: computed });
+  return computed;
+}
+
+function cachedFuzzySimilar(
+  a: StepSignature,
+  b: StepSignature,
+  field: "thinking" | "text",
+): boolean {
+  const aText = a[field];
+  const bText = b[field];
+  if (aText === bText) return true;
+  const aEmpty = aText.length < 2;
+  const bEmpty = bText.length < 2;
+  if (aEmpty || bEmpty) return aEmpty && bEmpty;
+  const aFirst = aText.length <= bText.length;
+  const first = cachedBigrams(aFirst ? a : b, field);
+  if (!first || first.size === 0) return false;
+  const second = cachedBigrams(
+    aFirst ? b : a,
+    field,
+    first.size / LOOP_FUZZY_THRESHOLD,
+  );
+  if (!second) return false;
+  return fuzzySetsSimilar(first, second);
 }
 
 /**
@@ -275,10 +449,12 @@ export function buildStepSignature(content: unknown): StepSignature {
  */
 export function signaturesMatch(a: StepSignature, b: StepSignature): boolean {
   if (a.redacted !== b.redacted) return false;
-  if (!a.redacted && !fuzzySimilar(a.thinking, b.thinking)) return false;
+  // Exact calls are the strongest discriminator. Check them before doing any
+  // fuzzy work so legitimate retries with different arguments stay cheap.
   if (a.calls !== b.calls) return false;
+  if (!a.redacted && !cachedFuzzySimilar(a, b, "thinking")) return false;
   if (a.text !== "" || b.text !== "") {
-    if (a.text === "" || b.text === "" || !fuzzySimilar(a.text, b.text)) {
+    if (a.text === "" || b.text === "" || !cachedFuzzySimilar(a, b, "text")) {
       return false;
     }
   }

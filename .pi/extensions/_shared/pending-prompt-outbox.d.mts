@@ -23,14 +23,33 @@ export const PENDING_PROMPT_PREVIEW_CHARS: number;
 export const PENDING_PROMPT_FLEET_MAX_PROMPTS: number;
 /** Aggregate prompt-character budget for a fleet preview. */
 export const PENDING_PROMPT_FLEET_PREVIEW_CHARS: number;
+/** Global durable entry-count budget (newest waiters are retained). */
+export const PENDING_PROMPT_MAX_ENTRIES: number;
+/** Global durable JSON byte budget (UTF-8, including metadata). */
+export const PENDING_PROMPT_MAX_BYTES: number;
+/** Per-prompt durable UTF-8 payload budget. */
+export const PENDING_PROMPT_MAX_PROMPT_BYTES: number;
+/** Explicit aliases for the global durable budgets. */
+export const PENDING_PROMPT_MAX_ENTRY_COUNT: number;
+export const PENDING_PROMPT_MAX_DOCUMENT_BYTES: number;
+
+/** Explicit durable overflow accounting. */
+export interface PendingPromptOverflow {
+  droppedEntries: number;
+  truncatedPrompts: number;
+  droppedBytes: number;
+}
 
 /** One durable pending-prompt record (crash-recovery payload). */
 export interface PendingPromptEntry {
-  /** Random entry id (clear target). */
+  /** Entry id / clear target (stable request identity when supplied). */
   id: string;
   /** Owner process (the pi process holding the prompt in preflight). */
   pid: number;
-  /** Raw prompt text, or a bounded preview in the default fleet view. */
+  /**
+   * Raw prompt text, a bounded fleet preview, or a payload that may be empty
+   * for a metadata-only reservation tombstone (which retains promptHash instead).
+   */
   prompt: string;
   /**
    * The owner session's JSONL file (the recovery matcher). null when the
@@ -40,6 +59,18 @@ export interface PendingPromptEntry {
   sessionFile: string | null;
   /** ISO timestamp (display + TTL). */
   submittedAt: string;
+  /** Stable prompt/session or per-request replacement identity. */
+  key?: string;
+  /** Stable identity of one queued request (unique even for equal text). */
+  requestId?: string;
+  /** The durable prompt was byte-truncated with an explicit suffix. */
+  promptTruncated?: boolean;
+  /** True when this is a persisted tombstone, not an active waiter. */
+  persisted?: boolean;
+  /** ISO timestamp starting the tombstone's bounded recovery TTL. */
+  persistedAt?: string;
+  /** SHA-256 of the complete prompt, even when its payload is truncated. */
+  promptHash?: string;
 }
 
 /**
@@ -86,23 +117,40 @@ export function reapPendingPromptsAsync(
 ): Promise<PendingPromptEntry[]>;
 /**
  * Record that THIS process's prompt is held in preflight. MUST be awaited
- * before the slot wait begins (durability). One entry per pid (a re-record
- * replaces). Malformed machine state is repaired from its recoverable JSON
- * prefix, retaining live entries where possible. Probes run before the
- * locked RMW and are applied only to unchanged entry identities. Never
- * rejects: failure → { ok: false } (the caller runs on).
+ * before the slot wait begins (durability). Replacement uses requestId (or
+ * the legacy prompt/session identity within the recording pid), so multiple
+ * same-pid waiters survive without dropping another owner's legacy record.
+ * The document enforces global entry/byte budgets and reports overflow.
+ * Never rejects: failure → { ok: false } (the caller runs on).
  */
 export function recordPendingPrompt(opts: {
   prompt: string;
   sessionFile?: string | null;
-}): Promise<{ ok: true; id: string } | { ok: false }>;
+  /** Unique per queued request; retries with the same id are idempotent. */
+  requestId?: string;
+  /** Opaque identity alias; id also supplies the clear target on retry. */
+  key?: string;
+  id?: string;
+}): Promise<
+  | {
+      ok: true;
+      id: string;
+      overflow?: true;
+      overflowDetails?: PendingPromptOverflow;
+    }
+  | { ok: false }
+>;
 /**
- * Clear one recorded prompt (settled with the message persisted, or
- * preflight cancelled). No-op when unknown. Uses the same pre-lock batch +
- * identity-checked locked RMW boundary as recordPendingPrompt. Never throws.
+ * Clear one recorded prompt. `{persisted: true}` (settled/delivered, or a
+ * transcript occurrence found during recovery) atomically retains a bounded
+ * per-request tombstone so later passes can reserve the occurrence. The
+ * default clear is for cancellation/editor restore and removes the waiter.
+ * No-op when unknown. Uses the same pre-lock batch + identity-checked locked
+ * RMW boundary as recordPendingPrompt. Never throws.
  */
 export function clearPendingPrompt(
   id: string | null | undefined,
+  opts?: { persisted?: boolean },
 ): Promise<void>;
 /**
  * Lock-free snapshot read of all entries (atomic rename-based writes
@@ -123,8 +171,9 @@ export function listPendingPromptsAsync(opts?: {
 /**
  * Entries whose owner is GONE (dead pid, or recycled pid) — the "lost while
  * queued" set (recovery candidates / the webui fleet view's lost-prompts
- * list). The default is a bounded preview; `full:true` returns complete
- * prompts for TUI recovery. Never throws.
+ * list). The default is a bounded active-waiter preview; `full:true` returns
+ * complete active prompts plus persisted tombstones and bounded reservation
+ * metadata for TUI recovery. Never throws.
  */
 export function lostPendingPrompts(opts?: {
   /** true returns complete prompts for TUI recovery; default is bounded preview. */
@@ -134,8 +183,9 @@ export function lostPendingPrompts(opts?: {
  * Non-blocking twin of lostPendingPrompts — the "lost while queued" set
  * with the async (non-blocking) verdict: the 1 Hz webui fleet path's
  * source (consumed by buildFleetSnapshot) and what session-start recovery
- * uses (filtered by session file). The default is a bounded preview;
- * `full:true` returns complete prompts for TUI recovery. Never rejects.
+ * uses (filtered by session file). The default is a bounded active-waiter
+ * preview; `full:true` returns complete prompts, persisted tombstones, and
+ * bounded reservation metadata for TUI recovery. Never rejects.
  */
 export function lostPendingPromptsAsync(opts?: {
   /** true returns complete prompts for TUI recovery; default is bounded preview. */

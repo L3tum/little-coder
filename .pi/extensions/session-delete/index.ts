@@ -1,9 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { existsSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { unlink } from "node:fs/promises";
-import { resolve } from "node:path";
-import { normalizeWritePath } from "../_shared/normalize-write-path.ts";
+import {
+  normalizeDeletePath,
+  normalizeWritePath,
+} from "../_shared/normalize-write-path.ts";
 import { getToolPath } from "../_shared/get-tool-path.ts";
 import { harnessIntervention } from "../_shared/intervention.ts";
 
@@ -31,13 +33,12 @@ import { harnessIntervention } from "../_shared/intervention.ts";
 // flows through beforeToolCall → execution → afterToolCall) is already
 // reflected in the tracked path.
 //
-// Canonical keys are LEXICAL: `normalizeWritePath` (write-guard's
-// `/bare` → cwd rewrite + relative → cwd resolution) followed by
-// `resolve()`. No realpath — symlink/workspace-escape containment is
-// already enforced by permission-gate's realpath-based isWithinWorkspace
-// (delete is gated there too) and the security extension's
-// protected-path block, so a realpath key would be redundant safety
-// costing an fs call per track and per delete plus an ENOENT fallback.
+// Canonical keys use the shared delete-target resolver: existing parent
+// directories are resolved in kernel order (including symlink/..) while the
+// final component is preserved for unlink. Thus an alias and its real parent
+// produce one key, and unlink removes the same directory entry that was
+// tracked. Ambiguous missing/.. and dangling-parent paths are refused rather
+// than being lexically collapsed.
 //
 // Gate parity with write:
 //   - permission-gate.getExternalWorkspaceAccess has a `delete` case
@@ -78,9 +79,9 @@ import { harnessIntervention } from "../_shared/intervention.ts";
 // Loop-invariant pinning: "blocked writes never track" rests on pi's agent
 // loop (the immediate-result path skips afterToolCall, so a gate-blocked
 // call emits no tool_result event; a failed execution emits isError: true).
-// The unit suite pins the extension's side structurally (no tool_call
-// handler) and behaviorally (isError and blocked-result shapes are
-// untracked); the full-stack pin is a tracked E2E —
+// The unit suite pins the extension's side structurally (delete's tool_call
+// preflight never tracks writes) and behaviorally (isError and blocked-result
+// shapes are untracked); the full-stack pin is a tracked E2E —
 // plans/session-delete-blocked-write-e2e.md.
 
 /** sessionKey -> canonical paths written successfully in that session.
@@ -107,14 +108,14 @@ function sessionKey(
   );
 }
 
-/** Canonical matching key: write-guard's rewrites + lexical resolution.
+/** Canonical matching key for the exact directory entry unlink will remove.
  *  Tracking and deletion both run through this, so `foo.md`, `./foo.md`,
- *  and `/foo.md` all key identically for a given cwd. */
+ *  `/foo.md`, and symlinked-parent aliases key identically for a given cwd. */
 export function canonicalPath(
   inputPath: string,
   cwd: string = process.cwd(),
 ): string {
-  return resolve(normalizeWritePath(inputPath, cwd).path);
+  return normalizeDeletePath(inputPath, cwd).path;
 }
 
 /** Test hook (checkpoint's `__checkpointTest` shape): reset the tracked
@@ -160,6 +161,23 @@ function refusal(
   };
 }
 
+type DeleteInterventionContext = Parameters<typeof harnessIntervention>[0];
+
+/** Refuse an unresolved delete without exposing the normalizer's internal
+ *  error to the model. Use the raw spelling for the refusal only; never fall
+ *  back to a lexical target that could name a different tracked file. */
+function unresolvedDeleteRefusal(
+  rawPath: string,
+  ctx: DeleteInterventionContext,
+  error: unknown,
+): ReturnType<typeof refusal> {
+  harnessIntervention(
+    ctx,
+    `delete refused for ${rawPath} — path could not be resolved unambiguously: ${(error as Error).message}`,
+  );
+  return refusal(rawPath, false);
+}
+
 export default function (pi: ExtensionAPI) {
   // ── Track: a successful write in this session becomes deletable ─────────
   pi.on("tool_result", (event, ctx) => {
@@ -174,12 +192,21 @@ export default function (pi: ExtensionAPI) {
     const rawPath = getToolPath(input);
     if (!rawPath) return;
     const key = sessionKey(ctx);
+    let target: string;
+    try {
+      target = canonicalPath(rawPath, ctx.cwd);
+    } catch {
+      // A successful write with an unresolved/ambiguous alias is not
+      // deletable. Never fall back to a lexical key that could name another
+      // file when the delete call is made.
+      return;
+    }
     let set = trackedWrites.get(key);
     if (!set) {
       set = new Set();
       trackedWrites.set(key, set);
     }
-    set.add(canonicalPath(rawPath, ctx.cwd));
+    set.add(target);
   });
 
   // ── Session lifecycle ───────────────────────────────────────────────────
@@ -195,6 +222,30 @@ export default function (pi: ExtensionAPI) {
     // The ctx is the shutting-down session's (pi emits on the outgoing
     // runner before swapping), so its key is exactly the entry to drop.
     trackedWrites.delete(sessionKey(ctx));
+  });
+
+  // ── Preflight: keep canonicalization failures behind delete's contract ──
+  // permission-gate normalizes write/delete paths in tool_call, before this
+  // tool's execute() runs. Refuse unresolved paths here as well so that
+  // normalizer error cannot leak as the tool result. Tracking remains
+  // tool_result-only; this handler never arms a write.
+  pi.on("tool_call", (event, ctx) => {
+    if (String(event.toolName ?? "").toLowerCase() !== "delete") return;
+    const input: Record<string, unknown> =
+      event.input && typeof event.input === "object"
+        ? (event.input as Record<string, unknown>)
+        : {};
+    const rawPath = getToolPath(input);
+    if (!rawPath) return;
+    try {
+      // Mirror permission-gate's write/delete normalization, then preflight
+      // the delete resolver itself. Either failure is a contract refusal.
+      normalizeWritePath(rawPath, ctx.cwd);
+      canonicalPath(rawPath, ctx.cwd);
+    } catch (error) {
+      const result = unresolvedDeleteRefusal(rawPath, ctx, error);
+      return { block: true as const, reason: result.content[0].text };
+    }
   });
 
   // ── Serve: the delete tool ──────────────────────────────────────────────
@@ -238,14 +289,27 @@ export default function (pi: ExtensionAPI) {
           isError: true,
         };
       }
-      const target = canonicalPath(rawPath, ctx.cwd);
+      let target: string;
+      try {
+        target = canonicalPath(rawPath, ctx.cwd);
+      } catch (error) {
+        return unresolvedDeleteRefusal(rawPath, ctx, error);
+      }
       const set = trackedWrites.get(sessionKey(ctx));
       if (!set || !set.has(target)) {
         harnessIntervention(
           ctx,
           `delete refused for ${target} — only files written in this session with write can be deleted.`,
         );
-        return refusal(target, existsSync(target));
+        let targetExists = false;
+        try {
+          lstatSync(target);
+          targetExists = true;
+        } catch {
+          // A dangling final symlink still exists as a directory entry;
+          // lstat distinguishes it from an already-removed target.
+        }
+        return refusal(target, targetExists);
       }
       try {
         // `unlink`, not `fs.rm`: rm (internal rimraf) treats a

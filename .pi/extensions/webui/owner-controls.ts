@@ -227,7 +227,7 @@ export function createOwnerControls(
         description?: string;
         argumentHint?: string;
         source?: string;
-      }> = [];
+      }>;
       try {
         runtime = requirePi().getCommands() as never;
       } catch {

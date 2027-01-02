@@ -5,6 +5,7 @@
  * env overrides), and the starter templates.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+// @ts-expect-error -- proper-lockfile does not ship TypeScript declarations.
 import lockfile from "proper-lockfile";
 import {
   mkdtempSync,
@@ -53,13 +54,29 @@ import {
   workflowsDirs,
 } from "./workflow-def.mjs";
 
-let tmp;
+/**
+ * @typedef {Record<string, any>} WorkflowDoc
+ * @typedef {Record<string, any>} WorkflowNode
+ * @typedef {Record<string, any>} WorkflowEdge
+ * @typedef {{gDir: string, pDir: string, proj: string}} ScopeContext
+ * @typedef {ScopeContext & {agentDir: string, home: string}} ControlContext
+ * @typedef {ControlContext & {control: string, lockDir: string}} ControlLockContext
+ * @typedef {Record<string, any> & {ok: boolean, errors: string[], path: string}} UnwrappedResult
+ */
+
+/** @type {string} */
+let tmp = "";
+/** @type {string | undefined} */
 let previousBundledEnv;
 
 // checkjs: with strictNullChecks off, boolean-discriminant narrowing does not
 // hold for the .d.mts-declared result unions (validateWorkflow & co.); this
 // unwraps the member that the preceding expect(r.ok) already pinned down.
-const unwrap = (r) => r;
+/**
+ * @param {unknown} r
+ * @returns {UnwrappedResult}
+ */
+const unwrap = (r) => /** @type {UnwrappedResult} */ (r);
 
 beforeEach(() => {
   previousBundledEnv = process.env.LITTLE_CODER_BUNDLED_WORKFLOWS_DIR;
@@ -78,7 +95,11 @@ afterEach(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-/** A minimal valid workflow (one code node) for mutation helpers. */
+/**
+ * A minimal valid workflow (one code node) for mutation helpers.
+ * @param {Record<string, any>} [overrides]
+ * @returns {WorkflowDoc}
+ */
 function baseDoc(overrides = {}) {
   return {
     name: "wf",
@@ -170,7 +191,9 @@ describe("validateWorkflow", () => {
   });
 
   it("rejects more than the node cap", () => {
+    /** @type {Record<string, WorkflowNode>} */
     const nodes = {};
+    /** @type {WorkflowEdge[]} */
     const edges = [];
     for (let i = 0; i < MAX_WORKFLOW_NODES + 1; i++) {
       nodes[`n${i}`] = { type: "code", code: "(ctx) => 1" };
@@ -203,8 +226,11 @@ describe("validateWorkflow", () => {
   it.each([5000, 20000])(
     "handles %i-node chains and cycles without recursion overflow",
     (count) => {
+      /** @type {Record<string, WorkflowNode>} */
       const nodes = {};
+      /** @type {WorkflowEdge[]} */
       const edges = [];
+      /** @type {string[]} */
       const ids = [];
       for (let i = 0; i < count; i++) {
         const id = `n${i}`;
@@ -992,6 +1018,10 @@ describe("bundled storage", () => {
       writeFileSync(join(gDir, `${name}.json`), JSON.stringify(global));
       writeFileSync(join(bDir, `${name}.json`), JSON.stringify(bundled));
 
+      /**
+       * @param {import("./workflow-def.mjs").WorkflowScope} scope
+       * @param {WorkflowDoc} doc
+       */
       const expectResolution = (scope, doc) => {
         expect(loadWorkflow(proj, name)).toEqual(doc);
         expect(workflowScope(proj, name)).toBe(scope);
@@ -1235,6 +1265,7 @@ describe("bundled storage", () => {
 describe("agent-control storage aliases", () => {
   const controlNames = ["settings", "trust"];
 
+  /** @param {(context: ControlContext) => void} body */
   function withControls(body) {
     isolatedScopes(({ proj, gDir, pDir }) => {
       const home = join(tmp, "home");
@@ -1260,6 +1291,11 @@ describe("agent-control storage aliases", () => {
     });
   }
 
+  /**
+   * @param {Pick<ControlContext, "agentDir" | "proj">} context
+   * @param {string} name
+   * @param {import("./workflow-def.mjs").WorkflowScope} scope
+   */
   function expectRejected({ agentDir, proj }, name, scope) {
     const control = join(agentDir, `${name}.json`);
     const before = readFileSync(control, "utf8");
@@ -1275,7 +1311,11 @@ describe("agent-control storage aliases", () => {
     expect(readFileSync(control, "utf8")).toBe(before);
   }
 
-  /** Hold a real control lock and prove it can be released and reacquired. */
+  /**
+   * Hold a real control lock and prove it can be released and reacquired.
+   * @param {string} name
+   * @param {(context: ControlLockContext) => void} body
+   */
   function withControlLock(name, body) {
     withControls((context) => {
       const control = join(context.agentDir, `${name}.json`);
@@ -1306,7 +1346,13 @@ describe("agent-control storage aliases", () => {
     });
   }
 
-  /** Exercise save and delete independently against one lock descendant. */
+  /**
+   * Exercise save and delete independently against one lock descendant.
+   * @param {Pick<ControlContext, "proj">} context
+   * @param {string} lockDir
+   * @param {string} name
+   * @param {import("./workflow-def.mjs").WorkflowScope} scope
+   */
   function expectLockSidecarRejected({ proj }, lockDir, name, scope) {
     const path = join(lockDir, `${name}.json`);
     const saved = saveWorkflow(proj, baseDoc({ name }), scope);
@@ -1668,6 +1714,10 @@ describe("switch nodes + labeled edges", () => {
 
 /** `src` (code) → `f` (the node under test) → two code sinks, so an `if`'
  *  true/false labels have somewhere to go. */
+/**
+ * @param {WorkflowNode} nodeDef
+ * @returns {WorkflowDoc}
+ */
 function branchDoc(nodeDef) {
   return {
     name: "if-doc",
@@ -1685,6 +1735,10 @@ function branchDoc(nodeDef) {
   };
 }
 
+/**
+ * @param {Record<string, any>} [extra]
+ * @returns {WorkflowNode}
+ */
 const ifDef = (extra = {}) => ({ type: "if", input: "{{src}}", ...extra });
 
 describe("desugarIf", () => {
@@ -1783,21 +1837,25 @@ describe("if nodes (validator)", () => {
   it.each([
     [
       "an extra label",
+      /** @param {WorkflowDoc} d */
       (d) => (d.edges[1].label = "yes"),
       'outgoing edge label "yes" must be "true" or "false"',
     ],
     [
       "a duplicate label",
+      /** @param {WorkflowDoc} d */
       (d) => (d.edges[2].label = "true"),
       'duplicate "true" outgoing edge',
     ],
     [
       "a missing label",
+      /** @param {WorkflowDoc} d */
       (d) => d.edges.splice(2, 1),
       'must have an outgoing edge labeled "false"',
     ],
     [
       "three outgoing edges",
+      /** @param {WorkflowDoc} d */
       (d) => {
         d.nodes.extra = { type: "code", code: "(ctx) => 1" };
         d.edges.push({ from: "f", to: "extra", label: "true" });
@@ -1806,6 +1864,7 @@ describe("if nodes (validator)", () => {
     ],
     [
       "a map input",
+      /** @param {WorkflowDoc} d */
       (d) => (d.edges[0].kind = "map"),
       'cannot take a "map" input',
     ],
@@ -1835,6 +1894,11 @@ describe("if nodes (validator)", () => {
 });
 
 describe("action nodes (validator)", () => {
+  /**
+   * @param {WorkflowNode} def
+   * @param {WorkflowEdge[]} [extraEdges]
+   * @returns {WorkflowDoc}
+   */
   const act = (def, extraEdges = []) => ({
     name: "act",
     nodes: {
@@ -2367,6 +2431,7 @@ describe("workflowScope", () => {
  * temp cwd), create both scope dirs, hand them to `body`, and restore
  * HOME afterwards.
  */
+/** @param {(context: ScopeContext) => void} body */
 function isolatedScopes(body) {
   const home = join(tmp, "home");
   const proj = join(tmp, "proj");

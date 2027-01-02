@@ -391,6 +391,16 @@ function assertWriteDestination(path) {
   return st;
 }
 
+/** Re-check the destination's file type, links, and inode after rename. */
+function assertPostRenameIdentity(path, expected) {
+  const st = assertWriteDestination(path);
+  if (!sameIdentity(st, expected)) {
+    throw new Error(
+      `atomic write destination identity changed after rename: ${path}`,
+    );
+  }
+}
+
 function readDestinationSnapshot(path, expectedStat) {
   const fd = openSync(path, fs.constants.O_RDONLY | (O_NOFOLLOW ?? 0));
   try {
@@ -719,8 +729,8 @@ function atomicWrite(path, buf, options) {
   let fd;
   let tmpStat = null;
   let renamed = false;
-  let previousDestination = null;
-  let rollbackEnabled = false;
+  let previousDestination;
+  let rollbackEnabled;
   const guard = () => {
     if (
       typeof opts.guard === "function" &&
@@ -753,31 +763,46 @@ function atomicWrite(path, buf, options) {
     assertWriteDestination(abs);
     assertWriteDestination(destination);
     checkExpectedParent(parent, opts, expectedParentBefore, expectedParentStat);
-    if (typeof opts.guard === "function") {
-      rollbackEnabled = true;
-      const destinationStat = assertWriteDestination(destination);
-      if (destinationStat) {
-        try {
-          previousDestination = readDestinationSnapshot(
-            destination,
-            destinationStat,
-          );
-        } catch {
-          // Preserve the old overwrite capability for unreadable files. A
-          // rollback is unavailable, but the atomic rename itself is safe.
-          rollbackEnabled = false;
-          previousDestination = null;
-        }
-      } else {
+    // Post-rename identity checks can fail even when no guard callback was
+    // supplied, so every write needs a snapshot for rollback.
+    rollbackEnabled = true;
+    const destinationStat = assertWriteDestination(destination);
+    if (destinationStat) {
+      try {
+        previousDestination = readDestinationSnapshot(
+          destination,
+          destinationStat,
+        );
+      } catch {
+        // Preserve the old overwrite capability for unreadable files. A
+        // rollback is unavailable, but the atomic rename itself is safe.
+        rollbackEnabled = false;
         previousDestination = null;
       }
+    } else {
+      previousDestination = null;
     }
     renameSync(tmp, destination);
     renamed = true;
     try {
       assertParentUnchanged(parent);
-      assertWriteDestination(destination);
+      assertPostRenameIdentity(abs, tmpStat);
+      assertPostRenameIdentity(destination, tmpStat);
       guard();
+      // The post-rename guard is also a replacement seam. Re-check the
+      // anchored destination and caller-visible paths before reporting
+      // success, so a callback that plants a link or replaces the parent
+      // cannot leave an unverified write behind.
+      assertParentUnchanged(parent);
+      checkExpectedParent(
+        parent,
+        opts,
+        expectedParentBefore,
+        expectedParentStat,
+      );
+      // Keep the inode checks last: parent validation is also a race seam.
+      assertPostRenameIdentity(abs, tmpStat);
+      assertPostRenameIdentity(destination, tmpStat);
     } catch (err) {
       // A post-rename race (including a bundled-alias swap) must not leave the
       // new bytes behind. Restore the previous destination through the same

@@ -380,45 +380,41 @@ function stderrTailToString(ring: StderrTailRing): string {
 type LineCallback = (line: string) => boolean | void;
 
 /**
- * Incremental UTF-8 JSONL splitter. Bytes are appended to a dynamically
- * growing buffer, newlines are found only in the incoming chunk, and decoding
- * happens only after a complete line (or final flush) is available.
+ * Incremental UTF-8 JSONL splitter with a fixed-size line buffer.
  *
- * An unterminated line is discarded once it exceeds maxBytes. When
- * spoolOversize is enabled (stderr), overflow bytes are spooled to a temporary
- * file instead of the heap so a complete abort record can still be parsed
- * after arriving in many chunks. A newline in the current chunk also makes an
- * oversized complete line available without spooling.
+ * Only the incoming chunk is searched for newlines. Each fragment is copied
+ * into the reusable buffer once; a line is decoded once when its delimiter
+ * arrives. There is no accumulated-fragment array and no repeated prefix
+ * copying as a line grows. stdout uses the heap cap directly and discards an
+ * oversized unterminated record; a complete oversized line is decoded once.
+ * stderr can spool overflow to a temporary file so an oversized abort reason
+ * is still available when it eventually terminates.
  */
 class ByteLineSplitter {
-  private buffer = Buffer.alloc(0);
+  private buffer: Buffer | undefined;
   private length = 0;
   private discarding = false;
   private overflowDir: string | null = null;
   private overflowFile: string | null = null;
   private overflowFailed = false;
+  private readonly capacity: number;
 
   constructor(
-    private readonly maxBytes: number,
+    maxBytes: number,
     private readonly spoolOversize = false,
-  ) {}
+  ) {
+    this.capacity = Number.isFinite(maxBytes)
+      ? Math.max(0, Math.floor(maxBytes))
+      : 0;
+  }
 
   private append(part: Buffer): void {
     if (part.length === 0) return;
-    const needed = this.length + part.length;
-    if (this.buffer.length < needed) {
-      const capacity = Math.max(
-        needed,
-        this.buffer.length === 0
-          ? Math.min(this.maxBytes, 16 * 1024)
-          : this.buffer.length * 2,
-      );
-      const next = Buffer.allocUnsafe(capacity);
-      this.buffer.copy(next, 0, 0, this.length);
-      this.buffer = next;
-    }
+    // The caller has already checked the byte cap, so this allocation is
+    // amortized over the whole line rather than repeated for every fragment.
+    this.buffer ??= Buffer.allocUnsafe(this.capacity);
     part.copy(this.buffer, this.length);
-    this.length = needed;
+    this.length += part.length;
   }
 
   private removeOverflow(): void {
@@ -455,13 +451,12 @@ class ByteLineSplitter {
       // Spool only after the in-memory residual crosses its byte cap. The
       // heap stays bounded even when a complete abort record arrives in many
       // chunks; the file is removed on delimiter, reset, or final flush.
-      if (this.length > 0) {
+      if (this.length > 0 && this.buffer) {
         this.writeOverflow(this.buffer.subarray(0, this.length));
       }
       this.writeOverflow(part);
     }
     this.length = 0;
-    this.buffer = Buffer.alloc(0);
   }
 
   private readOverflow(): string | null {
@@ -476,15 +471,30 @@ class ByteLineSplitter {
   }
 
   private takeLine(): string {
-    let end = this.length;
-    if (end > 0 && this.buffer[end - 1] === 0x0d) end--;
-    const line = this.buffer.toString("utf8", 0, end);
-    const oversized = this.length > this.maxBytes;
-    this.length = 0;
-    if (oversized || this.buffer.length > this.maxBytes) {
-      this.buffer = Buffer.alloc(0);
+    if (!this.buffer || this.length === 0) {
+      this.length = 0;
+      return "";
     }
+    let end = this.length;
+    if (this.buffer[end - 1] === 0x0d) end--;
+    const line = this.buffer.toString("utf8", 0, end);
+    this.length = 0;
     return line;
+  }
+
+  /** Materialize a complete oversized stdout line once, without a fragment list. */
+  private takeOversizedLine(part: Buffer): string {
+    const bytes =
+      this.length > 0 && this.buffer
+        ? Buffer.concat(
+            [this.buffer.subarray(0, this.length), part],
+            this.length + part.length,
+          )
+        : part;
+    let end = bytes.length;
+    if (end > 0 && bytes[end - 1] === 0x0d) end--;
+    this.length = 0;
+    return bytes.toString("utf8", 0, end);
   }
 
   private resetLine(): void {
@@ -495,7 +505,9 @@ class ByteLineSplitter {
   }
 
   reset(): void {
-    this.buffer = Buffer.alloc(0);
+    // Release the fixed allocation at finalization; resetLine() deliberately
+    // keeps it between lines so a busy stdout stream does not allocate again.
+    this.buffer = undefined;
     this.resetLine();
   }
 
@@ -512,21 +524,34 @@ class ByteLineSplitter {
       const complete = newline >= 0;
       const end = complete ? newline : data.length;
       const part = data.subarray(offset, end);
-      if (!this.discarding) {
-        if (this.length + part.length > this.maxBytes && !complete) {
-          this.startOverflow(part);
+      let line: string | null = null;
+
+      if (this.discarding) {
+        this.writeOverflow(part);
+        if (complete) line = this.readOverflow();
+      } else if (complete) {
+        if (this.length + part.length > this.capacity) {
+          if (this.spoolOversize) {
+            this.startOverflow(part);
+            line = this.readOverflow();
+          } else {
+            // Preserve the historical stdout contract: a complete line is
+            // parseable even when it crosses the unterminated-line cap. The
+            // fixed buffer still bounds all accumulated fragments; this final
+            // concatenation happens once, at the delimiter.
+            line = this.takeOversizedLine(part);
+          }
         } else {
           this.append(part);
+          line = this.length > 0 ? this.takeLine() : null;
         }
+      } else if (this.length + part.length > this.capacity) {
+        this.startOverflow(part);
       } else {
-        this.writeOverflow(part);
+        this.append(part);
       }
+
       if (complete) {
-        const line = this.discarding
-          ? this.readOverflow()
-          : this.length > 0
-            ? this.takeLine()
-            : null;
         this.resetLine();
         if (line && onLine(line) === false) {
           this.reset();
@@ -1283,7 +1308,6 @@ async function runAgentInner(opts: RunAgentOptions): Promise<SingleResult> {
         // the loan back before the early return (mirrors the aborted
         // acquire below; nothing must be held at that point).
         await unborrowSlot(lendableSlotId, process.pid);
-        borrowedSlot = null;
         slotId = null;
         return abortBeforeSpawn(cleanupPrep);
       }

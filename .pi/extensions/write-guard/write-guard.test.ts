@@ -61,6 +61,56 @@ describe("normalizeWritePath", () => {
   });
 });
 
+describe("kernel-order normalizeWritePath", () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "wg-normalize-"));
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("rejects a nonexistent component before .. instead of collapsing it", () => {
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, "new.txt"), "keep");
+    expect(() => normalizeWritePath("missing/../new.txt", workspace)).toThrow(
+      /cannot resolve write path/,
+    );
+  });
+
+  it("resolves link/.. in kernel order", () => {
+    const workspace = join(root, "workspace");
+    const outside = join(root, "outside");
+    const nested = join(outside, "nested");
+    mkdirSync(workspace);
+    mkdirSync(nested, { recursive: true });
+    symlinkSync(nested, join(workspace, "link"), "dir");
+
+    // Do not construct this with path.join: join would erase link/.. before
+    // the normalizer gets the raw spelling.
+    expect(normalizeWritePath("link/../new.txt", workspace).path).toBe(
+      join(outside, "new.txt"),
+    );
+  });
+
+  it("maps relative, dot, /bare, and symlinked-parent aliases to one target", () => {
+    const real = join(root, "real");
+    mkdirSync(real);
+    const workspace = join(root, "workspace");
+    symlinkSync(real, workspace, "dir");
+    // The workspace and its alias both resolve to real; all four spellings
+    // therefore denote real/new.txt rather than two different files.
+    symlinkSync(real, join(real, "alias"), "dir");
+    const expected = join(real, "new.txt");
+
+    for (const alias of ["new.txt", "./new.txt", "/new.txt", "alias/new.txt"]) {
+      expect(normalizeWritePath(alias, workspace).path).toBe(expected);
+    }
+  });
+});
+
 // ── tool_call interceptor: the actual existing-file guard ───────────────────
 // pi ships a built-in `write` that overwrites existing files and shadowed our
 // old custom tool, so the guard never fired. We now enforce on the `tool_call`
@@ -182,6 +232,16 @@ describe("write-guard tool_call interceptor", () => {
     );
     expect(result).toBeUndefined();
     expect(input.path).toBe(join(dir, "relative-fresh.md"));
+  });
+
+  it("blocks missing/.. instead of redirecting to the lexical sibling", async () => {
+    const handler = getToolCallHandler();
+    const input: any = { path: "missing/../fresh.md", content: "new" };
+    const result = await handler({ toolName: "write", input }, makeCtx(dir));
+    expect(result?.block).toBe(true);
+    expect(result.reason).toContain("could not be resolved");
+    expect(input.path).toBe("missing/../fresh.md");
+    expect(existsSync(join(dir, "fresh.md"))).toBe(false);
   });
 
   it("preserves symlink/.. kernel ordering when normalizing a write", async () => {

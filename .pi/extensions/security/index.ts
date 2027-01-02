@@ -3355,7 +3355,7 @@ export default function (pi: ExtensionAPI) {
                 writes.push(UNRESOLVABLE_WRITE_TARGET);
                 continue;
               }
-              let targetPath: string | null = null;
+              let targetPath: string | null;
               try {
                 const resolved = resolveShellWritePath(
                   activeCwd,
@@ -4198,7 +4198,7 @@ export default function (pi: ExtensionAPI) {
     playAttentionCue(cwdOf(ctx), ctx);
     const waitId = toolCallId ?? `security-${Date.now()}`;
     beginHumanWait(waitId);
-    let ok = false;
+    let ok: boolean;
     try {
       ok = (await ctx.ui.confirm(title, message)) === true;
     } catch (err) {
@@ -4933,7 +4933,7 @@ export default function (pi: ExtensionAPI) {
     toProject: boolean;
     error?: string;
   }> {
-    let toProject = false;
+    let toProject: boolean;
     try {
       toProject =
         !global &&

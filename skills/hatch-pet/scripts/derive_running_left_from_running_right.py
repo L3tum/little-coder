@@ -73,7 +73,10 @@ def main() -> None:
     parser.add_argument(
         "--confirm-appropriate-mirror",
         action="store_true",
-        help="Required after visually confirming the rightward strip can be mirrored without identity/prop issues.",
+        help=(
+            "Required after visually confirming the rightward strip can be mirrored "
+            "without identity/prop issues."
+        ),
     )
     parser.add_argument(
         "--decision-note",

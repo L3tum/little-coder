@@ -1,0 +1,99 @@
+{
+  "lines": 40,
+  "statements": 40,
+  "branches": 53,
+  "functions": 27,
+  "files": {
+    "bin/little-coder.mjs": {
+      "lines": 80,
+      "statements": 80,
+      "branches": 28,
+      "functions": 95
+    },
+    "bin/launcher-internal.mjs": {
+      "lines": 77,
+      "statements": 77,
+      "branches": 39,
+      "functions": 95
+    },
+    ".pi/extensions/webui/rpc-children.ts": {
+      "lines": 60,
+      "statements": 60,
+      "branches": 39,
+      "functions": 45
+    },
+    ".pi/extensions/webui/server.mjs": {
+      "lines": 72,
+      "statements": 72,
+      "branches": 56,
+      "functions": 38
+    },
+    ".pi/extensions/webui/server-ops.mjs": {
+      "lines": 30,
+      "statements": 30,
+      "branches": 56,
+      "functions": 12
+    },
+    ".pi/extensions/concurrency/index.ts": {
+      "lines": 52,
+      "statements": 52,
+      "branches": 40,
+      "functions": 51
+    },
+    ".pi/extensions/session-delete/index.ts": {
+      "lines": 56,
+      "statements": 56,
+      "branches": 73,
+      "functions": 27
+    },
+    ".pi/extensions/session-affinity/index.ts": {
+      "lines": 79,
+      "statements": 79,
+      "branches": 34,
+      "functions": 58
+    },
+    ".pi/extensions/tool-timeout/index.ts": {
+      "lines": 62,
+      "statements": 62,
+      "branches": 78,
+      "functions": 24
+    },
+    "scripts/webui-browser-smoke.mjs": {
+      "lines": 90,
+      "statements": 90,
+      "branches": 35,
+      "functions": 73
+    },
+    "scripts/webui-failover.mjs": {
+      "lines": 59,
+      "statements": 59,
+      "branches": 52,
+      "functions": 66
+    },
+    "scripts/concurrency-race-e2e.mjs": {
+      "lines": 85,
+      "statements": 85,
+      "branches": 64,
+      "functions": 86
+    },
+    "scripts/session-delete-blocked-write-e2e.mjs": {
+      "lines": 91,
+      "statements": 91,
+      "branches": 63,
+      "functions": 93
+    },
+    "scripts/tool-timeout-e2e.mjs": {
+      "lines": 84,
+      "statements": 84,
+      "branches": 60,
+      "functions": 90
+    },
+    "scripts/session-affinity-e2e.mjs": {
+      "lines": 91,
+      "statements": 91,
+      "branches": 64,
+      "functions": 99
+    }
+  },
+  "_note": "Rise-only floors for spawned/E2E coverage from `npm run test:coverage:e2e` (c8 + NODE_V8_COVERAGE). The hermetic matrix includes real launcher children, RPC/Web UI server operations, concurrency, session deletion, tool timeout, session affinity, Chromium smoke, and owner failover. Measured from the hermetic run at 42.76/42.76/55.00/28.43 (lines/statements/branches/functions); aggregate floors retain cushion. The local measurement run still reported the current-tree session-delete failed-write assertion and Web UI failover registration failure; those are test/runtime issues outside the coverage configuration and must be fixed rather than excluded from the E2E command list. Add focused E2E assertions to raise these floors; never silence a missing file by removing it from the summary."
+}

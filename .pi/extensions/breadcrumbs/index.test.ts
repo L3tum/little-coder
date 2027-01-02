@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -89,5 +89,50 @@ describe("breadcrumbs extension", () => {
       includeToolOutput: true,
     });
     expect(included.content[0].text).toContain("SECRET TOOL OUTPUT");
+  });
+
+  it("read paginates a large JSONL file without discovering every turn", async () => {
+    const root = mkdtempSync(join(tmpdir(), "lc-breadcrumbs-page-"));
+    process.env.PI_CODING_AGENT_DIR = root;
+    const dir = join(root, "sessions", "demo");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "large.jsonl");
+    writeFileSync(
+      file,
+      Array.from({ length: 10000 }, (_, i) =>
+        JSON.stringify({
+          role: "user",
+          content: `turn-${i}-` + "z".repeat(256),
+        }),
+      ).join("\n") + "\n",
+    );
+    let readTool: any;
+    const pi: any = {
+      registerCommand: () => {},
+      registerTool: (tool: any) => {
+        if (tool.name === "breadcrumbs_read") readTool = tool;
+      },
+    };
+    breadcrumbs(pi);
+    const parseSpy = vi.spyOn(JSON, "parse");
+    try {
+      const result = await readTool.execute("id", {
+        session: "demo/large",
+        cursor: 5,
+        maxTurns: 2,
+      });
+      expect(result.details.next).toBe(7);
+      expect(result.content[0].text).toContain("5: user");
+      expect(result.content[0].text).toContain("6: user");
+      expect(result.content[0].text).not.toContain("7: user");
+      const parsedTurnLines = parseSpy.mock.calls.filter(([line]) =>
+        String(line).includes('\"turn-'),
+      ).length;
+      // Only the skipped prefix, two returned turns, and one lookahead are
+      // parsed; discovery does not parse the other 9,992 records.
+      expect(parsedTurnLines).toBe(8);
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });

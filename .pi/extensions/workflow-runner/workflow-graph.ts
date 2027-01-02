@@ -544,8 +544,8 @@ function drawEdge(
   };
   const sy = source.y + 1;
   const ty = target.y + 1;
-  let labelX = 0;
-  let labelY = sy;
+  let labelX: number;
+  let labelY: number;
 
   if (target.column > source.column) {
     const start = source.x + source.w;

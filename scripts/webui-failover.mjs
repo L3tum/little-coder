@@ -50,8 +50,10 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const LAUNCHER = join(HERE, "..", "bin", "little-coder.mjs");
 
 // Set inside main() before any fetch (see pickFreeLoopbackPort).
+/** @type {number | null} */
 let PORT = null;
 let BASE = "";
+/** @param {string} path */
 function base(path) {
   return `${BASE}${path}`;
 }
@@ -62,6 +64,7 @@ function base(path) {
  * Temp root + isolated agent/proj dirs + web_ui=true settings for the gate.
  * Returns { tmp, agentDir, projA, projB, tsA, tsB, statePath }.
  */
+/** @param {string} prefix */
 function makeSpikeEnv(prefix) {
   const tmp = freshTmpDir(prefix);
   const agentDir = join(tmp, "agent");
@@ -83,11 +86,13 @@ function makeSpikeEnv(prefix) {
   };
 }
 
+/** @param {string} path */
 async function fetchJson(path) {
   const res = await fetch(base(path), { signal: AbortSignal.timeout(3000) });
   return { status: res.status, body: await res.json() };
 }
 
+/** @param {string} path */
 async function fetchText(path) {
   const res = await fetch(base(path), { signal: AbortSignal.timeout(3000) });
   return { status: res.status, text: await res.text() };
@@ -98,7 +103,9 @@ async function fetchText(path) {
  * (the lib's waitFor, boolean-adapted with the harness's isFailed stop
  * condition).
  */
+/** @param {() => boolean} isFailed */
 function makeUntil(isFailed) {
+  /** @param {() => boolean | Promise<boolean>} pred @param {number} timeoutMs */
   return async (pred, timeoutMs) => {
     const v = await waitFor(pred, { timeoutMs, stopWhen: isFailed });
     return v !== null;
@@ -110,8 +117,25 @@ function makeUntil(isFailed) {
  * isolated agent dir. `captureStdout` additionally accumulates the raw PTY
  * output (for diagnostics). Returns { terminals, spawnTerminal, killAll }.
  */
+/**
+ * @typedef {object} Terminal
+ * @property {string} label
+ * @property {ReturnType<typeof spawnProc>} handle
+ * @property {number | null} piPid
+ * @property {boolean} killed
+ * @property {string} [cwd]
+ * @property {() => void} kill
+ */
+/**
+ * @param {object} opts
+ * @param {string} opts.agentDir
+ * @param {(...args: any[]) => void} opts.log
+ * @param {boolean} [opts.captureStdout]
+ */
 function makeTerminals({ agentDir, log, captureStdout = false }) {
+  /** @type {Terminal[]} */
   const terminals = []; // { label, handle, piPid, kill() }
+  /** @param {string} label @param {string} cwd @param {string} tsFile @returns {Terminal} */
   function spawnTerminal(label, cwd, tsFile) {
     const handle = spawnProc({
       cmd: "script",
@@ -119,6 +143,11 @@ function makeTerminals({ agentDir, log, captureStdout = false }) {
       cwd,
       env: {
         ...process.env,
+        // This gate must always spawn real interactive TUIs, even when the
+        // E2E runner itself is executing inside a subagent process.
+        PI_SUBAGENT_DEPTH: undefined,
+        LITTLE_CODER_SUBAGENT: undefined,
+        LITTLE_CODER_SLOT_ID: undefined,
         PI_CODING_AGENT_DIR: agentDir,
         TERM: "xterm-256color",
         // Per-run port override: the web-UI extension binds this exact port
@@ -132,10 +161,12 @@ function makeTerminals({ agentDir, log, captureStdout = false }) {
       onExit: (code, signal) =>
         log(`terminal ${label} (script) exited code=${code} signal=${signal}`),
     });
+    /** @type {Terminal} */
     const t = {
       label,
       handle,
       piPid: null,
+      killed: false,
       kill() {
         if (t.piPid && !t.killed) {
           try {
@@ -163,9 +194,18 @@ function makeTerminals({ agentDir, log, captureStdout = false }) {
  * lets the gate hang. `onWatchdog` runs after the watchdog FAIL (dumping
  * typescripts).
  */
+/**
+ * @param {object} opts
+ * @param {string} opts.tmp
+ * @param {ReturnType<typeof makeHarness>} opts.harness
+ * @param {() => void} opts.killAll
+ * @param {number} opts.watchdogMs
+ * @param {() => void} [opts.onWatchdog]
+ */
 function makeLifecycle({ tmp, harness, killAll, watchdogMs, onWatchdog }) {
   const { log, fail, isFailed } = harness;
   let finished = false;
+  /** @type {NodeJS.Timeout | null} */
   let watchdog = null;
   const finish = () => {
     if (finished) return;
@@ -212,7 +252,17 @@ const { log, fail, pass, isFailed } = harness;
 const { tmp, agentDir, projA, projB, tsA, tsB, statePath } =
   makeSpikeEnv("lc-webui-e2e-");
 
-const readState = () => readJsonFileOrNull(statePath);
+/**
+ * @typedef {object} FleetMember
+ * @property {number} [pid]
+ * @property {string} [cwd]
+ * @typedef {object} FleetState
+ * @property {FleetMember[]} [members]
+ * @property {{ pid?: number } | null} [owner]
+ */
+/** @returns {FleetState | null} */
+const readState = () =>
+  /** @type {FleetState | null} */ (readJsonFileOrNull(statePath));
 const until = makeUntil(isFailed);
 const { terminals, spawnTerminal, killAll } = makeTerminals({
   agentDir,
@@ -220,31 +270,35 @@ const { terminals, spawnTerminal, killAll } = makeTerminals({
   captureStdout: true,
 });
 
+/** @param {Terminal} t @param {string} text @param {string} typescript */
 async function typeInto(t, text, typescript) {
   // Membership/ownership can become ready before the TUI has finished
   // loading extensions. Wait for the footer's interrupt hint (rendered by
   // the ready editor), rather than sending the command into the startup
   // selector. The bounded retry still fails a genuinely broken TUI.
   const terminalOutput = () => t.handle.getStdout() || readFileText(typescript);
+  const stdin = t.handle.proc.stdin;
+  if (!stdin) throw new Error(`terminal ${t.label} stdin is unavailable`);
   await waitFor(() => /esc interrupt/.test(terminalOutput()), {
     timeoutMs: 45_000,
   });
   for (let attempt = 0; attempt < 3; attempt++) {
-    t.handle.proc.stdin.write("\x1b");
+    stdin.write("\x1b");
     await new Promise((resolve) => setTimeout(resolve, 2_000));
-    t.handle.proc.stdin.write(text);
+    stdin.write(text);
     await new Promise((resolve) => setTimeout(resolve, 2_000));
-    t.handle.proc.stdin.write("\r");
+    stdin.write("\r");
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     if (/web UI enabled/.test(terminalOutput())) return;
   }
 }
 
 /** Discover the pi pid for a terminal from the fleet state (by cwd). */
+/** @param {string} cwd @returns {number | null} */
 function memberPidForCwd(cwd) {
   const st = readState();
   const m = (st?.members ?? []).find((x) => x.cwd === cwd);
-  return m ? m.pid : null;
+  return typeof m?.pid === "number" ? m.pid : null;
 }
 
 async function main() {
@@ -257,7 +311,7 @@ async function main() {
     return;
   }
 
-  PORT = await pickFreeLoopbackPort();
+  PORT = /** @type {number} */ (await pickFreeLoopbackPort());
   BASE = `http://127.0.0.1:${PORT}`;
   log(`mode=${mode} port=${PORT} tmp=${tmp}`);
   const a = spawnTerminal("A", projA, tsA);

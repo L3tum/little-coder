@@ -908,6 +908,10 @@ describe("bolt version stamp semantics", () => {
 describe("bolt argv composition", () => {
   // The stub echoes each argv element on its own line → result.stdout split
   // on "\n" IS the argv the launcher handed to the binary.
+  /**
+   * @param {import("node:child_process").SpawnSyncReturns<string>} result
+   * @returns {string[]}
+   */
   const argvOf = (result) => result.stdout.trim().split("\n");
 
   it("forwards the composed pi argv in order (base flags → prompt → extensions → user args)", () => {
@@ -924,6 +928,7 @@ describe("bolt argv composition", () => {
       expect(result.error).toBeUndefined();
       expect(result.status).toBe(0);
       const argv = argvOf(result);
+      /** @param {string} f */
       const idx = (f) => argv.indexOf(f);
 
       expect(argv[0]).toBe("--no-context-files");
@@ -1032,6 +1037,10 @@ describe.skipIf(!existsSync("/proc"))(
     // The launcher's only child is the stub binary itself; return its pid
     // from /proc/<pid>/task/*/children (the stub is bash, so — unlike the
     // Node suite's helper — no comm=="node" filter is needed).
+    /**
+     * @param {number} pid
+     * @returns {number | null}
+     */
     function firstChildOf(pid) {
       try {
         for (const t of readdirSync(`/proc/${pid}/task`)) {
@@ -1094,7 +1103,9 @@ describe.skipIf(!existsSync("/proc"))(
           ].join("\n") + "\n",
         );
         chmodSync(stubPath, 0o755);
+        /** @type {import("node:child_process").ChildProcessByStdio<null, import("node:stream").Readable, import("node:stream").Readable> | undefined} */
         let launcher;
+        /** @type {number | null} */
         let childPid = null;
         try {
           launcher = spawn(process.execPath, [BOLT_LAUNCHER], {
@@ -1102,10 +1113,14 @@ describe.skipIf(!existsSync("/proc"))(
             stdio: ["ignore", "pipe", "pipe"],
             env: boltEnv({ agentDir, boltBinary: stubPath }),
           });
+          const launcherPid = launcher.pid;
+          if (launcherPid === undefined)
+            throw new Error("bolt launcher did not expose a pid");
           // Drain stdio — a full pipe can hang the child and the close never
           // fires.
           launcher.stdout.resume();
           launcher.stderr.resume();
+          const activeLauncher = launcher;
 
           // Wait for the SESSION stub's argv echo on the launcher's stdout
           // before looking for its child. This matters: with a fresh
@@ -1117,9 +1132,9 @@ describe.skipIf(!existsSync("/proc"))(
           // stub, which would sleep on, and the test would time out. The
           // argv echo proves the session child is the one now running.
           await new Promise((resolve) => {
-            if (launcher.exitCode !== null) return resolve();
-            launcher.stdout.once("data", resolve);
-            launcher.once("exit", resolve); // don't deadlock if it died
+            if (activeLauncher.exitCode !== null) return resolve(undefined);
+            activeLauncher.stdout.once("data", resolve);
+            activeLauncher.once("exit", resolve); // don't deadlock if it died
           });
 
           const t0 = Date.now();
@@ -1128,7 +1143,7 @@ describe.skipIf(!existsSync("/proc"))(
               throw new Error(
                 `launcher exited before the stub child appeared (code ${launcher.exitCode}, signal ${launcher.signalCode})`,
               );
-            childPid = firstChildOf(launcher.pid);
+            childPid = firstChildOf(launcherPid);
             if (childPid) break;
             await new Promise((r) => setTimeout(r, 50));
           }
@@ -1137,7 +1152,7 @@ describe.skipIf(!existsSync("/proc"))(
 
           process.kill(childPid, "SIGKILL");
           const [code, signal] = await new Promise((resolve) =>
-            launcher.on("close", (c, s) => resolve([c, s])),
+            activeLauncher.on("close", (c, s) => resolve([c, s])),
           );
           // The launcher re-raises the fatal signal on itself → it dies BY
           // SIGKILL (node reports code=null, signal="SIGKILL"; the OS exit
@@ -1274,7 +1289,9 @@ setInterval(() => {}, 1000);
             `#!/bin/bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(nodeStubPath)} "$@"\n`,
           );
           chmodSync(stubPath, 0o755);
+          /** @type {import("node:child_process").ChildProcessByStdio<null, import("node:stream").Readable, import("node:stream").Readable> | undefined} */
           let launcher;
+          /** @type {number | null} */
           let childPid = null;
           try {
             launcher = spawn(process.execPath, [BOLT_LAUNCHER], {
@@ -1289,10 +1306,14 @@ setInterval(() => {}, 1000);
                 },
               }),
             });
+            const launcherPid = launcher.pid;
+            if (launcherPid === undefined)
+              throw new Error("bolt launcher did not expose a pid");
             launcher.stdout.resume();
             launcher.stderr.resume();
+            const activeLauncher = launcher;
             const closed = new Promise((resolve) =>
-              launcher.once("close", (code, sig) => resolve([code, sig])),
+              activeLauncher.once("close", (code, sig) => resolve([code, sig])),
             );
 
             const deadline = Date.now() + 5_000;
@@ -1309,7 +1330,7 @@ setInterval(() => {}, 1000);
             }
             childPid = Number(readFileSync(readyFile, "utf8"));
             await new Promise((resolve) => setTimeout(resolve, 50));
-            process.kill(launcher.pid, signal);
+            process.kill(launcherPid, signal);
             const [code, sig] = await closed;
             expect(code).toBe(0);
             expect(sig).toBeNull();

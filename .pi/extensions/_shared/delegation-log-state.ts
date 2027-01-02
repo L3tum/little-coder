@@ -3,12 +3,13 @@
 // malformed sidecars.
 
 import { readFileSync, readdirSync, statSync, type Stats } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   runDir,
   safeFilePart,
   writeDelegationRunJson,
 } from "./delegation-log-layout.ts";
+import { recordOrphanIndex } from "./delegation-log-orphan-index.ts";
 
 /** On-disk run-state marker (the crash-recovery "start/terminal file"). */
 /**
@@ -148,10 +149,31 @@ function writeStateDirectory(
   try {
     // Stamp the writer as owner unless a caller is copying an existing
     // owner snapshot (claim staging) or preserving a scanned owner pid.
-    writeDelegationRunJson(sessionDirectory, runDirectory, "state.json", {
+    const writtenState = {
       ...state,
       ...(stampPid ? { pid: process.pid } : {}),
-    });
+    };
+    writeDelegationRunJson(
+      sessionDirectory,
+      runDirectory,
+      "state.json",
+      writtenState,
+    );
+    // Index the exact on-disk directory name at write time. This lets a cold
+    // orphan scan skip verified old markers without reading state.json, while
+    // legacy/hand-crafted markers still get read and validated by the scan.
+    try {
+      const sessionDir = dirname(runDirectory);
+      recordOrphanIndex(
+        dirname(sessionDir),
+        basename(sessionDir),
+        basename(runDirectory),
+        writtenState,
+        statSync(join(runDirectory, "state.json")),
+      );
+    } catch {
+      // The marker is already durable; indexing is strictly an optimization.
+    }
     return true;
   } catch {
     return false;

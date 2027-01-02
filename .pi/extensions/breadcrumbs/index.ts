@@ -6,6 +6,8 @@ import { Type } from "@sinclair/typebox";
 import {
   discoverSessionsAsync,
   parseSessionFile,
+  readSessionTurnPageAsync,
+  resolveSessionFileAsync,
   searchSessions,
 } from "../_shared/session-history.ts";
 
@@ -107,11 +109,14 @@ export default function (pi: ExtensionAPI) {
       _id,
       { session, cursor, maxTurns, maxCharacters, includeToolOutput },
     ): Promise<AgentToolResult<unknown> & { isError?: boolean }> {
-      const sessions = await discoverSessionsAsync();
-      const found = sessions.find(
-        (s) => s.id === session || s.path === session || s.id.endsWith(session),
-      );
-      if (!found)
+      const start = Math.max(0, cursor ?? 0);
+      const count = Math.min(maxTurns ?? 8, 20);
+      const cap = Math.min(maxCharacters ?? 8000, 16000);
+      // Resolving the path only stats/lists session files. The paged reader
+      // then stops after one lookahead turn instead of discovering and
+      // parsing every outline before slicing the requested page.
+      const foundPath = await resolveSessionFileAsync(session);
+      if (!foundPath)
         return {
           content: [
             { type: "text", text: `Error: unknown session ${session}` },
@@ -119,16 +124,39 @@ export default function (pi: ExtensionAPI) {
           details: {},
           isError: true,
         };
-      const parsed = parseSessionFile(found.path) ?? found;
-      const start = Math.max(0, cursor ?? 0);
-      const count = Math.min(maxTurns ?? 8, 20);
-      const cap = Math.min(maxCharacters ?? 8000, 16000);
-      const visibleTurns = parsed.turns.filter(
-        (t) =>
-          includeToolOutput ||
-          (!t.toolName && t.role !== "tool" && t.role !== "tool_result"),
-      );
-      const turns = visibleTurns.slice(start, start + count);
+      const page =
+        Number.isInteger(start) && Number.isInteger(count) && count >= 0
+          ? await readSessionTurnPageAsync(
+              foundPath,
+              start,
+              count,
+              Boolean(includeToolOutput),
+            )
+          : undefined;
+      let turns = page?.turns ?? [];
+      let next = page?.next ?? null;
+      if (!page) {
+        // Preserve the old fail-soft fallback if a file cannot be streamed
+        // (for example, it disappears between listing and opening).
+        const sessions = await discoverSessionsAsync();
+        const found = sessions.find((s) => s.path === foundPath);
+        if (!found)
+          return {
+            content: [
+              { type: "text", text: `Error: unknown session ${session}` },
+            ],
+            details: {},
+            isError: true,
+          };
+        const parsed = parseSessionFile(found.path) ?? found;
+        const visibleTurns = parsed.turns.filter(
+          (t) =>
+            includeToolOutput ||
+            (!t.toolName && t.role !== "tool" && t.role !== "tool_result"),
+        );
+        turns = visibleTurns.slice(start, start + count);
+        next = start + count < visibleTurns.length ? start + count : null;
+      }
       const text = turns
         .map(
           (t, i) =>
@@ -136,7 +164,6 @@ export default function (pi: ExtensionAPI) {
         )
         .join("\n\n")
         .slice(0, cap);
-      const next = start + count < visibleTurns.length ? start + count : null;
       return {
         content: [
           {

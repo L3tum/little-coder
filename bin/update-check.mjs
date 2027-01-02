@@ -25,6 +25,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
+// @ts-expect-error -- semver does not ship TypeScript declarations here.
 import semver from "semver";
 import { littleCoderCacheDir } from "../.pi/extensions/_shared/cache-path.mjs";
 // The shared lock-FREE atomic writer (Security L2): the version-check cache
@@ -50,8 +51,15 @@ const CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12 h
 const MS_PER_HOUR = 3_600_000;
 const FETCH_TIMEOUT_MS = 2000;
 
+/**
+ * @typedef {{checkedAt?: number, latest?: string, lastFailedAt?: number}} UpdateCacheInput
+ * @typedef {UpdateCacheInput & {checkedAt: number, latest: string}} UpdateCache
+ * @typedef {{skip?: boolean | "notice-only", cache?: UpdateCacheInput | null, onDecide?: () => void}} UpdateOptions
+ */
+
 // Three tiers so a stale cache reads naturally: <1h → minutes,
 // <48h → hours, else days. Caller passes an already-clamped (>= 0) ageH.
+/** @param {number} ageH @returns {string} */
 export function formatAgeHours(ageH) {
   return ageH < 1
     ? ` (last checked ${Math.round(ageH * 60)}m ago)`
@@ -78,6 +86,7 @@ export { SEMVER_RE };
 // imports isValidSemver from here for its startup --version/update-compare
 // gate. Do not fork a second copy — keep every version comparison on this
 // one function (behavior pinned in update-check.test.mjs).
+/** @param {unknown} v @returns {boolean} */
 export function isValidSemver(v) {
   return typeof v === "string" && SEMVER_RE.test(v);
 }
@@ -90,6 +99,11 @@ export function cachePath() {
   return join(littleCoderCacheDir(), "version-check.json");
 }
 
+/**
+ * @param {number} [now]
+ * @param {boolean} [allowStale]
+ * @returns {UpdateCache | null}
+ */
 export function readCache(now = Date.now(), allowStale = false) {
   try {
     const path = cachePath();
@@ -104,7 +118,7 @@ export function readCache(now = Date.now(), allowStale = false) {
       data.latest === "" && typeof data.lastFailedAt === "number";
     if (!isValidSemver(data.latest) && !failureRecord) return null;
     if (!allowStale && now - data.checkedAt > CACHE_TTL_MS) return null;
-    return data;
+    return /** @type {UpdateCache} */ (data);
   } catch {
     return null;
   }
@@ -113,6 +127,7 @@ export function readCache(now = Date.now(), allowStale = false) {
 // Same parse as readCache but WITHOUT the TTL check: a stale-but-present
 // cache is still a usable "latest" for the cache-only pre-spawn comparison.
 // Only the `latest` string matters here; checkedAt is ignored by design.
+/** @returns {UpdateCache | null} */
 export function readCacheAllowStale() {
   return readCache(Date.now(), true);
 }
@@ -121,6 +136,10 @@ export function readCacheAllowStale() {
 // readCacheAllowStale shape). Lets the caller read the file ONCE and share the
 // snapshot between refreshUpdateCache (which needs the TTL gate) and
 // checkForUpdate (which does not) instead of both re-reading the file.
+/**
+ * @param {UpdateCacheInput | null | undefined} data
+ * @param {number} [now]
+ */
 export function isFreshCache(data, now = Date.now()) {
   return (
     !!data &&
@@ -132,6 +151,10 @@ export function isFreshCache(data, now = Date.now()) {
 // (M-arch-2) See the module header: scratch file, deliberately lock-FREE —
 // but the BYTES go through the shared atomic writer (atomic-write.mjs), so
 // a reader never sees a torn file and the protocol lives in one place.
+/**
+ * @param {string} latest
+ * @param {number} [now]
+ */
 export function writeCache(latest, now = Date.now()) {
   try {
     // A successful fetch clears any prior lastFailedAt (negative-cache stamp).
@@ -146,6 +169,10 @@ export function writeCache(latest, now = Date.now()) {
 // lastFailedAt so launches within the TTL window skip the network instead of
 // re-hammering a known-down endpoint. With no prior version, latest is an
 // empty failure sentinel; readCache accepts it only alongside lastFailedAt.
+/**
+ * @param {number} now
+ * @param {UpdateCacheInput | null | undefined} raw
+ */
 function writeFailedAt(now, raw) {
   try {
     const prev =
@@ -154,7 +181,7 @@ function writeFailedAt(now, raw) {
       typeof raw.latest === "string" &&
       (isValidSemver(raw.latest) ||
         (raw.latest === "" && typeof raw.lastFailedAt === "number"))
-        ? raw
+        ? /** @type {UpdateCache} */ (raw)
         : null;
     atomicWriteJson(cachePath(), {
       checkedAt: prev ? prev.checkedAt : now,
@@ -168,6 +195,10 @@ function writeFailedAt(now, raw) {
 
 // Parse the historical input shape without implementing version ordering.
 // Short/extra cores, numeric prefixes, and a leading v remain accepted.
+/**
+ * @param {unknown} value
+ * @returns {{core: number[], pre: string[]}}
+ */
 function parseLegacySemver(value) {
   const withoutBuild = String(value).trim().replace(/^v/i, "").split("+", 1)[0];
   const prereleaseAt = withoutBuild.indexOf("-");
@@ -175,6 +206,7 @@ function parseLegacySemver(value) {
     prereleaseAt === -1 ? withoutBuild : withoutBuild.slice(0, prereleaseAt);
   const pre = prereleaseAt === -1 ? "" : withoutBuild.slice(prereleaseAt + 1);
   const parts = core.split(".").map((part) => parseInt(part, 10));
+  /** @param {number} index */
   const component = (index) =>
     Number.isFinite(parts[index]) ? parts[index] : 0;
   return {
@@ -183,10 +215,20 @@ function parseLegacySemver(value) {
   };
 }
 
+/**
+ * @param {string | number} a
+ * @param {string | number} b
+ * @returns {-1 | 0 | 1}
+ */
 function legacyOrder(a, b) {
   return a === b ? 0 : a < b ? -1 : 1;
 }
 
+/**
+ * @param {number[]} core
+ * @param {string[]} pre
+ * @returns {string}
+ */
 function normalizedVersion(core, pre) {
   return `${core.join(".")}${pre.length ? `-${pre.join(".")}` : ""}`;
 }
@@ -195,6 +237,11 @@ function normalizedVersion(core, pre) {
 // -1 if a < b, 0 if equal. Build metadata is ignored. The pairwise
 // normalization below preserves the old parser's early-return behavior while
 // node-semver performs the actual core and prerelease ordering.
+/**
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
 export function compareSemver(a, b) {
   const left = parseLegacySemver(a);
   const right = parseLegacySemver(b);
@@ -211,7 +258,9 @@ export function compareSemver(a, b) {
     }
   }
 
+  /** @type {string[]} */
   const leftPre = [];
+  /** @type {string[]} */
   const rightPre = [];
   const preLength = Math.max(left.pre.length, right.pre.length);
   for (let i = 0; i < preLength; i++) {
@@ -256,6 +305,7 @@ export function compareSemver(a, b) {
   );
 }
 
+/** @returns {Promise<string | null>} */
 export async function fetchLatest() {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
@@ -268,6 +318,7 @@ export async function fetchLatest() {
     // pick the highest (compareSemver ignores a leading v, so "v1.8.2" and
     // "1.8.2" sort alike). Non-release tags (branch names, release-please
     // noise) are filtered out by isValidSemver.
+    /** @type {string | null} */
     let best = null;
     for (const tag of tags) {
       const name = typeof tag?.name === "string" ? tag.name : "";
@@ -285,10 +336,12 @@ export async function fetchLatest() {
 // Pin the install target to the discovered tag: the version the notice shows
 // is the exact ref npm fetches (no main-branch drift between display and
 // install). Strips a leading v for display purposes only — the ref keeps it.
+/** @param {unknown} latest @returns {string} */
 export function installTargetFor(latest) {
   return `${INSTALL_BASE}#${String(latest).trim()}`;
 }
 
+/** @param {unknown} latest @returns {string} */
 export function displayVersion(latest) {
   return String(latest).trim().replace(/^v/i, "");
 }
@@ -299,6 +352,7 @@ export function displayVersion(latest) {
 // completes and writes the cache even though this launch already proceeded.
 // Mirrors the old fetch-on-stale behavior without ever touching the launch
 // critical path. Never throws.
+/** @param {UpdateOptions} [opts] @returns {Promise<void>} */
 export async function refreshUpdateCache(opts = {}) {
   try {
     const skip = opts.skip ?? shouldSkip();
@@ -339,6 +393,7 @@ export async function refreshUpdateCache(opts = {}) {
  * @param {string[]} [argv]
  * @param {NodeJS.ProcessEnv} [env]
  * @param {{ isTTY?: boolean }} [stdout]
+ * @returns {boolean | "notice-only"}
  */
 export function shouldSkip(
   argv = process.argv.slice(2),
@@ -364,6 +419,10 @@ export function shouldSkip(
   return false;
 }
 
+/**
+ * @param {string} question
+ * @returns {Promise<boolean>}
+ */
 export function promptYesNo(question) {
   return new Promise((resolve) => {
     if (!process.stdin.isTTY) {
@@ -392,6 +451,11 @@ export function promptYesNo(question) {
 // (a stale "latest" is only ever behind reality — never a false positive).
 // No fetch here; the network refresh is refreshUpdateCache(), started
 // fire-and-forget by the launcher.
+/**
+ * @param {string} currentVersion
+ * @param {UpdateOptions} [opts]
+ * @returns {Promise<boolean>}
+ */
 export async function checkForUpdate(currentVersion, opts = {}) {
   const skip = opts.skip ?? shouldSkip();
   if (skip === true) {
@@ -407,7 +471,8 @@ export async function checkForUpdate(currentVersion, opts = {}) {
   // "updatecheck" phase here (via opts.onDecide) so the (possibly slow) TTY
   // prompt below is billed to a separate "updateprompt" phase, not updatecheck.
   opts.onDecide?.();
-  if (!hasUpdate) return false;
+  if (!hasUpdate || !cache || !latest || typeof cache.checkedAt !== "number")
+    return false;
 
   // How old the cached "latest" is — shown so a stale cache doesn't look like
   // a just-discovered release. Fresh cache -> "Xm ago", older -> "Xh ago".

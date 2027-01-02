@@ -72,7 +72,8 @@ def compose_from_source_atlas(path: Path, resize_source: bool) -> Image.Image:
     if source.size != (ATLAS_WIDTH, ATLAS_HEIGHT):
         if not resize_source:
             raise SystemExit(
-                f"source atlas must be {ATLAS_WIDTH}x{ATLAS_HEIGHT}; got {source.width}x{source.height}"
+                f"source atlas must be {ATLAS_WIDTH}x{ATLAS_HEIGHT}; "
+                f"got {source.width}x{source.height}"
             )
         source_ratio = source.width / source.height
         if abs(source_ratio - ATLAS_ASPECT_RATIO) > 0.02:
@@ -144,7 +145,10 @@ def main() -> None:
     parser.add_argument(
         "--resize-source",
         action="store_true",
-        help="Resize a lower-resolution source atlas only when it already has the Codex atlas aspect ratio.",
+        help=(
+            "Resize a lower-resolution source atlas only when it already has the "
+            "Codex atlas aspect ratio."
+        ),
     )
     args = parser.parse_args()
 

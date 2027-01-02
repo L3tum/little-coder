@@ -21,6 +21,7 @@ import {
   setPkgRoot,
   updateSettingsFile,
 } from "./launcher-internal.mjs";
+// @ts-expect-error -- proper-lockfile does not ship TypeScript declarations.
 import lockfile from "proper-lockfile";
 import { acquireSettingsLock } from "../.pi/extensions/_shared/settings-write.mjs";
 
@@ -253,24 +254,28 @@ describe("addPiResources", () => {
   });
 
   it("skips non-array resources", () => {
+    /** @type {string[]} */
     const args = [];
     addPiResources(args, "--extension", "/base", "not-an-array");
     expect(args).toEqual([]);
   });
 
   it("skips empty array", () => {
+    /** @type {string[]} */
     const args = [];
     addPiResources(args, "--extension", "/base", []);
     expect(args).toEqual([]);
   });
 
   it("skips non-string entries in the array", () => {
+    /** @type {string[]} */
     const args = [];
     addPiResources(args, "--extension", "/base", [123, null, undefined]);
     expect(args).toEqual([]);
   });
 
   it("skips empty-string entries", () => {
+    /** @type {string[]} */
     const args = [];
     addPiResources(args, "--extension", "/base", [""]);
     expect(args).toEqual([]);
@@ -283,6 +288,7 @@ describe("addPiResources", () => {
       mkdirSync(dir, { recursive: true });
       const extFile = join(dir, "ext.js");
       writeFileSync(extFile, "export default {}");
+      /** @type {string[]} */
       const args = [];
       addPiResources(args, "--extension", dir, ["ext.js"]);
       expect(args).toEqual(["--extension", extFile]);
@@ -292,6 +298,7 @@ describe("addPiResources", () => {
   });
 
   it("warns and skips missing resources", () => {
+    /** @type {string[]} */
     const args = [];
     addPiResources(args, "--extension", "/base", ["does-not-exist"]);
     expect(args).toEqual([]);
@@ -308,6 +315,7 @@ describe("addPiResources", () => {
       const outside = join(tmp, "outside.js");
       writeFileSync(outside, "export default {}");
       symlinkSync(outside, join(base, "linked.js"));
+      /** @type {string[]} */
       const args = [];
       addPiResources(args, "--extension", base, [
         outside,
@@ -545,7 +553,9 @@ describe("launcher integration", () => {
     );
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(0);
-    const [pack] = JSON.parse(result.stdout);
+    const [pack] = /** @type {Array<{files: Array<{path: string}>}>} */ (
+      JSON.parse(result.stdout)
+    );
     expect(
       pack.files.some((file) => file.path === ".pi/workflows/deep-plan.json"),
     ).toBe(true);
@@ -931,6 +941,11 @@ describe("launcher integration", () => {
   // Spawn a real launcher with --help against a private agentDir; resolves
   // {status, stdout, stderr} on close. stdout/stderr are drained AND retained
   // so a full pipe can never deadlock the child.
+  /** @typedef {{status: number | null, stdout: string, stderr: string, error?: string}} LauncherHelpResult */
+  /**
+   * @param {string} agentDir
+   * @returns {Promise<LauncherHelpResult>}
+   */
   function spawnLauncherHelp(agentDir) {
     return new Promise((resolve) => {
       const child = spawn(
@@ -949,6 +964,7 @@ describe("launcher integration", () => {
       let stdout = "";
       let stderr = "";
       let settled = false;
+      /** @param {LauncherHelpResult} value */
       const settle = (value) => {
         if (!settled) {
           settled = true;
@@ -966,6 +982,7 @@ describe("launcher integration", () => {
 
   // Pre-seed the agentDir so BOTH step-8 writes are required (both files
   // exist but miss the stamp the launcher would apply).
+  /** @param {string} agentDir */
   function seedAgentDirForWrites(agentDir) {
     mkdirSync(join(agentDir, "extensions"), { recursive: true });
     writeFileSync(join(agentDir, "settings.json"), "{}");
@@ -1078,6 +1095,10 @@ describe.skipIf(!existsSync("/proc"))(
   () => {
     // /proc/<pid>/task/*/children: the launcher's only child is the node
     // process running pi. Poll — the real child takes a moment to appear.
+    /**
+     * @param {number} pid
+     * @returns {number | null}
+     */
     function nodeChildOf(pid) {
       for (const t of readdirSync(`/proc/${pid}/task`)) {
         for (const c of readFileSync(`/proc/${pid}/task/${t}/children`, "utf-8")
@@ -1110,6 +1131,7 @@ describe.skipIf(!existsSync("/proc"))(
         // the poll bound is tightened to <5 s.
         const stubPath = join(tmp, "stub-pi.js");
         writeFileSync(stubPath, "setTimeout(() => {}, 60_000);\n");
+        /** @type {import("node:child_process").ChildProcessByStdio<null, import("node:stream").Readable, import("node:stream").Readable> | undefined} */
         let launcher;
         try {
           launcher = spawn(
@@ -1135,15 +1157,20 @@ describe.skipIf(!existsSync("/proc"))(
           // fires.
           launcher.stdout.resume();
           launcher.stderr.resume();
+          const activeLauncher = launcher;
+          const launcherPid = launcher.pid;
+          if (launcherPid === undefined)
+            throw new Error("launcher did not expose a pid");
 
           const t0 = Date.now();
+          /** @type {number | null} */
           let childPid = null;
           while (Date.now() - t0 < 5_000) {
             if (launcher.exitCode !== null)
               throw new Error(
                 `launcher exited before the stub child appeared (code ${launcher.exitCode}, signal ${launcher.signalCode})`,
               );
-            childPid = nodeChildOf(launcher.pid);
+            childPid = nodeChildOf(launcherPid);
             if (childPid) break;
             await new Promise((r) => setTimeout(r, 50));
           }
@@ -1152,7 +1179,7 @@ describe.skipIf(!existsSync("/proc"))(
 
           process.kill(childPid, "SIGKILL");
           const [code, signal] = await new Promise((resolve) =>
-            launcher.on("close", (c, s) => resolve([c, s])),
+            activeLauncher.on("close", (c, s) => resolve([c, s])),
           );
           // The launcher re-raises the fatal signal on itself → it dies BY
           // SIGKILL (node reports code=null, signal="SIGKILL"; the OS exit
@@ -1198,7 +1225,9 @@ writeFileSync(process.env.LC_READY_FILE, String(process.pid));
 setInterval(() => {}, 1000);
 `,
           );
+          /** @type {import("node:child_process").ChildProcessByStdio<null, import("node:stream").Readable, import("node:stream").Readable> | undefined} */
           let launcher;
+          /** @type {number | null} */
           let childPid = null;
           try {
             launcher = spawn(
@@ -1220,8 +1249,12 @@ setInterval(() => {}, 1000);
             );
             launcher.stdout.resume();
             launcher.stderr.resume();
+            const activeLauncher = launcher;
+            const launcherPid = launcher.pid;
+            if (launcherPid === undefined)
+              throw new Error("launcher did not expose a pid");
             const closed = new Promise((resolve) =>
-              launcher.once("close", (code, sig) => resolve([code, sig])),
+              activeLauncher.once("close", (code, sig) => resolve([code, sig])),
             );
 
             const deadline = Date.now() + 5_000;
@@ -1238,7 +1271,7 @@ setInterval(() => {}, 1000);
             // The stub writes ready from its own top level; give the launcher
             // a turn to finish installing its parent signal handlers.
             await new Promise((resolve) => setTimeout(resolve, 50));
-            process.kill(launcher.pid, signal);
+            process.kill(launcherPid, signal);
             const [code, sig] = await closed;
             expect(code).toBe(0);
             expect(sig).toBeNull();

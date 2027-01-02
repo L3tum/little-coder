@@ -58,6 +58,7 @@ import {
   isCredentialRecord, // shared v2 credential-record validator (webui-state.mjs; also used by commands.ts)
   queueOp,
   readWebUiState,
+  updateWebUiBinding,
 } from "../_shared/webui-state.mjs";
 import { tailWindowEntries } from "../_shared/entry-stream.mjs";
 import { createSessionTailers } from "./fleet-bridge.mjs";
@@ -324,6 +325,17 @@ export function startWebUiServer(opts = {}) {
   // The actually-bound port (port 0 → ephemeral): captured in the listen
   // callback, read by originAllowed().
   let actualPort = port;
+  // Publish the real socket endpoint, not the configured port. This is
+  // especially important for listen(0): the owner row is the shared source
+  // for health probes, restart logic, banners, and command URLs.
+  const publishBinding = async (host, boundPort) => {
+    try {
+      await updateWebUiBinding(ownerPid, host, boundPort);
+    } catch {
+      // State persistence is best-effort; the in-memory handle remains the
+      // authoritative endpoint for this process.
+    }
+  };
   const staticDir = opts.staticDir ?? WWW_DIR;
   const serveStatic = createStaticHandler(staticDir);
   const pollMs =
@@ -719,7 +731,7 @@ export function startWebUiServer(opts = {}) {
 
   function workflowDocVersion(cwd, name) {
     const dirs = workflowsDirs(cwd);
-    let trusted = "0";
+    let trusted;
     try {
       trusted = fallbackProjectTrusted(cwd) ? "1" : "0";
     } catch {
@@ -735,7 +747,7 @@ export function startWebUiServer(opts = {}) {
 
   function workflowTreeVersion(cwd) {
     const dirs = workflowsDirs(cwd);
-    let trusted = "0";
+    let trusted;
     try {
       trusted = fallbackProjectTrusted(cwd) ? "1" : "0";
     } catch {
@@ -1159,7 +1171,7 @@ export function startWebUiServer(opts = {}) {
       return { ok: false };
     }
     const expected = Buffer.from(record.hash, "hex");
-    let ok = false;
+    let ok;
     try {
       ok =
         digest.length === expected.length && timingSafeEqual(digest, expected);
@@ -1545,6 +1557,7 @@ export function startWebUiServer(opts = {}) {
         typeof addr === "object" && addr !== null ? addr.port : portToBind;
       boundHost = newHost;
       rebinding = false;
+      void publishBinding(newHost, actualPort);
     };
     const onError = (err) => {
       server.removeListener("listening", onListening);
@@ -1646,9 +1659,10 @@ export function startWebUiServer(opts = {}) {
         }
       }, pollMs);
       pollTimer.unref?.();
-      settled = true;
-      resolveP({
-        port: actualPort,
+      const handle = {
+        get port() {
+          return actualPort;
+        },
         // LIVE bind host: the rebind updates `boundHost` in place, so the
         // getter reports whether the dashboard is LAN-reachable right now
         // ("0.0.0.0") or loopback-only ("127.0.0.1").
@@ -1669,6 +1683,13 @@ export function startWebUiServer(opts = {}) {
             // already closed
           }
         },
+      };
+      // Do not resolve until the owner row has the actual endpoint. Besides
+      // making port 0 deterministic for callers, this closes the startup
+      // window in which a banner could still display configured port 0.
+      void publishBinding(boundHost, actualPort).then(() => {
+        settled = true;
+        resolveP(handle);
       });
     });
   });

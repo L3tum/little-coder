@@ -95,6 +95,39 @@ describe("getWebUiPort / getWebUiUrl (port override)", () => {
     process.env.WEBUI_PORT = "0";
     expect(getWebUiPort()).toBe(0);
   });
+
+  it("uses the persisted actual bind for URLs and status, never configured port 0", () => {
+    process.env.WEBUI_PORT = "0";
+    writeState({
+      owner: {
+        pid: process.pid,
+        startedAt: 1,
+        claimedAt: "t",
+        host: "127.0.0.1",
+        port: 34567,
+      },
+      members: [],
+    });
+    expect(getWebUiUrl()).toBe("http://127.0.0.1:34567");
+    expect(readWebUiStatus()).toMatchObject({
+      ownerPid: process.pid,
+      url: "http://127.0.0.1:34567",
+      remote: false,
+    });
+
+    writeState({
+      owner: {
+        pid: process.pid,
+        startedAt: 1,
+        claimedAt: "t",
+        host: "0.0.0.0",
+        port: 34568,
+      },
+      members: [],
+    });
+    expect(getWebUiUrl()).toBe("http://127.0.0.1:34568");
+    expect(readWebUiStatus().remote).toBe(true);
+  });
 });
 
 describe("readWebUiSetting / readWebUiStatus", () => {

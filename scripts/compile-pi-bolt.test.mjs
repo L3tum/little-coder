@@ -79,6 +79,7 @@ const COMPILED_PKG_JSON =
 const FAKE_PI_BODY = "#!/bin/sh\necho mock-compiled-pi\n";
 const REPO_URL = "https://github.com/opensec-git/Pi-Bolt";
 
+/** @param {string} path */
 function sha256Hex(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
@@ -333,6 +334,7 @@ class Harness {
    * manifest line is given, ship pi-bolt.txt next to it too (the script
    * derives the kit-cache release tag from that file).
    */
+  /** @param {string | null} [manifestLine] */
   stock(manifestLine = null) {
     mkdirSync(this.runtimeDir, { recursive: true });
     const bin = join(this.runtimeDir, "pi");
@@ -345,6 +347,7 @@ class Harness {
   }
 
   /** Seed a fake extension dir <tmp>/.pi/extensions/<name>/index.ts. */
+  /** @param {string} name @param {string} [body] */
   extension(name, body = "// fake extension\nexport {};\n") {
     const dir = join(this.tmp, ".pi", "extensions", name);
     mkdirSync(dir, { recursive: true });
@@ -353,6 +356,7 @@ class Harness {
   }
 
   /** Seed a fake installed npm package <tmp>/node_modules/<pkg>/. */
+  /** @param {string} pkg */
   nodePackage(pkg) {
     const dir = join(this.tmp, "node_modules", pkg);
     mkdirSync(dir, { recursive: true });
@@ -366,6 +370,7 @@ class Harness {
    * mock-curl contract vars, PI_BOLT_KIT_PLATFORM — so no developer-exported
    * PI_BOLT_* / LITTLE_CODER_* var can leak in.
    */
+  /** @param {Record<string, string | undefined>} [extraEnv] */
   run(extraEnv = {}) {
     return spawnSync("bash", [this.scriptPath], {
       cwd: this.tmp,
@@ -397,7 +402,9 @@ class Harness {
   }
 
   /** Build the mock kit + runtime release assets and their SHA256SUMS. */
+  /** @param {string} [version] @param {string} [platform] */
   releaseKitAssets(version = "1.4.9", platform = "linux-x64") {
+    /** @param {string} top @param {Record<string, string>} files */
     const mkFixture = (top, files) => {
       const dir = join(this.stageDir, top);
       mkdirSync(dir, { recursive: true });
@@ -438,6 +445,7 @@ class Harness {
   }
 
   /** The kit-cache dir the script should use for a tag (default root). */
+  /** @param {string} tag @param {string} [platform] */
   cacheDir(tag, platform = "linux-x64") {
     return join(this.buildHome, "kit-cache", tag, platform);
   }
@@ -458,6 +466,7 @@ class Harness {
   }
 
   /** The mock stock binary's log (argv lines, env lines, farm entries). */
+  /** @returns {string} */
   log() {
     if (!existsSync(this.logPath)) return "";
     return readFileSync(this.logPath, "utf8");
@@ -476,6 +485,7 @@ class Harness {
 }
 
 /** @scope/name -> scope-name (the script's sed sanitization). */
+/** @param {string} pkg */
 function sanitize(pkg) {
   return pkg.replace(/^@/, "").replace(/\//g, "-");
 }
@@ -488,7 +498,17 @@ function sanitize(pkg) {
  * members: {name, body?, type? ("0" regular, "2" symlink, "1" hardlink),
  * linkname?, mode?}
  */
+/**
+ * @typedef {object} TarMember
+ * @property {string} name
+ * @property {string} [body]
+ * @property {string} [type]
+ * @property {string} [linkname]
+ * @property {number} [mode]
+ */
+/** @param {TarMember[]} members @returns {Buffer} */
 function buildTarGz(members) {
+  /** @param {number} n @param {number} len */
   const octal = (n, len) => n.toString(8).padStart(len - 1, "0") + "\0";
   const blocks = [];
   for (const m of members) {
@@ -535,6 +555,7 @@ function cleanKitMembers() {
 }
 
 /** N padding members with long names: N * ~135-byte `tar -tzvf` lines. */
+/** @param {number} n @returns {TarMember[]} */
 function padKitMembers(n) {
   return Array.from({ length: n }, (_, i) => ({
     name: `pi-bolt-kit-linux-x64/pad/padmodule-${String(i).padStart(5, "0")}-${"x".repeat(35)}.ts`,
@@ -545,6 +566,7 @@ function padKitMembers(n) {
 /** Replace the mock release's KIT asset with a hand-built one (the runtime
  *  asset stays the clean one), and refresh the mock release SHA256SUMS so
  *  the script's SHA check passes and the guard is what decides. */
+/** @param {Harness} h @param {TarMember[]} members */
 function setKitFixture(h, members) {
   writeFileSync(
     join(h.fixturesDir, "pi-bolt-kit-linux-x64.tar.gz"),
@@ -720,8 +742,10 @@ describe("compile-pi-bolt.sh", () => {
 // lines".
 
 describe("compile-pi-bolt.sh kit/runtime cache", () => {
+  /** @param {string} tag @param {string} asset */
   const assetUrl = (tag, asset) =>
     `${REPO_URL}/releases/download/${tag}/${asset}`;
+  /** @param {string} text @param {string} prefix */
   const lastLine = (text, prefix) => {
     const lines = text.split("\n").filter((l) => l.startsWith(prefix));
     return lines[lines.length - 1] ?? "";

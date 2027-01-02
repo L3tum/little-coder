@@ -1,7 +1,14 @@
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  writeFileSync,
+  rmSync,
+  readFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -22,7 +29,28 @@ import {
   DANGEROUS_COMMAND_MAX_CHARS,
   DANGEROUS_RECENT_MAX,
   DANGEROUS_SECRET_REDACTION,
+  DANGEROUS_CALL_MAX_RECORDS,
 } from "./dangerous-calls.mjs";
+import {
+  PID_START_BATCH_CONCURRENCY,
+  PID_START_BATCH_MAX,
+  __resetPidStartMemo,
+} from "./concurrency.mjs";
+
+const childProcessMock = vi.hoisted(() => ({
+  actualSpawn: null as any,
+  actualSpawnSync: null as any,
+}));
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  childProcessMock.actualSpawn = actual.spawn;
+  childProcessMock.actualSpawnSync = actual.spawnSync;
+  return {
+    ...actual,
+    spawn: vi.fn(actual.spawn),
+    spawnSync: vi.fn(actual.spawnSync),
+  };
+});
 
 // Unit tests for the shared dangerous-call store (per-session flags for
 // dangerous-scope bash invocations). Hermetic: PI_CODING_AGENT_DIR points
@@ -84,12 +112,77 @@ function agedRecord(
   };
 }
 
+function allowFakePids() {
+  const realKill = process.kill.bind(process);
+  return vi.spyOn(process, "kill").mockImplementation(((pid: number) => {
+    if (pid >= 100_000) return true;
+    return realKill(pid);
+  }) as typeof process.kill);
+}
+
+function fakeProbeChild(output: string): any {
+  const child = new EventEmitter() as any;
+  child.stdout = new EventEmitter();
+  child.kill = vi.fn(() => true);
+  queueMicrotask(() => {
+    child.stdout.emit("data", Buffer.from(output));
+    child.emit("close", 0);
+  });
+  return child;
+}
+
+function probeOutput(args: string[]): string {
+  const pidText = String(args?.at(-1) ?? "");
+  const pids = pidText.split(",").map(Number);
+  return pids.length > 1
+    ? pids.map((pid) => `${pid} 00:00:02`).join("\n")
+    : "00:00:02";
+}
+
+/** Count ps children and observe whether the state sidecar lock is held. */
+function installDangerousProbeDouble() {
+  const calls: Array<{ lockHeld: boolean; pids: number[] }> = [];
+  let active = 0;
+  let maxActive = 0;
+  vi.mocked(spawn).mockImplementation(((cmd: string, args: string[]) => {
+    if (cmd !== "ps") return childProcessMock.actualSpawn(cmd, args);
+    const pidText = String(args?.at(-1) ?? "");
+    const pids = pidText.split(",").map(Number);
+    calls.push({
+      lockHeld: existsSync(`${dangerousCallsStatePath()}.lock`),
+      pids,
+    });
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    const child = fakeProbeChild(probeOutput(args));
+    child.on("close", () => {
+      active -= 1;
+    });
+    return child;
+  }) as never);
+  return {
+    calls,
+    get maxActive() {
+      return maxActive;
+    },
+  };
+}
+
 beforeEach(() => {
   process.env.PI_CODING_AGENT_DIR = mkTmp("agent");
+  __resetPidStartMemo();
+  vi.mocked(spawn).mockImplementation(childProcessMock.actualSpawn);
+  vi.mocked(spawnSync).mockImplementation(childProcessMock.actualSpawnSync);
 });
 
 afterEach(async () => {
   await drainDangerousCallWrites();
+  vi.restoreAllMocks();
+  vi.mocked(spawn).mockReset();
+  vi.mocked(spawnSync).mockReset();
+  vi.mocked(spawn).mockImplementation(childProcessMock.actualSpawn);
+  vi.mocked(spawnSync).mockImplementation(childProcessMock.actualSpawnSync);
+  __resetPidStartMemo();
   if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
   for (const p of tmpRoots.splice(0))
@@ -264,6 +357,147 @@ describe("recordDangerousCall", () => {
       .map((r) => r.sessionId)
       .sort();
     expect(ids).toEqual(["a", "b", "c"]);
+  });
+
+  it("concurrent marks for the SAME session accumulate without clobbering", async () => {
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, index) =>
+        recordDangerousCall({
+          sessionId: "shared-session",
+          command: `command-${index}`,
+          decision: "denied",
+        }),
+      ),
+    );
+    expect(results.every((result) => result.ok)).toBe(true);
+    const records = readRaw().records as Array<Record<string, unknown>>;
+    expect(records).toHaveLength(1);
+    expect(records[0].count).toBe(12);
+    const recent = records[0].recent as Array<Record<string, unknown>>;
+    expect(recent).toHaveLength(12);
+    expect(new Set(recent.map((r) => r.command)).size).toBe(12);
+  });
+});
+
+describe("dangerous-call durable scale and lock boundaries", () => {
+  it("batches and dedupes PID probes outside the settings lock", async () => {
+    allowFakePids();
+    const probe = installDangerousProbeDouble();
+    const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    const records: Array<Record<string, unknown>> = Array.from(
+      { length: PID_START_BATCH_MAX * 2 + 17 },
+      (_, index) => ({
+        ...agedRecord(Date.now() - Date.parse(old), `prompt-${index}`),
+        pid: 100_000 + index,
+      }),
+    );
+    const first = records[0]!;
+    // Different lastSeen values for one PID share a raw probe; exact pairs
+    // are deduped as well.
+    records.push(
+      {
+        ...first,
+        sessionId: "same-pid-older",
+        lastSeen: new Date(Date.parse(old) - 1000).toISOString(),
+      },
+      {
+        ...first,
+        sessionId: "same-pid-older-2",
+        lastSeen: new Date(Date.parse(old) - 2000).toISOString(),
+      },
+      { ...first, sessionId: "same-pid-duplicate" },
+    );
+    writeFileSync(dangerousCallsStatePath(), JSON.stringify({ records }));
+
+    const result = await recordDangerousCall({
+      sessionId: "new-session",
+      command: "rm -rf /",
+      decision: "denied",
+    });
+    expect(result.ok).toBe(true);
+    const expectedBatches = Math.ceil(
+      (PID_START_BATCH_MAX * 2 + 17) / PID_START_BATCH_MAX,
+    );
+    expect(probe.calls).toHaveLength(expectedBatches);
+    expect(probe.maxActive).toBeLessThanOrEqual(PID_START_BATCH_CONCURRENCY);
+    expect(probe.calls.every((call) => !call.lockHeld)).toBe(true);
+    // All preview rows are beyond the TTL and are reaped under the lock;
+    // only the newly marked session remains.
+    expect(readRaw().records).toHaveLength(1);
+    expect(readRaw().records[0]).toMatchObject({ sessionId: "new-session" });
+  });
+
+  it("reaps stale rows before counting durable cap overflow", async () => {
+    const stale = agedRecord(DANGEROUS_CALL_TTL_MS + 1000, "stale");
+    writeFileSync(
+      dangerousCallsStatePath(),
+      JSON.stringify({
+        records: [stale, agedRecord(0, "live-1"), agedRecord(0, "live-2")],
+        maxRecords: 2,
+      }),
+    );
+
+    const first = await recordDangerousCall({
+      sessionId: "new-1",
+      command: "x",
+      decision: "denied",
+    });
+    expect(first.ok).toBe(true);
+    expect(first.overflow).toBe(true);
+    let doc = JSON.parse(
+      readFileSync(dangerousCallsStatePath(), "utf-8"),
+    ) as any;
+    expect(doc.records.map((r: any) => r.sessionId)).toEqual([
+      "live-2",
+      "new-1",
+    ]);
+    expect(doc.maxRecords).toBe(2);
+    expect(doc.maxRecords).toBeLessThanOrEqual(DANGEROUS_CALL_MAX_RECORDS);
+    expect(doc.overflow).toBe(true);
+    // The stale row was reaped, not counted as cap overflow; only live-1
+    // was evicted to make room for new-1.
+    expect(doc.overflowDetails.droppedRecords).toBe(1);
+    expect(first.overflowDetails?.droppedRecords).toBe(1);
+
+    const second = await recordDangerousCall({
+      sessionId: "new-2",
+      command: "y",
+      decision: "approved",
+    });
+    expect(second.ok).toBe(true);
+    doc = JSON.parse(readFileSync(dangerousCallsStatePath(), "utf-8"));
+    expect(doc.records.map((r: any) => r.sessionId)).toEqual([
+      "new-1",
+      "new-2",
+    ]);
+    expect(doc.overflowDetails.droppedRecords).toBe(2);
+  });
+
+  it("caps legacy documents on reads and direct reaping", async () => {
+    const records = Array.from({ length: 4 }, (_, index) =>
+      agedRecord(0, `session-${index}`),
+    );
+    writeFileSync(
+      dangerousCallsStatePath(),
+      JSON.stringify({ records, maxRecords: 2 }),
+    );
+    expect(listDangerousCalls().map((r) => r.sessionId)).toEqual([
+      "session-2",
+      "session-3",
+    ]);
+    await expect(listDangerousCallsAsync()).resolves.toMatchObject([
+      { sessionId: "session-2" },
+      { sessionId: "session-3" },
+    ]);
+
+    const oversized = Array.from(
+      { length: DANGEROUS_CALL_MAX_RECORDS + 1 },
+      (_, index) => agedRecord(0, `hard-${index}`),
+    );
+    const kept = reapDangerousCalls(oversized);
+    expect(kept).toHaveLength(DANGEROUS_CALL_MAX_RECORDS);
+    expect(kept[0].sessionId).toBe("hard-1");
+    expect(kept.at(-1)?.sessionId).toBe(`hard-${DANGEROUS_CALL_MAX_RECORDS}`);
   });
 });
 

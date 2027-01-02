@@ -70,6 +70,7 @@ export class OutputAccumulator {
   private finished = false;
   private tempFilePath: string | undefined;
   private tempFileStream: WriteStream | undefined;
+  private tempFileError: Error | undefined;
 
   constructor(options: {
     maxLines: number;
@@ -89,7 +90,7 @@ export class OutputAccumulator {
     this.appendDecodedText(this.decoder.decode(data, { stream: true }));
     if (this.tempFileStream || this.shouldUseTempFile()) {
       this.ensureTempFile();
-      this.tempFileStream?.write(data);
+      this.writeTempFile(data);
     } else if (data.length > 0) {
       this.rawChunks.push(data);
     }
@@ -126,26 +127,55 @@ export class OutputAccumulator {
     return {
       content: truncation.content,
       truncation,
-      fullOutputPath: this.tempFilePath,
+      fullOutputPath: this.tempFileError ? undefined : this.tempFilePath,
     };
   }
 
   async closeTempFile(): Promise<void> {
-    if (!this.tempFileStream) return;
     const stream = this.tempFileStream;
     this.tempFileStream = undefined;
+    // The stream may have failed before closeTempFile() was called. Do not
+    // wait for another error/finish event in that case: the error has
+    // already been observed by the listener installed in ensureTempFile().
+    if (this.tempFileError) {
+      if (stream && !stream.destroyed) stream.destroy();
+      throw this.tempFileError;
+    }
+    if (!stream) return;
     await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error) => {
-        stream.off("finish", onFinish);
-        reject(error);
-      };
-      const onFinish = () => {
+      let settled = false;
+      const cleanup = () => {
         stream.off("error", onError);
+        stream.off("finish", onFinish);
+        stream.off("close", onClose);
+      };
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(this.recordTempFileError(error));
+      };
+      const onError = (error: Error) => fail(error);
+      const onFinish = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve();
+      };
+      const onClose = () => {
+        fail(
+          this.tempFileError ??
+            new Error("Temporary output stream closed before finishing"),
+        );
       };
       stream.once("error", onError);
       stream.once("finish", onFinish);
-      stream.end();
+      stream.once("close", onClose);
+      try {
+        stream.end();
+      } catch (error) {
+        fail(error);
+      }
     });
   }
 
@@ -205,13 +235,53 @@ export class OutputAccumulator {
   }
 
   private ensureTempFile(): void {
-    if (this.tempFilePath) return;
-    this.tempFilePath = defaultTempFilePath(this.tempFilePrefix);
-    this.tempFileStream = createWriteStream(this.tempFilePath);
-    for (const chunk of this.rawChunks) {
-      this.tempFileStream.write(chunk);
+    if (this.tempFilePath || this.tempFileError) return;
+    const path = defaultTempFilePath(this.tempFilePrefix);
+    let stream: WriteStream;
+    try {
+      stream = createWriteStream(path);
+    } catch (error) {
+      this.recordTempFileError(error);
+      this.rawChunks = [];
+      return;
     }
+    this.tempFilePath = path;
+    this.tempFileStream = stream;
+    // createWriteStream reports open/write failures asynchronously. Attach
+    // this listener before the first write (and keep it for the stream's
+    // lifetime), rather than waiting for closeTempFile() to add a one-shot
+    // listener. Otherwise an invalid TMPDIR becomes an uncaught ENOENT.
+    stream.on("error", (error) => {
+      this.recordTempFileError(error);
+    });
+    for (const chunk of this.rawChunks) this.writeTempFile(chunk);
     this.rawChunks = [];
+  }
+
+  private writeTempFile(data: Buffer): void {
+    if (this.tempFileError || !this.tempFileStream) return;
+    try {
+      this.tempFileStream.write(data);
+    } catch (error) {
+      // Some write-after-end/write-after-destroy failures are synchronous.
+      // Route them through the same terminal error state as async errors.
+      this.recordTempFileError(error);
+    }
+  }
+
+  private recordTempFileError(error: unknown): Error {
+    if (!this.tempFileError) {
+      this.tempFileError =
+        error instanceof Error ? error : new Error(String(error));
+    }
+    // Never advertise a partial file as the full-output artifact. The
+    // accumulator remains usable for its bounded inline snapshot, while
+    // closeTempFile() rejects so the tool result reports the persistence
+    // failure instead of silently losing output.
+    this.tempFilePath = undefined;
+    const stream = this.tempFileStream;
+    if (stream && !stream.destroyed) stream.destroy();
+    return this.tempFileError;
   }
 }
 

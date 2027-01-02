@@ -111,7 +111,7 @@ export interface RegisterWebUiCommandDeps {
   note: (
     ctx: ExtensionCommandContext,
   ) => (message: string, type?: "info" | "warning" | "error") => void;
-  tick: () => void | Promise<void>;
+  tick: (requestedEnabled?: boolean) => void | Promise<void>;
   stopAll: (releaseOwnership: boolean) => Promise<void>;
   whitelist: DirWhitelist;
 }
@@ -119,11 +119,11 @@ export interface RegisterWebUiCommandDeps {
 export function registerWebUiCommands(
   pi: ExtensionAPI,
   deps: RegisterWebUiCommandDeps,
-): void {
+): () => void {
   const { note, tick, stopAll, whitelist } = deps;
 
-  pi.registerCommand("web-ui", {
-    description: `Fleet web-UI: /web-ui on | off | status | force-release (${getWebUiUrl()})`,
+  const webUiCommand: Parameters<ExtensionAPI["registerCommand"]>[1] = {
+    description: "",
     handler: async (args, ctx) => {
       const say = note(ctx);
       const arg = (args ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
@@ -145,6 +145,15 @@ export function registerWebUiCommands(
           return;
         }
         if (on) {
+          // Await the owner tick's listen/persist step so port 0 is rendered
+          // as the kernel-assigned port in every URL-bearing message. Keep
+          // the legacy fire-and-forget command behavior if the tick itself
+          // fails; the tick's own error path remains authoritative.
+          try {
+            await tick(true);
+          } catch {
+            // The command still reports the current (possibly pending) URL.
+          }
           // Shared-machine warning (H1): the loopback dashboard is a local
           // control plane — without a password, ANY user/process on the
           // machine can read transcripts and prompt/steer/abort agents.
@@ -192,11 +201,12 @@ export function registerWebUiCommands(
               "warning",
             );
           }
-          void tick(); // start immediately if eligible
         } else {
-          // Off: if I am the owner, stop serving now.
+          // Capture the live URL before releasing the owner row clears its
+          // persisted endpoint.
+          const stoppedUrl = getWebUiUrl();
           await stopAll(true);
-          say(`web UI disabled — ${getWebUiUrl()} stopped`, "info");
+          say(`web UI disabled — ${stoppedUrl} stopped`, "info");
         }
         return;
       }
@@ -232,7 +242,12 @@ export function registerWebUiCommands(
       }
       say("usage: /web-ui on | off | status | force-release", "warning");
     },
-  });
+  };
+  const register = () => {
+    webUiCommand.description = `Fleet web-UI: /web-ui on | off | status | force-release (${getWebUiUrl()})`;
+    pi.registerCommand("web-ui", webUiCommand);
+  };
+  register();
 
   pi.registerCommand("web-ui-dirs", {
     description: "Spawn whitelist: /web-ui-dirs add <path> | rm <path> | list",
@@ -389,4 +404,5 @@ export function registerWebUiCommands(
       );
     },
   });
+  return register;
 }

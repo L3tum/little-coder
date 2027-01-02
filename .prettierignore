@@ -14,7 +14,22 @@ coverage/
 # Vendored third-party source (vendor/plannotator = @plannotator/pi-extension,
 # see vendor/plannotator/VENDORING.md): shipped as-upstream formatting; the
 # prettier gate must never reflow it, same as eslint's vendor/** ignore.
-vendor/
+vendor/**/*
+
+# The authoritative Pi runtime chunk is reviewed source and belongs in the
+# root format gate. Unignore directories so the exact file can be re-included;
+# all other vendored files stay ignored.
+!vendor/pi-coding-agent/
+!vendor/pi-coding-agent/dist/
+!vendor/pi-coding-agent/dist/bundle/
+!vendor/pi-coding-agent/dist/bundle/chunks/
+!vendor/pi-coding-agent/dist/bundle/chunks/chunk-JVUZSMYM.js
+
+# Vendored Pi-Bolt release payload and transient AOT symlink farm. These are
+# generated/third-party trees (also gitignored); list them explicitly so the
+# format gate does not depend on Prettier's implicit .gitignore handling.
+pi-bolt-runtime/
+.pi-bolt-compile-scratch/
 
 # Python test sandbox + bytecode (not gitignored, would otherwise be scanned).
 .venv-test/

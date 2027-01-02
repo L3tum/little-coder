@@ -1706,7 +1706,7 @@ function envWrapperRemainder(
             value.includes("=") &&
             !simpleAssignment.test(value);
           if (complexAssignment) {
-            let token = "";
+            let token: string;
             do {
               token = `__LC_ENV_OPAQUE_${opaqueCounter++}__`;
             } while (reservedSubstitutionText.includes(token));
@@ -2127,7 +2127,7 @@ function shellWordsMayRunLn(
       if (c < 0) continue;
       foundCommandOption = true;
       const attached = flags.slice(c + 1);
-      program = attached ? { text: attached, quoted: false } : words[++i];
+      program = attached ? { text: attached, quoted: false } : words[i + 1];
       if (program === undefined) return true;
       break;
     }

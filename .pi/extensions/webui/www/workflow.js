@@ -39,11 +39,11 @@ const $ = (id) => document.getElementById(id);
 // input — the same 5-char set (& < > " '); esc.js is pinned by its node
 // unit test and the fallback's parity by the differential test in
 // workflow.test.ts.
-const fallbackEsc = (s) =>
+const fallbackEsc = (/** @type {any} */ s) =>
   String(s).replace(
     /[&<>"']/g,
     (c) =>
-      ({
+      /** @type {Record<string, string>} */ ({
         "&": "&amp;",
         "<": "&lt;",
         ">": "&gt;",
@@ -51,12 +51,12 @@ const fallbackEsc = (s) =>
         "'": "&#39;",
       })[c],
   );
-const wfEsc = (s) =>
+const wfEsc = (/** @type {any} */ s) =>
   typeof window.esc === "function" ? window.esc(s) : fallbackEsc(s);
 
 let wfAuthPromptOpen = false;
 
-function showWorkflowAuthPrompt(message) {
+function showWorkflowAuthPrompt(/** @type {any} */ message) {
   if (wfAuthPromptOpen) return;
   wfAuthPromptOpen = true;
   const overlay = document.createElement("div");
@@ -91,7 +91,7 @@ function showWorkflowAuthPrompt(message) {
     }
     btn.disabled = true;
     errEl.textContent = "";
-    let status = 0;
+    let status;
     try {
       const res = await fetch("/api/ops", {
         method: "POST",
@@ -130,7 +130,7 @@ function showWorkflowAuthPrompt(message) {
   input.focus();
 }
 
-function postOp(op) {
+function postOp(/** @type {any} */ op) {
   // No credential header: an authed browser rides the HttpOnly session
   // cookie. A missing/expired session gets the same one-shot password
   // prompt as the dashboard instead of a dead-end HTTP 401.
@@ -159,50 +159,57 @@ function postOp(op) {
 
 // ── state ─────────────────────────────────────────────────────────────────
 /** @typedef {Record<string, any>} WorkflowDoc */
+/** @typedef {{dir: string, name: string, doc: WorkflowDoc, editRevision: number}} WorkflowSnapshot */
 const wfState = {
   dir: "", // storage cwd (from ?dir=; allowlist-verified by the server)
   name: "", // workflow name (editable in the bar)
   scope: "", // "" | "project" | "global" | "bundled" — loaded doc source
-  doc: /** @type {WorkflowDoc} */ ({ nodes: {}, edges: [], args: {} }),
-  agents: [], // workflow.agents catalog (subagent inspector select)
-  snippets: [], // workflow.templates → code-snippet palette
-  selectedNode: null, // node id
-  selectedEdge: null, // index into doc.edges
-  wiringFrom: null, // click-to-wire: source node id (next node click = target)
-  validateTimer: null,
+  doc: /** @type {WorkflowDoc} */ ({
+    nodes: {},
+    edges: /** @type {any[]} */ ([]),
+    args: {},
+  }),
+  agents: /** @type {any[]} */ ([]), // workflow.agents catalog (subagent inspector select)
+  snippets: /** @type {any[]} */ ([]), // workflow.templates → code-snippet palette
+  selectedNode: /** @type {string|null} */ (null), // node id
+  selectedEdge: /** @type {number|null} */ (null), // index into doc.edges
+  wiringFrom: /** @type {string|null} */ (null), // click-to-wire: source node id (next node click = target)
+  validateTimer: /** @type {any} */ (null),
   validateSeq: 0,
   validatePending: false,
-  validatePromise: null,
+  validatePromise: /** @type {any} */ (null),
   savePending: false,
   saveSeq: 0,
   runPending: false,
   runToken: 0,
   runStopped: false,
-  runPollInFlight: null,
-  runPollToken: null,
-  runPollChild: null,
+  runPollInFlight: /** @type {any} */ (null),
+  runPollToken: /** @type {any} */ (null),
+  runPollChild: /** @type {any} */ (null),
   runPollSeq: 0,
   loadError: "",
   loadErrorBlocking: false,
-  history: null, // WfHistory snapshot stack (undo/redo)
+  history: /** @type {any} */ (null), // WfHistory snapshot stack (undo/redo)
   // Transient canvas state. Node positions and pan/zoom deliberately live
   // outside doc: they are view state and are never serialized by
   // currentDoc()/workflow.save.
-  positions: Object.create(null),
+  positions: /** @type {Record<string, {x: number, y: number}>} */ (
+    Object.create(null)
+  ),
   graphView: { x: 0, y: 0, scale: 1 },
-  graphDrag: null,
-  graphDragFrame: null,
+  graphDrag: /** @type {any} */ (null),
+  graphDragFrame: /** @type {any} */ (null),
   graphSuppressClick: false,
-  graphElements: new Map(),
-  graphMeasurements: new Map(),
-  graphWireElements: new Map(),
-  graphCanvasSize: null,
+  graphElements: /** @type {Map<any, any>} */ (new Map()),
+  graphMeasurements: /** @type {Map<any, any>} */ (new Map()),
+  graphWireElements: /** @type {Map<any, any>} */ (new Map()),
+  graphCanvasSize: /** @type {any} */ (null),
   editRevision: 0,
   graphRevision: 0,
-  graphAutoPositions: null,
+  graphAutoPositions: /** @type {any} */ (null),
   graphAutoRevision: -1,
-  runTimer: null,
-  runChild: null,
+  runTimer: /** @type {any} */ (null),
+  runChild: /** @type {any} */ (null),
   loaded: false,
 };
 
@@ -239,7 +246,7 @@ function currentDoc() {
 // ── layoutGraph (PURE) ────────────────────────────────────────────────────
 /** Match workflow-graph.ts's total string coercion, including objects with
  *  a null prototype (String() can throw for those). */
-function graphSafeString(value) {
+function graphSafeString(/** @type {any} */ value) {
   try {
     return String(value ?? "");
   } catch {
@@ -254,7 +261,7 @@ function graphSafeString(value) {
  * Kahn's queue — the stranded nodes land in one extra column after the
  * deepest (deterministic: ids insertion order, then lexical).
  *
- * @param {{nodes?: object, edges?: Array}} doc
+ * @param {{nodes?: Record<string, any>, edges?: Array<any>}|null} doc
  * @returns {Array<{depth: number, nodes: string[]}>} one entry per column
  *   (ascending depth), each with its node ids in row order.
  */
@@ -274,25 +281,31 @@ function layoutGraph(doc) {
     return [];
   }
   const known = new Set(ids);
-  const preds = new Map(ids.map((id) => [id, []]));
-  const succs = new Map(ids.map((id) => [id, []]));
+  const preds = /** @type {Map<string, string[]>} */ (
+    new Map(ids.map((id) => [id, []]))
+  );
+  const succs = /** @type {Map<string, string[]>} */ (
+    new Map(ids.map((id) => [id, []]))
+  );
   const edges = Array.isArray(doc.edges) ? doc.edges : [];
   for (const edge of edges) {
     if (!edge || typeof edge !== "object") continue;
     const from = graphSafeString(edge.from);
     const to = graphSafeString(edge.to);
     if (known.has(from) && known.has(to)) {
-      preds.get(to).push(from);
-      succs.get(from).push(to);
+      preds.get(to)?.push(from);
+      succs.get(from)?.push(to);
     }
   }
-  const remaining = new Map(ids.map((id) => [id, preds.get(id).length]));
-  const depth = new Map();
+  const remaining = /** @type {Map<string, number>} */ (
+    new Map(ids.map((id) => [id, preds.get(id)?.length ?? 0]))
+  );
+  const depth = /** @type {Map<string, number>} */ (new Map());
   const queue = ids.filter((id) => remaining.get(id) === 0);
   const queued = new Set(queue);
   for (const id of queue) depth.set(id, 0);
-  const topo = [];
-  const processed = new Set();
+  const topo = /** @type {string[]} */ ([]);
+  const processed = /** @type {Set<string>} */ (new Set());
   // Indexed queue: large disconnected graphs do not pay Array.shift's
   // quadratic copying cost. The queued set also makes duplicate edges and
   // self-loops harmless to the processing pass.
@@ -315,8 +328,10 @@ function layoutGraph(doc) {
   let maxDepth = -1;
   for (const d of depth.values()) maxDepth = Math.max(maxDepth, d);
   const strandedDepth = maxDepth + 1;
-  const topoPos = new Map(topo.map((id, i) => [id, i]));
-  const byDepth = new Map();
+  const topoPos = /** @type {Map<string, number>} */ (
+    new Map(topo.map((id, i) => [id, i]))
+  );
+  const byDepth = /** @type {Map<number, string[]>} */ (new Map());
   for (const id of ids) {
     const d = processed.has(id) ? (depth.get(id) ?? 0) : strandedDepth;
     const column = byDepth.get(d) || [];
@@ -326,9 +341,9 @@ function layoutGraph(doc) {
   return [...byDepth.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([d, column]) => {
-      column.sort((a, b) => {
-        const ap = topoPos.has(a) ? topoPos.get(a) : Number.MAX_SAFE_INTEGER;
-        const bp = topoPos.has(b) ? topoPos.get(b) : Number.MAX_SAFE_INTEGER;
+      column.sort((/** @type {any} */ a, /** @type {any} */ b) => {
+        const ap = topoPos.get(a) ?? Number.MAX_SAFE_INTEGER;
+        const bp = topoPos.get(b) ?? Number.MAX_SAFE_INTEGER;
         return ap - bp || a.localeCompare(b);
       });
       return { depth: d, nodes: column };
@@ -525,7 +540,7 @@ function updateWireSelection() {
   }
 }
 
-function graphNodePoint(id, source) {
+function graphNodePoint(/** @type {any} */ id, /** @type {any} */ source) {
   const key = graphSafeString(id);
   const p = wfState.positions[key];
   if (!p) return null;
@@ -543,7 +558,11 @@ function graphNodePoint(id, source) {
     : { x: p.x, y: p.y + h / 2 };
 }
 
-function setSvgAttr(el, name, value) {
+function setSvgAttr(
+  /** @type {any} */ el,
+  /** @type {any} */ name,
+  /** @type {any} */ value,
+) {
   const next = String(value);
   if (el.getAttribute(name) !== next) el.setAttribute(name, next);
 }
@@ -639,7 +658,7 @@ function drawWires() {
 /** The node ids this node can reference in a template: its wired normal
  *  inputs (any source node id) — the runner only resolves {{id}} for wired
  *  inputs, so chips are exactly the incoming-edge sources. */
-function inputNodeIds(nodeId) {
+function inputNodeIds(/** @type {any} */ nodeId) {
   const out = new Set();
   for (const e of wfState.doc.edges || []) {
     if (e && e.to === nodeId) out.add(e.from);
@@ -647,14 +666,14 @@ function inputNodeIds(nodeId) {
   return [...out];
 }
 
-function hasMapInput(nodeId) {
+function hasMapInput(/** @type {any} */ nodeId) {
   return (wfState.doc.edges || []).some(
-    (e) => e && e.to === nodeId && e.kind === "map",
+    (/** @type {any} */ e) => e && e.to === nodeId && e.kind === "map",
   );
 }
 
 /** {{ref}} chips for a template field (subagent task / gate prompt). */
-function refChips(nodeId) {
+function refChips(/** @type {any} */ nodeId) {
   const chips = [];
   for (const [name] of Object.entries(wfState.doc.args || {}))
     chips.push({ ref: `args.${name}`, label: `args.${name}`, cls: "arg" });
@@ -666,13 +685,13 @@ function refChips(nodeId) {
   return chips;
 }
 
-function chipHtml(chips) {
+function chipHtml(/** @type {any} */ chips) {
   if (!chips.length) return "";
   return (
     '<div class="wf-chips" data-chips>' +
     chips
       .map(
-        (c) =>
+        (/** @type {any} */ c) =>
           `<button type="button" class="wf-chip" data-ref="{{${wfEsc(c.ref)}}}" title="insert {{${wfEsc(c.ref)}}}">{{${wfEsc(c.ref)}}}</button>`,
       )
       .join("") +
@@ -680,7 +699,7 @@ function chipHtml(chips) {
   );
 }
 
-function agentOptions(selected) {
+function agentOptions(/** @type {any} */ selected) {
   const opts = ['<option value="">(choose…)</option>'];
   for (const a of wfState.agents) {
     const sel = a.name === selected ? " selected" : "";
@@ -691,10 +710,10 @@ function agentOptions(selected) {
   return opts.join("");
 }
 
-function nodeInspector(id) {
+function nodeInspector(/** @type {any} */ id) {
   const def = wfState.doc.nodes[id] || {};
   const t = def.type;
-  let fields = "";
+  let fields;
   if (t === "subagent") {
     fields = `
       <label>Agent</label>
@@ -799,7 +818,7 @@ function nodeInspector(id) {
     fields = '<div class="wf-muted">unknown node type</div>';
   }
   const outCount = (wfState.doc.edges || []).filter(
-    (e) => e && e.from === id,
+    (/** @type {any} */ e) => e && e.from === id,
   ).length;
   return `
     <h3>Node: ${wfEsc(id)} <span class="wf-muted">(${wfEsc(t)})</span></h3>
@@ -818,7 +837,7 @@ function nodeInspector(id) {
     <div class="wf-muted" style="margin-top:8px">${outCount} outgoing edge(s) · ${inputNodeIds(id).length} incoming</div>`;
 }
 
-function edgeInspector(idx) {
+function edgeInspector(/** @type {any} */ idx) {
   const e = (wfState.doc.edges || [])[idx] || {};
   const src = wfState.doc.nodes[e.from];
   const isSwitch = !!src && src.type === "switch";
@@ -908,11 +927,15 @@ function renderInspector() {
 }
 
 // ── graph mutations ───────────────────────────────────────────────────────
-function hasNodeDef(nodes, id) {
+function hasNodeDef(/** @type {any} */ nodes, /** @type {any} */ id) {
   return Boolean(nodes && Object.prototype.hasOwnProperty.call(nodes, id));
 }
 
-function setNodeDef(nodes, id, def) {
+function setNodeDef(
+  /** @type {any} */ nodes,
+  /** @type {any} */ id,
+  /** @type {any} */ def,
+) {
   // defineProperty also handles the magic "__proto__" key as a real own
   // property instead of changing the nodes object's prototype.
   Object.defineProperty(nodes, id, {
@@ -923,7 +946,7 @@ function setNodeDef(nodes, id, def) {
   });
 }
 
-function uniqueNodeId(type) {
+function uniqueNodeId(/** @type {any} */ type) {
   const ids = Object.keys(wfState.doc.nodes || {});
   if (!ids.includes(type)) return type;
   let i = 2;
@@ -931,7 +954,7 @@ function uniqueNodeId(type) {
   return `${type}${i}`;
 }
 
-function addNode(type) {
+function addNode(/** @type {any} */ type) {
   const id = uniqueNodeId(type);
   const def =
     type === "subagent"
@@ -960,7 +983,7 @@ function addNode(type) {
   afterChange();
 }
 
-function deleteNode(id) {
+function deleteNode(/** @type {any} */ id) {
   if (!hasNodeDef(wfState.doc.nodes, id)) return;
   delete wfState.doc.nodes[id];
   delete wfState.positions[id];
@@ -973,21 +996,33 @@ function deleteNode(id) {
   afterChange();
 }
 
-function escapeRegExp(value) {
+function escapeRegExp(/** @type {any} */ value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** Rewrite one complete {{ref}}, preserving the author's whitespace. */
-function rewriteTemplateReference(template, oldRef, newRef) {
+function rewriteTemplateReference(
+  /** @type {any} */ template,
+  /** @type {any} */ oldRef,
+  /** @type {any} */ newRef,
+) {
   const re = new RegExp(`(\\{\\{\\s*)${escapeRegExp(oldRef)}(\\s*\\}\\})`, "g");
   return template.replace(
     re,
-    (_match, prefix, suffix) => `${prefix}${newRef}${suffix}`,
+    (
+      /** @type {any} */ _match,
+      /** @type {any} */ prefix,
+      /** @type {any} */ suffix,
+    ) => `${prefix}${newRef}${suffix}`,
   );
 }
 
 /** Rewrite refs only in fields the runner actually treats as templates. */
-function rewriteTemplateFields(nodes, oldRef, newRef) {
+function rewriteTemplateFields(
+  /** @type {any} */ nodes,
+  /** @type {any} */ oldRef,
+  /** @type {any} */ newRef,
+) {
   for (const def of Object.values(nodes || {})) {
     if (!def || typeof def !== "object") continue;
     if (def.type === "subagent" && typeof def.task === "string") {
@@ -1015,7 +1050,7 @@ function rewriteTemplateFields(nodes, oldRef, newRef) {
   }
 }
 
-function renameNode(oldId, newId) {
+function renameNode(/** @type {any} */ oldId, /** @type {any} */ newId) {
   if (!hasNodeDef(wfState.doc.nodes, oldId)) return;
   newId = String(newId || "").trim();
   if (!newId || newId === oldId) return;
@@ -1050,7 +1085,7 @@ function renameNode(oldId, newId) {
   afterChange();
 }
 
-function addEdge(from, to) {
+function addEdge(/** @type {any} */ from, /** @type {any} */ to) {
   if (!from || !to || from === to) return;
   const edges = (wfState.doc.edges = Array.isArray(wfState.doc.edges)
     ? wfState.doc.edges
@@ -1063,8 +1098,8 @@ function addEdge(from, to) {
   if (isSwitch) {
     const branches = Array.isArray(src.cases)
       ? src.cases
-          .filter((c) => c && typeof c.label === "string")
-          .map((c) => c.label)
+          .filter((/** @type {any} */ c) => c && typeof c.label === "string")
+          .map((/** @type {any} */ c) => c.label)
       : [];
     const used = new Map();
     for (const e of edges) {
@@ -1073,7 +1108,9 @@ function addEdge(from, to) {
       used.set(l, (used.get(l) ?? 0) + 1);
     }
     label =
-      branches.find((b) => !(used.get(b) ?? 0)) ?? branches[0] ?? "default";
+      branches.find((/** @type {any} */ b) => !(used.get(b) ?? 0)) ??
+      branches[0] ??
+      "default";
   }
   // Wiring out of an `if` attaches the next UNWIRED branch label: the first
   // wire becomes "true", the second "false" (the only two labels the
@@ -1110,7 +1147,7 @@ function addEdge(from, to) {
   afterChange();
 }
 
-function deleteEdge(idx) {
+function deleteEdge(/** @type {any} */ idx) {
   const edges = Array.isArray(wfState.doc.edges) ? wfState.doc.edges : [];
   wfState.doc.edges = edges;
   if (idx < 0 || idx >= edges.length) return;
@@ -1129,7 +1166,7 @@ const IF_OPS = CASE_OPS;
 const ACTION_KINDS = ["notify", "write_file", "plan_phase"];
 
 /** The predicate an `if` node carries ("" = test non-empty). */
-function ifOpOf(def) {
+function ifOpOf(/** @type {any} */ def) {
   for (const op of IF_OPS) if (typeof def?.[op] === "string") return op;
   return "";
 }
@@ -1140,7 +1177,7 @@ function ifOpOf(def) {
  * predicate entirely. Re-renders so the value field appears/disappears — the
  * def is NEVER re-keyed, so the inspector never re-renders mid-keystroke.
  */
-function setIfOp(nodeId, op) {
+function setIfOp(/** @type {any} */ nodeId, /** @type {any} */ op) {
   const def = (wfState.doc.nodes || {})[nodeId];
   if (!def || def.type !== "if") return;
   const prevOp = ifOpOf(def);
@@ -1150,17 +1187,17 @@ function setIfOp(nodeId, op) {
   afterChange();
 }
 
-function caseOp(c) {
+function caseOp(/** @type {any} */ c) {
   if (c && c.default === true) return "default";
   for (const op of CASE_OPS) if (c && c[op] !== undefined) return op;
   return "equals";
 }
 
 /** Case rows for a switch node (label + operator + value per row). */
-function caseRowsHtml(def) {
+function caseRowsHtml(/** @type {any} */ def) {
   const cases = Array.isArray(def && def.cases) ? def.cases : [];
   const rows = cases
-    .map((c, i) => {
+    .map((/** @type {any} */ c, /** @type {any} */ i) => {
       const label =
         c && typeof c.label === "string" && c.label ? c.label : `case${i + 1}`;
       const op = caseOp(c);
@@ -1185,7 +1222,7 @@ function caseRowsHtml(def) {
 }
 
 /** Switch-node case row editing (label rename, operator, value). */
-function onCaseInput(t) {
+function onCaseInput(/** @type {any} */ t) {
   const def = wfState.selectedNode
     ? wfState.doc.nodes[wfState.selectedNode]
     : null;
@@ -1196,7 +1233,9 @@ function onCaseInput(t) {
       : t.dataset.caseop !== undefined
         ? t.dataset.caseop
         : t.dataset.caseval;
-  const idx = def.cases.findIndex((c) => c && c.label === key);
+  const idx = def.cases.findIndex(
+    (/** @type {any} */ c) => c && c.label === key,
+  );
   if (idx === -1) return;
   if (t.dataset.casekey !== undefined) {
     const c = def.cases[idx];
@@ -1204,7 +1243,8 @@ function onCaseInput(t) {
     const newKey = t.value.trim();
     if (newKey && newKey !== oldKey) {
       const clash = def.cases.some(
-        (cc, j) => j !== idx && cc && cc.label === newKey,
+        (/** @type {any} */ cc, /** @type {any} */ j) =>
+          j !== idx && cc && cc.label === newKey,
       );
       if (clash) {
         t.value = oldKey;
@@ -1224,7 +1264,7 @@ function onCaseInput(t) {
     const c = def.cases[idx];
     const prevOp = caseOp(c);
     const prevVal = prevOp === "default" ? "" : String(c[prevOp] ?? "");
-    const nc = { label: c.label };
+    const nc = /** @type {Record<string, any>} */ ({ label: c.label });
     if (t.value === "default") nc.default = true;
     else nc[t.value] = prevVal;
     def.cases[idx] = nc;
@@ -1245,7 +1285,8 @@ function addCase() {
   if (!def || def.type !== "switch") return;
   if (!Array.isArray(def.cases)) def.cases = [];
   let i = def.cases.length + 1;
-  while (def.cases.some((c) => c && c.label === `case${i}`)) i++;
+  while (def.cases.some((/** @type {any} */ c) => c && c.label === `case${i}`))
+    i++;
   def.cases.push({ label: `case${i}`, equals: "" });
   renderInspector();
   scheduleValidate();
@@ -1253,12 +1294,14 @@ function addCase() {
 
 /** Remove a case from the selected switch node (outgoing edges keeping
  *  the removed label are flagged by the validator — re-point them). */
-function deleteCase(label) {
+function deleteCase(/** @type {any} */ label) {
   const def = wfState.selectedNode
     ? wfState.doc.nodes[wfState.selectedNode]
     : null;
   if (!def || def.type !== "switch" || !Array.isArray(def.cases)) return;
-  def.cases = def.cases.filter((c) => !(c && c.label === label));
+  def.cases = def.cases.filter(
+    (/** @type {any} */ c) => !(c && c.label === label),
+  );
   renderInspector();
   scheduleValidate();
 }
@@ -1415,7 +1458,10 @@ function workflowSnapshot() {
   }
 }
 
-async function doValidate(silent, snapshot = null) {
+async function doValidate(
+  /** @type {any} */ silent = false,
+  snapshot = /** @type {WorkflowSnapshot|null} */ (null),
+) {
   clearTimeout(wfState.validateTimer);
   wfState.validateTimer = null;
   const target = snapshot || workflowSnapshot();
@@ -1455,7 +1501,9 @@ async function doValidate(silent, snapshot = null) {
 }
 
 // ── save / load ───────────────────────────────────────────────────────────
-async function saveWorkflowDoc(snapshot = null) {
+async function saveWorkflowDoc(
+  snapshot = /** @type {WorkflowSnapshot|null} */ (null),
+) {
   if (wfState.savePending || (wfState.runPending && !snapshot)) return false;
   clearTimeout(wfState.validateTimer);
   wfState.validateTimer = null;
@@ -1528,7 +1576,7 @@ async function saveWorkflowDoc(snapshot = null) {
   }
 }
 
-async function loadTemplate(id) {
+async function loadTemplate(/** @type {any} */ id) {
   const res = await postOp({ op: "workflow.templates" });
   if (!res.ok) {
     flash(`templates failed: ${res.error || ""}`);
@@ -1563,11 +1611,14 @@ function updateScopeNote() {
 }
 
 // ── free-form drag / pan / zoom ──────────────────────────────────────────
-function graphClientPoint(e) {
+function graphClientPoint(/** @type {any} */ e) {
   return { x: e.clientX || 0, y: e.clientY || 0 };
 }
 
-function zoomGraph(nextScale, anchor) {
+function zoomGraph(
+  /** @type {any} */ nextScale,
+  /** @type {any} */ anchor = undefined,
+) {
   const viewport = $("wfGraphViewport");
   const old = wfState.graphView;
   const scale = Math.max(0.35, Math.min(2.5, nextScale));
@@ -1583,7 +1634,7 @@ function zoomGraph(nextScale, anchor) {
   applyGraphView();
 }
 
-function beginGraphDrag(e) {
+function beginGraphDrag(/** @type {any} */ e) {
   if (e.button !== undefined && e.button !== 0) return;
   if (e.target.closest("button, #wfGraphControls, #wfRunStatus")) return;
   const node = e.target.closest(".wf-node[data-node]");
@@ -1667,7 +1718,7 @@ function scheduleGraphDrag() {
   if (!callbackRan) wfState.graphDragFrame = frame ?? 0;
 }
 
-function moveGraphDrag(e) {
+function moveGraphDrag(/** @type {any} */ e) {
   const drag = wfState.graphDrag;
   if (!drag) return;
   const point = graphClientPoint(e);
@@ -1703,7 +1754,10 @@ function endGraphDrag() {
 }
 
 // ── editor run/status controls ───────────────────────────────────────────
-function renderEditorRunStatus(run, childId) {
+function renderEditorRunStatus(
+  /** @type {any} */ run,
+  /** @type {any} */ childId,
+) {
   const el = $("wfRunStatus");
   if (!el) return;
   if (!run) {
@@ -1717,7 +1771,10 @@ function renderEditorRunStatus(run, childId) {
   if (run.error) el.textContent += ` · ${run.error}`;
 }
 
-function editorRunCurrent(childId, token) {
+function editorRunCurrent(
+  /** @type {any} */ childId,
+  /** @type {any} */ token,
+) {
   return (
     token === wfState.runToken &&
     childId === wfState.runChild &&
@@ -1725,7 +1782,10 @@ function editorRunCurrent(childId, token) {
   );
 }
 
-function scheduleEditorRunPoll(childId, token) {
+function scheduleEditorRunPoll(
+  /** @type {any} */ childId,
+  /** @type {any} */ token,
+) {
   if (!editorRunCurrent(childId, token)) return;
   if (wfState.runTimer !== null) clearTimeout(wfState.runTimer);
   wfState.runTimer = setTimeout(() => {
@@ -1734,7 +1794,10 @@ function scheduleEditorRunPoll(childId, token) {
   }, 1000);
 }
 
-async function pollEditorRun(childId, token = wfState.runToken) {
+async function pollEditorRun(
+  /** @type {any} */ childId,
+  token = wfState.runToken,
+) {
   childId = Number(childId);
   if (!Number.isInteger(childId) || childId <= 0) return;
   if (!editorRunCurrent(childId, token)) return;
@@ -1893,7 +1956,7 @@ function wireEvents() {
   viewport.addEventListener("pointerdown", beginGraphDrag);
   viewport.addEventListener(
     "wheel",
-    (e) => {
+    (/** @type {any} */ e) => {
       e.preventDefault();
       const rect = viewport.getBoundingClientRect();
       zoomGraph(wfState.graphView.scale * (e.deltaY < 0 ? 1.1 : 1 / 1.1), {
@@ -1924,7 +1987,7 @@ function wireEvents() {
   });
 
   // Graph area: node click (select / wire target), wire click (select edge).
-  $("wfGraphArea").addEventListener("click", (e) => {
+  $("wfGraphArea").addEventListener("click", (/** @type {any} */ e) => {
     if (e.target.closest("#wfGraphControls, #wfRunStatus")) return;
     if (wfState.graphSuppressClick) {
       wfState.graphSuppressClick = false;
@@ -1966,7 +2029,7 @@ function wireEvents() {
 
   // Inspector (delegated — it re-renders on every change).
   const insp = $("wfInspector");
-  insp.addEventListener("input", (e) => {
+  insp.addEventListener("input", (/** @type {any} */ e) => {
     const t = e.target;
     if (t.dataset.field !== undefined) onFieldInput(t);
     // Case labels commit on change (below), not input: re-rendering on
@@ -1979,7 +2042,7 @@ function wireEvents() {
     if (t.dataset.argdefault !== undefined || t.dataset.argdesc !== undefined)
       onArgInput(t);
   });
-  insp.addEventListener("change", (e) => {
+  insp.addEventListener("change", (/** @type {any} */ e) => {
     const t = e.target;
     if (
       t.dataset.field !== undefined &&
@@ -2000,7 +2063,7 @@ function wireEvents() {
     // `change` event (blur / Enter) is the commit point for undo/redo.
     commitHistory();
   });
-  insp.addEventListener("click", (e) => {
+  insp.addEventListener("click", (/** @type {any} */ e) => {
     const chip = e.target.closest("button.wf-chip[data-ref]");
     if (chip) {
       insertRef(chip.dataset.ref);
@@ -2065,14 +2128,15 @@ function wireEvents() {
   });
 
   // Wires follow the nodes on resize (positions come from bounding boxes).
-  let rzT = null;
+  /** @type {ReturnType<typeof setTimeout>|undefined} */
+  let rzT;
   window.addEventListener("resize", () => {
     clearTimeout(rzT);
     rzT = setTimeout(drawWires, 100);
   });
 }
 
-function onFieldInput(t) {
+function onFieldInput(/** @type {any} */ t) {
   if (wfState.selectedNode) {
     const def = wfState.doc.nodes[wfState.selectedNode];
     if (def) {
@@ -2117,7 +2181,7 @@ function onFieldInput(t) {
   }
 }
 
-function onArgInput(t) {
+function onArgInput(/** @type {any} */ t) {
   wfState.doc.args = wfState.doc.args || {};
   if (t.dataset.argdefault !== undefined) {
     const k = t.dataset.argdefault;
@@ -2149,7 +2213,7 @@ function onArgInput(t) {
  *  commitHistory() here — the delegated `change` listener commits right
  *  after this hook, so the re-key lands in the undo history at the commit
  *  point. */
-function onArgKeyChange(t) {
+function onArgKeyChange(/** @type {any} */ t) {
   wfState.doc.args = wfState.doc.args || {};
   const oldKey = t.dataset.argkey;
   const newKey = (t.value || "").trim();
@@ -2175,7 +2239,7 @@ function onArgKeyChange(t) {
 /** Insert a {{ref}} chip at the cursor of the focused template field
  *  (subagent task / gate prompt — the two data-field textareas the chips
  *  appear next to). Falls back to appending when no textarea is focused. */
-function insertRef(ref) {
+function insertRef(/** @type {any} */ ref) {
   // `ref` is the FULL {{token}} from data-ref (chipHtml stores the braced
   // token) — insert it verbatim, no re-wrapping.
   const text = ref;
@@ -2195,7 +2259,7 @@ function insertRef(ref) {
 
 /** Insert a pre-defined code snippet (workflow.templates → snippets) into
  *  the focused code textarea (replaces the selection). */
-function insertSnippet(id) {
+function insertSnippet(/** @type {any} */ id) {
   const snip = (wfState.snippets || []).find((s) => (s.id || s.name) === id);
   if (!snip) return;
   const ta =

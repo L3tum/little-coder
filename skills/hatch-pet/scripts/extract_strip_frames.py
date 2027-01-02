@@ -360,7 +360,10 @@ def main() -> None:
         "--method",
         choices=("auto", "components", "slots", "stable-slots"),
         default="auto",
-        help="Use connected sprite components when possible, raw equal slots, or row-stable slot viewports.",
+        help=(
+            "Use connected sprite components when possible, raw equal slots, or "
+            "row-stable slot viewports."
+        ),
     )
     args = parser.parse_args()
 

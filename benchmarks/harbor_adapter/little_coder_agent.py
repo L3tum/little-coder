@@ -96,7 +96,10 @@ class _HarborShellProxy:
     async def _exec_async(self, command: str, timeout: int) -> str:
         sentinel = f"__LC_END_{uuid.uuid4().hex[:8]}__"
         quoted_cwd = shlex.quote(str(self.cwd))
-        wrapped = f"cd {quoted_cwd} 2>/dev/null; {{ {command} ; }} ; __rc=$? ; printf '\\n{sentinel}:%d:' $__rc ; pwd"
+        wrapped = (
+            f"cd {quoted_cwd} 2>/dev/null; {{ {command} ; }} ; __rc=$? ; "
+            f"printf '\\n{sentinel}:%d:' $__rc ; pwd"
+        )
         try:
             result = await self.env.exec(command=wrapped, timeout_sec=timeout)
         except (asyncio.TimeoutError, TimeoutError):

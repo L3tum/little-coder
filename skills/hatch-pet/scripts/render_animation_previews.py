@@ -33,7 +33,8 @@ def load_frames(frames_root: Path, state: str, expected_count: int) -> list[Imag
     files = frame_files(frames_root / state)
     if len(files) != expected_count:
         raise SystemExit(
-            f"{state} preview needs {expected_count} frames, found {len(files)} under {frames_root / state}"
+            f"{state} preview needs {expected_count} frames, found {len(files)} "
+            f"under {frames_root / state}"
         )
     frames = []
     for path in files:

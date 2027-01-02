@@ -78,8 +78,17 @@ const TIMING = {
   settings: 0,
   spawn: 0,
 };
+/** @param {string} name */
 const recordPhase = (name) => {
-  TIMING[name] = performance.now();
+  if (
+    name === "discovery" ||
+    name === "updatecheck" ||
+    name === "updateprompt" ||
+    name === "settings" ||
+    name === "spawn"
+  ) {
+    TIMING[name] = performance.now();
+  }
 };
 
 // ---- 1. Resolve package install root ----
@@ -132,6 +141,7 @@ const boltEnvRaw = process.env[BOLT_ENV];
 // Same gate as the Node launcher's LITTLE_CODER_PI_ENTRY: honored only
 // when LITTLE_CODER_DEV is 1, true, or yes (case-insensitive).
 const devMode = /^(1|true|yes)$/i.test(process.env.LITTLE_CODER_DEV ?? "");
+/** @type {string | null} */
 let boltEnvPath = null;
 if (boltEnvRaw) {
   if (devMode) {
@@ -163,6 +173,10 @@ if (boltEnvRaw) {
 
 // pi-bolt.txt release manifest: "Pi-Bolt 1.4.9 (2026-07-08)" -> "1.4.9".
 // null when the file is missing/unreadable or the line doesn't parse.
+/**
+ * @param {string} manifestPath
+ * @returns {string | null}
+ */
 function readBoltReleaseVersion(manifestPath) {
   try {
     const firstLine =
@@ -188,7 +202,9 @@ const compiledManifest = join(
 // binary's — otherwise a compile of an older release would shadow a newer
 // fetch. When the stock manifest is unreadable (stock binary deleted to save
 // disk) the compiled build's own manifest is trusted on its own.
+/** @type {string | null} */
 let compiledCandidate = null;
+/** @type {string | null} */
 let compiledMismatchNote = null;
 if (existsSync(compiledBin) && statSync(compiledBin).isFile()) {
   const compiledVer = readBoltReleaseVersion(compiledManifest);
@@ -206,6 +222,7 @@ if (existsSync(compiledBin) && statSync(compiledBin).isFile()) {
   }
 }
 
+/** @type {string[]} */
 const candidates = [];
 if (boltEnvPath) candidates.push(boltEnvPath);
 if (compiledCandidate) candidates.push(compiledCandidate);
@@ -213,6 +230,7 @@ candidates.push(stockBin);
 
 // path.delimiter (":" on POSIX, ";" on Windows) — a hardcoded ":" split is
 // POSIX-only and would miss every PATH entry after the first on Windows.
+/** @param {string} cmd @returns {string | null} */
 function whichOnPath(cmd) {
   const dirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
   for (const d of dirs) {
@@ -295,6 +313,11 @@ if (process.env.PI_SKIP_VERSION_CHECK === undefined) {
 // "just the binary" directory) makes it print the "0.0.0" placeholder. The
 // probe returns "" on spawn failure, unparseable output, or the "0.0.0"
 // placeholder — a missing version is never stamped.
+/**
+ * @param {string} binaryPath
+ * @param {string} agentDir
+ * @returns {string}
+ */
 function probeBoltPiVersion(binaryPath, agentDir) {
   try {
     const out = spawnSync(binaryPath, ["--version"], {

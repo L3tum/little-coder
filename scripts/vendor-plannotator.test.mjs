@@ -32,6 +32,7 @@ function mktmp() {
   return mkdtempSync(join(tmpdir(), "vendtool-test-"));
 }
 
+/** @param {string} dir @param {string} rel @param {string | Buffer} content @returns {string} */
 function put(dir, rel, content) {
   const p = join(dir, rel);
   mkdirSync(dirname(p), { recursive: true });
@@ -39,6 +40,7 @@ function put(dir, rel, content) {
   return p;
 }
 
+/** @param {string} s */
 const sha256 = (s) => createHash("sha256").update(s).digest("hex");
 
 /** Build a fake vendor tree + a fake unpacked upstream. */
@@ -368,7 +370,17 @@ describe("tarball + integrity", () => {
  * purpose: GNU tar normalizes/refuses "../"-prefixed names at STORE time, so
  * adversarial fixtures need a way to embed EXACT member names and types.
  */
+/**
+ * @typedef {object} TarMember
+ * @property {string} name
+ * @property {string} [body]
+ * @property {string} [type]
+ * @property {string} [linkname]
+ * @property {number} [mode]
+ */
+/** @param {TarMember[]} members @returns {Buffer} */
 function buildTarGz(members) {
+  /** @param {number} n @param {number} len */
   const octal = (n, len) => n.toString(8).padStart(len - 1, "0") + "\0";
   const blocks = [];
   for (const m of members) {
@@ -402,6 +414,7 @@ function buildTarGz(members) {
 
 describe("manifest key path-traversal guards", () => {
   const H = "a".repeat(64);
+  /** @param {string} k @param {boolean} [star] */
   const line = (k, star = false) => `${H} ${star ? "*" : " "}${k}\n`;
 
   it("parseManifest rejects absolute, ..-segment and outside-vendor keys", () => {
@@ -500,6 +513,7 @@ describe("tarball member guards (unpackTarball)", () => {
     { name: "package/index.ts", body: "// hi\n" },
   ];
 
+  /** @param {TarMember[]} members @param {Record<string, unknown>} [opts] */
   function unpack(members, opts = {}) {
     const root = mktmp();
     try {

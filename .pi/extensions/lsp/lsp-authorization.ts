@@ -109,7 +109,7 @@ export async function authorizeLspCall(
     };
   }
 
-  let policy: SecurityPolicy = "ask";
+  let policy: SecurityPolicy;
   try {
     const views = loadSecurityViews(workspace, sessionId(ctx));
     // Broad `lsp` rules still match, while action-specific rules such as
@@ -167,7 +167,7 @@ export async function authorizeLspCall(
     };
   }
 
-  let approved = false;
+  let approved: boolean;
   const waitId =
     typeof toolCallId === "string" && toolCallId.length > 0
       ? toolCallId

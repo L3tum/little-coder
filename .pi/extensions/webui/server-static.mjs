@@ -1,7 +1,16 @@
 /** Static dashboard files, content policy, and strong ETag revalidation. */
 
-import { readFileSync, statSync } from "node:fs";
-import { join, normalize } from "node:path";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { isAbsolute, join, normalize, relative, sep } from "node:path";
 
 const CONTENT_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -9,6 +18,19 @@ const CONTENT_TYPES = {
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
 };
+
+// The URL extension is not a security boundary. Publish only the flat
+// dashboard assets; an arbitrary `secret.js` beside them is not a static
+// endpoint.
+const STATIC_FILENAMES = new Set([
+  "index.html",
+  "app.js",
+  "esc.js",
+  "style.css",
+  "workflow.html",
+  "workflow.js",
+  "wf-history.js",
+]);
 /**
  * L7: strict Content-Security-Policy for the whole static surface (index.html
  * + app.js + esc.js + style.css — all external, NO inline scripts or inline
@@ -41,26 +63,105 @@ function etagMatches(inm, etag) {
   return false;
 }
 
-/** @param {string} staticDir */
-export function createStaticHandler(staticDir) {
-  return function serveStatic(res, req, pathname) {
-    const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-    // Static allow-list: only known www/ filenames, no traversal.
-    const safe = normalize(rel);
-    if (safe !== rel || safe.includes("..") || !CONTENT_TYPES[extOf(safe)]) {
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("not found");
-      return;
-    }
-    const file = join(staticDir, safe);
-    let st;
+/** True for a non-root descendant of a canonical static root. */
+function isContainedAsset(root, candidate) {
+  const contained = relative(root, candidate);
+  return (
+    contained.length > 0 &&
+    contained !== ".." &&
+    !contained.startsWith(`..${sep}`) &&
+    !isAbsolute(contained)
+  );
+}
+
+function sameIdentity(a, b) {
+  return (
+    a !== null &&
+    a !== undefined &&
+    b !== null &&
+    b !== undefined &&
+    a.dev === b.dev &&
+    a.ino === b.ino
+  );
+}
+
+/**
+ * Portable fallback for platforms without /proc/self/fd. The pathname was
+ * canonicalized and contained before open; re-resolve it and require the same
+ * inode so a replacement cannot redirect the fallback read.
+ */
+function portableDescriptorContained(root, file, st) {
+  const current = realpathSync(file);
+  const currentStat = statSync(current);
+  const finalStat = lstatSync(file);
+  return (
+    isContainedAsset(root, current) &&
+    !finalStat.isSymbolicLink() &&
+    currentStat.isFile() &&
+    currentStat.nlink === 1 &&
+    finalStat.nlink === 1 &&
+    sameIdentity(st, currentStat) &&
+    sameIdentity(st, finalStat)
+  );
+}
+
+/** Verify the location and identity of the inode held by `fd`. */
+function descriptorContained(root, file, fd, st) {
+  if (process.platform === "linux") {
+    const anchor = `/proc/self/fd/${fd}`;
+    let anchorStat;
     try {
-      st = statSync(file);
+      anchorStat = statSync(anchor);
     } catch {
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("not found");
-      return;
+      // Use the portable identity check when procfs is unavailable.
     }
+    if (anchorStat !== undefined) {
+      if (!sameIdentity(st, anchorStat) || anchorStat.nlink !== 1) {
+        return false;
+      }
+      try {
+        // The procfs magic link is anchored to the opened inode, not to a
+        // subsequently swapped pathname or parent directory.
+        const location = realpathSync(anchor);
+        return isContainedAsset(root, location);
+      } catch {
+        // A deleted/renamed procfs target can make realpath fail. The
+        // fallback fails closed unless the requested path still names `st`.
+      }
+    }
+  }
+  return portableDescriptorContained(root, file, st);
+}
+
+/**
+ * Open, validate, and (unless revalidated) read one static asset. All metadata
+ * and body bytes come from the same descriptor; the descriptor is closed before
+ * the caller writes the response.
+ */
+function readStaticAsset(staticDir, safe, inm) {
+  let fd;
+  try {
+    // Resolve both sides before opening. The root itself may be a symlink,
+    // hence realpathSync(staticDir) rather than a lexical resolve().
+    const root = realpathSync(staticDir);
+    const file = realpathSync(join(staticDir, safe));
+    if (!isContainedAsset(root, file)) return { status: 403 };
+
+    // O_NOFOLLOW closes the realpath/open window: if the canonical pathname
+    // becomes a symlink, open fails instead of following an outside target.
+    fd = openSync(
+      file,
+      constants.O_RDONLY |
+        (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0),
+    );
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { status: 404 };
+    // A hard link can expose an inode whose only other name is outside the
+    // static root, even though realpath sees this inside alias.
+    if (st.nlink !== 1) return { status: 403 };
+    if (!descriptorContained(root, file, fd, st)) return { status: 403 };
+
     // P4: strong opaque ETag from (mtimeMs, size, ctimeMs, ino) — no hashing,
     // no content read on a cache hit. ctime/inode also change for a same-size
     // rewrite with a restored mtime (or a file replacement). `Cache-Control:
@@ -68,8 +169,57 @@ export function createStaticHandler(staticDir) {
     // dashboard after an update, but an unchanged file is a 304 (no full
     // retransfer).
     const etag = `"${st.mtimeMs}-${st.size}-${st.ctimeMs}-${st.ino}"`;
-    const inm = req.headers["if-none-match"];
     if (typeof inm === "string" && inm.length > 0 && etagMatches(inm, etag)) {
+      return { status: 304, etag };
+    }
+    return { status: 200, etag, body: readFileSync(fd) };
+  } catch {
+    return { status: 404 };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // best-effort descriptor cleanup
+      }
+    }
+  }
+}
+
+/** @param {string} staticDir */
+export function createStaticHandler(staticDir) {
+  return function serveStatic(res, req, pathname) {
+    const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    // Static allow-list: only known www/ filenames, no traversal.
+    const safe = normalize(rel);
+    if (
+      safe !== rel ||
+      safe.includes("..") ||
+      !STATIC_FILENAMES.has(safe) ||
+      !CONTENT_TYPES[extOf(safe)]
+    ) {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("not found");
+      return;
+    }
+
+    const result = readStaticAsset(
+      staticDir,
+      safe,
+      req.headers["if-none-match"],
+    );
+    if (result.status === 403) {
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      res.end("forbidden");
+      return;
+    }
+    if (result.status === 404) {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("not found");
+      return;
+    }
+    const etag = result.etag;
+    if (result.status === 304) {
       res.writeHead(304, {
         ETag: etag,
         "Cache-Control": "no-cache",
@@ -79,14 +229,7 @@ export function createStaticHandler(staticDir) {
       res.end();
       return;
     }
-    let body;
-    try {
-      body = readFileSync(file);
-    } catch {
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("not found");
-      return;
-    }
+    const body = result.body;
     res.writeHead(200, {
       "Content-Type": CONTENT_TYPES[extOf(safe)],
       "Content-Length": body.length,

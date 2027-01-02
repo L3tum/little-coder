@@ -65,8 +65,10 @@ const PI_VENDOR_LEGACY_PATCHED_SHA256 =
 // The formatted vendor copy was itself a valid postinstall input before this
 // M1 edit. Accept that hash so an existing installation can advance to the
 // updated vendor chunk instead of being mistaken for an unknown local edit.
-const PI_VENDOR_PREVIOUS_FORMATTED_SHA256 =
-  "5372be6dafc8a613d7f5a8c258ceccefb00cad1c6145664bb3fceb81395e5bc8";
+const PI_VENDOR_PREVIOUS_FORMATTED_SHA256 = new Set([
+  "5372be6dafc8a613d7f5a8c258ceccefb00cad1c6145664bb3fceb81395e5bc8",
+  "1ab012e4ece8274d1811df4f7b80da05ed47f79a42f9a0d4a0734b1b49677a0e",
+]);
 
 /**
  * Resolve the pi-coding-agent BUNDLE chunk that contains the runtime
@@ -81,6 +83,7 @@ const PI_VENDOR_PREVIOUS_FORMATTED_SHA256 =
  * than formatting-sensitive minified code, so it survives both upstream
  * minification and the Prettier-formatted vendored copy.
  */
+/** @param {string} root @returns {string | null} */
 export function resolvePiBundleChunk(root) {
   const chunksDir = join(
     root,
@@ -114,10 +117,12 @@ export function resolvePiBundleChunk(root) {
   return found;
 }
 
+/** @param {string} text */
 function sha256Text(text) {
   return createHash("sha256").update(text).digest("hex");
 }
 
+/** @param {{ code?: string } | null | undefined} error */
 function isMissingFsError(error) {
   return error?.code === "ENOENT" || error?.code === "ENOTDIR";
 }
@@ -126,6 +131,7 @@ function isMissingFsError(error) {
  * Pin a patch/link parent to its literal path. A symlinked ancestor resolves
  * to a different canonical path and is rejected before mkdir or unlink.
  */
+/** @param {string} root @param {string} file @returns {string} */
 function assertSafePatchParent(root, file) {
   const absolute = resolve(file);
   const parent = dirname(absolute);
@@ -144,7 +150,10 @@ function assertSafePatchParent(root, file) {
   return absolute;
 }
 
-/** Return a regular patch target, or null when it does not exist. */
+/**
+ * Return a regular patch target, or null when it does not exist.
+ * @param {string} root @param {string} file @returns {string | null}
+ */
 function assertPatchTarget(root, file) {
   const absolute = assertSafePatchParent(root, file);
   let st;
@@ -247,12 +256,15 @@ export function syncPiBundleChunk(root = process.cwd(), options = {}) {
   const upstreamHash = options.upstreamSha256 ?? PI_VENDOR_UPSTREAM_SHA256;
   const legacyHash =
     options.legacyPatchedSha256 ?? PI_VENDOR_LEGACY_PATCHED_SHA256;
-  const previousFormattedHash =
-    options.previousFormattedSha256 ?? PI_VENDOR_PREVIOUS_FORMATTED_SHA256;
+  const previousFormattedHashes = new Set(
+    options.previousFormattedSha256
+      ? [options.previousFormattedSha256]
+      : PI_VENDOR_PREVIOUS_FORMATTED_SHA256,
+  );
   if (
     currentHash !== upstreamHash &&
     currentHash !== legacyHash &&
-    currentHash !== previousFormattedHash
+    !previousFormattedHashes.has(currentHash)
   ) {
     return fail(
       `${PI_VENDOR_PATCH_NAME}: installed chunk is neither the known pristine nor previously patched content, nor the previous formatted vendored chunk (sha256 ${currentHash}); refusing to overwrite it. Update vendor/pi-coding-agent for this pi version`,
@@ -278,7 +290,18 @@ export function syncPiBundleChunk(root = process.cwd(), options = {}) {
   return { name: PI_VENDOR_PATCH_NAME, state: "applied", file: target };
 }
 
-/** @type {Array<{name: string, path: string[], oldText: string, newText: string, alreadyAppliedText?: string[], resolvePath?: (root: string) => string | null, required?: boolean}>} */
+/**
+ * @typedef {object} TextPatch
+ * @property {string} name
+ * @property {string[]} path
+ * @property {string} oldText
+ * @property {string} newText
+ * @property {string[]} [alreadyAppliedText]
+ * @property {(root: string) => string | null} [resolvePath]
+ * @property {boolean} [required]
+ */
+/** @typedef {Omit<TextPatch, "path"> & { path?: string[] }} PatchText */
+/** @type {TextPatch[]} */
 export const PATCHES = [
   {
     name: "pi-inspect clearer group labels",
@@ -975,6 +998,7 @@ import { writeFileSync } from "fs";`,
   },
 ].map((patch) => ({ ...patch, required: true }));
 
+/** @param {string} current @param {PatchText} patch */
 export function isPatchApplied(current, patch) {
   if (current.includes(patch.newText)) return true;
   return (
@@ -983,6 +1007,7 @@ export function isPatchApplied(current, patch) {
   );
 }
 
+/** @param {string} current @param {PatchText} patch */
 export function applyTextPatch(current, patch) {
   if (isPatchApplied(current, patch)) return current;
   if (!current.includes(patch.oldText)) {
@@ -1013,6 +1038,7 @@ export function applyPostinstallPatches(
 ) {
   const failed = [];
   const entries = [];
+  /** @param {string} name @param {unknown} error */
   const failPatch = (name, error) => {
     const err = error instanceof Error ? error : new Error(String(error));
     failed.push({ name, error: err });
@@ -1216,6 +1242,7 @@ function resolveAgentDir() {
 export function ensurePlannotatorLink(root = process.cwd()) {
   const linkPath = join(root, "node_modules", "@plannotator", "pi-extension");
   const vendorDir = join(root, "vendor", "plannotator");
+  /** @param {string} msg */
   const warn = (msg) => console.warn(`[postinstall] ${msg}`);
   if (!existsSync(join(vendorDir, "package.json"))) {
     warn(
@@ -1223,7 +1250,7 @@ export function ensurePlannotatorLink(root = process.cwd()) {
     );
     return { state: "vendor-missing" };
   }
-  let st = null;
+  let st;
   try {
     st = lstatSync(linkPath);
   } catch {

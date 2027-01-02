@@ -63,6 +63,7 @@ import {
   registerMember,
   releaseOwner,
   removeMember,
+  updateWebUiBinding,
 } from "../_shared/webui-state.mjs";
 import { pidAlive } from "../_shared/concurrency.mjs";
 import { tailWindowEntries } from "../_shared/entry-stream.mjs";
@@ -1000,6 +1001,30 @@ function webChildOwnerToken(): string | undefined {
   return typeof t === "string" && t.length > 0 ? t : undefined;
 }
 
+function isBoundPort(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value > 0 &&
+    value <= 65535
+  );
+}
+
+/** Resolve the socket port, preferring the live handle and then the
+ *  persisted owner endpoint. This is the port used by every health probe. */
+function actualServerPort(handle: WebUiServerHandle | null): number {
+  try {
+    const handlePort = handle?.port;
+    if (isBoundPort(handlePort)) return handlePort;
+  } catch {
+    // A broken/injected handle must not take down the owner tick; use the
+    // persisted endpoint or configured fallback below.
+  }
+  const recorded = readWebUiState()?.owner?.port;
+  if (isBoundPort(recorded)) return recorded;
+  return getWebUiPort();
+}
+
 async function healthCheck(port: number, ownerPid: number): Promise<boolean> {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/health`, {
@@ -1053,10 +1078,15 @@ const fleet = {
    *  scope. */
   current: null as FleetInstance | null,
   server: null as WebUiServerHandle | null,
+  /** Actual port to reuse after a health-driven restart (not config 0). */
+  restartPort: null as number | null,
   isOwner: false,
   tickTimer: null as NodeJS.Timeout | null,
   opsTimer: null as NodeJS.Timeout | null,
   tickRunning: false,
+  /** In-flight tick promise, so command handlers can await the actual bind. */
+  tickPromise: null as Promise<void> | null,
+  refreshCommands: null as (() => void) | null,
   /** /quit latch (process is exiting): no background pass may re-claim or
    *  rebind after the teardown. */
   shuttingDown: false,
@@ -1106,9 +1136,16 @@ const notify = (message: string, type?: "info" | "warning" | "error") => {
  *  one-shot latch went silent after the first failure, leaving a wedged
  *  owner squatting the port a permanent, un-surfaced outage. */
 async function notifyPortBusy(): Promise<void> {
-  // The resolved port (env/settings override aware) — the message must
-  // name the port the owner actually tried to bind.
-  const port = getWebUiPort();
+  // A health-driven restart reuses the actual ephemeral port. On the initial
+  // port-0 bind failure, prefer another owner's persisted endpoint when one
+  // is available; otherwise retain the configured-port fallback.
+  const configured = getWebUiPort();
+  const recorded = readWebUiState()?.owner?.port;
+  const port = isBoundPort(fleet.restartPort)
+    ? fleet.restartPort
+    : configured === 0 && isBoundPort(recorded)
+      ? recorded
+      : configured;
   try {
     const res = await fetch(`http://127.0.0.1:${port}/health`, {
       signal: AbortSignal.timeout(750),
@@ -1183,7 +1220,7 @@ function myMemberFields(inst: FleetInstance) {
  *  Never runs two passes concurrently (interval + session_start + command
  *  handlers all invoke tick; concurrent passes would race on
  *  server/isOwner). */
-async function tick(): Promise<void> {
+async function tickOnce(): Promise<void> {
   if (fleet.shuttingDown || fleet.tickRunning) return;
   fleet.tickRunning = true;
   try {
@@ -1325,13 +1362,17 @@ async function tick(): Promise<void> {
       // a single flaky 500 ms probe must not close the server (which used
       // to SIGTERM every spawned RPC child on rebind).
       const healthy = fleet.server
-        ? await healthCheck(getWebUiPort(), process.pid)
+        ? await healthCheck(actualServerPort(fleet.server), process.pid)
         : false;
       if (healthy) {
         fleet.unhealthyStreak = 0;
       } else {
         fleet.unhealthyStreak += 1;
         if (fleet.unhealthyStreak >= HEALTH_PROBE_FAILURES && fleet.server) {
+          // Preserve the kernel-assigned port across a health restart. Using
+          // getWebUiPort() here would turn a port-0 deployment back into an
+          // ephemeral bind (and health checks would probe 0).
+          fleet.restartPort = actualServerPort(fleet.server);
           fleet.server.close();
           fleet.server = null;
           fleet.unhealthyStreak = 0;
@@ -1339,7 +1380,9 @@ async function tick(): Promise<void> {
       }
       if (!fleet.server) {
         try {
-          fleet.server = await startServer();
+          fleet.server = await startServer(
+            isBoundPort(fleet.restartPort) ? fleet.restartPort : undefined,
+          );
         } catch {
           fleet.server = null;
         }
@@ -1349,7 +1392,15 @@ async function tick(): Promise<void> {
         if (res.ok) {
           // assertOwner renewed our entry in place (already-owner) or
           // re-claimed it when the owner slot was null (e.g. after a
-          // force-release) — either way we own it.
+          // force-release) — either way we own it. A fresh claim has no
+          // endpoint yet, so publish the live handle as well.
+          if (fleet.server) {
+            await updateWebUiBinding(
+              process.pid,
+              fleet.server.host ?? "127.0.0.1",
+              fleet.server.port,
+            );
+          }
           fleet.isOwner = true;
         } else if (res.reason === "owner-live") {
           // WE LOST OWNERSHIP to a live claim: our renewedAt aged out
@@ -1408,6 +1459,56 @@ async function tick(): Promise<void> {
   }
 }
 
+async function tick(requestedEnabled = false): Promise<void> {
+  // Return the SAME in-flight pass to command handlers. In particular,
+  // `/web-ui on` can await the listen callback and then print the real
+  // ephemeral URL instead of printing configured port 0. A pass can, however,
+  // have read enabled=false before the on command persisted its setting. After
+  // awaiting that pass, verify the requested state and run one fresh pass when
+  // the server still needs to be started. The follow-up bound prevents a bind
+  // failure from turning into an unbounded retry loop.
+  let awaitedInFlight = false;
+  let followedUp = false;
+  for (;;) {
+    const inFlight = fleet.tickPromise;
+    if (inFlight) {
+      awaitedInFlight = true;
+      await inFlight;
+      // The raw tickOnce promise can resolve before the first tick() wrapper's
+      // finally callback runs. It is complete now, so clear only that exact
+      // promise; a newer pass must never be cleared by this waiter.
+      if (fleet.tickPromise === inFlight) fleet.tickPromise = null;
+      // A timer or another command may have queued a newer pass while this
+      // waiter was suspended. Do not report enabled until that pass has also
+      // finished its listen/persist work.
+      if (fleet.tickPromise) {
+        awaitedInFlight = true;
+        continue;
+      }
+    } else {
+      const promise = tickOnce();
+      fleet.tickPromise = promise;
+      try {
+        await promise;
+      } finally {
+        if (fleet.tickPromise === promise) fleet.tickPromise = null;
+      }
+    }
+    if (
+      requestedEnabled &&
+      awaitedInFlight &&
+      !followedUp &&
+      !fleet.shuttingDown &&
+      readWebUiSetting() &&
+      !fleet.server
+    ) {
+      followedUp = true;
+      continue;
+    }
+    return;
+  }
+}
+
 function ensureTick(): void {
   if (fleet.tickTimer) return;
   fleet.tickTimer = setInterval(() => void tick(), TICK_MS);
@@ -1431,6 +1532,7 @@ async function stopAll(releaseOwnership: boolean): Promise<void> {
     fleet.server.close();
     fleet.server = null;
   }
+  fleet.restartPort = null;
   if (fleet.activeRpcMgr) {
     try {
       fleet.activeRpcMgr.close();
@@ -1457,7 +1559,7 @@ async function stopAll(releaseOwnership: boolean): Promise<void> {
  *  The controls resolve pi/ctx LAZILY through fleet.current (the live
  *  session instance), so they stay correct across a same-cwd session
  *  replacement without rebinding. */
-async function startServer(): Promise<WebUiServerHandle> {
+async function startServer(restartPort?: number): Promise<WebUiServerHandle> {
   fleet.activeOwnerControls ??= createOwnerControls(
     () => fleet.current?.pi ?? null,
     () => fleet.current?.retainedCtx ?? null,
@@ -1470,13 +1572,13 @@ async function startServer(): Promise<WebUiServerHandle> {
     // ANOTHER little-coder instance (pid match alone can't see it).
     ownerToken: MY_MEMBER_TOKEN,
   });
-  return startWebUiServer({
-    // The resolved port (WEBUI_PORT env / little_coder.web_ui_port /
-    // default 15151) — the health probes and port-busy messages above
-    // all key off the same getWebUiPort(), so bind, banner, and lsof
-    // hint must all agree.
-    port: getWebUiPort(),
+  const handle = await startWebUiServer({
+    // Initial bind uses the resolved configuration. A health restart passes
+    // the actual bound port explicitly, so port 0 never leaks into restart
+    // or health logic.
+    port: restartPort ?? getWebUiPort(),
     staticDir: WWW_DIR,
+    ownerPid: process.pid,
     ownerControls: fleet.activeOwnerControls,
     rpcMgr: fleet.activeRpcMgr,
     // Arity/`this`-safe wrappers (the server just calls fn(dir)).
@@ -1558,6 +1660,16 @@ async function startServer(): Promise<WebUiServerHandle> {
     // the request's Host header (DNS-rebinding defense).
     getAllowedOrigins: () => getWebUiAllowedOrigins(),
   });
+  // The real server also publishes this itself; doing it here keeps the
+  // contract true for injected/test server handles and for owner re-claims.
+  await updateWebUiBinding(
+    process.pid,
+    handle.host ?? "127.0.0.1",
+    handle.port,
+  );
+  fleet.restartPort = null;
+  fleet.refreshCommands?.();
+  return handle;
 }
 
 /** The 500 ms attached-TUI ops poll (never throws into the interval).
@@ -1795,8 +1907,9 @@ export default function (pi: ExtensionAPI) {
   // Subagents keep the fleet handlers (member registration + cleanup) but
   // register NO commands: a print-mode subagent has no user typing in it,
   // and /web-ui* there would be pure noise.
+  fleet.refreshCommands = null;
   if (!subagent) {
-    registerWebUiCommands(pi, {
+    fleet.refreshCommands = registerWebUiCommands(pi, {
       note,
       tick,
       stopAll,

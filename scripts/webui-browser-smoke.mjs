@@ -78,7 +78,11 @@ const { log, fail, pass, isFailed } = makeHarness("[browser]");
 // `content` is a plain STRING (see fleet-bridge.test.ts — content "hi" renders
 // as text; a block array with a `type: "text"` block would work too, but a
 // string is the minimal shape that reliably renders).
+/** @param {Record<string, any>} o */
 const line = (o) => JSON.stringify(o) + "\n";
+/** @param {unknown} err */
+const errorMessage = (err) =>
+  err instanceof Error ? err.message : String(err);
 
 async function main() {
   // Hard global wall-clock bound (unref'd so it never holds the loop open by
@@ -92,6 +96,19 @@ async function main() {
     );
     process.exit(1);
   });
+
+  // Pin the diagnostic formatter used by both browser flows. In particular,
+  // exercise the non-Error branch in the parent process (Playwright's page
+  // callbacks run in Chromium and do not contribute Node coverage).
+  const expectedError = new Error("expected browser-smoke diagnostic");
+  if (
+    errorMessage(expectedError) !== expectedError.message ||
+    errorMessage("expected string diagnostic") !== "expected string diagnostic"
+  ) {
+    fail("errorMessage did not preserve expected diagnostics");
+  } else {
+    pass("errorMessage handles Error and non-Error diagnostics");
+  }
 
   // Throwaway member cwd + a session JSONL with 3 entries, the last holding
   // the literal text MARKER-ALPHA (a 4th, MARKER-LIVE, is appended live in
@@ -120,14 +137,17 @@ async function main() {
   );
 
   const statePath = join(tmpAgent, "little-coder-webui.json");
+  /** @param {Record<string, any>} doc */
   const writeState = (doc) => writeFileSync(statePath, JSON.stringify(doc));
 
   let dummy = null;
   let browser = null;
   let handleA = null;
   let handleB = null;
-  let dummyPid = 0;
+  let dummyPid;
+  /** @type {string[]} */
   const pageErrors = [];
+  /** @param {import("playwright").Page} page */
   const trackErrors = (page) =>
     page.on("pageerror", (err) =>
       pageErrors.push(String((err && err.message) || err)),
@@ -146,7 +166,10 @@ async function main() {
       stdio: "ignore",
     });
     await waitForSpawn(dummy.proc);
-    dummyPid = dummy.proc.pid;
+    const spawnedPid = dummy.proc.pid;
+    if (spawnedPid === undefined)
+      throw new Error("fleet dummy did not receive a pid");
+    dummyPid = spawnedPid;
     log("fleet member pid=" + dummyPid + " owner pid=" + process.pid);
 
     // Owner = this process; one attached-TUI member = the live dummy, pointing
@@ -177,6 +200,7 @@ async function main() {
     // TABLE ROW — the card is what app.test.ts pins and what clicking
     // opens the tail pane for).
     const memberRow = '.card[data-pid="' + dummyPid + '"]';
+    /** @param {string} marker */
     const entriesHas = (marker) =>
       document.getElementById("entries")?.innerText.includes(marker);
 
@@ -301,7 +325,7 @@ async function main() {
 
     await ctxB.close();
   } catch (err) {
-    fail("unexpected error: " + String((err && err.message) || err));
+    fail("unexpected error: " + errorMessage(err));
   } finally {
     clearTimeout(globalAlarm);
     if (browser) {
@@ -345,7 +369,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  log("FATAL:", String((err && err.message) || err));
+  log("FATAL:", errorMessage(err));
   log("RESULT: FAIL");
   process.exit(1);
 });

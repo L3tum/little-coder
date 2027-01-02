@@ -11,7 +11,8 @@
 //     "v":       1,   // schema version; unknown FUTURE versions are
 //                     // rejected by normalizeState (treated as unusable)
 //     "owner":   { "pid": N, "startedAt": 1794357600000, "claimedAt": "iso",
-//                  "renewedAt"?: N, "token"?: "uuid" } | null,
+//                  "renewedAt"?: N, "token"?: "uuid",
+//                  "host"?: "127.0.0.1"|"0.0.0.0", "port"?: N } | null,
 //     "members": [
 //       { "pid": N, "startedAt": N, "cwd": "/abs", "sessionFile": "…jsonl"|null,
 //         "sessionName": "…"|null, "mode": "tui"|"web-rpc", "parentPid"?: N,
@@ -131,8 +132,8 @@ export function updateWebUiState(mutate, opts) {
 /**
  * Normalize a raw parsed document into the expected shape (defensive: the
  * file may have been hand-edited or left by a crashed writer). Never throws.
- * @param {{v?: number, owner?: {pid?: number, startedAt?: number, claimedAt?: string, renewedAt?: number, token?: string} | null, members?: Array<Record<string, unknown>>} | null} raw
- * @returns {{owner: {pid: number, startedAt: number, claimedAt: string, renewedAt?: number, token?: string} | null, members: Array<Record<string, unknown>>} | null}
+ * @param {{v?: number, owner?: {pid?: number, startedAt?: number, claimedAt?: string, renewedAt?: number, token?: string, host?: string, port?: number} | null, members?: Array<Record<string, unknown>>} | null} raw
+ * @returns {{owner: {pid: number, startedAt: number, claimedAt: string, renewedAt?: number, token?: string, host?: string, port?: number} | null, members: Array<Record<string, unknown>>} | null}
  *   null when the file is missing/malformed/unusable.
  */
 export function normalizeState(raw) {
@@ -152,7 +153,7 @@ export function normalizeState(raw) {
       : ownerRaw.renewedAt === undefined ||
         (typeof ownerRaw.renewedAt === "number" &&
           Date.now() - ownerRaw.renewedAt <= MAX_OWNER_AGE_MS);
-  /** @type {{pid: number, startedAt: number, claimedAt: string, renewedAt?: number, token?: string} | null} */
+  /** @type {{pid: number, startedAt: number, claimedAt: string, renewedAt?: number, token?: string, host?: string, port?: number} | null} */
   const owner =
     ownerRaw &&
     typeof ownerRaw === "object" &&
@@ -177,6 +178,29 @@ export function normalizeState(raw) {
   // comment). Legacy owner entries (pre-token) normalize without one.
   if (owner && ownerRaw && typeof ownerRaw.token === "string") {
     owner.token = ownerRaw.token;
+  }
+  // The listening socket's actual endpoint. In particular, port 0 is a
+  // configuration value only: once listen(0) succeeds, the kernel-assigned
+  // port is what every health probe and displayed URL must use. Keep these
+  // additive fields through normalization so owner renewal/reaping cannot
+  // silently erase them.
+  if (
+    owner &&
+    ownerRaw &&
+    typeof ownerRaw.host === "string" &&
+    ownerRaw.host.length > 0
+  ) {
+    owner.host = ownerRaw.host;
+  }
+  if (
+    owner &&
+    ownerRaw &&
+    typeof ownerRaw.port === "number" &&
+    Number.isInteger(ownerRaw.port) &&
+    ownerRaw.port > 0 &&
+    ownerRaw.port <= 65535
+  ) {
+    owner.port = ownerRaw.port;
   }
   // Bound both the persisted rows and the number of cheap liveness checks
   // performed while the settings lock is held. The input slice also bounds
@@ -220,7 +244,7 @@ export function commitState(doc, state) {
  * Read the state file (no lock, no write). Missing/malformed → null.
  * NOTE: entries are filtered to LIVE pids (display semantics) — do not use
  * this for election decisions (claimOwnerIfWinner re-reads under the lock).
- * @returns {{owner: {pid: number, startedAt: number, claimedAt: string} | null, members: Array<Record<string, unknown>>} | null}
+ * @returns {{owner: {pid: number, startedAt: number, claimedAt: string, host?: string, port?: number} | null, members: Array<Record<string, unknown>>} | null}
  */
 export function readWebUiState() {
   let raw;

@@ -27,11 +27,16 @@ export const ALLOWED_EDGES = [
 
 const EXT_ROOT = ".pi/extensions/";
 
+/** @param {string} filename */
 function normalizeFilename(filename) {
   return filename.replace(/\\/g, "/");
 }
 
-/** Path relative to .pi/extensions/, or null outside that root. */
+/**
+ * Path relative to .pi/extensions/, or null outside that root.
+ * @param {string} filename
+ * @returns {string | null}
+ */
 function extensionRelativePath(filename) {
   if (!filename) return null;
   const norm = normalizeFilename(filename);
@@ -40,7 +45,11 @@ function extensionRelativePath(filename) {
   return norm.slice(idx + EXT_ROOT.length);
 }
 
-/** Extension name owning `filename` ("_shared" counts as an owner), or null. */
+/**
+ * Extension name owning `filename` ("_shared" counts as an owner), or null.
+ * @param {string} filename
+ * @returns {string | null}
+ */
 function ownerOf(filename) {
   const rest = extensionRelativePath(filename);
   if (rest === null) return null;
@@ -49,12 +58,17 @@ function ownerOf(filename) {
   return slash === -1 ? null : rest.slice(0, slash);
 }
 
-/** Lexical (no fs) resolution of a relative specifier to a repo-relative path. */
+/**
+ * Lexical (no fs) resolution of a relative specifier to a repo-relative path.
+ * @param {string} filename
+ * @param {string} spec
+ */
 function resolveSpec(filename, spec) {
   const norm = normalizeFilename(filename);
   const base = norm.slice(0, norm.lastIndexOf("/") + 1);
   let joined = base + spec;
   // Collapse "../" / "./" segments lexically.
+  /** @type {string[]} */
   const out = [];
   for (const seg of joined.split("/")) {
     if (seg === "." || seg === "") continue;
@@ -65,7 +79,12 @@ function resolveSpec(filename, spec) {
   return { joined, base };
 }
 
-/** Extension directory a relative specifier targets, or null. */
+/**
+ * Extension directory a relative specifier targets, or null.
+ * @param {string} filename
+ * @param {string} spec
+ * @returns {string | null}
+ */
 function targetOf(filename, spec) {
   if (!spec.startsWith("./") && !spec.startsWith("../")) return null;
   const { joined } = resolveSpec(filename, spec);
@@ -76,7 +95,10 @@ function targetOf(filename, spec) {
   return slash === -1 ? null : rest.slice(0, slash);
 }
 
-/** True for test sources, which may reach across the boundary on purpose. */
+/**
+ * True for test sources, which may reach across the boundary on purpose.
+ * @param {string} filename
+ */
 function isTestFile(filename) {
   const norm = normalizeFilename(filename);
   return /\.test\.[cm]?[jt]sx?$/.test(norm) || norm.includes("/__tests__/");
@@ -86,6 +108,12 @@ function isTestFile(filename) {
  * True when this exact importer/specifier pair is allowed. Canonical
  * ALLOWED_EDGES entries use the exact edge form; path fragments remain
  * supported for callers of the standalone rule's legacy `allow` option.
+ */
+/**
+ * @param {string} filename
+ * @param {string} spec
+ * @param {string} joined
+ * @param {string[] | undefined} allow
  */
 function isAllowed(filename, spec, joined, allow) {
   const relative = extensionRelativePath(filename);
@@ -101,6 +129,11 @@ function isAllowed(filename, spec, joined, allow) {
   });
 }
 
+/**
+ * @param {"cross" | "upward"} direction
+ * @param {any} [optsSchema] ESLint's dynamically shaped rule schema.
+ * @returns {import("eslint").Rule.RuleModule}
+ */
 function makeRule(direction, optsSchema) {
   return {
     meta: {
@@ -128,11 +161,18 @@ function makeRule(direction, optsSchema) {
     },
     create(context) {
       const options = context.options[0] ?? {};
-      const filename = context.filename ?? context.getFilename();
+      const legacyContext = /** @type {{getFilename?: () => string}} */ (
+        context
+      );
+      const filename = context.filename ?? legacyContext.getFilename?.() ?? "";
       const owner = ownerOf(filename);
       if (owner === null || isTestFile(filename)) return {};
       const allow = options.allow ?? ALLOWED_EDGES;
 
+      /**
+       * @param {import("eslint").Rule.Node} node
+       * @param {unknown} source
+       */
       const check = (node, source) => {
         if (typeof source !== "string") return;
         const target = targetOf(filename, source);
@@ -178,6 +218,7 @@ function makeRule(direction, optsSchema) {
           ),
         CallExpression: (node) => {
           if (
+            node.callee.type === "Identifier" &&
             node.callee.name === "require" &&
             node.arguments[0]?.type === "Literal"
           )

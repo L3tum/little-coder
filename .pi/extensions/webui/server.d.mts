@@ -35,6 +35,7 @@ export const DEFAULT_FLEET_POLL_MS: number;
  * current bind.
  */
 export interface WebUiServerHandle {
+  /** Actual bound port; for a port-0 listen this is the kernel-assigned port. */
   port: number;
   /** Current bind host: `"127.0.0.1"` (loopback) or `"0.0.0.0"` (LAN). */
   host: string;

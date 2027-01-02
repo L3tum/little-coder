@@ -38,6 +38,10 @@ export interface WebUiOwnerEntry {
    * claiming process and re-stamped on the pid-recycling takeover path.
    */
   token?: string;
+  /** Actual bound host, published after a successful listen. */
+  host?: string;
+  /** Actual kernel-assigned port (never the configured ephemeral value 0). */
+  port?: number;
 }
 
 /** One op queued for a member by the owner (ops queue, §3.4a of the plan). */

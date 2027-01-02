@@ -420,7 +420,7 @@ Use bash to find files: find src -name "*.ts" -type f`,
         signal,
         onUpdate: _onUpdate,
         ctx,
-      } = normalizeExecuteArgs(onUpdateArg, ctxArg, signalArg);
+      } = normalizeExecuteArgs(signalArg, onUpdateArg, ctxArg);
       if (signal?.aborted) return cancelledToolResult();
       const manager = getOrCreateManager(ctx.cwd);
       // Normally the tool_call hook above has already approved this exact

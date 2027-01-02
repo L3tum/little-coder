@@ -10,5 +10,9 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "include": [".pi/extensions/**/*.ts", "scripts/**/*.test.ts"]
+  "include": [
+    "vitest.config.ts",
+    ".pi/extensions/**/*.ts",
+    "scripts/**/*.test.ts"
+  ]
 }

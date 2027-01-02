@@ -11,10 +11,16 @@ const SCRIPT = fileURLToPath(
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const METRICS = ["lines", "statements", "branches", "functions"];
 
+/** @param {number} pct */
 function metricSet(pct) {
   return Object.fromEntries(METRICS.map((metric) => [metric, { pct }]));
 }
 
+/**
+ * @param {number} totalPct
+ * @param {number} filePct
+ * @param {string | null} [key]
+ */
 function makeSummary(totalPct, filePct, key = "critical.ts") {
   return {
     total: metricSet(totalPct),
@@ -22,6 +28,7 @@ function makeSummary(totalPct, filePct, key = "critical.ts") {
   };
 }
 
+/** @param {number} [fileFloor] */
 function makeBaseline(fileFloor = 80) {
   return {
     lines: 50,
@@ -37,9 +44,12 @@ function makeBaseline(fileFloor = 80) {
   };
 }
 
-let directory;
-let summaryPath;
-let baselinePath;
+/** @type {string} */
+let directory = "";
+/** @type {string} */
+let summaryPath = "";
+/** @type {string} */
+let baselinePath = "";
 
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), "coverage-ratchet-test-"));
@@ -51,6 +61,11 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
+/**
+ * @param {any} summary
+ * @param {any} baseline
+ * @param {string[]} [extraArgs]
+ */
 function run(summary, baseline, extraArgs = []) {
   writeFileSync(summaryPath, JSON.stringify(summary));
   writeFileSync(baselinePath, JSON.stringify(baseline));

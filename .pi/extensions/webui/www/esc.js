@@ -7,6 +7,11 @@
 // Pure string replacement (no DOM): deterministic under node, and escaping
 // `"`/`'` makes esc() safe in attribute context (value="${esc(x)}") — a dir
 // name containing `"` is legal on Linux and would otherwise break out.
+/**
+ * Escape text for HTML text and quoted-attribute contexts.
+ * @param {*} s value to stringify; nullish values become an empty string
+ * @returns {string}
+ */
 function esc(s) {
   const t = s === null || s === undefined ? "" : String(s);
   return t

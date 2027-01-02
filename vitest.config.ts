@@ -2,6 +2,11 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
+    setupFiles: ["./scripts/test-setup.ts"],
+    // Setup cleanup must run after suite afterEach/afterAll hooks. Vitest's
+    // resolved default is already stack; make that ordering explicit so the
+    // HOME and timer guarantees do not depend on a future default change.
+    sequence: { hooks: "stack" },
     include: [
       ".pi/extensions/**/*.test.ts",
       ".pi/extensions/**/*.test.mjs",
@@ -37,6 +42,20 @@ export default defineConfig({
         "**/*.d.ts",
         "**/*.d.mts",
         "**/*.d.cts",
+        // Standalone E2E drivers and spawn-only launcher entry points run in
+        // separate Node processes. Vitest's in-process summary cannot attribute
+        // their child coverage, so keep their zero entries out of this summary.
+        // `npm run test:coverage:e2e` instruments the same hermetic E2E matrix
+        // with c8/NODE_V8_COVERAGE and writes coverage/e2e/coverage-summary.json;
+        // scripts/coverage-ratchet.mjs gates that summary separately.
+        "scripts/**/*-e2e.mjs",
+        "scripts/webui-browser-smoke.mjs",
+        "scripts/webui-failover.mjs",
+        "scripts/_lib/webui-e2e.mjs",
+        "scripts/coverage-ratchet.mjs",
+        "bin/little-coder.mjs",
+        "bin/little-coder-bolt.mjs",
+        "bin/launcher-internal.mjs",
         // Bun-only preload for the vendored Plannotator tests; it is not
         // part of the Vitest coverage run.
         "scripts/coverage-plannotator-preload.mjs",

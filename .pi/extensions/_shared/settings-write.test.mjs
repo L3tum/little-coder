@@ -21,6 +21,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// @ts-expect-error -- proper-lockfile does not ship TypeScript declarations.
 import lockfile from "proper-lockfile";
 import {
   acquireSettingsLock,
@@ -28,6 +29,7 @@ import {
   updateSettingsFile,
 } from "./settings-write.mjs";
 
+/** @param {string} name @returns {string} */
 function mkTmp(name) {
   return mkdtempSync(join(tmpdir(), `sw-${name}-`));
 }
@@ -274,7 +276,9 @@ describe("settings-write.mjs (shared locked atomic writer)", () => {
       );
       expect(res.ok).toBe(true);
       expect(res.repaired).toMatch(/malformed JSON/);
-      const saved = JSON.parse(readFileSync(path, "utf-8"));
+      const saved = /** @type {{slots: Array<{slotId: string}>}} */ (
+        JSON.parse(readFileSync(path, "utf-8"))
+      );
       expect(saved.slots.map((slot) => slot.slotId)).toEqual(["live", "new"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -497,7 +501,9 @@ describe("settings-write.mjs (shared locked atomic writer)", () => {
     // properties of undefined (reading 'updateTimeout')` from the unref'd
     // setTimeout, killing pi with an uncaughtException.
     const root = mkTmp("w7");
+    /** @type {Error[]} */
     const caught = [];
+    /** @param {Error} err */
     const onUncaught = (err) => caught.push(err);
     process.on("uncaughtException", onUncaught);
     try {
@@ -507,6 +513,7 @@ describe("settings-write.mjs (shared locked atomic writer)", () => {
       // refresh interval to its own 1000 ms floor, so an orphaned refresh
       // timer fires inside the wait budget below.
       const opts = { staleMs: 2000, maxRetries: 50, retryDelayMs: 5 };
+      /** @param {number} ms @returns {Promise<void>} */
       const hold = (ms) => new Promise((r) => setTimeout(r, ms));
       // Both RMWs hold the lock long enough (40 ms) that BOTH locks are
       // held concurrently in this process — the overlap that clobbered the
@@ -550,7 +557,9 @@ describe("settings-write.mjs (shared locked atomic writer)", () => {
   it("W8: a reaped sidecar mid-hold does not throw (no-op onCompromised absorbs ECOMPROMISED)", async () => {
     const root = mkTmp("w8");
     const f = join(root, "settings.json");
+    /** @type {Error[]} */
     const caught = [];
+    /** @param {Error} err */
     const onUncaught = (err) => caught.push(err);
     process.on("uncaughtException", onUncaught);
     try {
@@ -574,6 +583,7 @@ describe("settings-write.mjs (shared locked atomic writer)", () => {
       // settles with the library's ERELEASED marker instead of throwing
       // an uncaughtException; updateSettingsFile's best-effort finally
       // already absorbs exactly that. Production RMWs never see a throw.
+      /** @type {{code?: string} | undefined} */
       let releaseErr;
       try {
         await release();

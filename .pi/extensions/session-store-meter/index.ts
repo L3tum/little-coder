@@ -293,7 +293,7 @@ export default function (pi: ExtensionAPI): void {
       if (!ctx.hasUI) return;
 
       const memoryUsage = process.memoryUsage();
-      let heapLimit = 0;
+      let heapLimit: number;
       try {
         heapLimit = getHeapStatistics().heap_size_limit;
       } catch {

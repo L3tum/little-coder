@@ -58,7 +58,7 @@ export function subagentParentPid() {
     if (process.platform !== "linux") {
       memo = null;
     } else {
-      let ppid = null;
+      let ppid;
       try {
         ppid = parseStatPpid(
           readFileSync(join("/proc", String(process.ppid), "stat"), "utf-8"),

@@ -58,6 +58,7 @@ afterAll(() => {
   rmSync(testPkgRoot, { recursive: true, force: true });
 });
 
+/** @param {string} path */
 function writeRuntimeProbe(path) {
   writeFileSync(
     path,
@@ -83,6 +84,10 @@ process.stdout.write(${JSON.stringify(PROBE_PREFIX)} + JSON.stringify(report) + 
   );
 }
 
+/**
+ * @param {string} path
+ * @param {string} probePath
+ */
 function writeBoltWrapper(path, probePath) {
   writeFileSync(
     path,
@@ -143,14 +148,22 @@ function launch(
   });
 }
 
+/**
+ * @param {import("node:child_process").SpawnSyncReturns<string>} result
+ * @returns {{tracked: number, execArgv: string[], capEnv: string | null, agentDir: string, agentDirEnv: string | null}}
+ */
 function readProbe(result) {
   const line = `${result.stdout}\n${result.stderr}`
     .split("\n")
     .find((value) => value.startsWith(PROBE_PREFIX));
   expect(line, "runtime probe did not report").toBeDefined();
-  return JSON.parse(line.slice(PROBE_PREFIX.length));
+  if (line === undefined) throw new Error("runtime probe did not report");
+  return /** @type {ReturnType<typeof readProbe>} */ (
+    JSON.parse(line.slice(PROBE_PREFIX.length))
+  );
 }
 
+/** @param {string} agentDir */
 function readSettings(agentDir) {
   return JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"));
 }

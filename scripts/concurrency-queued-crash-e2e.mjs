@@ -98,6 +98,10 @@ writeFileSync(
   }),
 );
 
+/** @typedef {{ id: string, pid?: number, prompt?: string, sessionFile?: string | null }} OutboxEntry */
+/** @typedef {{ id?: number, type?: string, success?: boolean, data?: any, error?: unknown }} RpcResponse */
+
+/** @returns {OutboxEntry[]} */
 function readOutbox() {
   try {
     const doc = JSON.parse(readFileSync(OUTBOX, "utf8"));
@@ -144,7 +148,9 @@ const child = spawn(
 let buf = "";
 let childExited = false;
 let stderrTail = "";
+/** @type {Map<number, RpcResponse>} */
 const responses = new Map(); // id → response object
+/** @type {Map<number, (response: RpcResponse) => void>} */
 const responseWaiters = new Map(); // id → (o) => void
 
 child.stdout.on("data", (d) => {
@@ -178,11 +184,13 @@ child.on("exit", () => {
 });
 
 let nextId = 0;
+/** @param {string} type @param {Record<string, unknown>} [payload] */
 function send(type, payload = {}) {
   const id = ++nextId;
   child.stdin.write(JSON.stringify({ type, id, ...payload }) + "\n");
   return id;
 }
+/** @param {number} id @param {number} timeoutMs @returns {Promise<RpcResponse>} */
 function waitForResponse(id, timeoutMs) {
   return new Promise((res, rej) => {
     const r = responses.get(id);
@@ -210,6 +218,7 @@ function cleanup() {
   } catch {}
   rmSync(tmp, { recursive: true, force: true });
 }
+/** @param {string} msg @returns {never} */
 function fail(msg) {
   console.error(`\nFAIL: ${msg}`);
   try {
@@ -229,16 +238,16 @@ try {
   send("prompt", { message: PROMPT });
 
   // ── Q1: the prompt is DURABLE while it waits (on disk, pre-persist) ──
-  /** @type {any} */
-  let entry;
+  /** @type {OutboxEntry | undefined} */
+  let entryMaybe;
   const t0 = Date.now();
   await until(
     "queued outbox entry",
     () => {
-      entry = readOutbox().find(
+      entryMaybe = readOutbox().find(
         (e) => e.pid === child.pid && e.prompt === PROMPT,
       );
-      if (entry) return true;
+      if (entryMaybe) return true;
       if (childExited)
         fail("pi process exited while waiting for the outbox entry");
       if (Date.now() - t0 > OUTBOX_TIMEOUT_MS)
@@ -251,6 +260,7 @@ try {
     },
     { timeoutMs: OUTBOX_TIMEOUT_MS, intervalMs: 250 },
   );
+  const entry = entryMaybe;
   if (!entry) throw new Error("Q1 FAIL: outbox entry was not recorded");
   console.log(
     `  outbox entry on disk while queued: id=${entry.id} sessionFile=${entry.sessionFile ?? "(null)"}`,
@@ -300,7 +310,9 @@ try {
   // ── Q2: the CRASH — the durable record outlives the process ─────────
   console.log("crashing the queued process (kill -9)");
   child.kill("SIGKILL");
-  await new Promise((res) => (childExited ? res() : child.on("exit", res)));
+  await /** @type {Promise<void>} */ (
+    new Promise((res) => (childExited ? res() : child.on("exit", res)))
+  );
   // Reaped now (the 'exit' handler ran) — kill -0 reports the pid as dead.
   await sleep(300);
   const afterCrash = readOutbox().find((e) => e.id === entry.id);

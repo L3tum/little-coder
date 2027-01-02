@@ -59,22 +59,84 @@ import {
 import { generateHTML } from "./report-html.ts";
 import { generateMarkdown } from "./report-markdown.ts";
 import { startReportServer } from "./server.ts";
+import { ConcurrencyLimiter, mapWithConcurrency } from "./concurrency.ts";
 import {
   buildSessionMeta,
   formatTranscript,
   isMetaSession,
+  MAX_SESSION_ENTRIES,
+  readSessionEntriesBounded,
 } from "./sessions.ts";
 import { aggregateData } from "./stats.ts";
 import { computeTemporalData } from "./temporal.ts";
+import { transcriptChunks } from "./transcript.ts";
 import type { AnyEntry, SessionFacets, SessionMeta } from "./types.ts";
 
 const execFile = promisify(execFileCb);
 
-const MAX_SESSIONS_TO_LOAD = 200;
-const MAX_FACET_EXTRACTIONS = 50;
-const FACET_CONCURRENCY = 50;
-const META_BATCH_SIZE = 50;
-const LOAD_BATCH_SIZE = 10;
+/** Total session metadata/materialization budget for one report. */
+export const MAX_SESSIONS_TO_LOAD = 200;
+export const MAX_FACET_EXTRACTIONS = 50;
+export const FACET_CONCURRENCY = 4;
+export const LOAD_CONCURRENCY = 4;
+export const CACHE_CONCURRENCY = 10;
+export const INSIGHT_CONCURRENCY = 4;
+export const TRANSCRIPT_CHUNK_CONCURRENCY = 2;
+export const MAX_INSIGHT_SECTIONS = 16;
+
+const transcriptRequestLimiter = new ConcurrencyLimiter(
+  TRANSCRIPT_CHUNK_CONCURRENCY,
+);
+
+interface SessionInfoLike {
+  id: string;
+  path: string;
+  cwd: string;
+  created: Date;
+  modified: Date;
+}
+
+/** Select recent, unique sessions before reading any cache or session file. */
+export function selectSessionInfos<T extends SessionInfoLike>(
+  infos: readonly T[],
+  currentSessionId: string,
+  sinceDays = 0,
+  limit = MAX_SESSIONS_TO_LOAD,
+): T[] {
+  const seen = new Set<string>();
+  const cutoff = sinceDays > 0 ? Date.now() - sinceDays * 86400000 : 0;
+  return infos
+    .filter((info) => {
+      if (!info || seen.has(info.id) || info.id === currentSessionId)
+        return false;
+      if (cutoff && new Date(info.created).getTime() < cutoff) return false;
+      seen.add(info.id);
+      return true;
+    })
+    .sort(
+      (a, b) => new Date(b.modified).getTime() - new Date(a.modified).getTime(),
+    )
+    .slice(0, Math.max(0, Math.floor(limit)));
+}
+
+/** Prefer the bounded JSONL reader; retain SessionManager as a compatibility
+ * fallback for mocked or non-file session managers. */
+async function readSessionEntriesAt(sessionPath: string): Promise<AnyEntry[]> {
+  try {
+    return await readSessionEntriesBounded(sessionPath);
+  } catch {
+    const sm = await SessionManager.open(sessionPath);
+    // The fallback is only for non-file/mock session managers. Keep the
+    // same materialization bound as the JSONL reader and favor recent entries.
+    return (sm.getEntries() as unknown as AnyEntry[]).slice(
+      -MAX_SESSION_ENTRIES,
+    );
+  }
+}
+
+async function readSessionEntries(info: SessionInfoLike): Promise<AnyEntry[]> {
+  return readSessionEntriesAt(info.path);
+}
 
 async function callModel(
   ctx: ExtensionCommandContext,
@@ -141,78 +203,62 @@ async function runInsights(
     "  Phase 1/5: Scanning session files...",
   ]);
 
-  let allInfos = await SessionManager.listAll();
-
-  // Filter current session and meta-sessions by ID
-  allInfos = allInfos.filter((info) => info.id !== currentSessionId);
+  const listedInfos = await SessionManager.listAll();
+  // listAll() is only a metadata index. Never let its full result drive an
+  // unbounded cache/materialization phase: select the recent unique window
+  // before reading caches or opening session files.
+  const allInfos = selectSessionInfos(listedInfos, currentSessionId, sinceDays);
 
   ctx.ui.setWidget("insights", [
     "",
     "  📊 Pi Insights",
     "  ─────────────────────────────────",
-    `  Phase 1/5 done — found ${allInfos.length} sessions`,
+    `  Phase 1/5 done — found ${listedInfos.length} sessions (using ${allInfos.length})`,
     "  Phase 2/5: Extracting session stats...",
   ]);
 
   // ── Phase 2: Session Metadata ────────────────────────────────────────────────
   const metas: SessionMeta[] = [];
-
-  // Load cached metas first (batch)
   const cachedMetaIds = new Set<string>();
-  for (let i = 0; i < allInfos.length; i += META_BATCH_SIZE) {
-    const batch = allInfos.slice(i, i + META_BATCH_SIZE);
-    const results = await Promise.all(
-      batch.map((info) => loadCachedMeta(info.id)),
-    );
-    for (let j = 0; j < batch.length; j++) {
-      const cached = results[j];
-      if (cached) {
-        cachedMetaIds.add(batch[j]!.id);
-        metas.push(cached);
-      }
+  const cachedMetas = await mapWithConcurrency(
+    allInfos,
+    CACHE_CONCURRENCY,
+    (info) => loadCachedMeta(info.id),
+  );
+  for (let i = 0; i < allInfos.length; i++) {
+    const cached = cachedMetas[i];
+    if (cached) {
+      cachedMetaIds.add(allInfos[i]!.id);
+      metas.push(cached);
     }
   }
 
-  // Parse uncached sessions (up to MAX_SESSIONS_TO_LOAD)
-  const uncached = allInfos.filter((info) => !cachedMetaIds.has(info.id));
-  const toLoad = uncached.slice(0, MAX_SESSIONS_TO_LOAD);
-
+  const toLoad = allInfos.filter((info) => !cachedMetaIds.has(info.id));
   let loadedCount = 0;
-  for (let i = 0; i < toLoad.length; i += LOAD_BATCH_SIZE) {
-    const batch = toLoad.slice(i, i + LOAD_BATCH_SIZE);
-    await Promise.all(
-      batch.map(async (info) => {
-        try {
-          const sm = await SessionManager.open(info.path);
-          const entries = sm.getEntries() as unknown as AnyEntry[];
-
-          if (isMetaSession(entries)) return;
-
-          const meta = buildSessionMeta(
-            {
-              id: info.id,
-              path: info.path,
-              cwd: info.cwd,
-              created: info.created,
-              modified: info.modified,
-            },
-            entries,
-          );
-          await saveMeta(meta);
-          metas.push(meta);
-        } catch {
-          // Skip sessions that fail to load
-        }
+  const loadedMetas = await mapWithConcurrency(
+    toLoad,
+    LOAD_CONCURRENCY,
+    async (info) => {
+      try {
+        const entries = await readSessionEntries(info);
+        if (isMetaSession(entries)) return null;
+        const meta = buildSessionMeta(info, entries);
+        await saveMeta(meta);
+        return meta;
+      } catch {
+        return null; // Skip sessions that fail to load.
+      } finally {
         loadedCount++;
-      }),
-    );
-    ctx.ui.setWidget("insights", [
-      "",
-      "  📊 Pi Insights",
-      "  ─────────────────────────────────",
-      `  Phase 2/5: Loaded ${cachedMetaIds.size} cached, ${loadedCount}/${toLoad.length} new`,
-    ]);
-  }
+        ctx.ui.setWidget("insights", [
+          "",
+          "  📊 Pi Insights",
+          "  ─────────────────────────────────",
+          `  Phase 2/5: Loaded ${cachedMetaIds.size} cached, ${loadedCount}/${toLoad.length} new`,
+        ]);
+      }
+    },
+  );
+  for (const meta of loadedMetas) if (meta) metas.push(meta);
 
   // Filter substantive sessions (≥2 user messages, ≥1 min)
   const substantive = metas
@@ -234,15 +280,15 @@ async function runInsights(
   // ── Phase 3: Facet Extraction ─────────────────────────────────────────────────
   const facetsMap = new Map<string, SessionFacets>();
 
-  // Load cached facets
-  for (const meta of substantive) {
+  // Load cached facets through the same bounded worker pool as other I/O.
+  await mapWithConcurrency(substantive, CACHE_CONCURRENCY, async (meta) => {
     if (refresh) {
       await deleteCachedFacets(meta.session_id);
     } else {
       const cached = await loadCachedFacets(meta.session_id);
       if (cached) facetsMap.set(meta.session_id, cached);
     }
-  }
+  });
 
   // Extract new facets
   const needsFacets = substantive
@@ -251,32 +297,28 @@ async function runInsights(
 
   if (needsFacets.length > 0) {
     let facetsDone = 0;
-    for (let i = 0; i < needsFacets.length; i += FACET_CONCURRENCY) {
-      const batch = needsFacets.slice(i, i + FACET_CONCURRENCY);
-      await Promise.all(
-        batch.map(async (meta) => {
-          try {
-            const sm = await SessionManager.open(meta.session_path);
-            const entries = sm.getEntries() as unknown as AnyEntry[];
-            let transcript = formatTranscript(entries, meta);
+    await mapWithConcurrency(needsFacets, FACET_CONCURRENCY, async (meta) => {
+      try {
+        const entries = await readSessionEntriesAt(meta.session_path);
+        let transcript = formatTranscript(entries, meta);
 
-            // Summarize long transcripts
-            if (transcript.length > 30_000) {
-              const CHUNK = 25_000;
-              const chunks: string[] = [];
-              for (let ci = 0; ci < transcript.length; ci += CHUNK)
-                chunks.push(transcript.slice(ci, ci + CHUNK));
-              const summaries = await Promise.all(
-                chunks.map((ch) =>
-                  callModel(ctx, CHUNK_SUMMARIZE_PROMPT + ch, 500).catch(() =>
-                    ch.slice(0, 2000),
-                  ),
+        // Summarize long transcripts
+        if (transcript.length > 30_000) {
+          const chunks = transcriptChunks(transcript);
+          const summaries = await mapWithConcurrency(
+            chunks,
+            TRANSCRIPT_CHUNK_CONCURRENCY,
+            (ch) =>
+              transcriptRequestLimiter.run(() =>
+                callModel(ctx, CHUNK_SUMMARIZE_PROMPT + ch, 500).catch(() =>
+                  ch.slice(0, 2000),
                 ),
-              );
-              transcript = `Session: ${meta.session_id.slice(0, 8)}\nDate: ${meta.start_time}\nProject: ${meta.project_path}\n[Long session - summarized]\n\n${summaries.join("\n\n---\n\n")}`;
-            }
+              ),
+          );
+          transcript = `Session: ${meta.session_id.slice(0, 8)}\nDate: ${meta.start_time}\nProject: ${meta.project_path}\n[Long session - summarized]\n\n${summaries.join("\n\n---\n\n")}`;
+        }
 
-            const prompt = `${FACET_EXTRACT_PROMPT}${transcript}
+        const prompt = `${FACET_EXTRACT_PROMPT}${transcript}
 
 RESPOND WITH ONLY A VALID JSON OBJECT:
 {
@@ -293,29 +335,27 @@ RESPOND WITH ONLY A VALID JSON OBJECT:
   "user_instructions_to_assistant": ["instruction1", "instruction2"]
 }`;
 
-            const text = await callModel(ctx, prompt, 4096);
-            const parsed = parseJsonFromResponse(text) as SessionFacets | null;
-            if (parsed?.brief_summary) {
-              const facets: SessionFacets = {
-                ...parsed,
-                session_id: meta.session_id,
-              };
-              await saveFacets(facets);
-              facetsMap.set(meta.session_id, facets);
-            }
-          } catch {
-            // Skip failed extractions
-          }
-          facetsDone++;
-          ctx.ui.setWidget("insights", [
-            "",
-            "  📊 Pi Insights",
-            "  ─────────────────────────────────",
-            `  Phase 3/5: Facets ${facetsDone}/${needsFacets.length}...`,
-          ]);
-        }),
-      );
-    }
+        const text = await callModel(ctx, prompt, 4096);
+        const parsed = parseJsonFromResponse(text) as SessionFacets | null;
+        if (parsed?.brief_summary) {
+          const facets: SessionFacets = {
+            ...parsed,
+            session_id: meta.session_id,
+          };
+          await saveFacets(facets);
+          facetsMap.set(meta.session_id, facets);
+        }
+      } catch {
+        // Skip failed extractions
+      }
+      facetsDone++;
+      ctx.ui.setWidget("insights", [
+        "",
+        "  📊 Pi Insights",
+        "  ─────────────────────────────────",
+        `  Phase 3/5: Facets ${facetsDone}/${needsFacets.length}...`,
+      ]);
+    });
   }
 
   // Post-facet filter: remove sessions where only goal is warmup_minimal
@@ -343,30 +383,28 @@ RESPOND WITH ONLY A VALID JSON OBJECT:
   const dataBlock = buildSharedDataBlock(agg, temporal, userCtx);
   const sectionPrompts = buildSectionPrompts(dataBlock, temporal, userCtx);
 
-  const sectionKeys = Object.keys(sectionPrompts) as Array<
-    keyof typeof sectionPrompts
-  >;
+  const sectionKeys = (
+    Object.keys(sectionPrompts) as Array<keyof typeof sectionPrompts>
+  ).slice(0, MAX_INSIGHT_SECTIONS);
   const sectionResults: Record<string, unknown> = {};
   let sectionsDone = 0;
 
-  await Promise.all(
-    sectionKeys.map(async (key) => {
-      try {
-        const text = await callModel(ctx, sectionPrompts[key], 8192);
-        const parsed = parseJsonFromResponse(text);
-        if (parsed) sectionResults[key] = parsed;
-      } catch {
-        // Section failed — continue without it
-      }
-      sectionsDone++;
-      ctx.ui.setWidget("insights", [
-        "",
-        "  📊 Pi Insights",
-        "  ─────────────────────────────────",
-        `  Phase 4/5: Insights ${sectionsDone}/${sectionKeys.length}...`,
-      ]);
-    }),
-  );
+  await mapWithConcurrency(sectionKeys, INSIGHT_CONCURRENCY, async (key) => {
+    try {
+      const text = await callModel(ctx, sectionPrompts[key], 8192);
+      const parsed = parseJsonFromResponse(text);
+      if (parsed) sectionResults[key] = parsed;
+    } catch {
+      // Section failed — continue without it
+    }
+    sectionsDone++;
+    ctx.ui.setWidget("insights", [
+      "",
+      "  📊 Pi Insights",
+      "  ─────────────────────────────────",
+      `  Phase 4/5: Insights ${sectionsDone}/${sectionKeys.length}...`,
+    ]);
+  });
 
   // Synthesis (At a Glance)
   ctx.ui.setWidget("insights", [
@@ -376,7 +414,7 @@ RESPOND WITH ONLY A VALID JSON OBJECT:
     "  Phase 4/5: Synthesis...",
   ]);
 
-  let synthesis: Record<string, string> = {};
+  let synthesis: Record<string, string>;
   try {
     const synthText = await callModel(
       ctx,
@@ -409,14 +447,9 @@ RESPOND WITH ONLY A VALID JSON OBJECT:
   if (formatMd) {
     const md = generateMarkdown(agg, sectionResults, synthesis, temporal);
     await writeFile(REPORT_MD_PATH, md, { encoding: "utf-8" });
-    ctx.ui.setStatus("insights", "");
-    ctx.ui.setWidget("insights", undefined);
     ctx.ui.notify(`✅ Markdown report saved: ${REPORT_MD_PATH}`, "info");
     return;
   }
-
-  ctx.ui.setStatus("insights", "");
-  ctx.ui.setWidget("insights", undefined);
 
   const reportUrl = await startReportServer();
   ctx.ui.notify(`✅ Report saved: ${REPORT_PATH}`, "info");
@@ -438,9 +471,12 @@ export default function (pi: ExtensionAPI) {
       try {
         await runInsights(args ?? "", ctx);
       } catch (err) {
+        ctx.ui.notify(`Insights failed: ${(err as Error).message}`, "error");
+      } finally {
+        // Every exit path (including a missing model or a rendering failure)
+        // releases the command's transient status and widget.
         ctx.ui.setStatus("insights", "");
         ctx.ui.setWidget("insights", undefined);
-        ctx.ui.notify(`Insights failed: ${(err as Error).message}`, "error");
       }
     },
   });

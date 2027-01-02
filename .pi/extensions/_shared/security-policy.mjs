@@ -461,7 +461,7 @@ function normalizeExactCommand(command) {
 export function loadSecurityViews(cwd, sessionId) {
   let resolved = null;
   let trusted = false;
-  let session = null;
+  let session;
   try {
     resolved = resolveLittleCoderSettings(cwd);
     trusted = isProjectTrustedFailClosed(cwd, resolved.defaultProjectTrust);

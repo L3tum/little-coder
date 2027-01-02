@@ -1,14 +1,29 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
   __getEvidenceBridgeState,
+  __getEvidenceDurableStore,
   __getEvidenceStore,
+  __setEvidenceDurableAdapter,
+  appendEvidenceEntry,
   evidenceBridgeSignature,
   evidenceBucket,
+  getEvidenceEntries,
+  getEvidenceEntry,
   getLastEvidenceBridgeAnnouncement,
   getSessionStore,
+  releaseSessionStore,
   resetSessionStore,
   setLastEvidenceBridgeAnnouncement,
   SNIPPET_CAP,
+  EVIDENCE_BRIDGE_SESSION_CAP,
+  EVIDENCE_DURABLE_CAP,
+  EVIDENCE_DURABLE_SESSION_CAP,
+  EVIDENCE_MEMORY_CAP,
+  EVIDENCE_NOTE_CAP,
+  EVIDENCE_SESSION_CAP,
+  EVIDENCE_SNIPPET_STORAGE_CAP,
+  EVIDENCE_SOURCE_CAP,
+  type EvidenceDurableAdapter,
   type EvidenceEntry,
 } from "./evidence-store.ts";
 
@@ -362,5 +377,180 @@ describe("bridge state: shared across TWO separate jiti module instances", () =>
     // Eviction through one instance clears the other's dedup too.
     A.resetSessionStore(SID);
     expect(B.getLastEvidenceBridgeAnnouncement(SID)).toBeUndefined();
+  });
+});
+
+describe("evidence store: bounded recent window + durable overflow", () => {
+  const adapterGlobalKey = "__littleCoderEvidenceDurableAdapter";
+
+  function memoryAdapter(): {
+    adapter: EvidenceDurableAdapter;
+    files: Map<string, EvidenceEntry[]>;
+  } {
+    const files = new Map<string, EvidenceEntry[]>();
+    return {
+      files,
+      adapter: {
+        load: (sessionId) =>
+          files.get(sessionId)?.map((entry) => ({ ...entry })),
+        save: (sessionId, entries) => {
+          files.set(
+            sessionId,
+            entries.map((entry) => ({ ...entry })),
+          );
+        },
+        clear: (sessionId) => files.delete(sessionId),
+      },
+    };
+  }
+
+  beforeEach(() => {
+    __setEvidenceDurableAdapter(undefined);
+    delete (globalThis as Record<string, unknown>)[EVIDENCE_STORE_GLOBAL_KEY];
+    delete (globalThis as Record<string, unknown>)[
+      EVIDENCE_BRIDGE_STATE_GLOBAL_KEY
+    ];
+    resetSessionStore(SID);
+  });
+
+  afterEach(() => {
+    resetSessionStore(SID);
+    __setEvidenceDurableAdapter(undefined);
+    delete (globalThis as Record<string, unknown>)[EVIDENCE_STORE_GLOBAL_KEY];
+    delete (globalThis as Record<string, unknown>)[
+      EVIDENCE_BRIDGE_STATE_GLOBAL_KEY
+    ];
+    delete (globalThis as Record<string, unknown>)[adapterGlobalKey];
+  });
+
+  it("retains the recent memory window while archiving older entries", () => {
+    const bucket = evidenceBucket(SID);
+    const total = EVIDENCE_MEMORY_CAP + 7;
+    for (let i = 0; i < total; i++) bucket.push(entry(`e${i}`));
+
+    expect(bucket).toHaveLength(EVIDENCE_MEMORY_CAP);
+    expect(bucket[0]?.id).toBe(`e${total - EVIDENCE_MEMORY_CAP}`);
+    expect(bucket.at(-1)?.id).toBe(`e${total - 1}`);
+    expect(getSessionStore(SID)).toBe(bucket);
+    expect(getEvidenceEntries(SID)).toHaveLength(total);
+    expect(getEvidenceEntry("e0", SID)?.note).toBe("n");
+  });
+
+  it("retains the oldest entry from one oversized variadic push after reload", () => {
+    const { adapter, files } = memoryAdapter();
+    __setEvidenceDurableAdapter(adapter);
+    const bucket = evidenceBucket(SID);
+    const batch = Array.from({ length: EVIDENCE_MEMORY_CAP + 1 }, (_, i) =>
+      entry(`e${i}`),
+    );
+    const expectedIds = batch.map((item) => item.id);
+
+    // A single variadic push must be archived before the recent window drops
+    // its oldest entry; repeated single-entry pushes cannot reproduce this.
+    bucket.push(...batch);
+
+    expect(bucket).toHaveLength(EVIDENCE_MEMORY_CAP);
+    expect(bucket[0]?.id).toBe("e1");
+    expect(
+      __getEvidenceDurableStore()
+        .get(SID)
+        ?.map((item) => item.id),
+    ).toEqual(expectedIds);
+    expect(files.get(SID)?.map((item) => item.id)).toEqual(expectedIds);
+
+    // Simulate a fresh process/global store while retaining the durable file.
+    releaseSessionStore(SID);
+    delete (globalThis as Record<string, unknown>)[EVIDENCE_STORE_GLOBAL_KEY];
+    const reloaded = getEvidenceEntries(SID);
+    expect(reloaded.map((item) => item.id)).toEqual(expectedIds);
+    expect(reloaded[0]?.id).toBe("e0");
+  });
+
+  it("caps the durable archive without losing the newest useful entries", () => {
+    const bucket = evidenceBucket(SID);
+    const total = EVIDENCE_DURABLE_CAP + 10;
+    for (let i = 0; i < total; i++) bucket.push(entry(`e${i}`));
+
+    expect(__getEvidenceDurableStore().get(SID)).toHaveLength(
+      EVIDENCE_DURABLE_CAP,
+    );
+    expect(getEvidenceEntries(SID)).toHaveLength(EVIDENCE_DURABLE_CAP);
+    expect(getEvidenceEntries(SID).at(-1)?.id).toBe(`e${total - 1}`);
+    expect(getEvidenceEntries(SID)[0]?.id).toBe("e10");
+  });
+
+  it("bounds memory sessions by LRU while retaining durable session overflow", () => {
+    const total = EVIDENCE_SESSION_CAP + 3;
+    for (let i = 0; i < total; i++) {
+      evidenceBucket(`bounded-session-${i}`).push(entry(`e${i}`));
+    }
+
+    expect(__getEvidenceStore().size).toBe(EVIDENCE_SESSION_CAP);
+    expect(__getEvidenceDurableStore().size).toBeLessThanOrEqual(
+      EVIDENCE_DURABLE_SESSION_CAP,
+    );
+    expect(getEvidenceEntries("bounded-session-0")).toHaveLength(1);
+  });
+
+  it("reloads durable overflow after a fresh global store is created", () => {
+    const { adapter, files } = memoryAdapter();
+    __setEvidenceDurableAdapter(adapter);
+    appendEvidenceEntry(entry(" durable-1 "), SID);
+    appendEvidenceEntry(entry("durable-2"), SID);
+    expect(files.get(SID)).toHaveLength(2);
+
+    releaseSessionStore(SID);
+    delete (globalThis as Record<string, unknown>)[EVIDENCE_STORE_GLOBAL_KEY];
+    expect(getEvidenceEntries(SID).map((item) => item.id)).toEqual([
+      " durable-1 ",
+      "durable-2",
+    ]);
+
+    resetSessionStore(SID);
+    expect(files.has(SID)).toBe(false);
+    expect(getEvidenceEntries(SID)).toEqual([]);
+  });
+
+  it("bounds bridge announcement sessions as well", () => {
+    for (let i = 0; i < EVIDENCE_BRIDGE_SESSION_CAP + 4; i++) {
+      setLastEvidenceBridgeAnnouncement(
+        { signature: `1:e${i}`, at: i, compactionsSince: 0 },
+        `bridge-${i}`,
+      );
+    }
+    expect(__getEvidenceBridgeState().size).toBe(EVIDENCE_BRIDGE_SESSION_CAP);
+  });
+
+  it("caps oversized fields in both the live bucket and durable copy", () => {
+    const bucket = evidenceBucket(SID);
+    bucket.push({
+      id: "huge",
+      source: "s".repeat(EVIDENCE_SOURCE_CAP * 2),
+      note: "n".repeat(EVIDENCE_NOTE_CAP * 2),
+      snippet: "x".repeat(EVIDENCE_SNIPPET_STORAGE_CAP * 2),
+    });
+
+    expect(bucket[0]?.source).toHaveLength(EVIDENCE_SOURCE_CAP);
+    expect(bucket[0]?.note).toHaveLength(EVIDENCE_NOTE_CAP);
+    expect(bucket[0]?.snippet).toHaveLength(EVIDENCE_SNIPPET_STORAGE_CAP);
+    expect(__getEvidenceDurableStore().get(SID)?.[0]?.source).toHaveLength(
+      EVIDENCE_SOURCE_CAP,
+    );
+  });
+
+  it("keeps recent entries when the durable adapter cannot write", () => {
+    __setEvidenceDurableAdapter({
+      load: () => [],
+      save: () => {
+        throw new Error("read-only");
+      },
+      clear: () => {},
+    });
+    const bucket = evidenceBucket(SID);
+    for (let i = 0; i < EVIDENCE_MEMORY_CAP + 2; i++) {
+      expect(() => bucket.push(entry(`e${i}`))).not.toThrow();
+    }
+    expect(bucket).toHaveLength(EVIDENCE_MEMORY_CAP);
+    expect(bucket.at(-1)?.id).toBe(`e${EVIDENCE_MEMORY_CAP + 1}`);
   });
 });

@@ -51,7 +51,7 @@ import {
   effectiveMaxConcurrency,
 } from "./concurrency.mjs";
 import { freemem } from "node:os";
-import { until } from "./until.ts";
+import { until } from "../../../scripts/_lib/test-helpers.ts";
 
 // The concurrency module reads os.freemem() to compute the RAM-aware
 // effective cap. Mock it with the REAL implementation as the default so the

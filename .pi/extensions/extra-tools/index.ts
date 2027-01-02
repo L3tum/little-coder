@@ -3,9 +3,9 @@ import type {
   ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "@sinclair/typebox";
-import { existsSync, readFileSync } from "node:fs";
-import { open, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   MAX_REDIRECT_HOPS,
@@ -18,7 +18,7 @@ import {
   globFiles,
   normalizeGlobBase,
   normalizeMaxMatches,
-  realpathMatchWithinBase,
+  openContainedMatchWithinBase,
   renderGlobOutcome,
 } from "./glob.ts";
 import { normalizeMaxCharacters, normalizeMaxFiles } from "./limits.ts";
@@ -66,36 +66,63 @@ function browserToolDescriptions(): string[] {
   return out;
 }
 
-// Read at most ~charLimit characters from a file WITHOUT loading the whole
-// file into memory (findRead used to readFileSync the entire file and only
-// then slice — a 500 MB log meant a 500 MB allocation for a 4 KB answer).
-// charLimit is in UTF-16 code units; 4 bytes is the UTF-8 worst case per
-// unit, so byteCap always covers the requested window.
+// Read at most ~charLimit UTF-16 code units from an already validated file
+// handle WITHOUT loading the whole file into memory. Four bytes per code unit
+// is a conservative UTF-8 ceiling; the extra byte lets a short file prove
+// whether more text exists. The caller closes the handle after this returns.
 async function readBounded(
-  abs: string,
+  fh: FileHandle,
   charLimit: number,
 ): Promise<{ text: string; truncated: boolean }> {
   const limit = normalizeMaxCharacters(charLimit);
   if (limit <= 0) {
-    return { text: (await readFile(abs)).toString("utf-8"), truncated: false };
+    return { text: (await fh.readFile()).toString("utf-8"), truncated: false };
   }
   const byteCap = limit * 4;
-  const fh = await open(abs, "r");
-  try {
-    const buf = Buffer.alloc(byteCap);
-    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-    let text = buf.subarray(0, bytesRead).toString("utf-8");
-    const truncated = bytesRead >= byteCap;
-    if (truncated) {
-      // A byte boundary can split a multi-byte char, leaving a trailing
-      // U+FFFD — drop it so the window ends on clean text.
-      if (text.endsWith("\uFFFD")) text = text.slice(0, -1);
-      text = text.slice(0, limit);
-    }
-    return { text, truncated };
-  } finally {
-    await fh.close();
+  const buf = Buffer.alloc(byteCap + 1);
+  let bytesRead = 0;
+  while (bytesRead < buf.length) {
+    const result = await fh.read(
+      buf,
+      bytesRead,
+      buf.length - bytesRead,
+      bytesRead,
+    );
+    if (result.bytesRead === 0) break;
+    bytesRead += result.bytesRead;
   }
+
+  // A full conservative buffer always contains more than `limit` code
+  // units. At EOF, decode the final incomplete/invalid sequence instead.
+  // Streaming decode avoids manufacturing U+FFFD for a sequence split by
+  // the read boundary; any such sequence is beyond the returned window.
+  const bufferFull = bytesRead === buf.length;
+  const decoder = new TextDecoder("utf-8");
+  let text = decoder.decode(buf.subarray(0, bytesRead), {
+    stream: bufferFull,
+  });
+  if (!bufferFull) text += decoder.decode();
+
+  const truncated = bufferFull || text.length > limit;
+  if (truncated) {
+    let end = Math.min(limit, text.length);
+    // maxCharacters is a UTF-16 code-unit bound. Back off one unit rather
+    // than returning a lone surrogate when the bound splits a pair.
+    if (end > 0 && end < text.length) {
+      const previous = text.charCodeAt(end - 1);
+      const next = text.charCodeAt(end);
+      if (
+        previous >= 0xd800 &&
+        previous <= 0xdbff &&
+        next >= 0xdc00 &&
+        next <= 0xdfff
+      ) {
+        end--;
+      }
+    }
+    text = text.slice(0, end);
+  }
+  return { text, truncated };
 }
 
 function renderToolsListing(pi: ExtensionAPI): string {
@@ -157,6 +184,48 @@ function errorTextOf(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+type AbortableRestrictedIpResolver = (
+  hostname: string,
+  restricted: (host: string) => boolean,
+  signal?: AbortSignal,
+) => Promise<string>;
+
+function abortReason(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) return signal.reason;
+  const error = new Error("The operation was aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw abortReason(signal);
+}
+
+/** Stop waiting for DNS as soon as the fetch timeout aborts the operation. */
+function raceWithAbort<T>(
+  operation: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  throwIfAborted(signal);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort);
+      reject(abortReason(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void operation.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /**
  * Run one URL (an initial target or a redirect Location) through the full
  * outbound-SSRF checklist: parseability, scheme, IP-class check on the
@@ -194,7 +263,11 @@ function errorTextOf(e: unknown): string {
  * pretended away. This layer does stop static attacker DNS (nip.io/sslip.io
  * and hostile zones) and every literal form.
  */
-async function assertFetchTargetAllowed(raw: string): Promise<URL> {
+async function assertFetchTargetAllowed(
+  raw: string,
+  signal: AbortSignal,
+): Promise<URL> {
+  throwIfAborted(signal);
   let u: URL;
   try {
     u = new URL(raw);
@@ -220,7 +293,15 @@ async function assertFetchTargetAllowed(raw: string): Promise<URL> {
   if (hostIsIpLiteral(host)) return u;
   let restrictedIp: string;
   try {
-    restrictedIp = await resolvedRestrictedIp(host, isRestrictedFetchAddress);
+    // Newer resolvers can cancel the lookup itself through the optional
+    // signal. The shared two-argument resolver ignores that argument, so the
+    // race is also required to keep the timeout effective with its API.
+    const resolveRestrictedIp =
+      resolvedRestrictedIp as AbortableRestrictedIpResolver;
+    restrictedIp = await raceWithAbort(
+      resolveRestrictedIp(host, isRestrictedFetchAddress, signal),
+      signal,
+    );
   } catch (e: unknown) {
     throw new GuardedFetchError(
       `navigation to ${host} is blocked — the hostname could not be resolved (${errorTextOf(e)}). The SSRF guard fails closed: an unresolvable name cannot be fetched anyway.`,
@@ -262,7 +343,7 @@ async function fetchGuarded<T>(
           `redirect limit (${MAX_REDIRECT_HOPS} hops) exceeded — refusing to follow further redirects`,
         );
       }
-      const u = await assertFetchTargetAllowed(next);
+      const u = await assertFetchTargetAllowed(next, controller.signal);
       const res = await fetch(u, {
         headers,
         redirect: "manual",
@@ -271,7 +352,16 @@ async function fetchGuarded<T>(
       const location = REDIRECT_STATUSES.has(res.status)
         ? res.headers.get("location")
         : null;
-      if (!location) return await consume(res);
+      if (!location) {
+        try {
+          return await consume(res);
+        } catch (e) {
+          // In particular, webfetch rejects non-2xx responses here. Do not
+          // leave their bodies and sockets open while propagating the error.
+          await res.body?.cancel().catch(() => {});
+          throw e;
+        }
+      }
       // Drain the redirect stub so the socket is released, then resolve the
       // Location against THIS hop and loop — the next iteration re-runs the
       // full guard on it.
@@ -394,12 +484,20 @@ export default function (pi: ExtensionAPI) {
         }),
       ),
     }),
-    async execute(_id, { pattern, path, maxMatches, ignoreDefaultExcludes }) {
+    async execute(
+      _id,
+      { pattern, path, maxMatches, ignoreDefaultExcludes },
+      _signal,
+      _onUpdate,
+      ctx,
+    ) {
       try {
-        const base = path || process.cwd();
+        const cwd = resolve(ctx?.cwd || process.cwd());
+        const base = normalizeGlobBase(path || ".", cwd);
         const matchCap = normalizeMaxMatches(maxMatches);
         const outcome = await globFiles(pattern, {
           base,
+          cwd,
           maxMatches: matchCap,
           heavyDirs: ignoreDefaultExcludes === false ? new Set() : undefined,
         });
@@ -518,8 +616,12 @@ export default function (pi: ExtensionAPI) {
     async execute(
       _id,
       { pattern, path, maxFiles, maxCharacters, ignoreDefaultExcludes },
+      _signal,
+      _onUpdate,
+      ctx,
     ): Promise<AgentToolResult<unknown> & { isError?: boolean }> {
-      const base = path || process.cwd();
+      const cwd = resolve(ctx?.cwd || process.cwd());
+      const base = normalizeGlobBase(path || ".", cwd);
       const limit = normalizeMaxFiles(maxFiles);
       const charLimit = normalizeMaxCharacters(maxCharacters);
       const invocation = [
@@ -532,9 +634,9 @@ export default function (pi: ExtensionAPI) {
         "",
       ].join("\n");
       try {
-        const matchBase = normalizeGlobBase(base);
         const outcome = await globFiles(pattern, {
-          base: matchBase,
+          base,
+          cwd,
           maxMatches: limit,
           heavyDirs: ignoreDefaultExcludes === false ? new Set() : undefined,
         });
@@ -543,7 +645,12 @@ export default function (pi: ExtensionAPI) {
         if (matches.length === 0) {
           return {
             content: [
-              { type: "text", text: invocation + renderGlobOutcome(outcome) },
+              {
+                type: "text",
+                text:
+                  invocation +
+                  renderGlobOutcome(outcome, DEFAULT_MAX_SCAN, limit),
+              },
             ],
             details: { filesRead: 0, totalMatched: 0 },
           };
@@ -560,21 +667,32 @@ export default function (pi: ExtensionAPI) {
           const batch = capped.slice(i, i + CONCURRENCY);
           const batchResults = await Promise.all(
             batch.map(async (abs) => {
-              const rel = abs.startsWith(matchBase + "/")
-                ? abs.slice(matchBase.length + 1)
+              const rel = abs.startsWith(base + "/")
+                ? abs.slice(base.length + 1)
                 : abs;
-              if (!existsSync(abs)) {
-                return `--- ${abs} ---\n[File not found]`;
-              }
               try {
-                const canonical = await realpathMatchWithinBase(abs, matchBase);
-                const { text, truncated: wasTruncated } = await readBounded(
-                  canonical,
-                  charLimit,
+                const opened = await openContainedMatchWithinBase(
+                  abs,
+                  base,
+                  cwd,
+                  outcome.base,
                 );
-                if (wasTruncated) truncated.push(rel);
-                return `--- ${abs} ---\n${text}`;
+                try {
+                  // Read and bound through the exact handle whose inode and
+                  // procfs location were validated; never reopen by pathname.
+                  const { text, truncated: wasTruncated } = await readBounded(
+                    opened.handle,
+                    charLimit,
+                  );
+                  if (wasTruncated) truncated.push(rel);
+                  return `--- ${abs} ---\n${text}`;
+                } finally {
+                  await opened.handle.close();
+                }
               } catch (e) {
+                if ((e as { code?: unknown }).code === "ENOENT") {
+                  return `--- ${abs} ---\n[File not found]`;
+                }
                 return `--- ${abs} ---\n[Error reading: ${(e as Error).message}]`;
               }
             }),

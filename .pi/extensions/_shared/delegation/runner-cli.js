@@ -6,6 +6,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+/**
+ * @typedef {{allowPackageSource?: boolean, alwaysResolveRelative?: boolean, extensionResource?: boolean}} ResolvePathOptions
+ * @typedef {{extensionArgs: string[], alwaysProxy: string[], fallbackModel?: string, fallbackThinking?: string, fallbackTools?: string, fallbackNoTools: boolean, fallbackSystemPrompt?: string}} InheritedCliArgs
+ */
+
+/** @param {string} value */
 function looksLikeExplicitRelativePath(value) {
   return (
     value.startsWith("./") ||
@@ -15,10 +21,15 @@ function looksLikeExplicitRelativePath(value) {
   );
 }
 
+/** @param {string} value */
 function hasParentSegment(value) {
   return value.split(/[\\/]/).includes("..");
 }
 
+/**
+ * @param {string} root
+ * @param {string} candidate
+ */
 function isInside(root, candidate) {
   const rel = path.relative(root, candidate);
   return (
@@ -27,7 +38,9 @@ function isInside(root, candidate) {
   );
 }
 
+/** @param {string} filePath @returns {string | null} */
 function findPackageRoot(filePath) {
+  /** @type {string} */
   let current;
   try {
     current =
@@ -49,6 +62,7 @@ function findPackageRoot(filePath) {
   }
 }
 
+/** @param {string} value */
 function isAbsoluteResource(value) {
   return (
     path.isAbsolute(value) ||
@@ -58,6 +72,11 @@ function isAbsoluteResource(value) {
   );
 }
 
+/**
+ * @param {string} candidate
+ * @param {string} root
+ * @returns {string | null}
+ */
 function containedExistingResourcePath(candidate, root) {
   try {
     if (!fs.existsSync(candidate)) return null;
@@ -69,6 +88,7 @@ function containedExistingResourcePath(candidate, root) {
   }
 }
 
+/** @param {string} filePath @returns {{main?: unknown} | null} */
 function readJsonResource(filePath) {
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -82,8 +102,12 @@ function readJsonResource(filePath) {
  * or symlink to escape its declaring package. When packageRoot is omitted,
  * a directory is its own boundary and a file uses its parent.
  */
+/**
+ * @param {string} resourcePath
+ * @param {string} [packageRoot]
+ * @returns {string | null}
+ */
 export function resolveExtensionEntry(resourcePath, packageRoot) {
-  let resourceDir = null;
   try {
     if (!fs.existsSync(resourcePath)) return null;
     const root =
@@ -96,7 +120,7 @@ export function resolveExtensionEntry(resourcePath, packageRoot) {
     if (!resourceReal) return null;
     if (!fs.statSync(resourceReal).isDirectory()) return resourceReal;
 
-    resourceDir = resourceReal;
+    const resourceDir = resourceReal;
     let rejectedEntry = false;
     for (const name of ["index.ts", "index.js", "index.mjs", "index.cjs"]) {
       const candidate = path.join(resourceDir, name);
@@ -141,6 +165,7 @@ export function resolveExtensionEntry(resourcePath, packageRoot) {
       .filter((name) => /\.(?:[cm]?js|ts)$/.test(name))
       .filter((name) => !name.endsWith(".d.ts"))
       .sort();
+    /** @type {string[]} */
     const safeCodeFiles = [];
     for (const name of codeFiles) {
       const candidate = path.join(resourceDir, name);
@@ -163,6 +188,11 @@ export function resolveExtensionEntry(resourcePath, packageRoot) {
  * Canonicalize an inherited extension path without changing package-source
  * specifiers. Absolute paths remain supported for launcher-generated argv;
  * relative parent escapes are refused when the cwd declares a package.
+ */
+/**
+ * @param {string} requestedPath
+ * @param {string} originalValue
+ * @returns {string | null}
  */
 function canonicalExtensionPath(requestedPath, originalValue) {
   const absolute = path.resolve(requestedPath);
@@ -198,6 +228,11 @@ function canonicalExtensionPath(requestedPath, originalValue) {
   return canonical;
 }
 
+/**
+ * @param {string} value
+ * @param {ResolvePathOptions} [options]
+ * @returns {string | null}
+ */
 function resolvePathArg(value, options = {}) {
   const {
     allowPackageSource = false,
@@ -211,6 +246,7 @@ function resolvePathArg(value, options = {}) {
   )
     return value;
   if (value.startsWith("~/")) value = path.join(os.homedir(), value.slice(2));
+  /** @param {string} resolved */
   const finishResolved = (resolved) =>
     extensionResource ? canonicalExtensionPath(resolved, value) : resolved;
   if (path.isAbsolute(value)) return finishResolved(value);
@@ -240,13 +276,20 @@ function resolvePathArg(value, options = {}) {
  *   captured/proxied: the runner composes each child's appends itself (the
  *   child's project AGENTS.md + the per-agent prompt, per delegation mode).
  */
+/** @param {string[]} argv @returns {InheritedCliArgs} */
 export function parseInheritedCliArgs(argv) {
+  /** @type {string[]} */
   const extensionArgs = [];
+  /** @type {string[]} */
   const alwaysProxy = [];
+  /** @type {string | undefined} */
   let fallbackModel;
+  /** @type {string | undefined} */
   let fallbackThinking;
+  /** @type {string | undefined} */
   let fallbackTools;
   let fallbackNoTools = false;
+  /** @type {string | undefined} */
   let fallbackSystemPrompt;
 
   let i = 2; // skip executable + script name
@@ -268,6 +311,7 @@ export function parseInheritedCliArgs(argv) {
     const nextToken = argv[i + 1];
     const nextIsValue = nextToken !== undefined && !nextToken.startsWith("-");
 
+    /** @returns {[string | undefined, number]} */
     const getValue = () => {
       if (inlineValue !== undefined) return [inlineValue, 1];
       if (nextIsValue) return [nextToken, 2];
@@ -336,8 +380,10 @@ export function parseInheritedCliArgs(argv) {
 
     if (["--skill", "--prompt-template", "--theme"].includes(flagName)) {
       const [value, skip] = getValue();
-      if (value !== undefined)
-        alwaysProxy.push(flagName, resolvePathArg(value));
+      if (value !== undefined) {
+        const resolved = resolvePathArg(value);
+        if (resolved !== null) alwaysProxy.push(flagName, resolved);
+      }
       i += skip;
       continue;
     }
@@ -345,10 +391,10 @@ export function parseInheritedCliArgs(argv) {
     if (flagName === "--session-dir") {
       const [value, skip] = getValue();
       if (value !== undefined) {
-        alwaysProxy.push(
-          flagName,
-          resolvePathArg(value, { alwaysResolveRelative: true }),
-        );
+        const resolved = resolvePathArg(value, {
+          alwaysResolveRelative: true,
+        });
+        if (resolved !== null) alwaysProxy.push(flagName, resolved);
       }
       i += skip;
       continue;

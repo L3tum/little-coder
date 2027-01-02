@@ -11,9 +11,11 @@
 // enforcing let the number drift silently, while an aspirational target
 // would just stay red and get ignored.
 //
-// SCOPE: generate the summary with `npm run test:coverage` (the full
+// SCOPE: generate the unit summary with `npm run test:coverage:unit` (the full
 // Vitest suite). The bolt/launcher suites run against temporary copies of
-// bin/, so including them does not mutate the real runtime tree.
+// bin/, so including them does not mutate the real runtime tree. Spawned/E2E
+// coverage is instrumented separately by `npm run test:coverage:e2e`; test:all
+// gates coverage/e2e/coverage-summary.json with coverage-e2e-baseline.json.
 //
 // Usage:
 //   node scripts/coverage-ratchet.mjs                 # gate: exit 1 on drops
@@ -34,7 +36,14 @@ const METRICS = ["lines", "statements", "branches", "functions"];
 // Tolerance for float/rounding noise only — real movement is far larger.
 const EPSILON = 0.01;
 
+/** @typedef {Record<string, any>} JsonObject */
+
+/**
+ * @param {string[]} argv
+ * @returns {{ update: boolean, summary: string, baseline: string }}
+ */
 function parseArgs(argv) {
+  /** @type {{ update: boolean, summary: string, baseline: string }} */
   const args = {
     update: false,
     summary: DEFAULT_SUMMARY,
@@ -43,18 +52,30 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--update") args.update = true;
-    else if (a === "--summary") args.summary = argv[++i];
-    else if (a === "--baseline") args.baseline = argv[++i];
-    else fail(`coverage-ratchet: unknown argument ${a}`);
+    else if (a === "--summary" || a === "--baseline") {
+      const value = argv[++i];
+      if (value === undefined) fail(`coverage-ratchet: ${a} requires a path`);
+      if (a === "--summary") args.summary = value;
+      else args.baseline = value;
+    } else fail(`coverage-ratchet: unknown argument ${a}`);
   }
   return args;
 }
 
+/**
+ * @param {string} message
+ * @returns {never}
+ */
 function fail(message) {
   console.error(`\n${message}`);
   process.exit(1);
 }
 
+/**
+ * @param {string} path
+ * @param {string} label
+ * @returns {JsonObject}
+ */
 function readJson(path, label) {
   let raw;
   try {
@@ -69,6 +90,11 @@ function readJson(path, label) {
   return JSON.parse(raw);
 }
 
+/**
+ * @param {JsonObject} summary
+ * @param {string} path
+ * @returns {Record<string, number>}
+ */
 function totalsFrom(summary, path) {
   const total = summary && summary.total;
   for (const metric of METRICS) {
@@ -82,6 +108,7 @@ function totalsFrom(summary, path) {
   return Object.fromEntries(METRICS.map((m) => [m, total[m].pct]));
 }
 
+/** @param {string} path */
 function repoRelative(path) {
   const normalized = String(path).split(String.fromCharCode(92)).join("/");
   if (isAbsolute(path))
@@ -89,6 +116,10 @@ function repoRelative(path) {
   return normalized.startsWith("./") ? normalized.slice(2) : normalized;
 }
 
+/**
+ * @param {JsonObject} summary
+ * @param {string} file
+ */
 function fileSummaryEntry(summary, file) {
   const wanted = repoRelative(file);
   const keys = Object.keys(summary ?? {}).filter((key) => key !== "total");
@@ -101,6 +132,7 @@ function fileSummaryEntry(summary, file) {
   return key ? { key, data: summary[key] } : null;
 }
 
+/** @param {JsonObject} baseline */
 function perFileFloors(baseline) {
   const files = baseline.files ?? baseline.perFile;
   if (files === undefined) return [];
@@ -124,6 +156,11 @@ function perFileFloors(baseline) {
   });
 }
 
+/**
+ * @param {JsonObject} summary
+ * @param {JsonObject} baseline
+ * @returns {string[]}
+ */
 function perFileRegressions(summary, baseline) {
   const failures = [];
   for (const { file, floors, metrics } of perFileFloors(baseline)) {
@@ -147,6 +184,11 @@ function perFileRegressions(summary, baseline) {
   return failures;
 }
 
+/**
+ * @param {JsonObject} summary
+ * @param {JsonObject} baseline
+ * @returns {JsonObject}
+ */
 function updatedPerFileBaseline(summary, baseline) {
   const key =
     baseline.files !== undefined
@@ -155,6 +197,7 @@ function updatedPerFileBaseline(summary, baseline) {
         ? "perFile"
         : null;
   if (!key) return {};
+  /** @type {Record<string, any>} */
   const updates = {};
   for (const { file, floors } of perFileFloors(baseline)) {
     const entry = fileSummaryEntry(summary, file);
@@ -182,7 +225,9 @@ const totals = totalsFrom(summary, args.summary);
 const baseline = readJson(args.baseline, "coverage baseline");
 
 if (args.update) {
+  /** @type {Record<string, any>} */
   const updates = {};
+  /** @type {string[]} */
   const changes = [];
   for (const metric of METRICS) {
     updates[metric] = totals[metric];
@@ -194,7 +239,7 @@ if (args.update) {
     }
   }
   Object.assign(updates, updatedPerFileBaseline(summary, baseline));
-  updates._note = baseline._note ?? updates._note;
+  if (baseline._note !== undefined) updates._note = baseline._note;
   writeFileSync(args.baseline, JSON.stringify(updates, null, 2) + "\n");
   console.log(`coverage-ratchet: baseline rewritten at ${args.baseline}`);
   for (const line of changes) console.log(line);

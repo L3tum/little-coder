@@ -10,25 +10,30 @@ vi.mock("./subprocess.ts", () => ({
 
 const originalSpawn = childProcess.spawn;
 const originalTiming = process.env.LITTLE_CODER_TIMING;
+/** @type {typeof globalThis & {__littleCoderSubprocessPreloadInstalled?: boolean}} */
+const testGlobal = globalThis;
 
 describe("subprocess-preload", () => {
-  let registerChildProcess;
+  /** @type {import("vitest").Mock} */
+  let registerChildProcess = vi.fn();
 
   beforeEach(async () => {
     // Reset global guard so the module re-applies
-    delete globalThis.__littleCoderSubprocessPreloadInstalled;
+    delete testGlobal.__littleCoderSubprocessPreloadInstalled;
     // Restore original spawn
     childProcess.spawn = originalSpawn;
     // Clear the module cache so it re-imports
     vi.resetModules();
     // Re-import to get fresh mock
     const mod = await import("./subprocess.ts");
-    registerChildProcess = mod.registerChildProcess;
+    registerChildProcess = /** @type {import("vitest").Mock} */ (
+      mod.registerChildProcess
+    );
   });
 
   afterEach(() => {
     // Reset global guard
-    delete globalThis.__littleCoderSubprocessPreloadInstalled;
+    delete testGlobal.__littleCoderSubprocessPreloadInstalled;
     // Restore original spawn
     childProcess.spawn = originalSpawn;
     if (originalTiming === undefined) delete process.env.LITTLE_CODER_TIMING;
@@ -43,7 +48,7 @@ describe("subprocess-preload", () => {
     await import("./subprocess-preload.mjs");
     const secondSpawn = childProcess.spawn;
     expect(firstSpawn).toBe(secondSpawn);
-    expect(globalThis.__littleCoderSubprocessPreloadInstalled).toBe(true);
+    expect(testGlobal.__littleCoderSubprocessPreloadInstalled).toBe(true);
   });
 
   it("spawn still works after patching", async () => {
@@ -85,7 +90,7 @@ describe("subprocess-preload", () => {
       throw new Error("boom");
     });
     // Re-import the preload module to pick up the new mock
-    delete globalThis.__littleCoderSubprocessPreloadInstalled;
+    delete testGlobal.__littleCoderSubprocessPreloadInstalled;
     childProcess.spawn = originalSpawn;
     vi.resetModules();
     await import("./subprocess-preload.mjs");
@@ -118,6 +123,7 @@ describe("subprocess-preload", () => {
     // null args — the preload should not crash the normalization logic
     // Node may or may not accept null args; the key is our wrapper doesn't throw
     try {
+      // @ts-expect-error -- intentionally exercise null at runtime.
       childProcess.spawn("echo", null, { stdio: "inherit" });
     } catch {
       // If Node itself rejects null args, that's fine — our wrapper shouldn't
@@ -130,6 +136,7 @@ describe("subprocess-preload", () => {
     await import("./subprocess-preload.mjs");
     // undefined args — the preload should normalize to []
     try {
+      // @ts-expect-error -- intentionally exercise undefined at runtime.
       childProcess.spawn("echo", undefined, { stdio: "inherit" });
     } catch {
       expect(registerChildProcess).toHaveBeenCalled();
@@ -173,6 +180,7 @@ describe("subprocess-preload launch timing (integration)", () => {
       dirname(fileURLToPath(import.meta.url)),
       "subprocess-preload.mjs",
     );
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
     let killTimer;
     const result = await new Promise((resolvePromise) => {
       const child = childProcess.spawn(
@@ -210,6 +218,7 @@ describe("subprocess-preload launch timing (integration)", () => {
     );
     const env = { ...process.env };
     delete env.LITTLE_CODER_TIMING;
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
     let killTimer;
     const result = await new Promise((resolvePromise) => {
       const child = childProcess.spawn(

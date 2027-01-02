@@ -234,7 +234,8 @@ def _run_exercise(
     atomic_write_text(log_dir / "final_output.txt", out)
     if verbose:
         print(
-            f"[{lang}/{ex_name}] {'PASS' if passed else 'FAIL'} in {elapsed:.1f}s on {attempt or 'fail'}"
+            f"[{lang}/{ex_name}] {'PASS' if passed else 'FAIL'} in {elapsed:.1f}s "
+            f"on {attempt or 'fail'}"
         )
 
     total_turns = sum(getattr(r, "turn_count", 0) for r in (r1, r2) if r is not None)

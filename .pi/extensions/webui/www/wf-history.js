@@ -13,6 +13,12 @@
 (function () {
   "use strict";
 
+  /**
+   * Clone a JSON-compatible document snapshot.
+   * @template T
+   * @param {T} v
+   * @returns {T}
+   */
   const clone = (v) => JSON.parse(JSON.stringify(v));
 
   class WfHistory {
@@ -23,15 +29,18 @@
       const o = options || {};
       this.cap =
         typeof o.cap === "number" && o.cap >= 1 ? Math.floor(o.cap) : 100;
+      /** @type {object[]} */
       this.past = [];
+      /** @type {object[]} */
       this.future = [];
+      /** @type {object|null} */
       this.current = null;
     }
 
     /**
      * Set the starting document and clear all history (opening an existing
      * workflow or loading a starter template resets the stacks).
-     * @param {object} doc
+     * @param {object|null} doc
      */
     reset(doc) {
       this.past = [];
@@ -68,21 +77,25 @@
      * @returns {object|null} clone of the restored document, or null
      */
     undo() {
-      if (this.past.length === 0) return null;
+      if (this.past.length === 0 || !this.current) return null;
+      const restored = this.past.pop();
+      if (!restored) return null;
       this.future.unshift(this.current);
-      this.current = this.past.pop();
-      return clone(this.current);
+      this.current = restored;
+      return clone(restored);
     }
 
     /**
      * @returns {object|null} clone of the restored document, or null
      */
     redo() {
-      if (this.future.length === 0) return null;
+      if (this.future.length === 0 || !this.current) return null;
+      const restored = this.future.shift();
+      if (!restored) return null;
       this.past.push(this.current);
       if (this.past.length > this.cap) this.past.shift();
-      this.current = this.future.shift();
-      return clone(this.current);
+      this.current = restored;
+      return clone(restored);
     }
   }
 

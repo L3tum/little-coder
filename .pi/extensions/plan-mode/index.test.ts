@@ -4,7 +4,7 @@ import { join } from "node:path";
 import {
   planningModePrompt,
   SHARED_PLANNING_GUIDANCE,
-} from "./planning-prompt.js";
+} from "../_shared/planning-prompt.js";
 import {
   applyTextPatch,
   isPatchApplied,
@@ -116,8 +116,11 @@ describe("plan mode integration", () => {
       "generated/ai/providers/opencode-sdk.ts",
       "generated/html-to-markdown.ts",
       "index.ts",
+      "package.json",
       "plannotator-browser.ts",
       "plannotator.json",
+      "server/jj-runtime.test.ts",
+      "server/vcs.ts",
     ]);
   });
 

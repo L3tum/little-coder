@@ -22,6 +22,7 @@ describe("webfetch tool", () => {
   });
   afterEach(() => {
     __setDnsLookupForTests(null);
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -70,6 +71,55 @@ describe("webfetch tool", () => {
     const text = result.content[0].text;
     expect(text).toBe("Title Some text");
     expect(text).not.toContain("<");
+  });
+
+  it("aborts the wait for DNS when the fetch timeout expires", async () => {
+    vi.useFakeTimers();
+    __setDnsLookupForTests(() => new Promise(() => {}));
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const tool = registeredTool("webfetch");
+    let settled = false;
+    const execution = tool
+      .execute("id", { url: "https://slow-dns.example/" })
+      .finally(() => {
+        settled = true;
+      });
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(true);
+    const result = await execution;
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(/abort/i);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("cancels a non-2xx response body before returning the HTTP error", async () => {
+    let cancelled = false;
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("failure body"));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(stream, {
+          status: 503,
+          statusText: "Service Unavailable",
+        }),
+      ),
+    );
+    const result = await registeredTool("webfetch").execute("id", {
+      url: "https://example.com/unavailable",
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("HTTP 503");
+    expect(cancelled).toBe(true);
   });
 
   it("returns an error result when fetch rejects", async () => {

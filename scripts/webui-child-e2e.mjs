@@ -23,7 +23,7 @@
 // the run must never exceed this — the alarm below forces a FAIL + exit.
 const GLOBAL_WALL_CLOCK_MS = 120_000;
 
-import { rmSync, existsSync } from "node:fs";
+import { rmSync, existsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
@@ -32,8 +32,10 @@ import {
   freshTmpDir,
   makeAgentDir,
   makeHarness,
+  spawnProc,
   waitFor,
   waitForProcessGone,
+  waitForSpawn,
 } from "./_lib/webui-e2e.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -58,11 +60,17 @@ const { readMembers } = jiti(
 
 runE2E(createRpcChildManager, readMembers);
 
+/**
+ * @param {typeof import("../.pi/extensions/webui/rpc-children.ts").createRpcChildManager} createRpcChildManager
+ * @param {typeof import("../.pi/extensions/_shared/webui-state.mjs").readMembers} readMembers
+ */
 async function runE2E(createRpcChildManager, readMembers) {
   const start = Date.now();
   // Per-section timing: marks the sections reached so far (the global
   // alarm reports these if the wall-clock bound is exceeded).
+  /** @type {string[]} */
   const sectionsReached = [];
+  /** @param {string} label */
   const tmark = (label) => {
     sectionsReached.push(label);
     log(`t=+${((Date.now() - start) / 1000).toFixed(1)}s ${label}`);
@@ -201,6 +209,49 @@ async function runE2E(createRpcChildManager, readMembers) {
         );
     }
     tmark("close done");
+
+    // 8. Exercise the dev-gated launcher entry override with a real child.
+    // The stub exits normally so the launcher (and its V8 coverage) flushes.
+    const stubEntry = join(tmp, "stub-pi.mjs");
+    const stubMarker = join(tmp, "stub-pi-ran");
+    writeFileSync(
+      stubEntry,
+      'import { writeFileSync } from "node:fs";\n' +
+        'writeFileSync(process.env.LITTLE_CODER_STUB_MARKER, "ran");\n',
+    );
+    /** @type {(result: { code: number | null, signal: NodeJS.Signals | null }) => void} */
+    let resolveStubExit = () => {};
+    const stubExit = new Promise((resolve) => {
+      resolveStubExit = resolve;
+    });
+    const stub = spawnProc({
+      cmd: process.execPath,
+      args: [LAUNCHER, "--mode", "rpc"],
+      cwd: proj,
+      env: {
+        ...process.env,
+        PI_CODING_AGENT_DIR: tmpAgent,
+        PI_SUBAGENT_DEPTH: undefined,
+        LITTLE_CODER_SUBAGENT: undefined,
+        LITTLE_CODER_NO_UPDATE_CHECK: "1",
+        LITTLE_CODER_DEV: "1",
+        LITTLE_CODER_PI_ENTRY: stubEntry,
+        LITTLE_CODER_STUB_MARKER: stubMarker,
+      },
+      onExit: (code, signal) => resolveStubExit({ code, signal }),
+    });
+    await waitForSpawn(stub.proc);
+    const stubResult = await stubExit;
+    if (stubResult.code === 0 && existsSync(stubMarker)) {
+      pass("dev-gated PI entry override launched the hermetic stub");
+    } else {
+      fail(
+        "dev-gated PI entry override did not launch the stub: " +
+          JSON.stringify(stubResult) +
+          " stdout=" +
+          stub.getStdout(),
+      );
+    }
   } finally {
     clearTimeout(globalAlarm);
     mgr.close();
@@ -211,6 +262,11 @@ async function runE2E(createRpcChildManager, readMembers) {
   process.exit(isFailed() ? 1 : 0);
 }
 
+/**
+ * @param {typeof import("../.pi/extensions/_shared/webui-state.mjs").readMembers} readMembers
+ * @param {number} [timeoutMs]
+ * @param {number} [intervalMs]
+ */
 async function waitForFleetMember(
   readMembers,
   timeoutMs = 15000,
@@ -231,20 +287,32 @@ async function waitForFleetMember(
   );
 }
 
+/**
+ * @param {import("../.pi/extensions/webui/rpc-children.ts").RpcChildManager} mgr
+ * @param {number} id
+ * @param {(list: Array<{ type?: string, message?: { role?: string } }>) => boolean} pred
+ * @param {number} [timeoutMs]
+ */
 async function waitForEntries(mgr, id, pred, timeoutMs = 20000) {
   return waitFor(
     async () => {
       // Child may be mid-turn: getEntries throws — retry.
-      const data = await mgr.getEntries(id);
-      const list = Array.isArray(data)
-        ? data
-        : (data?.entries ?? data?.messages ?? []);
+      const data = /** @type {any} */ (await mgr.getEntries(id));
+      const list =
+        /** @type {Array<{ type?: string, message?: { role?: string } }>} */ (
+          Array.isArray(data) ? data : (data?.entries ?? data?.messages ?? [])
+        );
       return Array.isArray(list) && pred(list) ? list : null;
     },
     { timeoutMs, intervalMs: 200 },
   );
 }
 
+/**
+ * @param {import("../.pi/extensions/webui/rpc-children.ts").RpcChildManager} mgr
+ * @param {number} id
+ * @param {number} [timeoutMs]
+ */
 async function waitForExit(mgr, id, timeoutMs = 10000) {
   const v = await waitFor(
     () => {

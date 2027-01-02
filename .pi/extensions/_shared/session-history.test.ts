@@ -13,6 +13,8 @@ import {
   discoverSessionsAsync,
   lexicalSessionScore,
   parseSessionFile,
+  readSessionTurnPage,
+  readSessionTurnPageAsync,
   searchSessions,
   searchSessionsWithMode,
   clearSessionOutlineCache,
@@ -225,6 +227,124 @@ describe("session-history", () => {
     ).toBeGreaterThan(
       lexicalSessionScore("auth grep src/auth/login.ts", weak, "/repo/current"),
     );
+  });
+});
+
+describe("session JSONL pagination (Perf HIGH 2)", () => {
+  let root: string;
+
+  beforeEach(() => {
+    clearSessionOutlineCache();
+    root = mkdtempSync(join(tmpdir(), "lc-session-page-"));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    clearSessionOutlineCache();
+  });
+
+  it("stops after one lookahead turn in sync and async paged reads", async () => {
+    const file = join(root, "large.jsonl");
+    const lines = Array.from({ length: 20000 }, (_, i) =>
+      JSON.stringify({
+        role: "user",
+        content: `turn-${i}-` + "x".repeat(256),
+      }),
+    );
+    writeFileSync(file, lines.join("\n") + "\n");
+    const parseSpy = vi.spyOn(JSON, "parse");
+    const parsedTurnLines = () =>
+      parseSpy.mock.calls.filter(([line]) => String(line).includes('\"turn-'))
+        .length;
+
+    try {
+      const page = readSessionTurnPage(file, 10, 2)!;
+      expect(page.turns).toHaveLength(2);
+      expect(page.turns[0].text).toContain("turn-10-");
+      expect(page.turns[1].text).toContain("turn-11-");
+      expect(page.next).toBe(12);
+      // Lines 0..12 are needed: ten skipped turns, two returned turns, and
+      // one lookahead. None of the remaining 19,987 records are parsed.
+      expect(parsedTurnLines()).toBe(13);
+
+      parseSpy.mockClear();
+      const asyncPage = (await readSessionTurnPageAsync(file, 10, 2))!;
+      expect(asyncPage.turns.map((turn) => turn.text)).toEqual(
+        page.turns.map((turn) => turn.text),
+      );
+      expect(asyncPage.next).toBe(12);
+      expect(parsedTurnLines()).toBe(13);
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
+
+  it("pages visible turns without losing tool-output filtering", () => {
+    const file = join(root, "filtered.jsonl");
+    writeFileSync(
+      file,
+      [
+        { role: "user", content: "zero" },
+        { role: "tool", toolName: "read", content: "hidden tool output" },
+        { role: "assistant", content: "one" },
+        { role: "user", content: "two" },
+        { role: "tool_result", content: "also hidden" },
+        { role: "assistant", content: "three" },
+      ]
+        .map((line) => JSON.stringify(line))
+        .join("\n") + "\n",
+    );
+
+    const page = readSessionTurnPage(file, 1, 1, false)!;
+    expect(page.turns.map((turn) => turn.text)).toEqual(["one"]);
+    expect(page.next).toBe(2);
+    const included = readSessionTurnPage(file, 1, 2, true)!;
+    expect(included.turns.map((turn) => turn.text)).toEqual([
+      "hidden tool output",
+      "one",
+    ]);
+    expect(included.next).toBe(3);
+  });
+
+  it("matches full-parser cursor semantics for large whitespace prefixes", () => {
+    const file = join(root, "whitespace.jsonl");
+    writeFileSync(
+      file,
+      [
+        {
+          role: "user",
+          content: " ".repeat(SESSION_EVENT_TEXT_MAX_CHARS + 100) + "first",
+        },
+        { role: "tool", toolName: "read", content: "tool output" },
+        { role: "assistant", content: "second" },
+        { role: "user", content: "third" },
+      ]
+        .map((event) => JSON.stringify(event))
+        .join("\n") + "\n",
+    );
+    const full = parseSessionFile(file)!;
+    for (const includeToolOutput of [false, true]) {
+      const visible = full.turns.filter(
+        (turn) =>
+          includeToolOutput ||
+          (!turn.toolName &&
+            turn.role !== "tool" &&
+            turn.role !== "tool_result"),
+      );
+      for (const [start, count] of [
+        [0, 1],
+        [1, 1],
+        [2, 2],
+        [4, 0],
+        [9, 2],
+      ]) {
+        const page = readSessionTurnPage(file, start, count, includeToolOutput);
+        expect(page?.turns).toEqual(visible.slice(start, start + count));
+        expect(page?.next).toBe(
+          start + count < visible.length ? start + count : null,
+        );
+      }
+    }
   });
 });
 

@@ -4,12 +4,21 @@
 
 import { createHash } from "node:crypto";
 
+/**
+ * @typedef {import("./types.js").SingleResult} SingleResult
+ * @typedef {import("@earendil-works/pi-ai").AssistantMessage} AssistantMessage
+ * @typedef {import("@earendil-works/pi-ai").Message} Message
+ * @typedef {SingleResult & {__seenMessageSignatures?: Set<string>, __seenJsonLineSignatures?: Set<string>}} EventResult
+ * @typedef {{type?: string, message?: AssistantMessage, messages?: AssistantMessage[], reason?: unknown}} PiEvent
+ */
+
 // Cap for error text surfaced in tool results: a chatty child (stack-dump
 // loop, huge stderr) must not bloat the model's context with a multi-MB
 // tool-result string. The tail is dropped with an explicit marker; this is
 // the same magnitude as the pipeline's toPhaseOutcome error cap.
 const ERROR_TEXT_MAX_CHARS = 2000;
 
+/** @param {string} message @returns {string} */
 export function capErrorText(message) {
   if (typeof message !== "string") return message;
   if (message.length <= ERROR_TEXT_MAX_CHARS) return message;
@@ -19,6 +28,7 @@ export function capErrorText(message) {
   );
 }
 
+/** @param {EventResult} result @returns {Set<string>} */
 function getSeenMessageSignatures(result) {
   if (
     !Object.prototype.hasOwnProperty.call(result, "__seenMessageSignatures")
@@ -30,9 +40,10 @@ function getSeenMessageSignatures(result) {
       writable: false,
     });
   }
-  return result.__seenMessageSignatures;
+  return /** @type {Set<string>} */ (result.__seenMessageSignatures);
 }
 
+/** @param {EventResult} result @returns {Set<string>} */
 function getSeenJsonLineSignatures(result) {
   if (
     !Object.prototype.hasOwnProperty.call(result, "__seenJsonLineSignatures")
@@ -44,9 +55,13 @@ function getSeenJsonLineSignatures(result) {
       writable: false,
     });
   }
-  return result.__seenJsonLineSignatures;
+  return /** @type {Set<string>} */ (result.__seenJsonLineSignatures);
 }
 
+/**
+ * @param {EventResult} result
+ * @param {string} line
+ */
 function claimJsonLine(result, line) {
   const lineSignatures = getSeenJsonLineSignatures(result);
   const lineSignature = createHash("sha256").update(line).digest("hex");
@@ -54,7 +69,8 @@ function claimJsonLine(result, line) {
   // Keep this optimization bounded: a child with many unrelated events must
   // not grow a second unbounded payload index alongside result.messages.
   if (lineSignatures.size >= 128) {
-    lineSignatures.delete(lineSignatures.values().next().value);
+    const oldest = lineSignatures.values().next();
+    if (!oldest.done) lineSignatures.delete(oldest.value);
   }
   lineSignatures.add(lineSignature);
   return true;
@@ -64,6 +80,7 @@ function claimJsonLine(result, line) {
 // by object identity as well, so direct/reused finalization payloads (notably
 // agent_end.messages) do not repeatedly stringify and hash the same large
 // message. The Set on result remains the cross-event dedupe authority.
+/** @type {WeakMap<object, string>} */
 const messageSignatureCache = new WeakMap();
 
 /**
@@ -83,22 +100,28 @@ const messageSignatureCache = new WeakMap();
  * hashing would dedupe only exact-line retransmits and double-count
  * turns/tokens on the cross-event case.)
  */
+/** @param {unknown} message @returns {string} */
 function getMessageSignature(message) {
   const cacheable =
     (typeof message === "object" && message !== null) ||
     typeof message === "function";
   if (cacheable) {
-    const cached = messageSignatureCache.get(message);
+    const cached = messageSignatureCache.get(/** @type {object} */ (message));
     if (cached) return cached;
   }
   const signature = createHash("sha256")
-    .update(JSON.stringify(message))
+    .update(JSON.stringify(message) ?? "undefined")
     .digest("hex")
     .slice(0, 16);
-  if (cacheable) messageSignatureCache.set(message, signature);
+  if (cacheable)
+    messageSignatureCache.set(/** @type {object} */ (message), signature);
   return signature;
 }
 
+/**
+ * @param {EventResult} result
+ * @param {AssistantMessage | null | undefined} message
+ */
 function updateAssistantMetadata(result, message) {
   if (!message || message.role !== "assistant") return;
   // The model the CHILD reports running with is authoritative: the runner
@@ -110,6 +133,11 @@ function updateAssistantMetadata(result, message) {
   if (message.errorMessage) result.errorMessage = message.errorMessage;
 }
 
+/**
+ * @param {EventResult} result
+ * @param {AssistantMessage | null | undefined} message
+ * @returns {boolean}
+ */
 function addAssistantMessage(result, message) {
   if (!message || message.role !== "assistant") return false;
 
@@ -136,28 +164,40 @@ function addAssistantMessage(result, message) {
   return true;
 }
 
+/**
+ * @param {EventResult} result
+ * @param {unknown} messages
+ * @returns {boolean}
+ */
 function addAssistantMessages(result, messages) {
   if (!Array.isArray(messages)) return false;
+  const assistantMessages = /** @type {AssistantMessage[]} */ (messages);
   let changed = false;
-  for (const message of messages) {
+  for (const message of assistantMessages) {
     if (addAssistantMessage(result, message)) changed = true;
   }
   return changed;
 }
 
+/**
+ * @param {unknown} event
+ * @param {EventResult} result
+ * @returns {boolean}
+ */
 export function processPiEvent(event, result) {
   if (!event || typeof event !== "object") return false;
+  const piEvent = /** @type {PiEvent} */ (event);
 
-  switch (event.type) {
+  switch (piEvent.type) {
     case "message_end":
-      return addAssistantMessage(result, event.message);
+      return addAssistantMessage(result, piEvent.message);
 
     case "turn_end":
-      return addAssistantMessage(result, event.message);
+      return addAssistantMessage(result, piEvent.message);
 
     case "agent_end":
       result.sawAgentEnd = true;
-      return addAssistantMessages(result, event.messages);
+      return addAssistantMessages(result, piEvent.messages);
 
     case "agent_settled":
       // Pi emits this after the prompt's finally path, i.e. after all agent
@@ -175,8 +215,8 @@ export function processPiEvent(event, result) {
       // dying from a confirmed step loop. Stored for runSingleAttempt,
       // which forces the abort outcome with this reason. Blank / non-string
       // reasons are ignored (defensive — the child always writes a string).
-      if (typeof event.reason === "string" && event.reason.trim()) {
-        result.loopAbortReason = event.reason.trim();
+      if (typeof piEvent.reason === "string" && piEvent.reason.trim()) {
+        result.loopAbortReason = piEvent.reason.trim();
       }
       return false;
 
@@ -186,8 +226,8 @@ export function processPiEvent(event, result) {
       // call that outlived the per-call timeout (default 30 minutes). Same
       // store-and-force pattern as loop_guard_abort. Blank / non-string
       // reasons are ignored (defensive — the child always writes a string).
-      if (typeof event.reason === "string" && event.reason.trim()) {
-        result.toolTimeoutAbortReason = event.reason.trim();
+      if (typeof piEvent.reason === "string" && piEvent.reason.trim()) {
+        result.toolTimeoutAbortReason = piEvent.reason.trim();
       }
       return false;
 
@@ -195,8 +235,8 @@ export function processPiEvent(event, result) {
       // Emitted by turn-cap immediately before ctx.abort(). Keep the reason
       // on the result so runSingleAttempt can force the canonical abort
       // outcome even if an earlier assistant message looked complete.
-      if (typeof event.reason === "string" && event.reason.trim()) {
-        result.turnCapAbortReason = event.reason.trim();
+      if (typeof piEvent.reason === "string" && piEvent.reason.trim()) {
+        result.turnCapAbortReason = piEvent.reason.trim();
       }
       return false;
 
@@ -205,6 +245,11 @@ export function processPiEvent(event, result) {
   }
 }
 
+/**
+ * @param {string} line
+ * @param {EventResult} result
+ * @returns {boolean}
+ */
 export function processPiJsonLine(line, result) {
   if (!line.trim()) return false;
 
@@ -214,6 +259,7 @@ export function processPiJsonLine(line, result) {
   // lines still go through the message-level dedupe below.
   if (!claimJsonLine(result, line)) return false;
 
+  /** @type {unknown} */
   let event;
   try {
     event = JSON.parse(line);
@@ -240,10 +286,16 @@ const CHILD_ABORT_EVENT_TYPES = new Set([
  * separate from the normal event parser: stderr also contains arbitrary
  * diagnostics, and only the three explicit abort records may affect a result.
  */
+/**
+ * @param {string} line
+ * @param {EventResult} result
+ * @returns {boolean}
+ */
 export function processPiAbortJsonLine(line, result) {
   if (!line.trim()) return false;
   if (!claimJsonLine(result, line)) return false;
 
+  /** @type {unknown} */
   let event;
   try {
     event = JSON.parse(line);
@@ -251,15 +303,19 @@ export function processPiAbortJsonLine(line, result) {
     return false;
   }
 
-  if (!event || !CHILD_ABORT_EVENT_TYPES.has(event.type)) return false;
-  return processPiEvent(event, result);
+  if (!event || typeof event !== "object") return false;
+  const abortEvent = /** @type {PiEvent} */ (event);
+  if (!CHILD_ABORT_EVENT_TYPES.has(abortEvent.type ?? "")) return false;
+  return processPiEvent(abortEvent, result);
 }
 
+/** @param {unknown} messages @returns {string} */
 export function getFinalAssistantText(messages) {
   if (!Array.isArray(messages)) return "";
+  const messageList = /** @type {Message[]} */ (messages);
 
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
+  for (let i = messageList.length - 1; i >= 0; i--) {
+    const message = messageList[i];
     if (
       !message ||
       message.role !== "assistant" ||
@@ -282,6 +338,7 @@ export function getFinalAssistantText(messages) {
   return "";
 }
 
+/** @param {SingleResult} result @returns {string} */
 export function getResultSummaryText(result) {
   const isError =
     (typeof result?.exitCode === "number" && result.exitCode > 0) ||

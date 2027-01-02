@@ -1,57 +1,135 @@
 {
-  "lines": 65.4,
-  "statements": 65.4,
-  "branches": 78.8,
-  "functions": 80.3,
+  "lines": 78.33,
+  "statements": 78.33,
+  "branches": 77.91,
+  "functions": 82.55,
   "files": {
     ".pi/extensions/finalize-warn/index.ts": {
-      "lines": 95,
-      "statements": 95,
-      "branches": 90,
-      "functions": 95
+      "lines": 99.5,
+      "statements": 99.5,
+      "branches": 94.5,
+      "functions": 99.5
     },
     ".pi/extensions/compatibility/index.ts": {
-      "lines": 95,
-      "statements": 95,
-      "branches": 85,
-      "functions": 95
+      "lines": 99.5,
+      "statements": 99.5,
+      "branches": 90.04,
+      "functions": 99.5
     },
     ".pi/extensions/output-parser/index.ts": {
-      "lines": 95,
-      "statements": 95,
-      "branches": 90,
-      "functions": 95
+      "lines": 99.5,
+      "statements": 99.5,
+      "branches": 95.15,
+      "functions": 99.5
     },
     ".pi/extensions/subprocess/index.ts": {
-      "lines": 95,
-      "statements": 95,
-      "branches": 90,
-      "functions": 95
+      "lines": 99.5,
+      "statements": 99.5,
+      "branches": 96.37,
+      "functions": 99.5
     },
     ".pi/extensions/_shared/subprocess.ts": {
-      "lines": 85,
-      "statements": 85,
-      "branches": 70,
-      "functions": 80
+      "lines": 89.5,
+      "statements": 89.5,
+      "branches": 99.5,
+      "functions": 82.83
     },
     ".pi/extensions/_shared/subprocess-preload.mjs": {
-      "lines": 95,
-      "statements": 95,
-      "branches": 95,
-      "functions": 95
+      "lines": 99.5,
+      "statements": 99.5,
+      "branches": 99.5,
+      "functions": 99.5
     },
     ".pi/extensions/pi-insights/cache.ts": {
-      "lines": 95,
-      "statements": 95,
-      "branches": 90,
-      "functions": 95
+      "lines": 99.5,
+      "statements": 99.5,
+      "branches": 93.25,
+      "functions": 99.5
+    },
+    ".pi/extensions/pi-insights/index.ts": {
+      "lines": 90.8,
+      "statements": 90.8,
+      "branches": 66.66,
+      "functions": 99.5
     },
     ".pi/extensions/pi-insights/server.ts": {
-      "lines": 95,
-      "statements": 95,
-      "branches": 95,
-      "functions": 95
+      "lines": 99.5,
+      "statements": 99.5,
+      "branches": 99.5,
+      "functions": 99.5
+    },
+    ".pi/extensions/lsp/lsp-tool.ts": {
+      "lines": 98,
+      "statements": 98,
+      "branches": 91.35,
+      "functions": 99.5
+    },
+    ".pi/extensions/powerline-footer-unified/index.ts": {
+      "lines": 99.5,
+      "statements": 99.5,
+      "branches": 99.5,
+      "functions": 99.5
+    },
+    ".pi/extensions/webui/commands.ts": {
+      "lines": 83.84,
+      "statements": 83.84,
+      "branches": 69.65,
+      "functions": 99
+    },
+    ".pi/extensions/webui/rpc-children.ts": {
+      "lines": 85.9,
+      "statements": 85.9,
+      "branches": 68.5,
+      "functions": 75.38
+    },
+    ".pi/extensions/webui/server.mjs": {
+      "lines": 91.39,
+      "statements": 91.39,
+      "branches": 83.02,
+      "functions": 74.3
+    },
+    ".pi/extensions/webui/server-ops.mjs": {
+      "lines": 96.62,
+      "statements": 96.62,
+      "branches": 84.71,
+      "functions": 92.54
+    },
+    ".pi/extensions/concurrency/index.ts": {
+      "lines": 90.89,
+      "statements": 90.89,
+      "branches": 79.93,
+      "functions": 99
+    },
+    ".pi/extensions/session-delete/index.ts": {
+      "lines": 99.5,
+      "statements": 99.5,
+      "branches": 99.5,
+      "functions": 99.5
+    },
+    ".pi/extensions/session-affinity/index.ts": {
+      "lines": 95.62,
+      "statements": 95.62,
+      "branches": 91.59,
+      "functions": 99
+    },
+    ".pi/extensions/tool-timeout/index.ts": {
+      "lines": 98.2,
+      "statements": 98.2,
+      "branches": 97.07,
+      "functions": 99
+    },
+    "bin/update-check.mjs": {
+      "lines": 89.77,
+      "statements": 89.77,
+      "branches": 88.93,
+      "functions": 99
+    },
+    "bin/launcher-helpers.mjs": {
+      "lines": 71.13,
+      "statements": 71.13,
+      "branches": 88.74,
+      "functions": 79
     }
   },
-  "_note": "Rise-only aggregate and per-file coverage floor for the full hermetic Vitest suite (`npm run test:coverage`), covering .pi/extensions, bin/, and scripts/ while excluding declaration-only .d.mts/.d.cts files. Fails CI only on DROPS below these numbers (scripts/coverage-ratchet.mjs). Measured 72.76/72.76/78.95/81.75 (lines/statements/branches/functions), 5,088 passed and 3 skipped; aggregate floors are retained while the new per-file floors enforce the critical composition roots. The branch floor moved from 80.30 to 78.80 only because the measured scope now accurately includes bin/scripts and removes declaration-only distortion; this is a scope re-baseline, not a waiver. The files map enforces critical composition-root floors and rejects missing summary entries. Add focused tests to raise all metrics. Do not use --update blindly (it stores the exact measurement and leaves no cushion): rerun coverage, then edit the floors back down ~0.5pt. The earlier scoped baseline was 62.50/62.50/80.30/77.80."
+  "_note": "Rise-only aggregate and per-file coverage floor for the full hermetic Vitest suite (`npm run test:coverage`). Spawn-only launchers and standalone E2E drivers are explicitly excluded from the in-process Vitest summary; `npm run test:coverage:e2e` instruments that hermetic matrix with c8/NODE_V8_COVERAGE and gates coverage/e2e/coverage-summary.json separately with scripts/coverage-e2e-baseline.json. Missing critical files fail. Measured unit totals 78.83/78.83/78.41/83.05 (lines/statements/branches/functions), 5,397 passed and 3 skipped; floors are cushioned ~0.5pt (per-file additions ~1pt). The small branch scope re-baseline from 78.80 to 78.41 reflects the explicit spawn/E2E exclusions and newly measured tree, not a waiver; lines/statements/functions rise. Add focused tests to raise every metric. Do not use --update blindly."
 }

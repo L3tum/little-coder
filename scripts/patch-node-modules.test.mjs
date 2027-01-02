@@ -26,6 +26,7 @@ import {
 const root = process.cwd();
 
 /** The file targeted by one of the remaining exact-text patches. */
+/** @param {{ resolvePath?: (root: string) => string | null, path: string[] }} patch @returns {string | null} */
 function patchTargetFile(patch) {
   return patch.resolvePath
     ? patch.resolvePath(root)
@@ -59,6 +60,7 @@ describe("postinstall node_modules patches", () => {
         ).toBe(false);
         continue;
       }
+      if (!file) continue;
       const current = readFileSync(file, "utf8");
       const canApply = current.includes(patch.oldText);
       const alreadyApplied = isPatchApplied(current, patch);
@@ -120,10 +122,13 @@ describe("vendored pi runtime chunk synchronization", () => {
   const anchor =
     "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.";
   const chunkName = "chunk-JVUZSMYM.js";
+  /** @param {string} text */
   const hash = (text) => createHash("sha256").update(text).digest("hex");
+  /** @param {string} body */
   const chunk = (body) =>
     `const anchor = ${JSON.stringify(anchor)};\n${body}\n`;
 
+  /** @param {string} current @param {string} vendored @param {string} [targetName] */
   function fixture(current, vendored, targetName = chunkName) {
     const dir = mkdtempSync(join(tmpdir(), "pi-vendor-"));
     const chunks = join(

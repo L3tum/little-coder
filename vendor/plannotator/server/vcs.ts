@@ -162,7 +162,7 @@ export const reviewRuntime: ReviewGitRuntime = {
 export const jjRuntime: ReviewJjRuntime = {
 	runJj(
 		args: string[],
-		options?: { cwd?: string; timeoutMs?: number },
+		options?: { cwd?: string; timeoutMs?: number; maxOutputBytes?: number },
 	): Promise<GitCommandResult> {
 		return runCommand("jj", args, "jj not found", options);
 	},

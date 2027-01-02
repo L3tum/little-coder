@@ -1,7 +1,15 @@
 import { glob as fsGlob, realpath } from "node:fs/promises";
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, sep } from "node:path";
 import { normalizeBound } from "./limits.ts";
 import { canonicalizePath } from "../_shared/security-policy.mjs";
+import {
+  NonRegularFileError,
+  captureBaseIdentity,
+  openContainedFile,
+  validateContainedFile,
+  type BaseIdentity,
+  type OpenedContainedFile,
+} from "./fd-containment.ts";
 
 // Bounded file globbing. The naive `for await (…glob…) { if (len>=500) break }`
 // only caps MATCHES — it does nothing about the WALK. Run from a huge root
@@ -57,7 +65,10 @@ export const DEFAULT_HEAVY_DIRS: ReadonlySet<string> = new Set([
 ]);
 
 export interface GlobOptions {
-  base: string;
+  /** Base directory. Defaults to "." beneath opts.cwd (or process.cwd). */
+  base?: string;
+  /** Event working directory used to resolve an omitted or relative base. */
+  cwd?: string;
   maxScan?: number;
   maxMatches?: number;
   heavyDirs?: ReadonlySet<string>;
@@ -70,7 +81,14 @@ export interface GlobOutcome {
   scanTruncated: boolean;
   /** matches were capped at maxMatches */
   matchTruncated: boolean;
+  /** Discovery-time canonical base path and directory identity. */
+  base: BaseIdentity;
 }
+
+/** Render-only input retains compatibility with hand-built display fixtures. */
+export type GlobOutcomeRenderInput = Omit<GlobOutcome, "base"> & {
+  base?: BaseIdentity;
+};
 
 export const DEFAULT_MAX_SCAN = 200_000;
 export const DEFAULT_MAX_MATCHES = 500;
@@ -83,43 +101,56 @@ export function normalizeMaxMatches(value: unknown): number {
   return normalizeBound(value, DEFAULT_MAX_MATCHES, DEFAULT_MAX_MATCHES);
 }
 
-export function normalizeGlobBase(base: string): string {
-  // fs.glob does not expand ~. Keep every other spelling intact: relative
-  // bases retain their old output shape, and raw link/.. components must reach
-  // realpath in kernel order rather than being collapsed lexically.
-  return base.startsWith("~") ? canonicalizePath(process.cwd(), base) : base;
-}
-
-function withinCanonicalRoot(root: string, target: string): boolean {
-  const rel = relative(root, target);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-}
-
-async function realpathMatch(
-  candidate: string,
-  canonicalBase: string,
-): Promise<string> {
-  // realpath, rather than path.resolve, is intentional: it resolves every
-  // symlink component before applying any following `..` component, just as
-  // the kernel does when the matched path is opened.
-  const canonicalMatch = await realpath(candidate);
-  if (!withinCanonicalRoot(canonicalBase, canonicalMatch)) {
-    throw new Error(
-      `glob match resolves outside base: ${candidate} -> ${canonicalMatch}`,
-    );
+export function normalizeGlobBase(base: string, cwd?: string): string {
+  // fs.glob does not expand ~. Keep every other spelling intact unless an
+  // event cwd was supplied: relative bases then retain their raw link/..
+  // components while being anchored at the same directory as the permission
+  // gate. The one-argument form preserves the historical relative output.
+  if (base.startsWith("~")) {
+    return canonicalizePath(cwd || process.cwd(), base);
   }
-  return canonicalMatch;
+  if (cwd && !isAbsolute(base)) {
+    if (base === "" || base === ".") return cwd;
+    return `${cwd}${sep}${base}`;
+  }
+  return base;
 }
 
-/** Re-check a match immediately before a reader opens it. globFiles performs
- * the same check while walking; findRead uses this second check to close the
- * gap between matching and reading. */
+function matchCandidate(match: string, cwd?: string): string {
+  return cwd && !isAbsolute(match) ? `${cwd}${sep}${match}` : match;
+}
+
+/** Open and validate a match immediately before a reader uses its handle. */
+export async function openContainedMatchWithinBase(
+  match: string,
+  base: string,
+  cwd?: string,
+  discoveryBase?: BaseIdentity,
+): Promise<OpenedContainedFile> {
+  const normalizedBase = normalizeGlobBase(base, cwd);
+  if (discoveryBase) {
+    // Keep the discovery-time path/dev/ino token, but re-resolve the exact
+    // normalized base spelling supplied for this read. openContainedFile
+    // checks both the current path and directory identity before and after
+    // its final no-follow open.
+    return openContainedFile(matchCandidate(match, cwd), {
+      ...discoveryBase,
+      source: normalizedBase,
+    });
+  }
+  const canonicalBase = await realpath(normalizedBase);
+  return openContainedFile(matchCandidate(match, cwd), canonicalBase);
+}
+
+/** Backwards-compatible canonical-path check with the same descriptor
+ * validation used by glob discovery and findRead. */
 export async function realpathMatchWithinBase(
   match: string,
   base: string,
+  cwd?: string,
 ): Promise<string> {
-  const canonicalBase = await realpath(normalizeGlobBase(base));
-  return realpathMatch(match, canonicalBase);
+  const canonicalBase = await realpath(normalizeGlobBase(base, cwd));
+  return validateContainedFile(matchCandidate(match, cwd), canonicalBase);
 }
 
 // These checks are deliberately conservative for brace syntax. A standalone
@@ -144,7 +175,7 @@ function patternHasAbsoluteAlternative(pattern: string): boolean {
 
 export async function globFiles(
   pattern: string,
-  opts: GlobOptions,
+  opts: GlobOptions = {},
 ): Promise<GlobOutcome> {
   if (patternHasParentTraversal(pattern)) {
     throw new Error(`pattern escapes base: ${pattern}`);
@@ -156,8 +187,8 @@ export async function globFiles(
   const maxScan = normalizeMaxScan(opts.maxScan);
   const maxMatches = normalizeMaxMatches(opts.maxMatches);
   const heavy = opts.heavyDirs ?? DEFAULT_HEAVY_DIRS;
-  const base = normalizeGlobBase(opts.base);
-  const canonicalBase = await realpath(base);
+  const base = normalizeGlobBase(opts.base || ".", opts.cwd);
+  const baseIdentity = await captureBaseIdentity(base);
 
   const matches: string[] = [];
   let scanned = 0;
@@ -191,12 +222,20 @@ export async function globFiles(
     // in kernel order. Absolute fs.glob results are already absolute and must
     // not be prefixed with base a second time.
     const candidate = isAbsolute(matched) ? matched : `${base}${sep}${matched}`;
-    await realpathMatch(candidate, canonicalBase);
+    try {
+      // Discovery opens every match too, so hard links and non-regular files
+      // cannot slip through the later findRead open. Directory entries are
+      // not file results and are skipped after their descriptor is checked.
+      await validateContainedFile(candidate, baseIdentity);
+    } catch (error) {
+      if (error instanceof NonRegularFileError) continue;
+      throw error;
+    }
 
     // Check the zero bound before pushing. This also makes maxMatches=0 and
     // negative normalized bounds return no files instead of one accidental
-    // match. The current implementation marks a cap as truncated as soon as
-    // it is reached, preserving the existing outcome contract.
+    // match. Reaching the cap marks the walk as truncated, preserving the
+    // existing outcome contract.
     if (matches.length >= maxMatches) {
       matchTruncated = true;
       break;
@@ -209,27 +248,42 @@ export async function globFiles(
   }
 
   matches.sort();
-  return { matches, scanned, scanTruncated, matchTruncated };
+  return {
+    matches,
+    scanned,
+    scanTruncated,
+    matchTruncated,
+    base: baseIdentity,
+  };
 }
 
 /** Render a globFiles outcome as the tool's text output, with a one-line note
  *  when results were cut short so the model knows to narrow its search. */
 export function renderGlobOutcome(
-  o: GlobOutcome,
+  o: GlobOutcomeRenderInput,
   maxScan = DEFAULT_MAX_SCAN,
   maxMatches = DEFAULT_MAX_MATCHES,
 ): string {
   const scanCap = normalizeMaxScan(maxScan);
   const matchCap = normalizeMaxMatches(maxMatches);
   if (o.matches.length === 0) {
+    const scanNote = `search stopped after scanning ${scanCap} entries — narrow the base path; build/dependency/cache dirs are skipped automatically`;
+    if (o.matchTruncated) {
+      const notes = [
+        `stopped at ${matchCap} matches — increase maxMatches to return them`,
+      ];
+      if (o.scanTruncated) notes.push(scanNote);
+      return `No files matched\n… (${notes.join("; ")})`;
+    }
     return o.scanTruncated
-      ? `No files matched (search stopped after scanning ${scanCap} entries — narrow the base path; build/dependency/cache dirs are skipped automatically).`
+      ? `No files matched (${scanNote}).`
       : "No files matched";
   }
   let text = o.matches.join("\n");
   if (o.matchTruncated) {
     text += `\n… (stopped at ${matchCap} matches — narrow the pattern for the rest)`;
-  } else if (o.scanTruncated) {
+  }
+  if (o.scanTruncated) {
     text += `\n… (search stopped after scanning ${scanCap} entries — results may be incomplete; narrow the base path)`;
   }
   return text;

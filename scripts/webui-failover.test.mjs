@@ -9,6 +9,7 @@ const SCRIPT = fileURLToPath(new URL("./webui-failover.mjs", import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 /** Run the real gate with its no-TUI test outcome and isolated temp root. */
+/** @param {"failure" | "success"} mode */
 function run(mode) {
   const tmp = mkdtempSync(join(tmpdir(), "webui-failover-test-"));
   try {

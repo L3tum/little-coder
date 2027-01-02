@@ -1,5 +1,12 @@
-import { lstatSync, readFileSync, statSync } from "node:fs";
-import { lstat, readFile, stat } from "node:fs/promises";
+import {
+  closeSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+} from "node:fs";
+import { lstat, open, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import {
@@ -541,6 +548,7 @@ function cachePut(
 function cachedParseSessionFile(
   path: string,
   walkFreshnessKey?: string | null,
+  knownSize?: number,
 ): SessionOutline | undefined {
   try {
     const cache = outlineCacheStore();
@@ -564,7 +572,7 @@ function cachedParseSessionFile(
       enforceOutlineCacheBounds(cache);
       return hit.outline;
     }
-    const outline = parseSessionFileOutline(path);
+    const outline = parseSessionFileOutline(path, knownSize);
     if (outline) cachePut(path, key, outline);
     return outline;
   } catch {
@@ -575,6 +583,7 @@ function cachedParseSessionFile(
 async function cachedParseSessionFileAsync(
   path: string,
   walkFreshnessKey?: string | null,
+  knownSize?: number,
 ): Promise<SessionOutline | undefined> {
   try {
     const cache = outlineCacheStore();
@@ -601,7 +610,7 @@ async function cachedParseSessionFileAsync(
       }
       key = confirmedKey;
     }
-    const outline = await parseSessionFileOutlineAsync(path);
+    const outline = await parseSessionFileOutlineAsync(path, knownSize);
     if (outline) cachePut(path, key, outline);
     return outline;
   } catch {
@@ -651,105 +660,266 @@ function boundOutlineInPlace(outline: SessionOutline): void {
   markOutlineTextBounded(outline);
 }
 
+/**
+ * Turn normalization is shared by full transcript reads, cached outlines,
+ * and paged reads. Paged reads normalize only the prefix needed for the
+ * requested page plus one lookahead turn, keeping cursor and text semantics
+ * identical without retaining a whole transcript merely to slice a page.
+ */
+function sessionTurnFromEvent(
+  obj: RawSessionEvent,
+  boundedOutline: boolean,
+): SessionTurn | undefined {
+  const role = obj.role || obj.message?.role || obj.type;
+  const toolName = obj.toolName || obj.name || obj.tool?.name;
+  const text = boundedOutline
+    ? boundedEventText(obj)
+    : eventText(obj).replace(/\s+/g, " ").trim();
+  if (!role && !toolName && !text) return undefined;
+  return {
+    role: role || (toolName ? "tool" : "event"),
+    toolName,
+    text,
+    timestamp: obj.timestamp || obj.time,
+    cost: obj.cost ?? obj.usage?.cost ?? obj.message?.cost,
+    provider: obj.provider ?? obj.modelProvider ?? obj.message?.provider,
+    model: obj.model ?? obj.modelName ?? obj.message?.model,
+  };
+}
+
+class SessionOutlineBuilder {
+  readonly turns: SessionTurn[] = [];
+  private readonly textTurnIndices: number[] = [];
+  private readonly textTrimState: OutlineTextTrimState = { head: 0, chars: 0 };
+  private cwd: string | undefined;
+  private project: string | undefined;
+  private date: string | undefined;
+
+  constructor(
+    private readonly path: string,
+    private readonly boundedOutline: boolean,
+  ) {}
+
+  addLine(line: string): void {
+    if (!line.trim()) return;
+    let obj: RawSessionEvent | undefined;
+    try {
+      obj = JSON.parse(line) as RawSessionEvent;
+    } catch {
+      return;
+    }
+    if (!obj) return;
+    this.cwd ||= obj.cwd || obj.projectCwd || obj.session?.cwd;
+    this.project ||=
+      obj.project ||
+      obj.projectName ||
+      (this.cwd ? this.cwd.split(/[\\/]/).pop() : undefined);
+    this.date ||= obj.timestamp || obj.time || obj.createdAt;
+    const turn = sessionTurnFromEvent(obj, this.boundedOutline);
+    if (!turn) return;
+    this.turns.push(turn);
+    if (this.boundedOutline && turn.text.length > 0) {
+      this.textTurnIndices.push(this.turns.length - 1);
+      this.textTrimState.chars += turn.text.length;
+      trimOutlineText(this.turns, this.textTurnIndices, this.textTrimState);
+      // Reclaim the queue's consumed prefix occasionally without doing a
+      // splice for every trimmed event.
+      if (
+        this.textTrimState.head >= 1024 &&
+        this.textTrimState.head * 2 >= this.textTurnIndices.length
+      ) {
+        this.textTurnIndices.splice(0, this.textTrimState.head);
+        this.textTrimState.head = 0;
+      }
+    }
+  }
+
+  finish(): SessionOutline {
+    const outline: SessionOutline = {
+      id: relative(agentDir(), this.path).replace(/\.jsonl$/, ""),
+      path: this.path,
+      cwd: this.cwd,
+      project: this.project,
+      date: this.date,
+      turns: this.turns,
+    };
+    if (this.boundedOutline) markOutlineTextBounded(outline);
+    return outline;
+  }
+}
+
 function parseSessionContent(
   content: string,
   path: string,
   boundedOutline: boolean,
 ): SessionOutline | undefined {
   try {
-    const turns: SessionTurn[] = [];
-    // Text is retained newest-first within the per-outline budget. Keep a
-    // compact queue of text-bearing turn indices so trimming old text does
-    // not repeatedly scan the turn array.
-    const textTurnIndices: number[] = [];
-    const textTrimState: OutlineTextTrimState = { head: 0, chars: 0 };
-    let cwd: string | undefined;
-    let project: string | undefined;
-    let date: string | undefined;
+    const builder = new SessionOutlineBuilder(path, boundedOutline);
     // Scan JSONL lines in place rather than content.split("\n"), which
     // allocates an array containing every complete session line.
     let lineStart = 0;
     while (lineStart <= content.length) {
       const newline = content.indexOf("\n", lineStart);
       const lineEnd = newline < 0 ? content.length : newline;
-      const line = content.slice(lineStart, lineEnd);
-      if (line.trim()) {
-        let obj: RawSessionEvent | undefined;
-        try {
-          obj = JSON.parse(line);
-        } catch {
-          obj = undefined;
-        }
-        if (obj) {
-          cwd ||= obj.cwd || obj.projectCwd || obj.session?.cwd;
-          project ||=
-            obj.project ||
-            obj.projectName ||
-            (cwd ? cwd.split(/[\\/]/).pop() : undefined);
-          date ||= obj.timestamp || obj.time || obj.createdAt;
-          const role = obj.role || obj.message?.role || obj.type;
-          const toolName = obj.toolName || obj.name || obj.tool?.name;
-          const text = boundedOutline
-            ? boundedEventText(obj)
-            : eventText(obj).replace(/\s+/g, " ").trim();
-          if (role || toolName || text) {
-            turns.push({
-              role: role || (toolName ? "tool" : "event"),
-              toolName,
-              text,
-              timestamp: obj.timestamp || obj.time,
-              cost: obj.cost ?? obj.usage?.cost ?? obj.message?.cost,
-              provider:
-                obj.provider ?? obj.modelProvider ?? obj.message?.provider,
-              model: obj.model ?? obj.modelName ?? obj.message?.model,
-            });
-            if (boundedOutline && text.length > 0) {
-              textTurnIndices.push(turns.length - 1);
-              textTrimState.chars += text.length;
-              trimOutlineText(turns, textTurnIndices, textTrimState);
-              // Reclaim the queue's consumed prefix occasionally without
-              // doing a splice for every trimmed event.
-              if (
-                textTrimState.head >= 1024 &&
-                textTrimState.head * 2 >= textTurnIndices.length
-              ) {
-                textTurnIndices.splice(0, textTrimState.head);
-                textTrimState.head = 0;
-              }
-            }
-          }
-        }
-      }
+      builder.addLine(content.slice(lineStart, lineEnd));
       if (newline < 0) break;
       lineStart = newline + 1;
     }
-    const outline: SessionOutline = {
-      id: relative(agentDir(), path).replace(/\.jsonl$/, ""),
-      path,
-      cwd,
-      project,
-      date,
-      turns,
-    };
-    if (boundedOutline) markOutlineTextBounded(outline);
-    return outline;
+    return builder.finish();
   } catch {
     return undefined;
   }
 }
 
+// Small files retain the single-read fast path (and its existing fs test
+// seam). Large JSONL files are decoded incrementally, so discovery never
+// has to materialize the complete file as one string. The paged APIs below
+// always use these readers, regardless of file size.
+const JSONL_STREAM_CHUNK_BYTES = 64 * 1024;
+const JSONL_STREAM_MIN_BYTES = 128 * 1024;
+
+/**
+ * Byte-level JSONL splitter. Newline is ASCII, so it is safe to split before
+ * UTF-8 decoding. Partial records are retained as chunks and joined only when
+ * their newline arrives; this avoids both whole-file reads and quadratic
+ * string/buffer copying for a single multi-megabyte record.
+ */
+class JsonlLineSplitter {
+  private parts: Buffer[] = [];
+  private pendingBytes = 0;
+
+  *feed(chunk: Buffer): Generator<string> {
+    let start = 0;
+    while (true) {
+      const newline = chunk.indexOf(0x0a, start);
+      if (newline < 0) break;
+      const segment = chunk.subarray(start, newline);
+      if (this.parts.length === 0) {
+        yield segment.toString("utf8");
+      } else {
+        const line = Buffer.concat(
+          [...this.parts, segment],
+          this.pendingBytes + segment.length,
+        );
+        this.parts = [];
+        this.pendingBytes = 0;
+        yield line.toString("utf8");
+      }
+      start = newline + 1;
+    }
+    if (start < chunk.length) {
+      // The read buffer is reused, so retain an owned copy of the tail.
+      const tail = Buffer.from(chunk.subarray(start));
+      this.parts.push(tail);
+      this.pendingBytes += tail.length;
+    }
+  }
+
+  finish(): string | undefined {
+    if (this.pendingBytes === 0) return undefined;
+    const line = Buffer.concat(this.parts, this.pendingBytes).toString("utf8");
+    this.parts = [];
+    this.pendingBytes = 0;
+    return line;
+  }
+}
+
+function* streamJsonlLinesSync(path: string): Generator<string> {
+  const fd = openSync(path, "r");
+  const splitter = new JsonlLineSplitter();
+  const buffer = Buffer.alloc(JSONL_STREAM_CHUNK_BYTES);
+  let position = 0;
+  try {
+    while (true) {
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, position);
+      if (bytesRead === 0) break;
+      position += bytesRead;
+      for (const line of splitter.feed(buffer.subarray(0, bytesRead)))
+        yield line;
+    }
+    const finalLine = splitter.finish();
+    if (finalLine !== undefined) yield finalLine;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function* streamJsonlLinesAsync(path: string): AsyncGenerator<string> {
+  const handle = await open(path, "r");
+  const splitter = new JsonlLineSplitter();
+  const buffer = Buffer.alloc(JSONL_STREAM_CHUNK_BYTES);
+  let position = 0;
+  try {
+    while (true) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        0,
+        buffer.length,
+        position,
+      );
+      if (bytesRead === 0) break;
+      position += bytesRead;
+      for (const line of splitter.feed(buffer.subarray(0, bytesRead)))
+        yield line;
+    }
+    const finalLine = splitter.finish();
+    if (finalLine !== undefined) yield finalLine;
+  } finally {
+    await handle.close();
+  }
+}
+
+function parseSessionFileStreaming(
+  path: string,
+  boundedOutline: boolean,
+): SessionOutline | undefined {
+  const builder = new SessionOutlineBuilder(path, boundedOutline);
+  for (const line of streamJsonlLinesSync(path)) builder.addLine(line);
+  return builder.finish();
+}
+
+async function parseSessionFileStreamingAsync(
+  path: string,
+  boundedOutline: boolean,
+): Promise<SessionOutline | undefined> {
+  const builder = new SessionOutlineBuilder(path, boundedOutline);
+  for await (const line of streamJsonlLinesAsync(path)) builder.addLine(line);
+  return builder.finish();
+}
+
 export function parseSessionFile(path: string): SessionOutline | undefined {
   try {
-    // Public transcript reads must retain complete event text. Cached
-    // outlines use the bounded parser below instead.
+    // Public transcript reads retain complete event text. Large files are
+    // streamed line-by-line; small files keep the original readFileSync seam.
+    let size: number | undefined;
+    try {
+      size = statSync(path).size;
+    } catch {
+      // Preserve the old readFileSync seam for mocked/unusual filesystems.
+    }
+    if (size !== undefined && size >= JSONL_STREAM_MIN_BYTES)
+      return parseSessionFileStreaming(path, false);
     return parseSessionContent(readFileSync(path, "utf-8"), path, false);
   } catch {
     return undefined;
   }
 }
 
-function parseSessionFileOutline(path: string): SessionOutline | undefined {
+function parseSessionFileOutline(
+  path: string,
+  knownSize?: number,
+): SessionOutline | undefined {
   try {
+    let size = knownSize;
+    if (size === undefined) {
+      try {
+        size = statSync(path).size;
+      } catch {
+        // Fall through to the legacy read path.
+      }
+    }
+    if (size !== undefined && size >= JSONL_STREAM_MIN_BYTES)
+      return parseSessionFileStreaming(path, true);
     return parseSessionContent(readFileSync(path, "utf-8"), path, true);
   } catch {
     return undefined;
@@ -758,13 +928,177 @@ function parseSessionFileOutline(path: string): SessionOutline | undefined {
 
 async function parseSessionFileOutlineAsync(
   path: string,
+  knownSize?: number,
 ): Promise<SessionOutline | undefined> {
   try {
+    let size = knownSize;
+    if (size === undefined) {
+      try {
+        size = (await stat(path)).size;
+      } catch {
+        // Fall through to the legacy read path.
+      }
+    }
+    if (size !== undefined && size >= JSONL_STREAM_MIN_BYTES)
+      return await parseSessionFileStreamingAsync(path, true);
     const content = await readFile(path, "utf-8");
     return parseSessionContent(content, path, true);
   } catch {
     return undefined;
   }
+}
+
+export interface SessionTurnPage {
+  turns: SessionTurn[];
+  /** Cursor for the following page, or null at the end of the transcript. */
+  next: number | null;
+}
+
+function turnIsVisible(turn: SessionTurn, includeToolOutput: boolean): boolean {
+  return (
+    includeToolOutput ||
+    (!turn.toolName && turn.role !== "tool" && turn.role !== "tool_result")
+  );
+}
+
+/** Incremental page collector. It stops at the first lookahead turn. */
+class SessionPageCollector {
+  readonly turns: SessionTurn[] = [];
+  next: number | null = null;
+  private visibleIndex = 0;
+  private finished = false;
+
+  constructor(
+    private readonly start: number,
+    private readonly count: number,
+    private readonly includeToolOutput: boolean,
+  ) {}
+
+  /** Returns false when the caller should stop reading the JSONL stream. */
+  addLine(line: string): boolean {
+    if (this.finished || !line.trim()) return !this.finished;
+    let obj: RawSessionEvent | undefined;
+    try {
+      obj = JSON.parse(line) as RawSessionEvent;
+    } catch {
+      return true;
+    }
+    if (!obj) return true;
+    // Normalize at full fidelity even for skipped prefix turns. A bounded
+    // preview can disagree with the old parser for a huge string with more
+    // than 4 KiB of leading whitespace; those turns still occupy cursors.
+    const turn = sessionTurnFromEvent(obj, false);
+    if (!turn || !turnIsVisible(turn, this.includeToolOutput)) return true;
+    const index = this.visibleIndex++;
+    const pageEnd = this.start + this.count;
+    if (index >= pageEnd) {
+      this.next = pageEnd;
+      this.finished = true;
+      return false;
+    }
+    if (index >= this.start) this.turns.push(turn);
+    return true;
+  }
+
+  result(): SessionTurnPage {
+    return { turns: this.turns, next: this.next };
+  }
+}
+
+/**
+ * Read one visible-turn page without parsing the remainder of a JSONL file.
+ * The first turn after the requested page is used only as a lookahead to
+ * calculate `next`; it is not included in `turns`.
+ */
+export function readSessionTurnPage(
+  path: string,
+  start = 0,
+  count = 8,
+  includeToolOutput = false,
+): SessionTurnPage | undefined {
+  try {
+    const collector = new SessionPageCollector(start, count, includeToolOutput);
+    for (const line of streamJsonlLinesSync(path)) {
+      if (!collector.addLine(line)) break;
+    }
+    return collector.result();
+  } catch {
+    return undefined;
+  }
+}
+
+export async function readSessionTurnPageAsync(
+  path: string,
+  start = 0,
+  count = 8,
+  includeToolOutput = false,
+): Promise<SessionTurnPage | undefined> {
+  try {
+    const collector = new SessionPageCollector(start, count, includeToolOutput);
+    for await (const line of streamJsonlLinesAsync(path)) {
+      if (!collector.addLine(line)) break;
+    }
+    return collector.result();
+  } catch {
+    return undefined;
+  }
+}
+
+// Descriptive aliases for callers that think in terms of parsing a session
+// page rather than reading turns directly.
+export const parseSessionFilePage = readSessionTurnPage;
+export const parseSessionFilePageAsync = readSessionTurnPageAsync;
+
+function sessionIdForPath(path: string): string {
+  return relative(agentDir(), path).replace(/\.jsonl$/, "");
+}
+
+function sessionPathMatches(path: string, session: string): boolean {
+  const id = sessionIdForPath(path);
+  return id === session || path === session || id.endsWith(session);
+}
+
+/** Locate a session by the same id/path/suffix rules as breadcrumbs_read. */
+export function resolveSessionFile(
+  session: string,
+  base?: string,
+): string | undefined {
+  try {
+    const root = base ?? agentDir();
+    const matches = walkJsonl(root)
+      .map((info) => info.path)
+      .filter((path) => sessionPathMatches(path, session));
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      // The old discovery path sorted by outline date before applying the
+      // suffix match. Preserve that tie-break without paying for discovery
+      // in the usual unique-match case.
+      return discoverSessions(base).find((sessionOutline) =>
+        matches.includes(sessionOutline.path),
+      )?.path;
+    }
+  } catch {}
+  return undefined;
+}
+
+export async function resolveSessionFileAsync(
+  session: string,
+  base?: string,
+): Promise<string | undefined> {
+  try {
+    const root = base ?? agentDir();
+    const matches = (await walkJsonlAsync(root))
+      .map((info) => info.path)
+      .filter((path) => sessionPathMatches(path, session));
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      const sessions = await discoverSessionsAsync(base);
+      return sessions.find((sessionOutline) =>
+        matches.includes(sessionOutline.path),
+      )?.path;
+    }
+  } catch {}
+  return undefined;
 }
 
 function outlineDateForSort(session: SessionOutline): string {
@@ -775,7 +1109,9 @@ export function discoverSessions(base?: string): SessionOutline[] {
   try {
     const root = base ?? agentDir();
     return walkJsonl(root)
-      .map((info) => cachedParseSessionFile(info.path, infoFreshnessKey(info)))
+      .map((info) =>
+        cachedParseSessionFile(info.path, infoFreshnessKey(info), info.size),
+      )
       .filter((x): x is SessionOutline => !!x)
       .sort((a, b) =>
         outlineDateForSort(b).localeCompare(outlineDateForSort(a)),
@@ -801,6 +1137,7 @@ export async function discoverSessionsAsync(
           results[index] = await cachedParseSessionFileAsync(
             info.path,
             infoFreshnessKey(info),
+            info.size,
           );
         } catch {
           results[index] = undefined;

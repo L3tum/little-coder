@@ -27,6 +27,7 @@ import {
   canonicalizePath,
 } from "./atomic-write.mjs";
 
+/** @param {string} name @returns {string} */
 function mkTmp(name) {
   return mkdtempSync(join(tmpdir(), `aw-${name}-`));
 }
@@ -292,6 +293,127 @@ describe("atomic-write.mjs (lock-free atomic writer)", () => {
         atomicWriteJson(missing, { replacement: true }, { guard }),
       ).toThrow(/guard rejected/);
       expect(existsSync(missing)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a destination symlink swapped in after the initial validation", () => {
+    const root = mkTmp("replace-destination-symlink");
+    try {
+      const path = join(root, "doc.txt");
+      const outside = join(root, "outside.txt");
+      writeFileSync(path, "old backup");
+      writeFileSync(outside, "precious");
+      let swapped = false;
+
+      expect(() =>
+        atomicWriteText(path, "replacement", {
+          guard: () => {
+            if (!swapped) {
+              swapped = true;
+              unlinkSync(path);
+              symlinkSync(outside, path);
+            }
+            return true;
+          },
+        }),
+      ).toThrow(/symlink/);
+
+      expect(swapped).toBe(true);
+      expect(lstatSync(path).isSymbolicLink()).toBe(true);
+      expect(readFileSync(outside, "utf-8")).toBe("precious");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rechecks a destination symlink planted by the post-rename guard", () => {
+    const root = mkTmp("post-rename-destination-symlink");
+    try {
+      const path = join(root, "doc.txt");
+      const outside = join(root, "outside.txt");
+      writeFileSync(path, "old backup");
+      writeFileSync(outside, "precious");
+      let calls = 0;
+
+      expect(() =>
+        atomicWriteText(path, "replacement", {
+          guard: () => {
+            calls += 1;
+            if (calls === 2) {
+              unlinkSync(path);
+              symlinkSync(outside, path);
+            }
+            return true;
+          },
+        }),
+      ).toThrow(/symlink/);
+
+      expect(calls).toBe(2);
+      expect(readFileSync(path, "utf-8")).toBe("old backup");
+      expect(readFileSync(outside, "utf-8")).toBe("precious");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rolls back when the post-rename guard replaces the destination with another regular file", () => {
+    const root = mkTmp("post-rename-regular-replacement");
+    try {
+      const path = join(root, "doc.txt");
+      writeFileSync(path, "old backup");
+      let calls = 0;
+
+      expect(() =>
+        atomicWriteText(path, "replacement", {
+          guard: () => {
+            calls += 1;
+            if (calls === 2) {
+              unlinkSync(path);
+              writeFileSync(path, "unrelated content");
+            }
+            return true;
+          },
+        }),
+      ).toThrow(/identity|replaced/);
+
+      expect(calls).toBe(2);
+      expect(readFileSync(path, "utf-8")).toBe("old backup");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rolls back a post-rename regular-file replacement without a guard", () => {
+    const root = mkTmp("post-rename-regular-no-guard");
+    try {
+      const path = join(root, "doc.txt");
+      const tmp = `${path}.tmp-${process.pid}`;
+      writeFileSync(path, "old backup");
+      const parentIdentity = statSync(root);
+      let tempSeen = false;
+      let replaced = false;
+
+      expect(() =>
+        atomicWriteText(path, "replacement", {
+          expectedParent: root,
+          get expectedParentIdentity() {
+            // Use parent validation as a race seam when no guard exists. The
+            // temp disappearing marks the post-rename validation pass.
+            if (existsSync(tmp)) tempSeen = true;
+            if (tempSeen && !existsSync(tmp) && !replaced) {
+              replaced = true;
+              unlinkSync(path);
+              writeFileSync(path, "unrelated content");
+            }
+            return parentIdentity;
+          },
+        }),
+      ).toThrow(/identity/);
+
+      expect(replaced).toBe(true);
+      expect(readFileSync(path, "utf-8")).toBe("old backup");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

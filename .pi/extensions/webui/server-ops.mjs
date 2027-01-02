@@ -668,7 +668,7 @@ export function buildOpRegistry(deps) {
   const handle_workflow_run = async (body, snap) => {
     const cwd = requireWorkflowCwd(snap, body.cwd);
     const name = requireWorkflowName(body);
-    let resolved = null;
+    let resolved;
     let preflightError = null;
     let argsJson = "";
     try {
@@ -744,7 +744,7 @@ export function buildOpRegistry(deps) {
       throw new Error("child: a valid child id is required");
 
     let raw;
-    let callbackFailed = false;
+    let callbackFailed;
     for (;;) {
       const generation = workflowStatusGeneration.get(childId) ?? 0;
       let pending = workflowStatusInFlight.get(childId);
@@ -775,7 +775,6 @@ export function buildOpRegistry(deps) {
       if (generation !== (workflowStatusGeneration.get(childId) ?? 0)) {
         // A session/run-changing child op superseded this callback. Join
         // the new generation instead of returning the old session's marker.
-        callbackFailed = false;
         continue;
       }
       break;
@@ -793,7 +792,7 @@ export function buildOpRegistry(deps) {
     const run = detailed ? raw.run : raw;
     const hasDetailedSession =
       detailed && Object.prototype.hasOwnProperty.call(raw, "sessionId");
-    let records = [];
+    let records;
     try {
       records = rpcMgr?.listChildren?.() ?? [];
     } catch {

@@ -112,6 +112,11 @@ export default function (pi: ExtensionAPI) {
 }`,
 );
 
+/** @typedef {{ pid?: number, slotId?: string }} Slot */
+/** @typedef {{ id?: number, type?: string, success?: boolean, data?: any, error?: unknown }} RpcResponse */
+/** @typedef {{ role?: string, content?: string | Array<{ text?: string }> }} Message */
+
+/** @returns {Slot[]} */
 function readSlots() {
   try {
     const doc = JSON.parse(readFileSync(STATE, "utf8"));
@@ -120,6 +125,7 @@ function readSlots() {
     return [];
   }
 }
+/** @param {number | undefined} pid */
 const mySlots = (pid) => readSlots().filter((s) => s.pid === pid);
 
 const child = spawn(
@@ -165,7 +171,9 @@ let buf = "";
 let agentSettleds = 0;
 let stderrTail = "";
 let childExited = false;
+/** @type {Map<number, RpcResponse>} */
 const responses = new Map(); // id → response object
+/** @type {Map<number, (response: RpcResponse) => void>} */
 const responseWaiters = new Map(); // id → (o) => void
 let nextId = 0;
 
@@ -209,11 +217,13 @@ function cleanup() {
   } catch {}
   rmSync(tmp, { recursive: true, force: true });
 }
+/** @param {string} type @param {Record<string, unknown>} [payload] */
 function send(type, payload = {}) {
   const id = ++nextId;
   child.stdin.write(JSON.stringify({ type, id, ...payload }) + "\n");
   return id;
 }
+/** @param {number} id @param {number} timeoutMs @returns {Promise<RpcResponse>} */
 function waitForResponse(id, timeoutMs) {
   return new Promise((res, rej) => {
     const r = responses.get(id);
@@ -228,6 +238,7 @@ function waitForResponse(id, timeoutMs) {
     });
   });
 }
+/** @param {string} msg @returns {never} */
 function fail(msg) {
   console.error(`\nFAIL: ${msg}`);
   try {
@@ -298,7 +309,9 @@ try {
   const idMsgs = send("get_messages");
   const rMsgs = await waitForResponse(idMsgs, 10000);
   if (!rMsgs.success) fail(`S3 FAIL: get_messages rejected: ${rMsgs.error}`);
-  const userTexts = (rMsgs.data?.messages ?? [])
+  /** @type {Message[]} */
+  const messages = rMsgs.data?.messages ?? [];
+  const userTexts = messages
     .filter((m) => m.role === "user")
     .map((m) =>
       Array.isArray(m.content)

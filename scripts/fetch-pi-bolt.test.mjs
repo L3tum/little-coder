@@ -146,6 +146,7 @@ esac
 
 // ---- fixture + harness helpers ---------------------------------------------
 
+/** @param {string} path */
 function sha256Hex(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
@@ -156,6 +157,14 @@ function sha256Hex(path) {
  * `extraFiles` maps relpaths (relative to the top-level dir) to file
  * content, e.g. { "theme/dark.json": "...", "pi-start": "..." }.
  */
+/**
+ * @typedef {object} FixtureOptions
+ * @property {boolean} [withPi]
+ * @property {string} [piContent]
+ * @property {string} [manifestLine]
+ * @property {Record<string, string>} [extraFiles]
+ */
+/** @param {string} fixturesDir @param {string} stageDir @param {string} topLevel @param {FixtureOptions} [opts] */
 function buildFixture(fixturesDir, stageDir, topLevel, opts = {}) {
   const {
     withPi = true,
@@ -185,6 +194,7 @@ function buildFixture(fixturesDir, stageDir, topLevel, opts = {}) {
  * Build a .tar.gz named <topLevel>.tar.gz whose entry list contains a
  * "../evil.txt" member (built via tar --transform).
  */
+/** @param {string} fixturesDir @param {string} stageDir @param {string} [topLevel] */
 function buildTraversalFixture(
   fixturesDir,
   stageDir,
@@ -210,7 +220,17 @@ function buildTraversalFixture(
  * members: {name, body?, type? ("0" regular, "1" hardlink, "2" symlink,
  * "5" directory), linkname?, mode?}
  */
+/**
+ * @typedef {object} TarMember
+ * @property {string} name
+ * @property {string} [body]
+ * @property {string} [type]
+ * @property {string} [linkname]
+ * @property {number} [mode]
+ */
+/** @param {TarMember[]} members @returns {Buffer} */
 function buildTarGz(members) {
+  /** @param {number} n @param {number} len */
   const octal = (n, len) => n.toString(8).padStart(len - 1, "0") + "\0";
   const blocks = [];
   for (const m of members) {
@@ -243,6 +263,7 @@ function buildTarGz(members) {
 }
 
 /** Minimal release payload, with a caller-supplied pi member for link tests. */
+/** @param {string} topLevel @param {TarMember | null} [piMember] @returns {TarMember[]} */
 function payloadMembers(topLevel, piMember) {
   return [
     { name: `${topLevel}/`, type: "5", mode: 0o755 },
@@ -281,15 +302,18 @@ class Harness {
     this.dest = join(this.tmp, "pi-bolt-runtime");
   }
 
+  /** @param {string} topLevel @param {FixtureOptions} [opts] */
   fixture(topLevel, opts = {}) {
     buildFixture(this.fixturesDir, this.stageDir, topLevel, opts);
   }
 
+  /** @param {string} [topLevel] */
   traversalFixture(topLevel = "pi-bolt-linux-x64") {
     buildTraversalFixture(this.fixturesDir, this.stageDir, topLevel);
   }
 
   /** Write an exact-type USTAR fixture and return its path. */
+  /** @param {string} topLevel @param {TarMember[]} members */
   archiveFixture(topLevel, members) {
     const path = join(this.fixturesDir, `${topLevel}.tar.gz`);
     writeFileSync(path, buildTarGz(members));
@@ -297,6 +321,7 @@ class Harness {
   }
 
   /** Write SHA256SUMS for the fixture tarballs (or use explicit content). */
+  /** @param {string} [content] */
   sums(content) {
     if (typeof content === "string") {
       writeFileSync(this.sumsPath, content);
@@ -309,6 +334,7 @@ class Harness {
   }
 
   /** Run the script with the mock curl first on PATH. */
+  /** @param {Record<string, string | undefined>} [extraEnv] */
   run(extraEnv = {}) {
     const mockbin = join(this.tmp, "mockbin");
     // Env hygiene: a developer-exported PI_BOLT_VERSION / PI_BOLT_VARIANT /

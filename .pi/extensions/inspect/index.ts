@@ -265,6 +265,332 @@ async function upsertIndexAsync(entry: IndexEntry): Promise<void> {
   await renameAsync(`${path}.tmp`, path);
 }
 
+// Perf HIGH 1: a complete session store and provider payload can be many
+// times larger than the useful dashboard view. Keep the pi-inspect consumer
+// contract (the same top-level fields and array/object shapes), but persist a
+// bounded preview when a payload crosses a cheap size/count threshold.
+// Small snapshots are returned by reference, so their bytes remain unchanged.
+export const INSPECT_COMPACT_SESSION_ENTRIES = 256;
+export const INSPECT_COMPACT_PROVIDER_MESSAGES = 64;
+export const INSPECT_COMPACT_STRING_CHARS = 4096;
+const INSPECT_SNAPSHOT_COMPACT_BUDGET = 128 * 1024;
+const INSPECT_SNAPSHOT_FULL_ARRAY_ITEMS = 4096;
+const INSPECT_SNAPSHOT_COMPACT_ARRAY_ITEMS = 512;
+const INSPECT_SNAPSHOT_SYSTEM_PROMPT_CHARS = 64 * 1024;
+const INSPECT_SNAPSHOT_COMPACTED_KEY = "__littleCoderCompacted";
+
+type CompactValueOptions = {
+  maxStringChars: number;
+  maxArrayItems: number;
+  maxDepth: number;
+  maxNodes: number;
+};
+
+type CompactState = {
+  nodes: number;
+  ancestors: WeakSet<object>;
+};
+
+/** Exact compact-JSON byte size for a string, stopping at `maxBytes`. */
+function jsonStringSizeUpTo(text: string, maxBytes: number): number {
+  let bytes = 2; // surrounding quotes
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    let width: number;
+    if (code === 0x22 || code === 0x5c) width = 2;
+    else if (
+      code === 0x08 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0c ||
+      code === 0x0d
+    )
+      width = 2;
+    else if (code < 0x20) width = 6;
+    else {
+      const point = text.codePointAt(i)!;
+      width = point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4;
+      if (point > 0xffff) i++;
+    }
+    bytes += width;
+    if (bytes > maxBytes) return bytes;
+  }
+  return bytes;
+}
+
+/**
+ * Cheap JSON size probe. It deliberately does not call JSON.stringify: the
+ * probe stops as soon as the budget is exceeded and never materializes a
+ * second full snapshot string.
+ */
+function jsonSizeExceeds(
+  value: unknown,
+  budget: number,
+  ancestors = new WeakSet<object>(),
+): boolean {
+  let used = 0;
+  const visit = (current: unknown, depth = 0): boolean => {
+    if (depth > 32) return true;
+    if (current === null) {
+      used += 4;
+      return used > budget;
+    }
+    const kind = typeof current;
+    if (kind === "string") {
+      const text = current as string;
+      used += jsonStringSizeUpTo(text, budget - used + 1);
+      return used > budget;
+    }
+    if (kind === "number" || kind === "boolean") {
+      used += 16;
+      return used > budget;
+    }
+    if (kind === "bigint") {
+      used += String(current).length + 2;
+      return used > budget;
+    }
+    if (kind !== "object") {
+      used += 8;
+      return used > budget;
+    }
+    const object = current as object;
+    if (ancestors.has(object)) {
+      used += 16; // cyclic values are compacted by compactValue below
+      return used > budget;
+    }
+    ancestors.add(object);
+    if (Array.isArray(current)) {
+      used += 2;
+      for (const item of current) {
+        used += 1;
+        if (visit(item, depth + 1)) return true;
+      }
+    } else {
+      used += 2;
+      for (const key in object) {
+        if (!Object.prototype.hasOwnProperty.call(object, key)) continue;
+        used += jsonStringSizeUpTo(key, budget - used + 1) + 3;
+        if (used > budget) return true;
+        if (visit((current as Record<string, unknown>)[key], depth + 1))
+          return true;
+      }
+    }
+    ancestors.delete(object);
+    return used > budget;
+  };
+  return visit(value);
+}
+
+function compactValue(
+  value: unknown,
+  options: CompactValueOptions,
+  state: CompactState = { nodes: 0, ancestors: new WeakSet<object>() },
+  depth = 0,
+): unknown {
+  if (state.nodes++ >= options.maxNodes || depth > options.maxDepth)
+    return "[truncated]";
+  if (value === null) return null;
+  if (typeof value === "string")
+    return value.length > options.maxStringChars
+      ? `${value.slice(0, options.maxStringChars)}…[truncated]`
+      : value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "bigint") return String(value);
+  if (
+    value === undefined ||
+    typeof value === "function" ||
+    typeof value === "symbol"
+  )
+    return undefined;
+  if (typeof value !== "object") return String(value);
+
+  const object = value as object;
+  if (state.ancestors.has(object)) return "[Circular]";
+  state.ancestors.add(object);
+  try {
+    if (Array.isArray(value)) {
+      // Context collections are chronological; retain the newest items when
+      // a collection has to be shortened.
+      const source =
+        value.length > options.maxArrayItems
+          ? value.slice(-options.maxArrayItems)
+          : value;
+      return source.map((item) => {
+        const compacted = compactValue(item, options, state, depth + 1);
+        return compacted === undefined ? null : compacted;
+      });
+    }
+    const output: Record<string, unknown> = {};
+    for (const key in value) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+      if (state.nodes >= options.maxNodes) break;
+      const compacted = compactValue(
+        (value as Record<string, unknown>)[key],
+        options,
+        state,
+        depth + 1,
+      );
+      if (compacted !== undefined) output[key] = compacted;
+    }
+    return output;
+  } finally {
+    state.ancestors.delete(object);
+  }
+}
+
+function compactOptions(
+  maxArrayItems: number,
+  maxStringChars = INSPECT_COMPACT_STRING_CHARS,
+): CompactValueOptions {
+  return {
+    maxStringChars,
+    maxArrayItems,
+    maxDepth: 6,
+    maxNodes: 4096,
+  };
+}
+
+type CompactNote = {
+  total?: number;
+  retained?: number;
+  chars?: number;
+  retainedChars?: number;
+};
+
+/**
+ * Build a consumer-compatible compact snapshot. No nested object is cloned
+ * unless it actually needs compaction; ordinary snapshots therefore retain
+ * their previous serialization and object identities.
+ */
+function compactSnapshot(snapshot: unknown): unknown {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot))
+    return snapshot;
+  const source = snapshot as Record<string, unknown>;
+  const output: Record<string, unknown> = { ...source };
+  const notes: Record<string, CompactNote> = {};
+  let changed = false;
+
+  if (Array.isArray(source.sessionEntries)) {
+    const entries = source.sessionEntries;
+    if (
+      entries.length > INSPECT_SNAPSHOT_FULL_ARRAY_ITEMS ||
+      jsonSizeExceeds(entries, INSPECT_SNAPSHOT_COMPACT_BUDGET)
+    ) {
+      const compactedEntries = compactValue(
+        entries,
+        compactOptions(INSPECT_COMPACT_SESSION_ENTRIES, 2048),
+      );
+      output.sessionEntries = compactedEntries;
+      changed = true;
+      notes.sessionEntries = {
+        total: entries.length,
+        retained: Array.isArray(compactedEntries) ? compactedEntries.length : 0,
+      };
+    }
+  }
+
+  if (source.providerPayload !== null && source.providerPayload !== undefined) {
+    const payload = source.providerPayload;
+    const messages =
+      payload && typeof payload === "object" && !Array.isArray(payload)
+        ? (payload as { messages?: unknown }).messages
+        : undefined;
+    const messageCount = Array.isArray(messages) ? messages.length : 0;
+    if (
+      messageCount > INSPECT_COMPACT_PROVIDER_MESSAGES ||
+      jsonSizeExceeds(payload, INSPECT_SNAPSHOT_COMPACT_BUDGET)
+    ) {
+      let compactInput = payload;
+      if (
+        Array.isArray(messages) &&
+        messages.length > INSPECT_COMPACT_PROVIDER_MESSAGES
+      ) {
+        compactInput = {
+          ...(payload as Record<string, unknown>),
+          messages: messages.slice(-INSPECT_COMPACT_PROVIDER_MESSAGES),
+        };
+      }
+      const compactedPayload = compactValue(
+        compactInput,
+        compactOptions(INSPECT_COMPACT_PROVIDER_MESSAGES),
+      );
+      output.providerPayload = compactedPayload;
+      changed = true;
+      const compactedMessages =
+        compactedPayload &&
+        typeof compactedPayload === "object" &&
+        !Array.isArray(compactedPayload)
+          ? (compactedPayload as { messages?: unknown }).messages
+          : undefined;
+      notes.providerPayload = {
+        total: messageCount,
+        retained: Array.isArray(compactedMessages)
+          ? compactedMessages.length
+          : 0,
+      };
+    }
+  }
+
+  if (
+    typeof source.systemPrompt === "string" &&
+    source.systemPrompt.length > INSPECT_SNAPSHOT_SYSTEM_PROMPT_CHARS
+  ) {
+    const prompt = source.systemPrompt;
+    output.systemPrompt = `${prompt.slice(0, INSPECT_SNAPSHOT_SYSTEM_PROMPT_CHARS)}…[truncated]`;
+    changed = true;
+    notes.systemPrompt = {
+      chars: prompt.length,
+      retainedChars: INSPECT_SNAPSHOT_SYSTEM_PROMPT_CHARS,
+    };
+  }
+
+  // Tool/command metadata is normally small, but pathological registrations
+  // must not defeat the snapshot bound either. activeTools remains a flat
+  // name list so the dashboard can still construct its active-name set.
+  for (const key of [
+    "systemPromptOptions",
+    "commands",
+    "tools",
+    "activeTools",
+    "disabledItems",
+    "pendingItems",
+  ]) {
+    const value = source[key];
+    if (
+      value === null ||
+      value === undefined ||
+      (!jsonSizeExceeds(value, INSPECT_SNAPSHOT_COMPACT_BUDGET) &&
+        (!Array.isArray(value) ||
+          value.length <= INSPECT_SNAPSHOT_COMPACT_ARRAY_ITEMS))
+    )
+      continue;
+    output[key] = compactValue(
+      value,
+      compactOptions(INSPECT_SNAPSHOT_COMPACT_ARRAY_ITEMS, 16 * 1024),
+    );
+    changed = true;
+    notes[key] = Array.isArray(value)
+      ? {
+          total: value.length,
+          retained: Math.min(
+            value.length,
+            INSPECT_SNAPSHOT_COMPACT_ARRAY_ITEMS,
+          ),
+        }
+      : {};
+  }
+
+  if (!changed) return snapshot;
+  output[INSPECT_SNAPSHOT_COMPACTED_KEY] = notes;
+  return output;
+}
+
+/** Test hook for the exact compaction seam used by snapshot persistence. */
+export function __compactSnapshotForTests(snapshot: unknown): unknown {
+  return compactSnapshot(snapshot);
+}
+
 /** Async, atomic snapshot write (serialization happens HERE, at flush time — never in the hook). */
 async function persistSnapshot(
   id: string,
@@ -274,9 +600,10 @@ async function persistSnapshot(
   const dir = snapDir();
   await mkdirAsync(dir, { recursive: true });
   const path = joinPath(dir, `${sanitize(id)}.json`);
+  const compact = compactSnapshot(snapshot);
   await writeFileAsync(
     `${path}.tmp`,
-    JSON.stringify(snapshot, null, 2),
+    JSON.stringify(compact, null, compact === snapshot ? 2 : 0),
     "utf8",
   );
   await renameAsync(`${path}.tmp`, path);
@@ -1310,16 +1637,12 @@ export default function inspectExtension(pi: ExtensionAPI) {
       if (!(await startServer(notify))) return;
       await captureSnapshot(ctx);
 
-      let openId: string | null = null;
-      if (
+      const openId =
         !isExplicitOpen &&
         first &&
         !(SUBCOMMANDS as readonly string[]).includes(first)
-      ) {
-        openId = first; // /inspect <sessionId>
-      } else {
-        openId = ctx.sessionManager?.getSessionId?.() ?? null;
-      }
+          ? first // /inspect <sessionId>
+          : (ctx.sessionManager?.getSessionId?.() ?? null);
 
       const target = openId
         ? `${url}/?session=${encodeURIComponent(openId)}`

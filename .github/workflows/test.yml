@@ -5,11 +5,9 @@ on:
     branches:
       - main
   pull_request:
-  # The live Playwright integration test (browser-extract-retention) is gated
-  # on RUN_LIVE_TESTS=1 and hits a real external URL, so it is NOT run on
-  # push/PR (keeps those fast and hermetic). This scheduled job enables it so
-  # the real browser-extraction path is exercised at least once a day; if it
-  # flakes on a transient network/remote-site failure, the next run retries.
+  # Only the live Wikipedia browser integration is schedule-gated. The
+  # hermetic Web UI Chromium smoke is part of test:all on every push/PR; it
+  # uses a loopback server and a dummy child, never a scheduled-only dependency.
   schedule:
     - cron: "17 3 * * *"
 
@@ -17,7 +15,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
 
-    # Live browser path only under the scheduled run — see the `on:` note.
+    # Live external browser path only under the scheduled run. Hermetic
+    # browser smoke runs in the normal test:all matrix on every push/PR.
     env:
       RUN_LIVE_TESTS: ${{ github.event_name == 'schedule' && '1' || '' }}
 
@@ -60,8 +59,8 @@ jobs:
       - name: Install Playwright chromium
         run: npx playwright install --with-deps chromium
 
-      - name: Install pytest and pytest-cov
-        run: python -m pip install --upgrade pip pytest pytest-cov
+      - name: Install pytest, pytest-cov, and Pillow
+        run: python -m pip install --upgrade pip pytest pytest-cov Pillow
 
       # Ruff is PINNED, and the pin is enforced by ruff itself: ruff.toml sets
       # `required-version`, so a version mismatch fails the step with a clear
@@ -70,123 +69,9 @@ jobs:
       - name: Install ruff (pinned to ruff.toml required-version)
         run: python -m pip install ruff==0.16.1
 
-      - name: Run Vitest suite
-        run: npm test
-
-      - name: Run Plannotator Bun suite
-        run: npm run test:plannotator
-
-      # Coverage + rise-only ratchet over the full hermetic Vitest suite. The
-      # bolt/launcher suites use temporary copies of bin/ and are safe to
-      # include; declaration-only .d.mts files are excluded in vitest.config.ts.
-      # The json-summary reporter (vitest.config.ts) feeds the ratchet, and
-      # scripts/coverage-baseline.json is the committed floor: the gate
-      # fails only on DROPS, never on "not high enough yet".
-      - name: Run coverage (extensions, bin, and scripts)
-        run: npm run test:coverage
-
-      - name: Coverage ratchet (fails only on drops)
-        run: node scripts/coverage-ratchet.mjs
-
-      - name: Format (Prettier + Ruff check)
-        run: npm run format:check
-
-      # Gate hard errors AND all warnings: the historical 203-warning debt
-      # is fully burned down, so the budget is 0 (enforced by the
-      # --max-warnings=0 in package.json's lint script) — any new warning
-      # fails the build. Keep the ratchet: no budget creep, no downgrades.
-      - name: Lint
-        run: npm run lint
-
-      # Python lint gate (ruff, config in ruff.toml): benchmarks/, skills/,
-      # docs/figures/. Use the same npm script locally and in CI; the Ruff
-      # installation above is pinned to ruff.toml's required-version.
-      - name: Lint Python
-        run: npm run lint:python
-
-      - name: Run web-UI child E2E
-        run: node scripts/webui-child-e2e.mjs
-
-      # Hermetic (no LLM): drives a real --mode rpc child through a code →
-      # gate → code workflow and asserts the run marker reaches ok, result.md
-      # is persisted, and the gate surfaces via the extension_ui_request path.
-      # ~15 s.
-      - name: Run workflows E2E
-        run: node scripts/workflows-e2e.mjs
-
-      # Hermetic (dead localhost endpoint, no external network): drives a real
-      # pi process + real slot manager and asserts the fire-and-forget slot
-      # race leaves the state file clean. ~25 s.
-      - name: Run concurrency slot-race E2E
-        run: node scripts/concurrency-race-e2e.mjs
-
-      # Hermetic (dead localhost endpoint, no external network): a prompt
-      # queued in PREFLIGHT is visible and abort cancels it without persisting
-      # a message or leaving a phantom concurrency slot. ~40 s.
-      - name: Run concurrency preflight-cancel E2E
-        run: npm run test:concurrency-preflight-cancel
-
-      # Hermetic (dead localhost endpoint, no external network): drives three
-      # real pi processes against ONE shared slot state file (cap 2) and
-      # asserts the machine-wide cap holds ACROSS processes — the (cap+1)th
-      # child queues and runs a second wave. ~35 s.
-      - name: Run concurrency cross-process E2E
-        run: node scripts/concurrency-cross-process-e2e.mjs
-
-      # Hermetic (dead localhost endpoint, no external network): drives a
-      # REAL pi process + real slot manager + real pending-prompt outbox and
-      # kill -9s it WHILE ITS PROMPT IS QUEUED — pins that the durable outbox
-      # entry (prompt text + session file) outlives the crash and surfaces via
-      # lostPendingPrompts()/the fleet snapshot (the seam the unit tests mock
-      # away). ~30 s.
-      - name: Run concurrency queued-crash E2E
-        run: node scripts/concurrency-queued-crash-e2e.mjs
-
-      # Hermetic (127.0.0.1 mock model, no network): drives a real --mode rpc
-      # pi child through gate-blocked and failed writes and pins the
-      # "blocked/failed writes are never tracked" invariant at the JSONL
-      # level (the delete-tool contract rests on it; unit tests only pin the
-      # tracker's fail-closed shape, not the loop seam). ~20–40 s.
-      - name: Run session-delete blocked-write E2E
-        run: node scripts/session-delete-blocked-write-e2e.mjs
-
-      # Hermetic (127.0.0.1 mock model, no network): arms
-      # LITTLE_CODER_TOOL_TIMEOUT_MINUTES=0.02 against a real pi child that
-      # backgrounds `sleep 30` — pins the FULL abort chain (timer →
-      # ctx.abort() → killProcessTree → SIGKILL on the shell's process
-      # group, including the backgrounded grandchild) that unit tests fake
-      # away with fake timers and a mocked ctx. ~20 s.
-      - name: Run tool-timeout E2E
-        run: node scripts/tool-timeout-e2e.mjs
-
-      # Hermetic (127.0.0.1 mock model, no network): boots four real --mode rpc
-      # pi children and reads the REQUEST HEADERS the mock actually received,
-      # pinning what unit tests fake away — that the session-affinity extension
-      # really puts `x-session-id` on the wire over pi's generic OpenAI-completions
-      # path (the before_provider_headers seam), that its value equals pi's own
-      # session id, is stable within one session and differs across sessions, and
-      # that the env kill switch / header-list override take effect on the wire.
-      - name: Run session-affinity E2E
-        run: node scripts/session-affinity-e2e.mjs
-
-      - name: Web UI browser smoke (headless chromium)
-        run: node scripts/webui-browser-smoke.mjs
-
-      - name: Web UI owner failover (real TUIs in PTYs)
-        run: node scripts/webui-failover.mjs --failover
-
-      # Hermetic Python coverage floor in the same invocation as the npm
-      # script. The coverage config omits test modules, the external smoke
-      # runner, and package marker files; adapter tests use local stubs rather
-      # than live Harbor/Terminal-Bench services.
-      - name: Run Python tests with coverage floor
-        run: npm run test:py -- --cov=benchmarks --cov-report=term-missing --cov-fail-under=75
-
-      - name: Run typecheck
-        run: npm run typecheck
-
-      # Second typecheck tier: the JSDoc-checked .mjs modules (tsconfig.checkjs.json:
-      # _shared + webui — incl. the multi-process slot manager). It was red on
-      # committed code and absent from CI; it is enforced now.
-      - name: Run checkJs typecheck
-        run: npm run typecheck:checkjs
+      # One canonical local/CI matrix prevents command-list drift. It includes
+      # unit + Plannotator quality gates, strict TS/CheckJS, lint/format, the
+      # Python 75% coverage floor, unit and spawned-E2E coverage ratchets, and
+      # every hermetic E2E (including the Web UI browser smoke).
+      - name: Run complete validation matrix
+        run: npm run test:all

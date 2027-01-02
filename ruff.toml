@@ -32,19 +32,5 @@ extend-exclude = [".venv-test"]
 [lint]
 select = ["E402", "E501", "F", "I", "RUF100"]
 
-# E501 remains enabled repo-wide. These exact legacy files already contain
-# long lines that Ruff's formatter does not rewrite; ignore only E501 on those
-# paths rather than weakening the rule globally or ignoring whole directories.
-[lint.per-file-ignores]
-"benchmarks/aider_polyglot.py" = ["E501"]
-"benchmarks/gaia.py" = ["E501"]
-"benchmarks/gaia_validate_submission.py" = ["E501"]
-"benchmarks/harbor_adapter/little_coder_agent.py" = ["E501"]
-"benchmarks/smoke.py" = ["E501"]
-"skills/hatch-pet/scripts/compose_atlas.py" = ["E501"]
-"skills/hatch-pet/scripts/derive_running_left_from_running_right.py" = ["E501"]
-"skills/hatch-pet/scripts/extract_strip_frames.py" = ["E501"]
-"skills/hatch-pet/scripts/inspect_frames.py" = ["E501"]
-"skills/hatch-pet/scripts/prepare_pet_run.py" = ["E501"]
-"skills/hatch-pet/scripts/render_animation_previews.py" = ["E501"]
-"skills/hatch-pet/scripts/validate_atlas.py" = ["E501"]
+# E501 stays enabled repo-wide. Keep legacy exceptions narrow and local;
+# Ruff's formatter does not rewrite long strings or comments automatically.

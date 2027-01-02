@@ -22,6 +22,7 @@ import { join } from "node:path";
  * A fresh throwaway directory under the OS tmp dir (per-run prefix).
  * The gate is responsible for rmSync'ing it on cleanup.
  */
+/** @param {string} prefix */
 export function freshTmpDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
@@ -30,6 +31,7 @@ export function freshTmpDir(prefix) {
  * Write the isolated agent-dir settings the gates need
  * (little_coder.web_ui = true). Creates the directory if missing.
  */
+/** @param {string} agentDir */
 export function writeAgentSettings(agentDir) {
   mkdirSync(agentDir, { recursive: true });
   writeFileSync(
@@ -48,6 +50,7 @@ export function writeAgentSettings(agentDir) {
  * browser-smoke. Callers set process.env / the spawned env from the
  * returned path.
  */
+/** @param {string} prefix */
 export function makeAgentDir(prefix) {
   const agentDir = freshTmpDir(prefix);
   writeAgentSettings(agentDir);
@@ -58,13 +61,17 @@ export function makeAgentDir(prefix) {
  * log/PASS/FAIL helpers with the script's tag. Exposes isFailed() so
  * helpers (until/waitFor stop-conditions, finish) can share the flag.
  */
+/** @param {string} tag */
 export function makeHarness(tag) {
   let failed = false;
+  /** @type {(...a: any[]) => void} */
   const log = (...a) => console.log(tag, ...a);
+  /** @param {string} msg */
   const fail = (msg) => {
     failed = true;
     log("FAIL:", msg);
   };
+  /** @param {string} msg */
   const pass = (msg) => log("PASS:", msg);
   return { log, fail, pass, isFailed: () => failed };
 }
@@ -92,6 +99,7 @@ export function pickFreeLoopbackPort() {
 }
 
 /** Read + parse a JSON file; null when unreadable/invalid. */
+/** @param {string} path */
 export function readJsonFileOrNull(path) {
   try {
     return JSON.parse(readFileSync(path, "utf-8"));
@@ -101,6 +109,7 @@ export function readJsonFileOrNull(path) {
 }
 
 /** Read a text file; "" when unreadable (e.g. the typescript before first write). */
+/** @param {string} path */
 export function readFileText(path) {
   try {
     return readFileSync(path, "utf-8");
@@ -117,12 +126,12 @@ export function readFileText(path) {
  * to null so polling stops on the first logged failure.
  * @template T
  * @param {() => T | Promise<T>} pred
- * @param {{ timeoutMs?: number, intervalMs?: number, stopWhen?: (() => boolean) | null }} [options]
+ * @param {{ timeoutMs?: number, intervalMs?: number, stopWhen?: (() => boolean) | null }} [options] timeoutMs defaults to 30000 ms
  * @returns {Promise<T | null>}
  */
 export async function waitFor(
   pred,
-  { timeoutMs, intervalMs = 300, stopWhen = null } = {},
+  { timeoutMs = 30_000, intervalMs = 300, stopWhen = null } = {},
 ) {
   const start = Date.now();
   for (;;) {
@@ -134,7 +143,7 @@ export async function waitFor(
       v = null;
     }
     if (v) return v;
-    if (Date.now() - start > timeoutMs) return null;
+    if (Date.now() - start >= timeoutMs) return null;
     await new Promise((r) => setTimeout(r, intervalMs));
   }
 }
@@ -202,10 +211,14 @@ export function spawnProc({
  * Await the spawn event (spawn is async; `proc.pid` is only valid after
  * it). Resolves immediately when the pid is already known.
  */
+/**
+ * @param {import("node:child_process").ChildProcess} proc
+ * @returns {Promise<void>}
+ */
 export function waitForSpawn(proc) {
   return new Promise((resolve) => {
-    if (typeof proc.pid === "number") return resolve();
-    proc.once("spawn", () => resolve());
+    if (typeof proc.pid === "number") return resolve(undefined);
+    proc.once("spawn", () => resolve(undefined));
   });
 }
 
@@ -214,6 +227,10 @@ export function waitForSpawn(proc) {
  * gates' global wall-clock alarm / overall watchdog idiom. Returns the
  * timer so callers can clearTimeout it on the normal path.
  */
+/**
+ * @param {number} ms
+ * @param {() => void} fn
+ */
 export function armAlarm(ms, fn) {
   const t = setTimeout(fn, ms);
   t.unref?.();
@@ -221,6 +238,7 @@ export function armAlarm(ms, fn) {
 }
 
 /** signal-0 probe: success or EPERM → alive, ESRCH → dead. */
+/** @param {number} pid */
 export function pidAlive(pid) {
   try {
     process.kill(pid, 0);
@@ -231,6 +249,11 @@ export function pidAlive(pid) {
 }
 
 /** Poll up to `timeoutMs` (default 3000 ms @ 150 ms) until the pid is gone. */
+/**
+ * @param {number} pid
+ * @param {number} [timeoutMs]
+ * @param {number} [intervalMs]
+ */
 export async function waitForProcessGone(
   pid,
   timeoutMs = 3000,

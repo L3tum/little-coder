@@ -1,11 +1,26 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
-  evidenceBucket,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import {
+  __setEvidenceDurableAdapter,
+  appendEvidenceEntry,
+  getEvidenceEntries,
+  getEvidenceEntry,
   getSessionStore,
+  releaseSessionStore,
   resetSessionStore,
   SNIPPET_CAP,
+  type EvidenceDurableAdapter,
   type EvidenceEntry,
 } from "../_shared/evidence-store.ts";
 
@@ -23,13 +38,88 @@ import {
 
 // Exported so tests and any external callers can reach in (back-compat
 // public API: getSessionStore / resetSessionStore / EvidenceEntry).
-export { getSessionStore, resetSessionStore };
+export {
+  getEvidenceEntries,
+  getEvidenceEntry,
+  getSessionStore,
+  releaseSessionStore,
+  resetSessionStore,
+};
 export type { EvidenceEntry };
 export { SNIPPET_CAP };
 
+const DURABLE_FILE_MAX_BYTES = 8 * 1024 * 1024;
+
+function durableDirectory(): string {
+  const override = process.env.LITTLE_CODER_EVIDENCE_DIR;
+  if (override?.trim()) return override.trim();
+  const agentDir =
+    process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+  return join(agentDir, "evidence");
+}
+
+function durablePath(sessionId: string): string {
+  const digest = createHash("sha256")
+    .update(sessionId)
+    .digest("hex")
+    .slice(0, 16);
+  const label = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80);
+  return join(durableDirectory(), `${label || "session"}-${digest}.json`);
+}
+
+/** node:fs-backed durable overflow archive. Writes are atomic and best-effort;
+ * the leaf keeps its bounded memory copy if the filesystem is unavailable. */
+const filesystemDurableAdapter: EvidenceDurableAdapter = {
+  load(sessionId) {
+    const path = durablePath(sessionId);
+    try {
+      if (statSync(path).size > DURABLE_FILE_MAX_BYTES) return [];
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as
+        { entries?: EvidenceEntry[] } | EvidenceEntry[];
+      return Array.isArray(parsed) ? parsed : (parsed.entries ?? []);
+    } catch {
+      return [];
+    }
+  },
+  save(sessionId, entries) {
+    const path = durablePath(sessionId);
+    const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      mkdirSync(durableDirectory(), { recursive: true, mode: 0o700 });
+      let bounded = entries.slice();
+      const serialize = () => JSON.stringify({ version: 1, entries: bounded });
+      // JSON escaping can expand hostile strings. Drop oldest complete
+      // entries until the actual durable payload fits its byte budget.
+      while (
+        bounded.length > 0 &&
+        Buffer.byteLength(serialize(), "utf8") > DURABLE_FILE_MAX_BYTES
+      ) {
+        bounded = bounded.slice(1);
+      }
+      writeFileSync(temporary, serialize(), { encoding: "utf8", mode: 0o600 });
+      renameSync(temporary, path);
+    } catch {
+      try {
+        unlinkSync(temporary);
+      } catch {
+        /* best-effort cleanup */
+      }
+    }
+  },
+  clear(sessionId) {
+    try {
+      unlinkSync(durablePath(sessionId));
+    } catch {
+      /* already absent or read-only */
+    }
+  },
+};
+
 export default function (pi: ExtensionAPI) {
+  __setEvidenceDurableAdapter(filesystemDurableAdapter);
   pi.on("session_shutdown", async () => {
-    resetSessionStore();
+    // Keep the durable archive; only release the recent in-memory window.
+    releaseSessionStore();
   });
 
   pi.registerTool({
@@ -84,9 +174,14 @@ export default function (pi: ExtensionAPI) {
           `\n[... snippet truncated, kept ${SNIPPET_CAP} chars ...]`;
       }
       const id = "e" + randomBytes(3).toString("hex");
-      evidenceBucket().push({ id, source: src, note: n, snippet: sn });
+      const stored = appendEvidenceEntry({
+        id,
+        source: src,
+        note: n,
+        snippet: sn,
+      });
       return {
-        content: [{ type: "text", text: `stored ${id}: ${n}` }],
+        content: [{ type: "text", text: `stored ${id}: ${stored.note}` }],
         details: {},
       };
     },
@@ -108,7 +203,7 @@ export default function (pi: ExtensionAPI) {
           isError: true,
         };
       }
-      const e = evidenceBucket().find((x) => x.id === eid);
+      const e = getEvidenceEntry(eid);
       if (!e) {
         return {
           content: [
@@ -137,7 +232,7 @@ export default function (pi: ExtensionAPI) {
       "List all evidence entries in this session: id, source, one-line note.",
     parameters: Type.Object({}),
     async execute() {
-      const b = evidenceBucket();
+      const b = getEvidenceEntries();
       if (b.length === 0) {
         return {
           content: [{ type: "text", text: "(no evidence stored yet)" }],

@@ -18,6 +18,7 @@ import {
   evictDeadRecords,
   feedStdout,
   MAX_CHILD_RECORDS,
+  MAX_LIVE_CHILDREN,
   openVerifiedCwdPath,
   STDOUT_BUF_MAX,
   STDERR_TAIL_MAX,
@@ -33,7 +34,7 @@ import { until as sharedUntil } from "../../../scripts/_lib/test-helpers.ts";
 // A fake `little-coder --mode rpc` child: speaks enough of the JSONL protocol
 // to exercise the manager deterministically without real pi / an LLM.
 const FAKE_SRC = `#!/usr/bin/env node
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const argv = process.argv.slice(2);
 const si = argv.indexOf("--session");
@@ -54,6 +55,11 @@ if (process.env.FAKE_CWD_FILE)
 if (process.env.FAKE_DIE) process.exit(1);
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
 let buf = "";
+const configuredEntries = process.env.FAKE_ENTRIES_JSON
+  ? JSON.parse(process.env.FAKE_ENTRIES_JSON)
+  : null;
+let entries = configuredEntries ?? [];
+let delayFirstEntries = process.env.FAKE_DELAY_FIRST_ENTRIES === "1";
 process.stdin.on("data", (d) => {
   buf += d;
   let i;
@@ -65,28 +71,67 @@ process.stdin.on("data", (d) => {
     let cmd;
     try { cmd = JSON.parse(line); } catch { continue; }
     switch (cmd.type) {
-      case "get_state":
+      case "get_state": {
         if (process.env.FAKE_ENV_FILE) writeFileSync(process.env.FAKE_ENV_FILE,
           JSON.stringify({ webChild: process.env.LITTLE_CODER_WEB_CHILD,
             ownerPid: process.env.LITTLE_CODER_OWNER_PID,
             childId: process.env.LITTLE_CODER_WEB_CHILD_ID }));
-        out({ id: cmd.id, type: "response", command: "get_state", success: true,
-          data: { sessionFile, sessionId: "sess-1", isStreaming: false } });
+        const respondState = () => out({ id: cmd.id, type: "response", command: "get_state", success: true,
+          data: { sessionFile, sessionId: "sess-1", isStreaming: false,
+            messageCount: entries.length } });
+        if (process.env.FAKE_HOLD_GET_STATE) setTimeout(respondState, 300);
+        else respondState();
         if (process.env.FAKE_EMIT_EXT) {
           out({ type: "extension_ui_request", id: "ext-1", method: "select",
             title: "pick one", options: ["a", "b"] });
         }
         break;
-      case "get_entries":
+      }
+      case "get_entries": {
+        // A delayed first snapshot lets the test append to the persisted
+        // session file while the RPC is in flight. The next request returns
+        // the complete configured entries, including the appended entry.
+        if (delayFirstEntries) {
+          delayFirstEntries = false;
+          const selected = entries.slice(0, 1);
+          const respond = () => out({ id: cmd.id, type: "response", command: "get_entries", success: true,
+            data: { entries: selected, leafId: selected.at(-1)?.id ?? null } });
+          if (process.env.FAKE_RELEASE_FILE) {
+            const waitForRelease = () => {
+              if (existsSync(process.env.FAKE_RELEASE_FILE)) respond();
+              else setTimeout(waitForRelease, 10);
+            };
+            waitForRelease();
+          } else {
+            setTimeout(respond, 150);
+          }
+          break;
+        }
         // R7 (B8 re-emit): re-emit the SAME pending ext request so the
         // manager's clear-and-re-arm path is exercisable via a real pipe.
         if (process.env.FAKE_REEMIT_EXT) {
           out({ type: "extension_ui_request", id: "ext-1", method: "select",
             title: "pick one", options: ["a", "b"] });
         }
-        out({ id: cmd.id, type: "response", command: "get_entries", success: true,
-          data: { entries: [] } });
+        if (configuredEntries) {
+          let selected = entries;
+          if (cmd.since !== undefined) {
+            const at = entries.findIndex((e) => e.id === cmd.since);
+            if (at < 0) {
+              out({ id: cmd.id, type: "response", command: "get_entries", success: false,
+                error: "Entry not found: " + cmd.since });
+              break;
+            }
+            selected = entries.slice(at + 1);
+          }
+          out({ id: cmd.id, type: "response", command: "get_entries", success: true,
+            data: { entries: selected, leafId: entries.at(-1)?.id ?? null } });
+        } else {
+          out({ id: cmd.id, type: "response", command: "get_entries", success: true,
+            data: { entries: [] } });
+        }
         break;
+      }
       case "new_session":
         if (process.env.FAKE_FAIL_NEW_SESSION) {
           out({ id: cmd.id, type: "response", command: "new_session", success: false,
@@ -96,6 +141,11 @@ process.stdin.on("data", (d) => {
         }
         break;
       case "prompt":
+        if (process.env.FAKE_APPEND_ON_PROMPT) {
+          const id = "e" + (entries.length + 1);
+          entries.push({ id, type: "user", message: cmd.message });
+          out({ type: "message", entry: entries[entries.length - 1] });
+        }
         out({ id: cmd.id, type: "response", command: "prompt", success: true });
         break;
       case "set_model":
@@ -1063,6 +1113,196 @@ describe("rpc child manager", () => {
     expect(m3.has(3)).toBe(true);
   });
 
+  it("caches terminal entry suffixes, deduplicates polls, and invalidates on new entries", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const log = join(mkTmp("entries"), "stdin.log");
+    const mgr = makeManager({
+      env: {
+        FAKE_STDIN_LOG: log,
+        FAKE_ENTRIES_JSON: JSON.stringify([{ id: "a" }, { id: "b" }]),
+        FAKE_APPEND_ON_PROMPT: "1",
+      },
+    });
+    const entryRpcCount = () => {
+      if (!existsSync(log)) return 0;
+      return readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+        .filter((line) => line.type === "get_entries").length;
+    };
+    try {
+      const child = await mgr.spawnChild({ cwd });
+      const full = (await mgr.getEntries(child.id)) as {
+        entries: Array<{ id: string }>;
+        leafId: string;
+      };
+      expect(full.entries.map((e) => e.id)).toEqual(["a", "b"]);
+      expect(full.leafId).toBe("b");
+      const before = entryRpcCount();
+
+      // b is the terminal cursor: the derived empty suffix needs no RPC.
+      await expect(mgr.getEntries(child.id, "b")).resolves.toEqual({
+        entries: [],
+        leafId: "b",
+      });
+      expect(entryRpcCount()).toBe(before);
+
+      // A prompt writes a new entry and emits a non-response event. The next
+      // poll must fetch the delta instead of reusing the terminal snapshot.
+      await mgr.prompt(child.id, "new entry");
+      // Flush the prompt's asynchronous entry event before capturing the
+      // next poll's cache generation (get_state is ordered after it on the
+      // same stdin/stdout pipe).
+      mgr.invalidateSessionId!(child.id);
+      await mgr.getSessionId(child.id);
+      const delta = (await mgr.getEntries(child.id, "b")) as {
+        entries: Array<{ id: string }>;
+        leafId: string;
+      };
+      expect(delta.entries.map((e) => e.id)).toEqual(["e3"]);
+      expect(delta.leafId).toBe("e3");
+      expect(entryRpcCount()).toBe(before + 1);
+      await expect(mgr.getEntries(child.id, "e3")).resolves.toEqual({
+        entries: [],
+        leafId: "e3",
+      });
+      expect(entryRpcCount()).toBe(before + 1);
+
+      // Concurrent identical misses share one RPC; a late response from an
+      // older cache generation is never installed.
+      mgr.invalidateSessionId!(child.id);
+      const [left, right] = await Promise.all([
+        mgr.getEntries(child.id),
+        mgr.getEntries(child.id),
+      ]);
+      expect(left).toEqual(right);
+      expect(entryRpcCount()).toBe(before + 2);
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("does not cache an entries response when the session file changes in flight", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const sessionFile = join(cwd, "fake-sess.jsonl");
+    writeFileSync(sessionFile, `${JSON.stringify({ id: "a" })}\n`);
+    const log = join(mkTmp("entries-race"), "stdin.log");
+    const release = join(mkTmp("entries-race"), "release");
+    const mgr = makeManager({
+      env: {
+        FAKE_STDIN_LOG: log,
+        FAKE_ENTRIES_JSON: JSON.stringify([{ id: "a" }, { id: "b" }]),
+        FAKE_DELAY_FIRST_ENTRIES: "1",
+        FAKE_RELEASE_FILE: release,
+      },
+    });
+    const entryRpcCount = () => {
+      if (!existsSync(log)) return 0;
+      return readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+        .filter((line) => line.type === "get_entries").length;
+    };
+    try {
+      const child = await mgr.spawnChild({ cwd });
+      const firstPoll = mgr.getEntries(child.id);
+      // Wait until the child has received the request, then change the
+      // persisted file before releasing its deliberately delayed response.
+      await until(
+        () =>
+          existsSync(log) &&
+          readFileSync(log, "utf8").includes('"type":"get_entries"'),
+        5000,
+        "delayed get_entries request",
+      );
+      writeFileSync(child.sessionFile!, `${JSON.stringify({ id: "b" })}\n`, {
+        flag: "a",
+      });
+      writeFileSync(release, "go");
+
+      const first = (await firstPoll) as { entries: Array<{ id: string }> };
+      expect(first.entries.map((entry) => entry.id)).toEqual(["a"]);
+
+      // The first response was produced for the old file identity. It must
+      // not be cached under the new identity: this poll has to ask the child
+      // again and observe the appended entry.
+      const second = (await mgr.getEntries(child.id)) as {
+        entries: Array<{ id: string }>;
+      };
+      expect(second.entries.map((entry) => entry.id)).toEqual(["a", "b"]);
+      expect(entryRpcCount()).toBe(2);
+
+      // The fresh response is now cacheable, so a further idle poll remains
+      // fresh without another RPC.
+      const third = (await mgr.getEntries(child.id)) as {
+        entries: Array<{ id: string }>;
+      };
+      expect(third.entries.map((entry) => entry.id)).toEqual(["a", "b"]);
+      expect(entryRpcCount()).toBe(2);
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("does not join an older in-flight entries RPC after a file append", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const sessionFile = join(cwd, "fake-sess.jsonl");
+    writeFileSync(sessionFile, `${JSON.stringify({ id: "a" })}\n`);
+    const log = join(mkTmp("entries-race-concurrent"), "stdin.log");
+    const release = join(mkTmp("entries-race-concurrent"), "release");
+    const mgr = makeManager({
+      env: {
+        FAKE_STDIN_LOG: log,
+        FAKE_ENTRIES_JSON: JSON.stringify([{ id: "a" }, { id: "b" }]),
+        FAKE_DELAY_FIRST_ENTRIES: "1",
+        FAKE_RELEASE_FILE: release,
+      },
+    });
+    try {
+      const child = await mgr.spawnChild({ cwd });
+      const firstPoll = mgr.getEntries(child.id);
+      await until(
+        () =>
+          existsSync(log) &&
+          readFileSync(log, "utf8").includes('"type":"get_entries"'),
+        5000,
+        "first delayed get_entries request",
+      );
+      writeFileSync(child.sessionFile!, `${JSON.stringify({ id: "b" })}\n`, {
+        flag: "a",
+      });
+
+      // This poll starts after the append. It must not simply adopt the
+      // older promise, whose response was produced for the previous file key.
+      const secondPoll = mgr.getEntries(child.id);
+      writeFileSync(release, "go");
+      const [first, second] = (await Promise.all([
+        firstPoll,
+        secondPoll,
+      ])) as Array<{
+        entries: Array<{ id: string }>;
+      }>;
+      expect(first.entries.map((entry) => entry.id)).toEqual(["a"]);
+      expect(second.entries.map((entry) => entry.id)).toEqual(["a", "b"]);
+      const rpcCount = readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+        .filter((line) => line.type === "get_entries").length;
+      expect(rpcCount).toBe(2);
+    } finally {
+      mgr.close();
+    }
+  });
+
   it("the record store is capped: eviction keeps the store at the cap", async () => {
     const cwd = join(allowedRoot, "proj");
     mkdirSync(cwd, { recursive: true });
@@ -1106,6 +1346,52 @@ describe("rpc child manager", () => {
       for (let i = 1; i < 5; i++) expect(ids.has(kids[i].id)).toBe(true);
       // Default cap is MAX_CHILD_RECORDS (32).
       expect(MAX_CHILD_RECORDS).toBe(32);
+    } finally {
+      mgr.close();
+    }
+  });
+
+  it("admits only below the live-child cap in starting, ready, and closing states", async () => {
+    const cwd = join(allowedRoot, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const childEnv: Record<string, string> = { FAKE_HOLD_GET_STATE: "1" };
+    const mgr = makeManager({ maxLiveChildren: 1, env: childEnv });
+    try {
+      const firstPromise = mgr.spawnChild({ cwd });
+      await until(
+        () => mgr.listChildren().some((c) => c.status === "starting"),
+        5000,
+        "starting child admission slot",
+      );
+      await expect(mgr.spawnChild({ cwd })).rejects.toThrow(
+        /live child limit 1/,
+      );
+      const first = await firstPromise;
+      expect(mgr.listChildren().find((c) => c.id === first.id)?.status).toBe(
+        "ready",
+      );
+      await expect(mgr.spawnChild({ cwd })).rejects.toThrow(
+        /live child limit 1/,
+      );
+
+      expect(mgr.closeChild(first.id)).toBe(true);
+      expect(mgr.listChildren().find((c) => c.id === first.id)?.status).toBe(
+        "closing",
+      );
+      await expect(mgr.spawnChild({ cwd })).rejects.toThrow(
+        /live child limit 1/,
+      );
+      await untilDead(mgr, first.id);
+
+      // A dead record is history, not an admission slot. The next child can
+      // spawn immediately (and this one has no delayed handshake).
+      delete childEnv.FAKE_HOLD_GET_STATE;
+      const second = await mgr.spawnChild({ cwd });
+      expect(
+        mgr.listChildren().filter((c) => c.status !== "dead"),
+      ).toHaveLength(1);
+      expect(second.id).not.toBe(first.id);
+      expect(MAX_LIVE_CHILDREN).toBe(MAX_CHILD_RECORDS);
     } finally {
       mgr.close();
     }

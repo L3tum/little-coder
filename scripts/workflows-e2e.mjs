@@ -90,9 +90,29 @@ const { canonicalRepoKey } = jiti(
 
 runE2E(createRpcChildManager, readMembers);
 
+/**
+ * @typedef {object} WorkflowMarker
+ * @property {string} runId
+ * @property {string} [command]
+ * @property {string} [status]
+ * @property {string} [commandArgs]
+ * @property {string} [updatedAt]
+ * @property {Record<string, { status?: string }>} [nodes]
+ * @typedef {object} WorkflowDef
+ * @property {string} [command]
+ * @property {string} [tool]
+ * @property {string} [toolDescription]
+ */
+
+/**
+ * @param {typeof import("../.pi/extensions/webui/rpc-children.ts").createRpcChildManager} createRpcChildManager
+ * @param {typeof import("../.pi/extensions/_shared/webui-state.mjs").readMembers} readMembers
+ */
 async function runE2E(createRpcChildManager, readMembers) {
   const start = Date.now();
+  /** @type {string[]} */
   const sectionsReached = [];
+  /** @param {string} label */
   const tmark = (label) => {
     sectionsReached.push(label);
     log(`t=+${((Date.now() - start) / 1000).toFixed(1)}s ${label}`);
@@ -122,7 +142,6 @@ async function runE2E(createRpcChildManager, readMembers) {
     "workflows",
     workflowName + ".json",
   );
-  mkdirSync(dirname(workflowFile), { recursive: true });
   // The project-scope workflows gate requires a trust decision; hermetic trust lives in the throwaway agent dir.
   writeFileSync(
     join(tmpAgent, "trust.json"),
@@ -141,8 +160,6 @@ async function runE2E(createRpcChildManager, readMembers) {
       { from: "ok", to: "done" },
     ],
   };
-  writeJson(workflowFile, wf);
-
   const mgr = createRpcChildManager({
     listAllowedDirs: () => [allowed],
     execPath: process.execPath,
@@ -158,6 +175,10 @@ async function runE2E(createRpcChildManager, readMembers) {
   let id = 0;
   try {
     // 1. Spawn a real child in the (missing, allowed) proj dir.
+    if (existsSync(proj))
+      fail(
+        "spawn cwd already exists before spawn; missing-cwd check is vacuous",
+      );
     const t0 = Date.now();
     const spawned = await mgr.spawnChild({ cwd: proj });
     id = spawned.id;
@@ -166,6 +187,9 @@ async function runE2E(createRpcChildManager, readMembers) {
     else fail("child not ready");
     if (existsSync(proj)) pass("spawn created the missing cwd (mkdir -p)");
     else fail("spawn did not create the missing cwd: " + proj);
+
+    // Publish the project fixture only after the missing-cwd assertion.
+    writeJson(workflowFile, wf);
 
     // 2. The child must SELF-REGISTER as a web-rpc fleet member reporting
     //    parentPid = this process.
@@ -236,9 +260,10 @@ async function runE2E(createRpcChildManager, readMembers) {
       pass("select title carries the rendered gate prompt");
     else fail("select request missing the gate prompt title");
     if (req) {
-      const opts = Array.isArray(req.options)
-        ? req.options.map((o) => (typeof o === "string" ? o : o?.label))
-        : [];
+      const options = /** @type {Array<string | { label?: string }>} */ (
+        Array.isArray(req.options) ? req.options : []
+      );
+      const opts = options.map((o) => (typeof o === "string" ? o : o?.label));
       if (opts.includes("Approve") && opts.includes("Reject"))
         pass("select offers Approve/Reject");
       else
@@ -418,11 +443,13 @@ async function runE2E(createRpcChildManager, readMembers) {
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
+/** @param {string} path @param {unknown} obj */
 function writeJson(path, obj) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify(obj, null, 2), { mode: 0o600 });
 }
 
+/** @param {typeof import("../.pi/extensions/_shared/webui-state.mjs").readMembers} readMembers @param {number} [timeoutMs] */
 async function waitForFleetMember(readMembers, timeoutMs = 20000) {
   return waitFor(
     () => {
@@ -439,6 +466,13 @@ async function waitForFleetMember(readMembers, timeoutMs = 20000) {
   );
 }
 
+/**
+ * @param {import("../.pi/extensions/webui/rpc-children.ts").RpcChildManager} mgr
+ * @param {number} id
+ * @param {string | null} sessionFileHint
+ * @param {number} [timeoutMs]
+ * @returns {Promise<string | null>}
+ */
 async function waitForChildSessionId(
   mgr,
   id,
@@ -461,7 +495,7 @@ async function waitForChildSessionId(
     },
     { timeoutMs, intervalMs: 250 },
   );
-  return v ?? fallback;
+  return v ?? fallback ?? null;
 }
 
 /**
@@ -469,15 +503,23 @@ async function waitForChildSessionId(
  * Returns the first (most recently updated) matching marker or null on
  * timeout. Malformed JSON mid-write is swallowed and retried.
  */
+/**
+ * @param {string} sessionDir
+ * @param {(marker: WorkflowMarker) => boolean} pred
+ * @param {number} [timeoutMs]
+ * @returns {Promise<WorkflowMarker | null>}
+ */
 async function findWorkflowMarker(sessionDir, pred, timeoutMs = 30000) {
   const found = await waitFor(
     () => {
-      let entries = [];
+      /** @type {import("node:fs").Dirent[]} */
+      let entries;
       try {
         entries = readdirSync(sessionDir, { withFileTypes: true });
       } catch {
         return null; // session dir not created yet
       }
+      /** @type {WorkflowMarker | null} */
       let best = null;
       let bestAt = 0;
       let bestName = "";
@@ -486,7 +528,12 @@ async function findWorkflowMarker(sessionDir, pred, timeoutMs = 30000) {
         const p = join(sessionDir, e.name, "state.json");
         try {
           const m = JSON.parse(readFileSync(p, "utf8"));
-          if (m && typeof m === "object" && typeof m.updatedAt === "string") {
+          if (
+            m &&
+            typeof m === "object" &&
+            typeof m.updatedAt === "string" &&
+            pred(m)
+          ) {
             const at = Date.parse(m.updatedAt);
             // Mirrors newestWorkflowRunMarkerMeta: newer updatedAt wins; on
             // EQUAL timestamps the lexicographically greater run-dir name
@@ -501,7 +548,7 @@ async function findWorkflowMarker(sessionDir, pred, timeoutMs = 30000) {
           /* mid-write — retry on next poll */
         }
       }
-      return best && pred(best) ? best : null;
+      return best;
     },
     { timeoutMs, intervalMs: 250 },
   );
@@ -512,6 +559,12 @@ async function findWorkflowMarker(sessionDir, pred, timeoutMs = 30000) {
  * Poll the workflow def file at `defFile` until `pred(doc)` is truthy.
  * Returns the matching doc or null on timeout. Mid-write JSON is
  * swallowed and retried.
+ */
+/**
+ * @param {string} defFile
+ * @param {(def: WorkflowDef) => boolean} pred
+ * @param {number} [timeoutMs]
+ * @returns {Promise<WorkflowDef | null>}
  */
 async function waitForWorkflowField(defFile, pred, timeoutMs = 30000) {
   const found = await waitFor(
@@ -528,6 +581,7 @@ async function waitForWorkflowField(defFile, pred, timeoutMs = 30000) {
   return found ?? null;
 }
 
+/** @param {import("../.pi/extensions/webui/rpc-children.ts").RpcChildManager} mgr @param {number} id @param {number} [timeoutMs] */
 async function waitForExit(mgr, id, timeoutMs = 15000) {
   const v = await waitFor(
     () => {

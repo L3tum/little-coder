@@ -2,6 +2,9 @@ import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { registerChildProcess } from "./subprocess.ts";
 
+/** @type {typeof globalThis & {__littleCoderSubprocessPreloadInstalled?: boolean}} */
+const preloadGlobal = globalThis;
+
 // LITTLE_CODER_TIMING=1: report this preload's own evaluation cost (the
 // --import critical path before pi's entry starts). Gated so normal runs
 // stay silent; never throws.
@@ -22,8 +25,8 @@ try {
   // observability must never break startup
 }
 
-if (!globalThis.__littleCoderSubprocessPreloadInstalled) {
-  globalThis.__littleCoderSubprocessPreloadInstalled = true;
+if (!preloadGlobal.__littleCoderSubprocessPreloadInstalled) {
+  preloadGlobal.__littleCoderSubprocessPreloadInstalled = true;
   const originalSpawn = childProcess.spawn;
   childProcess.spawn = /** @type {typeof childProcess.spawn} */ (
     /**

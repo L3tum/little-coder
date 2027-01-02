@@ -13,6 +13,9 @@ import reflectSkills, {
   recordHistory,
   reflectionQueue,
   writeProposal,
+  REFLECTION_HISTORY_MAX_BYTES,
+  REFLECTION_HISTORY_MAX_ENTRIES,
+  REFLECTION_QUEUE_MAX,
   type Proposal,
 } from "./index.ts";
 
@@ -191,5 +194,80 @@ describe("reflect-skills extension", () => {
     const history = readHistory();
     expect(history).toContain("propose skill-one");
     expect(history).toContain("accept skill-one -> /tmp/skill-one/SKILL.md");
+  });
+
+  it("bounds a large reflection history while retaining the newest records", () => {
+    const dir = mkdtempSync(join(tmpdir(), "lc-reflect-history-bounded-"));
+    const file = join(dir, "history.jsonl");
+    process.env.LITTLE_CODER_REFLECT_HISTORY = file;
+    const total = REFLECTION_HISTORY_MAX_ENTRIES + 40;
+    for (let i = 0; i < total; i++) {
+      recordHistory("propose", { name: `skill-${i}` });
+    }
+
+    const persisted = readFileSync(file, "utf-8");
+    const lines = persisted.trim().split("\n").filter(Boolean);
+    expect(lines.length).toBeLessThanOrEqual(REFLECTION_HISTORY_MAX_ENTRIES);
+    expect(Buffer.byteLength(persisted, "utf-8")).toBeLessThanOrEqual(
+      REFLECTION_HISTORY_MAX_BYTES,
+    );
+    const history = readHistory(REFLECTION_HISTORY_MAX_ENTRIES);
+    expect(history).toContain(`skill-${total - 1}`);
+    expect(history).not.toContain("skill-0");
+
+    recordHistory("propose", {
+      name: "oversized",
+      blob: "x".repeat(REFLECTION_HISTORY_MAX_BYTES * 2),
+    });
+    expect(readFileSync(file).length).toBeLessThanOrEqual(
+      REFLECTION_HISTORY_MAX_BYTES,
+    );
+    expect(readHistory()).toBeTypeOf("string");
+  });
+
+  it("reads only a bounded tail of a pre-existing oversized history", () => {
+    const dir = mkdtempSync(join(tmpdir(), "lc-reflect-history-tail-"));
+    const file = join(dir, "history.jsonl");
+    const lines = Array.from({ length: 3000 }, (_, i) =>
+      JSON.stringify({
+        timestamp: "2026-01-02",
+        action: "propose",
+        name: `entry-${i}`,
+        blob: "x".repeat(600),
+      }),
+    );
+    writeFileSync(file, `${lines.join("\n")}\n`);
+    expect(readFileSync(file).length).toBeGreaterThan(
+      REFLECTION_HISTORY_MAX_BYTES,
+    );
+    process.env.LITTLE_CODER_REFLECT_HISTORY = file;
+
+    const history = readHistory(20);
+    expect(history.split("\n")).toHaveLength(20);
+    expect(history).toContain("entry-2999");
+    expect(history).not.toContain("entry-0");
+  });
+
+  it("evicts old proposals instead of growing the queue without bound", async () => {
+    process.env.LITTLE_CODER_REFLECT_HISTORY = join(
+      agentRoot,
+      "queue-history.jsonl",
+    );
+    writeFixtureSession("queue bound fixture");
+    const commands = registerCommands();
+    const drain = async () => {
+      while (reflectionQueue().length > 0) {
+        await commands.get("reflect-deny").handler("1", uiCtx());
+      }
+    };
+    await drain();
+    try {
+      for (let i = 0; i < REFLECTION_QUEUE_MAX + 8; i++) {
+        await commands.get("reflect").handler("", uiCtx());
+      }
+      expect(reflectionQueue()).toHaveLength(REFLECTION_QUEUE_MAX);
+    } finally {
+      await drain();
+    }
   });
 });

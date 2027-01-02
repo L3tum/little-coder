@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
+  __setEvidenceDurableAdapter,
   getSessionStore,
   resetSessionStore,
   SNIPPET_CAP,
@@ -82,6 +83,8 @@ describe("cross-extension evidence visibility under production (per-extension ji
 
   afterEach(() => {
     resetSessionStore(SID);
+    resetSessionStore("other-session");
+    __setEvidenceDurableAdapter(undefined);
     delete process.env.LITTLE_CODER_SESSION_ID;
     delete (globalThis as Record<string, unknown>)[
       "__littleCoderEvidenceStore"

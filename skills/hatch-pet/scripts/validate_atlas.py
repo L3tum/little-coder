@@ -98,13 +98,15 @@ def main() -> None:
             cells.append(cell_info)
             if used and nontransparent < args.min_used_pixels:
                 errors.append(
-                    f"{state} row {row_index} column {column_index} is empty or too sparse ({nontransparent} pixels)"
+                    f"{state} row {row_index} column {column_index} is empty or too sparse "
+                    f"({nontransparent} pixels)"
                 )
             if used and nontransparent > CELL_WIDTH * CELL_HEIGHT * args.near_opaque_threshold:
                 near_opaque_used_cells[f"{state} row {row_index}"].append(column_index)
             if not used and nontransparent != 0:
                 errors.append(
-                    f"{state} row {row_index} unused column {column_index} is not transparent ({nontransparent} pixels)"
+                    f"{state} row {row_index} unused column {column_index} is not transparent "
+                    f"({nontransparent} pixels)"
                 )
 
     for row_label, columns in near_opaque_used_cells.items():
@@ -128,7 +130,8 @@ def main() -> None:
     transparent_rgb_residue = transparent_rgb_residue_count(image)
     if transparent_rgb_residue:
         errors.append(
-            f"atlas has {transparent_rgb_residue} fully transparent pixels with non-zero RGB residue"
+            f"atlas has {transparent_rgb_residue} fully transparent pixels "
+            f"with non-zero RGB residue"
         )
 
     result = {

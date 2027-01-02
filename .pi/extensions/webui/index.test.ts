@@ -45,6 +45,13 @@ const settingMock = vi.hoisted(() => ({
   real: null as null | (() => boolean),
   fn: null as null | ReturnType<typeof vi.fn>,
 }));
+// releaseOwner is wrapped only to hold the disabled tick at its await point.
+// The default implementation remains the real pass-through for every other
+// test; the race test installs a one-shot gated implementation.
+const releaseMock = vi.hoisted(() => ({
+  real: null as null | ((pid: number) => Promise<unknown>),
+  fn: null as null | ReturnType<typeof vi.fn>,
+}));
 // Pass-through spy on registerMember — the LAST step of a web-child tick
 // (index.ts calls the module's exported registerMember). `done` counts
 // RESOLVED calls: by then the tick's finally (tickRunning = false) has run,
@@ -60,6 +67,8 @@ vi.mock("../_shared/webui-state.mjs", async (importOriginal) => {
     (await importOriginal()) as typeof import("../_shared/webui-state.mjs");
   settingMock.real = actual.readWebUiSetting;
   settingMock.fn = vi.fn(actual.readWebUiSetting);
+  releaseMock.real = actual.releaseOwner;
+  releaseMock.fn = vi.fn(actual.releaseOwner);
   stateSpy.fn = vi.fn(
     async (...args: Parameters<typeof actual.registerMember>) => {
       const r = await actual.registerMember(...args);
@@ -70,6 +79,7 @@ vi.mock("../_shared/webui-state.mjs", async (importOriginal) => {
   return {
     ...actual,
     readWebUiSetting: settingMock.fn,
+    releaseOwner: releaseMock.fn,
     registerMember: stateSpy.fn,
   };
 });
@@ -295,6 +305,10 @@ beforeEach(() => {
   if (settingMock.fn && settingMock.real) {
     settingMock.fn.mockReset();
     settingMock.fn.mockImplementation(settingMock.real);
+  }
+  if (releaseMock.fn && releaseMock.real) {
+    releaseMock.fn.mockReset();
+    releaseMock.fn.mockImplementation(releaseMock.real);
   }
   // Same for the subagentParentPid pass-through (the unresolvable-grandparent
   // test installs a one-off fake).
@@ -667,6 +681,105 @@ describe("webui extension factory", () => {
     await fireSessionShutdown(handlers);
   });
 
+  it("/web-ui on runs a fresh pass when enabled during an in-flight disabled tick", async () => {
+    process.env.WEBUI_PORT = "0";
+    startMock.mockImplementation(
+      async () =>
+        ({
+          port: 34567,
+          host: "127.0.0.1",
+          close: vi.fn(),
+        }) as any,
+    );
+    enableWebUi();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, ownerPid: process.pid }),
+    } as never);
+    const tickSpy = vi.spyOn(globalThis, "setInterval");
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    let openRelease: (() => void) | undefined;
+    try {
+      extensionFactory(piAsFactoryArg);
+      await fireSessionStart(handlers, makeSessionCtx());
+      // Flush the initial enabled tick through the same awaitable command
+      // path, then start from a known running owner/server.
+      await commands["web-ui"].handler("on", makeSessionCtx() as never);
+      await until(() => startMock.mock.calls.length >= 1, 3000, "initial bind");
+      const firstHandle = (await startMock.mock.results[0].value) as {
+        close: ReturnType<typeof vi.fn>;
+      };
+      let tickFn: (() => void) | undefined;
+      for (let i = tickSpy.mock.calls.length - 1; i >= 0; i--) {
+        const [fn, delay] = tickSpy.mock.calls[i];
+        if (delay === TICK_MS) tickFn = fn as unknown as () => void;
+      }
+      tickSpy.mockRestore();
+      expect(tickFn).toBeDefined();
+
+      // Isolate this race's bind: the disabled pass closes the first handle;
+      // the follow-up pass must perform a new listen and persist its port.
+      startMock.mockClear();
+      releaseMock.fn!.mockClear();
+      writeFileSync(
+        settingsPath(),
+        JSON.stringify({ little_coder: { web_ui: false } }),
+      );
+      clearGlobalSettingsDocCache();
+
+      let markReleaseStarted!: () => void;
+      const releaseStarted = new Promise<void>((resolve) => {
+        markReleaseStarted = resolve;
+      });
+      const releaseGate = new Promise<void>((resolve) => {
+        openRelease = resolve;
+      });
+      releaseMock.fn!.mockImplementationOnce(async (pid: number) => {
+        markReleaseStarted();
+        await releaseGate;
+        return releaseMock.real!(pid);
+      });
+
+      // This pass reads enabled=false and stops in releaseOwner. Holding that
+      // await makes the subsequent on command join THIS exact tick.
+      tickFn!();
+      await releaseStarted;
+      expect(firstHandle.close).toHaveBeenCalled();
+
+      const onPromise = commands["web-ui"].handler(
+        "on",
+        makeSessionCtx() as never,
+      );
+      await until(
+        () =>
+          JSON.parse(readFileSync(settingsPath(), "utf-8")).little_coder
+            ?.web_ui === true,
+        3000,
+        "on setting persisted",
+      );
+      // The settings write's continuation has run by this timer poll: the
+      // command is now awaiting the gated in-flight tick. Release that tick
+      // only after the race is armed.
+      openRelease!();
+      await onPromise;
+
+      expect(startMock).toHaveBeenCalledTimes(1);
+      await until(
+        () => (readState()?.owner as { port?: number } | null)?.port === 34567,
+        3000,
+        "follow-up listen and port persistence",
+      );
+      expect((readState()?.owner as { pid?: number } | null)?.pid).toBe(
+        process.pid,
+      );
+    } finally {
+      openRelease?.();
+      fetchSpy.mockRestore();
+      tickSpy.mockRestore();
+      await fireSessionShutdown(handlers);
+    }
+  });
+
   it("/web-ui on: no password → prominent OPEN warning with exact URL + red set-a-password line (Security M1)", async () => {
     const { handlers, commands, piAsFactoryArg } = makeMockPi();
     extensionFactory(piAsFactoryArg);
@@ -735,6 +848,89 @@ describe("webui extension factory", () => {
     expect(String(call![0])).toContain(String(process.pid));
     expect(String(call![0])).toContain("15151");
     await fireSessionShutdown(handlers);
+  });
+
+  it("port 0 publishes the mocked handle's real port to state and status URLs", async () => {
+    process.env.WEBUI_PORT = "0";
+    startMock.mockResolvedValue({
+      port: 34567,
+      host: "127.0.0.1",
+      close: vi.fn(),
+    } as any);
+    enableWebUi();
+    const notify = vi.fn();
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx({ notify }));
+    await until(
+      () => (readState()?.owner as { port?: number } | null)?.port === 34567,
+      3000,
+      "actual port persistence",
+    );
+    expect(getWebUiUrl()).toBe("http://127.0.0.1:34567");
+    expect(commands["web-ui"].description).toContain("http://127.0.0.1:34567");
+    const onNotify = vi.fn();
+    await commands["web-ui"].handler(
+      "on",
+      makeSessionCtx({ notify: onNotify }) as never,
+    );
+    const onMessages = onNotify.mock.calls.map((c) => String(c[0]));
+    expect(onMessages.join("\n")).toContain("http://127.0.0.1:34567");
+    expect(onMessages.join("\n")).not.toContain(":0");
+    await commands["web-ui"].handler(
+      "status",
+      makeSessionCtx({ notify }) as never,
+    );
+    const status = notify.mock.calls
+      .map((c) => String(c[0]))
+      .find((message) => message.includes("web UI"));
+    expect(status).toContain("http://127.0.0.1:34567");
+    expect(status).not.toContain(":0");
+    await fireSessionShutdown(handlers);
+  });
+
+  it("health probes and health restarts reuse the actual port-0 endpoint", async () => {
+    process.env.WEBUI_PORT = "0";
+    const handle = {
+      port: 34567,
+      host: "127.0.0.1",
+      close: vi.fn(),
+    };
+    startMock.mockResolvedValue(handle as any);
+    enableWebUi();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: false,
+      json: async () => ({ ok: false, ownerPid: process.pid }),
+    } as never);
+    const { handlers, commands, piAsFactoryArg } = makeMockPi();
+    extensionFactory(piAsFactoryArg);
+    await fireSessionStart(handlers, makeSessionCtx());
+    await until(
+      () => (readState()?.owner as { port?: number } | null)?.port === 34567,
+      3000,
+      "initial actual endpoint",
+    );
+
+    try {
+      // Flush the session_start kick through the same awaitable tick path
+      // used by the command, then drive three deterministic owner ticks.
+      await commands["web-ui"].handler("on", makeSessionCtx() as never);
+      fetchSpy.mockClear();
+      for (let i = 0; i < 3; i++) {
+        await commands["web-ui"].handler("on", makeSessionCtx() as never);
+      }
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      for (const call of fetchSpy.mock.calls) {
+        expect(String(call[0])).toBe("http://127.0.0.1:34567/health");
+      }
+      expect(startMock).toHaveBeenCalledTimes(2);
+      const restartOpts = startMock.mock.calls[1][0] as { port?: number };
+      expect(restartOpts.port).toBe(34567);
+      expect(handle.close).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+      await fireSessionShutdown(handlers);
+    }
   });
 
   it("/web-ui-dirs add / list / rm round-trip", async () => {

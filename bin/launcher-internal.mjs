@@ -23,13 +23,18 @@ export { updateSettingsFile };
 
 // Package root resolved from the launcher's own position.
 // Importers from tests will override this; the real launcher sets it before importing.
+/** @type {string | null} */
 let _pkgRoot = null;
 
-/** @param {string} root - Override the package root (used by the launcher) */
+/** @param {string | null} root - Override the package root (used by the launcher) */
 export function setPkgRoot(root) {
   _pkgRoot = root;
 }
 
+/**
+ * @param {string} path
+ * @returns {any} Dynamic value produced by JSON.parse.
+ */
 export function readJson(path) {
   try {
     return JSON.parse(readFileSync(path, "utf-8"));
@@ -38,10 +43,12 @@ export function readJson(path) {
   }
 }
 
+/** @param {string} value */
 function hasParentSegment(value) {
   return value.split(/[\\/]/).includes("..");
 }
 
+/** @param {string} value */
 function isAbsoluteResource(value) {
   return (
     isAbsolute(value) ||
@@ -51,6 +58,10 @@ function isAbsoluteResource(value) {
   );
 }
 
+/**
+ * @param {string} root
+ * @param {string} candidate
+ */
 function isInside(root, candidate) {
   const rel = relative(root, candidate);
   return (
@@ -59,6 +70,7 @@ function isInside(root, candidate) {
   );
 }
 
+/** @param {string} path @returns {string} */
 function realRoot(path) {
   try {
     return realpathSync(path);
@@ -67,7 +79,12 @@ function realRoot(path) {
   }
 }
 
-/** Return the canonical path only when the existing target stays in root. */
+/**
+ * Return the canonical path only when the existing target stays in root.
+ * @param {string} candidate
+ * @param {string} root
+ * @returns {string | null}
+ */
 function containedExistingPath(candidate, root) {
   try {
     if (!existsSync(candidate)) return null;
@@ -90,6 +107,12 @@ export function resolveExtensionEntry(resourcePath, packageRoot) {
   return resolveSharedExtensionEntry(resourcePath, packageRoot);
 }
 
+/**
+ * @param {string[]} args
+ * @param {string} flag
+ * @param {string} baseDir
+ * @param {unknown} resources
+ */
 export function addPiResources(args, flag, baseDir, resources) {
   if (!Array.isArray(resources)) return;
   const baseReal = realRoot(baseDir);
@@ -124,8 +147,14 @@ export function addPiResources(args, flag, baseDir, resources) {
   }
 }
 
+/**
+ * @param {Record<string, any> | null | undefined} pkgJson
+ * @param {{subagentMode?: boolean}} [opts]
+ * @returns {string[]}
+ */
 export function bundledPackageArgs(pkgJson, opts = {}) {
   const { subagentMode = false } = opts;
+  /** @type {string[]} */
   const args = [];
   const packageNames = Array.isArray(pkgJson?.littleCoder?.packages)
     ? pkgJson.littleCoder.packages
@@ -161,7 +190,7 @@ export function bundledPackageArgs(pkgJson, opts = {}) {
       realRoot(depRoot),
     );
     const depPkgJson = canonicalPkgJson ? readJson(canonicalPkgJson) : null;
-    if (!depPkgJson) {
+    if (!canonicalPkgJson || !depPkgJson) {
       // Missing/corrupt package.json for a declared bundled package. This
       // used to be a silent skip; with the vendored planner load-bearing
       // through the postinstall symlink (node_modules/@plannotator/pi-extension
@@ -233,6 +262,9 @@ export function resolveAgentDir({ runtime = "node" } = {}) {
  * the lock and applies the idempotent mutations to that fresh doc, so a
  * concurrent writer's change is not clobbered.
  */
+/**
+ * @param {{agentDir: string, version?: string, label: string}} options
+ */
 export async function stampGlobalSettings({ agentDir, version, label }) {
   await mkdir(agentDir, { recursive: true });
   const settingsPath = join(agentDir, "settings.json");
@@ -242,6 +274,7 @@ export async function stampGlobalSettings({ agentDir, version, label }) {
   // A malformed file makes the guard unknown (→ attempt the write); the
   // shared writer re-reads under the lock, REFUSES the malformed file
   // (never clobbers it), and the refusal below names the full path.
+  /** @type {Record<string, any> | null} */
   let globalSettings = null; // null = missing file / malformed / non-object
   if (existsSync(settingsPath)) {
     try {
@@ -285,6 +318,7 @@ export async function stampGlobalSettings({ agentDir, version, label }) {
   // off). A malformed file makes the guard unknown (→ attempt the write);
   // the shared writer re-reads under the lock and REFUSES a malformed file
   // (never clobbers it) — same protocol as settings.json.
+  /** @type {Record<string, any> | null} */
   let betterOpenAIConfig = null; // null = missing file / malformed / non-object
   if (existsSync(betterOpenAIConfigPath)) {
     try {

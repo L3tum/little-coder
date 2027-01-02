@@ -937,7 +937,7 @@ export function pidStartedAfterBatch(requests) {
   if (work.length === 0) return results;
   const raw = probePidStartsSync([...new Set(work.map((r) => r.pid))]);
   for (const record of work) {
-    let verdict = false;
+    let verdict;
     try {
       verdict = pidStartProbeVerdict(raw.get(record.pid), record.sinceMs);
     } catch {

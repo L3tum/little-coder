@@ -62,6 +62,7 @@ const PI_ENTRY = join(
   REPO_ROOT,
   "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
 );
+/** @param {string} name */
 const ext = (name) => join(REPO_ROOT, ".pi/extensions", name);
 const READY_MS = Number(process.env.E2E_READY_MS ?? 8000);
 const RUN_TIMEOUT_MS = Number(process.env.E2E_RUN_TIMEOUT_MS ?? 45000);
@@ -69,7 +70,23 @@ const RUN_TIMEOUT_MS = Number(process.env.E2E_RUN_TIMEOUT_MS ?? 45000);
 const TIMEOUT_MINUTES = process.env.E2E_TIMEOUT_MINUTES ?? "0.02";
 const SLEEP_SECS = 30;
 
+/**
+ * @typedef {object} SessionMessage
+ * @property {string} [role]
+ * @property {string} [toolName]
+ * @property {Array<{ text?: unknown }>} [content]
+ * @typedef {object} SessionEntry
+ * @property {string} [type]
+ * @property {SessionMessage} [message]
+ * @typedef {object} RpcResponse
+ * @property {number} [id]
+ * @property {boolean} [success]
+ * @property {any} [data]
+ * @property {unknown} [error]
+ */
+
 let failures = 0;
+/** @param {string} label @param {boolean} cond @param {string} [detail] */
 function check(label, cond, detail = "") {
   if (cond) {
     console.log(`  ok   - ${label}`);
@@ -85,6 +102,7 @@ const BASE = {
   created: 1700000000,
   model: "Qwen",
 };
+/** @param {string} id */
 function roleChunk(id) {
   return {
     ...BASE,
@@ -92,6 +110,7 @@ function roleChunk(id) {
     choices: [{ index: 0, delta: { role: "assistant", content: "" } }],
   };
 }
+/** @param {string} id @param {string} callId @param {string} name @param {Record<string, unknown>} args */
 function toolCallChunk(id, callId, name, args) {
   return {
     ...BASE,
@@ -113,6 +132,7 @@ function toolCallChunk(id, callId, name, args) {
     ],
   };
 }
+/** @param {string} id @param {string} finishReason */
 function finishChunk(id, finishReason) {
   return {
     ...BASE,
@@ -120,6 +140,7 @@ function finishChunk(id, finishReason) {
     choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
   };
 }
+/** @param {string} id */
 function usageChunk(id) {
   return {
     ...BASE,
@@ -128,6 +149,7 @@ function usageChunk(id) {
     usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
   };
 }
+/** @param {string} id @param {string} text */
 function textTurn(id, text) {
   return [
     {
@@ -145,6 +167,7 @@ function textTurn(id, text) {
  * with THE bash call; any later request (contains "call-sleep-e2e")
  * answers with a text turn — a live second call is itself a T1 failure.
  */
+/** @param {string} callId */
 async function startMockModel(callId) {
   let requestCount = 0;
   const server = http.createServer((req, res) => {
@@ -184,7 +207,9 @@ async function startMockModel(callId) {
       res.end();
     });
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", () => r()));
+  await /** @type {Promise<void>} */ (
+    new Promise((r) => server.listen(0, "127.0.0.1", () => r()))
+  );
   const address = server.address();
   if (!address || typeof address === "string") {
     throw new Error("mock model server did not bind a TCP port");
@@ -193,9 +218,14 @@ async function startMockModel(callId) {
 }
 
 // ── RPC client (newline-delimited JSON, same as the other E2E scripts) ───
+/**
+ * @param {import("node:child_process").ChildProcessWithoutNullStreams} child
+ * @param {(text: string) => void} [onAnyLine]
+ */
 function rpcClient(child, onAnyLine) {
   let buf = "";
   let seq = 0;
+  /** @type {Map<number, (response: RpcResponse) => void>} */
   const pending = new Map();
   child.stdout.on("data", (d) => {
     const text = d.toString();
@@ -215,11 +245,12 @@ function rpcClient(child, onAnyLine) {
       if (o.id !== undefined && pending.has(o.id)) {
         const w = pending.get(o.id);
         pending.delete(o.id);
-        w(o);
+        w?.(o);
       }
     }
   });
   return {
+    /** @param {string} method @param {Record<string, unknown>} [params] @param {number} [timeoutMs] @returns {Promise<RpcResponse>} */
     request(method, params = {}, timeoutMs = 30000) {
       const id = ++seq;
       return new Promise((res, rej) => {
@@ -329,17 +360,19 @@ async function main() {
           `state=${JSON.stringify(state?.data ?? state)}\nchild stderr tail:\n${stderrTail}`,
       );
     }
-    const entries = readFileSync(sessionFile, "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .map((l) => {
-        try {
-          return JSON.parse(l);
-        } catch {
-          return null;
-        }
-      })
-      .filter(Boolean);
+    const entries = /** @type {SessionEntry[]} */ (
+      readFileSync(sessionFile, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => {
+          try {
+            return JSON.parse(l);
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean)
+    );
     const trs = entries.filter((e) => e?.message?.role === "toolResult");
     const bashRes = trs.find((t) => t.message?.toolName === "bash");
     const bashText = bashRes

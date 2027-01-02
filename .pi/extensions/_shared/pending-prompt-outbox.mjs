@@ -12,12 +12,14 @@
 //
 // This outbox closes that gap: the concurrency extension records the prompt
 // text here SYNCHRONOUSLY BEFORE the queue wait begins (recordPendingPrompt
-// is awaited first in before_agent_start), and clears it when the run has
-// settled (agent_settled — by then the user message is definitely
-// persisted) or when the preflight is cancelled. Entries whose owner pid is
-// DEAD are the recovery candidates: the next pi process that opens the SAME
-// session file (the extension's session_start handler) dedupes each entry
-// against the session transcript and restores the text to the TUI editor
+// is awaited first in before_agent_start). Delivery (agent_settled) converts
+// the active waiter to a persisted tombstone; cancellation removes it. The
+// tombstone retains the request identity and complete-prompt hash for bounded
+// transcript-occurrence accounting. Entries whose owner pid is DEAD are the
+// recovery candidates: the next pi process that opens the SAME session file
+// (the extension's session_start handler) reserves tombstone occurrences,
+// dedupes active entries against the remaining transcript multiset, and
+// restores the text to the TUI editor
 // (restore-to-editor — never auto-resubmit, decided UX). The webui fleet
 // view surfaces unrecovered entries (lostPendingPrompts, consumed by
 // buildFleetSnapshot) so an operator can read them even when no TUI reopens
@@ -59,9 +61,9 @@
 // SEE: plans/pending-prompt-outbox.md
 
 import { lstatSync, readFileSync } from "node:fs";
-import { lstat } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { getAgentDir } from "./little-coder-settings.mjs";
 import { updateSettingsFile } from "./settings-write.mjs";
 import {
@@ -100,24 +102,40 @@ export const PENDING_PROMPT_PREVIEW_CHARS = 4096;
 export const PENDING_PROMPT_FLEET_MAX_PROMPTS = 256;
 export const PENDING_PROMPT_FLEET_PREVIEW_CHARS = 256 * 1024;
 
-// The parsed-outbox cache is shared by jiti's per-extension module copies.
-// Large files are cached as previews only; full recovery re-reads them rather
-// than retaining an 8 MiB (or larger) prompt graph in the cache forever.
-const OUTBOX_CACHE_FULL_PROMPT_CHARS = 1024 * 1024;
-// An explicit full-recovery request may retain one bounded complete graph so
-// repeated recovery/list calls do not reparse it. The fleet's ordinary
-// preview-only path still uses the smaller implicit cache limit above.
-const OUTBOX_CACHE_FULL_PROMPT_CHARS_ON_FULL_REQUEST = 16 * 1024 * 1024;
-const OUTBOX_CACHE_MAX_FULL_ENTRIES = 2000;
-const OUTBOX_CACHE_MAX_PATHS = 32;
-const OUTBOX_CACHE_GLOBAL_KEY = "__littleCoderPendingPromptOutboxCache";
+/**
+ * Durable, machine-wide outbox limits. These are deliberately larger than
+ * the fleet preview budgets: recovery still needs complete prompts, while a
+ * corrupt or pathological writer cannot grow the JSON document without
+ * bound. The per-prompt limit is also a byte limit (not a JS string-length
+ * limit), so multibyte prompts cannot bypass it.
+ */
+export const PENDING_PROMPT_MAX_ENTRIES = 2000;
+export const PENDING_PROMPT_MAX_BYTES = 16 * 1024 * 1024;
+export const PENDING_PROMPT_MAX_PROMPT_BYTES = 8 * 1024 * 1024;
+
+// Compatibility aliases with explicit names for callers that prefer to
+// distinguish the document budget from the per-entry budget.
+export const PENDING_PROMPT_MAX_ENTRY_COUNT = PENDING_PROMPT_MAX_ENTRIES;
+export const PENDING_PROMPT_MAX_DOCUMENT_BYTES = PENDING_PROMPT_MAX_BYTES;
+
 const PENDING_PROMPT_TRUNCATION_SUFFIX =
   "\n… [preview truncated; reopen the session in the TUI for the full prompt]";
+const PENDING_PROMPT_DURABLE_TRUNCATION_SUFFIX =
+  "\n… [prompt truncated to fit the durable pending-prompt outbox]";
+
+// The parsed-outbox cache is shared by jiti's per-extension module copies.
+// A normalized document is bounded by the durable budgets above, so retaining
+// its complete entry graph is bounded too. In particular, a preview request
+// does not force a later full-recovery request to parse the same JSON again.
+const OUTBOX_CACHE_MAX_PATHS = 32;
+const OUTBOX_CACHE_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+const OUTBOX_CACHE_GLOBAL_KEY = "__littleCoderPendingPromptOutboxCache";
 
 /**
  * One durable pending-prompt record.
  * @typedef {object} PendingPromptEntry
- * @property {string} id random entry id (clear target).
+ * @property {string} id entry id / clear target (stable request identity
+ *   when a requestId/key is supplied, otherwise random).
  * @property {number} pid owner process (the pi process holding the prompt
  *   in preflight). Owner liveness (dead pid, or recycled pid — current
  *   holder started after this entry was recorded) decides whether the
@@ -125,12 +143,23 @@ const PENDING_PROMPT_TRUNCATION_SUFFIX =
  *   candidate).
  * @property {string} prompt the raw user prompt text (after expansion —
  *   exactly what the run would have sent; images are NOT persisted, the
- *   text is the recoverable payload).
+ *   text is the recoverable payload). May be empty for metadata-only
+ *   reservation tombstones, which retain promptHash instead.
  * @property {string|null} sessionFile the owner session's JSONL file (the
  *   recovery matcher: only the process reopening THAT file sees the entry).
  *   null when the owner has no file-backed session (in-memory session —
  *   unrecoverable by design, recorded for fleet visibility only).
  * @property {string} submittedAt ISO timestamp (display + TTL).
+ * @property {string} [key] stable prompt/session or request identity used
+ *   for replacement; absent on legacy records.
+ * @property {string} [requestId] stable identity of one queued request.
+ * @property {boolean} [promptTruncated] true when the durable payload was
+ *   bounded and carries an explicit truncation suffix.
+ * @property {boolean} [persisted] true for a durable tombstone: this request
+ *   already produced a transcript occurrence and is not an active waiter.
+ * @property {string} [persistedAt] ISO timestamp for the tombstone TTL.
+ * @property {string} [promptHash] SHA-256 of the complete prompt, retained
+ *   when the durable payload is truncated.
  */
 
 /**
@@ -159,8 +188,485 @@ function isEntry(e) {
     e.pid > 0 &&
     typeof e.prompt === "string" &&
     (e.sessionFile === null || typeof e.sessionFile === "string") &&
-    typeof e.submittedAt === "string"
+    typeof e.submittedAt === "string" &&
+    (e.key === undefined || typeof e.key === "string") &&
+    (e.requestId === undefined || typeof e.requestId === "string") &&
+    (e.promptTruncated === undefined ||
+      typeof e.promptTruncated === "boolean") &&
+    (e.persisted === undefined || typeof e.persisted === "boolean") &&
+    (e.persistedAt === undefined || typeof e.persistedAt === "string") &&
+    (e.promptHash === undefined || typeof e.promptHash === "string")
   );
+}
+
+function hashPrompt(prompt) {
+  return createHash("sha256").update(prompt, "utf8").digest("hex");
+}
+
+/** A persisted tombstone reserves one transcript occurrence for its request. */
+function isPersistedEntry(entry) {
+  return entry.persisted === true || typeof entry.persistedAt === "string";
+}
+
+function durableSessionFile(sessionFile) {
+  return typeof sessionFile === "string" && sessionFile ? sessionFile : null;
+}
+
+/** Stable replacement identity for one queued request. */
+function pendingPromptIdentity(prompt, sessionFile, requestId) {
+  if (typeof requestId === "string" && requestId) {
+    return JSON.stringify(["request", requestId]);
+  }
+  // JSON encoding avoids delimiter collisions in paths or prompt text.
+  return JSON.stringify([
+    "prompt",
+    durableSessionFile(sessionFile),
+    typeof prompt === "string" ? prompt : "",
+  ]);
+}
+
+function entryIdentity(entry) {
+  if (typeof entry.requestId === "string" && entry.requestId) {
+    return pendingPromptIdentity(
+      entry.prompt,
+      entry.sessionFile,
+      entry.requestId,
+    );
+  }
+  if (typeof entry.key === "string" && entry.key) return entry.key;
+  // Legacy records predate key/requestId. Derive the same fallback identity
+  // so re-recording an old prompt/session replaces the current owner's
+  // record without a migration.
+  return pendingPromptIdentity(entry.prompt, entry.sessionFile, null);
+}
+
+// The concurrency recovery ledger uses this same request/session identity.
+// Keep it identical so a metadata-only reservation and an active retry refer
+// to one occurrence rather than two.
+function reservationKey(entry) {
+  return JSON.stringify([entry.sessionFile ?? "", entry.requestId || entry.id]);
+}
+
+/**
+ * Convert a dropped tombstone to bounded occurrence metadata. The prompt
+ * payload is deliberately not retained: promptHash is sufficient for
+ * transcript dedupe, and the document's byte cap remains authoritative.
+ */
+function reservationFromEntry(entry) {
+  return {
+    id: entry.id,
+    pid: entry.pid,
+    prompt: "",
+    promptHash: entry.promptHash ?? hashPrompt(entry.prompt),
+    sessionFile: durableSessionFile(entry.sessionFile),
+    submittedAt: entry.submittedAt,
+    // Preserve the replacement identity even for legacy records whose key
+    // was absent and whose original prompt is no longer stored here.
+    key:
+      typeof entry.key === "string" && entry.key
+        ? entry.key
+        : entryIdentity(entry),
+    ...(typeof entry.requestId === "string"
+      ? { requestId: entry.requestId }
+      : {}),
+    persisted: true,
+    // Match the reaper's legacy fallback: without persistedAt, the
+    // tombstone's submittedAt starts its bounded recovery TTL.
+    persistedAt:
+      typeof entry.persistedAt === "string"
+        ? entry.persistedAt
+        : entry.submittedAt,
+  };
+}
+
+function reservationIsFresh(entry, now) {
+  const persistedAt = Date.parse(entry.persistedAt ?? "");
+  const submittedAt = Date.parse(entry.submittedAt);
+  const at = Number.isFinite(persistedAt) ? persistedAt : submittedAt;
+  const ttlAt = Number.isFinite(at) ? at : submittedAt;
+  return !(Number.isFinite(ttlAt) && now - ttlAt > PENDING_PROMPT_TTL_MS);
+}
+
+/** Normalize, dedupe, TTL-filter, and bound reservation metadata. */
+function normalizeReservations(input, now, maximum) {
+  const byKey = new Map();
+  if (Array.isArray(input)) {
+    for (const value of input) {
+      if (!isEntry(value) || !isPersistedEntry(value)) continue;
+      const reservation = reservationFromEntry(value);
+      if (!reservationIsFresh(reservation, now)) continue;
+      byKey.set(reservationKey(reservation), reservation);
+    }
+  }
+  const reservations = [...byKey.values()].sort((a, b) =>
+    a.submittedAt.localeCompare(b.submittedAt),
+  );
+  return Number.isFinite(maximum)
+    ? reservations.slice(reservations.length - maximum)
+    : reservations;
+}
+
+function budgetValue(value, fallback, hardMaximum) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return fallback;
+  }
+  return Math.min(hardMaximum, Math.floor(value));
+}
+
+function emptyOverflow() {
+  return { droppedEntries: 0, truncatedPrompts: 0, droppedBytes: 0 };
+}
+
+function readOverflowDetails(value) {
+  const out = emptyOverflow();
+  if (!value || typeof value !== "object") return out;
+  for (const key of Object.keys(out)) {
+    const n = value[key];
+    if (typeof n === "number" && Number.isFinite(n) && n > 0) {
+      out[key] = Math.floor(n);
+    }
+  }
+  return out;
+}
+
+function addOverflow(a, b) {
+  return {
+    droppedEntries: a.droppedEntries + b.droppedEntries,
+    truncatedPrompts: a.truncatedPrompts + b.truncatedPrompts,
+    droppedBytes: a.droppedBytes + b.droppedBytes,
+  };
+}
+
+function hasOverflow(value) {
+  return value.droppedEntries > 0 || value.truncatedPrompts > 0;
+}
+
+/** A UTF-8-safe prefix, flattened so it does not retain the source string. */
+function utf8Prefix(text, maxBytes) {
+  if (maxBytes <= 0) return "";
+  const bytes = Buffer.from(text, "utf8").subarray(0, maxBytes);
+  if (bytes.length === 0) return "";
+
+  // Buffer.from(text) is valid UTF-8. Find the final code point at the
+  // cutoff; if its sequence is incomplete, decode only through the preceding
+  // complete code point. Decoding and then stripping every trailing U+FFFD
+  // would incorrectly delete legitimate replacement characters already in
+  // the prefix.
+  let lead = bytes.length - 1;
+  while (lead > 0 && (bytes[lead] & 0xc0) === 0x80 && bytes.length - lead < 4) {
+    lead--;
+  }
+  const first = bytes[lead];
+  const sequenceBytes =
+    first <= 0x7f ? 1 : first <= 0xdf ? 2 : first <= 0xef ? 3 : 4;
+  const completeBytes =
+    bytes.length - lead < sequenceBytes ? lead : bytes.length;
+  return copyStringPrefix(bytes.subarray(0, completeBytes).toString("utf8"));
+}
+
+function truncateDurablePrompt(prompt, maxBytes) {
+  if (Buffer.byteLength(prompt, "utf8") <= maxBytes) {
+    return { prompt, truncated: false };
+  }
+  const suffixBytes = Buffer.byteLength(
+    PENDING_PROMPT_DURABLE_TRUNCATION_SUFFIX,
+    "utf8",
+  );
+  if (maxBytes <= suffixBytes) {
+    // Tiny budgets are useful to embedders/tests; the overflow metadata is
+    // still explicit even when there is no room for the human-readable marker.
+    return { prompt: utf8Prefix(prompt, maxBytes), truncated: true };
+  }
+  return {
+    prompt:
+      utf8Prefix(prompt, maxBytes - suffixBytes) +
+      PENDING_PROMPT_DURABLE_TRUNCATION_SUFFIX,
+    truncated: true,
+  };
+}
+
+function durableDocumentBytes(doc) {
+  // atomicWriteJson uses two-space JSON plus a trailing newline. Measure the
+  // exact representation that will be written, not just its compact form.
+  return Buffer.byteLength(JSON.stringify(doc, null, 2) + "\n", "utf8");
+}
+
+function prettyEntrySize(entry) {
+  const pretty = JSON.stringify(entry, null, 2);
+  let newlines = 0;
+  for (let i = 0; i < pretty.length; i++) {
+    if (pretty.charCodeAt(i) === 10) newlines++;
+  }
+  // An array element is indented four spaces beyond a standalone
+  // JSON.stringify(entry, null, 2): its opening brace and every newline.
+  return Buffer.byteLength(pretty, "utf8") + newlines * 4 + 4;
+}
+
+function makeDurableDocument(
+  source,
+  entries,
+  budgets,
+  overflow,
+  payloadBytes,
+  reservations,
+) {
+  if (payloadBytes === undefined) {
+    payloadBytes = Buffer.byteLength(JSON.stringify(entries), "utf8");
+  }
+  const overflowed = hasOverflow(overflow);
+  const doc = {
+    ...source,
+    entries,
+    maxEntries: budgets.maxEntries,
+    maxBytes: budgets.maxBytes,
+    maxPromptBytes: budgets.maxPromptBytes,
+    // Payload bytes exclude the small document metadata wrapper. The final
+    // whole-document size is checked separately by normalizeDurableDocument.
+    bytes: payloadBytes,
+    overflow: overflowed,
+    overflowDetails: overflowed ? { ...overflow } : null,
+  };
+  if (reservations.length > 0) doc.reservations = reservations;
+  else delete doc.reservations;
+  return doc;
+}
+
+/**
+ * Normalize a durable document in place. New records are appended, so when a
+ * global budget overflows we retain the newest active waiters first;
+ * tombstones fill only the remaining space and are explicitly counted when
+ * dropped. A dropped tombstone leaves a bounded, hash-only occurrence
+ * reservation in `reservations`; it is excluded from fleet previews but is
+ * returned by the full recovery view. Prompt truncation is also recorded on
+ * the entry and in overflowDetails; neither case is a silent data loss.
+ *
+ * Budgets already present in a document may be lowered by an embedder, but
+ * are clamped to the hard global maxima. Legacy {entries:[...]} documents
+ * need no migration and receive the defaults on the next write.
+ */
+function normalizeDurableDocument(doc, inputEntries) {
+  const source = doc && typeof doc === "object" ? doc : {};
+  const budgets = {
+    maxEntries: budgetValue(
+      source.maxEntries,
+      PENDING_PROMPT_MAX_ENTRIES,
+      PENDING_PROMPT_MAX_ENTRIES,
+    ),
+    maxBytes: budgetValue(
+      source.maxBytes,
+      PENDING_PROMPT_MAX_BYTES,
+      PENDING_PROMPT_MAX_BYTES,
+    ),
+    maxPromptBytes: budgetValue(
+      source.maxPromptBytes,
+      PENDING_PROMPT_MAX_PROMPT_BYTES,
+      PENDING_PROMPT_MAX_PROMPT_BYTES,
+    ),
+  };
+  const previousOverflow = readOverflowDetails(source.overflowDetails);
+  const validEntries = Array.isArray(inputEntries)
+    ? inputEntries.filter(isEntry)
+    : [];
+  const now = Date.now();
+  const existingReservations = normalizeReservations(
+    source.reservations,
+    now,
+    Infinity,
+  );
+  // Suffix retention below is the byte/count overflow policy. Put bounded
+  // tombstones before active waiters so active prompts win that suffix;
+  // within each class the original submission order is preserved.
+  let entries = [
+    ...validEntries.filter(isPersistedEntry),
+    ...validEntries.filter((entry) => !isPersistedEntry(entry)),
+  ];
+  let truncatedPrompts = 0;
+  entries = entries.map((entry) => {
+    const truncated = truncateDurablePrompt(
+      entry.prompt,
+      budgets.maxPromptBytes,
+    );
+    if (!truncated.truncated) return entry;
+    truncatedPrompts++;
+    const legacyKey =
+      !entry.requestId && (typeof entry.key !== "string" || !entry.key)
+        ? pendingPromptIdentity(entry.prompt, entry.sessionFile, null)
+        : entry.key;
+    return {
+      ...entry,
+      prompt: truncated.prompt,
+      promptTruncated: true,
+      // Legacy records did not carry a hash. Compute it from the original
+      // full payload before replacing that payload with its bounded prefix.
+      promptHash: entry.promptHash ?? hashPrompt(entry.prompt),
+      // Keep the legacy replacement identity anchored to the full payload too.
+      ...(legacyKey ? { key: legacyKey } : {}),
+    };
+  });
+
+  let droppedEntries = 0;
+  let droppedBytes = 0;
+  let dropped = [];
+  if (entries.length > budgets.maxEntries) {
+    const remove = entries.length - budgets.maxEntries;
+    dropped = entries.splice(0, remove);
+    droppedEntries = remove;
+    for (const entry of dropped) {
+      droppedBytes += Buffer.byteLength(JSON.stringify(entry), "utf8");
+    }
+  }
+
+  const entrySizes = entries.map((entry) =>
+    Buffer.byteLength(JSON.stringify(entry), "utf8"),
+  );
+  const prefixSizes = [0];
+  for (const size of entrySizes) prefixSizes.push(prefixSizes.at(-1) + size);
+  const prettyPrefixSizes = [0];
+  for (const entry of entries) {
+    prettyPrefixSizes.push(prettyPrefixSizes.at(-1) + prettyEntrySize(entry));
+  }
+
+  const forCount = (count) => {
+    const candidate = entries.slice(entries.length - count);
+    const removed = entries.length - count;
+    const retainedTombstones = new Set(
+      candidate.filter(isPersistedEntry).map(reservationKey),
+    );
+    // A tombstone removed by either the count or byte suffix policy leaves
+    // its occurrence reservation behind. Existing reservations are merged
+    // here as well, so repeated normalization cannot lose or duplicate one.
+    const reservations = normalizeReservations(
+      [
+        ...existingReservations,
+        ...[...dropped, ...entries.slice(0, removed)]
+          .filter(isPersistedEntry)
+          .map(reservationFromEntry),
+      ],
+      now,
+      Infinity,
+    ).filter((entry) => !retainedTombstones.has(reservationKey(entry)));
+    const boundedReservations = reservations.slice(
+      reservations.length - budgets.maxEntries,
+    );
+    const currentOverflow = {
+      droppedEntries: droppedEntries + removed,
+      truncatedPrompts,
+      droppedBytes: droppedBytes + prefixSizes[removed],
+    };
+    const totalOverflow = addOverflow(previousOverflow, currentOverflow);
+    const payloadBytes =
+      prefixSizes[entries.length] -
+      prefixSizes[removed] +
+      Math.max(0, count - 1);
+    const doc = makeDurableDocument(
+      source,
+      candidate,
+      budgets,
+      totalOverflow,
+      payloadBytes,
+      boundedReservations,
+    );
+    // Measure the metadata wrapper with an EMPTY entries array. The exact
+    // pretty-printed size of a non-empty array is the wrapper plus the
+    // precomputed element sizes and array punctuation/indentation.
+    const emptyDoc = makeDurableDocument(
+      source,
+      [],
+      budgets,
+      totalOverflow,
+      payloadBytes,
+      boundedReservations,
+    );
+    const prettyBytes =
+      prettyPrefixSizes[entries.length] - prettyPrefixSizes[removed];
+    const estimatedBytes =
+      durableDocumentBytes(emptyDoc) +
+      (count > 0 ? prettyBytes + count * 2 + 2 : 0);
+    return {
+      doc,
+      currentOverflow,
+      totalOverflow,
+      estimatedBytes,
+      reservations: boundedReservations,
+    };
+  };
+
+  // Find the largest newest suffix that fits the whole JSON document. The
+  // byte count field is recomputed for every candidate, so its decimal width
+  // cannot make the final document cross the budget.
+  let best = forCount(0);
+  let low = 0;
+  let high = entries.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidate = forCount(mid);
+    if (candidate.estimatedBytes <= budgets.maxBytes) {
+      best = candidate;
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  // If the estimate rejected the full set, check it once exactly; this keeps
+  // the retained suffix maximal without repeated full-document stringifies
+  // during the binary search.
+  let bestBytes;
+  if (best.doc.entries.length < entries.length) {
+    const full = forCount(entries.length);
+    const fullBytes = durableDocumentBytes(full.doc);
+    if (fullBytes <= budgets.maxBytes) {
+      best = full;
+      bestBytes = fullBytes;
+    }
+  }
+  if (bestBytes === undefined) bestBytes = durableDocumentBytes(best.doc);
+  // Be defensive about a non-monotonic metadata width or a hostile custom
+  // budget: never write an over-budget non-empty document.
+  while (best.doc.entries.length > 0 && bestBytes > budgets.maxBytes) {
+    best = forCount(best.doc.entries.length - 1);
+    bestBytes = durableDocumentBytes(best.doc);
+  }
+
+  if (bestBytes > budgets.maxBytes) {
+    // Even the metadata wrapper cannot fit a tiny custom budget. Keep a valid
+    // empty document rather than writing an unbounded or malformed one.
+    for (const key of [
+      "maxEntries",
+      "maxBytes",
+      "maxPromptBytes",
+      "bytes",
+      "overflowDetails",
+      "reservations",
+    ]) {
+      delete source[key];
+    }
+    source.entries = [];
+    source.overflow = true;
+    best = {
+      doc: source,
+      currentOverflow: {
+        droppedEntries: droppedEntries + entries.length,
+        truncatedPrompts,
+        droppedBytes: droppedBytes + prefixSizes[entries.length],
+      },
+      totalOverflow: addOverflow(previousOverflow, {
+        droppedEntries: droppedEntries + entries.length,
+        truncatedPrompts,
+        droppedBytes: droppedBytes + prefixSizes[entries.length],
+      }),
+      reservations: [],
+    };
+    bestBytes = durableDocumentBytes(best.doc);
+  }
+
+  Object.assign(doc, best.doc);
+  return {
+    doc,
+    entries: best.doc.entries,
+    reservations: best.reservations ?? [],
+    overflow: best.currentOverflow,
+    fits: bestBytes <= budgets.maxBytes,
+  };
 }
 
 /**
@@ -231,7 +737,7 @@ function makePreviewEntries(entries) {
   const previews = [];
   let chars = 0;
   for (const entry of entries) {
-    if (!isEntry(entry)) continue;
+    if (!isEntry(entry) || isPersistedEntry(entry)) continue;
     let prompt = previewPrompt(entry.prompt);
     const remaining = PENDING_PROMPT_FLEET_PREVIEW_CHARS - chars;
     if (prompt.length > remaining) {
@@ -250,25 +756,22 @@ function boundFleetPreviewEntries(entries) {
   return entries.slice(0, PENDING_PROMPT_FLEET_MAX_PROMPTS);
 }
 
-/** Whether the complete parsed entries are small enough to cache too. */
-function canCacheFullEntries(entries, maxPromptChars) {
-  if (entries.length > OUTBOX_CACHE_MAX_FULL_ENTRIES) return false;
-  let chars = 0;
-  for (const entry of entries) {
-    if (!isEntry(entry)) continue;
-    chars += entry.prompt.length;
-    if (chars > maxPromptChars) return false;
-  }
-  return true;
-}
-
 function cachePut(path, key, fullEntries, previewEntries) {
   const cache = outboxCacheStore();
+  const bytes = Buffer.byteLength(JSON.stringify(fullEntries), "utf8");
   cache.delete(path);
-  cache.set(path, { key, fullEntries, previewEntries });
-  while (cache.size > OUTBOX_CACHE_MAX_PATHS) {
+  cache.set(path, { key, fullEntries, previewEntries, bytes });
+  let totalBytes = 0;
+  for (const hit of cache.values()) totalBytes += hit.bytes || 0;
+  while (
+    cache.size > 0 &&
+    (cache.size > OUTBOX_CACHE_MAX_PATHS ||
+      totalBytes > OUTBOX_CACHE_MAX_TOTAL_BYTES)
+  ) {
     const oldest = cache.keys().next().value;
     if (oldest === undefined) break;
+    const hit = cache.get(oldest);
+    totalBytes -= hit?.bytes || 0;
     cache.delete(oldest);
   }
 }
@@ -278,7 +781,9 @@ function cachedEntries(path, key, full) {
   const cache = outboxCacheStore();
   const hit = cache.get(path);
   if (!hit || hit.key !== key) return undefined;
-  const cached = full ? hit.fullEntries : hit.previewEntries;
+  // `entries` is accepted as a compatibility fallback for cache entries
+  // created by an older module instance in the same process.
+  const cached = full ? (hit.fullEntries ?? hit.entries) : hit.previewEntries;
   if (!cached) return undefined;
   // Refresh the path LRU without copying the entry graph.
   cache.delete(path);
@@ -286,17 +791,28 @@ function cachedEntries(path, key, full) {
   return cached;
 }
 
-/** Cache a parsed document and return the requested view. */
+/** Cache a normalized document and return the requested view. */
 function cacheParsedEntries(path, key, entries, full) {
   const previewEntries = makePreviewEntries(entries);
-  const fullPromptChars = full
-    ? OUTBOX_CACHE_FULL_PROMPT_CHARS_ON_FULL_REQUEST
-    : OUTBOX_CACHE_FULL_PROMPT_CHARS;
-  const fullEntries = canCacheFullEntries(entries, fullPromptChars)
-    ? entries
-    : null;
-  cachePut(path, key, fullEntries, previewEntries);
+  // Normalization has already applied the durable entry/byte budgets. Keep
+  // both views from this one parse: a full-request cache miss must not cause
+  // another read of the same unchanged document.
+  cachePut(path, key, entries, previewEntries);
   return full ? entries : previewEntries;
+}
+
+/** Full recovery views include metadata-only reservations from evicted tombstones. */
+function withReservations(normalized) {
+  const entries = [...normalized.entries];
+  const retainedTombstones = new Set(
+    entries.filter(isPersistedEntry).map(reservationKey),
+  );
+  for (const reservation of normalized.reservations) {
+    if (!retainedTombstones.has(reservationKey(reservation))) {
+      entries.push(reservation);
+    }
+  }
+  return entries;
 }
 
 /**
@@ -313,15 +829,21 @@ function readEntries({ full = false } = {}) {
   const cached = cachedEntries(path, key, full);
   if (cached) return cached;
 
-  let entries;
   try {
     const doc = JSON.parse(readFileSync(path, "utf-8"));
-    entries = doc && Array.isArray(doc.entries) ? doc.entries : [];
+    const rawEntries = doc && Array.isArray(doc.entries) ? doc.entries : [];
+    const source =
+      doc && typeof doc === "object" && !Array.isArray(doc)
+        ? doc
+        : { entries: rawEntries };
+    const normalized = normalizeDurableDocument(source, rawEntries);
+    return cacheParsedEntries(path, key, withReservations(normalized), full);
   } catch {
-    outboxCacheStore().delete(path);
+    // Cache malformed/missing snapshots too. A later writer invalidates the
+    // path explicitly; an external atomic rewrite changes the freshness key.
+    cachePut(path, key, [], []);
     return [];
   }
-  return cacheParsedEntries(path, key, entries, full);
 }
 
 /**
@@ -336,15 +858,19 @@ async function readEntriesAsync({ full = false } = {}) {
   const cached = cachedEntries(path, key, full);
   if (cached) return cached;
 
-  let entries;
   try {
-    const doc = JSON.parse(readFileSync(path, "utf-8"));
-    entries = doc && Array.isArray(doc.entries) ? doc.entries : [];
+    const doc = JSON.parse(await readFile(path, "utf8"));
+    const rawEntries = doc && Array.isArray(doc.entries) ? doc.entries : [];
+    const source =
+      doc && typeof doc === "object" && !Array.isArray(doc)
+        ? doc
+        : { entries: rawEntries };
+    const normalized = normalizeDurableDocument(source, rawEntries);
+    return cacheParsedEntries(path, key, withReservations(normalized), full);
   } catch {
-    outboxCacheStore().delete(path);
+    cachePut(path, key, [], []);
     return [];
   }
-  return cacheParsedEntries(path, key, entries, full);
 }
 
 /**
@@ -397,7 +923,15 @@ export async function isPendingPromptOwnerGoneAsync(e) {
  * @returns {{kept: Array<PendingPromptEntry>, goneIds: Set<string>}}
  */
 function pendingPromptEntryKey(e) {
-  return JSON.stringify([e.id, e.pid, e.submittedAt]);
+  return JSON.stringify([
+    e.id,
+    e.pid,
+    e.submittedAt,
+    e.key ?? "",
+    e.requestId ?? "",
+    e.persisted === true,
+    e.persistedAt ?? "",
+  ]);
 }
 
 /** Build identity-keyed verdicts from one synchronous batch probe pass. */
@@ -465,8 +999,16 @@ function reapPendingPromptsWithVerdicts(entries, verdicts, now = Date.now()) {
     const gone =
       !pidAlive(e.pid) || verdicts.get(pendingPromptEntryKey(e)) === true;
     if (gone) goneIds.add(e.id);
-    const at = Date.parse(e.submittedAt);
-    if (Number.isFinite(at) && now - at > PENDING_PROMPT_TTL_MS) {
+    // Active waiters age from submission. A tombstone represents a delivery
+    // that may happen long after a long queue wait, so its TTL starts at the
+    // persisted transition (falling back to submittedAt for legacy tombstones).
+    const at =
+      isPersistedEntry(e) && typeof e.persistedAt === "string"
+        ? Date.parse(e.persistedAt)
+        : Date.parse(e.submittedAt);
+    const fallbackAt = Date.parse(e.submittedAt);
+    const ttlAt = Number.isFinite(at) ? at : fallbackAt;
+    if (Number.isFinite(ttlAt) && now - ttlAt > PENDING_PROMPT_TTL_MS) {
       continue; // past the TTL → reaped REGARDLESS of the owner verdict
     }
     kept.push(e);
@@ -518,26 +1060,51 @@ export async function reapPendingPromptsAsync(entries, now = Date.now()) {
  * slot wait begins — the point of the outbox is that the text is on disk
  * before the crash-loss window opens.
  *
- * One entry per pid: a process holds at most one in-flight preflight, so a
- * re-record for the same pid REPLACES the stale entry (defensive — a
- * previous record whose settle/abort clear failed must not accumulate).
+ * Replacement is keyed by request identity, or by prompt/session for legacy
+ * callers. Several prompts queued by ONE process (and therefore sharing a
+ * pid) remain independent durable waiters. A supplied requestId/id/key makes
+ * retries idempotent; without one, the prompt/session pair is the fallback
+ * identity, restricted to the recording pid. New extension callers pass a
+ * unique requestId for every request.
  *
- * Malformed machine state is repaired from its recoverable JSON prefix,
- * retaining live entries where possible. Never rejects: lock/write failure
- * → { ok: false } (the caller runs on; recovery is an affordance, never a
- * gate).
- * @param {{prompt: string, sessionFile?: string | null}} what
- * @returns {Promise<{ok: true, id: string} | {ok: false}>}
+ * The document has global entry and UTF-8 byte budgets. Overflow retains the
+ * newest waiters, counts dropped records, and marks truncated prompt payloads
+ * explicitly. Malformed machine state is repaired from its recoverable JSON
+ * prefix, retaining live entries where possible. Never rejects: lock/write
+ * failure → { ok: false } (the caller runs on; recovery is an affordance,
+ * never a gate).
+ * @param {{prompt: string, sessionFile?: string | null, requestId?: string, key?: string, id?: string}} what
+ * @returns {Promise<{ok: true, id: string, overflow?: true, overflowDetails?: {droppedEntries: number, truncatedPrompts: number, droppedBytes: number}} | {ok: false}>}
  */
-export async function recordPendingPrompt({ prompt, sessionFile }) {
-  const id = randomBytes(4).toString("hex");
+export async function recordPendingPrompt(opts = {}) {
+  const { prompt, sessionFile, requestId, key, id: suppliedId } = opts ?? {};
+  const requestIdentity =
+    typeof requestId === "string" && requestId
+      ? requestId
+      : typeof key === "string" && key
+        ? key
+        : typeof suppliedId === "string" && suppliedId
+          ? suppliedId
+          : null;
+  let id =
+    typeof suppliedId === "string" && suppliedId
+      ? suppliedId
+      : (requestIdentity ?? randomBytes(8).toString("hex"));
+  const identity = pendingPromptIdentity(prompt, sessionFile, requestIdentity);
+  const fallbackIdentity = pendingPromptIdentity(prompt, sessionFile, null);
   let path;
   try {
     path = pendingPromptStatePath();
-    // Probe a lock-free preview snapshot first. The locked mutate re-reads
-    // the real document and applies only identity-matching verdicts, so a
-    // concurrent record/clear cannot be overwritten by this preprobe.
-    const verdicts = await pendingPromptVerdictsAsync(readEntries());
+    // Probe a lock-free full snapshot first (including tombstones). The
+    // locked mutate re-reads the real document and applies only
+    // identity-matching verdicts, so a concurrent record/clear cannot be
+    // overwritten by this preprobe.
+    const verdicts = await pendingPromptVerdictsAsync(
+      readEntries({ full: true }),
+    );
+    let recordedOverflow = emptyOverflow();
+    let recorded = false;
+    let retryTombstone = null;
     const res = await updateSettingsFile(
       path,
       (doc) => {
@@ -545,31 +1112,98 @@ export async function recordPendingPrompt({ prompt, sessionFile }) {
           doc.entries,
           verdicts,
         ).kept;
+        const reservations = reapPendingPromptsWithVerdicts(
+          doc.reservations,
+          verdicts,
+        ).kept;
         const entry = {
           id,
           pid: process.pid,
           prompt: typeof prompt === "string" ? prompt : "",
-          sessionFile:
-            typeof sessionFile === "string" && sessionFile ? sessionFile : null,
+          promptHash: hashPrompt(typeof prompt === "string" ? prompt : ""),
+          sessionFile: durableSessionFile(sessionFile),
           submittedAt: new Date().toISOString(),
+          key: identity,
         };
-        // Reuse the reaper's fresh array instead of allocating filter +
-        // spread copies of every durable prompt on each record.
-        let writeIndex = 0;
+        if (requestIdentity) entry.requestId = requestIdentity;
+
+        // An evicted tombstone is still the durable retry target. Do not
+        // resurrect it as an active waiter merely because its full entry was
+        // evicted from the bounded entries array.
+        const retryReservation = reservations.find(
+          (reserved) =>
+            reserved.id === id ||
+            (entryIdentity(reserved) === identity &&
+              (requestIdentity !== null || reserved.pid === process.pid)),
+        );
+        if (retryReservation) retryTombstone = retryReservation;
+
+        const retained = [];
         for (const existing of entries) {
-          if (existing.pid === process.pid) continue;
-          entries[writeIndex++] = existing;
+          const existingIdentity = entryIdentity(existing);
+          // A fallback identity without a request id is only unambiguous
+          // within its owning process. Exact request ids remain global.
+          const sameRequest =
+            existing.id === id ||
+            (existingIdentity === identity &&
+              (requestIdentity !== null || existing.pid === process.pid));
+          // Migrate only the current owner's legacy prompt/session record.
+          // Another live pid may have queued the same text independently.
+          // Records that already have their own requestId are never collapsed
+          // merely because their text matches.
+          const sameLegacyFallback =
+            !isPersistedEntry(existing) &&
+            existing.pid === process.pid &&
+            !existing.requestId &&
+            pendingPromptIdentity(
+              existing.prompt,
+              existing.sessionFile,
+              null,
+            ) === fallbackIdentity;
+          if (sameRequest && isPersistedEntry(existing)) {
+            // A retry of an already persisted request must not resurrect an
+            // active waiter or forget the occurrence reserved by its
+            // tombstone. Keep the original request identity and clear id.
+            retryTombstone = existing;
+            retained.push(existing);
+            continue;
+          }
+          if (!sameRequest && !sameLegacyFallback) retained.push(existing);
         }
-        entries.length = writeIndex;
-        entries.push(entry);
-        doc.entries = entries;
+        if (retryTombstone) id = retryTombstone.id;
+        else retained.push(entry);
+        const normalized = normalizeDurableDocument(doc, retained);
+        const entryRetained = normalized.entries.some(
+          (existing) => existing.id === id,
+        );
+        const reservationRetained =
+          retryTombstone &&
+          normalized.reservations.some(
+            (reserved) =>
+              reserved.id === id ||
+              reservationKey(reserved) === reservationKey(retryTombstone),
+          );
+        if (!normalized.fits || (!entryRetained && !reservationRetained)) {
+          // The new waiter itself did not fit. Skip the write rather than
+          // returning a clear id that does not identify a durable entry or
+          // its occurrence reservation.
+          return false;
+        }
+        recorded = true;
+        recordedOverflow = normalized.overflow;
       },
       // Machine state heals malformed JSON while retaining recoverable
       // live prompt records.
       { repair: true },
     );
     // res.ok false = the lock/write failed: nothing was recorded.
-    return res.ok ? { ok: true, id } : { ok: false };
+    if (!res.ok || !recorded) return { ok: false };
+    const result = { ok: true, id };
+    if (hasOverflow(recordedOverflow)) {
+      result.overflow = true;
+      result.overflowDetails = { ...recordedOverflow };
+    }
+    return result;
   } catch {
     return { ok: false };
   } finally {
@@ -578,18 +1212,26 @@ export async function recordPendingPrompt({ prompt, sessionFile }) {
 }
 
 /**
- * Clear one recorded prompt (run settled with the message persisted, or
- * preflight cancelled). No-op when the id is unknown (already cleared /
- * reaped). Never throws.
+ * Clear one recorded prompt. With `{persisted: true}`, atomically turn the
+ * active entry into a durable tombstone instead of forgetting its request
+ * identity. The tombstone reserves one transcript occurrence on later
+ * recovery passes. The default clear is for cancellation/editor restore,
+ * where no transcript occurrence has been produced yet.
+ *
+ * No-op when the id is unknown (already cleared / reaped). Never throws.
  * @param {string | null | undefined} id
+ * @param {{persisted?: boolean}} [opts]
  * @returns {Promise<void>}
  */
-export async function clearPendingPrompt(id) {
+export async function clearPendingPrompt(id, opts = {}) {
   if (typeof id !== "string" || !id) return;
+  const persisted = opts?.persisted === true;
   let path;
   try {
     path = pendingPromptStatePath();
-    const verdicts = await pendingPromptVerdictsAsync(readEntries());
+    const verdicts = await pendingPromptVerdictsAsync(
+      readEntries({ full: true }),
+    );
     await updateSettingsFile(
       path,
       (doc) => {
@@ -597,18 +1239,90 @@ export async function clearPendingPrompt(id) {
           doc.entries,
           verdicts,
         ).kept;
-        let writeIndex = 0;
-        let removed = false;
+        const reservations = reapPendingPromptsWithVerdicts(
+          doc.reservations,
+          verdicts,
+        ).kept;
+        const reservedIds = new Set(reservations.map((entry) => entry.id));
+        const reservedKeys = new Set(reservations.map(reservationKey));
+        const clearedReservationKeys = new Set();
+        const next = [];
+        let changed = false;
+        const persistedAt = new Date().toISOString();
+        const persistedIds = new Set(
+          entries.filter(isPersistedEntry).map((entry) => entry.id),
+        );
         for (const existing of entries) {
-          if (existing.id === id) {
-            removed = true;
+          if (existing.id !== id) {
+            next.push(existing);
             continue;
           }
-          entries[writeIndex++] = existing;
+          if (persisted) {
+            if (isPersistedEntry(existing)) {
+              next.push(existing);
+              continue;
+            }
+            // If a retry left both an active entry and its evicted tombstone,
+            // retain the metadata-only reservation instead of resurrecting a
+            // second full entry.
+            if (
+              reservedIds.has(existing.id) ||
+              reservedKeys.has(reservationKey(existing))
+            ) {
+              clearedReservationKeys.add(reservationKey(existing));
+              changed = true;
+              continue;
+            }
+            // If a retry left both an active entry and its tombstone, keep
+            // one tombstone rather than counting the occurrence twice.
+            if (persistedIds.has(id)) {
+              clearedReservationKeys.add(reservationKey(existing));
+              changed = true;
+              continue;
+            }
+            const tombstone = { ...existing, persisted: true, persistedAt };
+            next.push(tombstone);
+            clearedReservationKeys.add(reservationKey(tombstone));
+            persistedIds.add(id);
+            changed = true;
+            continue;
+          }
+          // Ordinary clear removes only the active waiter. A tombstone for
+          // the same request is durable accounting and must survive.
+          if (isPersistedEntry(existing)) next.push(existing);
+          else changed = true;
         }
-        if (!removed) return false;
-        entries.length = writeIndex;
-        doc.entries = entries;
+        if (!changed) return false;
+        // If space is tight, prefer this request's new tombstone over older
+        // tombstones; active waiters still take priority over all tombstones
+        // in normalizeDurableDocument's suffix policy.
+        const ordered = persisted
+          ? [
+              ...next.filter(
+                (entry) => isPersistedEntry(entry) && entry.id !== id,
+              ),
+              ...next.filter(
+                (entry) => isPersistedEntry(entry) && entry.id === id,
+              ),
+              ...next.filter((entry) => !isPersistedEntry(entry)),
+            ]
+          : next;
+        const normalized = normalizeDurableDocument(doc, ordered);
+        if (persisted) {
+          // The active copy may become either a full tombstone or its compact
+          // reservation. If neither fits, retain the active copy for retry.
+          const entryRetained = normalized.entries.some(
+            (entry) => entry.id === id && isPersistedEntry(entry),
+          );
+          const reservationRetained = normalized.reservations.some(
+            (reserved) =>
+              reserved.id === id ||
+              clearedReservationKeys.has(reservationKey(reserved)),
+          );
+          if (!normalized.fits || (!entryRetained && !reservationRetained)) {
+            return false;
+          }
+        } else if (!normalized.fits) return false;
       },
       { repair: true },
     );
@@ -620,18 +1334,20 @@ export async function clearPendingPrompt(id) {
 }
 
 /**
- * Lock-free snapshot read of all entries (the rename-based atomic write in
- * updateSettingsFile guarantees a consistent read). Malformed / missing
+ * Lock-free snapshot read of active entries (the rename-based atomic write
+ * in updateSettingsFile guarantees a consistent read). Malformed / missing
  * file → [] until a machine-state writer repairs it. Never throws. Callers
- * wanting the crash-recovery subset use
- * lostPendingPrompts. The default is the complete-list API; `{full:false}`
- * selects the bounded fleet preview.
+ * wanting the crash-recovery subset use lostPendingPrompts. Persisted
+ * tombstones are excluded from this active-waiter API; `{full:false}` selects
+ * the bounded fleet preview.
  * @param {{full?: boolean}} [opts]
  * @returns {Array<PendingPromptEntry>}
  */
 export function listPendingPrompts(opts = {}) {
   const full = opts?.full !== false;
-  return reapPendingPrompts(readEntries({ full }));
+  return reapPendingPrompts(readEntries({ full })).filter(
+    (entry) => !isPersistedEntry(entry),
+  );
 }
 
 /**
@@ -643,7 +1359,9 @@ export function listPendingPrompts(opts = {}) {
  */
 export async function listPendingPromptsAsync(opts = {}) {
   const full = opts?.full !== false;
-  return reapPendingPromptsAsync(await readEntriesAsync({ full }));
+  return (
+    await reapPendingPromptsAsync(await readEntriesAsync({ full }))
+  ).filter((entry) => !isPersistedEntry(entry));
 }
 
 /**
@@ -653,7 +1371,8 @@ export async function listPendingPromptsAsync(opts = {}) {
  * implementation, same rule as the slot reaper). Uses the reaper's
  * ONE-PASS verdict (kept ∩ gone-owner) — no second liveness probe per
  * entry on top of the reap. Never throws. The default is the bounded fleet
- * preview; `{full:true}` returns complete prompts for TUI recovery.
+ * preview; `{full:true}` returns complete active prompts plus persisted
+ * tombstones for TUI occurrence accounting.
  * @param {{full?: boolean}} [opts]
  * @returns {Array<PendingPromptEntry>}
  */
@@ -662,8 +1381,12 @@ export function lostPendingPrompts(opts = {}) {
   const { kept, goneIds } = reapPendingPromptsWithVerdict(
     readEntries({ full }),
   );
-  const lost = kept.filter((e) => goneIds.has(e.id));
-  return full ? lost : boundFleetPreviewEntries(lost);
+  const lost = kept.filter((e) => !isPersistedEntry(e) && goneIds.has(e.id));
+  if (!full) return boundFleetPreviewEntries(lost);
+  // The full recovery view also carries persisted tombstones. They are not
+  // lost waiters and are excluded from the default fleet preview, but the
+  // session-start path needs them to reserve their transcript occurrences.
+  return [...lost, ...kept.filter(isPersistedEntry)];
 }
 
 /**
@@ -672,8 +1395,9 @@ export function lostPendingPrompts(opts = {}) {
  * source (consumed by buildFleetSnapshot) and what session-start recovery
  * uses (filtered by session file). Uses the reaper's ONE-PASS verdict
  * (kept ∩ gone-owner) — no second probe per entry on top of the reap.
- * Never rejects. The default is the bounded fleet preview; `{full:true}`
- * returns complete prompts for TUI recovery.
+ * Never rejects. The default is the bounded active-waiter fleet preview;
+ * `{full:true}` returns complete prompts and persisted tombstones for TUI
+ * occurrence accounting.
  * @param {{full?: boolean}} [opts]
  * @returns {Promise<Array<PendingPromptEntry>>}
  */
@@ -682,6 +1406,7 @@ export async function lostPendingPromptsAsync(opts = {}) {
   const { kept, goneIds } = await reapPendingPromptsWithVerdictAsync(
     await readEntriesAsync({ full }),
   );
-  const lost = kept.filter((e) => goneIds.has(e.id));
-  return full ? lost : boundFleetPreviewEntries(lost);
+  const lost = kept.filter((e) => !isPersistedEntry(e) && goneIds.has(e.id));
+  if (!full) return boundFleetPreviewEntries(lost);
+  return [...lost, ...kept.filter(isPersistedEntry)];
 }

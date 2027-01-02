@@ -255,7 +255,8 @@ def main():
             counts[lvl] += 1
     expected = REQUIRED_LEVEL_COUNTS[args.split]
     print(
-        f"  level counts: L1={counts[1]} L2={counts[2]} L3={counts[3]}  (expected: L1={expected[1]} L2={expected[2]} L3={expected[3]})"
+        f"  level counts: L1={counts[1]} L2={counts[2]} L3={counts[3]}  "
+        f"(expected: L1={expected[1]} L2={expected[2]} L3={expected[3]})"
     )
     if counts != expected:
         print("  LEVEL COUNTS WRONG — leaderboard will reject")

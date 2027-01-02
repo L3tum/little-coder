@@ -78,6 +78,10 @@ export {
 export {
   ORPHAN_RUNNING_MAX_AGE_MS,
   ORPHAN_SCAN_MTIME_SLACK_MS,
+  ORPHAN_CURSOR_FILE,
+  ORPHAN_INDEX_FILE,
+  ORPHAN_INDEX_MAX_ENTRIES,
+  ORPHAN_SCAN_MAX_STATE_READS,
   orphanedRunningRuns,
   scanDelegations,
 } from "./delegation-log-orphans.ts";

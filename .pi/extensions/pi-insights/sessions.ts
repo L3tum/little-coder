@@ -5,13 +5,135 @@
 // directory (see ./LICENSE and the repo-root NOTICE). Split out of the
 // original single-file module; behavior preserved verbatim.
 
+import { createReadStream } from "node:fs";
 import { extname } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { boundTranscript } from "./transcript.ts";
 import type {
   AnyEntry,
   AnyMessage,
   ContentBlock,
   SessionMeta,
 } from "./types.ts";
+
+/** Hard limits for the JSONL reader used instead of materializing a whole
+ * SessionManager. Pi writes one JSON entry per line; a malformed or oversized
+ * line is skipped without allowing it to grow the reader buffer forever. */
+export const MAX_SESSION_ENTRIES = 5_000;
+export const MAX_SESSION_BYTES = 8 * 1024 * 1024;
+export const MAX_SESSION_LINE_BYTES = 1024 * 1024;
+export const MAX_TRANSCRIPT_ENTRIES = 2_000;
+export const MAX_STATS_SAMPLES = 1_000;
+
+export interface SessionReadBounds {
+  maxEntries?: number;
+  maxBytes?: number;
+  maxLineBytes?: number;
+}
+
+function positiveInteger(value: number | undefined, fallback: number): number {
+  return value === undefined || !Number.isFinite(value) || value <= 0
+    ? fallback
+    : Math.floor(value);
+}
+
+function nonNegativeInteger(
+  value: number | undefined,
+  fallback: number,
+): number {
+  return value === undefined || !Number.isFinite(value) || value < 0
+    ? fallback
+    : Math.floor(value);
+}
+
+function parseSessionEntry(line: string): AnyEntry | undefined {
+  if (!line.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(line) as AnyEntry;
+    if (!parsed || typeof parsed !== "object") return undefined;
+    // The session header is metadata, not an entry returned by getEntries().
+    if (parsed.type === "session") return undefined;
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read a Pi JSONL session without constructing a SessionManager or retaining
+ * the complete file. The returned array is capped by entries and bytes; the
+ * stream is closed as soon as either bound is reached. This is intentionally
+ * a best-effort analytics reader: malformed lines are ignored just as they
+ * are by the surrounding insights pipeline.
+ */
+export async function readSessionEntriesBounded(
+  sessionPath: string,
+  bounds: SessionReadBounds = {},
+): Promise<AnyEntry[]> {
+  const maxEntries = positiveInteger(bounds.maxEntries, MAX_SESSION_ENTRIES);
+  const maxBytes = nonNegativeInteger(bounds.maxBytes, MAX_SESSION_BYTES);
+  const maxLineBytes = positiveInteger(
+    bounds.maxLineBytes,
+    MAX_SESSION_LINE_BYTES,
+  );
+  const entries: AnyEntry[] = [];
+  if (maxBytes <= 0) return entries;
+
+  const stream = createReadStream(sessionPath);
+  const decoder = new StringDecoder("utf8");
+  let buffered = "";
+  let bytesRead = 0;
+  let discardingOversizedLine = false;
+  let stoppedForBytes = false;
+
+  const consumeLine = (line: string): boolean => {
+    if (discardingOversizedLine) {
+      discardingOversizedLine = false;
+      return false;
+    }
+    if (Buffer.byteLength(line, "utf8") > maxLineBytes) return false;
+    const entry = parseSessionEntry(line);
+    if (entry) entries.push(entry);
+    return entries.length >= maxEntries;
+  };
+
+  try {
+    for await (const value of stream) {
+      let chunk = value as Buffer;
+      const remaining = maxBytes - bytesRead;
+      if (chunk.length > remaining) {
+        chunk = chunk.subarray(0, Math.max(0, remaining));
+        stoppedForBytes = true;
+      }
+      bytesRead += chunk.length;
+      buffered += decoder.write(chunk);
+
+      let newline = buffered.indexOf("\n");
+      while (newline >= 0) {
+        const line = buffered.slice(0, newline);
+        buffered = buffered.slice(newline + 1);
+        if (consumeLine(line)) return entries;
+        newline = buffered.indexOf("\n");
+      }
+      if (Buffer.byteLength(buffered, "utf8") > maxLineBytes) {
+        // Discard through the next newline; never retain a pathological line.
+        discardingOversizedLine = true;
+        buffered = "";
+      }
+      if (stoppedForBytes) break;
+    }
+    if (!stoppedForBytes && !discardingOversizedLine && buffered) {
+      consumeLine(buffered);
+    }
+  } catch (error) {
+    // A partial read is still useful; a completely unreadable path lets the
+    // composition root fall back to SessionManager.open().
+    if (entries.length === 0) throw error;
+  } finally {
+    stream.destroy();
+  }
+  return entries;
+}
 
 export const EXTENSION_TO_LANGUAGE: Record<string, string> = {
   ".ts": "TypeScript",
@@ -66,6 +188,11 @@ export function isHumanMessage(msg: AnyMessage): boolean {
 
 export function countNewlines(s: string): number {
   return (s.match(/\n/g) ?? []).length;
+}
+
+function pushRecentSample<T>(samples: T[], value: T): void {
+  if (samples.length >= MAX_STATS_SAMPLES) samples.shift();
+  samples.push(value);
 }
 
 /** Detect sessions that were spawned by the insights pipeline itself */
@@ -127,6 +254,16 @@ export function extractSessionStats(entries: AnyEntry[], sessionPath: string) {
   > = {};
 
   let lastAssistantTs: number | null = null;
+
+  // Keep only a bounded recent sample in the persisted metadata. The raw
+  // session reader is bounded too, but these arrays must not become a second
+  // unbounded representation of a very large session.
+  const pushResponseTime = (value: number) =>
+    pushRecentSample(userResponseTimes, value);
+  const pushMessageHour = (value: number) =>
+    pushRecentSample(messageHours, value);
+  const pushMessageTimestamp = (value: string) =>
+    pushRecentSample(userMessageTimestamps, value);
 
   // Deduplicate tool call IDs to avoid double-counting branched entries
   const seenToolCallIds = new Set<string>();
@@ -239,12 +376,12 @@ export function extractSessionStats(entries: AnyEntry[], sessionPath: string) {
 
       if (msgTs) {
         const d = new Date(msgTs);
-        messageHours.push(d.getHours());
-        userMessageTimestamps.push(d.toISOString());
+        pushMessageHour(d.getHours());
+        pushMessageTimestamp(d.toISOString());
 
         if (lastAssistantTs !== null) {
           const gapSec = (msgTs - lastAssistantTs) / 1000;
-          if (gapSec > 2 && gapSec < 3600) userResponseTimes.push(gapSec);
+          if (gapSec > 2 && gapSec < 3600) pushResponseTime(gapSec);
         }
       }
     }
@@ -366,8 +503,16 @@ export function formatTranscript(
     "",
   ];
 
+  let messageEntries = 0;
   for (const entry of entries) {
     if (entry.type !== "message") continue;
+    messageEntries++;
+    if (messageEntries > MAX_TRANSCRIPT_ENTRIES) {
+      lines.push(
+        "[... later transcript entries omitted for bounded insights ...]",
+      );
+      break;
+    }
     const msg = entry.message as AnyMessage | undefined;
     if (!msg) continue;
 
@@ -388,5 +533,5 @@ export function formatTranscript(
     }
   }
 
-  return lines.join("\n");
+  return boundTranscript(lines.join("\n"));
 }

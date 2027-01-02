@@ -29,85 +29,87 @@
 // name resolves through the global scope. Declared for the linter's no-undef.
 /* global esc */
 
-const wall = document.getElementById("wall");
+/**
+ * Look up a required element from the static dashboard document.
+ * @param {string} id
+ * @returns {HTMLElement}
+ */
+const requiredElement = (id) =>
+  /** @type {HTMLElement} */ (document.getElementById(id));
+
+const wall = requiredElement("wall");
 // The wall's lost-prompts section (crash-recovery visibility — see
 // renderLostPrompts). Managed there; null when no prompts are unrecovered.
-let lostPromptsEl = null;
-const childrenBody = document.querySelector("#children tbody");
-const connBadge = document.getElementById("conn");
-const dirChips = document.getElementById("dirChips");
-const focusOverlay = document.getElementById("focusOverlay");
-const detailPane = document.getElementById("detailPane");
-const detailTitle = document.getElementById("detailTitle");
-const detailBadges = document.getElementById("detailBadges");
-const memberNotice = document.getElementById("memberNotice");
-const controlsEl = document.getElementById("controls");
-const slashWrap = document.getElementById("slashWrap");
-const slashBtn = /** @type {HTMLButtonElement} */ (
-  document.getElementById("slashBtn")
+let lostPromptsEl = /** @type {HTMLElement|null} */ (null);
+const childrenBody = /** @type {HTMLElement} */ (
+  document.querySelector("#children tbody")
 );
-const slashPanel = document.getElementById("slashPanel");
+const connBadge = requiredElement("conn");
+const dirChips = requiredElement("dirChips");
+const focusOverlay = requiredElement("focusOverlay");
+const detailPane = requiredElement("detailPane");
+const detailTitle = requiredElement("detailTitle");
+const detailBadges = requiredElement("detailBadges");
+const memberNotice = requiredElement("memberNotice");
+const controlsEl = requiredElement("controls");
+const slashWrap = requiredElement("slashWrap");
+const slashBtn = /** @type {HTMLButtonElement} */ (requiredElement("slashBtn"));
+const slashPanel = requiredElement("slashPanel");
 const slashSearch = /** @type {HTMLInputElement} */ (
-  document.getElementById("slashSearch")
+  requiredElement("slashSearch")
 );
-const slashList = document.getElementById("slashList");
-const subagentListEl = document.getElementById("subagentList");
-const waitingNote = document.getElementById("waitingNote");
-const historyNote = document.getElementById("historyNote");
-const entriesEl = document.getElementById("entries");
-const composer = document.getElementById("composer");
-const composerMode = document.getElementById("composerMode");
+const slashList = requiredElement("slashList");
+const subagentListEl = requiredElement("subagentList");
+const waitingNote = requiredElement("waitingNote");
+const historyNote = requiredElement("historyNote");
+const entriesEl = requiredElement("entries");
+const composer = requiredElement("composer");
+const composerMode = requiredElement("composerMode");
 const composerModeSelect = /** @type {HTMLSelectElement} */ (
-  document.getElementById("composerModeSelect")
+  requiredElement("composerModeSelect")
 );
 const composerInput = /** @type {HTMLTextAreaElement} */ (
-  document.getElementById("composerInput")
+  requiredElement("composerInput")
 );
-const composerError = document.getElementById("composerError");
-const sendBtn = /** @type {HTMLButtonElement} */ (
-  document.getElementById("sendBtn")
-);
+const composerError = requiredElement("composerError");
+const sendBtn = /** @type {HTMLButtonElement} */ (requiredElement("sendBtn"));
 
 // Workflows (topbar section + run dialog + child-pane run-status strip —
 // see the "Workflows" section at the bottom of this file).
-const wfDirSel = /** @type {HTMLSelectElement} */ (
-  document.getElementById("wfDir")
-);
+const wfDirSel = /** @type {HTMLSelectElement} */ (requiredElement("wfDir"));
 const wfDirCustom = /** @type {HTMLInputElement} */ (
-  document.getElementById("wfDirCustom")
+  requiredElement("wfDirCustom")
 );
-const wfListBody = document.querySelector("#wfList tbody");
-const wfRunDialog = document.getElementById("wfRunDialog");
+const wfListBody = /** @type {HTMLElement} */ (
+  document.querySelector("#wfList tbody")
+);
+const wfRunDialog = requiredElement("wfRunDialog");
 const wfRunName = /** @type {HTMLInputElement} */ (
-  document.getElementById("wfRunName")
+  requiredElement("wfRunName")
 );
-const wfRunDir = /** @type {HTMLInputElement} */ (
-  document.getElementById("wfRunDir")
-);
+const wfRunDir = /** @type {HTMLInputElement} */ (requiredElement("wfRunDir"));
 const wfRunArgs = /** @type {HTMLTextAreaElement} */ (
-  document.getElementById("wfRunArgs")
+  requiredElement("wfRunArgs")
 );
-const wfRunArgsHint = document.getElementById("wfRunArgsHint");
-const wfRunError = document.getElementById("wfRunError");
-const workflowRunStrip = document.getElementById("workflowRunStrip");
-const delegationTranscriptOverlay = document.getElementById(
+const wfRunArgsHint = requiredElement("wfRunArgsHint");
+const wfRunError = requiredElement("wfRunError");
+const workflowRunStrip = requiredElement("workflowRunStrip");
+const delegationTranscriptOverlay = requiredElement(
   "delegationTranscriptOverlay",
 );
-const delegationTranscriptTitle = document.getElementById(
-  "delegationTranscriptTitle",
-);
-const delegationTranscriptNotice = document.getElementById(
+const delegationTranscriptTitle = requiredElement("delegationTranscriptTitle");
+const delegationTranscriptNotice = requiredElement(
   "delegationTranscriptNotice",
 );
-const delegationTranscriptEntries = document.getElementById(
+const delegationTranscriptEntries = requiredElement(
   "delegationTranscriptEntries",
 );
 
-document
-  .getElementById("delegationTranscriptClose")
-  .addEventListener("click", () => closeDelegationTranscript());
+requiredElement("delegationTranscriptClose").addEventListener("click", () =>
+  closeDelegationTranscript(),
+);
 
-document.getElementById("closeDetail").addEventListener("click", (e) => {
+requiredElement("closeDetail").addEventListener("click", (e) => {
   e.preventDefault();
   closeDetail();
 });
@@ -127,26 +129,26 @@ const WEBRPC_NOTE =
 // deliberately stay module-level — they are not state.
 const state = {
   // fleet snapshot (last fleet.update frame)
-  lastSnapshot: null,
-  lastOwnerPid: null,
+  lastSnapshot: /** @type {any} */ (null),
+  lastOwnerPid: /** @type {any} */ (null),
   // web-UI children table
-  lastChildren: [],
-  allowedDirs: [],
+  lastChildren: /** @type {any[]} */ ([]),
+  allowedDirs: /** @type {any[]} */ ([]),
   // render signature of the last built #children rows (no-op poll skip —
   // see renderChildren; a rebuild also re-applies expanded stderr <details>)
   childrenSig: "",
   childrenPollSeq: 0,
-  childrenPollLatest: null,
+  childrenPollLatest: /** @type {any} */ (null),
   // focus overlay pane: null | {kind:"member", pid, member}
   //               | {kind:"child", id, child}
-  openPane: null,
+  openPane: /** @type {any} */ (null),
   // Nested subagent focus: when a subagent (listed under its parent in the
   // focused overlay) is opened, remember the parent pid so ← / Esc steps
   // back to the parent screen (one level).
-  focusParentPid: null,
+  focusParentPid: /** @type {any} */ (null),
   // child-pane transcript poll (cursor + adaptive cadence)
-  seenIds: new Set(),
-  childSince: null,
+  seenIds: /** @type {Set<any>} */ (new Set()),
+  childSince: /** @type {any} */ (null),
   childIdlePolls: 0,
   childSinceGuard: false,
   // Render key of the last built #extPrompt (see pollChildExt): the DOM is
@@ -155,48 +157,48 @@ const state = {
   // torn down / re-opened (openPaneBase clears entriesEl).
   extRenderedKey: "",
   childPollMs: 2000,
-  childEntriesTimer: null,
-  childExtTimer: null,
+  childEntriesTimer: /** @type {any} */ (null),
+  childExtTimer: /** @type {any} */ (null),
   // wall (CCTV): live tail buffer per member pid — drives each card's mini
   // transcript. Filled by SSE `entry` frames and seeded from the `tail`
   // op's history on first tail / reconnect. Capped per member (bounded
   // memory).
-  tailBuf: new Map(), // pid -> [entry, …] (capped)
+  tailBuf: /** @type {Map<any, any>} */ (new Map()), // pid -> [entry, …] (capped)
   // pids we have POSTed `tail` for (bounded — see renderFleet hysteresis)
-  tailingPids: new Set(),
-  wallCards: new Map(), // pid -> card element
+  tailingPids: /** @type {Set<any>} */ (new Set()),
+  wallCards: /** @type {Map<any, any>} */ (new Map()), // pid -> card element
   // Last rendered lost-prompts signature (1 Hz no-op diff — see
   // renderLostPrompts).
   lostPromptsSig: "",
   // Tail-cap ranking: pid -> most-recent SSE `entry` seq. Untailed
   // members keep their last-known buffer (the card shows stale-but-real
   // content).
-  wallActivity: new Map(), // pid -> last-activity seq
+  wallActivity: /** @type {Map<any, any>} */ (new Map()), // pid -> last-activity seq
   activitySeq: 0,
   // Render signatures (no-op frame skip): pid -> last rendered card HTML
   // signature (see cardSigOf); pid -> last rendered mini-line join (see
   // renderMini); key-field join of the focused parent's subagent list
   // (see renderSubagentList).
-  cardSig: new Map(),
-  miniSig: new Map(),
+  cardSig: /** @type {Map<any, any>} */ (new Map()),
+  miniSig: /** @type {Map<any, any>} */ (new Map()),
   subListSig: "",
   // SSE stream + one-shot ticket bookkeeping (see openSse). sseRetry* are
   // the non-401 stream_ticket backoff (base 2500 ms, ×2, capped 30 s).
-  sse: null,
+  sse: /** @type {any} */ (null),
   sseGen: 0,
   sseRetryDelay: 0,
-  sseRetryTimer: null,
+  sseRetryTimer: /** @type {any} */ (null),
   // slash drop-down palette (the filtered list for keyboard selection —
   // state does not live on DOM nodes)
-  slashCommands: [],
-  slashTarget: null,
-  slashChildId: null,
+  slashCommands: /** @type {any[]} */ ([]),
+  slashTarget: /** @type {any} */ (null),
+  slashChildId: /** @type {any} */ (null),
   slashIndex: -1,
-  slashItems: [],
+  slashItems: /** @type {any[]} */ ([]),
   // spawn/resume dialog: keystroke-debounced session picker (see
   // loadResumeSessions — the seq guard drops out-of-order responses)
   resumeSeq: 0,
-  resumeTimer: null,
+  resumeTimer: /** @type {any} */ (null),
   // Workflows (see the "Workflows" section at the bottom of this file):
   // wfRuns — childId → {name, cwd}. Populated by this tab's Run dialog and
   // recovered from durable marker commandArgs/cwd for existing children
@@ -204,19 +206,19 @@ const state = {
   // wfTimer — the 1 s workflow.status poll for the open child pane.
   // wfDocs — `${cwd}|${name}` → workflow doc (node ids/types for the
   // run-status strip rows; cached so the 1 s poll doesn't re-fetch).
-  wfRuns: new Map(),
+  wfRuns: /** @type {Map<any, any>} */ (new Map()),
   // Marker identities rejected after a child/session identity change. The
   // value is a runId/sessionId key; a genuinely new marker clears it.
-  wfMarkerReject: new Map(),
-  wfTimer: null,
+  wfMarkerReject: /** @type {Map<any, any>} */ (new Map()),
+  wfTimer: /** @type {any} */ (null),
   wfOptionalProbe: false,
-  wfDocs: new Map(),
-  wfDocPending: new Map(),
+  wfDocs: /** @type {Map<any, any>} */ (new Map()),
+  wfDocPending: /** @type {Map<any, any>} */ (new Map()),
   wfDocEpoch: 0,
-  wfDocVersions: new Map(),
+  wfDocVersions: /** @type {Map<any, any>} */ (new Map()),
   wfPollId: 0,
-  wfPollChild: null,
-  wfPollInFlight: new Map(),
+  wfPollChild: /** @type {any} */ (null),
+  wfPollInFlight: /** @type {Map<any, any>} */ (new Map()),
   wfPollRequestSeq: 0,
   wfPollStopped: true,
   wfPollMs: 1000,
@@ -226,7 +228,7 @@ const state = {
   wfRunRequestSeq: 0,
   wfListSig: "",
   wfDirSig: "",
-  wfCustomTimer: null,
+  wfCustomTimer: /** @type {any} */ (null),
   // wfNoRunStreak / wfSlowPolling — no-run backoff for the run-status
   // strip: after 3 consecutive workflow.status polls with no run the 1 s
   // cadence is pointless (the marker appears only when the run first
@@ -239,24 +241,24 @@ const state = {
   // triggers bypass the gate).
   wfListAt: 0,
   wfListRequestSeq: 0,
-  wfListInFlight: null,
-  wfListInFlightCwd: null,
+  wfListInFlight: /** @type {any} */ (null),
+  wfListInFlightCwd: /** @type {any} */ (null),
   // Delegated pipeline/workflow transcript overlay. It is independent of
   // openPane so the workflow child keeps polling underneath it.
-  delegationTranscriptTimer: null,
+  delegationTranscriptTimer: /** @type {any} */ (null),
   delegationTranscriptSeq: 0,
-  delegationTranscriptPaths: [],
+  delegationTranscriptPaths: /** @type {any[]} */ ([]),
   delegationTranscriptTitleText: "",
-  delegationTranscriptNode: null,
+  delegationTranscriptNode: /** @type {any} */ (null),
   // page-level one-shots
   authPromptOpen: false,
-  toastTimer: null,
+  toastTimer: /** @type {any} */ (null),
   // trust-model banner (see updateTrustBanner): a 401 is positive proof the
   // server HAS a password set, so it retires the banner for the tab's life.
   auth401Seen: false,
   // serverPasswordSet: null = not yet known, true/false = the server's
   // authoritative bit from the stream_ticket mint (see updateTrustBanner).
-  serverPasswordSet: null,
+  serverPasswordSet: /** @type {any} */ (null),
   // Dismissal is in-memory only (per tab, no storage): a reload re-shows
   // the banner — the warning re-asserts itself on every fresh visit.
   trustBannerDismissed: false,
@@ -281,7 +283,7 @@ const TAIL_BUF_CAP = 200;
  *  earlier copy in place (the rewrite can carry updated content, e.g. a
  *  completed assistant message) — order is preserved, nothing after it is
  *  dropped. Id-less entries can't be de-duped and are appended as-is. */
-function pushTailEntry(pid, entry) {
+function pushTailEntry(/** @type {any} */ pid, /** @type {any} */ entry) {
   let buf = state.tailBuf.get(pid);
   if (!buf) {
     buf = [];
@@ -309,7 +311,7 @@ const WALL_TAIL_HYSTERESIS = 2;
 
 // esc() comes from esc.js (loaded as a module script before this file —
 // see index.html): attribute-safe HTML escaping, unit-tested in esc.test.ts.
-function shortCwd(p) {
+function shortCwd(/** @type {any} */ p) {
   if (!p) return "";
   return p.length > 48 ? "…" + p.slice(-47) : p;
 }
@@ -343,7 +345,7 @@ try {
   /* storage unavailable — nothing was ever written by this build anyway */
 }
 
-async function postOp(body) {
+async function postOp(/** @type {any} */ body) {
   const headers = { "Content-Type": "application/json" };
   // Routine ops carry no credential: the HttpOnly session cookie (sent
   // automatically on same-origin fetches) authenticates an authed browser;
@@ -390,8 +392,8 @@ async function postOp(body) {
 // password exists (or the fail-closed malformed-record case), so it retires
 // the banner too. Dismissal is per-tab in-memory
 // (state.trustBannerDismissed); a reload re-shows the banner.
-const trustBanner = document.getElementById("trustBanner");
-document.getElementById("trustBannerClose").addEventListener("click", () => {
+const trustBanner = requiredElement("trustBanner");
+requiredElement("trustBannerClose").addEventListener("click", () => {
   state.trustBannerDismissed = true;
   updateTrustBanner();
 });
@@ -414,7 +416,7 @@ function updateTrustBanner() {
 // "what makes a frame a no-op" rule is uniform. Fields are stringified with
 // null/undefined → ""; \u0000 is the separator (it cannot appear in the
 // string fields these sites feed it). Call sites keep their own field lists.
-function sig(...fields) {
+function sig(/** @type {any[]} */ ...fields) {
   return fields.map((v) => String(v ?? "")).join("\u0000");
 }
 
@@ -429,7 +431,7 @@ function sig(...fields) {
  *  Tailed pids are untail'd (the server's tailer also drops dead pids, but
  *  our POSTed tail set must not leak them). Idempotent — safe to call for
  *  carded AND cardless (subagent) pids. */
-function reapWall(pid) {
+function reapWall(/** @type {any} */ pid) {
   const el = state.wallCards.get(pid);
   if (el) {
     el.remove();
@@ -447,7 +449,7 @@ function reapWall(pid) {
  *  hysteresis rule in renderFleet). The card and its last-known buffer
  *  SURVIVE (the screen keeps its last mini transcript); only the live tail
  *  and the activity rank go. */
-function retireWall(pid) {
+function retireWall(/** @type {any} */ pid) {
   state.wallActivity.delete(pid);
   if (state.tailingPids.delete(pid))
     postOp({ op: "untail", pid }).catch(() => {});
@@ -471,12 +473,20 @@ function retireWall(pid) {
  *  concurrent tails ("12 + focused pane"). Untailed members keep their
  *  last-known buffer (the card shows stale-but-real content).
  *  @returns {Set<number>} the new tail set. */
-function computeTailSet(members, currentTails, activitySeq, focusedPid) {
+function computeTailSet(
+  /** @type {any} */ members,
+  /** @type {any} */ currentTails,
+  /** @type {any} */ activitySeq,
+  /** @type {any} */ focusedPid,
+) {
   // Ranked most-recently-active first; the sort is stable, so snapshot
   // order breaks ties.
   const ranked = members
-    .map((m) => ({ pid: m.pid, act: activitySeq.get(m.pid) || 0 }))
-    .sort((a, b) => b.act - a.act);
+    .map((/** @type {any} */ m) => ({
+      pid: m.pid,
+      act: activitySeq.get(m.pid) || 0,
+    }))
+    .sort((/** @type {any} */ a, /** @type {any} */ b) => b.act - a.act);
   const next = new Set(currentTails);
   // The focused pane must stay live even if it was never tailed:
   // register it up front (openMember also tails; this covers the gap).
@@ -504,10 +514,10 @@ function computeTailSet(members, currentTails, activitySeq, focusedPid) {
   return next;
 }
 
-function renderFleet(snap) {
+function renderFleet(/** @type {any} */ snap) {
   state.lastOwnerPid = snap.owner ? snap.owner.pid : null;
   const members = snap.members || [];
-  const memberPids = new Set(members.map((m) => m.pid));
+  const memberPids = new Set(members.map((/** @type {any} */ m) => m.pid));
   // Subagent → parent grouping (parent must be a live member in this
   // snap).
   //
@@ -518,7 +528,7 @@ function renderFleet(snap) {
   // two meanings differ and the value can be stale — it must NEVER be used
   // for liveness/kill decisions (no abort/quit/untail keyed off it).
   const subByParent = new Map(); // parentPid -> [member]
-  const isGrouped = (m) =>
+  const isGrouped = (/** @type {any} */ m) =>
     m.subagent && m.parentPid && memberPids.has(m.parentPid);
   for (const m of members) {
     if (isGrouped(m)) {
@@ -575,7 +585,7 @@ function renderFleet(snap) {
   }
 }
 
-function renderLostPrompts(lost) {
+function renderLostPrompts(/** @type {any} */ lost) {
   // Crash-recovery visibility (plans/pending-prompt-outbox.md): prompts
   // that were QUEUED for a concurrency slot when their process crashed
   // and have not been recovered yet (dead owner pid in the shared
@@ -637,7 +647,7 @@ function renderLostPrompts(lost) {
  *  (the marking process). One record per pid is the norm; if a pid owns
  *  several records (a session switch leaves the old-session record until
  *  its TTL), the counts sum and the newest lastSeen's decision wins. */
-function dangerByMemberPid(dangerous) {
+function dangerByMemberPid(/** @type {any} */ dangerous) {
   const byPid = new Map();
   for (const r of dangerous || []) {
     if (!r || typeof r.pid !== "number" || !(r.count > 0)) continue;
@@ -664,7 +674,7 @@ function dangerByMemberPid(dangerous) {
 /** This member's danger badge markup ("" when unflagged). A red ⚠ +
  *  count on the wall card; hover reveals the last dangerous command and
  *  its outcome. Present for ANY outcome — approved, auto-allowed, denied. */
-function dangerBadgeHtml(d) {
+function dangerBadgeHtml(/** @type {any} */ d) {
   if (!d || !(d.count > 0)) return "";
   const tip =
     `dangerous-scope call (last: ${d.lastDecision || "unknown"}) — ` +
@@ -675,11 +685,11 @@ function dangerBadgeHtml(d) {
 /** This member's dangerous record from the last fleet snapshot (null when
  *  unflagged). Same pid→record fold as the wall cards (see
  *  dangerByMemberPid). */
-function dangerForMemberPid(pid) {
+function dangerForMemberPid(/** @type {any} */ pid) {
   return dangerByMemberPid(state.lastSnapshot?.dangerous).get(pid) ?? null;
 }
 
-function cardTitle(m) {
+function cardTitle(/** @type {any} */ m) {
   if (m.sessionName) return m.sessionName;
   const base = (m.cwd || "")
     .replace(/[\\/]+$/, "")
@@ -689,7 +699,11 @@ function cardTitle(m) {
   return base || String(m.pid);
 }
 
-function upsertCard(m, subs, danger) {
+function upsertCard(
+  /** @type {any} */ m,
+  /** @type {any} */ subs,
+  /** @type {any} */ danger,
+) {
   const isOwner = state.lastOwnerPid !== null && m.pid === state.lastOwnerPid;
   let el = state.wallCards.get(m.pid);
   if (!el) {
@@ -700,7 +714,7 @@ function upsertCard(m, subs, danger) {
     // on every fleet.update).
     el.addEventListener("click", () => {
       const cur = (state.lastSnapshot?.members || []).find(
-        (x) => x.pid === m.pid,
+        (/** @type {any} */ x) => x.pid === m.pid,
       );
       if (cur) openMember(cur);
     });
@@ -746,7 +760,12 @@ function upsertCard(m, subs, danger) {
 
 /** Signature of everything a card renders (title, badges, state, mini
  *  lines) — the fleet.update no-op check (see upsertCard). */
-function cardSigOf(m, subs, isOwner, danger) {
+function cardSigOf(
+  /** @type {any} */ m,
+  /** @type {any} */ subs,
+  /** @type {any} */ isOwner,
+  /** @type {any} */ danger,
+) {
   const stateHtml = m.slotHeld ? "r" : m.slotDegraded ? "d" : "i";
   return sig(
     cardTitle(m),
@@ -761,10 +780,10 @@ function cardSigOf(m, subs, isOwner, danger) {
 
 /** Mini transcript lines: last ~6 buffered entries, one truncated line
  *  each. Shared by renderMini (DOM) and cardSigOf (no-op diff). */
-function miniLines(pid) {
+function miniLines(/** @type {any} */ pid) {
   return (state.tailBuf.get(pid) || [])
     .slice(-6)
-    .map((e) => {
+    .map((/** @type {any} */ e) => {
       if (!e || typeof e !== "object") return "";
       if (e.type === "message" && e.message) {
         const role = e.message.role;
@@ -789,7 +808,7 @@ function miniLines(pid) {
  *  lines is cached per pid — an entry frame that doesn't change the
  *  visible mini (e.g. a non-message entry type) leaves the .line nodes
  *  untouched, so node identity is stable across no-op frames. */
-function renderMini(pid) {
+function renderMini(/** @type {any} */ pid) {
   const el = state.wallCards.get(pid);
   if (!el) return;
   const mini = el.querySelector(".mini");
@@ -815,7 +834,7 @@ function renderMini(pid) {
 }
 
 /** First line of a (possibly multi-line) string, truncated for mini view. */
-function firstLine(s) {
+function firstLine(/** @type {any} */ s) {
   if (!s) return "";
   const i = s.indexOf("\n");
   const one = i >= 0 ? s.slice(0, i) : s;
@@ -833,14 +852,14 @@ function renderDirChips() {
     .join("");
 }
 
-function isMemberOpen(pid) {
+function isMemberOpen(/** @type {any} */ pid = undefined) {
   return (
     state.openPane &&
     state.openPane.kind === "member" &&
     (pid === undefined || state.openPane.pid === pid)
   );
 }
-function isChildOpen(id) {
+function isChildOpen(/** @type {any} */ id = undefined) {
   return Boolean(
     state.openPane &&
     state.openPane.kind === "child" &&
@@ -848,9 +867,11 @@ function isChildOpen(id) {
   );
 }
 
-function renderChildren(children) {
+function renderChildren(/** @type {any} */ children) {
   if (!Array.isArray(children)) children = [];
-  children = children.filter((c) => c && typeof c === "object");
+  children = children.filter(
+    (/** @type {any} */ c) => c && typeof c === "object",
+  );
   reconcileWfChildren(children);
   state.lastChildren = children || [];
   // No-op frame skip (same treatment the wall cards got): the 2.5 s
@@ -943,10 +964,10 @@ function renderChildren(children) {
  *  renderChildren no-op skip): the key fields of every row, plus the
  *  selected child (its `selected` class is the one DOM state the table
  *  carries that isn't in the data). */
-function childrenSig(children) {
+function childrenSig(/** @type {any} */ children) {
   return (
     children
-      .map((c) =>
+      .map((/** @type {any} */ c) =>
         sig(
           c.id,
           c.pid,
@@ -982,7 +1003,12 @@ childrenBody.addEventListener("click", (e) => {
 });
 
 // ── detail pane: header ────────────────────────────────────────────────────
-function renderDetailHeader(titleText, badgesHtml, notice, noticeClass) {
+function renderDetailHeader(
+  /** @type {any} */ titleText,
+  /** @type {any} */ badgesHtml,
+  /** @type {any} */ notice,
+  /** @type {any} */ noticeClass,
+) {
   detailTitle.textContent = titleText;
   detailBadges.innerHTML = badgesHtml;
   if (notice) {
@@ -1030,7 +1056,7 @@ function closeDetail() {
   // (one level of nesting), not all the way to the wall.
   if (state.focusParentPid !== null && isMemberOpen()) {
     const parent = (state.lastSnapshot?.members || []).find(
-      (x) => x.pid === state.focusParentPid,
+      (/** @type {any} */ x) => x.pid === state.focusParentPid,
     );
     if (parent) {
       state.focusParentPid = null;
@@ -1051,7 +1077,7 @@ function closeDetail() {
 }
 
 // ── member pane (owner / tui / subagent) ─────────────────────────────────
-function openMember(m) {
+function openMember(/** @type {any} */ m) {
   stopChildTimers();
   // Nested subagent focus (set by the sub-row click before openMember)
   // is preserved; any non-subagent focus starts a fresh top level.
@@ -1119,13 +1145,13 @@ function openMember(m) {
 /** Subagent sub-sessions under a focused parent member: each row opens
  *  that subagent's transcript in the SAME overlay (nested focus, one
  *  level — ← / Esc returns to the parent screen). */
-function renderSubagentList(m) {
+function renderSubagentList(/** @type {any} */ m) {
   // ⚠ parentPid is DISPLAY-ONLY grouping (and semantically overloaded —
   // owner-runtime pid for web children, GRANDPARENT pid for subagents):
   // safe to match for grouping, never for liveness/kill decisions (see the
   // same warning at the renderFleet grouping site).
   const subs = (state.lastSnapshot?.members || []).filter(
-    (x) => x.subagent && x.parentPid === m.pid,
+    (/** @type {any} */ x) => x.subagent && x.parentPid === m.pid,
   );
   if (!subs.length) {
     state.subListSig = "";
@@ -1139,7 +1165,7 @@ function renderSubagentList(m) {
   // join-sig over those key fields skips the innerHTML rebuild on no-op
   // frames — chosen over a ~250 ms debounce because it is exact (a real
   // change renders immediately) and deterministic in tests.
-  const rows = subs.map((s) => {
+  const rows = subs.map((/** @type {any} */ s) => {
     const buf = state.tailBuf.get(s.pid) || [];
     const last = buf[buf.length - 1];
     const preview = last
@@ -1152,14 +1178,16 @@ function renderSubagentList(m) {
     return { s, preview };
   });
   const sigStr = rows
-    .map(({ s, preview }) => sig(s.pid, s.sessionName || "", preview))
+    .map((/** @type {any} */ { s, preview }) =>
+      sig(s.pid, s.sessionName || "", preview),
+    )
     .join("\u0000");
   if (sigStr === state.subListSig) return;
   state.subListSig = sigStr;
   subagentListEl.innerHTML =
     '<div class="ctl-title">Subagents (click to view)</div>' +
     rows
-      .map(({ s, preview }) => {
+      .map((/** @type {any} */ { s, preview }) => {
         return (
           `<div class="sub-row" data-pid="${s.pid}" title="open this subagent's transcript">` +
           `<span class="sub-name">${esc(s.sessionName || shortCwd(s.sessionFile) || String(s.pid))}</span>` +
@@ -1175,7 +1203,8 @@ function renderSubagentList(m) {
   subagentListEl.querySelectorAll(".sub-row").forEach((row) => {
     row.addEventListener("click", () => {
       const s = (state.lastSnapshot?.members || []).find(
-        (x) => x.pid === Number(/** @type {HTMLElement} */ (row).dataset.pid),
+        (/** @type {any} */ x) =>
+          x.pid === Number(/** @type {HTMLElement} */ (row).dataset.pid),
       );
       if (!s) return;
       state.focusParentPid = m.pid; // back returns to THIS parent screen
@@ -1187,7 +1216,7 @@ function renderSubagentList(m) {
 // Minimal controls for an attached TUI member: stop the current turn + compact
 // (routed to that member's ops queue; index.ts applies them on its own ctx).
 // Slash commands stay terminal-only for attached TUs (rule 6).
-function renderTuiControls(pid) {
+function renderTuiControls(/** @type {any} */ pid) {
   controlsEl.innerHTML =
     '<div class="ctl-group">' +
     '<div class="ctl-title">Attached terminal</div>' +
@@ -1209,7 +1238,10 @@ function renderTuiControls(pid) {
   );
 }
 
-function postTail(pid, opts = {}) {
+function postTail(
+  /** @type {any} */ pid,
+  opts = /** @type {{forWall?: boolean}} */ ({}),
+) {
   return postOp({ op: "tail", pid })
     .then((res) => {
       // Wall buffer seed: on first tail / reconnect the history primes
@@ -1252,7 +1284,10 @@ function postTail(pid, opts = {}) {
 }
 
 // ── owner controls ─────────────────────────────────────────────────────────
-function controlRow(labelHtml, widgetHtml) {
+function controlRow(
+  /** @type {any} */ labelHtml,
+  /** @type {any} */ widgetHtml,
+) {
   return `<div class="ctl-row">${labelHtml}${widgetHtml}</div>`;
 }
 
@@ -1285,9 +1320,7 @@ function renderOwnerControls() {
 }
 
 async function loadOwnerModel() {
-  const el = /** @type {HTMLSelectElement} */ (
-    document.getElementById("oc-model")
-  );
+  const el = /** @type {HTMLSelectElement} */ (requiredElement("oc-model"));
   if (!el) return;
   const res = await postOp({ op: "owner_models" });
   if (!res.ok) {
@@ -1295,7 +1328,7 @@ async function loadOwnerModel() {
     return;
   }
   const opts = (res.models || [])
-    .map((m) => {
+    .map((/** @type {any} */ m) => {
       const cur =
         res.current &&
         res.current.provider === m.provider &&
@@ -1309,7 +1342,7 @@ async function loadOwnerModel() {
     "Model",
     `<select id="oc-modelSel">${opts}</select>`,
   );
-  document.getElementById("oc-modelSel").addEventListener("change", (e) => {
+  requiredElement("oc-modelSel").addEventListener("change", (e) => {
     const [provider, id] = /** @type {HTMLSelectElement} */ (
       e.target
     ).value.split("|");
@@ -1326,9 +1359,7 @@ async function loadOwnerModel() {
 }
 
 async function loadOwnerThinking() {
-  const el = /** @type {HTMLSelectElement} */ (
-    document.getElementById("oc-thinking")
-  );
+  const el = /** @type {HTMLSelectElement} */ (requiredElement("oc-thinking"));
   if (!el) return;
   const res = await postOp({ op: "owner_thinking" });
   if (!res.ok) {
@@ -1337,14 +1368,15 @@ async function loadOwnerThinking() {
   }
   const opts = (res.levels || [])
     .map(
-      (l) => `<option${l === res.level ? " selected" : ""}>${esc(l)}</option>`,
+      (/** @type {any} */ l) =>
+        `<option${l === res.level ? " selected" : ""}>${esc(l)}</option>`,
     )
     .join("");
   el.innerHTML = controlRow(
     "Thinking",
     `<select id="oc-thinkSel">${opts}</select>`,
   );
-  document.getElementById("oc-thinkSel").addEventListener("change", (e) => {
+  requiredElement("oc-thinkSel").addEventListener("change", (e) => {
     postOp({
       op: "owner_control",
       name: "set_thinking",
@@ -1356,7 +1388,7 @@ async function loadOwnerThinking() {
 }
 
 async function loadOwnerTools() {
-  const el = document.getElementById("oc-tools");
+  const el = requiredElement("oc-tools");
   if (!el) return;
   const res = await postOp({ op: "owner_tools" });
   if (!res.ok) {
@@ -1365,9 +1397,9 @@ async function loadOwnerTools() {
   }
   const active = new Set(res.active || []);
   const boxes = (res.all || [])
-    .filter((t) => t && t.name)
+    .filter((/** @type {any} */ t) => t && t.name)
     .map(
-      (t) =>
+      (/** @type {any} */ t) =>
         `<label class="tool-chk"><input type="checkbox" value="${esc(t.name)}"${active.has(t.name) ? " checked" : ""} />${esc(t.name)}</label>`,
     )
     .join("");
@@ -1375,7 +1407,7 @@ async function loadOwnerTools() {
     "Tools",
     `<div class="tools-wrap">${boxes}<button id="oc-toolsApply" class="mini">apply</button></div>`,
   );
-  document.getElementById("oc-toolsApply").addEventListener("click", () => {
+  requiredElement("oc-toolsApply").addEventListener("click", () => {
     const tools = Array.from(
       el.querySelectorAll("input[type=checkbox]:checked"),
     ).map((c) => /** @type {HTMLInputElement} */ (c).value);
@@ -1387,7 +1419,7 @@ async function loadOwnerTools() {
 }
 
 async function loadOwnerUsage() {
-  const el = document.getElementById("oc-usage");
+  const el = requiredElement("oc-usage");
   if (!el) return;
   const res = await postOp({ op: "owner_usage" });
   if (!res.ok) {
@@ -1405,7 +1437,7 @@ async function loadOwnerUsage() {
   el.innerHTML = `<span class="muted small">context ${esc(pct)}${tokens} · ${res.isIdle ? "idle" : "busy"}</span>`;
 }
 
-function ownerAction(name) {
+function ownerAction(/** @type {any} */ name) {
   if (name === "rename") {
     const cur =
       state.openPane &&
@@ -1456,12 +1488,12 @@ async function loadOwnerSlash() {
 // appended no new entries. The timer is cleared and re-set when the step
 // changes (state.childEntriesTimer is the shared timer var; state.childExtTimer — the
 // extension-request poll — is untouched).
-function childPollStep(idle) {
+function childPollStep(/** @type {any} */ idle) {
   if (idle >= 8) return 15000;
   if (idle >= 3) return 5000;
   return 2000;
 }
-function onChildPollTick(id) {
+function onChildPollTick(/** @type {any} */ id) {
   void pollChildEntries(id).then((added) => {
     if (!isChildOpen(id)) return;
     state.childIdlePolls = added > 0 ? 0 : state.childIdlePolls + 1;
@@ -1475,7 +1507,7 @@ function onChildPollTick(id) {
   });
 }
 
-function openChild(c) {
+function openChild(/** @type {any} */ c) {
   stopChildTimers();
   state.openPane = { kind: "child", id: c.id, child: c };
   openPaneBase();
@@ -1515,8 +1547,11 @@ function stopChildTimers() {
   stopWfStrip();
 }
 
-async function pollChildEntries(id) {
-  const body = { op: "child_get_entries", id };
+async function pollChildEntries(/** @type {any} */ id) {
+  const body = /** @type {{op: string, id: any, since?: string}} */ ({
+    op: "child_get_entries",
+    id,
+  });
   if (state.childSince !== null) body.since = state.childSince;
   let res = await postOp(body);
   if (!res.ok && state.childSince !== null) {
@@ -1570,7 +1605,7 @@ async function pollChildEntries(id) {
   return added;
 }
 
-function renderChildControls(c) {
+function renderChildControls(/** @type {any} */ c) {
   controlsEl.innerHTML =
     '<div class="ctl-group">' +
     '<div class="ctl-title">Child ' +
@@ -1599,10 +1634,8 @@ function renderChildControls(c) {
     );
 }
 
-async function loadChildModel(id) {
-  const el = /** @type {HTMLSelectElement} */ (
-    document.getElementById("cc-model")
-  );
+async function loadChildModel(/** @type {any} */ id) {
+  const el = /** @type {HTMLSelectElement} */ (requiredElement("cc-model"));
   if (!el) return;
   const res = await postOp({ op: "owner_models" });
   if (!res.ok) {
@@ -1611,7 +1644,7 @@ async function loadChildModel(id) {
   }
   const opts = (res.models || [])
     .map(
-      (m) =>
+      (/** @type {any} */ m) =>
         `<option value="${esc(m.provider)}|${esc(m.id)}">${esc(m.provider)} / ${esc(m.id)}</option>`,
     )
     .join("");
@@ -1619,7 +1652,7 @@ async function loadChildModel(id) {
     "Set model",
     `<select id="cc-modelSel">${opts}</select>`,
   );
-  document.getElementById("cc-modelSel").addEventListener("change", (e) => {
+  requiredElement("cc-modelSel").addEventListener("change", (e) => {
     const [provider, modelId] = /** @type {HTMLSelectElement} */ (
       e.target
     ).value.split("|");
@@ -1633,17 +1666,15 @@ async function loadChildModel(id) {
   });
 }
 
-async function loadChildThinking(id) {
-  const el = /** @type {HTMLSelectElement} */ (
-    document.getElementById("cc-thinking")
-  );
+async function loadChildThinking(/** @type {any} */ id) {
+  const el = /** @type {HTMLSelectElement} */ (requiredElement("cc-thinking"));
   if (!el) return;
   const levels = ["off", "minimal", "low", "medium", "high"];
   el.innerHTML = controlRow(
     "Set thinking",
     `<select id="cc-thinkSel">${levels.map((l) => `<option>${esc(l)}</option>`).join("")}</select>`,
   );
-  document.getElementById("cc-thinkSel").addEventListener("change", (e) => {
+  requiredElement("cc-thinkSel").addEventListener("change", (e) => {
     postOp({
       op: "child_set_thinking",
       id,
@@ -1659,7 +1690,7 @@ async function loadChildThinking(id) {
   });
 }
 
-function childAction(id, name) {
+function childAction(/** @type {any} */ id, /** @type {any} */ name) {
   if (name === "stop")
     return postOp({ op: "child_abort", id }).then(
       (r) => r.ok || toast(r.error),
@@ -1723,18 +1754,18 @@ function childAction(id, name) {
   }
 }
 
-async function loadChildSlash(id) {
+async function loadChildSlash(/** @type {any} */ id) {
   const res = await postOp({ op: "child_get_commands", id });
   if (!res.ok || !isChildOpen(id)) return;
   renderSlash(res.commands || [], "child", id);
 }
 
 // ── extension-request prompt (web-UI child) ────────────────────────────────
-async function pollChildExt(id) {
+async function pollChildExt(/** @type {any} */ id) {
   const res = await postOp({ op: "child_ext_pending", id });
   if (!isChildOpen(id) || !res.ok) return;
   const reqs = res.requests || [];
-  const host = document.getElementById("extPrompt");
+  const host = requiredElement("extPrompt");
   if (!reqs.length) {
     if (host) host.remove();
     return;
@@ -1758,20 +1789,20 @@ async function pollChildExt(id) {
     d.setAttribute("data-trim-note", "1");
     entriesEl.appendChild(d);
   }
-  const h = document.getElementById("extPrompt");
+  const h = requiredElement("extPrompt");
   const options = Array.isArray(r.options) ? r.options : [];
   h.innerHTML =
     `<div class="ext-title">${esc(r.title || r.method || "extension request")}</div>` +
     `<div class="ext-options">` +
     options
       .map(
-        (o) =>
+        (/** @type {any} */ o) =>
           `<button data-extopt="${esc(String(o))}">${esc(String(o))}</button>`,
       )
       .join("") +
     `<input id="extFree" placeholder="or type a value…" />` +
     `<button id="extOk">respond</button><button id="extCancel" class="muted">dismiss</button></div>`;
-  const respond = (value) =>
+  const respond = (/** @type {any} */ value) =>
     postOp({ op: "child_ext_response", id, reqId: r.id, response: { value } });
   h.querySelectorAll("[data-extopt]").forEach((b) =>
     b.addEventListener("click", () =>
@@ -1780,20 +1811,16 @@ async function pollChildExt(id) {
       ),
     ),
   );
-  const okBtn = /** @type {HTMLButtonElement} */ (
-    document.getElementById("extOk")
-  );
+  const okBtn = /** @type {HTMLButtonElement} */ (requiredElement("extOk"));
   if (okBtn)
     okBtn.addEventListener("click", () => {
-      const free = /** @type {HTMLInputElement} */ (
-        document.getElementById("extFree")
-      );
+      const free = /** @type {HTMLInputElement} */ (requiredElement("extFree"));
       respond(free ? free.value : undefined).then((x) =>
         x.ok ? h.remove() : toast(x.error),
       );
     });
   const cancel = /** @type {HTMLButtonElement} */ (
-    document.getElementById("extCancel")
+    requiredElement("extCancel")
   );
   if (cancel) cancel.addEventListener("click", () => h.remove());
   state.extRenderedKey = key;
@@ -1805,7 +1832,11 @@ async function pollChildExt(id) {
 // entries are display-only (dimmed, not clickable — they run in the
 // member's terminal). Arrow keys + Enter select; Esc / outside click closes.
 
-function renderSlash(commands, target, childId) {
+function renderSlash(
+  /** @type {any} */ commands,
+  /** @type {any} */ target,
+  /** @type {any} */ childId = undefined,
+) {
   state.slashCommands = commands || [];
   state.slashTarget = target;
   state.slashChildId = childId;
@@ -1854,7 +1885,7 @@ function renderSlashList() {
   });
 }
 
-function setSlashIndex(i) {
+function setSlashIndex(/** @type {any} */ i) {
   const items = state.slashItems;
   if (!items.length || i < 0 || i >= items.length) return;
   state.slashIndex = i;
@@ -1870,7 +1901,7 @@ function setSlashIndex(i) {
   if (active) active.scrollIntoView({ block: "nearest" });
 }
 
-function chooseSlash(i) {
+function chooseSlash(/** @type {any} */ i) {
   const items = state.slashItems;
   const it = items[i];
   if (!it) return;
@@ -1924,7 +1955,11 @@ document.addEventListener("click", (e) => {
     closeSlashPanel();
 });
 
-function handleSlash(name, target, childId) {
+function handleSlash(
+  /** @type {any} */ name,
+  /** @type {any} */ target,
+  /** @type {any} */ childId,
+) {
   if (target === "owner") {
     switch (name) {
       case "compact":
@@ -2023,37 +2058,29 @@ composerInput.addEventListener("keydown", (e) => {
 });
 
 // ── spawn / resume dialog ──────────────────────────────────────────────────
-const spawnDialog = document.getElementById("spawnDialog");
-const spawnDir = /** @type {HTMLSelectElement} */ (
-  document.getElementById("spawnDir")
-);
+const spawnDialog = requiredElement("spawnDialog");
+const spawnDir = /** @type {HTMLSelectElement} */ (requiredElement("spawnDir"));
 const spawnDirCustom = /** @type {HTMLInputElement} */ (
-  document.getElementById("spawnDirCustom")
+  requiredElement("spawnDirCustom")
 );
 const spawnModel = /** @type {HTMLSelectElement} */ (
-  document.getElementById("spawnModel")
+  requiredElement("spawnModel")
 );
 const spawnThinking = /** @type {HTMLSelectElement} */ (
-  document.getElementById("spawnThinking")
+  requiredElement("spawnThinking")
 );
 const spawnPrompt = /** @type {HTMLTextAreaElement} */ (
-  document.getElementById("spawnPrompt")
+  requiredElement("spawnPrompt")
 );
-const spawnResume = document.getElementById("spawnResume");
+const spawnResume = requiredElement("spawnResume");
 const resumeSession = /** @type {HTMLSelectElement} */ (
-  document.getElementById("resumeSession")
+  requiredElement("resumeSession")
 );
-const spawnError = document.getElementById("spawnError");
-const spawnBtn = /** @type {HTMLButtonElement} */ (
-  document.getElementById("spawnBtn")
-);
+const spawnError = requiredElement("spawnError");
+const spawnBtn = /** @type {HTMLButtonElement} */ (requiredElement("spawnBtn"));
 
-document
-  .getElementById("newSessionBtn")
-  .addEventListener("click", openSpawnDialog);
-document
-  .getElementById("spawnCancel")
-  .addEventListener("click", closeSpawnDialog);
+requiredElement("newSessionBtn").addEventListener("click", openSpawnDialog);
+requiredElement("spawnCancel").addEventListener("click", closeSpawnDialog);
 spawnDialog.addEventListener("click", (e) => {
   if (e.target === spawnDialog) closeSpawnDialog();
 });
@@ -2084,7 +2111,7 @@ async function openSpawnDialog() {
       '<option value="">default</option>' +
       (models.models || [])
         .map(
-          (m) =>
+          (/** @type {any} */ m) =>
             `<option value="${esc(m.provider)}|${esc(m.id)}">${esc(m.provider)} / ${esc(m.id)}</option>`,
         )
         .join("");
@@ -2156,7 +2183,7 @@ async function loadResumeSessions() {
     '<option value="">—</option>' +
     sessions
       .map(
-        (s) =>
+        (/** @type {any} */ s) =>
           `<option value="${esc(s.path)}">${esc(s.name || s.path)}</option>`,
       )
       .join("");
@@ -2282,7 +2309,7 @@ setInterval(() => {
 /** A compact, safe-text rendering of one JSONL session entry. The sidecar is
  *  bounded server-side; keeping the browser renderer independent also lets a
  *  transcript overlay coexist with the normal member/child overlay. */
-function delegationTranscriptEntryText(entry) {
+function delegationTranscriptEntryText(/** @type {any} */ entry) {
   if (!entry || typeof entry !== "object") return "";
   if (entry.type === "message" && entry.message) {
     const msg = entry.message;
@@ -2311,7 +2338,7 @@ function delegationTranscriptEntryText(entry) {
   return JSON.stringify(entry);
 }
 
-function delegationTranscriptPaths(value) {
+function delegationTranscriptPaths(/** @type {any} */ value) {
   const values = Array.isArray(value) ? value : value ? [value] : [];
   return [
     ...new Set(
@@ -2334,7 +2361,11 @@ function closeDelegationTranscript() {
 }
 
 /** Open (or replace) the independent delegated-transcript overlay. */
-function openDelegationTranscript(paths, title, node = null) {
+function openDelegationTranscript(
+  /** @type {any} */ paths,
+  /** @type {any} */ title,
+  node = /** @type {any} */ (null),
+) {
   const clean = delegationTranscriptPaths(paths);
   state.delegationTranscriptSeq += 1;
   if (state.delegationTranscriptTimer) {
@@ -2361,7 +2392,11 @@ function openDelegationTranscript(paths, title, node = null) {
 /** Keep an already-open node transcript in sync with retry/map paths as the
  *  workflow marker is polled. Ledger-entry overlays pass no node and stay
  *  frozen to the paths in that durable entry. */
-function updateDelegationTranscriptNode(childId, nodeId, paths) {
+function updateDelegationTranscriptNode(
+  /** @type {any} */ childId,
+  /** @type {any} */ nodeId,
+  /** @type {any} */ paths,
+) {
   const target = state.delegationTranscriptNode;
   if (!target || target.childId !== childId || target.nodeId !== nodeId) return;
   const clean = delegationTranscriptPaths(paths);
@@ -2399,7 +2434,7 @@ async function pollDelegationTranscript() {
     delegationTranscriptOverlay.classList.contains("hidden")
   )
     return;
-  const groups = [];
+  const groups = /** @type {HTMLElement[]} */ ([]);
   let anyTruncated = false;
   let anyError = false;
   responses.forEach((res, index) => {
@@ -2441,7 +2476,10 @@ async function pollDelegationTranscript() {
 }
 
 /** Render the durable pipeline/workflow ledger pointer as a clickable row. */
-function renderDelegationLedgerEntry(el, entry) {
+function renderDelegationLedgerEntry(
+  /** @type {any} */ el,
+  /** @type {any} */ entry,
+) {
   const data = entry.data;
   if (!data || typeof data !== "object") return;
   const paths = delegationTranscriptPaths(
@@ -2467,7 +2505,7 @@ function renderDelegationLedgerEntry(el, entry) {
 }
 
 // ── entry rendering ────────────────────────────────────────────────────────
-function contentText(content) {
+function contentText(/** @type {any} */ content) {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
     return content
@@ -2477,12 +2515,12 @@ function contentText(content) {
   }
   return "";
 }
-function toolCallLines(content) {
+function toolCallLines(/** @type {any} */ content) {
   if (!Array.isArray(content)) return [];
   return content
     .filter((b) => b && b.type === "toolCall")
     .map((b) => {
-      let args = "";
+      let args;
       try {
         args = JSON.stringify(b.arguments ?? {});
         if (args.length > 80) args = args.slice(0, 77) + "…";
@@ -2492,7 +2530,7 @@ function toolCallLines(content) {
       return `⚙ ${b.name || "tool"} ${args}`;
     });
 }
-function thinkingText(content) {
+function thinkingText(/** @type {any} */ content) {
   if (!Array.isArray(content)) return "";
   return content
     .filter((b) => b && b.type === "thinking" && typeof b.thinking === "string")
@@ -2500,7 +2538,10 @@ function thinkingText(content) {
     .join("\n");
 }
 
-function appendEntry(entry, opts = {}) {
+function appendEntry(
+  /** @type {any} */ entry,
+  opts = /** @type {{fromHistory?: boolean}} */ ({}),
+) {
   // Returns true when a new <div> was appended to the transcript (used by
   // the child poll loop to detect idle polls); false on dedupe/no-op.
   if (!entry || typeof entry !== "object") return false;
@@ -2567,13 +2608,16 @@ function appendEntry(entry, opts = {}) {
   return appended;
 }
 
-function scrollIfNearBottom(force, beforeDelta) {
+function scrollIfNearBottom(
+  /** @type {any} */ force,
+  /** @type {any} */ beforeDelta = undefined,
+) {
   const nearBottom =
     beforeDelta === null || beforeDelta === undefined ? true : beforeDelta < 80;
   if (force || nearBottom) entriesEl.scrollTop = entriesEl.scrollHeight;
 }
 
-function renderMessage(el, msg) {
+function renderMessage(/** @type {any} */ el, /** @type {any} */ msg) {
   const role = msg && msg.role;
   if (role === "user") {
     el.className = "entry user";
@@ -2605,8 +2649,10 @@ function renderMessage(el, msg) {
       const d = document.createElement("details");
       d.className = "result-details";
       d.innerHTML = `<summary>result</summary><pre></pre>`;
-      d.querySelector("pre").textContent =
-        text.length > 2000 ? text.slice(0, 1997) + "…" : text;
+      const pre = d.querySelector("pre");
+      if (pre) {
+        pre.textContent = text.length > 2000 ? text.slice(0, 1997) + "…" : text;
+      }
       el.appendChild(d);
     }
   } else {
@@ -2616,7 +2662,7 @@ function renderMessage(el, msg) {
 }
 
 // ── password prompt (page-level, above everything) ─────────────────────────
-function showAuthPrompt(message) {
+function showAuthPrompt(/** @type {any} */ message) {
   if (state.authPromptOpen) return; // one prompt at a time (re-entrant 401s)
   state.authPromptOpen = true;
   const overlay = document.createElement("div");
@@ -2645,7 +2691,7 @@ function showAuthPrompt(message) {
   errEl.textContent = message || "";
   const btn = document.createElement("button");
   btn.textContent = "Unlock";
-  const fail = (msg) => {
+  const fail = (/** @type {any} */ msg) => {
     errEl.textContent = msg;
   };
   const submit = async () => {
@@ -2665,7 +2711,7 @@ function showAuthPrompt(message) {
     // Minting a stream_ticket is the probe: it is auth-gated like every
     // other op, and the throwaway ticket costs nothing. The password is
     // the local `pw` and nothing more — no module-level copy exists.
-    let status = 0;
+    let status;
     try {
       const res = await fetch("/api/ops", {
         method: "POST",
@@ -2704,8 +2750,8 @@ function showAuthPrompt(message) {
 }
 
 // ── toast ──────────────────────────────────────────────────────────────────
-function toast(msg) {
-  let t = document.getElementById("toast");
+function toast(/** @type {any} */ msg) {
+  let t = requiredElement("toast");
   if (!t) {
     t = document.createElement("div");
     t.id = "toast";
@@ -2807,7 +2853,7 @@ function openSse() {
           renderFleet(state.lastSnapshot);
           if (isMemberOpen()) {
             const m = (state.lastSnapshot.members || []).find(
-              (x) => x.pid === state.openPane.pid,
+              (/** @type {any} */ x) => x.pid === state.openPane.pid,
             );
             if (m) {
               state.openPane.member = m;
@@ -2941,13 +2987,16 @@ function wfDirValue() {
   return wfDirSel.value;
 }
 
-function wfEditorUrl(dir, name) {
+function wfEditorUrl(
+  /** @type {any} */ dir,
+  /** @type {any} */ name = undefined,
+) {
   const p = new URLSearchParams({ dir });
   if (name) p.set("name", name);
   return `/workflow.html?${p.toString()}`;
 }
 
-function wfDocKey(cwd, name) {
+function wfDocKey(/** @type {any} */ cwd, /** @type {any} */ name) {
   return JSON.stringify([cwd, name]);
 }
 
@@ -2961,10 +3010,10 @@ function invalidateWfDocs() {
 }
 
 function observeWfDocVersion(
-  version,
-  cwd,
-  name = null,
-  sourcePendingKey = null,
+  /** @type {any} */ version,
+  /** @type {any} */ cwd,
+  name = /** @type {string|null} */ (null),
+  sourcePendingKey = /** @type {string|null} */ (null),
 ) {
   if (version === undefined || !cwd) return;
   const key = wfDocKey(cwd, name);
@@ -2992,9 +3041,13 @@ function observeWfDocVersion(
 
 /** Render the workflow rows (no-op on an unchanged signature — the 2.5 s
  *  children poll re-lists every tick). */
-function renderWfList(workflows, cwd) {
+function renderWfList(/** @type {any} */ workflows, /** @type {any} */ cwd) {
   const sig =
-    workflows.map((w) => w.name + "|" + w.scope).join("\u0000") + "|" + cwd;
+    workflows
+      .map((/** @type {any} */ w) => w.name + "|" + w.scope)
+      .join("\u0000") +
+    "|" +
+    cwd;
   if (sig === state.wfListSig && wfListBody.children.length) return;
   state.wfListSig = sig;
   if (!workflows.length) {
@@ -3004,7 +3057,7 @@ function renderWfList(workflows, cwd) {
   }
   wfListBody.innerHTML = workflows
     .map(
-      (w) => `<tr data-wf="${esc(w.name)}">
+      (/** @type {any} */ w) => `<tr data-wf="${esc(w.name)}">
         <td>${esc(w.name)}</td>
         <td class="muted">${esc(w.scope)}</td>
         <td>
@@ -3081,16 +3134,14 @@ function syncWfDirs() {
 }
 
 // Run confirmation dialog ─────────────────────────────────────────────────
-let wfRunCtx = null;
+let wfRunCtx = /** @type {{cwd: string, name: string}|null} */ (null);
 
 function updateWfRunDialogButtons() {
-  const ok = /** @type {HTMLButtonElement} */ (
-    document.getElementById("wfRunOkBtn")
-  );
+  const ok = /** @type {HTMLButtonElement} */ (requiredElement("wfRunOkBtn"));
   if (ok) ok.disabled = Boolean(state.wfRunPending || state.wfRunOpenError);
 }
 
-function openWfRunDialog(cwd, name) {
+function openWfRunDialog(/** @type {any} */ cwd, /** @type {any} */ name) {
   const dialogSeq = ++state.wfRunDialogSeq;
   // Opening another dialog invalidates only the dialog's get completion.
   // A workflow.run already in flight remains pending across close/reopen,
@@ -3250,18 +3301,18 @@ function doWfRun() {
 }
 
 // Run-status strip (child pane) ───────────────────────────────────────────
-const WF_STATUS_ICON = {
+const WF_STATUS_ICON = /** @type {Record<string, string>} */ ({
   running: "⏳",
   ok: "✓",
   skipped: "⤼",
   failed: "✗",
   rejected: "⏸",
-};
+});
 
 /** Cached workflow doc (node ids/types) for the strip's row labels.
  *  Successful docs are memoized per cwd/name; nulls are deliberately not
  *  cached so a trust change or a newly-created file can be retried. */
-async function wfDocFor(cwd, name) {
+async function wfDocFor(/** @type {any} */ cwd, /** @type {any} */ name) {
   const key = wfDocKey(cwd, name);
   const cached = state.wfDocs.get(key);
   if (cached) return cached;
@@ -3306,7 +3357,7 @@ async function wfDocFor(cwd, name) {
   }
 }
 
-function wfChildFor(childId) {
+function wfChildFor(/** @type {any} */ childId) {
   childId = Number(childId);
   return (
     state.lastChildren.find((c) => Number(c.id) === childId) ||
@@ -3316,7 +3367,7 @@ function wfChildFor(childId) {
   );
 }
 
-function wfMarkerName(run) {
+function wfMarkerName(/** @type {any} */ run) {
   if (run?.command && !["workflow", "workflow-resume"].includes(run.command))
     return null;
   let raw =
@@ -3333,11 +3384,15 @@ function wfMarkerName(run) {
   return name && !name.startsWith("{") ? name : null;
 }
 
-function wfNullish(value) {
+function wfNullish(/** @type {any} */ value) {
   return value === null || value === undefined;
 }
 
-function wfRejectAssociation(childId, known, rejectEmpty = true) {
+function wfRejectAssociation(
+  /** @type {any} */ childId,
+  /** @type {any} */ known,
+  rejectEmpty = true,
+) {
   if (!known || (!rejectEmpty && !known.runId && !known.sessionId)) {
     state.wfMarkerReject.delete(childId);
     return;
@@ -3350,7 +3405,11 @@ function wfRejectAssociation(childId, known, rejectEmpty = true) {
 
 /** True only for a positive replacement signal, not for metadata which was
  *  previously unknown and has now arrived. */
-function wfChildReplacement(known, child, run = null) {
+function wfChildReplacement(
+  /** @type {any} */ known,
+  /** @type {any} */ child,
+  run = /** @type {any} */ (null),
+) {
   if (!known || !child) return false;
   if (
     !wfNullish(known.childPid) &&
@@ -3390,7 +3449,11 @@ function wfChildReplacement(known, child, run = null) {
   return false;
 }
 
-function wfIdentityChanged(known, child, run = null) {
+function wfIdentityChanged(
+  /** @type {any} */ known,
+  /** @type {any} */ child,
+  run = /** @type {any} */ (null),
+) {
   if (!known || !child) return false;
   if (wfChildReplacement(known, child, run)) return true;
   if (
@@ -3406,7 +3469,7 @@ function wfIdentityChanged(known, child, run = null) {
  *  durable marker. A child id can be reused by a new manager/process, and a
  *  /new or /workflow command can replace the run without replacing the RPC
  *  id. Never return the old name/cwd merely because the id still exists. */
-function wfInfoFromMarker(childId, run) {
+function wfInfoFromMarker(/** @type {any} */ childId, /** @type {any} */ run) {
   childId = Number(childId);
   if (!Number.isInteger(childId) || childId <= 0 || !run) return null;
   if (run.command && !["workflow", "workflow-resume"].includes(run.command)) {
@@ -3546,7 +3609,7 @@ function wfInfoFromMarker(childId, run) {
 /** Reconcile all associations against the latest children snapshot before
  *  badges/rendering. Dead records are retained, so disappearance (rather
  *  than a dead status) is what removes an association here. */
-function reconcileWfChildren(children) {
+function reconcileWfChildren(/** @type {any} */ children) {
   const seen = new Set();
   let changed = false;
   let associationsChanged = false;
@@ -3602,7 +3665,7 @@ function reconcileWfChildren(children) {
   if (associationsChanged) state.wfPollRequestSeq += 1;
 }
 
-function wfPollCurrent(childId, pollId) {
+function wfPollCurrent(/** @type {any} */ childId, /** @type {any} */ pollId) {
   return (
     state.wfPollId === pollId &&
     state.wfPollChild === childId &&
@@ -3611,7 +3674,11 @@ function wfPollCurrent(childId, pollId) {
   );
 }
 
-function scheduleWfPoll(childId, pollId, ms = state.wfPollMs) {
+function scheduleWfPoll(
+  /** @type {any} */ childId,
+  /** @type {any} */ pollId,
+  ms = state.wfPollMs,
+) {
   if (!wfPollCurrent(childId, pollId)) return;
   if (state.wfTimer !== null) clearTimeout(state.wfTimer);
   state.wfTimer = setTimeout(() => {
@@ -3629,7 +3696,7 @@ function stopWfStrip() {
   state.wfPollInFlight.clear();
 }
 
-function noteChildSessionAction(childId) {
+function noteChildSessionAction(/** @type {any} */ childId) {
   childId = Number(childId);
   if (!Number.isInteger(childId) || !isChildOpen(childId)) return;
   wfRejectAssociation(childId, state.wfRuns.get(childId), false);
@@ -3638,7 +3705,10 @@ function noteChildSessionAction(childId) {
   startWfStrip(childId, true);
 }
 
-function noteChildWorkflowPrompt(childId, text) {
+function noteChildWorkflowPrompt(
+  /** @type {any} */ childId,
+  /** @type {any} */ text,
+) {
   childId = Number(childId);
   if (
     !Number.isInteger(childId) ||
@@ -3664,7 +3734,7 @@ function noteChildWorkflowPrompt(childId, text) {
   }
 }
 
-function startWfStrip(childId, optionalProbe = false) {
+function startWfStrip(/** @type {any} */ childId, optionalProbe = false) {
   childId = Number(childId);
   if (!Number.isInteger(childId) || childId <= 0) return;
   const known = state.wfRuns.get(childId);
@@ -3700,7 +3770,7 @@ function startWfStrip(childId, optionalProbe = false) {
 /** Change the next poll's cadence. While a request is in flight the
  *  completion path schedules using this latest value, so there is no
  *  overlapping timer and no duplicate status request. */
-function setWfPollMs(childId, ms) {
+function setWfPollMs(/** @type {any} */ childId, /** @type {any} */ ms) {
   if (!wfPollCurrent(childId, state.wfPollId)) return;
   state.wfPollMs = ms;
   if (!state.wfPollInFlight.has(childId)) {
@@ -3709,7 +3779,7 @@ function setWfPollMs(childId, ms) {
 }
 
 /** Record a no-run/transient poll and apply the optional-probe bound. */
-function noteWfNoRun(childId, transient = false) {
+function noteWfNoRun(/** @type {any} */ childId, transient = false) {
   const optional = state.wfOptionalProbe && !state.wfRuns.has(childId);
   state.wfNoRunStreak += 1;
   if (optional) {
@@ -3735,7 +3805,10 @@ function noteWfNoRun(childId, transient = false) {
   return false;
 }
 
-async function pollWfStatus(childId, pollId = state.wfPollId) {
+async function pollWfStatus(
+  /** @type {any} */ childId,
+  pollId = state.wfPollId,
+) {
   childId = Number(childId);
   if (!Number.isInteger(childId) || childId <= 0) return;
   if (!wfPollCurrent(childId, pollId)) return;
@@ -3958,7 +4031,7 @@ async function pollWfStatus(childId, pollId = state.wfPollId) {
         ".wf-node-subagent",
       )) {
         const openTranscript = () => {
-          let paths = [];
+          let paths;
           try {
             paths = delegationTranscriptPaths(
               JSON.parse(
@@ -4021,10 +4094,10 @@ wfDirCustom.addEventListener("input", () => {
   clearTimeout(state.wfCustomTimer);
   state.wfCustomTimer = setTimeout(loadWorkflows, 300);
 });
-document.getElementById("wfRefresh").addEventListener("click", () => {
+requiredElement("wfRefresh").addEventListener("click", () => {
   loadWorkflows();
 });
-document.getElementById("wfNewBtn").addEventListener("click", () => {
+requiredElement("wfNewBtn").addEventListener("click", () => {
   const cwd = wfDirValue();
   if (!cwd) {
     toast("choose a directory first");
@@ -4042,10 +4115,8 @@ wfListBody.addEventListener("click", (e) => {
     window.open(wfEditorUrl(cwd, name), "_blank");
   else openWfRunDialog(cwd, name);
 });
-document
-  .getElementById("wfRunCancelBtn")
-  .addEventListener("click", closeWfRunDialog);
-document.getElementById("wfRunOkBtn").addEventListener("click", doWfRun);
+requiredElement("wfRunCancelBtn").addEventListener("click", closeWfRunDialog);
+requiredElement("wfRunOkBtn").addEventListener("click", doWfRun);
 wfRunArgs.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) doWfRun();
 });

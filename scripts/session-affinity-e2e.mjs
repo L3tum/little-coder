@@ -44,11 +44,22 @@ const PI_ENTRY = join(
   REPO_ROOT,
   "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
 );
+/** @param {string} name */
 const ext = (name) => join(REPO_ROOT, ".pi/extensions", name);
 const READY_MS = Number(process.env.E2E_READY_MS ?? 8000);
 const TURN_TIMEOUT_MS = Number(process.env.E2E_TURN_TIMEOUT_MS ?? 30000);
 
+/**
+ * @typedef {{ "x-session-id": string | string[] | null, "x-session-affinity": string | string[] | null }} ReceivedRequest
+ * @typedef {object} RpcResponse
+ * @property {number} [id]
+ * @property {boolean} [success]
+ * @property {any} [data]
+ * @property {unknown} [error]
+ */
+
 let failures = 0;
+/** @param {string} label @param {boolean} cond @param {string} [detail] */
 function check(label, cond, detail = "") {
   if (cond) console.log(`  ok   - ${label}`);
   else {
@@ -59,6 +70,7 @@ function check(label, cond, detail = "") {
 
 // ── Mock OpenAI-compatible streaming model (records request headers) ──────
 function startMockModel() {
+  /** @type {ReceivedRequest[]} */
   const received = []; // one entry per /chat/completions request
   const server = http.createServer((req, res) => {
     if (
@@ -115,9 +127,11 @@ function startMockModel() {
 }
 
 // ── RPC client (newline-delimited JSON) ───────────────────────────────────
+/** @param {import("node:child_process").ChildProcessWithoutNullStreams} child */
 function rpcClient(child) {
   let buf = "";
   let seq = 0;
+  /** @type {Map<number, (response: RpcResponse) => void>} */
   const pending = new Map();
   child.stdout.on("data", (d) => {
     buf += d.toString();
@@ -135,11 +149,12 @@ function rpcClient(child) {
       if (o.id !== undefined && pending.has(o.id)) {
         const w = pending.get(o.id);
         pending.delete(o.id);
-        w(o);
+        w?.(o);
       }
     }
   });
   return {
+    /** @param {string} method @param {Record<string, unknown>} [params] @param {number} [timeoutMs] @returns {Promise<RpcResponse>} */
     request(method, params = {}, timeoutMs = 30000) {
       const id = ++seq;
       return new Promise((res, rej) => {
@@ -163,6 +178,7 @@ function rpcClient(child) {
 
 /** pi's authoritative session id: the `id` of the session file's header entry
  *  (`{type:"session", …, id}`), also the suffix of the file name. */
+/** @param {string | null | undefined} sessionFile @returns {string | null} */
 function readPiSessionId(sessionFile) {
   if (!sessionFile) return null;
   try {
@@ -185,6 +201,12 @@ function readPiSessionId(sessionFile) {
  * (each completes before the next). Returns the headers the mock saw and pi's
  * own session id. `env` is merged over a hermetic base env.
  */
+/**
+ * @param {object} opts
+ * @param {string} opts.label
+ * @param {Record<string, string | undefined>} [opts.extraEnv]
+ * @param {string[]} opts.prompts
+ */
 async function runSession({ label, extraEnv = {}, prompts }) {
   const tmpRoot = mkdtempSync(join(tmpdir(), "sa-e2e-"));
   const AGENT_DIR = join(tmpRoot, "agent");
@@ -193,7 +215,9 @@ async function runSession({ label, extraEnv = {}, prompts }) {
   mkdirSync(projectCwd, { recursive: true });
 
   const mock = await startMockModel();
-  await new Promise((r) => mock.server.listen(0, "127.0.0.1", () => r()));
+  await /** @type {Promise<void>} */ (
+    new Promise((r) => mock.server.listen(0, "127.0.0.1", () => r()))
+  );
   const address = mock.server.address();
   if (!address || typeof address === "string") {
     throw new Error("mock model server did not bind a TCP port");

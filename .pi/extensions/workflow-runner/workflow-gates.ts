@@ -44,7 +44,7 @@ import {
 
 /** Coerce a settings value to a positive int, falling back when invalid. */
 function asPositiveInt(v: unknown, fallback: number): number {
-  if (typeof v === "number" && Number.isFinite(v) && v > 0)
+  if (typeof v === "number" && Number.isFinite(v) && v >= 1)
     return Math.trunc(v);
   if (typeof v === "string") {
     const n = Number.parseInt(v, 10);

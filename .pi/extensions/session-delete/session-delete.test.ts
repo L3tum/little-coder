@@ -1,16 +1,25 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, unlink: vi.fn(actual.unlink) };
+});
+
 import sessionDelete, { __sessionDeleteTest } from "./index.ts";
+
+const unlinkMock = vi.mocked(unlink);
 
 /** Hand-rolled mock pi (the project's convention for extension unit tests):
  *  capture `on` handlers and `registerTool` definitions so the tests can
@@ -38,6 +47,10 @@ function setup(cwd: string) {
     event: any,
     ctx: any = makeCtx("a.jsonl"),
   ): Promise<unknown> => handlers["tool_result"][0](event, ctx);
+  const emitToolCall = (
+    event: any,
+    ctx: any = makeCtx("a.jsonl"),
+  ): Promise<any> => handlers["tool_call"][0](event, ctx);
   const emitSessionStart = (
     reason: string,
     ctx: any = makeCtx("a.jsonl"),
@@ -66,6 +79,7 @@ function setup(cwd: string) {
     notifies,
     makeCtx,
     emitToolResult,
+    emitToolCall,
     emitSessionStart,
     emitSessionShutdown,
     delTool,
@@ -131,6 +145,32 @@ describe("session-delete extension", () => {
       expect(tracked()?.size ?? 0).toBe(0);
     });
 
+    it("does not track a successful write with an unresolved path", async () => {
+      const file = join(dir, "new.txt");
+      writeFileSync(file, "keep me");
+      await s.emitToolResult({
+        toolName: "write",
+        input: { path: file, content: "keep me" },
+        isError: false,
+      });
+
+      // A missing component before .. cannot be lexically collapsed. The
+      // successful write must not arm the lexical sibling as deletable.
+      await s.emitToolResult({
+        toolName: "write",
+        input: { path: "missing/../other.txt", content: "not tracked" },
+        isError: false,
+      });
+
+      expect(tracked()!.size).toBe(1);
+      expect(tracked()!.has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
+        true,
+      );
+      expect(
+        tracked()!.has(__sessionDeleteTest.canonicalPath("other.txt", dir)),
+      ).toBe(false);
+    });
+
     it("loop invariant: a gate-blocked write's error result is not tracked", async () => {
       // The "blocked writes never track" invariant rests on pi's agent
       // loop: gate-blocked calls are IMMEDIATE results, and the immediate
@@ -171,6 +211,11 @@ describe("session-delete extension", () => {
         input: { path: join(dir, "a.md") },
         isError: false,
       });
+      // A stripped toolName uses the same fail-closed no-op path.
+      await s.emitToolResult({
+        input: { path: join(dir, "a.md") },
+        isError: false,
+      });
       expect(tracked()?.size ?? 0).toBe(0);
       await s.emitToolResult({
         toolName: "Write",
@@ -206,18 +251,41 @@ describe("session-delete extension", () => {
       ).toBe(true);
     });
 
-    it("tracks only via tool_result — a blocked write (no tool_result event) is structurally untrackable", () => {
-      // The extension registers NO tool_call handler: tracking exists only
-      // in tool_result, which pi's agent loop skips for blocked calls
-      // (the "immediate" path never reaches afterToolCall) and emits with
-      // isError: true for failed executions. Both non-success paths fail
-      // closed by construction.
-      expect(s.handlers["tool_call"]).toBeUndefined();
+    it("tracks only via tool_result — delete preflight never tracks writes", () => {
+      // Tracking exists only in tool_result, which pi's agent loop skips for
+      // blocked calls (the "immediate" path never reaches afterToolCall) and
+      // emits with isError: true for failed executions. The delete-only
+      // tool_call preflight handles canonicalization refusals and ignores
+      // writes, so both non-success write paths still fail closed.
+      expect(s.handlers["tool_call"]).toHaveLength(1);
+      expect(
+        s.handlers["tool_call"][0](
+          { toolName: "write", input: { path: "new.txt" } },
+          s.makeCtx("a.jsonl"),
+        ),
+      ).toBeUndefined();
+      expect(tracked()?.size ?? 0).toBe(0);
       expect(Object.keys(s.handlers).sort()).toEqual([
         "session_shutdown",
         "session_start",
+        "tool_call",
         "tool_result",
       ]);
+    });
+
+    it("preflight ignores missing tool names and malformed delete inputs", async () => {
+      const events = [
+        // No toolName must not be treated as a delete call.
+        { input: { path: "new.txt" } },
+        // Missing, non-object, and pathless inputs are harmless no-ops.
+        { toolName: "delete" },
+        { toolName: "delete", input: "nonsense" },
+        { toolName: "delete", input: { path: 42 } },
+      ];
+      for (const event of events) {
+        expect(await s.emitToolCall(event)).toBeUndefined();
+      }
+      expect(tracked()?.size ?? 0).toBe(0);
     });
 
     it("registers ONLY the 'delete' tool — never a built-in name (shadow insurance)", () => {
@@ -261,6 +329,117 @@ describe("session-delete extension", () => {
       expect(tracked()!.has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
         false,
       );
+    });
+
+    it("refuses missing/.. with the contract refusal without deleting the lexically collapsed tracked file", async () => {
+      const file = join(dir, "new.txt");
+      writeFileSync(file, "keep me");
+      await track("new.txt");
+
+      const blocked = await s.emitToolCall({
+        toolName: "delete",
+        input: { path: "missing/../new.txt" },
+      });
+      expect(blocked).toMatchObject({ block: true });
+      expect(blocked.reason).toContain("Delete refused");
+
+      // Preflight and direct execution must produce the same contract
+      // refusal rather than leaking the normalizer's internal error.
+      const result = await s.execute({ path: "missing/../new.txt" });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toBe(blocked.reason);
+      expect(result.content[0].text).toContain("Delete refused");
+      expect(result.content[0].text).toContain("write tool");
+      expect(result.content[0].text).not.toContain("cannot resolve write path");
+      expect(readFileSync(file, "utf8")).toBe("keep me");
+      expect(
+        tracked()!.has(__sessionDeleteTest.canonicalPath("new.txt", dir)),
+      ).toBe(true);
+    });
+
+    it("refuses ENOTDIR at the tool_call boundary with the canonical refusal", async () => {
+      const notes = join(dir, "notes.md");
+      writeFileSync(notes, "keep me");
+      await s.emitToolResult({
+        toolName: "write",
+        input: { path: "notes.md/sub.md", content: "should fail" },
+        isError: true,
+      });
+
+      const blocked = await s.emitToolCall({
+        toolName: "delete",
+        input: { path: "notes.md/sub.md" },
+      });
+      expect(blocked).toMatchObject({ block: true });
+      expect(blocked.reason).toContain("Delete refused");
+      expect(blocked.reason).toContain("write tool");
+      expect(blocked.reason).not.toContain("cannot resolve write path");
+
+      // Direct execution uses the very same refusal, even if a gate is absent.
+      const result = await s.execute({ path: "notes.md/sub.md" });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toBe(blocked.reason);
+      expect(readFileSync(notes, "utf8")).toBe("keep me");
+      expect(tracked()?.size ?? 0).toBe(0);
+    });
+
+    it("tracks and unlinks the kernel-order link/.. target, not the lexical sibling", async () => {
+      const outside = join(dir, "outside");
+      const nested = join(outside, "nested");
+      mkdirSync(nested, { recursive: true });
+      symlinkSync(nested, join(dir, "link"), "dir");
+      const actual = join(outside, "file.md");
+      const lexical = join(dir, "file.md");
+      writeFileSync(actual, "actual");
+      writeFileSync(lexical, "keep me");
+
+      await s.emitToolResult({
+        toolName: "write",
+        input: { path: "link/../file.md", content: "actual" },
+        isError: false,
+      });
+      const result = await s.execute({ path: "link/../file.md" });
+
+      expect(result.isError).toBeFalsy();
+      expect(existsSync(actual)).toBe(false);
+      expect(readFileSync(lexical, "utf8")).toBe("keep me");
+    });
+
+    it("matches a write through a symlinked-parent alias with its real path", async () => {
+      const real = join(dir, "real");
+      mkdirSync(real);
+      symlinkSync(real, join(dir, "alias"), "dir");
+      const file = join(real, "alias.md");
+      writeFileSync(file, "x");
+
+      await s.emitToolResult({
+        toolName: "write",
+        input: { path: "alias/alias.md", content: "x" },
+        isError: false,
+      });
+      expect(
+        tracked()!.has(__sessionDeleteTest.canonicalPath("real/alias.md", dir)),
+      ).toBe(true);
+
+      const result = await s.execute({ path: "./real/alias.md" });
+      expect(result.isError).toBeFalsy();
+      expect(existsSync(file)).toBe(false);
+    });
+
+    it("unlinks a final symlink itself and preserves its target", async () => {
+      const target = join(dir, "target.md");
+      const link = join(dir, "link.md");
+      writeFileSync(target, "target stays");
+      symlinkSync(target, link);
+      __sessionDeleteTest.trackedWrites.set(
+        "a.jsonl",
+        new Set([__sessionDeleteTest.canonicalPath("link.md", dir)]),
+      );
+
+      const result = await s.execute({ path: "link.md" });
+      expect(result.isError).toBeFalsy();
+      expect(existsSync(link)).toBe(false);
+      expect(readFileSync(target, "utf8")).toBe("target stays");
     });
 
     it("refuses an untracked file: file intact, intervention notified, contract restated", async () => {
@@ -353,32 +532,42 @@ describe("session-delete extension", () => {
       );
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("requires a path");
+
+      // Runtime callers can bypass prepareArguments; a non-string path is
+      // refused before canonicalization just like an empty string.
+      const nonString = await tool.execute(
+        "call-2",
+        { path: 42 },
+        undefined,
+        undefined,
+        s.makeCtx(),
+      );
+      expect(nonString.isError).toBe(true);
+      expect(nonString.content[0].text).toContain("requires a path");
     });
 
-    it.skipIf(typeof process.getuid === "function" && process.getuid() === 0)(
-      "an unclassified fs error surfaces as a clean 'Delete failed' result (entry retained)",
-      async () => {
-        const file = join(dir, "locked.md");
-        writeFileSync(file, "x");
-        await track("locked.md");
-        // A read-only directory makes rm fail with EACCES/EPERM — neither
-        // ENOENT nor EISDIR, so the generic classification branch runs.
-        chmodSync(dir, 0o555);
-        try {
-          const result = await s.execute({ path: "locked.md" });
-          expect(result.isError).toBe(true);
-          expect(result.content[0].text).toContain("Delete failed");
-          // The file is still there — the tracked entry survives for a
-          // retry (unlike the ENOENT class, which is terminal).
-          expect(existsSync(file)).toBe(true);
-          expect(
-            tracked()!.has(__sessionDeleteTest.canonicalPath(file, dir)),
-          ).toBe(true);
-        } finally {
-          chmodSync(dir, 0o755);
-        }
-      },
-    );
+    it("an unclassified fs error surfaces as a clean 'Delete failed' result (entry retained)", async () => {
+      const file = join(dir, "locked.md");
+      writeFileSync(file, "x");
+      await track("locked.md");
+      // Simulate EACCES deterministically (also when tests run as root).
+      // Neither ENOENT nor EISDIR, so the generic classification branch runs.
+      unlinkMock.mockRejectedValueOnce(
+        Object.assign(new Error("Permission denied"), { code: "EACCES" }),
+      );
+
+      const result = await s.execute({ path: "locked.md" });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("Delete failed");
+      expect(result.content[0].text).toContain("Permission denied");
+      expect(unlinkMock).toHaveBeenCalledWith(file);
+      // The file is still there — the tracked entry survives for a retry
+      // (unlike the ENOENT class, which is terminal).
+      expect(existsSync(file)).toBe(true);
+      expect(tracked()!.has(__sessionDeleteTest.canonicalPath(file, dir))).toBe(
+        true,
+      );
+    });
 
     it("prepareArguments aliases file_path → path (findRead's precedent)", () => {
       const tool = s.delTool();
@@ -390,6 +579,13 @@ describe("session-delete extension", () => {
       expect(
         tool.prepareArguments({ path: "p.md", file_path: "f.md" }),
       ).toEqual({ path: "p.md" });
+      // Malformed argument shapes degrade to an empty path, never throw.
+      expect(tool.prepareArguments(null)).toEqual({ path: "" });
+      expect(tool.prepareArguments("nonsense")).toEqual({ path: "" });
+      expect(tool.prepareArguments([])).toEqual({ path: "" });
+      expect(
+        tool.prepareArguments({ path: 42, file_path: "fallback.md" }),
+      ).toEqual({ path: "fallback.md" });
     });
   });
 
@@ -423,6 +619,72 @@ describe("session-delete extension", () => {
       expect(__sessionDeleteTest.trackedWrites.has("a.jsonl")).toBe(false);
       const result = await s.execute({ path: "f.md" }, "a.jsonl");
       expect(result.isError).toBe(true);
+    });
+
+    it("session_shutdown for a stale session preserves the current session", async () => {
+      const current = join(dir, "current.md");
+      const stale = join(dir, "stale.md");
+      writeFileSync(current, "current");
+      writeFileSync(stale, "stale");
+      await s.emitToolResult(
+        {
+          toolName: "write",
+          input: { path: current, content: "current" },
+          isError: false,
+        },
+        s.makeCtx("current.jsonl"),
+      );
+      await s.emitToolResult(
+        {
+          toolName: "write",
+          input: { path: stale, content: "stale" },
+          isError: false,
+        },
+        s.makeCtx("stale.jsonl"),
+      );
+
+      await s.emitSessionShutdown("quit", s.makeCtx("stale.jsonl"));
+      expect(__sessionDeleteTest.trackedWrites.has("stale.jsonl")).toBe(false);
+      expect(tracked("current.jsonl")?.size).toBe(1);
+      const result = await s.execute({ path: "current.md" }, "current.jsonl");
+      expect(result.isError).toBeFalsy();
+      expect(existsSync(current)).toBe(false);
+      expect(existsSync(stale)).toBe(true);
+    });
+
+    it("falls back to the default key for stale contexts without session metadata", async () => {
+      const file = join(dir, "stale-context.md");
+      writeFileSync(file, "x");
+      const staleCtx = {
+        cwd: dir,
+        ui: { notify: vi.fn() },
+      };
+      await s.emitToolResult(
+        {
+          toolName: "write",
+          input: { path: file, content: "x" },
+          isError: false,
+        },
+        staleCtx,
+      );
+      expect(__sessionDeleteTest.trackedWrites.get("default")?.size).toBe(1);
+
+      const result = await s
+        .delTool()
+        .execute(
+          "call-stale",
+          { path: "stale-context.md" },
+          undefined,
+          undefined,
+          staleCtx,
+        );
+      expect(result.isError).toBeFalsy();
+      expect(existsSync(file)).toBe(false);
+      expect(__sessionDeleteTest.sessionKey(undefined)).toBe("default");
+      expect(__sessionDeleteTest.sessionKey({})).toBe("default");
+      expect(__sessionDeleteTest.sessionKey({ sessionManager: {} })).toBe(
+        "default",
+      );
     });
 
     it("session_start pins a FRESH EMPTY set — resume/reload fails closed, a new write re-arms", async () => {
@@ -521,7 +783,7 @@ describe("session-delete extension", () => {
       expect(existsSync(file)).toBe(false);
     });
 
-    it("canonicalPath applies write-guard's /bare rewrite before resolve", () => {
+    it("canonicalPath applies write-guard's /bare rewrite before canonicalization", () => {
       expect(__sessionDeleteTest.canonicalPath("foo.md", dir)).toBe(
         join(dir, "foo.md"),
       );

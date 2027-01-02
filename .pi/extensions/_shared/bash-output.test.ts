@@ -11,6 +11,7 @@ import { join } from "node:path";
 import {
   __getBashLimitMemo,
   BASH_MAX_BYTES_DEFAULT,
+  OutputAccumulator,
   resetBashLimitMemo,
   resolveBashMaxBytes,
 } from "./bash-output.ts";
@@ -99,5 +100,36 @@ describe("bash-output memo lives on globalThis (shared across jiti copies)", () 
     // Second resolve repopulates the same shared store.
     expect(resolveBashMaxBytes(projectCwd)).toBe(4242);
     expect(__getBashLimitMemo().value).toBe(4242);
+  });
+});
+
+describe("OutputAccumulator temporary-file failures", () => {
+  it("surfaces an invalid TMPDIR as a close failure without an uncaught stream error", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bo-invalid-tmpdir-"));
+    const previousTmpdir = process.env.TMPDIR;
+    try {
+      process.env.TMPDIR = join(root, "does-not-exist");
+      const output = new OutputAccumulator({
+        maxLines: 10,
+        maxBytes: 1,
+        tempFilePrefix: "bo-invalid-tmpdir",
+      });
+      output.append(Buffer.from("output beyond the inline limit"));
+      output.finish();
+      output.snapshot({ persistIfTruncated: true });
+
+      // Let the asynchronous open failure happen before closeTempFile().
+      // The immediately-installed error listener must turn it into stored
+      // accumulator state rather than an uncaughtException.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await expect(output.closeTempFile()).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect(output.snapshot().fullOutputPath).toBeUndefined();
+    } finally {
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

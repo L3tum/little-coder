@@ -16,8 +16,8 @@ The other third-party postinstall patches remain in
 | upstream chunk | `dist/bundle/chunks/chunk-JVUZSMYM.js` |
 | pristine chunk sha256 | `3d8b2dec97ff9fe4cabef1c69899b00cb8257c625fb0f66c52f4d9914a6b4232` |
 | patched minified chunk sha256 | `e777e572049ba770e7c14107c09121e4e92ab2ba7ed1eb61d6cf894bf589abc2` |
-| previous formatted vendored chunk sha256 | `5372be6dafc8a613d7f5a8c258ceccefb00cad1c6145664bb3fceb81395e5bc8` |
-| vendored formatted chunk sha256 | `1ab012e4ece8274d1811df4f7b80da05ed47f79a42f9a0d4a0734b1b49677a0e` |
+| previous formatted vendored chunk sha256 | `1ab012e4ece8274d1811df4f7b80da05ed47f79a42f9a0d4a0734b1b49677a0e` |
+| vendored formatted chunk sha256 | `0ebf382c4ad823e0f01b15a5e564afcd1e03ad5ba8ff789854a8c680450a61a5` |
 | license | MIT |
 
 The pristine chunk came from the npm registry tarball for 0.85.1. The 20

@@ -5,11 +5,10 @@ import {
   buildReadPaginationStep,
   buildStepSignature,
   detectLoop,
-  detectReadPaginationLoop,
   detectToolCallLoop,
   loopTierFor,
   LOOP_READ_WINDOW,
-  type ReadPaginationStep,
+  ReadPaginationTracker,
   type StepSignature,
 } from "../_shared/loop-signature.ts";
 import { harnessIntervention } from "../_shared/intervention.ts";
@@ -69,7 +68,7 @@ const MAX_RECENT = 4;
 let recent: StepSignature[] = [];
 // The repeated-read detector needs a longer history, but stores only compact
 // read identities rather than retaining every full signature/argument payload.
-let paginationRecent: ReadPaginationStep[] = [];
+const pagination = new ReadPaginationTracker();
 let confirmations = 0;
 let lastDetection: "rhythm" | "pagination" | null = null;
 let paginationCleanTurns = 0;
@@ -114,7 +113,7 @@ function isLoopDetectionEnabled(cwd?: string): boolean {
 export default function (pi: ExtensionAPI) {
   const reset = () => {
     recent = [];
-    paginationRecent = [];
+    pagination.reset();
     confirmations = 0;
     lastDetection = null;
     paginationCleanTurns = 0;
@@ -157,7 +156,7 @@ export default function (pi: ExtensionAPI) {
       stopReason === "error"
     ) {
       recent = [];
-      paginationRecent = [];
+      pagination.reset();
       confirmations = 0;
       lastDetection = null;
       paginationCleanTurns = 0;
@@ -167,7 +166,7 @@ export default function (pi: ExtensionAPI) {
     // Per-turn off-switch (settings are re-read fresh on every call).
     if (!isLoopDetectionEnabled(ctx?.sessionManager?.getCwd?.())) {
       recent = [];
-      paginationRecent = [];
+      pagination.reset();
       confirmations = 0;
       lastDetection = null;
       paginationCleanTurns = 0;
@@ -178,10 +177,7 @@ export default function (pi: ExtensionAPI) {
     const signature = buildStepSignature(content);
     recent.push(signature);
     if (recent.length > MAX_RECENT) recent.shift();
-    paginationRecent.push(buildReadPaginationStep(signature));
-    if (paginationRecent.length > LOOP_READ_WINDOW) {
-      paginationRecent.shift();
-    }
+    pagination.push(buildReadPaginationStep(signature));
 
     // Prefer the full step comparator. The call-only fallback is important
     // for small models that keep changing (or paraphrasing) their reasoning
@@ -189,8 +185,7 @@ export default function (pi: ExtensionAPI) {
     // continue until the turn cap. The pagination fallback covers the other
     // common small-model loop: rereading the same offset with a new limit.
     const period = detectLoop(recent) ?? detectToolCallLoop(recent);
-    const paginationLoop =
-      period === null && detectReadPaginationLoop(paginationRecent);
+    const paginationLoop = period === null && pagination.detect();
     if (period === null && !paginationLoop) {
       // A rhythm is broken immediately by a clean turn. For a repeated-read
       // loop, other calls often separate two reads, so retain the pending

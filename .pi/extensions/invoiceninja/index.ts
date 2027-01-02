@@ -1707,7 +1707,7 @@ export default function (pi: ExtensionAPI): void {
         // while `enabled: false` — this is the "did I configure this
         // right?" command.
         const lines: string[] = ["invoiceninja: API check"];
-        let creds: InvoiceNinjaConfig | null = null;
+        let creds: InvoiceNinjaConfig | null;
         try {
           const resolved = resolveLittleCoderSettings(ctx.cwd);
           creds = buildConfig(null, resolved.global, resolved.pkg);

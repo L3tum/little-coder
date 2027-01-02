@@ -23,6 +23,10 @@ import {
   heapCapArg,
 } from "./launcher-helpers.mjs";
 
+/**
+ * @param {string} root
+ * @param {string} name
+ */
 function makeExt(root, name) {
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true });
@@ -364,6 +368,7 @@ describe("heapCapArg / resolveMaxOldSpaceMb", () => {
   const TOTALMEM = 16 * 1024 ** 3;
   const DEF = defaultOldSpaceMb(TOTALMEM); // 4096
   // [env value, expected flag, expected resolved MB]
+  /** @type {Array<[string | undefined, string | null, number]>} */
   const table = [
     [undefined, `--max-old-space-size=${DEF}`, DEF], // unset -> machine default
     ["", `--max-old-space-size=${DEF}`, DEF], // empty -> machine default
@@ -382,6 +387,7 @@ describe("heapCapArg / resolveMaxOldSpaceMb", () => {
     ["9007199254740992", `--max-old-space-size=${DEF}`, DEF], // 2^53, first integer above MAX_SAFE_INTEGER
   ];
   it.each(table)("env %j -> flag %s (resolved %i MB)", (value, flag, mb) => {
+    /** @type {NodeJS.ProcessEnv} */
     const env = { PATH: "/usr/bin" };
     if (value !== undefined) env[ENV] = value;
     expect(heapCapArg(env, TOTALMEM)).toBe(flag);
@@ -418,6 +424,7 @@ describe("heap cap e2e (spawn argv)", () => {
   const PROBE = "LC_PROBE:";
   // [env value, expected --max-old-space-size in child execArgv
   // (null = absent), expected resolved env value in the child]
+  /** @type {Array<[string, string | null, string]>} */
   const table = [
     ["1234", "--max-old-space-size=1234", "1234"],
     ["0", null, "0"], // 0 disables the cap: flag absent entirely
@@ -464,6 +471,8 @@ describe("heap cap e2e (spawn argv)", () => {
           .split("\n")
           .find((l) => l.startsWith(PROBE));
         expect(line, "stub never reported an LC_PROBE line").toBeDefined();
+        if (line === undefined)
+          throw new Error("stub never reported an LC_PROBE line");
         const probe = JSON.parse(line.slice(PROBE.length));
         if (expectedFlag === null) {
           // 0 -> no --max-old-space-size entry in execArgv at all.

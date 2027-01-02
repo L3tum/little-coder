@@ -18,6 +18,7 @@ import extensionImports, {
 const extensionImportFiles = SOURCE_EXTENSIONS.map(
   (extension) => `.pi/extensions/**/*.${extension}`,
 );
+const tsFiles = ["**/*.ts", "**/*.mts", "**/*.cts"];
 
 // ---------------------------------------------------------------------------
 // Plain-JS recommended tier (review M-2): rule set + environment globals.
@@ -30,6 +31,7 @@ const extensionImportFiles = SOURCE_EXTENSIONS.map(
 // installed ESLint core so the rule set tracks ESLint itself, with no new
 // dependency. If the owner ever adds `@eslint/js` as a devDependency, this
 // whole derivation can be replaced by `...js.configs.recommended`.
+/** @type {NonNullable<import("typescript-eslint").FlatConfig.Config["rules"]>} */
 const eslintRecommendedRules = Object.fromEntries(
   [...builtinRules]
     .filter(([, rule]) => rule.meta?.docs?.recommended === true)
@@ -47,29 +49,34 @@ if (Object.keys(eslintRecommendedRules).length < 40) {
   );
 }
 
-// Intentional narrowing: no-useless-assignment stays off for the defensive
-// `let x = <fallback>; try { x = risky(); } catch { x = <fallback>; }` shape
-// used across the web-UI/.mjs tier and bin/. The initializer is unreachable
-// but intentional; do not remove this exception while tightening diagnostics.
-// no-empty remains enabled for blocks and catches. Only the script E2E and
-// patch-recovery files get the scoped allowEmptyCatch exception below.
+// Redundant fallback initializers are treated as cleanup debt rather than
+// masked. Defensive try/catch fallbacks should be restructured so every
+// assignment has a subsequent use. Only the script E2E and patch-recovery
+// files get the scoped allowEmptyCatch exception below.
+/** @type {NonNullable<import("typescript-eslint").FlatConfig.Config["rules"]>} */
 const jsRecommendedRules = {
   ...eslintRecommendedRules,
   "no-empty": "error",
-  "no-useless-assignment": "off",
+  "no-useless-assignment": "error",
 };
 
 // Environment globals are hand-listed for the same reason as the rule set (the
 // `globals` package is not a dependency either). Keep each list scoped to what
 // that tier actually references: an unbounded allowlist would defeat the
 // no-undef findings that are the point of this tier.
+/** @type {import("typescript-eslint").FlatConfig.GlobalsConfig} */
 const nodeGlobals = {
   AbortController: "readonly",
   AbortSignal: "readonly",
   Blob: "readonly",
   Buffer: "readonly",
   DOMException: "readonly", // native since Node 18 (see CHANGELOG node-domexception note)
+  Event: "readonly",
+  EventTarget: "readonly",
+  File: "readonly",
+  Headers: "readonly",
   TextDecoder: "readonly",
+  TextDecoderStream: "readonly",
   TextEncoder: "readonly",
   URL: "readonly",
   URLSearchParams: "readonly",
@@ -83,17 +90,29 @@ const nodeGlobals = {
   performance: "readonly",
   process: "readonly",
   queueMicrotask: "readonly",
+  WebAssembly: "readonly",
   setInterval: "readonly",
   clearInterval: "readonly",
   setTimeout: "readonly",
   clearTimeout: "readonly",
   structuredClone: "readonly",
+  setImmediate: "readonly",
+  clearImmediate: "readonly",
+  ReadableStream: "readonly",
+  WritableStream: "readonly",
+  TransformStream: "readonly",
+  BroadcastChannel: "readonly",
+  MessageChannel: "readonly",
+  MessagePort: "readonly",
+  atob: "readonly",
+  btoa: "readonly",
 };
 
 // CommonJS = the Node environment plus the module-system names. Node globals
 // are spread rather than repeated; the CJS-only names are deliberately NOT in
 // nodeGlobals, because a bare `require` in an ESM file is a ReferenceError under
 // plain `node`, which is exactly the defect class no-undef is here to catch.
+/** @type {import("typescript-eslint").FlatConfig.GlobalsConfig} */
 const commonJsGlobals = {
   ...nodeGlobals,
   exports: "writable",
@@ -101,6 +120,7 @@ const commonJsGlobals = {
   require: "readonly",
 };
 
+/** @type {import("typescript-eslint").FlatConfig.GlobalsConfig} */
 const browserGlobals = {
   AbortController: "readonly",
   Blob: "readonly",
@@ -158,7 +178,7 @@ const browserGlobals = {
   window: "readonly",
 };
 
-/** @type {import("eslint").Linter.Config[]} */
+/** @type {import("typescript-eslint").ConfigArray} */
 export default tseslint.config(
   // Ignore generated, third-party, and non-code files
   {
@@ -174,8 +194,16 @@ export default tseslint.config(
       // definition third-party source with baked-in local edits, formatted and
       // versioned the way upstream ships it, linted only as much as node_modules
       // ever was (which is not at all). Anything under vendor/ must never be
-      // linted as repo source.
-      "vendor/**",
+      // linted as repo source, except the authoritative Pi runtime chunk below.
+      // Use /**/* rather than /** so the vendor directory itself remains
+      // traversable. Unignore directories, then re-include only the reviewable
+      // Pi runtime chunk; all other vendored files stay ignored.
+      "vendor/**/*",
+      "!vendor/pi-coding-agent/",
+      "!vendor/pi-coding-agent/dist/",
+      "!vendor/pi-coding-agent/dist/bundle/",
+      "!vendor/pi-coding-agent/dist/bundle/chunks/",
+      "!vendor/pi-coding-agent/dist/bundle/chunks/chunk-JVUZSMYM.js",
       // Vendored Pi-Bolt release payload (third-party minified JS, installed
       // by scripts/fetch-pi-bolt.sh); gitignored, but ESLint does not honor
       // .gitignore, so it must be ignored here explicitly.
@@ -199,9 +227,21 @@ export default tseslint.config(
   },
 
   // TypeScript files
+  // typescript-eslint's recommended preset contains its parser and the
+  // TypeScript compatibility overrides, but not eslint:recommended itself.
+  // Install the core set first so the TypeScript compatibility rules below
+  // can disable rules that TypeScript handles (notably no-undef/no-redeclare)
+  // without losing the other core correctness checks.
+  {
+    files: tsFiles,
+    languageOptions: {
+      globals: { ...nodeGlobals, ...browserGlobals },
+    },
+    rules: eslintRecommendedRules,
+  },
   ...tseslint.configs.recommended,
   {
-    files: ["**/*.ts", "**/*.mts", "**/*.cts"],
+    files: tsFiles,
     plugins: { "@typescript-eslint": ts },
     languageOptions: {
       parserOptions: {
@@ -227,9 +267,67 @@ export default tseslint.config(
       "@typescript-eslint/ban-ts-comment": "error",
       "@typescript-eslint/no-restricted-types": "off",
       "@typescript-eslint/no-unsafe-function-type": "error",
+      // TypeScript owns no-unused-vars/no-undef/no-redeclare through the
+      // compatibility preset above. Keep the core no-unused-vars rule off so
+      // the TypeScript-aware rule remains the single source of diagnostics.
+      "no-unused-vars": "off",
+      "no-useless-assignment": "error",
+      // Best-effort cleanup throughout the extension tree intentionally uses
+      // empty catch blocks. Keep empty non-catch blocks visible.
+      "no-empty": ["error", { allowEmptyCatch: true }],
       "prefer-const": "error",
       eqeqeq: ["error", "always"],
     },
+  },
+
+  // Legacy TypeScript core-rule debt. These are narrow, file-scoped
+  // grandfather entries rather than a second weak lint tier: remove a file
+  // from the relevant list as its diagnostics are fixed. New files still get
+  // every core recommended rule. Empty catches are handled uniformly above.
+  {
+    files: [
+      ".pi/extensions/_shared/terminal.ts",
+      ".pi/extensions/browser/index.ts",
+      ".pi/extensions/invoiceninja/index.test.ts",
+      ".pi/extensions/powerline-footer-unified/**/*.ts",
+      ".pi/extensions/workflow-runner/workflow-editor-render.ts",
+      ".pi/extensions/workflow-runner/workflow-graph.ts",
+    ],
+    rules: { "no-control-regex": "off" },
+  },
+  {
+    files: [
+      ".pi/extensions/_shared/session-history.test.ts",
+      ".pi/extensions/breadcrumbs/index.test.ts",
+      ".pi/extensions/permission-gate/factory.test.ts",
+      ".pi/extensions/permission-gate/permission.test.ts",
+      ".pi/extensions/permission-gate/policy.ts",
+      ".pi/extensions/permission-gate/workspace.ts",
+      ".pi/extensions/security/index.ts",
+      ".pi/extensions/subagent/index.ts",
+      ".pi/extensions/webui/server.test.ts",
+      ".pi/extensions/webui/www/workflow.test.ts",
+    ],
+    rules: { "no-useless-escape": "off" },
+  },
+  {
+    files: [
+      ".pi/extensions/bash-cwd/index.ts",
+      ".pi/extensions/checkpoint/index.ts",
+      ".pi/extensions/webui/rpc-children.ts",
+    ],
+    rules: { "preserve-caught-error": "off" },
+  },
+  {
+    files: [
+      ".pi/extensions/mode-commands/index.ts",
+      ".pi/extensions/permission-gate/path-expansion.ts",
+    ],
+    rules: { "no-case-declarations": "off" },
+  },
+  {
+    files: [".pi/extensions/audio-clues/index.test.ts"],
+    rules: { "no-regex-spaces": "off" },
   },
 
   // JavaScript files
@@ -297,8 +395,8 @@ export default tseslint.config(
   // rules: a typo'd/undefined global, a bare `require` in an ESM file, a
   // duplicate object key, or an accidental redeclaration were all invisible.
   //
-  // Scope is plain JS ONLY. The TS tier is covered by tseslint.configs
-  // .recommended above, which layers eslint:recommended and then disables the
+  // Scope is plain JS ONLY. The TS tier installs the core recommended rules
+  // explicitly above, then applies tseslint.configs.recommended to disable the
   // core rules TypeScript must handle itself — so nothing here touches
   // *.ts/*.mts/*.cts.
   {
@@ -363,6 +461,59 @@ export default tseslint.config(
         { allow: ALLOWED_EDGES },
       ],
       "extension-imports/shared-no-extension-import": "error",
+    },
+  },
+
+  // The authoritative Pi chunk is an upstream-generated bundle. Safe ESLint
+  // fixes have been applied to it; these scoped settings accommodate its
+  // generated expression, declaration, and empty-catch idioms without
+  // weakening the rules for repository source.
+  {
+    files: ["vendor/pi-coding-agent/dist/bundle/chunks/chunk-JVUZSMYM.js"],
+    rules: {
+      "@typescript-eslint/no-unused-expressions": [
+        "error",
+        { allowShortCircuit: true, allowTernary: true },
+      ],
+      "no-unused-vars": ["error", { args: "none", varsIgnorePattern: "^_" }],
+      "@typescript-eslint/no-unused-vars": [
+        "error",
+        { args: "none", varsIgnorePattern: "^_" },
+      ],
+      // The remaining prefer-const findings are multi-declarator generated
+      // code; splitting those declarations would make the vendor diff noisy.
+      "prefer-const": "off",
+      // Loose null checks intentionally accept both null and undefined.
+      eqeqeq: ["error", "always", { null: "ignore" }],
+      "no-empty": ["error", { allowEmptyCatch: true }],
+      // These rules describe intentional idioms in the generated upstream
+      // bundle. Keep them scoped to this one authoritative artifact.
+      "no-useless-assignment": "off",
+      "no-console": ["error", { allow: ["warn", "error", "log", "dir"] }],
+      "no-control-regex": "off",
+      "@typescript-eslint/no-this-alias": [
+        "error",
+        {
+          allowedNames: [
+            "self",
+            "that",
+            "node",
+            "currentParser",
+            "stream2",
+            "runner",
+            "handler",
+            "store",
+            "me2",
+          ],
+        },
+      ],
+      "no-fallthrough": "off",
+      "no-constant-condition": "off",
+      "no-prototype-builtins": "off",
+      "no-func-assign": "off",
+      "no-unused-private-class-members": "off",
+      "no-cond-assign": "off",
+      "preserve-caught-error": "off",
     },
   },
 );

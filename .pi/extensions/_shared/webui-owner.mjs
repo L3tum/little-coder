@@ -244,6 +244,56 @@ export async function assertOwner(myPid, myStartedAt, myToken, opts) {
 }
 
 /**
+ * Persist the endpoint of the server bound by this owner. The endpoint is
+ * deliberately stored on the owner row: ownership and the listening socket
+ * have the same lifetime, and a successor therefore cannot accidentally
+ * display the previous owner's port. Port 0 is never a bound endpoint (the
+ * kernel assigns a real port before this helper is called).
+ *
+ * The write is conditional on the caller still owning the row. A late listen
+ * callback must not resurrect an endpoint after a force-release/failover.
+ * Never throws; an absent/foreign owner is a no-op.
+ * @param {number} myPid
+ * @param {string} host actual bound host
+ * @param {number} port actual bound port (1-65535)
+ * @param {import("./webui-state-core.mjs").WebUiLockOpts} [opts]
+ * @returns {Promise<{ok: boolean, updated: boolean, reason?: "bad-args", error?: string}>}
+ */
+export async function updateWebUiBinding(myPid, host, port, opts) {
+  if (
+    !Number.isInteger(myPid) ||
+    myPid <= 0 ||
+    typeof host !== "string" ||
+    host.length === 0 ||
+    !Number.isInteger(port) ||
+    port <= 0 ||
+    port > 65535
+  ) {
+    return { ok: false, updated: false, reason: "bad-args" };
+  }
+  let updated = false;
+  const res = await updateWebUiState((doc) => {
+    const state = normalizeState(doc) ?? { owner: null, members: [] };
+    if (!state.owner || state.owner.pid !== myPid) return false;
+    if (
+      state.owner.host === host &&
+      state.owner.port === port &&
+      typeof state.owner.renewedAt === "number"
+    )
+      return false;
+    state.owner.host = host;
+    state.owner.port = port;
+    // Publishing the socket endpoint is also owner liveness evidence. Keep
+    // a legacy row without renewedAt fresh when the first bind is published.
+    state.owner.renewedAt = Date.now();
+    updated = true;
+    commitState(doc, state);
+  }, opts);
+  if (!res.ok) return { ok: false, updated: false, error: res.error };
+  return { ok: true, updated };
+}
+
+/**
  * Force-release ownership regardless of who (or what) holds it — breaks a
  * wedged election (e.g. a dead owner whose pid was reused by an unrelated
  * process, so every claim returns "owner-live" forever). Under ONE locked

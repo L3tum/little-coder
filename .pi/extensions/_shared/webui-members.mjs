@@ -365,7 +365,7 @@ export async function queueOp(pid, op, opts) {
  * @returns {Promise<{ok: boolean, ops: Array<Record<string, unknown>>, error?: string}>}
  */
 export async function popMyOps(pid, token, opts) {
-  let pending = 0;
+  let pending;
   let tokenBlocked = false;
   try {
     const state = readWebUiState();

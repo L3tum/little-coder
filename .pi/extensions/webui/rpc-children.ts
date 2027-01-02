@@ -29,6 +29,7 @@ import {
   existsSync,
   openSync,
   realpathSync,
+  statSync,
 } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -180,6 +181,11 @@ const EXT_REQUEST_TIMEOUT_MS = 300_000;
  */
 export const MAX_CHILD_RECORDS = 32;
 
+/** Maximum number of non-dead children admitted at once. Keeping this
+ * separate from the post-mortem history cap makes the backpressure rule
+ * explicit: starting/ready/closing all consume an admission slot. */
+export const MAX_LIVE_CHILDREN = MAX_CHILD_RECORDS;
+
 /**
  * Evict dead child records until `children.size <= max`, oldest first
  * (by deadAt, then createdAt, then id). LIVE records (starting/ready/
@@ -238,11 +244,19 @@ export interface RpcChildManagerOpts {
    */
   extRequestTimeoutMs?: number;
   /**
-   * Record-store cap (live + dead). Default MAX_CHILD_RECORDS (32); the
+   * Dead-history/record-store cap. Default MAX_CHILD_RECORDS (32); the
    * oldest dead record is evicted first when the cap is hit (live records
-   * are never evicted). Inject smaller values in tests.
+   * are never evicted and have their own admission cap below). Inject
+   * smaller values in tests.
    */
   maxRecords?: number;
+  /** Maximum live (starting/ready/closing) children. Defaults to
+   * MAX_LIVE_CHILDREN (32), independently of maxRecords; dead history remains
+   * bounded by maxRecords. */
+  maxLiveChildren?: number;
+  /** Freshness backstop for cached entry snapshots (default 30 s). Entry
+   * events, session commands, and session-file changes invalidate sooner. */
+  entriesCacheTtlMs?: number;
   onChildExit?: (rec: RpcChildRecord) => void;
   /**
    * The owner's per-process instance token. Passed to spawned children via
@@ -286,6 +300,7 @@ interface Child {
   outBuf: Buffer;
   /** Set after the first stdout overflow; later chunks are ignored. */
   stdoutOverflow: boolean;
+  entriesCacheTtlMs?: number;
   closed: boolean;
   exitNotified: boolean;
   /** B8: ms until an unanswered extension_ui_request auto-cancels. */
@@ -417,6 +432,232 @@ export interface ChildStdoutState {
   onExtRequestCancel?: (reqId: string) => void;
   /** Internal latch set by feedStdout after the first overflow. */
   stdoutOverflow?: boolean;
+  /** Optional cache seams used by the manager; unit fakes may omit them. */
+  sessionFile?: string | null;
+  cwd?: string;
+  entriesCacheTtlMs?: number;
+}
+
+/**
+ * Per-child entry snapshot cache. The RPC child still owns the session, but
+ * repeated browser polls should not make the owner retain/copy a full
+ * transcript for every cursor. A successful response is cached only when it
+ * is small; every response with a terminal entry ID also derives a tiny
+ * empty-suffix response for that cursor. Thus the next idle poll is answered
+ * locally, while a new entry/event invalidates the suffix and causes the
+ * ordinary delta RPC. The weak map keeps this bookkeeping out of the public
+ * ChildStdoutState test seam and lets it disappear with the child.
+ */
+interface EntriesCacheEntry {
+  value: unknown;
+  at: number;
+  fileKey: string | null;
+  bytes: number;
+}
+interface EntriesInflightEntry {
+  promise: Promise<unknown>;
+  /** File identity sampled when this RPC started. */
+  fileKey: string | null;
+}
+interface EntriesCacheState {
+  generation: number;
+  entries: Map<string, EntriesCacheEntry>;
+  inflight: Map<string, EntriesInflightEntry>;
+  bytes: number;
+}
+const entriesCacheStates = new WeakMap<ChildStdoutState, EntriesCacheState>();
+const ENTRIES_CACHE_TTL_MS = 30_000;
+const ENTRIES_CACHE_MAX = 64;
+const ENTRIES_CACHE_BYTES_MAX = 256 * 1024;
+const ENTRIES_CACHE_INFLIGHT_MAX = 64;
+const ENTRIES_CACHE_ENTRIES_MAX = 256;
+const ENTRIES_CACHE_CURSOR_MAX = 4096;
+
+function entriesCacheState(c: ChildStdoutState): EntriesCacheState {
+  let state = entriesCacheStates.get(c);
+  if (!state) {
+    state = {
+      generation: 0,
+      entries: new Map(),
+      inflight: new Map(),
+      bytes: 0,
+    };
+    entriesCacheStates.set(c, state);
+  }
+  return state;
+}
+
+/** Invalidate both cached values and the generation of late RPC replies. */
+function invalidateEntriesCache(c: ChildStdoutState): void {
+  const state = entriesCacheStates.get(c);
+  if (!state) return;
+  state.generation += 1;
+  state.entries.clear();
+  state.inflight.clear();
+  state.bytes = 0;
+}
+
+function entriesCacheKey(since: string | undefined): string {
+  return since ? `since:${since}` : "full";
+}
+
+const ENTRY_READ_COMMANDS = new Set([
+  "get_entries",
+  "get_state",
+  "get_session_stats",
+  "get_commands",
+  "get_tree",
+]);
+
+function commandMayChangeEntries(cmd: Record<string, unknown>): boolean {
+  return !ENTRY_READ_COMMANDS.has(String(cmd.type));
+}
+
+function entriesCacheTtl(c: ChildStdoutState): number {
+  const injected = c.entriesCacheTtlMs;
+  return typeof injected === "number" && injected >= 0
+    ? injected
+    : ENTRIES_CACHE_TTL_MS;
+}
+
+/** O(1) freshness check for the persisted session file. Events cover
+ * in-memory appends; mtime/size/ctime/inode cover a flushed or replaced file. */
+function entriesSessionFileKey(c: ChildStdoutState): string | null {
+  if (typeof c.sessionFile !== "string" || c.sessionFile.length === 0)
+    return null;
+  try {
+    const st = statSync(resolve(c.cwd ?? process.cwd(), c.sessionFile));
+    return `${st.mtimeMs}:${st.size}:${st.ctimeMs}:${st.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+function entriesArray(value: unknown): unknown[] | null {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (Array.isArray(record.entries)) return record.entries;
+  if (Array.isArray(record.messages)) return record.messages;
+  return null;
+}
+
+/** Preserve the RPC response envelope while replacing only its entry list. */
+function emptyEntriesResult(value: unknown): unknown | null {
+  if (Array.isArray(value)) return [];
+  if (typeof value !== "object" || value === null) return null;
+  const out = { ...(value as Record<string, unknown>) };
+  let found = false;
+  if (Array.isArray(out.entries)) {
+    out.entries = [];
+    found = true;
+  }
+  if (Array.isArray(out.messages)) {
+    out.messages = [];
+    found = true;
+  }
+  return found ? out : null;
+}
+
+function entriesResultBytes(value: unknown): number {
+  try {
+    return JSON.stringify(value)?.length ?? 0;
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
+function putEntriesCache(
+  state: EntriesCacheState,
+  generation: number,
+  key: string,
+  value: unknown,
+  fileKey: string | null,
+): void {
+  if (generation !== state.generation) return;
+  const entries = entriesArray(value);
+  if (entries && entries.length > ENTRIES_CACHE_ENTRIES_MAX) return;
+  const bytes = entriesResultBytes(value);
+  if (bytes > ENTRIES_CACHE_BYTES_MAX) return;
+  // Map insertion order is the small LRU/FIFO bound. A hit does not need to
+  // refresh insertion order: freshness is governed by `at`, not by reads.
+  const previous = state.entries.get(key);
+  if (previous) state.bytes -= previous.bytes;
+  const entry = { value, at: Date.now(), fileKey, bytes };
+  state.entries.delete(key);
+  state.entries.set(key, entry);
+  state.bytes += bytes;
+  while (
+    state.entries.size > ENTRIES_CACHE_MAX ||
+    state.bytes > ENTRIES_CACHE_BYTES_MAX
+  ) {
+    const oldest = state.entries.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    const removed = state.entries.get(oldest);
+    if (removed) state.bytes -= removed.bytes;
+    state.entries.delete(oldest);
+  }
+}
+
+function cacheEntriesResult(
+  c: ChildStdoutState,
+  since: string | undefined,
+  value: unknown,
+  generation: number,
+  fileKey: string | null,
+): void {
+  const state = entriesCacheStates.get(c);
+  if (!state || generation !== state.generation) return;
+  // The response was produced for the file identity captured when the RPC
+  // started. If the file moved while the RPC was in flight, the response is
+  // old data: invalidate the whole generation instead of storing it under
+  // the new file identity (where the next poll would incorrectly hit it).
+  if (entriesSessionFileKey(c) !== fileKey) {
+    invalidateEntriesCache(c);
+    return;
+  }
+  if (entriesCacheTtl(c) <= 0) return;
+  const entries = entriesArray(value);
+  if (entries) {
+    putEntriesCache(state, generation, entriesCacheKey(since), value, fileKey);
+    const last = entries[entries.length - 1] as { id?: unknown } | undefined;
+    if (entries.length > 0 && typeof last?.id === "string" && last.id) {
+      const terminal = emptyEntriesResult(value);
+      if (terminal !== null) {
+        // The terminal marker is tiny even when the full response was too
+        // large to retain. It is invalidated by the next entry event or by
+        // the file-freshness check on a subsequent poll.
+        putEntriesCache(
+          state,
+          generation,
+          entriesCacheKey(last.id),
+          terminal,
+          fileKey,
+        );
+      }
+    }
+  }
+}
+
+function cachedEntriesResult(
+  c: ChildStdoutState,
+  since: string | undefined,
+): { hit: boolean; value?: unknown } {
+  const state = entriesCacheStates.get(c);
+  if (!state) return { hit: false };
+  const key = entriesCacheKey(since);
+  const entry = state.entries.get(key);
+  if (!entry) return { hit: false };
+  const changedFile = entriesSessionFileKey(c) !== entry.fileKey;
+  if (
+    entriesCacheTtl(c) <= 0 ||
+    Date.now() - entry.at >= entriesCacheTtl(c) ||
+    changedFile
+  ) {
+    invalidateEntriesCache(c);
+    return { hit: false };
+  }
+  return { hit: true, value: entry.value };
 }
 
 /** Parse one newline-delimited line of the child's JSONL protocol stream. */
@@ -445,6 +686,10 @@ function handleStdoutLine(c: ChildStdoutState, line: string) {
     }
     return;
   }
+  // Any non-response event may have appended or updated an entry. Invalidate
+  // terminal/delta snapshots before dispatching the event; response lines
+  // above deliberately do not invalidate the snapshot they just produced.
+  invalidateEntriesCache(c);
   if (msg.type === "extension_ui_request") {
     if (typeof msg.id === "string") {
       const reqId = msg.id; // bind so the string narrowing survives calls
@@ -498,6 +743,7 @@ function clearExtRequests(c: ChildStdoutState): void {
 
 /** Reject every pending command (child dying / misbehaving). */
 function rejectAllPending(c: ChildStdoutState, err: Error) {
+  invalidateEntriesCache(c);
   for (const p of [...c.pending.values()]) {
     clearTimeout(p.timer);
     p.reject(err);
@@ -649,6 +895,18 @@ export function createRpcChildManager(
     opts.maxRecords > 0
       ? Math.floor(opts.maxRecords)
       : MAX_CHILD_RECORDS;
+  const maxLiveChildren =
+    typeof opts.maxLiveChildren === "number" &&
+    Number.isFinite(opts.maxLiveChildren) &&
+    opts.maxLiveChildren >= 0
+      ? Math.floor(opts.maxLiveChildren)
+      : MAX_LIVE_CHILDREN;
+  const entriesCacheTtlMs =
+    typeof opts.entriesCacheTtlMs === "number" &&
+    Number.isFinite(opts.entriesCacheTtlMs) &&
+    opts.entriesCacheTtlMs >= 0
+      ? opts.entriesCacheTtlMs
+      : undefined;
 
   const children = new Map<number, Child>();
   let nextId = 1;
@@ -678,6 +936,22 @@ export function createRpcChildManager(
     return c;
   }
 
+  /** Admission is checked synchronously before spawn. startChild installs
+   * its starting record before its first await, so concurrent callers cannot
+   * both pass this check. Dead records are history, never admission slots. */
+  function assertLiveChildAdmission(): void {
+    let live = 0;
+    for (const c of children.values()) {
+      if (c.status !== "dead") live += 1;
+    }
+    if (live >= maxLiveChildren) {
+      throw new Error(
+        `web-UI child spawn refused: live child limit ${maxLiveChildren} reached; ` +
+          "starting, ready, and closing children count as live. Close a child or wait for it to exit. The independent history cap never admits or evicts a live child.",
+      );
+    }
+  }
+
   /**
    * export_html containment: the resolved target must equal the child's cwd
    * (realpath) or be strictly inside it. The target may not exist yet (a new
@@ -696,7 +970,7 @@ export function createRpcChildManager(
     const ok = (p: string) => p === cwdReal || p.startsWith(cwdReal + sep);
     if (!ok(t)) throw new Error(msg);
     let anc = t;
-    let ancReal: string | null = null;
+    let ancReal: string | null;
     for (;;) {
       try {
         ancReal = realpathSync(anc);
@@ -867,6 +1141,7 @@ export function createRpcChildManager(
     c: Child,
     cmd: Record<string, unknown>,
   ): Promise<unknown> {
+    if (commandMayChangeEntries(cmd)) invalidateEntriesCache(c);
     if (c.closed || c.status === "dead") {
       return Promise.reject(new Error(`web-UI child ${c.id} is closed`));
     }
@@ -901,6 +1176,7 @@ export function createRpcChildManager(
     const id = String(++c.cmdSeq);
     try {
       c.proc.stdin.write(JSON.stringify({ ...cmd, id }) + "\n");
+      if (commandMayChangeEntries(cmd)) invalidateEntriesCache(c);
       return true;
     } catch {
       // pipe broken — the exit/error handlers mark the child dead
@@ -912,6 +1188,7 @@ export function createRpcChildManager(
     cwd: string,
     extraArgs: string[],
   ): Promise<{ id: number; pid: number; sessionFile: string | null }> {
+    assertLiveChildAdmission();
     // Allow check + mkdir -p + post-mkdir realpath RE-VERIFICATION in ONE
     // place (ensureSpawnDir, _shared/webui-dir-policy.mjs): "create only
     // after the allow check" is enforced by the policy module, not by
@@ -1004,6 +1281,7 @@ export function createRpcChildManager(
       extRequests: new Map(),
       outBuf: Buffer.alloc(0),
       stdoutOverflow: false,
+      entriesCacheTtlMs,
       closed: false,
       exitNotified: false,
       extRequestTimeoutMs,
@@ -1045,6 +1323,18 @@ export function createRpcChildManager(
 
       return { id: c.id, pid: c.pid, sessionFile: c.sessionFile };
     } catch (err) {
+      // Release the admission slot immediately, even if a broken launcher
+      // never delivers its exit event. The exit handler still fills in the
+      // retained post-mortem diagnostics when it does arrive.
+      if (c.status !== "dead") {
+        c.status = "dead";
+        c.deadAt = Date.now();
+        rejectAllPending(
+          c,
+          err instanceof Error ? err : new Error(String(err)),
+        );
+      }
+      invalidateEntriesCache(c);
       try {
         c.proc.kill("SIGKILL");
       } catch {
@@ -1135,8 +1425,15 @@ export function createRpcChildManager(
   const SESSION_ID_CACHE_TTL_MS = 30_000;
 
   function noteSessionState(c: Child, state: RpcStateData | undefined): void {
-    c.sessionFile =
+    const nextFile =
       typeof state?.sessionFile === "string" ? state.sessionFile : null;
+    if (
+      c.sessionFile !== nextFile ||
+      (typeof state?.sessionId === "string" && c.sessionId !== state.sessionId)
+    ) {
+      invalidateEntriesCache(c);
+    }
+    c.sessionFile = nextFile;
   }
 
   function invalidateSessionId(id: number): void {
@@ -1146,6 +1443,7 @@ export function createRpcChildManager(
     c.sessionId = null;
     c.sessionIdAt = 0;
     c.sessionIdPromise = null;
+    invalidateEntriesCache(c);
     // Null is an explicit unknown-session signal to the dashboard. The next
     // get_state repopulates it; the revision also invalidates index.ts's
     // independent marker/session cache.
@@ -1234,6 +1532,7 @@ export function createRpcChildManager(
     if (!c || c.status === "dead" || c.closed) return false;
     c.closed = true;
     c.status = "closing";
+    invalidateEntriesCache(c);
     // B8: no auto-cancel write may follow the close — clear the timers
     // now (rejectAllPending clears again on exit, harmlessly).
     clearExtRequests(c);
@@ -1296,6 +1595,61 @@ export function createRpcChildManager(
     }
   }
 
+  /** Return the same get_entries envelope as the RPC child, but serve an
+   * already-observed cursor (especially its empty terminal suffix) locally.
+   * The command sent on a miss is byte-for-byte the legacy command shape. */
+  function getEntries(id: number, since?: string): Promise<unknown> {
+    const c = byId(id);
+    const command: Record<string, unknown> = {
+      type: "get_entries",
+      ...(since ? { since } : {}),
+    };
+    if (c.closed || c.status === "dead") return sendCommand(c, command);
+    if (since && since.length > ENTRIES_CACHE_CURSOR_MAX)
+      return sendCommand(c, command);
+    const cached = cachedEntriesResult(c, since);
+    if (cached.hit) return Promise.resolve(cached.value);
+
+    const state = entriesCacheState(c);
+    const key = entriesCacheKey(since);
+    const existing = state.inflight.get(key);
+    if (existing) {
+      if (entriesSessionFileKey(c) === existing.fileKey) {
+        return existing.promise;
+      }
+      // A poll arriving after the file changed must not join the old RPC.
+      // Invalidate it and start a fresh request under the new identity.
+      invalidateEntriesCache(c);
+    }
+    // Arbitrary client cursors must not create an unbounded number of
+    // in-flight promises. Preserve the RPC response when the dedupe window
+    // is full rather than dropping or changing the command semantics.
+    if (state.inflight.size >= ENTRIES_CACHE_INFLIGHT_MAX)
+      return sendCommand(c, command);
+    const generation = state.generation;
+    // Sample the persisted-file identity before sending the RPC. The child
+    // may append/flush while this request is in flight; cacheEntriesResult
+    // compares this key again on arrival and rejects stale responses.
+    const fileKey = entriesSessionFileKey(c);
+    const promise: Promise<unknown> = sendCommand(c, command)
+      .then((value) => {
+        cacheEntriesResult(c, since, value, generation, fileKey);
+        return value;
+      })
+      .catch((err) => {
+        // In particular, an unknown cursor must not leave a stale full
+        // response behind for the browser's full-refetch fallback.
+        if (generation === state.generation) invalidateEntriesCache(c);
+        throw err;
+      })
+      .finally(() => {
+        if (state.inflight.get(key)?.promise === promise)
+          state.inflight.delete(key);
+      });
+    state.inflight.set(key, { promise, fileKey });
+    return promise;
+  }
+
   return {
     spawnChild,
     resumeChild,
@@ -1356,11 +1710,7 @@ export function createRpcChildManager(
       if (outputPath) cmd.outputPath = requireInsideCwd(outputPath, c.cwd);
       return sendCommand(c, cmd);
     },
-    getEntries: (id, since) =>
-      sendCommand(byId(id), {
-        type: "get_entries",
-        ...(since ? { since } : {}),
-      }),
+    getEntries,
     getTree: (id) => sendCommand(byId(id), { type: "get_tree" }),
     getSessionStats: (id) =>
       sendCommand(byId(id), { type: "get_session_stats" }),
@@ -1409,6 +1759,7 @@ export function createRpcChildManager(
       });
       try {
         c.proc.stdin?.write(line + "\n");
+        invalidateEntriesCache(c);
         // B8: a normal answer cancels the auto-cancel timer — a fired-
         // after-answer timer must not double-respond.
         if (entry.timer) clearTimeout(entry.timer);

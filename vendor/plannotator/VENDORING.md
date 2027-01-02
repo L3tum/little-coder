@@ -85,6 +85,11 @@ our tests instead of silently breaking the plan→approve handoff.
 | `generated/ai/providers/opencode-sdk.ts` | stub — same reason (`@opencode-ai/sdk`) |
 | `generated/html-to-markdown.ts` | bounded parse5 fallback replacing the Turndown importer; returns the original HTML verbatim when conversion exceeds its safety budget so content is not lost |
 | `generated/html-to-markdown.test.ts` | local-only Bun regression tests for conversion, malformed/deep input, size bounds, and the URL caller |
+| `package.json` | standalone `test`, `typecheck`, `lint`, and formatting quality-gate scripts plus their development toolchain |
+| `package-lock.json` | local-only pinned dependency graph for reproducible standalone quality gates (`npm ci`); not part of the pristine upstream manifest |
+| `quality/` | local-only Bun preload and focused test TypeScript configuration; shared by the root Plannotator gate |
+| `server/jj-runtime.test.ts` | hermetic fake-`jj` stdout-ceiling regression test (no installed `jj` required) |
+| `server/vcs.ts` | expose the existing `maxOutputBytes` option in the Node jj runtime's options type |
 
 Anything NOT in this table is byte-identical to the upstream tarball —
 `UPSTREAM-SHA256SUMS` is the mechanical record of that claim. The manifest
@@ -130,6 +135,16 @@ against a throwaway copy first.
 
 - `scripts/vendor-plannotator.test.mjs` covers the plan/apply/force/conflict
   logic hermetically (fixture trees + a real tar unpack).
-- The vendor tree is excluded from eslint, prettier, and typecheck *projects*;
-  it enters the typecheck program only transitively, the same way the
-  node_modules copy did (`.pi/extensions` import through the link).
+- The root ESLint and Prettier gates still ignore the upstream `vendor/` payload;
+  the package has standalone quality gates instead. Run them from the repository
+  root with `npm run test:plannotator:quality`, or directly with
+  `npm --prefix vendor/plannotator run typecheck`, `lint`, and `format:check`.
+  For an isolated checkout, run `npm ci` in `vendor/plannotator` first (and allow
+  dependency install scripts so native `node-pty` is rebuilt).
+  The vendor ESLint config is self-contained (it does not import the root config)
+  and applies core + TypeScript recommended rules with the known upstream
+  diagnostics grandfathered per file/rule. Formatting covers the local quality
+  configuration and the jj regression test, not upstream's payload formatting.
+- `npm run test:plannotator` runs the complete Bun suite and those standalone
+  quality gates. The vendor TypeScript project checks production sources and the
+  focused jj runtime test; the remaining Bun tests execute under `bun test`.

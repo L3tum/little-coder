@@ -91,6 +91,12 @@ writeFileSync(
   ),
 );
 
+/**
+ * @typedef {{ pid?: number, slotId?: string }} Slot
+ * @typedef {{ child: import("node:child_process").ChildProcess, settledAt: number | null, exited: boolean, stderrTail: string }} ChildRecord
+ */
+
+/** @returns {Slot[]} */
 function readSlots() {
   try {
     const doc = JSON.parse(readFileSync(STATE, "utf8"));
@@ -100,6 +106,7 @@ function readSlots() {
   }
 }
 
+/** @type {ChildRecord[]} */
 const children = [];
 function spawnChild() {
   const child = spawn(
@@ -141,6 +148,7 @@ function spawnChild() {
       },
     },
   );
+  /** @type {ChildRecord} */
   const rec = { child, settledAt: null, exited: false, stderrTail: "" };
   let buf = "";
   child.stdout.on("data", (d) => {
@@ -174,6 +182,7 @@ function spawnChild() {
 let maxSeen = 0;
 let everFull = false;
 let lastCount = -1;
+/** @type {Map<number, number>} */
 const firstSeen = new Map(); // pid -> ms since prompts sent
 const t0 = Date.now();
 
@@ -185,6 +194,7 @@ function cleanup() {
   }
   rmSync(tmp, { recursive: true, force: true });
 }
+/** @param {string} msg @returns {never} */
 function fail(msg) {
   console.error(`\nFAIL: ${msg}`);
   try {
@@ -212,6 +222,7 @@ try {
   }
   console.log(`all ${N_CHILDREN} children ready; sending prompts`);
   for (const c of children) {
+    if (!c.child.stdin) throw new Error("child stdin is unavailable");
     c.child.stdin.write(
       JSON.stringify({
         type: "prompt",
@@ -241,7 +252,7 @@ try {
       if (slots.length > maxSeen) maxSeen = slots.length;
       if (slots.length === CAP) everFull = true;
       for (const s of slots) {
-        if (s && !firstSeen.has(s.pid)) {
+        if (s && typeof s.pid === "number" && !firstSeen.has(s.pid)) {
           firstSeen.set(s.pid, Date.now() - t0);
         }
       }
@@ -250,7 +261,11 @@ try {
     { timeoutMs: SETTLE_TIMEOUT_MS, intervalMs: POLL_MS },
   );
 
-  const settles = children.map((c) => c.settledAt - t0);
+  const settles = children.map((c) => {
+    if (c.settledAt === null)
+      throw new Error("child settled timestamp missing after wait");
+    return c.settledAt - t0;
+  });
   const first = Math.min(...settles);
   const last = Math.max(...settles);
   const spread = last - first;

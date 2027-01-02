@@ -60,6 +60,24 @@ export function assertOwner(
 }>;
 
 /**
+ * Publish this owner's actual listening endpoint. Only the matching live
+ * owner row is updated; a late callback after failover is a no-op. Port 0 is
+ * rejected because it is a configuration value, not a bound endpoint.
+ * Never throws.
+ */
+export function updateWebUiBinding(
+  myPid: number,
+  host: string,
+  port: number,
+  opts?: WebUiLockOpts,
+): Promise<{
+  ok: boolean;
+  updated: boolean;
+  reason?: "bad-args";
+  error?: string;
+}>;
+
+/**
  * Release ownership (only when I am the recorded owner). No-op otherwise.
  * Never throws.
  */

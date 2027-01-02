@@ -75,11 +75,47 @@ const PI_ENTRY = join(
   REPO_ROOT,
   "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
 );
+/** @param {string} name */
 const ext = (name) => join(REPO_ROOT, ".pi/extensions", name);
 const READY_MS = Number(process.env.E2E_READY_MS ?? 8000);
 const RUN_TIMEOUT_MS = Number(process.env.E2E_RUN_TIMEOUT_MS ?? 60000);
 
+/**
+ * @typedef {object} SessionMessage
+ * @property {string} [role]
+ * @property {string} [toolName]
+ * @property {boolean} [isError]
+ * @property {Array<{ text?: unknown }>} [content]
+ * @typedef {object} SessionEntry
+ * @property {string} [type]
+ * @property {SessionMessage} [message]
+ * @typedef {object} ScenarioOperation
+ * @property {string} callId
+ * @property {string} tool
+ * @property {Record<string, unknown>} args
+ * @typedef {object} ScenarioOptions
+ * @property {string} name
+ * @property {Record<string, string>} [preFiles]
+ * @property {ScenarioOperation[]} ops
+ * @typedef {object} ScenarioRun
+ * @property {string} tmpRoot
+ * @property {string} projectCwd
+ * @property {SessionEntry[]} entries
+ * @property {Record<string, Buffer>} before
+ * @property {string} stderrTail
+ * @property {number} [messageCount]
+ * @typedef {object} RpcResponse
+ * @property {number} [id]
+ * @property {boolean} [success]
+ * @property {any} [data]
+ * @property {unknown} [error]
+ * @typedef {object} MockTurn
+ * @property {string | null} match
+ * @property {object[]} chunks
+ */
+
 let failures = 0;
+/** @param {string} label @param {boolean} cond @param {string} [detail] */
 function check(label, cond, detail = "") {
   if (cond) {
     console.log(`  ok   - ${label}`);
@@ -97,6 +133,7 @@ const BASE = {
   created: 1700000000,
   model: "Qwen",
 };
+/** @param {string} id */
 function roleChunk(id) {
   return {
     ...BASE,
@@ -104,6 +141,7 @@ function roleChunk(id) {
     choices: [{ index: 0, delta: { role: "assistant", content: "" } }],
   };
 }
+/** @param {string} id @param {string} callId @param {string} name @param {Record<string, unknown>} args */
 function toolCallChunk(id, callId, name, args) {
   return {
     ...BASE,
@@ -125,6 +163,7 @@ function toolCallChunk(id, callId, name, args) {
     ],
   };
 }
+/** @param {string} id @param {string} finishReason */
 function finishChunk(id, finishReason) {
   return {
     ...BASE,
@@ -132,6 +171,7 @@ function finishChunk(id, finishReason) {
     choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
   };
 }
+/** @param {string} id */
 function usageChunk(id) {
   return {
     ...BASE,
@@ -140,6 +180,7 @@ function usageChunk(id) {
     usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
   };
 }
+/** @param {string} id @param {string} text */
 function textTurn(id, text) {
   return [
     {
@@ -158,6 +199,7 @@ function textTurn(id, text) {
  * body wins (null = fallback). Later history contains ALL earlier
  * tool-call ids, so more-specific matches must come first.
  */
+/** @param {MockTurn[]} turns */
 async function startMockModel(turns) {
   const server = http.createServer((req, res) => {
     if (
@@ -188,7 +230,9 @@ async function startMockModel(turns) {
       res.end();
     });
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", () => r()));
+  await /** @type {Promise<void>} */ (
+    new Promise((r) => server.listen(0, "127.0.0.1", () => r()))
+  );
   const address = server.address();
   if (!address || typeof address === "string") {
     throw new Error("mock model server did not bind a TCP port");
@@ -198,9 +242,11 @@ async function startMockModel(turns) {
 
 // ── RPC client (newline-delimited JSON, same protocol as the other
 //    concurrency E2E scripts) ──────────────────────────────────────────────
+/** @param {import("node:child_process").ChildProcessWithoutNullStreams} child */
 function rpcClient(child) {
   let buf = "";
   let seq = 0;
+  /** @type {Map<number, (response: RpcResponse) => void>} */
   const pending = new Map();
   child.stdout.on("data", (d) => {
     buf += d.toString();
@@ -218,11 +264,12 @@ function rpcClient(child) {
       if (o.id !== undefined && pending.has(o.id)) {
         const w = pending.get(o.id);
         pending.delete(o.id);
-        w(o);
+        w?.(o);
       }
     }
   });
   return {
+    /** @param {string} method @param {Record<string, unknown>} [params] @param {number} [timeoutMs] @returns {Promise<RpcResponse>} */
     request(method, params = {}, timeoutMs = 30000) {
       const id = ++seq;
       return new Promise((res, rej) => {
@@ -250,12 +297,8 @@ function rpcClient(child) {
  * Runs one scripted scenario in a fresh hermetic child and returns the
  * parsed session-JSONL entries + diagnostics.
  *
- * @param {object} opts
- * @param {string} opts.name          scratch-dir prefix
- * @param {object} [opts.preFiles]    relative path → bytes, created before run
- * @param {Array<{callId: string, tool: string, args: object}>} opts.ops
- *                 scripted tool calls, in order (2–4 entries; the mock
- *                 answers the final request with a text turn)
+ * @param {ScenarioOptions} opts
+ * @returns {Promise<ScenarioRun>}
  */
 async function runScenario(opts) {
   const tmpRoot = mkdtempSync(join(tmpdir(), `sdbw-e2e-${opts.name}-`));
@@ -266,6 +309,7 @@ async function runScenario(opts) {
   for (const [rel, bytes] of Object.entries(opts.preFiles ?? {})) {
     writeFileSync(join(projectCwd, rel), bytes);
   }
+  /** @type {Record<string, Buffer>} */
   const before = {};
   for (const rel of Object.keys(opts.preFiles ?? {})) {
     before[rel] = readFileSync(join(projectCwd, rel));
@@ -385,17 +429,19 @@ async function runScenario(opts) {
           `state=${JSON.stringify(state?.data ?? state)}\nchild stderr tail:\n${stderrTail}`,
       );
     }
-    const entries = readFileSync(sessionFile, "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .map((l) => {
-        try {
-          return JSON.parse(l);
-        } catch {
-          return null;
-        }
-      })
-      .filter(Boolean);
+    const entries = /** @type {SessionEntry[]} */ (
+      readFileSync(sessionFile, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => {
+          try {
+            return JSON.parse(l);
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean)
+    );
 
     return {
       tmpRoot,
@@ -406,16 +452,22 @@ async function runScenario(opts) {
       messageCount: state?.data?.messageCount,
     };
   } finally {
-    try {
-      child.kill("SIGKILL");
-    } catch {}
+    // Let the RPC child flush its V8 coverage before tearing it down. EOF is
+    // the pi RPC graceful-shutdown signal; the bounded wait prevents a stuck
+    // child from holding the E2E open.
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    child.stdin.end();
+    await Promise.race([exited, sleep(2000)]);
+    child.kill("SIGKILL");
     mock.server.close();
   }
 }
 
+/** @param {SessionEntry[]} entries @returns {SessionEntry[]} */
 function toolResults(entries) {
   return entries.filter((e) => e?.message?.role === "toolResult");
 }
+/** @param {SessionEntry | undefined} entry */
 function resultText(entry) {
   return (entry?.message?.content ?? [])
     .map((c) => (typeof c?.text === "string" ? c.text : ""))
@@ -589,6 +641,7 @@ async function scenarioA2() {
   rmSync(run.tmpRoot, { recursive: true, force: true });
 }
 
+/** @param {ScenarioRun} run */
 function diagnostics(run) {
   console.error(
     "  diagnostic — last 6 session entries:\n" +
@@ -650,16 +703,69 @@ async function scenarioB() {
   rmSync(run.tmpRoot, { recursive: true, force: true });
 }
 
+// ── Scenario C: delete argument edges ─────────────────────────────────────
+// Exercise the prepareArguments alias and the execute() missing-path refusal
+// through the same real pi tool-call pipeline as the positive control.
+async function scenarioC() {
+  console.log(
+    "\nScenario C: missing path refusal and file_path alias (tracked delete)",
+  );
+  const run = await runScenario({
+    name: "arguments",
+    ops: [
+      {
+        callId: "call-write-c",
+        tool: "write",
+        args: { path: "edge.md", content: "temporary edge-case content" },
+      },
+      {
+        callId: "call-delete-missing-c",
+        tool: "delete",
+        args: {},
+      },
+      {
+        callId: "call-delete-alias-c",
+        tool: "delete",
+        args: { file_path: "edge.md" },
+      },
+    ],
+  });
+  const trs = toolResults(run.entries);
+  const missingPath = trs.find((t) =>
+    resultText(t).includes("delete requires a path"),
+  );
+  const aliasedDelete = trs.find((t) =>
+    resultText(t).includes("Successfully deleted"),
+  );
+
+  check(
+    "C5a: delete without a path returns the execute() refusal",
+    Boolean(missingPath),
+  );
+  check(
+    "C5b: file_path alias deletes the tracked file",
+    Boolean(aliasedDelete),
+  );
+  check(
+    "C5c: aliased delete removed edge.md",
+    !existsSync(join(run.projectCwd, "edge.md")),
+  );
+
+  if (!missingPath || !aliasedDelete) diagnostics(run);
+  rmSync(run.tmpRoot, { recursive: true, force: true });
+}
+
 // ── main ──────────────────────────────────────────────────────────────────
 async function main() {
   console.log(`session-delete-blocked-write-e2e (pi entry: ${PI_ENTRY})`);
   await scenarioA();
   await scenarioA2();
   await scenarioB();
+  await scenarioC();
   console.log("");
   if (failures === 0) {
     console.log(
-      "PASS: blocked/failed writes are never tracked (C1–C4 + A2 all green)",
+      "PASS: blocked/failed writes are never tracked (C1–C5 + A2 all green)",
     );
     process.exit(0);
   }

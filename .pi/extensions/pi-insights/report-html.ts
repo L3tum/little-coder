@@ -6,7 +6,7 @@
 // original single-file module; behavior preserved verbatim.
 
 import type { AggregatedData, TemporalData } from "./types.ts";
-import { OUTCOME_ORDER, SATISFACTION_ORDER, top8 } from "./stats.ts";
+import { OUTCOME_ORDER, SATISFACTION_ORDER } from "./stats.ts";
 import {
   barChart,
   esc,
@@ -107,11 +107,6 @@ export function generateHTML(
         potential_savings_note?: string;
       }
     | undefined;
-
-  const topTools = top8(agg.tool_counts);
-  void topTools;
-  const topGoals = top8(agg.goal_categories);
-  void topGoals;
 
   const configAdditions = suggSec?.config_additions ?? [];
   const featuresToTry = suggSec?.features_to_try ?? [];

@@ -72,7 +72,7 @@ export function effectiveSandbox(
       },
     };
   }
-  let o: ReturnType<typeof readSecuritySessionOverrides> = null;
+  let o: ReturnType<typeof readSecuritySessionOverrides>;
   try {
     // Session overrides are a FRESH store read per call (unmemoized).
     o = sessionId ? readSecuritySessionOverrides(sessionId) : null;

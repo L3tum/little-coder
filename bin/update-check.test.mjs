@@ -35,6 +35,7 @@ function fetchMock() {
 
 describe("release pins", () => {
   const repoRoot = new URL("../", import.meta.url);
+  /** @param {string} path @returns {string} */
   const readRepo = (path) => readFileSync(new URL(path, repoRoot), "utf8");
 
   it("keeps installer and README release refs at 1.0.0", () => {
@@ -158,7 +159,9 @@ describe("cachePath", () => {
 });
 
 describe("read/writeCache", () => {
-  let tmp;
+  /** @type {string} */
+  let tmp = "";
+  /** @type {string | undefined} */
   let origXdg;
   beforeEach(() => {
     tmp = mkdtempSync(join(tmpdir(), "lc-uc-test-"));
@@ -408,12 +411,18 @@ describe("installTargetFor / displayVersion (pinning)", () => {
 });
 
 describe("promptYesNo", () => {
-  let mockRl;
-  let questionCallback;
+  /** @type {{question: import("vitest").Mock, close: import("vitest").Mock}} */
+  let mockRl = { question: vi.fn(), close: vi.fn() };
+  /** @type {(answer: string) => void} */
+  let questionCallback = () => {
+    throw new Error("question callback not initialized");
+  };
 
   beforeEach(() => {
     vi.resetModules();
-    questionCallback = null;
+    questionCallback = () => {
+      throw new Error("question callback not initialized");
+    };
     mockRl = {
       question: vi.fn((q, cb) => {
         questionCallback = cb;
@@ -480,7 +489,10 @@ describe("promptYesNo", () => {
 });
 
 describe("checkForUpdate", () => {
-  let tmp, origXdg;
+  /** @type {string} */
+  let tmp = "";
+  /** @type {string | undefined} */
+  let origXdg;
 
   beforeEach(() => {
     tmp = mkdtempSync(join(tmpdir(), "lc-uc-check-test-"));
@@ -540,6 +552,7 @@ describe("checkForUpdate", () => {
 
   it("prints notice in notice-only mode without prompting", async () => {
     writeCache("v2.0.0", Date.now());
+    /** @type {string[]} */
     const stderrLog = [];
     const origStderr = process.stderr.write;
     process.stderr.write = vi.fn((msg) => {
@@ -566,6 +579,7 @@ describe("checkForUpdate", () => {
 
   it('notes how old the cached "latest" is in the notice', async () => {
     writeCache("2.0.0", Date.now() - 14 * 3600 * 1000); // 14 h old, ahead
+    /** @type {string[]} */
     const stderrLog = [];
     const origStderr = process.stderr.write;
     process.stderr.write = vi.fn((msg) => {
@@ -583,6 +597,7 @@ describe("checkForUpdate", () => {
 
   it("U2-min: a fresh (<1 h) cache shows minutes in the notice", async () => {
     writeCache("2.0.0", Date.now() - 30 * 60 * 1000); // 30 min old
+    /** @type {string[]} */
     const stderrLog = [];
     const origStderr = process.stderr.write;
     process.stderr.write = vi.fn((msg) => {
@@ -600,6 +615,7 @@ describe("checkForUpdate", () => {
 
   it("U4: a multi-day-old cache shows days in the notice", async () => {
     writeCache("2.0.0", Date.now() - 5 * 24 * 3600 * 1000); // 5 days old
+    /** @type {string[]} */
     const stderrLog = [];
     const origStderr = process.stderr.write;
     process.stderr.write = vi.fn((msg) => {
@@ -617,6 +633,7 @@ describe("checkForUpdate", () => {
 
   it("U2: a future-dated cache clamps age to 0 (no negative age printed)", async () => {
     writeCache("2.0.0", Date.now() + 2 * 3600 * 1000); // clock skew / future
+    /** @type {string[]} */
     const stderrLog = [];
     const origStderr = process.stderr.write;
     process.stderr.write = vi.fn((msg) => {
@@ -657,6 +674,7 @@ describe("checkForUpdate", () => {
     writeCache("2.0.0", Date.now());
     const injected = { checkedAt: Date.now(), latest: "2.0.0" };
     writeFileSync(cachePath(), "{corrupted-after-injection");
+    /** @type {string[]} */
     const stderrLog = [];
     const origStderr = process.stderr.write;
     process.stderr.write = vi.fn((msg) => {
@@ -678,6 +696,7 @@ describe("checkForUpdate", () => {
   it("U3: default path (no injection) reads the file; missing/corrupt cache never throws", async () => {
     // Default path: a fresh on-disk cache is read and compared (no injection).
     writeCache("2.0.0", Date.now());
+    /** @type {string[]} */
     const stderrLog = [];
     const origStderr = process.stderr.write;
     process.stderr.write = vi.fn((msg) => {
@@ -701,7 +720,10 @@ describe("checkForUpdate", () => {
 });
 
 describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
-  let tmp, origXdg;
+  /** @type {string} */
+  let tmp = "";
+  /** @type {string | undefined} */
+  let origXdg;
 
   beforeEach(() => {
     tmp = mkdtempSync(join(tmpdir(), "lc-uc-refresh-test-"));
@@ -882,6 +904,8 @@ describe("refreshUpdateCache (fire-and-forget next-launch refresh)", () => {
     const c = readCacheAllowStale();
     expect(c?.latest).toBe("1.0.0"); // usable latest preserved
     expect(c?.lastFailedAt).toBeTypeOf("number");
+    if (!c || c.lastFailedAt === undefined)
+      throw new Error("expected a failure cache entry");
     expect(Date.now() - c.lastFailedAt).toBeLessThan(1000); // recent
   });
 

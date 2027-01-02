@@ -506,6 +506,17 @@ function wrapSettingsProxy(value, mode) {
         mode === "fixed" && typeof property === "string"
           ? canonicalSettingsKey(property)
           : property;
+      // Object.prototype.__proto__ is a setter, so Reflect.set would change
+      // the target's prototype instead of creating the settings key. Define
+      // an own data property explicitly for this otherwise-valid JSON key.
+      if (actualProperty === "__proto__") {
+        return Reflect.defineProperty(targetObject, actualProperty, {
+          value: raw,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
       return Reflect.set(targetObject, actualProperty, raw, receiver);
     },
     defineProperty(targetObject, property, descriptor) {

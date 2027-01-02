@@ -21,8 +21,10 @@
 // concurrency.mjs): one shared JSON state file in the agent dir, every
 // read-modify-write under the SAME proper-lockfile writer
 // (updateSettingsFile — sidecar <state file>.lock, independent of
-// settings.json.lock), dead-pid tolerance + TTL reaping, fail-safe (every
-// op never rejects; a failure forfeits the flagging affordance, never
+// settings.json.lock). Recycled-pid verdicts are computed in bounded batches
+// BEFORE taking that lock and applied to matching record versions inside it;
+// dead-pid tolerance + TTL reaping, fail-safe (every op never rejects; a
+// failure forfeits the flagging affordance, never
 // blocks or slows the command path). Marking is fire-and-forget at every
 // call site (`void recordDangerousCall(...)`).
 //
@@ -36,8 +38,8 @@
 // everything older regardless of the owner verdict — the same bounded
 // backstop the outbox keeps against the probe's tolerance-window blind
 // spot. The rule is the exported isDangerousCallOwnerGone (single
-// implementation, no drift) with ASYNC TWINS using the non-blocking
-// probe, so the 1 Hz webui fleet path never blocks the event loop.
+// implementation, no drift) with ASYNC TWINS using non-blocking batch
+// probes, so the 1 Hz webui fleet path never blocks the event loop.
 //
 // LOCATION: _shared/ must stay under .pi/extensions/ so jiti-loaded TS
 // extensions can import it (same constraint as concurrency.mjs).
@@ -50,6 +52,8 @@ import {
   pidAlive,
   pidStartedAfter,
   pidStartedAfterAsync,
+  pidStartedAfterBatch,
+  pidStartedAfterBatchAsync,
 } from "./concurrency.mjs";
 
 // Fire-and-forget state writes are shared through a global symbol so a drain
@@ -67,6 +71,41 @@ Reflect.set(
   pendingDangerousCallWritesKey,
   pendingDangerousCallWrites,
 );
+
+// Serialize RMWs per state file within this process as well as across
+// processes. The settings writer's retry budget is intentionally small;
+// without this queue, a burst of fire-and-forget marks can exhaust it before
+// every mark gets its turn. The global symbol makes the queue shared by all
+// jiti module copies, just like the drain set above.
+const dangerousCallWriteQueuesKey = Symbol.for(
+  "little-coder.dangerous-call-write-queues",
+);
+
+/** @type {Map<string, Promise<unknown>>} */
+const dangerousCallWriteQueues =
+  Reflect.get(globalThis, dangerousCallWriteQueuesKey) ?? new Map();
+Reflect.set(globalThis, dangerousCallWriteQueuesKey, dangerousCallWriteQueues);
+
+/**
+ * Run one locked RMW after earlier writes for the same state file. Probes
+ * have already completed before this function is called.
+ * @template T
+ * @param {string} path
+ * @param {() => Promise<T>} write
+ * @returns {Promise<T>}
+ */
+function enqueueDangerousCallWrite(path, write) {
+  const previous = dangerousCallWriteQueues.get(path) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(write);
+  dangerousCallWriteQueues.set(path, current);
+  const cleanup = () => {
+    if (dangerousCallWriteQueues.get(path) === current) {
+      dangerousCallWriteQueues.delete(path);
+    }
+  };
+  void current.then(cleanup, cleanup);
+  return current;
+}
 
 /**
  * Retain one fire-and-forget dangerous-call write until it settles. The
@@ -1292,6 +1331,17 @@ function redactDangerousCommandInner(
 export const DANGEROUS_RECENT_MAX = 20;
 
 /**
+ * Hard durable cap on the number of per-session records. The existing
+ * upsert order appends newest records at the end; overflow drops the
+ * oldest records and is counted in the document metadata. The preview/probe
+ * path uses bounded subsets so a hostile oversized file cannot fan out an
+ * unbounded number of PID child processes.
+ */
+export const DANGEROUS_CALL_MAX_RECORDS = 256;
+/** Plural compatibility alias for embedders that name the state file. */
+export const DANGEROUS_CALLS_MAX_RECORDS = DANGEROUS_CALL_MAX_RECORDS;
+
+/**
  * The decision vocabulary written by the permission gate. The module
  * itself stores ANY short string (it never interprets the label — export
  * this for the gate, footer rendering and tests so all three agree).
@@ -1364,18 +1414,96 @@ function isRecord(r) {
 }
 
 /**
- * Lock-free snapshot read of the raw records (the rename-based atomic
+ * Lock-free snapshot read of the raw document (the rename-based atomic
  * write in updateSettingsFile guarantees a consistent read). Malformed /
- * missing file → []. Never throws.
- * @returns {unknown[]}
+ * missing file → {}. Never throws.
+ * @returns {Record<string, any>}
  */
-function readRecords() {
+function readDocument() {
   try {
     const doc = JSON.parse(readFileSync(dangerousCallsStatePath(), "utf-8"));
-    return doc && Array.isArray(doc.records) ? doc.records : [];
+    return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
   } catch {
-    return [];
+    return {};
   }
+}
+
+/** Resolve a document's optional lower cap, clamped to the hard maximum. */
+function dangerousCallRecordCap(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
+    return DANGEROUS_CALL_MAX_RECORDS;
+  }
+  return Math.min(DANGEROUS_CALL_MAX_RECORDS, Math.max(1, Math.floor(value)));
+}
+
+/**
+ * Identity used to apply a pre-lock verdict only to the same record version.
+ * lastSeen changes on every mark; count also distinguishes same-millisecond
+ * concurrent writers. A changed record therefore retains its fresh state
+ * instead of receiving a stale recycled-pid verdict.
+ */
+function dangerousCallRecordKey(r) {
+  return JSON.stringify([r.sessionId, r.pid, r.firstSeen, r.lastSeen, r.count]);
+}
+
+/** Filter malformed rows and retain the newest suffix within the cap. */
+function capDangerousCallRecords(records, maxRecords) {
+  const valid = Array.isArray(records) ? records.filter(isRecord) : [];
+  const cap = dangerousCallRecordCap(maxRecords);
+  const dropped = Math.max(0, valid.length - cap);
+  return { records: valid.slice(dropped), dropped };
+}
+
+function emptyDangerousCallOverflow() {
+  return { droppedRecords: 0 };
+}
+
+function readDangerousCallOverflow(value) {
+  const out = emptyDangerousCallOverflow();
+  if (!value || typeof value !== "object") return out;
+  // droppedEntries is accepted as a compatibility spelling for early
+  // embedders; new writes use the record-specific name.
+  const n = value.droppedRecords ?? value.droppedEntries;
+  if (typeof n === "number" && Number.isFinite(n) && n > 0) {
+    out.droppedRecords = Math.floor(n);
+  }
+  return out;
+}
+
+/**
+ * Persist the durable record cap and cumulative overflow metadata. The
+ * caller has already reaped TTL/gone-owner rows; only cap evictions count
+ * as overflow. alreadyDropped covers rows evicted by the locked reaper's
+ * own cap pass before the new upsert.
+ */
+function normalizeDangerousCallDocument(
+  doc,
+  records,
+  maxRecords,
+  alreadyDropped = 0,
+) {
+  const source = doc && typeof doc === "object" ? doc : {};
+  const previous = readDangerousCallOverflow(source.overflowDetails);
+  if (source.overflow === true && previous.droppedRecords === 0) {
+    // Preserve an explicitly marked legacy overflow even if its detailed
+    // counter was lost in a hand-edited/corrupt document.
+    previous.droppedRecords = 1;
+  }
+  const capped = capDangerousCallRecords(records, maxRecords);
+  const current = {
+    droppedRecords:
+      (Number.isFinite(alreadyDropped) && alreadyDropped > 0
+        ? Math.floor(alreadyDropped)
+        : 0) + capped.dropped,
+  };
+  const total = {
+    droppedRecords: previous.droppedRecords + current.droppedRecords,
+  };
+  doc.records = capped.records;
+  doc.maxRecords = dangerousCallRecordCap(maxRecords);
+  doc.overflow = total.droppedRecords > 0 || source.overflow === true;
+  doc.overflowDetails = doc.overflow ? { ...total } : null;
+  return { currentOverflow: current, totalOverflow: total };
 }
 
 /**
@@ -1396,8 +1524,8 @@ export function isDangerousCallOwnerGone(r) {
 /**
  * Non-blocking twin of isDangerousCallOwnerGone: same dead-OR-recycled
  * rule with the non-blocking probe (child_process.spawn, shared memo +
- * in-flight dedup, see concurrency.mjs) — for the 1 Hz fleet path and the
- * locked reaper's async settle. Never rejects. A dead pid resolves true
+ * in-flight dedup, see concurrency.mjs) — for the 1 Hz fleet path and
+ * public async owner checks. Never rejects. A dead pid resolves true
  * WITHOUT any probe (liveness is synchronous and authoritative).
  * @param {DangerousCallRecord} r
  * @returns {Promise<boolean>}
@@ -1420,51 +1548,143 @@ function goneExpired(r, now) {
 }
 
 /**
+ * Select a bounded set of records for recycled-pid probes. Normally the
+ * durable cap already keeps this to one cap-sized pass. For a hostile
+ * oversized document, probe the newest live records (the only ones that
+ * can survive a cap after reaping) plus a bounded set of TTL-expired rows;
+ * the latter keeps the reaper's probe behavior useful without allowing a
+ * giant file to create a giant child-process fan-out.
+ */
+function dangerousCallProbeRecords(records, now) {
+  const valid = Array.isArray(records) ? records.filter(isRecord) : [];
+  if (valid.length <= DANGEROUS_CALL_MAX_RECORDS) return valid;
+  const live = [];
+  const expired = [];
+  for (const r of valid) (pastTtl(r, now) ? expired : live).push(r);
+  const selected = new Map();
+  for (const r of [
+    ...live.slice(-DANGEROUS_CALL_MAX_RECORDS),
+    ...expired.slice(-DANGEROUS_CALL_MAX_RECORDS),
+  ]) {
+    selected.set(dangerousCallRecordKey(r), r);
+  }
+  return [...selected.values()];
+}
+
+/** Compute owner-gone verdicts with one bounded synchronous batch pass. */
+function dangerousCallVerdictsSync(records, now = Date.now()) {
+  const selected = dangerousCallProbeRecords(records, now);
+  const alive = selected.map((r) => pidAlive(r.pid));
+  let recycled = [];
+  if (selected.length > 0) {
+    try {
+      recycled = pidStartedAfterBatch(
+        selected.map((r) => ({ pid: r.pid, sinceMs: Date.parse(r.lastSeen) })),
+      );
+    } catch {
+      // Unknown recycled-pid verdicts are retained fail-safe.
+    }
+  }
+  if (!Array.isArray(recycled)) recycled = [];
+  const verdicts = new Map();
+  for (let index = 0; index < selected.length; index++) {
+    verdicts.set(
+      dangerousCallRecordKey(selected[index]),
+      !alive[index] || recycled[index] === true,
+    );
+  }
+  return verdicts;
+}
+
+/** Async twin; all child probes finish before a caller takes the lock. */
+async function dangerousCallVerdictsAsync(records, now = Date.now()) {
+  const selected = dangerousCallProbeRecords(records, now);
+  const alive = selected.map((r) => pidAlive(r.pid));
+  let recycled = [];
+  if (selected.length > 0) {
+    try {
+      recycled = await pidStartedAfterBatchAsync(
+        selected.map((r) => ({ pid: r.pid, sinceMs: Date.parse(r.lastSeen) })),
+      );
+    } catch {
+      // Unknown recycled-pid verdicts are retained fail-safe.
+    }
+  }
+  if (!Array.isArray(recycled)) recycled = [];
+  const verdicts = new Map();
+  for (let index = 0; index < selected.length; index++) {
+    verdicts.set(
+      dangerousCallRecordKey(selected[index]),
+      !alive[index] || recycled[index] === true,
+    );
+  }
+  return verdicts;
+}
+
+/**
+ * Apply precomputed verdicts to a FRESH locked document. Only an identity
+ * match may consume a verdict; newly arrived or changed records are
+ * retained using cheap liveness/TTL checks. No child process is spawned in
+ * this function, so the settings lock is never held for probe fan-out.
+ */
+function reapDangerousCallsWithVerdicts(
+  records,
+  verdicts,
+  now = Date.now(),
+  maxRecords = DANGEROUS_CALL_MAX_RECORDS,
+) {
+  const kept = [];
+  if (!Array.isArray(records)) return { kept, droppedByCap: 0 };
+  for (const r of records) {
+    if (!isRecord(r)) continue;
+    if (pastTtl(r, now)) continue;
+    // Recheck cheap liveness under the lock even when the preprobe said
+    // alive. A verdict from the preview is used only for the same version.
+    const gone =
+      !pidAlive(r.pid) || verdicts.get(dangerousCallRecordKey(r)) === true;
+    if (gone && goneExpired(r, now)) continue;
+    kept.push(r);
+  }
+  // Reaping happens before cap eviction, so stale rows do not displace
+  // live records merely because they were oldest in the input document.
+  const capped = capDangerousCallRecords(kept, maxRecords);
+  return { kept: capped.records, droppedByCap: capped.dropped };
+}
+
+/**
  * Reap in ONE pass: drop malformed records, drop past-TTL records
  * (regardless of owner verdict — the bounded backstop), drop gone-owner
- * records past the dead grace. Never throws.
+ * records past the dead grace, and enforce the durable newest-record cap.
+ * Never throws.
  * @param {unknown} records
  * @param {number} [now]
  * @returns {Array<DangerousCallRecord>}
  */
 export function reapDangerousCalls(records, now = Date.now()) {
-  const kept = [];
-  if (!Array.isArray(records)) return kept;
-  for (const r of records) {
-    if (!isRecord(r)) continue;
-    if (pastTtl(r, now)) continue;
-    if (isDangerousCallOwnerGone(r) && goneExpired(r, now)) continue;
-    kept.push(r);
-  }
-  return kept;
+  const verdicts = dangerousCallVerdictsSync(records, now);
+  return reapDangerousCallsWithVerdicts(
+    records,
+    verdicts,
+    now,
+    DANGEROUS_CALL_MAX_RECORDS,
+  ).kept;
 }
 
 /**
  * Non-blocking twin of reapDangerousCalls (same kept-set semantics, async
- * probe — the 1 Hz fleet path). Settle every judgment in parallel: each
- * probe is bounded (memo / in-flight dedup / probe timeout), so this pass
- * costs at most one ps spawn per distinct owner per second and never
- * blocks the event loop. Never rejects.
+ * bounded batch probes — the 1 Hz fleet path). Never rejects.
  * @param {unknown} records
  * @param {number} [now]
  * @returns {Promise<Array<DangerousCallRecord>>}
  */
 export async function reapDangerousCallsAsync(records, now = Date.now()) {
-  const kept = [];
-  if (!Array.isArray(records)) return kept;
-  const judgments = await Promise.all(
-    records.map(async (r) => {
-      if (!isRecord(r)) return null;
-      if (pastTtl(r, now)) return null;
-      return { r, gone: await isDangerousCallOwnerGoneAsync(r) };
-    }),
-  );
-  for (const j of judgments) {
-    if (!j) continue;
-    if (j.gone && goneExpired(j.r, now)) continue;
-    kept.push(j.r);
-  }
-  return kept;
+  const verdicts = await dangerousCallVerdictsAsync(records, now);
+  return reapDangerousCallsWithVerdicts(
+    records,
+    verdicts,
+    now,
+    DANGEROUS_CALL_MAX_RECORDS,
+  ).kept;
 }
 
 /**
@@ -1532,7 +1752,7 @@ function redactDangerousDisplayCommand(rawCommand) {
  * retaining live records where possible. Never rejects: lock/write failure
  * is swallowed (the flagging is an affordance, never a gate).
  * @param {{sessionId: string | null | undefined, command: string, decision: string}} what
- * @returns {Promise<{ok: boolean}>}
+ * @returns {Promise<{ok: boolean, overflow?: boolean, overflowDetails?: {droppedRecords: number}}>}
  */
 export async function recordDangerousCall({ sessionId, command, decision }) {
   try {
@@ -1555,52 +1775,83 @@ export async function recordDangerousCall({ sessionId, command, decision }) {
     const rawCommand = typeof command === "string" ? command : "";
     const cmd = redactDangerousDisplayCommand(rawCommand);
     const dec = typeof decision === "string" ? decision.slice(0, 40) : "";
-    const res = await updateSettingsFile(
-      dangerousCallsStatePath(),
-      async (doc) => {
-        // Async reap under the lock: the recycled-pid probe is non-blocking
-        // (updateSettingsFile settles an async mutate while the lock is
-        // held, so the read-modify-write stays atomic).
-        const records = await reapDangerousCallsAsync(doc.records);
-        const prev = records.find((r) => r.sessionId === key);
-        const recent = [
-          ...(prev?.recent ?? []),
-          { command: cmd, decision: dec, at: iso },
-        ].slice(-DANGEROUS_RECENT_MAX);
-        const record = {
-          sessionId: key,
-          pid: process.pid,
-          count: (prev?.count ?? 0) + 1,
-          lastCommand: cmd,
-          lastDecision: dec,
-          firstSeen: prev?.firstSeen ?? iso,
-          lastSeen: iso,
-          recent,
-        };
-        doc.records = [...records.filter((r) => r.sessionId !== key), record];
-      },
-      // Machine state heals malformed JSON while retaining recoverable live
-      // dangerous-call records.
-      { repair: true },
+    const path = dangerousCallsStatePath();
+    // Probe a lock-free preview first. The locked mutate below re-reads the
+    // document and consumes verdicts only for identical record versions, so
+    // a concurrent writer's newer mark is never overwritten by this preview.
+    const preview = readDocument();
+    const verdicts = await dangerousCallVerdictsAsync(preview.records);
+    let currentOverflow = emptyDangerousCallOverflow();
+    const res = await enqueueDangerousCallWrite(path, () =>
+      updateSettingsFile(
+        path,
+        (doc) => {
+          const maxRecords = dangerousCallRecordCap(doc.maxRecords);
+          const reaped = reapDangerousCallsWithVerdicts(
+            doc.records,
+            verdicts,
+            Date.now(),
+            maxRecords,
+          );
+          const records = reaped.kept;
+          const prev = records.find((r) => r.sessionId === key);
+          const recent = [
+            ...(prev?.recent ?? []),
+            { command: cmd, decision: dec, at: iso },
+          ].slice(-DANGEROUS_RECENT_MAX);
+          const record = {
+            sessionId: key,
+            pid: process.pid,
+            count: (prev?.count ?? 0) + 1,
+            lastCommand: cmd,
+            lastDecision: dec,
+            firstSeen: prev?.firstSeen ?? iso,
+            lastSeen: iso,
+            recent,
+          };
+          const normalized = normalizeDangerousCallDocument(
+            doc,
+            [...records.filter((r) => r.sessionId !== key), record],
+            maxRecords,
+            reaped.droppedByCap,
+          );
+          currentOverflow = normalized.currentOverflow;
+        },
+        // Machine state heals malformed JSON while retaining recoverable live
+        // dangerous-call records.
+        { repair: true },
+      ),
     );
     // res.ok false = the lock/write failed: nothing was recorded.
-    return { ok: res.ok === true };
+    if (!res.ok) return { ok: false };
+    const result = { ok: true };
+    if (currentOverflow.droppedRecords > 0) {
+      result.overflow = true;
+      result.overflowDetails = { ...currentOverflow };
+    }
+    return result;
   } catch {
     return { ok: false };
   }
 }
 
 /**
- * Lock-free snapshot read of all live records (reaping applied; the sync
- * owner probe is memoized per (pid, lastSeen) for ~1 s — see
- * pidStartedAfter in concurrency.mjs). Malformed / missing file → [] until
- * a machine-state writer repairs it. Never throws. The footer's refresh
+ * Lock-free snapshot read of all live records (reaping applied; recycled-pid
+ * verdicts use the shared bounded batch probe). Malformed / missing file → []
+ * until a machine-state writer repairs it. Never throws. The footer's refresh
  * reads its own session's record from
  * here.
  * @returns {Array<DangerousCallRecord>}
  */
 export function listDangerousCalls() {
-  return reapDangerousCalls(readRecords());
+  const doc = readDocument();
+  const verdicts = dangerousCallVerdictsSync(doc.records);
+  return reapDangerousCallsWithVerdicts(
+    doc.records,
+    verdicts,
+    Date.now(),
+    dangerousCallRecordCap(doc.maxRecords),
+  ).kept;
 }
 
 /**
@@ -1610,7 +1861,14 @@ export function listDangerousCalls() {
  * @returns {Promise<Array<DangerousCallRecord>>}
  */
 export async function listDangerousCallsAsync() {
-  return reapDangerousCallsAsync(readRecords());
+  const doc = readDocument();
+  const verdicts = await dangerousCallVerdictsAsync(doc.records);
+  return reapDangerousCallsWithVerdicts(
+    doc.records,
+    verdicts,
+    Date.now(),
+    dangerousCallRecordCap(doc.maxRecords),
+  ).kept;
 }
 
 /**

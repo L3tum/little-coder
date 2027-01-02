@@ -7,6 +7,7 @@ import {
   assertOwner,
   releaseOwner,
   forceReleaseOwner,
+  updateWebUiBinding,
   registerMember,
   webUiStatePath,
   MAX_OWNER_AGE_MS,
@@ -197,6 +198,40 @@ describe("claimOwnerIfWinner (atomic single-file election)", () => {
 });
 
 describe("assertOwner / releaseOwner", () => {
+  it("publishes the actual bind without letting renewal or a foreign pid erase it", async () => {
+    writeState({
+      owner: {
+        pid: process.pid,
+        startedAt: 1,
+        claimedAt: "t",
+        renewedAt: Date.now(),
+      },
+      members: [],
+    });
+    await expect(
+      updateWebUiBinding(process.pid, "127.0.0.1", 34567),
+    ).resolves.toEqual({ ok: true, updated: true });
+    expect(readStateRaw().owner).toMatchObject({
+      host: "127.0.0.1",
+      port: 34567,
+    });
+    await assertOwner(process.pid, 1);
+    expect(readStateRaw().owner).toMatchObject({
+      host: "127.0.0.1",
+      port: 34567,
+    });
+
+    const foreign = await getDeadPid();
+    const before = readFileSync(webUiStatePath(), "utf8");
+    await expect(
+      updateWebUiBinding(foreign, "127.0.0.1", 34568),
+    ).resolves.toEqual({ ok: true, updated: false });
+    expect(readFileSync(webUiStatePath(), "utf8")).toBe(before);
+    await expect(
+      updateWebUiBinding(process.pid, "127.0.0.1", 0),
+    ).resolves.toMatchObject({ ok: false, reason: "bad-args" });
+  });
+
   it("keeps ownership and renews (bumps renewedAt) when I already own it", async () => {
     writeState({
       owner: { pid: process.pid, startedAt: 5, claimedAt: "t" },

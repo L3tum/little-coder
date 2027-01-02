@@ -77,7 +77,7 @@ export async function runLauncherUpdateCheck({ pkgJson, recordPhase }) {
   // Read once so the foreground comparison and background refresh see the
   // same snapshot. Both APIs are best-effort; a corrupt cache simply means no
   // notice for this launch.
-  let cachedUpdate = null;
+  let cachedUpdate;
   try {
     cachedUpdate = readCacheAllowStale();
   } catch {

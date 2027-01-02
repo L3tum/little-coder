@@ -34,7 +34,9 @@ import {
   DEFAULT_FLEET_POLL_MS,
 } from "./server.mjs";
 import {
+  getWebUiUrl,
   readWebUiPasswordHashCached,
+  readWebUiState,
   webUiStatePath,
 } from "../_shared/webui-state.mjs";
 import {
@@ -258,7 +260,7 @@ function postOpsRaw(
           data += c;
         });
         res.on("end", () => {
-          let parsed: unknown = null;
+          let parsed: unknown;
           try {
             parsed = JSON.parse(data);
           } catch {
@@ -389,6 +391,38 @@ describe("startWebUiServer", () => {
       ({ status, body } = await getJson(url));
       expect(status).toBe(200);
       expect(body).toEqual({ ok: true, ownerPid: 4242, owner: false });
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("persists and displays the actual ephemeral port for a port-0 owner", async () => {
+    process.env.WEBUI_PORT = "0";
+    writeState({
+      owner: { pid: process.pid, startedAt: 1, claimedAt: "t" },
+      members: [],
+    });
+    const handle = await startWebUiServer({
+      port: 0,
+      pollMs: 60_000,
+      ownerPid: process.pid,
+    });
+    try {
+      expect(handle.port).toBeGreaterThan(0);
+      expect(handle.host).toBe("127.0.0.1");
+      expect(readWebUiState()?.owner).toMatchObject({
+        pid: process.pid,
+        host: "127.0.0.1",
+        port: handle.port,
+      });
+      expect(getWebUiUrl()).toBe(`http://127.0.0.1:${handle.port}`);
+      const health = await fetch(`http://127.0.0.1:${handle.port}/health`);
+      expect(health.status).toBe(200);
+      await expect(health.json()).resolves.toMatchObject({
+        ok: true,
+        ownerPid: process.pid,
+        owner: true,
+      });
     } finally {
       handle.close();
     }

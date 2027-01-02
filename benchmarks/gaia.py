@@ -165,7 +165,10 @@ def _build_prompt(task: dict, attachment_dir: Path | None) -> str:
         "",
         "Output rule: end your final reply with a single line:",
         "  Answer: <value>",
-        "Do NOT append further prose after that line. Numbers should be plain digits without units unless the",
+        (
+            "Do NOT append further prose after that line. Numbers should be plain digits "
+            "without units unless the"
+        ),
         "question explicitly asks for them. Lists are comma-separated.",
     ]
     return "\n".join(parts)
@@ -508,7 +511,8 @@ def main():
         _rewrite_submission()
         marker = "PASS" if r.get("correct") else ("FAIL" if score_against_gold else "DONE")
         print(
-            f"    {marker}  ans={r['model_answer']!r}  in {r['elapsed_s']}s  ({r['turn_count']} turns, {r['n_tool_calls']} tool calls)"
+            f"    {marker}  ans={r['model_answer']!r}  in {r['elapsed_s']}s  "
+            f"({r['turn_count']} turns, {r['n_tool_calls']} tool calls)"
         )
 
     # Summary

@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -101,6 +101,60 @@ describe("WebUI server leaf boundaries", () => {
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("allowlists static filenames and contains every realpath", () => {
+    const dir = mkdtempSync(join(tmpdir(), "webui-static-security-"));
+    const outside = mkdtempSync(join(tmpdir(), "webui-static-outside-"));
+    try {
+      writeFileSync(join(dir, "index.html"), "<html>ok</html>");
+      writeFileSync(join(dir, "secret.js"), "do not expose");
+      writeFileSync(join(dir, "wf-history.js"), "history asset");
+      writeFileSync(join(outside, "outside.js"), "outside secret");
+      // app.js is an allowed public filename, but its target is outside the
+      // static root and must not be served through that symlink.
+      symlinkSync(join(outside, "outside.js"), join(dir, "app.js"));
+      const handler = staticLeaf.createStaticHandler(dir);
+      const request = (pathname: string) => {
+        const res = new EventEmitter() as ServerResponse;
+        const writeHead = vi.fn();
+        const end = vi.fn();
+        Object.assign(res, { writeHead, end });
+        handler(res, { headers: {} } as IncomingMessage, pathname);
+        return { writeHead, end };
+      };
+
+      const unknown = request("/secret.js");
+      expect(unknown.writeHead).toHaveBeenCalledWith(
+        404,
+        expect.objectContaining({ "Content-Type": "text/plain" }),
+      );
+      const escaped = request("/app.js");
+      expect(escaped.writeHead).toHaveBeenCalledWith(
+        403,
+        expect.objectContaining({ "Content-Type": "text/plain" }),
+      );
+      expect(escaped.end).toHaveBeenCalledWith("forbidden");
+      expect(escaped.end.mock.calls.flat().join("")).not.toContain(
+        "outside secret",
+      );
+
+      // A symlink whose realpath stays inside the root remains usable.
+      symlinkSync(join(dir, "index.html"), join(dir, "workflow.html"));
+      const inside = request("/workflow.html");
+      expect(inside.writeHead).toHaveBeenCalledWith(
+        200,
+        expect.objectContaining({ ETag: expect.any(String) }),
+      );
+      const history = request("/wf-history.js");
+      expect(history.writeHead).toHaveBeenCalledWith(
+        200,
+        expect.objectContaining({ ETag: expect.any(String) }),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 

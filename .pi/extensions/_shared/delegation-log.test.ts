@@ -3,17 +3,33 @@
  * sanitization, the run-state marker (0600, atomic, no-throw contract), and
  * the orphan scan (the crash-recovery signal).
  */
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import lockfile from "proper-lockfile";
+
+const fsReadSpy = vi.hoisted(() => vi.fn());
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    readFileSync: ((...args: unknown[]) => {
+      fsReadSpy(...args);
+      return (actual.readFileSync as (...args: unknown[]) => unknown)(...args);
+    }) as typeof actual.readFileSync,
+  };
+});
+
 import {
   CUSTOM_TYPE_DELEGATION,
   CUSTOM_TYPE_RUN_STATE,
   CUSTOM_TYPE_WORKFLOW_RUN_STATE,
   ORPHAN_RUNNING_MAX_AGE_MS,
   ORPHAN_SCAN_MTIME_SLACK_MS,
+  ORPHAN_INDEX_FILE,
+  ORPHAN_INDEX_MAX_ENTRIES,
+  ORPHAN_SCAN_MAX_STATE_READS,
   PHASE_FILE_PART_MAX_LEN,
   PHASE_OUTPUT_MAX_BYTES,
   capPhaseOutput,
@@ -60,6 +76,7 @@ import {
 
 let tmp: string;
 beforeEach(() => {
+  fsReadSpy.mockClear();
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lc-delegation-log-"));
 });
 afterEach(() => {
@@ -650,6 +667,195 @@ describe("orphanedRunningRuns / scanDelegations", () => {
     markRunIdsNotified(root, ["r-out"]);
     const orphans = scanDelegations(root, NOW);
     expect(orphans.map((o) => o.runId)).toEqual(["r-in"]);
+  });
+
+  it("indexes unchanged terminal and notified markers instead of rereading them", () => {
+    const root = path.join(tmp, "root");
+    const terminal = writeMarker(
+      root,
+      "s1",
+      "r-terminal",
+      new Date(NOW - 25 * h).toISOString(),
+      "ok",
+    );
+    const running = writeMarker(
+      root,
+      "s1",
+      "r-notified",
+      new Date(NOW - 25 * h).toISOString(),
+    );
+    ageFileTo(terminal, 10 * 24 * h);
+    ageFileTo(running, 10 * 24 * h);
+    markRunIdsNotified(root, ["r-notified"]);
+
+    expect(scanDelegations(root, NOW)).toEqual([]);
+    const indexPath = path.join(root, ORPHAN_INDEX_FILE);
+    expect(fs.existsSync(indexPath)).toBe(true);
+
+    fsReadSpy.mockClear();
+    expect(scanDelegations(root, NOW)).toEqual([]);
+    expect(fsReadSpy).toHaveBeenCalled();
+    const stateReads = fsReadSpy.mock.calls.filter(([file]) =>
+      String(file).endsWith("state.json"),
+    );
+    expect(stateReads).toHaveLength(0);
+  });
+
+  it("uses write-time index entries without mistaking crafted generated names", () => {
+    const root = path.join(tmp, "root");
+    const scanNow = Date.now() + 40 * 24 * h;
+    const runId = `${scanNow}-abcdef`;
+    writeRunState(path.join(root, "s1"), runId, {
+      runId,
+      command: "deep-plan",
+      prompt: "p",
+      cwd: "/",
+      status: "running",
+      startedAt: new Date(scanNow - 25 * h).toISOString(),
+      updatedAt: new Date(scanNow - 25 * h).toISOString(),
+    });
+    markRunIdsNotified(root, [runId]);
+
+    fsReadSpy.mockClear();
+    expect(scanDelegations(root, scanNow)).toEqual([]);
+    expect(
+      fsReadSpy.mock.calls.filter(([file]) =>
+        String(file).endsWith("state.json"),
+      ),
+    ).toHaveLength(0);
+
+    const craftedDir = `${scanNow}-123456`;
+    const craftedPath = writeMarker(
+      root,
+      "s1",
+      craftedDir,
+      new Date(scanNow - 25 * h).toISOString(),
+    );
+    const crafted = JSON.parse(
+      fs.readFileSync(craftedPath, "utf8"),
+    ) as RunState;
+    crafted.runId = "r-crafted-raw";
+    fs.writeFileSync(craftedPath, JSON.stringify(crafted));
+    markRunIdsNotified(root, [craftedDir]);
+
+    fsReadSpy.mockClear();
+    expect(scanDelegations(root, scanNow).map((run) => run.runId)).toEqual([
+      "r-crafted-raw",
+    ]);
+    expect(
+      fsReadSpy.mock.calls.filter(([file]) =>
+        String(file).endsWith("state.json"),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("invalidates an indexed marker when its file identity changes", () => {
+    const root = path.join(tmp, "root");
+    const statePath = writeMarker(
+      root,
+      "s1",
+      "r-changing",
+      new Date(NOW - 25 * h).toISOString(),
+      "ok",
+    );
+    ageFileTo(statePath, 10 * 24 * h);
+    expect(scanDelegations(root, NOW)).toEqual([]);
+
+    writeMarker(
+      root,
+      "s1",
+      "r-changing",
+      new Date(NOW - 25 * h).toISOString(),
+      "running",
+    );
+    ageFileTo(statePath, 10 * 24 * h);
+    expect(scanDelegations(root, NOW).map((run) => run.runId)).toEqual([
+      "r-changing",
+    ]);
+  });
+
+  it("keeps the persistent orphan index bounded", () => {
+    const root = path.join(tmp, "root");
+    fs.mkdirSync(root, { recursive: true });
+    const rows = Array.from(
+      { length: ORPHAN_INDEX_MAX_ENTRIES + 5 },
+      (_, i) => ({
+        path: `old/session-${i}`,
+        runId: `old-${i}`,
+        status: "terminal",
+        notified: false,
+        mtimeMs: 1,
+        size: 1,
+        ino: i + 1,
+        ctimeMs: 1,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(root, ORPHAN_INDEX_FILE),
+      JSON.stringify({ version: 1, entries: rows }),
+    );
+    writeMarker(root, "s1", "r-new", new Date(NOW).toISOString(), "ok");
+    scanDelegations(root, NOW);
+    const saved = JSON.parse(
+      fs.readFileSync(path.join(root, ORPHAN_INDEX_FILE), "utf8"),
+    ) as { entries: unknown[] };
+    expect(saved.entries.length).toBeLessThanOrEqual(ORPHAN_INDEX_MAX_ENTRIES);
+  });
+
+  it("bounds cold state reads and resumes the remaining markers", () => {
+    const root = path.join(tmp, "root");
+    const scanNow = Date.now() + 40 * 24 * h;
+    const total = ORPHAN_SCAN_MAX_STATE_READS + 2;
+    for (let i = 0; i < total; i++) {
+      writeMarker(
+        root,
+        "s1",
+        `r-${String(i).padStart(4, "0")}`,
+        new Date(scanNow - 25 * h).toISOString(),
+        "ok",
+      );
+    }
+
+    fsReadSpy.mockClear();
+    expect(scanDelegations(root, scanNow)).toEqual([]);
+    const firstReads = fsReadSpy.mock.calls.filter(([file]) =>
+      String(file).endsWith("state.json"),
+    ).length;
+    expect(firstReads).toBe(ORPHAN_SCAN_MAX_STATE_READS);
+
+    fsReadSpy.mockClear();
+    expect(scanDelegations(root, scanNow)).toEqual([]);
+    const secondReads = fsReadSpy.mock.calls.filter(([file]) =>
+      String(file).endsWith("state.json"),
+    ).length;
+    expect(secondReads).toBe(2);
+
+    fsReadSpy.mockClear();
+    expect(scanDelegations(root, scanNow)).toEqual([]);
+    expect(
+      fsReadSpy.mock.calls.filter(([file]) =>
+        String(file).endsWith("state.json"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("does not confuse a crafted directory name with its raw run id", () => {
+    const root = path.join(tmp, "root");
+    const statePath = writeMarker(
+      root,
+      "s1",
+      "crafted.dir",
+      new Date(NOW - 25 * h).toISOString(),
+    );
+    const state = JSON.parse(fs.readFileSync(statePath, "utf8")) as RunState;
+    state.runId = "r-raw";
+    fs.writeFileSync(statePath, JSON.stringify(state));
+    ageFileTo(statePath, 10 * 24 * h);
+    markRunIdsNotified(root, ["crafted.dir"]);
+
+    expect(scanDelegations(root, NOW).map((run) => run.runId)).toEqual([
+      "r-raw",
+    ]);
   });
 });
 

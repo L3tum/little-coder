@@ -83,6 +83,25 @@ const REGISTRY_META_URL =
   "https://registry.npmjs.org/@plannotator%2fpi-extension";
 export const MANIFEST_FILE = "UPSTREAM-SHA256SUMS";
 
+/**
+ * @typedef {object} RefreshConflict
+ * @property {string} path
+ * @property {string} reason
+ * @typedef {object} RefreshPlan
+ * @property {string[]} writes
+ * @property {string[]} deletes
+ * @property {RefreshConflict[]} conflicts
+ * @property {number} unchanged
+ * @typedef {object} RefreshPlanInput
+ * @property {string[]} writes
+ * @property {string[]} deletes
+ * @property {RefreshConflict[]} [conflicts]
+ * @property {number} [unchanged]
+ * @typedef {object} RefreshResult
+ * @property {RefreshPlan} plan
+ * @property {{ written: number, deleted: number } | null} applied
+ */
+
 /** Default vendor root: <repo>/vendor/plannotator (relative to this script). */
 export function defaultVendorDir() {
   return join(
@@ -93,13 +112,16 @@ export function defaultVendorDir() {
   );
 }
 
+/** @param {string} path @returns {string} */
 export function sha256File(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
 /** Relative paths of every regular file under dir, sorted; skips node_modules,
  *  dot-directories, and the manifest itself (all vendor-local, never upstream). */
+/** @param {string} dir @param {string} [prefix] @returns {string[]} */
 export function listFiles(dir, prefix = "") {
+  /** @type {string[]} */
   const out = [];
   for (const name of readdirSync(dir)) {
     const abs = join(dir, name);
@@ -116,6 +138,7 @@ export function listFiles(dir, prefix = "") {
   return out.sort();
 }
 
+/** @param {string} path @returns {import("node:fs").Stats | null} */
 function vendorLstatOrNull(path) {
   try {
     return lstatSync(path);
@@ -133,6 +156,7 @@ function vendorLstatOrNull(path) {
  * not be able to point at ~/.ssh/authorized_keys. Throws on anything unsafe.
  * Symlinked targets and ancestors are rejected as well as lexical escapes.
  */
+/** @param {string} rel @param {string | null} [baseDir] @param {string} [what] @returns {string} */
 export function assertSafeVendorRelPath(
   rel,
   baseDir = null,
@@ -209,7 +233,9 @@ export function assertSafeVendorRelPath(
  * partially-trusted map back, because planRefresh reads AND (with --force)
  * deletes everything it contains.
  */
+/** @param {string} text @param {string | null} [vendorDir] @returns {Map<string, string>} */
 export function parseManifest(text, vendorDir = null) {
+  /** @type {Map<string, string>} */
   const map = new Map();
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
@@ -224,6 +250,7 @@ export function parseManifest(text, vendorDir = null) {
   return map;
 }
 
+/** @param {Map<string, string>} map @returns {string} */
 export function renderManifest(map) {
   const header =
     "# SHA-256 manifest of the PRISTINE upstream @plannotator/pi-extension\n" +
@@ -250,7 +277,7 @@ export function renderManifest(map) {
  * @param {string} vendorDir
  * @param {string} newRoot unpacked new upstream package root
  * @param {{force?: boolean}} [opts]
- * @returns {{writes: string[], deletes: string[], conflicts: {path: string, reason: string}[], unchanged: number}}
+ * @returns {RefreshPlan}
  */
 export function planRefresh(vendorDir, newRoot, { force = false } = {}) {
   assertNoSymlinks(newRoot, "upstream root");
@@ -268,8 +295,11 @@ export function planRefresh(vendorDir, newRoot, { force = false } = {}) {
   const newFiles = listFiles(newRoot);
   const newSet = new Set(newFiles);
 
+  /** @type {string[]} */
   const writes = [];
+  /** @type {string[]} */
   const deletes = [];
+  /** @type {RefreshConflict[]} */
   const conflicts = [];
   let unchanged = 0;
 
@@ -321,6 +351,7 @@ export function planRefresh(vendorDir, newRoot, { force = false } = {}) {
   return { writes, deletes, conflicts, unchanged };
 }
 
+/** @param {string} newRoot @param {string} rel @returns {{ buf: Buffer, mode: number }} */
 function readUpstreamFile(newRoot, rel) {
   assertNoSymlinks(newRoot, "upstream root");
   const source = join(newRoot, rel);
@@ -331,6 +362,7 @@ function readUpstreamFile(newRoot, rel) {
   return { buf: readFileSync(source), mode: st.mode & 0o777 };
 }
 
+/** @param {string} vendorDir @param {string} rel */
 function removeVendorFile(vendorDir, rel) {
   assertSafeVendorRelPath(rel, vendorDir, "plan entry");
   const dest = join(vendorDir, rel);
@@ -359,6 +391,7 @@ function removeVendorFile(vendorDir, rel) {
  * against the vendor dir right before the write/delete (a hand-built or
  * tampered plan cannot turn this function into an outside-the-tree rm).
  */
+/** @param {string} vendorDir @param {string} newRoot @param {RefreshPlanInput} plan @returns {{ written: number, deleted: number }} */
 export function applyRefresh(vendorDir, newRoot, plan) {
   // Preflight the complete hand-built plan before the first mutation. Each
   // path is checked again immediately before its own write or delete.
@@ -387,7 +420,10 @@ export function applyRefresh(vendorDir, newRoot, plan) {
  * Full offline refresh: plan, refuse on conflicts (unless force), apply, and
  * write the fresh manifest for the new upstream.
  *
- * @returns {{plan: object, applied: {written: number, deleted: number}|null}}
+ * @param {string} vendorDir
+ * @param {string} newRoot
+ * @param {{force?: boolean}} [opts]
+ * @returns {RefreshResult}
  */
 export function refreshFromUnpacked(
   vendorDir,
@@ -399,6 +435,7 @@ export function refreshFromUnpacked(
     return { plan, applied: null };
   }
   const applied = applyRefresh(vendorDir, newRoot, plan);
+  /** @type {Map<string, string>} */
   const manifest = new Map();
   for (const rel of listFiles(newRoot))
     manifest.set(rel, sha256File(join(newRoot, rel)));
@@ -435,6 +472,7 @@ export async function latestVersion() {
   return meta["dist-tags"].latest;
 }
 
+/** @param {string} tgzPath @param {string} integrity @returns {true} */
 export function verifyIntegrity(tgzPath, integrity) {
   if (!integrity || !integrity.startsWith("sha512-")) {
     throw new Error(`unsupported integrity value: ${integrity}`);
@@ -451,6 +489,7 @@ export function verifyIntegrity(tgzPath, integrity) {
   return true;
 }
 
+/** @param {string} url @param {string} destPath @returns {Promise<number>} */
 export async function download(url, destPath) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`download failed: HTTP ${res.status} ${url}`);
@@ -467,7 +506,9 @@ export async function download(url, destPath) {
  *  (npm records symlink/hardlink members as their target file at pack time);
  *  a symlink member would otherwise survive unpacking, be followed by
  *  listFiles/cpSync, and import FOREIGN file contents into vendor/. */
+/** @param {string} tgzPath */
 function guardTarballMembers(tgzPath) {
+  /** @param {string} flag @returns {string} */
   const list = (flag) => {
     try {
       return execFileSync("tar", [flag, tgzPath], {
@@ -501,6 +542,7 @@ function guardTarballMembers(tgzPath) {
 /** Post-extraction belt: walk an unpacked tree and abort on ANY symlink
  *  (lstat semantics — dangling links count). Catches symlink members even
  *  if a listing-based pre-check were ever bypassed. */
+/** @param {string} dir @param {string} [what] */
 export function assertNoSymlinks(dir, what = "unpacked archive") {
   for (const ent of readdirSync(dir, { withFileTypes: true })) {
     const abs = join(dir, ent.name);
@@ -514,6 +556,7 @@ export function assertNoSymlinks(dir, what = "unpacked archive") {
 }
 
 /** npm tarballs unpack to `<dest>/package/`. Returns that dir. */
+/** @param {string} tgzPath @param {string} destDir @returns {string} */
 export function unpackTarball(tgzPath, destDir) {
   guardTarballMembers(tgzPath); // refuse flagged archives BEFORE extraction
   mkdirSync(destDir, { recursive: true });
@@ -526,6 +569,7 @@ export function unpackTarball(tgzPath, destDir) {
   return root;
 }
 
+/** @param {string} vendorDir @returns {string} */
 export function vendoredVersion(vendorDir) {
   try {
     return JSON.parse(readFileSync(join(vendorDir, "package.json"), "utf8"))
@@ -535,6 +579,7 @@ export function vendoredVersion(vendorDir) {
   }
 }
 
+/** @param {string} pkgRoot @returns {Record<string, string>} */
 function upstreamDeps(pkgRoot) {
   const pkg = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8"));
   return {
@@ -543,7 +588,9 @@ function upstreamDeps(pkgRoot) {
   };
 }
 
+/** @param {Record<string, string>} before @param {Record<string, string>} after @returns {string[]} */
 function diffDeps(before, after) {
+  /** @type {string[]} */
   const lines = [];
   for (const [name, range] of Object.entries(after)) {
     if (!(name in before)) lines.push(`  + ${name}@${range}`);
@@ -583,9 +630,11 @@ export function getVendorPatches(vendorDir) {
   return out;
 }
 
+/** @param {string[]} argv @returns {Promise<number>} */
 async function main(argv) {
   const args = argv.slice(2);
   const flags = new Set(args.filter((a) => a.startsWith("--")));
+  /** @param {string} name @returns {string | undefined} */
   const flagValue = (name) => {
     const i = args.indexOf(name);
     return i >= 0 ? args[i + 1] : undefined;
@@ -703,6 +752,7 @@ async function main(argv) {
 
 // --dry-run support: wrap refreshFromUnpacked so the plan prints and nothing
 // is written. (Kept out of main() to keep the flow readable.)
+/** @param {string[]} argv @returns {Promise<number>} */
 async function mainWithDryRun(argv) {
   const args = argv.slice(2);
   if (!args.includes("--dry-run")) return main(argv);

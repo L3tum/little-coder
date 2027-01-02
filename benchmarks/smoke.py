@@ -44,7 +44,8 @@ def main():
             print(f"    -> {preview}")
         print()
         print(
-            f"=== meta: turns={r.turn_count}, compactions={r.compaction_events}, ended={r.agent_ended}"
+            f"=== meta: turns={r.turn_count}, compactions={r.compaction_events}, "
+            f"ended={r.agent_ended}"
         )
 
 

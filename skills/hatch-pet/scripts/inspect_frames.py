@@ -129,11 +129,13 @@ def inspect_state(
     if args.require_components and method and method != "components":
         if method == "stable-slots" and args.allow_stable_slots:
             row_warnings.append(
-                f"{state} used extraction method stable-slots; confirm motion playback remains stable and unclipped"
+                f"{state} used extraction method stable-slots; "
+                f"confirm motion playback remains stable and unclipped"
             )
         else:
             row_errors.append(
-                f"{state} used extraction method {method}; regenerate the row or inspect slot slicing"
+                f"{state} used extraction method {method}; "
+                f"regenerate the row or inspect slot slicing"
             )
     elif method and method != "components":
         row_warnings.append(
@@ -166,7 +168,8 @@ def inspect_state(
 
         if frame.size != (CELL_WIDTH, CELL_HEIGHT):
             row_errors.append(
-                f"{state} frame {index:02d} is {frame.width}x{frame.height}; expected {CELL_WIDTH}x{CELL_HEIGHT}"
+                f"{state} frame {index:02d} is {frame.width}x{frame.height}; "
+                f"expected {CELL_WIDTH}x{CELL_HEIGHT}"
             )
         if nontransparent < args.min_used_pixels:
             row_errors.append(
@@ -174,11 +177,13 @@ def inspect_state(
             )
         if edge_pixels > args.edge_pixel_threshold:
             row_warnings.append(
-                f"{state} frame {index:02d} has {edge_pixels} non-transparent pixels near the cell edge"
+                f"{state} frame {index:02d} has {edge_pixels} "
+                f"non-transparent pixels near the cell edge"
             )
         if chroma_adjacent_pixels > args.chroma_adjacent_pixel_threshold:
             row_errors.append(
-                f"{state} frame {index:02d} has {chroma_adjacent_pixels} non-transparent pixels close to the chroma key"
+                f"{state} frame {index:02d} has {chroma_adjacent_pixels} "
+                f"non-transparent pixels close to the chroma key"
             )
 
     if areas:
@@ -186,11 +191,13 @@ def inspect_state(
         for index, area in enumerate(areas[:expected_count]):
             if row_median > 0 and area < row_median * args.small_outlier_ratio:
                 row_warnings.append(
-                    f"{state} frame {index:02d} is much smaller than the row median ({area} vs {row_median:.0f})"
+                    f"{state} frame {index:02d} is much smaller than the row median "
+                    f"({area} vs {row_median:.0f})"
                 )
             if row_median > 0 and area > row_median * args.large_outlier_ratio:
                 row_warnings.append(
-                    f"{state} frame {index:02d} is much larger than the row median ({area} vs {row_median:.0f})"
+                    f"{state} frame {index:02d} is much larger than the row median "
+                    f"({area} vs {row_median:.0f})"
                 )
 
     return {
@@ -224,7 +231,10 @@ def main() -> None:
     parser.add_argument(
         "--allow-stable-slots",
         action="store_true",
-        help="Permit explicitly chosen stable-slots extraction while still warning for visual review.",
+        help=(
+            "Permit explicitly chosen stable-slots extraction while still warning "
+            "for visual review."
+        ),
     )
     args = parser.parse_args()
 

@@ -13,12 +13,15 @@ import {
   setProcessSlotId,
 } from "../_shared/concurrency.mjs";
 import { existsSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import {
   clearPendingPrompt,
   lostPendingPromptsAsync,
   recordPendingPrompt,
+  PENDING_PROMPT_MAX_ENTRIES,
+  PENDING_PROMPT_TTL_MS,
+  type PendingPromptEntry,
 } from "../_shared/pending-prompt-outbox.mjs";
 import { humanWaitActiveFor } from "../_shared/human-wait.mjs";
 import { isSubagentProcess } from "../_shared/subagent-process.ts";
@@ -153,6 +156,101 @@ export default function (pi: ExtensionAPI) {
   };
   const heldSlots: HeldSlot[] = [];
 
+  // Request metadata is kept only as a same-process write-through aid. The
+  // durable outbox tombstones are authoritative after a process restart.
+  const outboxRequestMetadata = new Map<string, PendingPromptEntry>();
+  const persistedRecoveryTombstones = new Map<string, PendingPromptEntry>();
+  const FALLBACK_TOMBSTONE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const FALLBACK_TOMBSTONE_CAP = 2000;
+
+  function recoveryRequestKey(entry: PendingPromptEntry): string {
+    return JSON.stringify([
+      entry.sessionFile ?? "",
+      entry.requestId || entry.id,
+    ]);
+  }
+
+  function isPersistedRecoveryEntry(entry: PendingPromptEntry): boolean {
+    return entry.persisted === true || typeof entry.persistedAt === "string";
+  }
+
+  function pruneRecoveryLedger(ledger: Map<string, PendingPromptEntry>): void {
+    const ttl = Number.isFinite(PENDING_PROMPT_TTL_MS)
+      ? PENDING_PROMPT_TTL_MS
+      : FALLBACK_TOMBSTONE_TTL_MS;
+    const cap = Number.isFinite(PENDING_PROMPT_MAX_ENTRIES)
+      ? Math.max(0, Math.floor(PENDING_PROMPT_MAX_ENTRIES))
+      : FALLBACK_TOMBSTONE_CAP;
+    const now = Date.now();
+    for (const [key, entry] of ledger) {
+      const persistedAt = Date.parse(entry.persistedAt ?? "");
+      const submittedAt = Date.parse(entry.submittedAt);
+      const at = Number.isFinite(persistedAt) ? persistedAt : submittedAt;
+      if (Number.isFinite(at) && now - at > ttl) ledger.delete(key);
+    }
+    while (ledger.size > cap) {
+      const oldest = ledger.keys().next().value;
+      if (oldest === undefined) break;
+      ledger.delete(oldest);
+    }
+  }
+
+  function registerOutboxRequest(
+    id: string,
+    prompt: string,
+    sessionFile: string | null,
+    requestId: string,
+  ): void {
+    outboxRequestMetadata.set(id, {
+      id,
+      pid: process.pid,
+      prompt,
+      sessionFile,
+      submittedAt: new Date().toISOString(),
+      requestId,
+      promptHash: sessionTextKey(prompt),
+    });
+    pruneRecoveryLedger(outboxRequestMetadata);
+  }
+
+  function rememberPersistedRecoveryEntry(entry: PendingPromptEntry): void {
+    const key = recoveryRequestKey(entry);
+    const existing = persistedRecoveryTombstones.get(key);
+    const persistedAt =
+      entry.persistedAt ?? existing?.persistedAt ?? new Date().toISOString();
+    const promptHash =
+      entry.promptHash ?? existing?.promptHash ?? sessionTextKey(entry.prompt);
+    persistedRecoveryTombstones.delete(key);
+    persistedRecoveryTombstones.set(key, {
+      ...existing,
+      ...entry,
+      // Only identity + hash are needed for occurrence reservation. Do not
+      // retain a second full-payload copy for every session in this process.
+      prompt: "",
+      promptHash,
+      persisted: true,
+      persistedAt,
+    });
+    pruneRecoveryLedger(persistedRecoveryTombstones);
+  }
+
+  /** Clear an outbox entry and update the same-process recovery write-through. */
+  function clearOutboxRequest(
+    id: string,
+    persisted = false,
+    entry?: PendingPromptEntry,
+  ): Promise<void> {
+    const request = entry ?? outboxRequestMetadata.get(id);
+    if (persisted && request) rememberPersistedRecoveryEntry(request);
+    outboxRequestMetadata.delete(id);
+    // Keep the one-argument call shape for cancellation/editor restore. The
+    // persisted form is the durable occurrence-ledger transition.
+    const result = persisted
+      ? clearPendingPrompt(id, { persisted: true })
+      : clearPendingPrompt(id);
+    return Promise.resolve(result);
+  }
+
   /**
    * The current session's JSONL file path (the pending-prompt outbox
    * matcher: only the process reopening THIS file recovers its entries).
@@ -215,9 +313,14 @@ export default function (pi: ExtensionAPI) {
 
   /** The most recent handler ctx — the idle sweep has no event ctx. */
   let lastCtx: ExtensionContext | undefined;
+  let sessionLifecycleActive = true;
 
   const sleep = (ms: number): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, ms));
+
+  function newPendingPromptRequestId(): string {
+    return randomBytes(8).toString("hex");
+  }
 
   async function tryReleaseSlot(slotId: string): Promise<boolean> {
     return (await releaseSlot(slotId)) !== false;
@@ -295,14 +398,13 @@ export default function (pi: ExtensionAPI) {
           // persisted, so a recovery dedupe would drop it anyway) — clear
           // the record to keep "every outboxId is explicitly cleared on
           // every no-settle path" total; the TTL reaper is the backstop.
-          if (held.outboxId) void clearPendingPrompt(held.outboxId);
+          if (held.outboxId) void clearOutboxRequest(held.outboxId, true);
           await releaseHeldSlot(held.slotId);
-          if (ui?.hasUI) {
-            ui.ui.notify(
-              "Concurrency: freed a slot whose run never settled (held > 10 min) — pool capacity restored.",
-              "info",
-            );
-          }
+          notifySafe(
+            ui,
+            "Concurrency: freed a slot whose run never settled (held > 10 min) — pool capacity restored.",
+            "info",
+          );
         }
       }
       // Input-gate handoffs that were never adopted: a delivered queued
@@ -313,14 +415,13 @@ export default function (pi: ExtensionAPI) {
         const q = queuedPrompts[i];
         if (q.slotId !== null && now - q.slotAt > DEFAULT_MAX_WAIT_MS) {
           queuedPrompts.splice(i, 1);
-          if (q.outboxId) void clearPendingPrompt(q.outboxId);
+          if (q.outboxId) void clearOutboxRequest(q.outboxId);
           await releaseHeldSlot(q.slotId);
-          if (ui?.hasUI) {
-            ui.ui.notify(
-              "Concurrency: freed a slot for a queued prompt that never started (held > 10 min) — pool capacity restored.",
-              "info",
-            );
-          }
+          notifySafe(
+            ui,
+            "Concurrency: freed a slot for a queued prompt that never started (held > 10 min) — pool capacity restored.",
+            "info",
+          );
         }
       }
       await drainFailedReleases();
@@ -332,11 +433,23 @@ export default function (pi: ExtensionAPI) {
   // An idle TUI that is never prompted again would otherwise hold a leaked
   // slot until process death — sweep on a timer too. Unref'd: never keeps
   // the process alive; when nothing is held the sweep is a no-op scan.
-  const staleSweepTimer = setInterval(
-    () => void staleSweep(),
-    STALE_SWEEP_INTERVAL_MS,
-  );
-  staleSweepTimer.unref?.();
+  // The timer is restartable because /new emits session_shutdown followed by
+  // session_start in the same extension process.
+  let staleSweepTimer: ReturnType<typeof setInterval> | undefined;
+  function startStaleSweep(): void {
+    if (!sessionLifecycleActive || staleSweepTimer) return;
+    staleSweepTimer = setInterval(
+      () => void staleSweep().catch(() => {}),
+      STALE_SWEEP_INTERVAL_MS,
+    );
+    staleSweepTimer.unref?.();
+  }
+  function stopStaleSweep(): void {
+    if (!staleSweepTimer) return;
+    clearInterval(staleSweepTimer);
+    staleSweepTimer = undefined;
+  }
+  startStaleSweep();
 
   /**
    * The shared "queued, waiting for a free slot" notice (throttled by
@@ -351,7 +464,7 @@ export default function (pi: ExtensionAPI) {
   function queueWaitNotice(ctx: ExtensionContext) {
     let warned = false;
     return (count: number, max: number): void => {
-      if (!ctx.hasUI) return;
+      if (contextUIState(ctx) !== "yes") return;
       // "Esc to cancel" is TRUE only where the wait is abortable: the
       // little-coder pi patch exposes the pending-prompt signal as
       // ctx.signal (npm pi). On runtimes without the patch (Pi-Bolt) the
@@ -360,9 +473,9 @@ export default function (pi: ExtensionAPI) {
       // as the delayed native abort once the run starts).
       const cancelHint = ctx.signal ? " — Esc to cancel" : "";
       const line = `Max concurrency (${max}) reached — queued, waiting for a free slot (${count}/${max} running)${cancelHint}`;
-      ctx.ui.notify(line, warned ? "info" : "warning");
+      notifySafe(ctx, line, warned ? "info" : "warning");
       warned = true;
-      ctx.ui.setWorkingMessage(line);
+      setWorkingMessageSafe(ctx, line);
     };
   }
 
@@ -374,8 +487,108 @@ export default function (pi: ExtensionAPI) {
    * line for the whole run, and after a user-wait re-acquire it would stay
    * visible mid-stream — so every acquire resolution clears it.
    */
+  function contextUIState(
+    ctx: ExtensionContext | undefined,
+  ): "yes" | "no" | "unknown" {
+    try {
+      return ctx?.hasUI ? "yes" : "no";
+    } catch {
+      return "unknown";
+    }
+  }
+
+  function setWorkingMessageSafe(
+    ctx: ExtensionContext | undefined,
+    message: string | undefined,
+  ): void {
+    try {
+      if (contextUIState(ctx) === "yes") ctx!.ui.setWorkingMessage(message);
+    } catch {
+      // A stale extension context must not prevent slot/outbox rollback.
+    }
+  }
+
+  function clearWorkingMessageSafe(ctx: ExtensionContext | undefined): void {
+    setWorkingMessageSafe(ctx, undefined);
+  }
+
+  function notifySafe(
+    ctx: ExtensionContext | undefined,
+    message: string,
+    level: "info" | "warning" | "error",
+  ): void {
+    try {
+      if (contextUIState(ctx) === "yes") ctx!.ui.notify(message, level);
+    } catch {
+      // Notifications are best-effort, including during session teardown.
+    }
+  }
+
+  function notifyPendingPromptOverflow(
+    ctx: ExtensionContext | undefined,
+    rec: {
+      ok: boolean;
+      overflowDetails?: {
+        droppedEntries: number;
+        truncatedPrompts: number;
+        droppedBytes: number;
+      };
+    },
+  ): void {
+    if (!rec.ok || !rec.overflowDetails) return;
+    const dropped = rec.overflowDetails.droppedEntries;
+    const truncated = rec.overflowDetails.truncatedPrompts;
+    if (dropped === 0 && truncated === 0) return;
+    notifySafe(
+      ctx,
+      `Concurrency: pending-prompt outbox overflow — ${dropped} older prompt(s) dropped, ${truncated} prompt payload(s) truncated.`,
+      "warning",
+    );
+  }
+
+  function restoreEditorSafe(
+    ctx: ExtensionContext | undefined,
+    text: string,
+    message: string,
+  ): boolean {
+    if (contextUIState(ctx) !== "yes") return false;
+    try {
+      ctx!.ui.setEditorText(text);
+    } catch {
+      return false;
+    }
+    notifySafe(ctx, message, "warning");
+    return true;
+  }
+
+  function restoreQueuedEditor(entry: QueuedPrompt, message: string): boolean {
+    // RPC/no-UI contexts must not cause text to be written into an
+    // unrelated TUI context left in lastCtx.
+    if (contextUIState(entry.ctx) === "no") return false;
+    if (restoreEditorSafe(entry.ctx, entry.text, message)) return true;
+    // The originating context can be stale after /new or a session reload.
+    // A live context is a safe fallback; if none exists, retain the durable
+    // outbox entry instead of discarding the only copy of the text.
+    if (lastCtx && lastCtx !== entry.ctx) {
+      return restoreEditorSafe(lastCtx, entry.text, message);
+    }
+    return false;
+  }
+
+  async function releaseEntrySlot(entry: QueuedPrompt): Promise<void> {
+    const slotId = entry.slotId;
+    entry.slotId = null;
+    if (!slotId) return;
+    try {
+      await releaseHeldSlot(slotId);
+    } catch {
+      // releaseHeldSlot normally retries/parks failures itself. Keep the
+      // rollback going even if a mock or an older runtime rejects.
+    }
+  }
+
   function clearQueueWorkingMessage(ctx: ExtensionContext): void {
-    if (ctx.hasUI) ctx.ui.setWorkingMessage(undefined);
+    clearWorkingMessageSafe(ctx);
   }
 
   // ── input-gate queue: prompts sent against a full pool ─────────────────
@@ -410,6 +623,10 @@ export default function (pi: ExtensionAPI) {
     slotId: string | null;
     slotAt: number;
     outboxId: string | null;
+    /** Stable identity shared with the durable outbox record. */
+    requestId: string;
+    /** True after before_agent_start has adopted this entry's slot. */
+    adopted: boolean;
   }
   const queuedPrompts: QueuedPrompt[] = [];
   // FIFO serialization: each held prompt starts its own wait (and delivery)
@@ -419,36 +636,43 @@ export default function (pi: ExtensionAPI) {
   function gateWaitNotice(ctx: ExtensionContext) {
     let warned = false;
     return (count: number, max: number): void => {
-      if (!ctx.hasUI) return;
+      if (contextUIState(ctx) !== "yes") return;
       // No "Esc to cancel" here — the session is IDLE during this wait and
       // Esc belongs to the editor. /unqueue is the cancel surface (it runs
       // even while an input handler is mid-wait — commands are dispatched
       // before the input pipeline).
       const line = `Max concurrency (${max}) reached — prompt queued (${count}/${max} running) — /unqueue to cancel (returns the text to the editor)`;
-      ctx.ui.notify(line, warned ? "info" : "warning");
+      notifySafe(ctx, line, warned ? "info" : "warning");
       warned = true;
     };
   }
 
-  /** Finish a cancelled wait: hand back the slot, drop the outbox record, restore the text. */
+  /** Finish a cancelled wait without losing the text on a stale UI context. */
   async function finishCancelled(entry: QueuedPrompt): Promise<void> {
+    if (entry.adopted) return;
+    entry.done = true;
+    entry.delivered = false;
+    clearWorkingMessageSafe(entry.ctx);
+    const restored = restoreQueuedEditor(
+      entry,
+      "Removed the queued prompt — its text is back in the editor.",
+    );
+    await releaseEntrySlot(entry);
+    // If the editor could not be restored, leave the queue token and durable
+    // outbox record in place. /unqueue can retry the restoration later.
+    // With no UI at all, cancellation is an explicit discard.
+    if (!restored && contextUIState(entry.ctx) !== "no") return;
+    if (entry.outboxId) {
+      try {
+        await clearOutboxRequest(entry.outboxId);
+        entry.outboxId = null;
+      } catch {
+        // Keep the token/outbox id so a later cancellation can retry.
+        return;
+      }
+    }
     const idx = queuedPrompts.indexOf(entry);
     if (idx >= 0) queuedPrompts.splice(idx, 1);
-    entry.done = true;
-    if (entry.slotId) await releaseHeldSlot(entry.slotId);
-    entry.slotId = null;
-    if (entry.outboxId) {
-      await clearPendingPrompt(entry.outboxId);
-      entry.outboxId = null;
-    }
-    if (entry.ctx.hasUI) {
-      entry.ctx.ui.setWorkingMessage(undefined);
-      entry.ctx.ui.setEditorText(entry.text);
-      entry.ctx.ui.notify(
-        "Removed the queued prompt — its text is back in the editor.",
-        "info",
-      );
-    }
   }
 
   /**
@@ -468,8 +692,19 @@ export default function (pi: ExtensionAPI) {
       const rec = await recordPendingPrompt({
         prompt: entry.text,
         sessionFile: getSessionFilePath(ctx),
+        requestId: entry.requestId,
+        id: entry.requestId,
       });
+      notifyPendingPromptOverflow(ctx, rec);
       entry.outboxId = rec.ok ? rec.id : null;
+      if (rec.ok && entry.outboxId) {
+        registerOutboxRequest(
+          entry.outboxId,
+          entry.text,
+          getSessionFilePath(ctx),
+          entry.requestId,
+        );
+      }
       if (entry.controller.signal.aborted) {
         await finishCancelled(entry);
         return;
@@ -497,53 +732,80 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function deliverQueuedPrompt(entry: QueuedPrompt): Promise<void> {
-    // NOTE: the entry STAYS in queuedPrompts on the success path — it is
-    // the handoff token the run's before_agent_start looks up (it splices
-    // the entry out when adopting the slot). Only terminal paths remove.
+    // The entry stays in queuedPrompts while a new run is being handed off:
+    // before_agent_start uses it as the slot-adoption token. Follow-up
+    // delivery likewise keeps it until sendUserMessage has actually resolved.
     entry.done = true;
     const ctx = entry.ctx;
-    if (ctx.hasUI) ctx.ui.setWorkingMessage(undefined);
-    if (!ctx.isIdle()) {
-      // A run started while we waited (a command tail or an extension
-      // message won the race). Deliver as follow-up — delivery is still
-      // guaranteed — and hand back the extra slot NOW: that run already
-      // holds one; keeping ours would double-count and cost the fleet
-      // capacity. The outbox record rides on: pi persists the follow-up
-      // when it delivers it, and recovery dedupes by text (same rules as
-      // the preflight crash window).
+    clearWorkingMessageSafe(ctx);
+    const followUp = !contextIsIdle(ctx);
+    if (followUp) {
+      // A run started while we waited. Do not remove the queue entry or
+      // release its slot before delivery: sendUserMessage may throw
+      // synchronously or return a rejected promise. The outbox remains in
+      // place for both success recovery and failure rollback.
+      try {
+        await pi.sendUserMessage(entry.text, { deliverAs: "followUp" });
+      } catch {
+        await failQueuedDelivery(entry);
+        return;
+      }
+      if (entry.adopted) return;
       const idx = queuedPrompts.indexOf(entry);
       if (idx >= 0) queuedPrompts.splice(idx, 1);
-      if (entry.slotId) await releaseHeldSlot(entry.slotId);
-      entry.slotId = null;
-      try {
-        pi.sendUserMessage(entry.text, { deliverAs: "followUp" });
-      } catch {
-        // fall through — the text restore below is the last resort
-      }
+      await releaseEntrySlot(entry);
+      // As before, leave the durable record on successful follow-up
+      // delivery. Pi persists the follow-up when it is actually consumed;
+      // the record is the crash backstop until then.
       return;
     }
+
     entry.delivered = true;
     try {
+      // Await both synchronous throws and asynchronous rejections. The
+      // handoff may adopt the entry while this promise is in flight.
       await pi.sendUserMessage(entry.text);
     } catch {
-      // Delivery failed: hand the carried slot back and restore the text.
-      const idx = queuedPrompts.indexOf(entry);
-      if (idx >= 0) queuedPrompts.splice(idx, 1);
-      entry.delivered = false;
-      if (entry.slotId) await releaseHeldSlot(entry.slotId);
-      entry.slotId = null;
-      if (entry.outboxId) {
-        await clearPendingPrompt(entry.outboxId);
+      await failQueuedDelivery(entry);
+    }
+  }
+
+  /** Roll back a failed send, or retain the only durable copy on a stale UI. */
+  async function failQueuedDelivery(entry: QueuedPrompt): Promise<void> {
+    // If before_agent_start adopted the slot, the run owns the handoff now;
+    // releasing or clearing its marker here would strand the active run.
+    if (entry.adopted) return;
+    entry.delivered = false;
+    entry.done = true;
+    clearWorkingMessageSafe(entry.ctx);
+    const restored = restoreQueuedEditor(
+      entry,
+      "Concurrency: could not deliver the queued prompt — text returned to the editor.",
+    );
+    // The slot was not released before send, so this is the matching
+    // rollback/release on every synchronous or asynchronous failure.
+    await releaseEntrySlot(entry);
+    if (!restored) {
+      // Keep the queue entry, slot id (now null), and outbox id. The slot is
+      // back in the pool, while the text remains recoverable and /unqueue can
+      // retry editor restoration. In particular, never clear the outbox when
+      // the editor did not accept the text.
+      return;
+    }
+
+    // Editor restoration succeeded: this is a terminal cancelled delivery.
+    // Clear durability first; if that fails, retain the queue token as a
+    // retry backstop rather than losing the record.
+    if (entry.outboxId) {
+      try {
+        await clearOutboxRequest(entry.outboxId);
         entry.outboxId = null;
-      }
-      if (ctx.hasUI) {
-        ctx.ui.setEditorText(entry.text);
-        ctx.ui.notify(
-          "Concurrency: could not deliver the queued prompt — text returned to the editor.",
-          "warning",
-        );
+      } catch {
+        return;
       }
     }
+    const idx = queuedPrompts.indexOf(entry);
+    if (idx >= 0) queuedPrompts.splice(idx, 1);
   }
 
   pi.on("input", async (event, ctx) => {
@@ -566,6 +828,8 @@ export default function (pi: ExtensionAPI) {
       slotId: null,
       slotAt: 0,
       outboxId: null,
+      requestId: newPendingPromptRequestId(),
+      adopted: false,
     };
     queuedPrompts.push(entry);
     const mine = gateTail.then(() => runQueuedPrompt(entry));
@@ -579,8 +843,14 @@ export default function (pi: ExtensionAPI) {
     handler: async (_args, ctx) => {
       const entry = queuedPrompts.find((q) => !q.delivered);
       if (!entry) {
-        if (ctx.hasUI)
-          ctx.ui.notify("No prompt is queued for a concurrency slot.", "info");
+        notifySafe(ctx, "No prompt is queued for a concurrency slot.", "info");
+        return;
+      }
+      if (entry.done && !entry.delivered) {
+        // The slot wait/delivery has already finished. Abort alone would have
+        // no waiter left to observe it, so finish the cancellation directly;
+        // this also retries editor restoration after a stale-context failure.
+        await finishCancelled(entry);
         return;
       }
       entry.controller.abort();
@@ -606,6 +876,7 @@ export default function (pi: ExtensionAPI) {
     const handoff = queuedPrompts.find((q) => q.delivered && q.slotId !== null);
     if (handoff) {
       queuedPrompts.splice(queuedPrompts.indexOf(handoff), 1);
+      handoff.adopted = true;
       const carried = handoff.slotId;
       handoff.slotId = null;
       handoff.delivered = false;
@@ -636,11 +907,23 @@ export default function (pi: ExtensionAPI) {
     // happens at all (outboxId stays null).
     let outboxId: string | null = null;
     if (promptText.trim() !== "") {
+      const requestId = newPendingPromptRequestId();
       const outboxRes = await recordPendingPrompt({
         prompt: promptText,
         sessionFile: getSessionFilePath(ctx),
+        requestId,
+        id: requestId,
       });
+      notifyPendingPromptOverflow(ctx, outboxRes);
       outboxId = outboxRes.ok ? outboxRes.id : null;
+      if (outboxRes.ok && outboxId) {
+        registerOutboxRequest(
+          outboxId,
+          promptText,
+          getSessionFilePath(ctx),
+          requestId,
+        );
+      }
     }
 
     const result = await acquireSlot({
@@ -663,7 +946,7 @@ export default function (pi: ExtensionAPI) {
         // been the clear path, so clear explicitly (the TUI restores the
         // text to the editor from memory; the durable record must not
         // survive a deliberate cancel).
-        if (outboxId) await clearPendingPrompt(outboxId);
+        if (outboxId) await clearOutboxRequest(outboxId);
         return;
       }
       // degraded — nothing held, but the marker still goes on
@@ -676,7 +959,7 @@ export default function (pi: ExtensionAPI) {
         userWaitDepth: 0,
         outboxId,
       });
-      if ("degraded" in result && ctx.hasUI) {
+      if ("degraded" in result) {
         // The acquire degraded — either the queue wait timed out or the
         // slot state/lock failed — and this session runs uncounted against
         // the cap. Say so explicitly (worded per reason): for a timeout
@@ -686,7 +969,7 @@ export default function (pi: ExtensionAPI) {
           result.reason === "state-error"
             ? "Concurrency slot state/lock failed — this session runs UNCOUNTED against the cap."
             : "Concurrency queue wait ended without a slot — this session runs UNCOUNTED against the cap.";
-        ctx.ui.notify(line, "warning");
+        notifySafe(ctx, line, "warning");
       }
       return;
     }
@@ -705,7 +988,7 @@ export default function (pi: ExtensionAPI) {
       // trace — route it through the retry/retention path.
       await releaseHeldSlot(result.slotId);
       // Outbox: no settle follows a skipped handoff — clear explicitly.
-      if (outboxId) await clearPendingPrompt(outboxId);
+      if (outboxId) await clearOutboxRequest(outboxId);
       return;
     }
     heldSlots.push({
@@ -759,7 +1042,7 @@ export default function (pi: ExtensionAPI) {
   let gateWaitTimer: ReturnType<typeof setInterval> | undefined;
 
   function startGateTick(): void {
-    if (gateWaitTimer) return;
+    if (!sessionLifecycleActive || gateWaitTimer) return;
     gateWaitTimer = setInterval(() => tickGateWaits(), GATE_WAIT_TICK_MS);
     gateWaitTimer.unref?.();
   }
@@ -770,6 +1053,20 @@ export default function (pi: ExtensionAPI) {
       gateWaitTimer = undefined;
     }
   }
+
+  pi.on("session_shutdown", () => {
+    // Neither interval may survive a session replacement. Clear the waiter
+    // maps too, so a late tick cannot re-acquire a slot for the old session.
+    sessionLifecycleActive = false;
+    stopStaleSweep();
+    gateWaitCalls.clear();
+    userWaitCalls.clear();
+    if (gateWaitTimer) {
+      clearInterval(gateWaitTimer);
+      gateWaitTimer = undefined;
+    }
+    lastCtx = undefined;
+  });
 
   /**
    * The re-acquire half of the user-wait release (extracted from the end
@@ -807,14 +1104,14 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     if (result.slotId === null) {
-      if ("degraded" in result && ctx.hasUI) {
+      if ("degraded" in result) {
         // Same wording as the initial-acquire degrade: the run now continues
         // UNCOUNTED against the cap for the rest of the run.
         const line =
           result.reason === "state-error"
             ? "Concurrency slot state/lock failed — this session runs UNCOUNTED against the cap."
             : "Concurrency queue wait ended without a slot — this session runs UNCOUNTED against the cap.";
-        ctx.ui.notify(line, "warning");
+        notifySafe(ctx, line, "warning");
       }
       return; // marker stays null — the run continues uncounted
     }
@@ -877,12 +1174,11 @@ export default function (pi: ExtensionAPI) {
         void releaseHeldSlot(slotId).catch(() => {
           /* never throws — belt only */
         });
-        if (call.ctx.hasUI) {
-          call.ctx.ui.notify(
-            `Waiting for user feedback (${call.toolName}) — concurrency slot released; re-acquiring when the prompt resolves.`,
-            "info",
-          );
-        }
+        notifySafe(
+          call.ctx,
+          `Waiting for user feedback (${call.toolName}) — concurrency slot released; re-acquiring when the prompt resolves.`,
+          "info",
+        );
       } else if (call.state === "prompt-released") {
         // The marker is gone: the prompt owner cleared it in its finally
         // (approved, denied, or aborted — the wait is over either way).
@@ -958,12 +1254,11 @@ export default function (pi: ExtensionAPI) {
     // Retried/retained on failure (repoint inside) — a failed write here
     // would orphan a live-pid entry no memory trace can heal.
     await releaseHeldSlot(slotId);
-    if (ctx.hasUI) {
-      ctx.ui.notify(
-        `Waiting for user feedback (${toolName}) — concurrency slot released; re-acquiring when the tool returns.`,
-        "info",
-      );
-    }
+    notifySafe(
+      ctx,
+      `Waiting for user feedback (${toolName}) — concurrency slot released; re-acquiring when the tool returns.`,
+      "info",
+    );
   });
 
   pi.on("tool_execution_end", async (event, ctx) => {
@@ -1017,8 +1312,9 @@ export default function (pi: ExtensionAPI) {
       // message (the message_end dispatch — the only persistence point —
       // precedes any model work), so the durable record is done: clear it.
       // Fire-and-forget: a clear must not delay the settle (the TTL reaper
-      // is the backstop; clearPendingPrompt never throws).
-      if (held.outboxId) void clearPendingPrompt(held.outboxId);
+      // is the backstop; clearPendingPrompt never throws). The persisted
+      // transition retains the request's occurrence tombstone.
+      if (held.outboxId) void clearOutboxRequest(held.outboxId, true);
     }
     // A null marker (degraded run, or a run whose slot was released for a
     // user-wait tool and not yet re-acquired) releases nothing.
@@ -1039,20 +1335,33 @@ export default function (pi: ExtensionAPI) {
   // resubmit would re-trigger a paid model run without a live human).
 
   /**
-   * The session file's user-message text hashes (newest first, capped at
-   * 500) — the recovery DEDUPE set: an entry whose text is already a user
-   * message in this session was persisted before the crash (crash after
-   * the run started, before its settle cleared the entry) and must not be
-   * restored again. Reads the READ-ONLY manager snapshot; never throws.
+   * The session file's user-message text-hash multiset (newest first, capped
+   * at 500 user-message occurrences) — the recovery DEDUPE counts: each
+   * persisted occurrence clears at most one matching outbox entry. An entry
+   * whose text is already a user message in this session was persisted
+   * before the crash (crash after the run started, before its settle cleared
+   * the entry) and must not be restored again. Reads the READ-ONLY manager
+   * snapshot; never throws.
    */
   function sessionTextKey(text: string): string {
     // Hashing avoids retaining up to 500 complete user messages (some of
-    // which can be multi-megabyte tool/prompt payloads) in the dedupe set.
+    // which can be multi-megabyte tool/prompt payloads) in the dedupe counts.
     return createHash("sha256").update(text, "utf8").digest("hex");
   }
 
-  function sessionUserTexts(ctx: ExtensionContext): Set<string> {
-    const out = new Set<string>();
+  function recoveryTextKey(entry: PendingPromptEntry): string {
+    // New records carry a hash of the complete prompt, so durable byte
+    // truncation cannot change occurrence identity. Legacy records fall back
+    // to hashing their stored payload.
+    return entry.promptHash ?? sessionTextKey(entry.prompt);
+  }
+
+  function sessionUserTexts(ctx: ExtensionContext): Map<string, number> {
+    const out = new Map<string, number>();
+    let messages = 0;
+    const add = (key: string): void => {
+      out.set(key, (out.get(key) ?? 0) + 1);
+    };
     let entries: unknown;
     try {
       entries = ctx.sessionManager?.getEntries?.();
@@ -1060,7 +1369,7 @@ export default function (pi: ExtensionAPI) {
       return out;
     }
     if (!Array.isArray(entries)) return out;
-    for (let i = entries.length - 1; i >= 0 && out.size < 500; i--) {
+    for (let i = entries.length - 1; i >= 0 && messages < 500; i--) {
       const e = entries[i] as {
         type?: string;
         message?: { role?: string; content?: unknown };
@@ -1069,7 +1378,10 @@ export default function (pi: ExtensionAPI) {
       if (e.message?.role !== "user") continue;
       const content = e.message.content;
       if (typeof content === "string") {
-        if (content) out.add(sessionTextKey(content));
+        if (content) {
+          add(sessionTextKey(content));
+          messages++;
+        }
       } else if (Array.isArray(content)) {
         // Hash the same concatenation as the old filter/map/join(""), but
         // never materialize that intermediate full-text string.
@@ -1088,7 +1400,10 @@ export default function (pi: ExtensionAPI) {
           hash.update(text, "utf8");
           textLength += text.length;
         }
-        if (textLength > 0) out.add(hash.digest("hex"));
+        if (textLength > 0) {
+          add(hash.digest("hex"));
+          messages++;
+        }
       }
     }
     return out;
@@ -1099,6 +1414,11 @@ export default function (pi: ExtensionAPI) {
     // slot and own no TUI (their mode is not "tui" — the restore below
     // would be a no-op, but don't touch the outbox at all from them).
     if (isSubagentProcess()) return;
+    // A session replacement stops both intervals on shutdown; resume the
+    // active-session stale sweep as soon as the replacement session starts.
+    sessionLifecycleActive = true;
+    startStaleSweep();
+    if (gateWaitCalls.size > 0) startGateTick();
     const file = getSessionFilePath(ctx);
     if (!file) return; // in-memory session: nothing to match against
     // GONE-owner entries (dead pid, or recycled pid — the outbox's
@@ -1127,11 +1447,30 @@ export default function (pi: ExtensionAPI) {
     //     set), so a claim can never race a live process.
     const projectDir = dirname(file);
     const orphanIds = new Set<string>();
-    let entries;
+    let recoveryEntries: PendingPromptEntry[];
     try {
       // The fleet's default view is a bounded preview. Recovery needs the
-      // complete prompt for transcript dedupe and editor restoration.
-      entries = (await lostPendingPromptsAsync({ full: true })).filter((e) => {
+      // complete prompt for transcript dedupe and editor restoration, plus
+      // persisted tombstones for same-text occurrence accounting.
+      recoveryEntries = await lostPendingPromptsAsync({ full: true });
+      pruneRecoveryLedger(outboxRequestMetadata);
+      pruneRecoveryLedger(persistedRecoveryTombstones);
+      for (const e of recoveryEntries) {
+        if (isPersistedRecoveryEntry(e) && e.sessionFile === file) {
+          rememberPersistedRecoveryEntry(e);
+        }
+      }
+    } catch {
+      return; // recovery must never break session start
+    }
+    const tombstones = [...persistedRecoveryTombstones.values()].filter(
+      (e) => e.sessionFile === file,
+    );
+    // Tombstones are ledger records, not restoration candidates. Only active
+    // gone-owner entries participate in the usual exact/orphan matching.
+    const entries = recoveryEntries
+      .filter((e) => !isPersistedRecoveryEntry(e))
+      .filter((e) => {
         if (e.sessionFile === file) return true; // EXACT
         if (
           typeof e.sessionFile === "string" &&
@@ -1143,26 +1482,76 @@ export default function (pi: ExtensionAPI) {
         }
         return false;
       });
-    } catch {
-      return; // recovery must never break session start
-    }
     if (entries.length === 0) return;
     // Hash both sides so large persisted prompts do not remain in the
-    // dedupe set after this recovery pass.
-    const persisted = sessionUserTexts(ctx);
-    const lost = [];
-    const alreadyPersisted = [];
-    for (const e of entries) {
-      const key = sessionTextKey(e.prompt);
-      if (persisted.has(key)) alreadyPersisted.push(e);
-      else lost.push(e);
+    // dedupe multiset after this recovery pass.
+    let persisted: Map<string, number>;
+    try {
+      persisted = sessionUserTexts(ctx);
+    } catch {
+      // A replaced session context must not break session_start; leave the
+      // durable entries available to the fleet and a later recovery attempt.
+      return;
     }
-    // Already in the transcript (crash after the run started): drop
-    // silently — showing it again would be a duplicate.
-    for (const e of alreadyPersisted) void clearPendingPrompt(e.id);
+    const lost: PendingPromptEntry[] = [];
+    const alreadyPersisted: PendingPromptEntry[] = [];
+    const consumeOccurrence = (key: string): boolean => {
+      const remaining = persisted.get(key) ?? 0;
+      if (remaining <= 0) return false;
+      if (remaining === 1) persisted.delete(key);
+      else persisted.set(key, remaining - 1);
+      return true;
+    };
+
+    // A tombstone belongs to the request that actually produced its
+    // occurrence. Reserve those occurrences FIRST, oldest request first;
+    // only then may an active same-text request consume a transcript item.
+    // This remains correct when the older active entry was cleared after
+    // delivery in an earlier process.
+    const orderedTombstones = [...tombstones].sort((a, b) =>
+      a.submittedAt.localeCompare(b.submittedAt),
+    );
+    const tombstoneKeys = new Set(
+      orderedTombstones.map((e) => recoveryRequestKey(e)),
+    );
+    for (const e of orderedTombstones) {
+      consumeOccurrence(recoveryTextKey(e));
+    }
+
+    // Consume the remaining transcript occurrences per active request,
+    // oldest first. Same-text requests remain independent: one occurrence
+    // can clear at most one active request.
+    const orderedEntries = [...entries].sort((a, b) =>
+      a.submittedAt.localeCompare(b.submittedAt),
+    );
+    for (const e of orderedEntries) {
+      // Orphan entries belong to a session file that was never created. They
+      // must not consume occurrences from the currently opened exact session;
+      // only exact-session entries participate in transcript dedupe.
+      if (e.sessionFile !== file) {
+        lost.push(e);
+        continue;
+      }
+      // A retry can leave an active copy alongside its durable tombstone.
+      // It is the same request, not another occurrence to allocate.
+      if (tombstoneKeys.has(recoveryRequestKey(e))) {
+        alreadyPersisted.push(e);
+      } else if (consumeOccurrence(recoveryTextKey(e))) {
+        alreadyPersisted.push(e);
+      } else {
+        lost.push(e);
+      }
+    }
+    // Already in the transcript (crash after the run started): atomically
+    // clear the waiter and retain its persisted tombstone before returning.
+    await Promise.all(
+      alreadyPersisted.map((e) =>
+        clearOutboxRequest(e.id, true, e).catch(() => {}),
+      ),
+    );
     if (lost.length === 0) return;
-    if (ctx.mode === "tui" && ctx.hasUI) {
-      let current = "";
+    if (ctx.mode === "tui" && contextUIState(ctx) === "yes") {
+      let current;
       try {
         current = ctx.ui.getEditorText?.();
       } catch {
@@ -1192,14 +1581,17 @@ export default function (pi: ExtensionAPI) {
             orphanRestored > 0
               ? ` (${orphanRestored} from a session that never started — its file was never created, so it could not be resumed)`
               : "";
-          ctx.ui.notify(
+          notifySafe(
+            ctx,
             (lost.length === 1
               ? "Recovered a prompt that was queued for a concurrency slot when a process crashed"
               : `Recovered ${lost.length} prompts that were queued for a concurrency slot when a process crashed`) +
               ` — restored to the editor, resubmit when ready.${origin}`,
             "warning",
           );
-          for (const e of lost) void clearPendingPrompt(e.id);
+          await Promise.all(
+            lost.map((e) => clearOutboxRequest(e.id).catch(() => {})),
+          );
           return;
         }
       }
@@ -1207,11 +1599,10 @@ export default function (pi: ExtensionAPI) {
     // Not restorable right now (non-TUI mode, or the editor already has
     // text): keep the entries — the fleet view still shows them, and a
     // later TUI open with an empty editor restores. Tell the user once.
-    if (ctx.hasUI) {
-      ctx.ui.notify(
-        `Unrecovered queued prompt${lost.length > 1 ? "s" : ""} from a crashed process ${lost.length > 1 ? "are" : "is"} waiting in this project — see the webui fleet view.`,
-        "info",
-      );
-    }
+    notifySafe(
+      ctx,
+      `Unrecovered queued prompt${lost.length > 1 ? "s" : ""} from a crashed process ${lost.length > 1 ? "are" : "is"} waiting in this project — see the webui fleet view.`,
+      "info",
+    );
   });
 }

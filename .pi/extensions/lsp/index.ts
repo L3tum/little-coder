@@ -477,7 +477,7 @@ export default function (pi: ExtensionAPI) {
       for (const server of LSP_SERVERS) {
         const bins = lspExecutableNames(server.id);
         const usableBins = bins.filter(executableUsable);
-        let root = "-";
+        let root;
         try {
           const probeExt = server.extensions[0] ?? ".txt";
           root =

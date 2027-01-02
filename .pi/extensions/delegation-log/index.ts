@@ -130,7 +130,7 @@ function transcriptEntryText(entry: Record<string, unknown>): string {
         if (!block || typeof block !== "object") return "";
         const b = block as Record<string, unknown>;
         if (b.type !== "toolCall") return "";
-        let args = "";
+        let args;
         try {
           args = JSON.stringify(b.arguments ?? {});
         } catch {

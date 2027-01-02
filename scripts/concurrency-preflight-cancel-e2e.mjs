@@ -87,6 +87,10 @@ writeFileSync(
   }),
 );
 
+/** @typedef {{ pid?: number, slotId?: string }} Slot */
+/** @typedef {{ id?: number, type?: string, success?: boolean, data?: any, error?: unknown }} RpcResponse */
+
+/** @returns {Slot[]} */
 function readSlots() {
   try {
     const doc = JSON.parse(readFileSync(STATE, "utf8"));
@@ -95,6 +99,7 @@ function readSlots() {
     return [];
   }
 }
+/** @param {number | undefined} pid */
 const mySlots = (pid) => readSlots().filter((s) => s.pid === pid);
 function freeFakeSlot() {
   const slots = readSlots().filter((s) => s.slotId !== "fake-occupied-slot");
@@ -138,7 +143,9 @@ let buf = "";
 let agentSettleds = 0;
 let stderrTail = "";
 let childExited = false;
+/** @type {Map<number, RpcResponse>} */
 const responses = new Map(); // id → response object
+/** @type {Map<number, (response: RpcResponse) => void>} */
 const responseWaiters = new Map(); // id → (o) => void
 
 child.stdout.on("data", (d) => {
@@ -173,11 +180,13 @@ child.on("exit", () => {
 });
 
 let nextId = 0;
+/** @param {string} type @param {Record<string, unknown>} [payload] */
 function send(type, payload = {}) {
   const id = ++nextId;
   child.stdin.write(JSON.stringify({ type, id, ...payload }) + "\n");
   return id;
 }
+/** @param {number} id @param {number} timeoutMs @returns {Promise<RpcResponse>} */
 function waitForResponse(id, timeoutMs) {
   return new Promise((res, rej) => {
     const r = responses.get(id);
@@ -205,6 +214,19 @@ function cleanup() {
   } catch {}
   rmSync(tmp, { recursive: true, force: true });
 }
+
+/** Flush the spawned pi process's V8 coverage before the parent reports. */
+async function cleanupGraceful() {
+  if (child.exitCode === null && child.signalCode === null) {
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    try {
+      child.stdin.end();
+    } catch {}
+    await Promise.race([exited, sleep(2000)]);
+  }
+  cleanup();
+}
+/** @param {string} msg @returns {never} */
 function fail(msg) {
   console.error(`\nFAIL: ${msg}`);
   try {
@@ -316,7 +338,7 @@ try {
   console.log("ok A4: no leftover slots after the run settled");
 
   console.log("\nPASS: preflight-queued prompt is visible and cancellable");
-  cleanup();
+  await cleanupGraceful();
   process.exit(0);
 } finally {
   if (existsSync(STATE)) {
@@ -324,5 +346,5 @@ try {
       console.error(`state file at exit: ${readFileSync(STATE, "utf8")}`);
     } catch {}
   }
-  cleanup();
+  await cleanupGraceful();
 }

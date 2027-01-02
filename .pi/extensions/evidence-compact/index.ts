@@ -5,8 +5,8 @@ import type {
 import { Text } from "@earendil-works/pi-tui";
 import {
   evidenceBridgeSignature,
+  getEvidenceEntries,
   getLastEvidenceBridgeAnnouncement,
-  getSessionStore,
   setLastEvidenceBridgeAnnouncement,
 } from "../_shared/evidence-store.ts";
 
@@ -160,7 +160,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_compact", async (event, ctx) => {
     try {
-      const store = getSessionStore();
+      const store = getEvidenceEntries();
       if (store.length === 0) return;
 
       const signature = evidenceBridgeSignature(store);

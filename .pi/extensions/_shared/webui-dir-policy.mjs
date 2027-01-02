@@ -182,7 +182,7 @@ export function isAllowedDir(candidate, allowedDirs) {
   // above).
   let anc = expanded;
   for (;;) {
-    let st = null;
+    let st;
     try {
       st = lstatSync(anc);
     } catch {
@@ -307,7 +307,7 @@ function symlinkTargetAllowed(target, prefixes, hop) {
   // entry): a missing target straight under / is not under any entry.
   let probe = target;
   for (;;) {
-    let st = null;
+    let st;
     try {
       st = lstatSync(probe);
     } catch {

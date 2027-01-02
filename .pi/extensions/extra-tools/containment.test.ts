@@ -1,4 +1,5 @@
 import {
+  mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
@@ -6,7 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import extraTools from "./index.ts";
 import {
@@ -15,6 +16,7 @@ import {
   normalizeGlobBase,
   normalizeMaxMatches,
   normalizeMaxScan,
+  realpathMatchWithinBase,
 } from "./glob.ts";
 import {
   FINDREAD_DEFAULT_MAX_FILES,
@@ -111,6 +113,112 @@ describe("glob realpath containment", () => {
   });
 });
 
+describe("event working directory boundaries", () => {
+  it("defaults glob and findRead to ctx.cwd, including relative bases", async () => {
+    const base = tempDir("extra-tools-event-cwd-");
+    mkdirSync(join(base, "nested"));
+    writeFileSync(join(base, "event.txt"), "event cwd");
+    writeFileSync(join(base, "nested", "relative.txt"), "relative cwd");
+
+    for (const toolName of ["glob", "findRead"]) {
+      const tool = registeredTool(toolName);
+      const omitted = await tool.execute(
+        "id",
+        { pattern: "event.txt", maxFiles: 1 },
+        undefined,
+        undefined,
+        { cwd: base },
+      );
+      expect(omitted.isError).not.toBe(true);
+      expect(omitted.content[0].text).toContain("event.txt");
+      if (toolName === "findRead") {
+        expect(omitted.content[0].text).toContain("event cwd");
+        expect(omitted.content[0].text).toContain(
+          `path=${JSON.stringify(base)}`,
+        );
+      }
+
+      const relative = await tool.execute(
+        "id",
+        { pattern: "relative.txt", path: "nested", maxFiles: 1 },
+        undefined,
+        undefined,
+        { cwd: base },
+      );
+      expect(relative.isError).not.toBe(true);
+      expect(relative.content[0].text).toContain("relative.txt");
+      if (toolName === "findRead") {
+        expect(relative.content[0].text).toContain("relative cwd");
+      }
+    }
+  });
+
+  it("resolves a relative event cwd once for omitted and relative bases", async () => {
+    // Keep the fixture below process.cwd() so ctx.cwd is a simple relative
+    // directory (rather than a path full of .. components). This exercises
+    // the rel/rel and rel/rel/rel double-anchoring failure directly.
+    const base = mkdtempSync(
+      join(process.cwd(), "extra-tools-relative-event-cwd-"),
+    );
+    temporaryRoots.push(base);
+    mkdirSync(join(base, "nested"));
+    writeFileSync(join(base, "event.txt"), "event cwd");
+    writeFileSync(join(base, "nested", "relative.txt"), "relative cwd");
+    const cwd = relative(process.cwd(), base);
+
+    const cases = [
+      {
+        pattern: "event.txt",
+        path: undefined,
+        match: join(base, "event.txt"),
+        contents: "event cwd",
+      },
+      {
+        pattern: "relative.txt",
+        path: "nested",
+        match: join(base, "nested", "relative.txt"),
+        contents: "relative cwd",
+      },
+    ];
+    for (const toolName of ["glob", "findRead"]) {
+      const tool = registeredTool(toolName);
+      for (const testCase of cases) {
+        const result = await tool.execute(
+          "id",
+          {
+            pattern: testCase.pattern,
+            ...(testCase.path === undefined ? {} : { path: testCase.path }),
+            maxFiles: 1,
+          },
+          undefined,
+          undefined,
+          { cwd },
+        );
+        expect(result.isError).not.toBe(true);
+        expect(result.content[0].text).toContain(testCase.match);
+        if (toolName === "findRead") {
+          expect(result.content[0].text).toContain(testCase.contents);
+        }
+      }
+    }
+  });
+
+  it("passes the event cwd through glob path helpers", async () => {
+    const base = tempDir("extra-tools-helper-cwd-");
+    writeFileSync(join(base, "event.txt"), "event cwd");
+
+    expect(normalizeGlobBase("nested", base)).toBe(join(base, "nested"));
+    const outcome = await globFiles("event.txt", { cwd: base });
+    expect(outcome.matches).toEqual([join(base, "event.txt")]);
+    await expect(
+      realpathMatchWithinBase(join(base, "event.txt"), ".", base),
+    ).resolves.toBe(realpathSync(join(base, "event.txt")));
+    await expect(realpathMatchWithinBase("event.txt", ".", base)).resolves.toBe(
+      realpathSync(join(base, "event.txt")),
+    );
+  });
+});
+
 describe("extra-tools numeric limit normalization", () => {
   it("normalizes zero, negative, NaN, infinite, and hostile bounds", () => {
     expect(normalizeMaxMatches(0)).toBe(0);
@@ -162,6 +270,7 @@ describe("extra-tools numeric limit normalization", () => {
       expect(result.isError).not.toBe(true);
       expect(result.details.filesRead).toBe(0);
       expect(result.content[0].text).toContain("maxFiles=0");
+      expect(result.content[0].text).toContain("stopped at 0 matches");
     }
 
     for (const maxFiles of [
@@ -202,6 +311,7 @@ describe("extra-tools numeric limit normalization", () => {
     });
     expect(zero.isError).not.toBe(true);
     expect(zero.content[0].text).toContain("No files matched");
+    expect(zero.content[0].text).toContain("stopped at 0 matches");
 
     const nan = await tool.execute("id", {
       pattern: "*.txt",

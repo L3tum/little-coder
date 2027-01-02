@@ -31,6 +31,8 @@ vi.mock("../_shared/pending-prompt-outbox.mjs", () => ({
   // the recovery path consumes — the sync probe variants are the module's
   // own concern (covered by its own suite).
   lostPendingPromptsAsync: vi.fn(async () => []),
+  PENDING_PROMPT_MAX_ENTRIES: 2000,
+  PENDING_PROMPT_TTL_MS: 7 * 24 * 60 * 60 * 1000,
 }));
 
 // Locked-writer seam for the REAL slot-wait loop tests below: the whole
@@ -126,6 +128,7 @@ function setup() {
     toolStart: handlers.tool_execution_start[0] as ToolEventHandler,
     toolEnd: handlers.tool_execution_end[0] as ToolEventHandler,
     sessionStart: handlers.session_start[0] as BeforeAgentStartHandler,
+    shutdown: handlers.session_shutdown[0] as () => Promise<unknown>,
   };
 }
 
@@ -531,7 +534,9 @@ describe("concurrency extension: session slot gate", () => {
       // durable record (no settle will ever fire for that run)
       expect(releaseMock).toHaveBeenCalledWith("slot-stale");
       expect(clearPromptMock).toHaveBeenCalledTimes(1);
-      expect(clearPromptMock).toHaveBeenCalledWith("outbox-stale");
+      expect(clearPromptMock).toHaveBeenCalledWith("outbox-stale", {
+        persisted: true,
+      });
       // the NEW run's entry is untouched: only its own settle clears it
       expect(clearPromptMock).not.toHaveBeenCalledWith("outbox-new");
       expect(acquireMock).toHaveBeenCalledTimes(2);
@@ -1145,6 +1150,41 @@ describe("concurrency extension: gate-prompt (dangerous_tool) slot release / re-
     await vi.advanceTimersByTimeAsync(GATE_WAIT_TICK_MS * 2);
     expect(acquireMock).toHaveBeenCalledTimes(1); // no late re-acquire
   });
+
+  it("clears both timers on session_shutdown and restarts them for the next session", async () => {
+    const { before, toolStart, sessionStart, shutdown } = setup();
+    const ctx = makeCtx();
+    await before({}, ctx);
+    await toolStart(
+      { toolCallId: "call-lifecycle", toolName: "dangerous_tool" },
+      ctx,
+    );
+    // One stale sweep plus one gate-wait interval.
+    expect(vi.getTimerCount()).toBe(2);
+
+    await shutdown();
+    expect(vi.getTimerCount()).toBe(0);
+
+    await sessionStart({}, ctx);
+    expect(vi.getTimerCount()).toBe(1); // stale sweep restarted
+    await before({}, ctx);
+    await toolStart(
+      { toolCallId: "call-next-session", toolName: "dangerous_tool" },
+      ctx,
+    );
+    expect(vi.getTimerCount()).toBe(2); // active-session gate watcher works
+    await shutdown();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not stop the stale sweep on an ordinary settled run", async () => {
+    const { before, settled, shutdown } = setup();
+    await before({}, makeCtx());
+    await settled({});
+    expect(vi.getTimerCount()).toBe(1);
+    await shutdown();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe("concurrency extension: pending-prompt outbox (crash recovery)", () => {
@@ -1168,6 +1208,28 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
     };
   }
 
+  /** A small durable-outbox fake for consecutive recovery-pass regressions. */
+  function useDurableRecovery(entries: PendingPromptEntry[]): void {
+    const durable = entries.map((entry) => ({ ...entry }));
+    lostPromptsMock.mockImplementation(async () =>
+      durable.map((entry) => ({ ...entry })),
+    );
+    clearPromptMock.mockImplementation(async (id, opts) => {
+      const index = durable.findIndex(
+        (entry) => entry.id === id && entry.persisted !== true,
+      );
+      if (index < 0) return;
+      const [entry] = durable.splice(index, 1);
+      if (opts?.persisted) {
+        durable.push({
+          ...entry,
+          persisted: true,
+          persistedAt: new Date().toISOString(),
+        });
+      }
+    });
+  }
+
   it("records the prompt durably BEFORE the queue wait (the loss window)", async () => {
     const { before } = setup();
     const order: string[] = [];
@@ -1183,8 +1245,12 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
     expect(recordPromptMock).toHaveBeenCalledWith({
       prompt: "fix the build",
       sessionFile: SESSION_FILE,
+      requestId: expect.any(String),
+      id: expect.any(String),
     });
     expect(order).toEqual(["record", "acquire"]);
+    const recorded = recordPromptMock.mock.calls[0][0];
+    expect(recorded.id).toBe(recorded.requestId);
   });
 
   it("does NOT record in a subagent process (no session slot, no TUI)", async () => {
@@ -1237,7 +1303,9 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
     const { before, settled } = setup();
     await before({ prompt: "x" }, makeCtx());
     await settled({});
-    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
+    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1", {
+      persisted: true,
+    });
     expect(releaseMock).toHaveBeenCalledTimes(1);
   });
 
@@ -1251,7 +1319,9 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
     const { before, settled } = setup();
     await before({ prompt: "x" }, makeCtx());
     await settled({});
-    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
+    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1", {
+      persisted: true,
+    });
     expect(releaseMock).not.toHaveBeenCalled(); // degraded holds no slot
   });
 
@@ -1289,7 +1359,170 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
     await sessionStart({}, ctx);
     expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
     expect(ctx.ui.notify).not.toHaveBeenCalled();
-    expect(clearPromptMock).toHaveBeenCalledWith("dead-1");
+    expect(clearPromptMock).toHaveBeenCalledWith("dead-1", {
+      persisted: true,
+    });
+  });
+
+  it("recovery: identical text in two requests clears only the persisted occurrence", async () => {
+    lostPromptsMock.mockResolvedValue([
+      lostEntry({
+        id: "request-2",
+        requestId: "request-2",
+        prompt: "repeat me",
+        submittedAt: "2026-01-02T00:00:00.000Z",
+      }),
+      lostEntry({
+        id: "request-1",
+        requestId: "request-1",
+        prompt: "repeat me",
+        submittedAt: "2026-01-01T00:00:00.000Z",
+      }),
+    ]);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      sessionManager: {
+        getSessionFile: vi.fn(() => SESSION_FILE),
+        getEntries: vi.fn(() => [userEntry("repeat me")]),
+      },
+      ui: {
+        notify: vi.fn(),
+        setWorkingMessage: vi.fn(),
+        getEditorText: vi.fn(() => "keep my draft"),
+        setEditorText: vi.fn(),
+      },
+    });
+    await sessionStart({}, ctx);
+    // The older request owns the one persisted occurrence. The newer
+    // same-text request remains durable because the editor cannot clobber
+    // the user's existing draft.
+    expect(clearPromptMock).toHaveBeenCalledTimes(1);
+    expect(clearPromptMock).toHaveBeenCalledWith("request-1", {
+      persisted: true,
+    });
+    expect(clearPromptMock).not.toHaveBeenCalledWith("request-2");
+    expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("Unrecovered queued prompt"),
+      "info",
+    );
+  });
+
+  it("recovery: consecutive session_start passes do not steal the older tombstone's occurrence", async () => {
+    const older = lostEntry({
+      id: "request-1",
+      requestId: "request-1",
+      prompt: "repeat me",
+      submittedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const newer = lostEntry({
+      id: "request-2",
+      requestId: "request-2",
+      prompt: "repeat me",
+      submittedAt: "2026-01-02T00:00:00.000Z",
+    });
+    useDurableRecovery([newer, older]);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      sessionManager: {
+        getSessionFile: vi.fn(() => SESSION_FILE),
+        getEntries: vi.fn(() => [userEntry("repeat me")]),
+      },
+      ui: {
+        notify: vi.fn(),
+        setWorkingMessage: vi.fn(),
+        getEditorText: vi.fn(() => "keep my draft"),
+        setEditorText: vi.fn(),
+      },
+    });
+
+    // First pass: the older request owns the only occurrence. The newer
+    // request survives because the nonempty editor cannot be clobbered.
+    await sessionStart({}, ctx);
+    expect(clearPromptMock).toHaveBeenCalledWith("request-1", {
+      persisted: true,
+    });
+    expect(clearPromptMock).not.toHaveBeenCalledWith("request-2");
+    expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
+
+    // Second pass: the older waiter is now a durable tombstone. Its occurrence
+    // must remain reserved instead of being consumed by the newer request.
+    ctx.ui.getEditorText.mockReturnValue("");
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).toHaveBeenCalledWith("repeat me");
+    expect(clearPromptMock).toHaveBeenCalledWith("request-2");
+  });
+
+  it("recovery: cleared older entry cannot consume the newer identical request's recovery", async () => {
+    const olderTombstone = lostEntry({
+      id: "request-1",
+      requestId: "request-1",
+      prompt: "repeat me",
+      submittedAt: new Date(Date.now() - 2000).toISOString(),
+      persisted: true,
+      persistedAt: new Date().toISOString(),
+    });
+    const newer = lostEntry({
+      id: "request-2",
+      requestId: "request-2",
+      prompt: "repeat me",
+      submittedAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    // This fresh extension instance has no in-memory ledger: the older
+    // delivery tombstone must come from the durable outbox snapshot.
+    useDurableRecovery([newer, olderTombstone]);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      sessionManager: {
+        getSessionFile: vi.fn(() => SESSION_FILE),
+        getEntries: vi.fn(() => [userEntry("repeat me")]),
+      },
+    });
+
+    await sessionStart({}, ctx);
+    expect(ctx.ui.setEditorText).toHaveBeenCalledWith("repeat me");
+    expect(clearPromptMock).toHaveBeenCalledWith("request-2");
+    expect(clearPromptMock).not.toHaveBeenCalledWith("request-2", {
+      persisted: true,
+    });
+    expect(clearPromptMock).not.toHaveBeenCalledWith("request-1");
+  });
+
+  it("recovery: two identical persisted occurrences clear both request entries", async () => {
+    lostPromptsMock.mockResolvedValue([
+      lostEntry({
+        id: "request-1",
+        requestId: "request-1",
+        prompt: "repeat me",
+        submittedAt: "2026-01-01T00:00:00.000Z",
+      }),
+      lostEntry({
+        id: "request-2",
+        requestId: "request-2",
+        prompt: "repeat me",
+        submittedAt: "2026-01-02T00:00:00.000Z",
+      }),
+    ]);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      mode: "rpc",
+      sessionManager: {
+        getSessionFile: vi.fn(() => SESSION_FILE),
+        getEntries: vi.fn(() => [
+          userEntry("repeat me"),
+          userEntry("repeat me"),
+        ]),
+      },
+    });
+    await sessionStart({}, ctx);
+    expect(clearPromptMock).toHaveBeenCalledTimes(2);
+    expect(clearPromptMock).toHaveBeenCalledWith("request-1", {
+      persisted: true,
+    });
+    expect(clearPromptMock).toHaveBeenCalledWith("request-2", {
+      persisted: true,
+    });
+    expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
   });
 
   it("recovery: large persisted prompts dedupe by hash without a text copy", async () => {
@@ -1304,7 +1537,9 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
     });
     await sessionStart({}, ctx);
     expect(ctx.ui.setEditorText).not.toHaveBeenCalled();
-    expect(clearPromptMock).toHaveBeenCalledWith("dead-1");
+    expect(clearPromptMock).toHaveBeenCalledWith("dead-1", {
+      persisted: true,
+    });
     expect(lostPromptsMock).toHaveBeenCalledWith({ full: true });
   });
 
@@ -1313,11 +1548,13 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
       lostEntry({
         id: "b",
         prompt: "newer",
+        requestId: "request-b",
         submittedAt: "2026-01-02T00:00:00.000Z",
       }),
       lostEntry({
         id: "a",
         prompt: "older",
+        requestId: "request-a",
         submittedAt: "2026-01-01T00:00:00.000Z",
       }),
     ]);
@@ -1435,6 +1672,51 @@ describe("concurrency extension: pending-prompt outbox (crash recovery)", () => 
     );
     expect(clearPromptMock).toHaveBeenCalledWith("orphan-1");
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("does not let a same-text orphan consume the exact session's transcript occurrence", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lc-orphan-dedupe-"));
+    const curFile = join(dir, "current.jsonl");
+    const ghostFile = join(dir, "ghost.jsonl");
+    const text = "repeat me";
+    lostPromptsMock.mockResolvedValue([
+      lostEntry({
+        id: "orphan-same",
+        requestId: "orphan-same",
+        prompt: text,
+        sessionFile: ghostFile,
+        submittedAt: "2026-01-01T00:00:00.000Z",
+      }),
+      lostEntry({
+        id: "exact-same",
+        requestId: "exact-same",
+        prompt: text,
+        sessionFile: curFile,
+        submittedAt: "2026-01-02T00:00:00.000Z",
+      }),
+    ]);
+    const { sessionStart } = setup();
+    const ctx = makeCtx({
+      sessionManager: {
+        getSessionFile: vi.fn(() => curFile),
+        getEntries: vi.fn(() => [userEntry(text)]),
+      },
+    });
+    try {
+      await sessionStart({}, ctx);
+      // The exact request owns the one transcript occurrence. The orphan is
+      // still unrecovered and must be restored rather than deduped away.
+      expect(clearPromptMock).toHaveBeenCalledWith("exact-same", {
+        persisted: true,
+      });
+      expect(clearPromptMock).toHaveBeenCalledWith("orphan-same");
+      expect(clearPromptMock).not.toHaveBeenCalledWith("orphan-same", {
+        persisted: true,
+      });
+      expect(ctx.ui.setEditorText).toHaveBeenCalledWith(text);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("does NOT claim a lost prompt whose session file EXISTS on disk (a real session — resume it, don't steal it)", async () => {
@@ -1677,6 +1959,8 @@ describe("input gate: prompts sent against a full pool are cancellable waits", (
       ) => Promise<{ action?: string } | undefined>,
       before: handlers.before_agent_start[0] as BeforeAgentStartHandler,
       settled: handlers.agent_settled[0] as (e: unknown) => Promise<unknown>,
+      sessionStart: handlers.session_start[0] as BeforeAgentStartHandler,
+      shutdown: handlers.session_shutdown[0] as () => Promise<unknown>,
       unqueueHandler: () => {
         const call = cmdCalls.find(([name]) => name === "unqueue");
         if (!call) throw new Error("unqueue command was not registered");
@@ -1824,6 +2108,82 @@ describe("input gate: prompts sent against a full pool are cancellable waits", (
       expect(gateCtx.ui.setEditorText).toHaveBeenCalledWith("undeliverable"),
     );
     expect(releaseMock).toHaveBeenCalledWith("gate-slot");
+    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
+  });
+
+  it("keeps the follow-up queue entry and slot until an asynchronous send resolves", async () => {
+    peekPoolFullMock.mockReturnValue(true);
+    acquireMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
+    const { pi, input } = setupGate();
+    let resolveSend!: () => void;
+    pi.sendUserMessage!.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+    const gateCtx = makeCtx({ isIdle: vi.fn(() => false) });
+    await input(interactive("follow up later"), gateCtx);
+    await vi.waitFor(() => expect(pi.sendUserMessage).toHaveBeenCalled());
+    expect(releaseMock).not.toHaveBeenCalled();
+    resolveSend();
+    await vi.waitFor(() =>
+      expect(releaseMock).toHaveBeenCalledWith("gate-slot"),
+    );
+  });
+
+  it("restores follow-up text and rolls back on a synchronous send throw", async () => {
+    peekPoolFullMock.mockReturnValue(true);
+    acquireMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
+    const { pi, input } = setupGate();
+    pi.sendUserMessage!.mockImplementationOnce(() => {
+      throw new Error("sync boom");
+    });
+    const gateCtx = makeCtx({ isIdle: vi.fn(() => false) });
+    await input(interactive("sync follow-up"), gateCtx);
+    await vi.waitFor(() =>
+      expect(gateCtx.ui.setEditorText).toHaveBeenCalledWith("sync follow-up"),
+    );
+    expect(releaseMock).toHaveBeenCalledWith("gate-slot");
+    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
+  });
+
+  it("restores follow-up text and rolls back on an asynchronous rejection", async () => {
+    peekPoolFullMock.mockReturnValue(true);
+    acquireMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
+    const { pi, input } = setupGate();
+    pi.sendUserMessage!.mockRejectedValueOnce(new Error("async boom"));
+    const gateCtx = makeCtx({ isIdle: vi.fn(() => false) });
+    await input(interactive("async follow-up"), gateCtx);
+    await vi.waitFor(() =>
+      expect(gateCtx.ui.setEditorText).toHaveBeenCalledWith("async follow-up"),
+    );
+    expect(releaseMock).toHaveBeenCalledWith("gate-slot");
+    expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
+  });
+
+  it("retains the durable prompt when a stale editor cannot be restored", async () => {
+    peekPoolFullMock.mockReturnValue(true);
+    acquireMock.mockResolvedValue({ ok: true, slotId: "gate-slot" });
+    const { pi, input, unqueueHandler } = setupGate();
+    pi.sendUserMessage!.mockRejectedValueOnce(new Error("boom"));
+    const gateCtx = makeCtx({ isIdle: vi.fn(() => false) });
+    gateCtx.ui.setEditorText.mockImplementation(() => {
+      throw new Error("stale context");
+    });
+    await input(interactive("keep this text"), gateCtx);
+    await vi.waitFor(() =>
+      expect(releaseMock).toHaveBeenCalledWith("gate-slot"),
+    );
+    expect(clearPromptMock).not.toHaveBeenCalled();
+
+    // /unqueue remains useful after the wait has finished: repair the stale
+    // UI, then retry the terminal cancellation and clear the retained record.
+    gateCtx.ui.setEditorText.mockImplementation(() => {});
+    await unqueueHandler()(null, gateCtx);
+    await vi.waitFor(() =>
+      expect(gateCtx.ui.setEditorText).toHaveBeenCalledWith("keep this text"),
+    );
     expect(clearPromptMock).toHaveBeenCalledWith("outbox-1");
   });
 

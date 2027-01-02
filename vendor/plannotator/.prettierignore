@@ -1,0 +1,8 @@
+# Standalone formatting covers the package's quality configuration and local
+# regression tests. Upstream payload files retain their upstream formatting;
+# the repository root format gate ignores vendor/ as well.
+node_modules/
+generated/call-flow-runtime/
+plannotator.html
+review-editor.html
+package-lock.json

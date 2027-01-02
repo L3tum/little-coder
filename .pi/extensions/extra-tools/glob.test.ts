@@ -1,5 +1,12 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  rmSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { globFiles, renderGlobOutcome, DEFAULT_HEAVY_DIRS } from "./glob.ts";
@@ -37,6 +44,18 @@ describe("globFiles", () => {
     expect(matches.some((m) => m.includes("/dist/"))).toBe(false);
     expect(scanTruncated).toBe(false);
     expect(matchTruncated).toBe(false);
+  });
+
+  it("carries the canonical base path and directory identity", async () => {
+    const outcome = await globFiles("src/a.py", { base: dir });
+    const canonicalBase = realpathSync(dir);
+    const baseStat = statSync(canonicalBase);
+    expect(outcome.base).toEqual({
+      source: dir,
+      path: canonicalBase,
+      dev: baseStat.dev,
+      ino: baseStat.ino,
+    });
   });
 
   it("caps matches at maxMatches and flags matchTruncated", async () => {
@@ -98,6 +117,37 @@ describe("renderGlobOutcome", () => {
       ),
     ).toMatch(/stopped after scanning 200000 entries/);
   });
+  it("reports the match cap when zero matches were returned", () => {
+    const text = renderGlobOutcome(
+      {
+        matches: [],
+        scanned: 1,
+        scanTruncated: false,
+        matchTruncated: true,
+      },
+      200000,
+      0,
+    );
+    expect(text).toContain("No files matched");
+    expect(text).toMatch(/stopped at 0 matches/);
+  });
+
+  it("reports scan and match truncation together, including zero matches", () => {
+    const outcome = {
+      matches: [],
+      scanned: 9,
+      scanTruncated: true,
+      matchTruncated: true,
+    };
+    const text = renderGlobOutcome(outcome, 9, 0);
+    expect(text).toMatch(/stopped at 0 matches/);
+    expect(text).toMatch(/stopped after scanning 9 entries/);
+
+    const partial = renderGlobOutcome({ ...outcome, matches: ["/a"] }, 9, 1);
+    expect(partial).toMatch(/stopped at 1 matches/);
+    expect(partial).toMatch(/results may be incomplete/);
+  });
+
   it("appends a match-cap note", () => {
     const text = renderGlobOutcome(
       {

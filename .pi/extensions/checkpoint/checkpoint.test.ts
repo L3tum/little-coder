@@ -5,8 +5,11 @@ import {
   writeFileSync,
   rmSync,
   existsSync,
+  linkSync,
+  lstatSync,
   readFileSync,
   statSync,
+  symlinkSync,
 } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
@@ -298,6 +301,30 @@ describe("checkpoint extension", () => {
     expect(statSync(checkpointFile).mode & 0o777).toBe(0o600);
   });
 
+  it("preserves binary backup bytes", async () => {
+    const testFile = join(tmpDir, "binary.bin");
+    const bytes = Buffer.from([0x00, 0xff, 0x80, 0x41, 0x0a, 0x0d, 0x00, 0xfe]);
+    writeFileSync(testFile, bytes);
+    const sessionId = "session-binary.md";
+
+    await handlers.session_start[0]({}, {
+      sessionManager: { getSessionFile: () => `/tmp/${sessionId}` },
+    } as any);
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: testFile },
+    });
+
+    const checkpointFile = join(
+      homedir(),
+      ".little-coder",
+      "checkpoints",
+      sessionId,
+      safeName(testFile),
+    );
+    expect(readFileSync(checkpointFile)).toEqual(bytes);
+  });
+
   it("disambiguates files whose paths share the last 200 chars (no silent overwrite)", async () => {
     // Both paths sanitize to the same 200-char tail; only the hash prefix
     // separates them — the old tail-only name made the second backup
@@ -353,5 +380,210 @@ describe("checkpoint extension", () => {
       safeName(bigFile),
     );
     expect(existsSync(checkpointFile)).toBe(false);
+  });
+
+  it("does not follow a backup symlink outside the checkpoint directory", async () => {
+    const testFile = join(tmpDir, "symlink-target.txt");
+    writeFileSync(testFile, "original content");
+    const outsideDir = join(tmpDir, "outside-target");
+    mkdirSync(outsideDir);
+    const outsideFile = join(outsideDir, "victim.txt");
+    writeFileSync(outsideFile, "outside original");
+
+    const sessionId = "session-target-link.md";
+    const checkpointDir = join(
+      homedir(),
+      ".little-coder",
+      "checkpoints",
+      sessionId,
+    );
+    mkdirSync(checkpointDir, { recursive: true });
+    symlinkSync(outsideFile, join(checkpointDir, safeName(testFile)));
+
+    await handlers.session_start[0]({}, {
+      sessionManager: { getSessionFile: () => `/tmp/${sessionId}` },
+    } as any);
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: testFile },
+    });
+
+    expect(readFileSync(outsideFile, "utf-8")).toBe("outside original");
+  });
+
+  it("rejects a hard-linked backup without changing its outside alias and remains retryable", async () => {
+    const testFile = join(tmpDir, "hard-link-source.txt");
+    writeFileSync(testFile, "original content");
+    const outsideFile = join(tmpDir, "outside-hard-link.txt");
+    writeFileSync(outsideFile, "outside original");
+
+    const sessionId = "session-hard-link.md";
+    const checkpointDir = join(
+      homedir(),
+      ".little-coder",
+      "checkpoints",
+      sessionId,
+    );
+    mkdirSync(checkpointDir, { recursive: true });
+    const checkpointFile = join(checkpointDir, safeName(testFile));
+    linkSync(outsideFile, checkpointFile);
+
+    await handlers.session_start[0]({}, {
+      sessionManager: { getSessionFile: () => `/tmp/${sessionId}` },
+    } as any);
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: testFile },
+    });
+
+    expect(readFileSync(outsideFile, "utf-8")).toBe("outside original");
+    expect(lstatSync(checkpointFile).nlink).toBe(2);
+
+    // The failed attempt was not tracked, so removing the unsafe alias makes
+    // the same backup eligible for a successful retry.
+    rmSync(checkpointFile);
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: testFile },
+    });
+    expect(readFileSync(checkpointFile, "utf-8")).toBe("original content");
+  });
+
+  it("rejects a destination symlink swapped in at the atomic-write race seam", () => {
+    const testFile = join(tmpDir, "symlink-swap-source.txt");
+    writeFileSync(testFile, "original content");
+    const outsideFile = join(tmpDir, "outside-symlink-swap.txt");
+    writeFileSync(outsideFile, "outside original");
+
+    const sessionId = "session-symlink-swap.md";
+    const checkpointDir = join(
+      homedir(),
+      ".little-coder",
+      "checkpoints",
+      sessionId,
+    );
+    mkdirSync(checkpointDir, { recursive: true });
+    const checkpointFile = join(checkpointDir, safeName(testFile));
+    writeFileSync(checkpointFile, "previous backup");
+    let guardCalls = 0;
+    let swapped = false;
+
+    __checkpointTest.backupIfNeeded(sessionId, testFile, () => {
+      guardCalls += 1;
+      // Swap after the rename as well as after the initial validation. The
+      // writer must detect this callback's replacement and roll back.
+      if (guardCalls === 2 && !swapped) {
+        swapped = true;
+        rmSync(checkpointFile);
+        symlinkSync(outsideFile, checkpointFile);
+      }
+      return true;
+    });
+
+    expect(swapped).toBe(true);
+    expect(lstatSync(checkpointFile).isSymbolicLink()).toBe(false);
+    expect(readFileSync(checkpointFile, "utf-8")).toBe("previous backup");
+    expect(readFileSync(outsideFile, "utf-8")).toBe("outside original");
+
+    // A rejected replacement remains retryable once the unsafe alias is gone.
+    rmSync(checkpointFile);
+    __checkpointTest.backupIfNeeded(sessionId, testFile);
+    expect(readFileSync(checkpointFile, "utf-8")).toBe("original content");
+  });
+
+  it("rejects a checkpoint directory symlink outside the checkpoint root", async () => {
+    const testFile = join(tmpDir, "symlink-directory.txt");
+    writeFileSync(testFile, "original content");
+    const outsideDir = join(tmpDir, "outside-checkpoint-dir");
+    mkdirSync(outsideDir);
+
+    const sessionId = "session-dir-link.md";
+    const checkpointRoot = join(homedir(), ".little-coder", "checkpoints");
+    mkdirSync(checkpointRoot, { recursive: true });
+    symlinkSync(outsideDir, join(checkpointRoot, sessionId), "dir");
+
+    await handlers.session_start[0]({}, {
+      sessionManager: { getSessionFile: () => `/tmp/${sessionId}` },
+    } as any);
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: testFile },
+    });
+
+    expect(existsSync(join(outsideDir, safeName(testFile)))).toBe(false);
+  });
+
+  it("honors the Pi path schema key for backups", async () => {
+    const testFile = join(tmpDir, "path-schema.txt");
+    writeFileSync(testFile, "path schema content");
+    const ignoredFile = join(tmpDir, "ignored-file-path.txt");
+    const sessionId = "session-path-key.md";
+
+    await handlers.session_start[0]({}, {
+      sessionManager: { getSessionFile: () => `/tmp/${sessionId}` },
+    } as any);
+    await handlers.tool_call[0]({
+      toolName: "edit",
+      args: { path: testFile, file_path: ignoredFile },
+    });
+
+    const checkpointFile = join(
+      homedir(),
+      ".little-coder",
+      "checkpoints",
+      sessionId,
+      safeName(testFile),
+    );
+    expect(readFileSync(checkpointFile, "utf-8")).toBe("path schema content");
+    expect(
+      existsSync(
+        join(
+          homedir(),
+          ".little-coder",
+          "checkpoints",
+          sessionId,
+          safeName(ignoredFile) + ".absent",
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  it("retries a failed backup and does not duplicate a successful one", async () => {
+    const testFile = join(tmpDir, "retry.txt");
+    writeFileSync(testFile, "original content");
+    const sessionId = "session-retry.md";
+    const checkpointDir = join(
+      homedir(),
+      ".little-coder",
+      "checkpoints",
+      sessionId,
+    );
+    mkdirSync(checkpointDir, { recursive: true });
+    const checkpointFile = join(checkpointDir, safeName(testFile));
+    // A directory at the backup path makes writeFileSync fail. Removing it
+    // lets the next call prove that failure did not mark the file tracked.
+    mkdirSync(checkpointFile);
+
+    await handlers.session_start[0]({}, {
+      sessionManager: { getSessionFile: () => `/tmp/${sessionId}` },
+    } as any);
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: testFile },
+    });
+    rmSync(checkpointFile, { recursive: true });
+
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: testFile },
+    });
+    expect(readFileSync(checkpointFile, "utf-8")).toBe("original content");
+
+    writeFileSync(testFile, "modified content");
+    await handlers.tool_call[0]({
+      toolName: "write",
+      input: { file_path: testFile },
+    });
+    expect(readFileSync(checkpointFile, "utf-8")).toBe("original content");
   });
 });

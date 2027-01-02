@@ -29,6 +29,7 @@ import {
 
 const LABEL = "little-coder-test";
 
+/** @param {string} path */
 function readJsonFile(path) {
   return JSON.parse(readFileSync(path, "utf-8"));
 }

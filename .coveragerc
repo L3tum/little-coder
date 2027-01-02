@@ -1,5 +1,7 @@
 [run]
-source = benchmarks
+source =
+    benchmarks
+    skills/hatch-pet/scripts
 data_file = coverage/.python-coverage
 omit =
     benchmarks/test_*.py

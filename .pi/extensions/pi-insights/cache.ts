@@ -20,6 +20,9 @@ export const REPORT_PATH = join(DATA_DIR, "report.html");
 
 export const REPORT_MD_PATH = join(DATA_DIR, "report.md");
 
+/** Bound the amount of ambient context sent to the insight prompts. */
+export const MAX_CONTEXT_LIST_ITEMS = 100;
+
 export async function ensureDirs(): Promise<void> {
   await mkdir(META_DIR, { recursive: true });
   await mkdir(FACETS_DIR, { recursive: true });
@@ -105,9 +108,9 @@ export async function gatherUserContext(): Promise<UserContext> {
       await readFile(join(agentDir, "settings.json"), "utf-8"),
     );
     ctx.default_model = settings.defaultModel || "";
-    ctx.installed_packages = (settings.packages || []).map((p: string) =>
-      p.replace(/.*\//, ""),
-    );
+    ctx.installed_packages = (settings.packages || [])
+      .map((p: string) => p.replace(/.*\//, ""))
+      .slice(0, MAX_CONTEXT_LIST_ITEMS);
   } catch {}
 
   try {
@@ -116,14 +119,16 @@ export async function gatherUserContext(): Promise<UserContext> {
     });
     ctx.installed_skills = entries
       .filter((e: { isDirectory(): boolean; name: string }) => e.isDirectory())
-      .map((e: { name: string }) => e.name);
+      .map((e: { name: string }) => e.name)
+      .slice(0, MAX_CONTEXT_LIST_ITEMS);
   } catch {}
 
   try {
     const entries = await readdir(join(agentDir, "extensions"));
     ctx.installed_extensions = entries
       .filter((f: string) => f.endsWith(".ts") || f.endsWith(".js"))
-      .map((f: string) => f.replace(/\.[^.]+$/, ""));
+      .map((f: string) => f.replace(/\.[^.]+$/, ""))
+      .slice(0, MAX_CONTEXT_LIST_ITEMS);
   } catch {}
 
   return ctx;

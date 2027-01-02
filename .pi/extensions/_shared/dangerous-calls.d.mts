@@ -30,6 +30,10 @@ export const DANGEROUS_DEAD_GRACE_MS: number;
 export const DANGEROUS_COMMAND_MAX_CHARS: number;
 /** Per-record ring cap for remembered calls. */
 export const DANGEROUS_RECENT_MAX: number;
+/** Hard cap on durable per-session dangerous-call records. */
+export const DANGEROUS_CALL_MAX_RECORDS: number;
+/** Plural compatibility alias for the durable record cap. */
+export const DANGEROUS_CALLS_MAX_RECORDS: number;
 /** Marker substituted for secret-looking values by the bounded redactor. */
 export const DANGEROUS_SECRET_REDACTION: string;
 /** The decision vocabulary written by the permission gate. */
@@ -96,7 +100,8 @@ export function isDangerousCallOwnerGoneAsync(
 
 /**
  * Drop malformed records, past-TTL records, and gone-owner records past
- * the dead grace. Never throws.
+ * the dead grace; retain at most the durable newest-record cap. Recycled-pid
+ * probes use bounded batches. Never throws.
  */
 export function reapDangerousCalls(
   records: unknown,
@@ -104,7 +109,7 @@ export function reapDangerousCalls(
 ): DangerousCallRecord[];
 /**
  * Non-blocking twin of reapDangerousCalls (same kept-set semantics, async
- * probe). Never rejects.
+ * bounded batch probes). Never rejects.
  */
 export function reapDangerousCallsAsync(
   records: unknown,
@@ -114,14 +119,25 @@ export function reapDangerousCallsAsync(
  * Flag one dangerous-scope bash invocation for THIS session (upsert by
  * sessionId; count++, ring append). Call sites fire-and-forget — the
  * command path never awaits. Malformed machine state is repaired from its
- * recoverable JSON prefix, retaining live records where possible. Never
- * rejects: failure is swallowed (flagging is an affordance, never a gate).
+ * recoverable JSON prefix, retaining live records where possible. The durable
+ * newest-record cap records cumulative overflow in the state document and in
+ * the optional result metadata. Never rejects: failure is swallowed (flagging
+ * is an affordance, never a gate).
  */
+export interface DangerousCallOverflowDetails {
+  /** Cumulative number of oldest records evicted by the durable cap. */
+  droppedRecords: number;
+}
+
 export function recordDangerousCall(opts: {
   sessionId: string | null | undefined;
   command: string;
   decision: string;
-}): Promise<{ ok: boolean }>;
+}): Promise<{
+  ok: boolean;
+  overflow?: true;
+  overflowDetails?: DangerousCallOverflowDetails;
+}>;
 /**
  * Retain a fire-and-forget state write until it settles. Called by the
  * permission gate's markDangerousCall boundary; not a command-path await.

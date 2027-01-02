@@ -46,8 +46,17 @@ const TIMING = {
 // Every mark is recorded unconditionally — a phase whose work is skipped
 // (e.g. LITTLE_CODER_NO_UPDATE_CHECK=1 or a missing/invalid version) still
 // records its mark, so skipped work simply shows as a ≈0 ms phase.
+/** @param {string} name */
 const recordPhase = (name) => {
-  TIMING[name] = performance.now();
+  if (
+    name === "discovery" ||
+    name === "updatecheck" ||
+    name === "updateprompt" ||
+    name === "settings" ||
+    name === "spawn"
+  ) {
+    TIMING[name] = performance.now();
+  }
 };
 
 // ---- 1. Node version preflight (>= 22.19.0, matching pi.dev) ----
@@ -90,7 +99,9 @@ const piPkgRoot = join(
   "@earendil-works",
   "pi-coding-agent",
 );
+/** @type {string | undefined} */
 let piEntry;
+/** @type {string | undefined} */
 let piPkgVersion;
 // Test/debug hook: LITTLE_CODER_PI_ENTRY overrides the resolved pi entry (a
 // stub child script for the hermetic signal-propagation test, or a custom pi

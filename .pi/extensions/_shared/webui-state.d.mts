@@ -57,8 +57,10 @@ export const WEBUI_STATE_FILE: string;
 export function getWebUiPort(): number;
 
 /**
- * Loopback URL of the fleet web-UI at the RESOLVED port (see getWebUiPort):
- * `http://127.0.0.1:<port>`. Shown in the banner, commands, and status.
+ * URL of the fleet web-UI at the live owner's actual bound port (see
+ * getWebUiPort for the configured fallback). The 0.0.0.0 bind wildcard is
+ * displayed as loopback; `readWebUiStatus().remote` reports LAN exposure.
+ * Shown in the banner, commands, and status; port 0 displays its real port.
  */
 export function getWebUiUrl(): string;
 
@@ -179,14 +181,14 @@ export function readWebUiPasswordHashCached(): unknown;
 
 /**
  * Banner/`/web-ui status` read: enabled? live owner pid? LAN-exposed
- * (`remote`: a well-formed web-UI password record is set ⟺ the server's
- * bind is 0.0.0.0)? Never throws.
+ * (`remote`: the live owner's actual bind is 0.0.0.0, with the password
+ * policy as the pre-listen fallback))? Never throws.
  */
 export function readWebUiStatus(): {
   enabled: boolean;
   ownerPid: number | null;
   url: string;
-  /** True while the dashboard bind is 0.0.0.0 (password record set). */
+  /** True while the dashboard's actual bind is 0.0.0.0. */
   remote: boolean;
 };
 
@@ -265,6 +267,19 @@ export function assertOwner(
   ok: boolean;
   claimed?: boolean;
   reason?: "owner-live" | "bad-args";
+  error?: string;
+}>;
+
+/** Publish the actual bound host/port on this process's owner row. */
+export function updateWebUiBinding(
+  myPid: number,
+  host: string,
+  port: number,
+  opts?: WebUiLockOpts,
+): Promise<{
+  ok: boolean;
+  updated: boolean;
+  reason?: "bad-args";
   error?: string;
 }>;
 

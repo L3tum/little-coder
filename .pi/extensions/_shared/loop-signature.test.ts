@@ -3,6 +3,7 @@ import {
   LOOP_FUZZY_THRESHOLD,
   LOOP_READ_REPETITIONS,
   LOOP_READ_WINDOW,
+  ReadPaginationTracker,
   buildLoopAbortReason,
   buildLoopCorrectionMessage,
   buildReadPaginationStep,
@@ -183,6 +184,19 @@ describe("fuzzySimilar (char-bigram Jaccard)", () => {
     expect(
       fuzzySimilar("let me check the file", "let me check the other file"),
     ).toBe(false);
+  });
+
+  it("handles large inputs without materializing a bigram matrix", () => {
+    // Exercise a long, varied UTF-16 input as well as the identical-string
+    // fast path. The final-character edit leaves the Jaccard score above the
+    // existing threshold; a disjoint repeated alphabet must not match.
+    const large = Array.from({ length: 250_000 }, (_, i) =>
+      String.fromCharCode(32 + ((i * 73) % 90)),
+    ).join("");
+    const near = `${large.slice(0, -1)}!`;
+    expect(fuzzySimilar(large, large)).toBe(true);
+    expect(fuzzySimilar(large, near)).toBe(true);
+    expect(fuzzySimilar(large, "z".repeat(large.length))).toBe(false);
   });
 });
 
@@ -444,6 +458,25 @@ describe("detectReadPaginationLoop", () => {
     expect(
       detectReadPaginationLoop([malformed, malformed, malformed, malformed]),
     ).toBe(false);
+  });
+});
+
+describe("ReadPaginationTracker", () => {
+  it("matches the array detector across a large rolling window and edits", () => {
+    const tracker = new ReadPaginationTracker();
+    const history: ReadPaginationStep[] = [];
+    for (let i = 0; i < LOOP_READ_WINDOW * 2 + 20; i++) {
+      const step: ReadPaginationStep = {
+        reads:
+          i % 7 === 0 || i % 11 === 0 ? [`read-${i % 3}`, `read-${i % 5}`] : [],
+        edited: i % 97 === 0,
+      };
+      tracker.push(step);
+      history.push(step);
+      expect(tracker.detect()).toBe(detectReadPaginationLoop(history));
+    }
+    tracker.reset();
+    expect(tracker.detect()).toBe(false);
   });
 });
 

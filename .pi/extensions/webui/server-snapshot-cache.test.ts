@@ -73,6 +73,10 @@ describe("P6 per-request fleet-snapshot freshness cache", () => {
       }),
     );
     const handle = await startWebUiServer({ port: 0, pollMs: 60_000 });
+    // Startup now persists the actual owner endpoint under the state lock.
+    // Reset the read counter so this test measures only the request/snapshot
+    // cache window below, not that one-time startup write.
+    fsReadState.paths = [];
     try {
       // `untail` is a guaranteed-200 op (no live-member requirement) that
       // still runs the per-request snapshot build before dispatch — so a 200

@@ -31,7 +31,7 @@ import {
   type WorkflowRunSettings,
 } from "./runner.js";
 import { readPhaseOutput, readRunState } from "../_shared/delegation-log.js";
-import { until } from "../_shared/until.ts";
+import { until } from "../../../scripts/_lib/test-helpers.ts";
 import { resetAwayState, setAwayMode } from "../_shared/away-state.mjs";
 
 // ---------------------------------------------------------------------------

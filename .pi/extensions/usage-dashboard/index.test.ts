@@ -52,7 +52,7 @@ function makeData(): UsageData {
   providerA.messages = 3;
   providerA.cost = 1.0;
   providerA.tokens = {
-    total: 2000,
+    total: 1900,
     input: 1200,
     output: 600,
     cacheRead: 100,
@@ -63,7 +63,7 @@ function makeData(): UsageData {
   modelA.messages = 3;
   modelA.cost = 1.0;
   modelA.tokens = {
-    total: 2000,
+    total: 1900,
     input: 1200,
     output: 600,
     cacheRead: 100,
@@ -76,7 +76,7 @@ function makeData(): UsageData {
   providerB.messages = 1;
   providerB.cost = 0.5;
   providerB.tokens = {
-    total: 500,
+    total: 490,
     input: 400,
     output: 90,
     cacheRead: 10,
@@ -90,7 +90,7 @@ function makeData(): UsageData {
     messages: 4,
     cost: 1.5,
     tokens: {
-      total: 2500,
+      total: 2390,
       input: 1600,
       output: 690,
       cacheRead: 110,

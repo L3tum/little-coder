@@ -113,13 +113,51 @@ export function getWebUiPort() {
 }
 
 /**
- * Loopback URL of the fleet web-UI at the RESOLVED port (see
- * getWebUiPort): `http://127.0.0.1:<port>`. Shown in the banner, commands,
- * and status output.
+ * Format the live owner's bound endpoint. Before the first successful
+ * listen (or for a legacy owner row without an endpoint), fall back to the
+ * configured port. Once listen(0) has completed, the persisted kernel-port
+ * is used everywhere; a configured 0 must never leak into a banner or URL.
+ * @param {ReturnType<typeof readWebUiState>} state
+ * @returns {string}
+ */
+function webUiUrlForState(state) {
+  const owner = state?.owner;
+  if (
+    owner &&
+    typeof owner.port === "number" &&
+    Number.isInteger(owner.port) &&
+    owner.port > 0 &&
+    owner.port <= 65535
+  ) {
+    const host =
+      typeof owner.host === "string" && owner.host.length > 0
+        ? owner.host
+        : "127.0.0.1";
+    // 0.0.0.0 is a bind wildcard, not a destination users can browse to.
+    // Keep the established loopback URL contract while using its real port;
+    // `remote`/the status bind field carries the LAN exposure separately.
+    const displayHost = host === "0.0.0.0" ? "127.0.0.1" : host;
+    const urlHost =
+      displayHost.includes(":") && !displayHost.startsWith("[")
+        ? `[${displayHost}]`
+        : displayHost;
+    return `http://${urlHost}:${owner.port}`;
+  }
+  return `http://127.0.0.1:${getWebUiPort()}`;
+}
+
+/**
+ * URL of the fleet web-UI. Uses the owner's actual bound host/port when the
+ * server has published one (including an ephemeral port-0 bind); otherwise
+ * uses the configured loopback port. Shown in banners, commands, and status.
  * @returns {string}
  */
 export function getWebUiUrl() {
-  return `http://127.0.0.1:${getWebUiPort()}`;
+  try {
+    return webUiUrlForState(readWebUiState());
+  } catch {
+    return `http://127.0.0.1:${getWebUiPort()}`;
+  }
 }
 
 /**
@@ -272,26 +310,34 @@ export function readWebUiSetting() {
 
 /**
  * Banner/`/web-ui status` read: is the feature enabled, is there a LIVE
- * owner, and is the dashboard currently LAN-exposed? `remote` mirrors the
- * server's bind host policy (webui/server.mjs): a well-formed web-UI
- * password record is set ⟺ the bind is 0.0.0.0. Uses the mtime/size-gated
+ * owner, and is the dashboard currently LAN-exposed? Once the server has
+ * published its actual bind, `remote` reflects that host; before then it
+ * mirrors the password policy (a well-formed record ⟺ 0.0.0.0). Uses the mtime/size-gated
  * cached reader, so header/status renders stay cheap. Never throws (a
  * throw from the reader degrades to `remote: false` — the conservative
  * loopback display).
  * @returns {{enabled: boolean, ownerPid: number | null, url: string, remote: boolean}}
  */
 export function readWebUiStatus() {
-  const state = readWebUiState();
-  let remote = false;
+  let state;
+  try {
+    state = readWebUiState();
+  } catch {
+    state = null; // unreadable state → conservative display/fallback
+  }
+  let remote;
   try {
     remote = isCredentialRecord(readWebUiPasswordHashCached());
   } catch {
     remote = false; // unreadable credential state → show loopback posture
   }
+  if (state?.owner?.host) {
+    remote = state.owner.host === "0.0.0.0";
+  }
   return {
     enabled: readWebUiSetting(),
     ownerPid: state && state.owner ? state.owner.pid : null,
-    url: getWebUiUrl(),
+    url: webUiUrlForState(state),
     remote,
   };
 }
@@ -315,6 +361,7 @@ export {
   OWNER_RENEWAL_THRESHOLD_MS,
   claimOwnerIfWinner,
   assertOwner,
+  updateWebUiBinding,
   releaseOwner,
   forceReleaseOwner,
 } from "./webui-owner.mjs";

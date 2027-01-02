@@ -1751,6 +1751,73 @@ describe("runAgent streaming update coalescing", () => {
     );
   });
 
+  it("streams a near-cap stdout record through many small fragments", async () => {
+    const text = `${"x".repeat(SUBAGENT_STDOUT_MAX_BYTES - 8192)}🙂€end`;
+    const record = Buffer.from(
+      `${JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text }],
+        },
+      })}\n`,
+      "utf8",
+    );
+    const chunkSize = 997;
+    expect(record.length).toBeLessThanOrEqual(SUBAGENT_STDOUT_MAX_BYTES);
+    expect(record.length).toBeGreaterThan(chunkSize * 100);
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        for (let offset = 0; offset < record.length; offset += chunkSize) {
+          child.stdout.emit(
+            "data",
+            record.subarray(offset, offset + chunkSize),
+          );
+        }
+        child.emit("close", 0, null);
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.messages).toHaveLength(1);
+    expect((result.messages[0].content as any[])[0].text).toBe(text);
+  });
+
+  it("materializes a complete oversized stdout line only at its delimiter", async () => {
+    const text = "y".repeat(SUBAGENT_STDOUT_MAX_BYTES);
+    const record = Buffer.from(
+      `${JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text }],
+        },
+      })}\n`,
+      "utf8",
+    );
+    const firstCut = SUBAGENT_STDOUT_MAX_BYTES - 100;
+    expect(record.length).toBeGreaterThan(SUBAGENT_STDOUT_MAX_BYTES);
+    spawnMockState.behavior = (child) => {
+      queueMicrotask(() => {
+        child.stdout.emit("data", record.subarray(0, firstCut));
+        child.stdout.emit("data", record.subarray(firstCut));
+        child.emit("close", 0, null);
+      });
+    };
+    const result = await runAgent({
+      ...baseOpts,
+      agents: [testAgent],
+      agentName: "COALESCE-AGENT",
+      task: "short task",
+    });
+    expect(result.messages).toHaveLength(1);
+    expect((result.messages[0].content as any[])[0].text).toBe(text);
+  });
+
   it("preserves UTF-8 sequences split across stderr chunks", async () => {
     const text = "left 🙂 and € right";
     const bytes = Buffer.from(text, "utf8");

@@ -3640,7 +3640,6 @@ export async function runReadmePipeline(
         PIPELINE_REPORT_DATA_SENTINEL +
         truncateForThreading(report);
 
-      let progress: PipelineProgress | null = null;
       if (redeliver) {
         // The prologue stores the saved writer in this mutable holder so the
         // callback can preserve TypeScript's original redelivery narrowing.
@@ -3674,7 +3673,7 @@ export async function runReadmePipeline(
 
       // Live progress panel (one row per phase that can run); cleared on
       // EVERY exit path by the finally below.
-      progress = run.createProgress(
+      const progress = run.createProgress(
         label,
         isWritePath ? ["README-WRITER"] : ["README-REVIEWER", "README-WRITER"],
       );

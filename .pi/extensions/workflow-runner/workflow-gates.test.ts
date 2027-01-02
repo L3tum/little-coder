@@ -279,6 +279,11 @@ describe("resolveWorkflowSettings (fallback + asPositiveInt)", () => {
       codeNodeTimeoutMs: 90000,
     });
   });
+
+  it("falls back when a numeric cap truncates below one", () => {
+    seedSettings(cwd, { workflows: { maxFanOut: 0.5 } });
+    expect(resolveWorkflowSettings(cwd).maxFanOut).toBe(DEFAULT_MAX_FAN_OUT);
+  });
 });
 
 // ---------------------------------------------------------------------------

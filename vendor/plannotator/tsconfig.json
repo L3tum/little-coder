@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "types": ["node", "bun"]
+  },
+  "include": ["**/*.ts"],
+  "exclude": [
+    "node_modules/**",
+    "generated/call-flow-runtime/**",
+    "**/*.test.ts"
+  ]
+}

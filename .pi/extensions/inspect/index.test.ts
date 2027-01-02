@@ -225,6 +225,8 @@ import inspectExtension, {
   __resetInspectForTests,
   __drainForTests,
   __getInspectState,
+  INSPECT_COMPACT_PROVIDER_MESSAGES,
+  INSPECT_COMPACT_SESSION_ENTRIES,
 } from "./index.ts";
 import { defaultOldSpaceMb } from "../_shared/process-policy.mjs";
 
@@ -735,6 +737,41 @@ describe("pi-inspect capture gating (Perf M1)", () => {
     expect(spies.writeFile).toHaveBeenCalled();
     const snap = JSON.parse(readFileSync(snapFile("sess-engage"), "utf8"));
     expect(snap.providerPayload).toEqual({ after: "engage" });
+  });
+
+  it("persists a bounded snapshot for large session and provider payloads", async () => {
+    process.env.LITTLE_CODER_INSPECT_CAPTURE = "1";
+    const { ctx, getEntries } = makeCtx("sess-compact", 5000);
+    const entries = getEntries() as Array<Record<string, unknown>>;
+    for (const entry of entries) entry.content = "x".repeat(2048);
+    const payload = {
+      model: "test-model",
+      messages: Array.from({ length: 200 }, (_, i) => ({
+        role: "user",
+        content: `message-${i}-` + "y".repeat(2048),
+      })),
+    };
+
+    (handlers["before_provider_request"]?.[0] as any)({ payload }, ctx);
+    await __drainForTests();
+
+    const raw = readFileSync(snapFile("sess-compact"), "utf8");
+    const snap = JSON.parse(raw);
+    // pi-inspect's existing consumers still receive the same fields and
+    // array/object shapes; only the large collections are previews.
+    expect(snap.sessionId).toBe("sess-compact");
+    expect(snap.sessionEntries).toHaveLength(INSPECT_COMPACT_SESSION_ENTRIES);
+    expect(snap.providerPayload.model).toBe("test-model");
+    expect(snap.providerPayload.messages).toHaveLength(
+      INSPECT_COMPACT_PROVIDER_MESSAGES,
+    );
+    expect(snap.__littleCoderCompacted.sessionEntries.total).toBe(5000);
+    expect(snap.__littleCoderCompacted.providerPayload.total).toBe(200);
+
+    const fullPayloadBytes = Buffer.byteLength(
+      JSON.stringify({ sessionEntries: entries, providerPayload: payload }),
+    );
+    expect(Buffer.byteLength(raw)).toBeLessThan(fullPayloadBytes / 4);
   });
 
   it("eviction: the index caps at MAX_SNAPSHOTS and evicted files are deleted", async () => {

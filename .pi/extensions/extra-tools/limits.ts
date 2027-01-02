@@ -5,9 +5,9 @@ export const FINDREAD_DEFAULT_MAX_FILES = 5;
 export const FINDREAD_MAX_FILES = 50;
 export const FINDREAD_DEFAULT_MAX_CHARACTERS = 4000;
 // A positive character limit is converted to a UTF-8 byte buffer of at most
-// four bytes per code unit. This ceiling keeps hostile huge values from
-// requesting a multi-gigabyte allocation; 0 remains the documented unlimited
-// mode.
+// four bytes per code unit plus one lookahead byte. This ceiling keeps hostile
+// huge values from requesting a multi-gigabyte allocation; 0 remains the
+// documented unlimited mode.
 export const FINDREAD_MAX_CHARACTERS = 1_000_000;
 
 /**
