@@ -367,6 +367,78 @@ describe("security extension", () => {
         "warning",
       );
     });
+
+    it("allows sourced read-only scripts with dynamic shell expansions", async () => {
+      mkdirSync(join(projectCwd, "tools"), { recursive: true });
+      writeFileSync(
+        join(projectCwd, "tools/check-whitespace.sh"),
+        [
+          "set -euo pipefail",
+          'REPO_ROOT="$(git rev-parse --show-toplevel)"',
+          'cd "$REPO_ROOT"',
+          'mapfile -t FILES < <(printf "%s\\n" "$REPO_ROOT")',
+          'for f in "${FILES[@]}"; do',
+          '  [[ -s "$f" ]] || continue',
+          '  if [[ -n "$(tail -c1 -- "$f")" ]]; then',
+          '    finalnl+=("$f")',
+          "  fi",
+          "done",
+          "inert=('$(echo x > .env)')",
+        ].join("\n"),
+      );
+
+      expect(
+        await fireDangerous("source tools/check-whitespace.sh"),
+      ).toBeUndefined();
+    });
+
+    it("still blocks protected writes inside sourced dynamic scripts", async () => {
+      mkdirSync(join(projectCwd, "tools"), { recursive: true });
+      writeFileSync(
+        join(projectCwd, "tools/check-whitespace.sh"),
+        [
+          'REPO_ROOT="$(git rev-parse --show-toplevel)"',
+          'echo "$(tail -c1 -- "$REPO_ROOT")"',
+          "if (($#)); then",
+          "  echo secret > .env",
+          "fi",
+        ].join("\n"),
+      );
+
+      expect(
+        await fireDangerous("source tools/check-whitespace.sh"),
+      ).toMatchObject({ block: true });
+    });
+
+    it("scans real substitutions in array assignments but not quoted ones", async () => {
+      writeFileSync(join(projectCwd, "array.sh"), "values=($(echo x > .env))");
+      expect(await fireDangerous("source array.sh")).toMatchObject({
+        block: true,
+      });
+    });
+
+    it("blocks policy-denied writes after an unknown cd in sourced scripts", async () => {
+      mkdirSync(join(projectCwd, "elsewhere"));
+      writeFileSync(
+        join(agentDir, "settings.json"),
+        JSON.stringify({
+          little_coder: {
+            security: {
+              paths: { [join(projectCwd, "elsewhere", "notes.txt")]: "deny" },
+            },
+          },
+        }),
+      );
+      for (const cdCommand of ['cd "$DIR"', 'cd -P "$DIR"']) {
+        writeFileSync(
+          join(projectCwd, "unknown-cd.sh"),
+          ["DIR=elsewhere", cdCommand, "echo x > notes.txt"].join("\n"),
+        );
+        expect(await fireDangerous("source unknown-cd.sh")).toMatchObject({
+          block: true,
+        });
+      }
+    });
   });
 
   describe("direct write/edit to protected paths", () => {

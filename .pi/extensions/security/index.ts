@@ -381,14 +381,23 @@ export default function (pi: ExtensionAPI) {
     pathView?: PathPolicyView,
     oldDirectory: string | null = process.env.OLDPWD ?? null,
     virtualLinkMap?: Map<string, string | null>,
-    sharedState?: { cwd: string; oldCwd: string | null },
+    sharedState?: {
+      cwd: string;
+      oldCwd: string | null;
+      cwdUnresolved: boolean;
+    },
     stopAtReturn = false,
     virtualLinkTextMap?: Map<string, string>,
+    inheritedCwdUnresolved = false,
   ): string[] {
     const writes: string[] = [];
     let stopped = false;
     let activeCwd = sharedState?.cwd ?? cwd;
     let oldCwd: string | null = sharedState ? sharedState.oldCwd : oldDirectory;
+    // A dynamic cd does not write anything by itself. Remember that its
+    // destination is unknown, and fail closed only if a later write needs
+    // path resolution.
+    let cwdUnresolved = sharedState?.cwdUnresolved ?? inheritedCwdUnresolved;
     const virtualLinks = virtualLinkMap ?? new Map<string, string | null>();
     const virtualLinkText = virtualLinkTextMap ?? new Map<string, string>();
     if (depth > 16) {
@@ -407,16 +416,17 @@ export default function (pi: ExtensionAPI) {
           undefined,
           false,
           virtualLinkText,
+          cwdUnresolved,
         ),
       );
     };
+    // Nested scripts are scanned even when they contain dynamic words.
+    // Placeholders fail closed only when they are actually write targets.
     const scanNestedScript = (inner: string): void => {
-      if (inner.includes(SHELL_DYNAMIC_PLACEHOLDER))
-        writes.push(UNRESOLVABLE_WRITE_TARGET);
-      else scanNested(inner);
+      scanNested(inner);
     };
     const scanNestedCurrentShell = (inner: string): void => {
-      const state = { cwd: activeCwd, oldCwd };
+      const state = { cwd: activeCwd, oldCwd, cwdUnresolved };
       writes.push(
         ...scanProtectedWriteTargets(
           inner,
@@ -432,11 +442,10 @@ export default function (pi: ExtensionAPI) {
       );
       activeCwd = state.cwd;
       oldCwd = state.oldCwd;
+      cwdUnresolved = state.cwdUnresolved;
     };
     const scanNestedCurrentShellScript = (inner: string): void => {
-      if (inner.includes(SHELL_DYNAMIC_PLACEHOLDER))
-        writes.push(UNRESOLVABLE_WRITE_TARGET);
-      else scanNestedCurrentShell(inner);
+      scanNestedCurrentShell(inner);
     };
     const deferExpansion = (scan: () => void): void => {
       if (deferExpansions)
@@ -583,6 +592,10 @@ export default function (pi: ExtensionAPI) {
     // final policy pass therefore cannot accidentally use the command's
     // original cwd after a sequence such as `cd elsewhere; ... > .env`.
     const recordWrite = (target: string, followFinal = true): void => {
+      if (cwdUnresolved) {
+        writes.push(UNRESOLVABLE_WRITE_TARGET);
+        return;
+      }
       const canonical = followFinal
         ? canonicalizeScanTarget(target)
         : canonicalizeShellPath(target, activeCwd, oldCwd, virtualLinks, false);
@@ -615,6 +628,7 @@ export default function (pi: ExtensionAPI) {
       target: string,
       followFinal = true,
     ): boolean => {
+      if (cwdUnresolved) return true;
       const canonicalize = followFinal
         ? canonicalizeScanTarget
         : (rawTarget: string, targetCwd: string): string | null =>
@@ -1315,10 +1329,17 @@ export default function (pi: ExtensionAPI) {
           i = end;
           continue;
         }
+        // `[` and `[[` are test commands, not glob expressions.  Require
+        // the keyword separator so patterns such as `[[:alpha:]]` remain
+        // dynamic globs.
+        const bracketCommand =
+          ch === "[" &&
+          ((text[i + 1] === "[" && space(text[i + 2])) ||
+            (text[i + 1] !== "[" && space(text[i + 1])));
         if (
           ch === "*" ||
           ch === "?" ||
-          (ch === "[" && text.indexOf("]", i + 1) >= 0)
+          (ch === "[" && !bracketCommand && text.indexOf("]", i + 1) >= 0)
         ) {
           // Unquoted globs can expand to several write targets. Fail closed
           // rather than canonicalizing the literal metacharacter.
@@ -1367,7 +1388,7 @@ export default function (pi: ExtensionAPI) {
         value,
         present,
         plain,
-        assignment: /^[A-Za-z_][A-Za-z0-9_]*=/.test(text.slice(start, i)),
+        assignment: /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(text.slice(start, i)),
         end: i,
       };
     };
@@ -1591,6 +1612,54 @@ export default function (pi: ExtensionAPI) {
             text[i + 1] === "|" ? "||" : text[i + 1] === "&" ? "|&" : "|";
           pushToken({ kind: "control", value: op });
           i += op.length;
+          continue;
+        }
+        const previousToken = tokens[tokens.length - 1];
+        const followsFor =
+          previousToken?.kind === "word" && previousToken.word.value === "for";
+        if (ch === "(" && text[i + 1] === "(" && !followsFor) {
+          const end = arithmeticEnd(text, i - 1);
+          if (end >= i + 4 && text[end - 2] === ")" && text[end - 1] === ")") {
+            // Bash arithmetic commands are a single command form, not two
+            // nested subshells. Preserve an unknown status for conditionals
+            // and scan any command substitutions in the expression.
+            scanExpansionText(text.slice(i + 2, end - 2));
+            pushToken({
+              kind: "word",
+              word: {
+                value: "__arithmetic__",
+                present: true,
+                plain: true,
+                assignment: false,
+              },
+            });
+            i = end;
+            continue;
+          }
+        }
+        const arrayAssignment =
+          /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=\(/.exec(text.slice(i));
+        if (arrayAssignment) {
+          const open = i + arrayAssignment[0].length - 1;
+          const end = groupEnd(text, open);
+          if (end <= open + 1 || text[end - 1] !== ")") {
+            writes.push(UNRESOLVABLE_WRITE_TARGET);
+          } else {
+            // Array values are data, not a subshell or a command name. Use
+            // the normal word scanner for their expansions so single-quoted
+            // substitutions stay inert, but discard the resulting words.
+            const body = text.slice(open + 1, end - 1);
+            let arrayIndex = 0;
+            while (arrayIndex < body.length) {
+              if (space(body[arrayIndex]) || body[arrayIndex] === "\n") {
+                arrayIndex++;
+                continue;
+              }
+              const item = word(body, arrayIndex);
+              arrayIndex = item.end > arrayIndex ? item.end : arrayIndex + 1;
+            }
+          }
+          i = end;
           continue;
         }
         if (ch === "(" || ch === ")") {
@@ -3137,6 +3206,7 @@ export default function (pi: ExtensionAPI) {
     type ShellState = {
       cwd: string;
       oldCwd: string | null;
+      cwdUnresolved: boolean;
     };
     type ShellScope = {
       state: ShellState;
@@ -3152,10 +3222,12 @@ export default function (pi: ExtensionAPI) {
     const snapshotShellState = (): ShellState => ({
       cwd: activeCwd,
       oldCwd,
+      cwdUnresolved,
     });
     const restoreShellState = (state: ShellState): void => {
       activeCwd = state.cwd;
       oldCwd = state.oldCwd;
+      cwdUnresolved = state.cwdUnresolved;
       // Unlike cd/OLDPWD, ln -s has a filesystem side effect.  Retain the
       // shared virtual-link map when leaving a pipeline or subshell.
     };
@@ -3279,8 +3351,6 @@ export default function (pi: ExtensionAPI) {
           if (file !== null)
             scanNestedCurrentShellScript(readShellScript(file));
         } else if (name === "cd") {
-          if (args.some((arg) => arg.includes(SHELL_DYNAMIC_PLACEHOLDER)))
-            writes.push(UNRESOLVABLE_WRITE_TARGET);
           let options = true,
             physical = false,
             invalid = false;
@@ -3298,6 +3368,11 @@ export default function (pi: ExtensionAPI) {
             operands.push(arg);
           }
           const directory = operands.length === 1 ? operands[0] : null;
+          const dynamicCd = args.some((arg) =>
+            arg.includes(SHELL_DYNAMIC_PLACEHOLDER),
+          );
+          if (dynamicCd && operands.length <= 1 && directory !== "")
+            cwdUnresolved = true;
           const changeDirectory = (raw: string): boolean => {
             if (raw.length === 0) return false;
             try {
@@ -3312,8 +3387,14 @@ export default function (pi: ExtensionAPI) {
                 existingDestination &&
                 statSync(existingDestination).isDirectory()
               ) {
+                if (
+                  cwdUnresolved &&
+                  (!path.isAbsolute(resolved) || canonicalDestination === null)
+                )
+                  return false;
                 oldCwd = activeCwd;
                 activeCwd = physical ? existingDestination : logicalDestination;
+                cwdUnresolved = false;
                 return true;
               }
             } catch {
@@ -3328,6 +3409,8 @@ export default function (pi: ExtensionAPI) {
           if (invalid || operands.length > 1 || directory === "") {
             // Invalid cd: preserve both activeCwd and OLDPWD.
             cdStatus = "false";
+          } else if (dynamicCd) {
+            cdStatus = "unknown";
           } else if (options && directory === "-") {
             // With no OLDPWD, cd - fails and leaves the shell unchanged.
             cdStatus = oldCwd && changeDirectory(oldCwd) ? "true" : "false";
@@ -4119,6 +4202,7 @@ export default function (pi: ExtensionAPI) {
     if (sharedState) {
       sharedState.cwd = activeCwd;
       sharedState.oldCwd = oldCwd;
+      sharedState.cwdUnresolved = cwdUnresolved;
     }
     return writes;
   }
